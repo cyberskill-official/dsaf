@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
+ * DSAF v2026.12.3 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
  * Zero external dependencies. Supports:
  * - `dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--rtl] [--sarif <f>] [--github] [--report-unused-ignores] [--json]`
  * - `dsaf hook stdin [--tier floor|reflex|all] [--rtl] [--gate pre-edit|post-edit] [--ds-css <path>]` (PreToolUse / PostToolUse Edit|Write hook)
@@ -28679,7 +28679,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skip
     const seqCtx = { ...ctx, readText: options.readText };
     for (const f of files) merge(scanOneTargetFile(f, seqCtx, state));
   }
-  // ponytail: library default stays "strict" (0.18 gate) so programmatic callers are unchanged; every CLI passes its --profile.
+  // ponytail: library default stays "strict" (every Floor rule plus axe best-practice rules) so programmatic callers are unchanged; every CLI passes its --profile.
   const profile = options.profile || "strict";
   // Reassigned, not splice(...spread): a spread of > ~125k findings overflows the call stack (20k-file repos).
   if (profile !== "strict" || options.ruleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: options.ruleSet || null });

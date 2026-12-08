@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — One-Command Onboarding Setup (`dsaf setup`).
+ * DSAF v2026.12.3 — One-Command Onboarding Setup (`dsaf setup`).
  * Installs the Tier 1 agent skill, wires MCP JSON config for AI coding clients,
  * and optionally adds edit-time hooks, CI guardrails, `.github/workflows/dsaf-gate.yml`,
  * and `.github/workflows/dsaf-auto-update.yml`. Zero external dependencies.
@@ -17,11 +17,11 @@ import { assertPathWithinRoot } from "./ci-report.mjs";
 import { agentHookCommand, installAgentHook } from "./dsaf-hook.mjs";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
-import { installMcpConfig } from "./mcp-server.mjs";
+import { installMcpConfig, isStableInstallPath } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { safeErr } from "./term-safe.mjs";
 
-export const SETUP_VERSION = "2026.12.2";
+export const SETUP_VERSION = "2026.12.3";
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
@@ -378,6 +378,8 @@ export function runSetup(options = {}) {
           home,
           trackLatest,
           dryRun,
+          dsafBin: options.dsafBin,
+          tmpRoots: options.tmpRoots,
         });
 
   let ciResult = null;
@@ -521,6 +523,18 @@ function runSelfTest() {
     assert.equal(existsSync(join(fakeHome, ".claude/skills/dsaf/SKILL.md")), false);
     assert.equal(existsSync(join(repoDir, ".github/workflows/dsaf-gate.yml")), false);
 
+    // User-scope MCP entry: a stable install is launched by absolute path, never resolved from the opened project.
+    const stableBin = join(scratch, "inst/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    const npxBin = join(scratch, "_npx/abc123/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    for (const b of [stableBin, npxBin]) {
+      mkdirSync(dirname(b), { recursive: true });
+      writeFileSync(b, "");
+    }
+    const noTmp = [join(scratch, "not-the-temp-dir")];
+    assert.equal(isStableInstallPath(stableBin, noTmp), true);
+    assert.equal(isStableInstallPath(npxBin, noTmp), false, "a path under an _npx cache is not a stable install");
+    assert.equal(isStableInstallPath(stableBin), false, "a path under the OS temp dir is not a stable install");
+    assert.equal(isStableInstallPath(join(scratch, "missing/bin/dsaf.mjs"), noTmp), false);
     const applied = runSetup({
       targetDir: repoDir,
       home: fakeHome,
@@ -529,12 +543,43 @@ function runSelfTest() {
       withHook: true,
       withCi: true,
       withAutoUpdate: true,
+      dsafBin: stableBin,
+      tmpRoots: noTmp,
     });
     assert.equal(applied.schema, "dsaf-setup/1");
     assert.equal(applied.version, SETUP_VERSION);
     assert.ok(existsSync(join(fakeHome, ".claude/skills/dsaf/SKILL.md")));
     const mcpCfg = JSON.parse(readFileSync(join(fakeHome, ".claude.json"), "utf8"));
-    assert.deepEqual(mcpCfg.mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${SETUP_VERSION}`, "mcp"] });
+    assert.deepEqual(mcpCfg.mcpServers.dsaf, { command: "node", args: [stableBin, "mcp"] });
+    assert.equal(applied.mcp[0].launch, "path");
+    assert.equal(existsSync(join(fakeHome, ".dsaf/npx")), false);
+    // npx cache / temp run: pinned npx kept, resolved from a directory outside any project; other config keys survive
+    const npxHome = join(scratch, "home-npx");
+    mkdirSync(npxHome, { recursive: true });
+    writeFileSync(join(npxHome, ".claude.json"), JSON.stringify({ keep: 1, mcpServers: { other: { command: "x" } } }));
+    for (const [bin, roots] of [[npxBin, noTmp], [stableBin, undefined]]) {
+      const npxRes = runSetup({ targetDir: repoDir, home: npxHome, agent: "claude", scope: "user", noSkill: true, dsafBin: bin, tmpRoots: roots });
+      const npxCfg = JSON.parse(readFileSync(join(npxHome, ".claude.json"), "utf8"));
+      assert.deepEqual(npxCfg.mcpServers.dsaf, { command: "npx", args: ["--prefix", join(npxHome, ".dsaf", "npx"), "-y", `@cyberskill/dsaf@${SETUP_VERSION}`, "mcp"] });
+      assert.equal(npxCfg.keep, 1);
+      assert.deepEqual(npxCfg.mcpServers.other, { command: "x" });
+      assert.equal(npxRes.mcp[0].launch, "npx-prefix");
+      assert.ok(statSync(join(npxHome, ".dsaf/npx")).isDirectory());
+    }
+    // --track-latest (user scope) and project scope keep their npx forms; a dry run writes nothing
+    runSetup({ targetDir: repoDir, home: npxHome, agent: "claude", scope: "user", noSkill: true, trackLatest: true, dsafBin: stableBin, tmpRoots: noTmp });
+    assert.deepEqual(JSON.parse(readFileSync(join(npxHome, ".claude.json"), "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
+    const projRepo = join(scratch, "mcp-project-scope");
+    mkdirSync(projRepo, { recursive: true });
+    const projRes = runSetup({ targetDir: projRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, dsafBin: stableBin, tmpRoots: noTmp });
+    assert.deepEqual(JSON.parse(readFileSync(join(projRepo, ".mcp.json"), "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${SETUP_VERSION}`, "mcp"] });
+    assert.equal(projRes.mcp[0].launch, undefined);
+    const dryHome = join(scratch, "home-dry");
+    mkdirSync(dryHome, { recursive: true });
+    const dryMcp = runSetup({ targetDir: repoDir, home: dryHome, agent: "claude", scope: "user", noSkill: true, dryRun: true, dsafBin: npxBin, tmpRoots: noTmp });
+    assert.equal(dryMcp.mcp[0].launch, "npx-prefix");
+    assert.equal(existsSync(join(dryHome, ".claude.json")), false);
+    assert.equal(existsSync(join(dryHome, ".dsaf")), false);
     assert.ok(existsSync(join(repoDir, ".claude/settings.json")));
     assert.ok(existsSync(join(repoDir, ".dsaf-guardrails/check-design-discipline.mjs")));
     assert.ok(existsSync(join(repoDir, ".github/workflows/dsaf-gate.yml")));
@@ -908,6 +953,9 @@ if (isEntry) {
       console.log(`DSAF Setup v${res.version}${res.dryRun ? " (DRY RUN)" : ""}`);
       for (const s of res.skills) console.log(`  Skill (${s.agent}/${s.scope}): ${s.path}`);
       for (const m of res.mcp) console.log(`  MCP (${m.agent}/${m.scope}): ${m.path}`);
+      if (res.mcp.some((m) => m.launch === "npx-prefix")) {
+        console.log("  MCP note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run `dsaf setup` to get an entry that starts the installed copy by path.");
+      }
       if (res.ci) {
         const updateNote = (res.ci.updated?.length || 0) > 0
           ? `, ${res.ci.updated.length} ${res.dryRun ? "would be updated" : "updated"}`

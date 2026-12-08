@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest `0.x` release. Older `0.x` releases are not patched; upgrade and, if needed, pin behaviour with `--rule-set` and `--profile strict`.
+Security fixes go into the latest release. Older releases are not patched; upgrade and, if needed, pin behaviour with `--rule-set` and `--profile strict`.
 
 ## Reporting a vulnerability
 

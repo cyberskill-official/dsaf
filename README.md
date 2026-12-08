@@ -1,4 +1,4 @@
-# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v2026.12.2`)
+# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v2026.12.3`)
 
 [![Website](https://img.shields.io/badge/site-cyberskill-official.github.io%2Fdsaf-14243D)](https://cyberskill-official.github.io/dsaf/)
 [![CI](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml/badge.svg)](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml)
@@ -43,7 +43,7 @@ npx @cyberskill/dsaf setup --agent claude
 npx @cyberskill/dsaf setup --agent all --scope user
 ```
 
-Generated MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.2`); `dsaf update` moves the pin. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
+Generated project-scope MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.3`); `dsaf update` moves the pin. The user-scope MCP entry (the default for `dsaf setup`) points at the installed `bin/dsaf.mjs` by absolute path, so the project an agent is opened in cannot choose the code that runs. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
 
 ### 3. Preview Before/After Fixes or Enforce on GitHub PRs
 
@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.2
+      - uses: cyberskill-official/dsaf@v2026.12.3
         with:
           target: .
           fail-on-floor: "true"
@@ -83,7 +83,7 @@ The action also comments on the pull request (`comment-pr`, on by default). All 
 
 - **Update check.** Interactive commands look up the latest npm version at most once per 24 hours (cached in `~/.dsaf/update-check.json`) and print a notice when a newer one exists. The lookup never blocks or fails a run. It is skipped when `CI` is set, with `--json` / `--sarif`, in `dsaf mcp` and `dsaf hook`, and when `DSAF_NO_UPDATE_CHECK=1` or `DSAF_OFFLINE=1` is set. `dsaf doctor` reports an outdated CLI.
 - **`dsaf update`.** Refreshes installed skills, `.dsaf/personas.json`, `.dsaf-guardrails/`, version-pinned workflows, and pinned MCP and hook configs. It keeps `.dsaf/personas.custom.json` and floating `@v2026` pins as they are. In CI, `dsaf update --check --fail-if-outdated` fails when the repository is behind.
-- **Weekly update pull request.** `dsaf setup --with-ci --with-auto-update` writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.2` pin instead.
+- **Weekly update pull request.** `dsaf setup --with-ci --with-auto-update` writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.3` pin instead.
 
 ---
 
@@ -132,7 +132,7 @@ Attribute values that only exist at runtime (`aria-label={props.label}`) are not
 | Flag | Commands | What it does |
 |---|---|---|
 | `--fail-on <floor\|reflex\|finish\|none>` | `check`, `audit`, `hook check`, `tokens`, `runtime` | The one gate rule: exit 1 when a finding at that tier or a more severe one is active (default `floor`; `tokens` defaults to `none`). |
-| `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `runtime`, `baseline write`, `baseline prune` | Which findings may fail the gate, see [gate profiles](#gate-profiles-019). A baseline records the profile and rule set it was written under. |
+| `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `runtime`, `baseline write`, `baseline prune` | Which findings may fail the gate, see [gate profiles](#gate-profiles). A baseline records the profile and rule set it was written under. |
 | `--config <file>` | `check`, `audit`, `hook check` | Use this `dsaf.config.json` instead of searching for one. |
 | `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Exit 1 when no file was analysed or a file was skipped. |
 | `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run the per-file phases (static rules and token drift) in worker threads (default 1; `auto` is the number of cores minus one). Same output as the sequential run. Each worker heap is capped at 1536 MB; if a worker runs out, that phase is redone sequentially. |
@@ -146,6 +146,8 @@ Attribute values that only exist at runtime (`aria-label={props.label}`) are not
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | SARIF result cap (default 5000, `0` = no cap) with a truncation notice. |
 | `--actions <file.json>` | `runtime` | Audit named page states reached by declared steps (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`; no scripts); findings carry `action:<name>`. A state that cannot be reached is advice by default; `--fail-on-unreachable-action` makes it fail the page. |
 | `--concurrency <n>` | `runtime` | Audit up to `n` pages at the same time (default 1; always 1 with `--cdp` or `--lighthouse`). |
+| `--no-sandbox` (or `DSAF_NO_SANDBOX=1`) | `runtime`, `inspect` | Start Chromium without its OS sandbox. Needed in containers and CI jobs that run as root; the launch error says so. |
+| `--same-origin-only` | `runtime`, `inspect` | Also block navigation away from the origin the page landed on. Navigation to `file:`, `data:` and other non-web schemes is always blocked, and popups are closed. |
 | `--shard <i/n>` | `runtime` | With `--storybook`: audit part `i` of `n` of the stories. The split is by sorted story id, so the shards are disjoint and together cover the list. The list is the first `--max-stories` stories (default 8), so raise `--max-stories` to cover a whole Storybook. |
 | `--json` | `guardrails` | Print `dsaf-guardrails/1` JSON with the paths of the generated files. |
 

@@ -22,11 +22,11 @@ inputs:
     required: false
     default: "dsaf.sarif"
   profile:
-    description: "Gate profile (needs dsaf >= 0.19): wcag22-aa (default), wcag21-aa, design-system or strict (the 0.18 gate). Empty keeps the CLI default."
+    description: "Gate profile: wcag22-aa (default), wcag21-aa, design-system or strict (every Floor rule plus axe best-practice rules). Empty keeps the CLI default."
     required: false
     default: ""
   rule-set:
-    description: "Pin the gate to the rules of a dsaf version, e.g. 0.18 (needs dsaf >= 0.19). Newer rules are reported but never fail the build."
+    description: "Pin the gate to the rules of a dsaf version, e.g. 2026.12. Newer rules are reported but never fail the build."
     required: false
     default: ""
   extra-reports:

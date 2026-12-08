@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
+ * DSAF v2026.12.3 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
  * Inspects and safely updates any repository using DSAF:
  * - Installed CLI vs npm `latest`
  * - Installed agent skills (Claude, Cursor, Codex, Antigravity, `.agents`)
@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
@@ -27,7 +27,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
 
-export const UPDATE_VERSION = "2026.12.2";
+export const UPDATE_VERSION = "2026.12.3";
 
 function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
@@ -378,7 +378,29 @@ function collectWorkflowTargets(absTarget) {
   return items;
 }
 
-function collectMcpTargets({ absTarget, scope, allAgents, home }) {
+// Path-based entry written by `dsaf setup` for user scope: `node <absolute .../bin/dsaf.mjs> mcp`. It follows the install
+// it points at, so `update` never rewrites it; it only reports whether that install is there and how old it is.
+function classifyPathMcpEntry(dsafCfg) {
+  const binPath = dsafCfg.args.find((a) => typeof a === "string" && isAbsolute(a) && /[\\/]bin[\\/]dsaf\.mjs$/.test(a));
+  if (!binPath) return null;
+  const setupFix = "re-run `dsaf setup`";
+  let pkg = null;
+  try {
+    if (statSync(binPath).isFile()) pkg = JSON.parse(readFileSync(join(dirname(dirname(binPath)), "package.json"), "utf8"));
+  } catch {}
+  if (pkg?.name !== "@cyberskill/dsaf" || typeof pkg.version !== "string") {
+    return { binPath, installedVersion: null, status: "broken", fix: setupFix };
+  }
+  const outdated = isOlderSemver(pkg.version, UPDATE_VERSION);
+  return {
+    binPath,
+    installedVersion: pkg.version,
+    status: outdated ? "outdated" : "up_to_date",
+    fix: outdated ? `upgrade the install at that path (for a global install: npm i -g @cyberskill/dsaf@${UPDATE_VERSION}), or ${setupFix}` : null,
+  };
+}
+
+export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
   const items = [];
   const seenPaths = new Set();
   const scopesToScan = (
@@ -419,6 +441,19 @@ function collectMcpTargets({ absTarget, scope, allAgents, home }) {
       }
       const dsafCfg = parsed?.mcpServers?.dsaf;
       if (!dsafCfg || !Array.isArray(dsafCfg.args)) continue;
+      const pathEntry = classifyPathMcpEntry(dsafCfg);
+      if (pathEntry) {
+        items.push({
+          agent: entry.agent,
+          scope: entry.scope,
+          path: entry.path,
+          displayPath,
+          packageSpec: pathEntry.installedVersion ? `@cyberskill/dsaf@${pathEntry.installedVersion}` : "",
+          launch: "path",
+          ...pathEntry,
+        });
+        continue;
+      }
       const spec = dsafCfg.args.find((a) => typeof a === "string" && a.startsWith("@cyberskill/dsaf")) || "";
       const m = spec.match(/^@cyberskill\/dsaf@(v?\d+\.\d+\.\d+.*)$/i);
       const outdated = Boolean(m && isOlderSemver(m[1], UPDATE_VERSION));
@@ -646,7 +681,7 @@ function planAndValidateApply({ absTarget, home, before }) {
     }
   }
   for (const mcp of before.mcpConfigs) {
-    if (mcp.status !== "outdated") continue;
+    if (mcp.status !== "outdated" || mcp.launch === "path") continue;
     assertWritableTargetType(mcp.path, false, mcp.displayPath, mcp.scope === "project" ? absTarget : null);
     installMcpConfig({
       agent: mcp.agent,
@@ -799,16 +834,19 @@ export async function runUpdate(targetDir = ".", opts = {}) {
 
     // 5. Move outdated pinned MCP configs to this exact version (F5: configs stay pinned; `@latest` / dist-tag specs are left alone)
     for (const mcp of before.mcpConfigs) {
-      if (mcp.status !== "outdated") continue;
-      installMcpConfig({
+      if (mcp.status !== "outdated" || mcp.launch === "path") continue;
+      // User scope gets the same launch form `dsaf setup` writes (path-based, or npx resolved outside the project).
+      const [moved] = installMcpConfig({
         agent: mcp.agent,
         scope: mcp.scope,
         cwd: absTarget,
         home,
         packageTag: UPDATE_VERSION,
         dryRun,
+        dsafBin: opts.dsafBin,
+        tmpRoots: opts.tmpRoots,
       });
-      updated.push(`mcp:${mcp.agent}:${mcp.scope} (${mcp.packageSpec} -> @cyberskill/dsaf@${UPDATE_VERSION})`);
+      updated.push(`mcp:${mcp.agent}:${mcp.scope} (${mcp.packageSpec} -> ${moved?.launch === "path" ? `node ${moved.binPath}` : `@cyberskill/dsaf@${UPDATE_VERSION}`})`);
     }
 
     // 6. Move outdated pinned agent-hook commands to this exact version
@@ -862,7 +900,10 @@ function renderUpdateText(res) {
     lines.push(`Workflows: ${res.workflows.map((w) => `${w.file} [${w.status}]`).join(", ")}`);
   }
   if (res.mcpConfigs.length > 0) {
-    lines.push(`MCP Configs: ${res.mcpConfigs.map((m) => `${m.displayPath} (${m.packageSpec}:${m.status})`).join(", ")}`);
+    lines.push(`MCP Configs: ${res.mcpConfigs.map((m) => `${m.displayPath} (${m.launch === "path" ? `node ${m.binPath} ` : ""}${m.packageSpec}:${m.status})`).join(", ")}`);
+    for (const m of res.mcpConfigs) {
+      if (m.launch === "path" && m.fix) lines.push(`MCP entry ${m.displayPath} is ${m.status === "broken" ? "broken (no dsaf install at that path)" : "outdated"}: ${m.fix}`);
+    }
   }
   if (res.hooks?.length > 0) {
     lines.push(`Hook Configs: ${res.hooks.map((h) => `${h.file} (${h.pins.join(",")}:${h.status})`).join(", ")}`);
@@ -962,6 +1003,51 @@ async function runSelfTest() {
       fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ version: UPDATE_VERSION }) }),
     });
     assert.equal(afterReinspect.outdatedCount, 0, "All updated project items must now report up-to-date");
+
+    // Path-based user-scope MCP entry (`node <abs>/bin/dsaf.mjs mcp`): recognised as current / outdated / broken, never rewritten
+    const peHome = join(scratch, "pe-home");
+    const peRepo = join(scratch, "pe-repo");
+    mkdirSync(peHome, { recursive: true });
+    mkdirSync(peRepo, { recursive: true });
+    const peInstall = (name, version) => {
+      const pkgDir = join(scratch, name, "node_modules/@cyberskill/dsaf");
+      mkdirSync(join(pkgDir, "bin"), { recursive: true });
+      writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@cyberskill/dsaf", version }));
+      writeFileSync(join(pkgDir, "bin/dsaf.mjs"), "");
+      return join(pkgDir, "bin", "dsaf.mjs");
+    };
+    const peCur = peInstall("pe-cur", UPDATE_VERSION);
+    const peOpts = { home: peHome, scope: "user", offline: true, cachePath: selfTestCache };
+    const peCfgPath = join(peHome, ".claude.json");
+    for (const [bin, status] of [
+      [peCur, "up_to_date"],
+      [peInstall("pe-old", "0.9.1"), "outdated"],
+      [join(scratch, "pe-gone/bin/dsaf.mjs"), "broken"],
+    ]) {
+      const peRaw = JSON.stringify({ mcpServers: { dsaf: { command: "node", args: [bin, "mcp"] } } });
+      writeFileSync(peCfgPath, peRaw);
+      const peChk = await inspectProjectUpdates(peRepo, peOpts);
+      assert.equal(peChk.mcpConfigs.length, 1);
+      assert.equal(peChk.mcpConfigs[0].launch, "path");
+      assert.equal(peChk.mcpConfigs[0].status, status, `path-based MCP entry ${bin}`);
+      assert.equal(peChk.outdatedCount, status === "outdated" ? 1 : 0);
+      const peDone = await runUpdate(peRepo, peOpts);
+      assert.equal(readFileSync(peCfgPath, "utf8"), peRaw, "update must not rewrite a path-based MCP entry");
+      assert.equal(peDone.mcpConfigs[0].status, status);
+      if (status !== "up_to_date") assert.match(renderUpdateText(peDone), /re-run `dsaf setup`/);
+    }
+    // An outdated pinned npx entry at user scope moves to the form `dsaf setup` writes: by path from a stable install, npx --prefix otherwise
+    const peNoTmp = [join(scratch, "not-the-temp-dir")];
+    for (const [bin, entry] of [
+      [peCur, { command: "node", args: [peCur, "mcp"] }],
+      [peInstall("_npx/abc", UPDATE_VERSION), { command: "npx", args: ["--prefix", join(peHome, ".dsaf", "npx"), "-y", `@cyberskill/dsaf@${UPDATE_VERSION}`, "mcp"] }],
+    ]) {
+      writeFileSync(peCfgPath, JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }));
+      const peMoved = await runUpdate(peRepo, { ...peOpts, dsafBin: bin, tmpRoots: peNoTmp });
+      assert.deepEqual(JSON.parse(readFileSync(peCfgPath, "utf8")).mcpServers.dsaf, entry);
+      assert.equal(peMoved.mcpConfigs[0].status, "up_to_date");
+      assert.equal(peMoved.outdatedCount, 0);
+    }
 
     // 5. Corrupt .dsaf/personas.json rejects strictly, prerelease & custom refs, depth/maxCap & surfaceMode preservation
     const r2Repo = join(scratch, "r2-repo");

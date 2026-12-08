@@ -1,6 +1,6 @@
-# Sample Mode C Conformance & Drift Report (`v2026.12.2`)
+# Sample Mode C Conformance & Drift Report (`v2026.12.3`)
 
-Reproducible walkthrough against the synthetic fixture `fixtures/synthetic/mode-c-app` demonstrating **Step 0 Fast Recon**, single-source agent manifests (`dsaf manifest --json`, `dsaf ds-manifest`, `dsaf rules --for`), deterministic token drift & component adoption scanning (`audit-tokens.mjs` + `audit-adoption.mjs`), **2/3/4-vertex triangulation status reporting** (`Defined <-> Designed <-> Shipped <-> DESIGN.md`), weighted scorecard calculation (`dsaf-scores/2`), live `v2026.12.2` runtime probe & craft verification options, lossless `--format dense` agent compression, churn-proof finding baselines (`dsaf baseline write` / `--finding-baseline`), SHA-256 waiver receipts (`doctor --refresh-receipts`), PR visual-impact classification (`dsaf classify-diff` / `dsaf check --changed`), and executable `+SG` CI guardrails / standalone DS plugins (`dsaf guardrails --plugin`).
+Reproducible walkthrough against the synthetic fixture `fixtures/synthetic/mode-c-app` demonstrating **Step 0 Fast Recon**, single-source agent manifests (`dsaf manifest --json`, `dsaf ds-manifest`, `dsaf rules --for`), deterministic token drift & component adoption scanning (`audit-tokens.mjs` + `audit-adoption.mjs`), **2/3/4-vertex triangulation status reporting** (`Defined <-> Designed <-> Shipped <-> DESIGN.md`), weighted scorecard calculation (`dsaf-scores/2`), live `v2026.12.3` runtime probe & craft verification options, lossless `--format dense` agent compression, churn-proof finding baselines (`dsaf baseline write` / `--finding-baseline`), SHA-256 waiver receipts (`doctor --refresh-receipts`), PR visual-impact classification (`dsaf classify-diff` / `dsaf check --changed`), and executable `+SG` CI guardrails / standalone DS plugins (`dsaf guardrails --plugin`).
 
 ---
 
@@ -75,7 +75,7 @@ Every approved fix path renders inside DSAF's single-file comparison shell (`Bef
 
 ![Canonical Comparison Shell — Before, Track A Pragmatic & Track B North-Star](../docs/assets/preview-shell-showcase.png)
 
-When verifying live multi-route applications alongside `DESIGN.md` in `v2026.12.2`, pair static drift & adoption scans with machine manifests, concern-routed rules, lossless `--format dense` compression (via CLI or lazy 16-tool MCP), runtime browser probes, expanded CWV telemetry, and smart PR/baseline gating:
+When verifying live multi-route applications alongside `DESIGN.md` in `v2026.12.3`, pair static drift & adoption scans with machine manifests, concern-routed rules, lossless `--format dense` compression (via CLI or lazy 16-tool MCP), runtime browser probes, expanded CWV telemetry, and smart PR/baseline gating:
 
 ```bash
 node bin/dsaf.mjs manifest --json

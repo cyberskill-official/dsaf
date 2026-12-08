@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
+ * DSAF v2026.12.3 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
  * 3-Tier Gate / Inline Waiver Engine (`Floor` / `Reflex` / `Finish`).
  * Zero external dependencies.
  */
@@ -20,7 +20,7 @@ import { escCtl } from "./term-safe.mjs";
 /** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
 const escLogLine = (line) => String(line).split("\t").map(escCtl).join("\t");
 
-export const CI_REPORT_VERSION = "2026.12.2";
+export const CI_REPORT_VERSION = "2026.12.3";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function isCtrlParenAt(
   src,
@@ -1212,10 +1212,10 @@ export function computeCiVerdict({
  *  - "wcag22-aa" (CLI default): WCAG 2.2 Level A/AA failures + meta rules (tool integrity: waivers, regressions).
  *  - "wcag21-aa": the same without the success criteria that are new in WCAG 2.2.
  *  - "design-system": wcag22-aa + design-system and engineering rules.
- *  - "strict": the 0.18 gate — every catalog Floor rule, and axe best-practice rules.
+ *  - "strict": every Floor rule plus axe best-practice rules.
  */
 export const GATE_PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
-// Self-tests pin the 0.18 gate ("strict") for themselves and the CLIs they spawn; DSAF_PROFILE sets an org-wide default.
+// Self-tests pin "strict" (every Floor rule plus axe best-practice rules) for themselves and the CLIs they spawn; DSAF_PROFILE sets an org-wide default.
 if (process.argv.includes("--self-test") && !process.env.DSAF_PROFILE) process.env.DSAF_PROFILE = "strict";
 // Same for the result-cache key (dsaf-hook.mjs cacheSecret): a self-test must not create the per-user key file in the home directory.
 if (process.argv.includes("--self-test") && !process.env.DSAF_CACHE_KEY) process.env.DSAF_CACHE_KEY = "self-test-cache-key";
@@ -1245,18 +1245,27 @@ export function ruleGatesInProfile(ruleId, profile, finding = null) {
   return profile === "design-system" && (rule.basis === "design-system" || rule.basis === "engineering");
 }
 
-/** D3: `--rule-set 0.18` -> [0, 18]; rules introduced after that minor version do not gate. */
+/**
+ * D3: `--rule-set 2026.12` -> [2026, 12], `--rule-set 2026.12.1` -> [2026, 12, 1]; rules introduced after that version
+ * do not gate. A two-part pin covers every release of that month.
+ */
 export function parseRuleSet(value) {
   if (value === undefined || value === null || value === "") return null;
-  const m = /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(String(value).trim());
-  if (!m) throw new Error(`Invalid --rule-set '${value}'. Expected a version such as 0.18.`);
-  return [Number(m[1]), Number(m[2])];
+  const m = /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(String(value).trim());
+  if (!m) throw new Error(`Invalid --rule-set '${value}'. Expected a version such as 2026.12.`);
+  return m.slice(1).filter((p) => p !== undefined).map(Number);
 }
 
 function ruleIsNewerThan(ruleId, ruleSet) {
   const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId].since : null;
-  const m = since ? /^(\d+)\.(\d+)/.exec(since) : null;
-  return Boolean(m) && (Number(m[1]) > ruleSet[0] || (Number(m[1]) === ruleSet[0] && Number(m[2]) > ruleSet[1]));
+  const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
+  if (!m) return false;
+  // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.3).
+  for (let i = 0; i < ruleSet.length; i++) {
+    const d = Number(m[i + 1] ?? 0) - ruleSet[i];
+    if (d !== 0) return d > 0;
+  }
+  return false;
 }
 
 /**
@@ -1274,7 +1283,7 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
     );
   }
   if (profile === "strict") {
-    // 0.18 behaviour: axe best-practice rules block the gate too.
+    // strict: axe best-practice rules block the gate too.
     return findings.map((f) =>
       f && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
     );
@@ -20641,7 +20650,7 @@ function runSelfTest() {
 
     // Wave 1 RULE_CATALOG parity & tier enforcement checks
     {
-      assert.equal(CI_REPORT_VERSION, "2026.12.2");
+      assert.equal(CI_REPORT_VERSION, "2026.12.3");
       // Rule metadata (rule-metadata.mjs): every catalog rule is classified; wcag-failure rules map to an A/AA criterion.
       for (const id of Object.keys(RULE_METADATA)) {
         assert.ok(Object.prototype.hasOwnProperty.call(RULE_CATALOG, id), `RULE_METADATA key ${id} is not in RULE_CATALOG`);
@@ -20965,11 +20974,30 @@ function runSelfTest() {
         assert.equal(tiers("design-system"), "ffffrf");
         assert.equal(applyGateProfile(pf, "wcag22-aa")[1].demotedBy, "profile:wcag22-aa");
         assert.throws(() => assertGateProfile("nope"));
-        assert.deepEqual(parseRuleSet("0.18"), [0, 18]);
+        assert.deepEqual(parseRuleSet("2026.12"), [2026, 12]);
+        assert.deepEqual(parseRuleSet("2026.12.1"), [2026, 12, 1]);
         assert.throws(() => parseRuleSet("latest"));
-        const pinned = applyGateProfile(pf, "strict", { ruleSet: [0, 18] });
-        assert.equal(pinned[3].tier, "finish", "a rule introduced in 0.19 must not gate under --rule-set 0.18");
-        assert.equal(pinned[0].tier, "floor");
+        assert.throws(() => parseRuleSet("2026"));
+        // Every rule is "since 2026.12.1" (the first release): a pin before it demotes every catalogued rule, a pin on it none.
+        const pinTiers = (pin) => applyGateProfile(pf, "strict", { ruleSet: parseRuleSet(pin) }).map((f) => f.tier);
+        assert.deepEqual(pinTiers("2026.11"), ["finish", "finish", "finish", "finish", "floor", "floor"], "a pin before the first release demotes every catalogued rule; axe and unknown ids are untouched");
+        assert.equal(applyGateProfile(pf, "strict", { ruleSet: parseRuleSet("2026.11") })[0].demotedBy, "rule-set:2026.11");
+        assert.deepEqual(pinTiers("2025.12.9"), pinTiers("2026.11"), "the year is compared before the month");
+        for (const pin of ["2026.12", "2026.12.1", "2027.1"]) assert.deepEqual(pinTiers(pin), pf.map(() => "floor"), `--rule-set ${pin} includes every rule of the first release`);
+        // One rule newer than the pin, built explicitly: give a catalogued rule a later `since` for these assertions only.
+        const sinceBefore = RULE_CATALOG["dsaf/runtime-target-size"].since;
+        try {
+          // Far-future numbers: scripts/bump-version.mjs rewrites the current version string wherever it appears.
+          RULE_CATALOG["dsaf/runtime-target-size"].since = "2031.5.3";
+          for (const pin of ["2031.5.1", "2031.5.2", "2031.4", "2030.12"]) assert.equal(pinTiers(pin)[3], "finish", `a rule introduced in 2031.5.3 must not gate under --rule-set ${pin}`);
+          for (const pin of ["2031.5", "2031.5.3", "2031.5.10", "2031.6"]) assert.equal(pinTiers(pin)[3], "floor", `a rule introduced in 2031.5.3 gates under --rule-set ${pin}`);
+          assert.equal(pinTiers("2031.5.1")[0], "floor", "older rules keep gating under the pin");
+          RULE_CATALOG["dsaf/runtime-target-size"].since = "2027.1.1";
+          assert.equal(pinTiers("2026.12")[3], "finish", "a two-part pin does not include a later month");
+          assert.equal(pinTiers("2027.1")[3], "floor");
+        } finally {
+          RULE_CATALOG["dsaf/runtime-target-size"].since = sinceBefore;
+        }
         for (const [id, r] of Object.entries(RULE_CATALOG)) {
           if (r.tier === "floor" && ruleGatesInProfile(id, "wcag22-aa") && r.basis !== "meta") {
             assert.ok(r.standards.some((s) => s.level === "A" || s.level === "AA"), `${id} gates wcag22-aa without an A/AA criterion`);

@@ -1,4 +1,4 @@
-# DSAF Vibe Evals (`v2026.12.2`)
+# DSAF Vibe Evals (`v2026.12.3`)
 
 Repo-only deterministic benchmark harness for paired **Baseline** vs **DSAF-Hardened** UI and Design System evaluations across all four Surface Modes (`Persuade`, `Operate`, `Read`, `Experience`), Light/Dark theming, RTL/IME input safety, and Agentic AI states (`thinking`, `streaming`, `waiting-for-approval`, `stop`).
 
@@ -85,7 +85,7 @@ When `craft-snapshot.json` is omitted, [`evaluate.mjs`](./evaluate.mjs) derives 
 
 [`evaluate.mjs`](./evaluate.mjs) exports:
 
-- `VIBE_EVALS_VERSION` (`"2026.12.2"`)
+- `VIBE_EVALS_VERSION` (`"2026.12.3"`)
 - `VIBE_EVALS_SCHEMA` (`"dsaf-vibe-evals/1"`)
 - `evaluateVibePair(pair, opts)` — evaluates one `{ id, surfaceMode, rtl, baseline, hardened }` pair and returns per-engine findings plus improvement deltas
 - `runVibeEvals(opts)` — runs the full built-in corpus or `{ suiteDir }` and returns the aggregated `dsaf-vibe-evals/1` report

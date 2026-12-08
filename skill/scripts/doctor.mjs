@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
+ * DSAF v2026.12.3 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
  * Zero external dependencies. Checks:
  * 1. CLI & generated guardrail version parity
  * 2. Token files & DESIGN/AGENTS doc mtime freshness
@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -26,11 +26,11 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { stripYamlComments } from "./update.mjs";
+import { collectMcpTargets, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const DOCTOR_VERSION = "2026.12.2";
+export const DOCTOR_VERSION = "2026.12.3";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -806,6 +806,27 @@ export function runDoctor(targetDir = ".", options = {}) {
         }
   );
 
+  // 3b. User-scope MCP entry that starts dsaf by path (`node <abs>/bin/dsaf.mjs mcp`, written by `dsaf setup`):
+  // reported only when such an entry exists; is the install it points at still there, and how old is it?
+  let pathMcp = [];
+  try {
+    if (options.home) pathMcp = collectMcpTargets({ absTarget: root, scope: "user", home: options.home }).filter((m) => m.launch === "path");
+  } catch {}
+  if (pathMcp.length > 0) {
+    const badMcp = pathMcp.filter((m) => m.status !== "up_to_date");
+    checks.push({
+      id: "mcp_entry",
+      status: badMcp.length > 0 ? "WARN" : "OK",
+      detail:
+        badMcp.length > 0
+          ? `MCP entry ${badMcp
+              .map((m) => `${m.displayPath} is ${m.status === "broken" ? `broken (no dsaf install at ${m.binPath})` : `outdated (starts v${m.installedVersion} at ${m.binPath})`}`)
+              .join("; ")}.`
+          : `MCP entry starts the installed dsaf by path in ${pathMcp.map((m) => m.displayPath).join(", ")}.`,
+      fix: badMcp.length === 0 ? null : badMcp.some((m) => m.status === "broken") ? "dsaf setup" : badMcp[0].fix,
+    });
+  }
+
   // 4. CI regression workflow presence (read directly so large repos do not hit walkRepo file cap)
   const wfDir = join(root, ".github", "workflows");
   let wfFiles = [];
@@ -1306,6 +1327,11 @@ export function integrityFindings(targetDir, options = {}) {
 function runSelfTest() {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-doctor-test-"));
   try {
+    // The CLI reads user-scope MCP configs from the home directory: spawned runs get an empty fake home, never the real one.
+    const selfTestHome = join(scratch, "self-test-home");
+    mkdirSync(selfTestHome, { recursive: true });
+    process.env.HOME = selfTestHome;
+    process.env.USERPROFILE = selfTestHome;
     // 1. Healthy project with matching guardrails, hook, CI, clean CSS
     const good = join(scratch, "healthy");
     mkdirSync(join(good, ".dsaf-guardrails"), { recursive: true });
@@ -1995,7 +2021,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmFailRepo, "DESIGN.md"),
         `---
-version: "2026.12.2"
+version: "2026.12.3"
 name: "Bad Contrast"
 colors:
   canvas: "#ffffff"
@@ -2027,7 +2053,7 @@ colors:
       writeFileSync(
         join(dmGoodRepo, "DESIGN.md"),
         `---
-version: "2026.12.2"
+version: "2026.12.3"
 name: "Good Contrast"
 colors:
   canvas: "#ffffff"
@@ -2293,6 +2319,36 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.equal(existsSync(pwMarker), false, "doctor must not execute playwright from the audited repository");
     }
 
+    // mcp_entry: a path-based user-scope MCP entry is current / outdated / broken; no check when there is none (npx form included)
+    const meRepo = join(scratch, "mcp-entry-repo");
+    const meHome = join(scratch, "mcp-entry-home");
+    mkdirSync(meRepo, { recursive: true });
+    mkdirSync(meHome, { recursive: true });
+    const meInstall = (name, version) => {
+      const pkgDir = join(scratch, name, "node_modules/@cyberskill/dsaf");
+      mkdirSync(join(pkgDir, "bin"), { recursive: true });
+      writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@cyberskill/dsaf", version }));
+      writeFileSync(join(pkgDir, "bin/dsaf.mjs"), "");
+      return join(pkgDir, "bin", "dsaf.mjs");
+    };
+    const meCheck = (entry) => {
+      writeFileSync(join(meHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: entry } }));
+      return runDoctor(meRepo, { home: meHome, offline: true, cachePath: join(scratch, "no-cache.json") }).checks.find((c) => c.id === "mcp_entry");
+    };
+    assert.equal(meCheck({ command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] }), undefined);
+    assert.equal(runDoctor(meRepo, { offline: true, cachePath: join(scratch, "no-cache.json") }).checks.some((c) => c.id === "mcp_entry"), false);
+    const meOk = meCheck({ command: "node", args: [meInstall("me-cur", DOCTOR_VERSION), "mcp"] });
+    assert.equal(meOk.status, "OK");
+    assert.equal(meOk.fix, null);
+    const meOld = meCheck({ command: "node", args: [meInstall("me-old", "0.9.1"), "mcp"] });
+    assert.equal(meOld.status, "WARN");
+    assert.match(meOld.detail, /outdated \(starts v0\.9\.1 /);
+    assert.match(meOld.fix, /npm i -g @cyberskill\/dsaf@/);
+    const meGone = meCheck({ command: "node", args: [join(scratch, "me-gone/bin/dsaf.mjs"), "mcp"] });
+    assert.equal(meGone.status, "WARN");
+    assert.match(meGone.detail, /broken \(no dsaf install at /);
+    assert.equal(meGone.fix, "dsaf setup");
+
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
     return 0;
   } finally {
@@ -2380,6 +2436,13 @@ async function main() {
     dsCss: values["ds-css"],
     offline: noUpdateCheck,
     updateStatus,
+    home: (() => {
+      try {
+        return homedir(); // throws on Windows when USERPROFILE is empty
+      } catch {
+        return "";
+      }
+    })(),
   });
   const jsonStr = JSON.stringify(report, null, 2) + "\n";
   if (values.out) {

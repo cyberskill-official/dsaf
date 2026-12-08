@@ -12,10 +12,10 @@
       }
     } catch (e) {}
   </script>
-  <title>DSAF v2026.12.2 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
+  <title>DSAF v2026.12.3 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
   <meta name="description" content="One command to audit contrast, 26 static HTML/JSX a11y rules, runtime table headers, Machado 2009 protan/deutan/tritan CVD, Forensic Browser 2.0, 20 behavioral WAI-ARIA APG patterns, 400% reflow, Mode S enterprise engineering (RSC barrels, registry.json, transitive peer graph, gzip budget), Shadow ::part() linting, 5-way &amp; bilingual parity, llms.txt &amp; llms-full.txt, motion tokens, multi-platform DTCG token export (CSS, Tailwind v4, Swift, Android XML), live DOM inspection + --patch preview, DESIGN.md export/diff/linter, and design tokens — locally, via 16-tool lazy MCP, or in GitHub CI (124 rules)." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="DSAF v2026.12.2 — UI, Accessibility &amp; Design Token Audit CLI" />
+  <meta property="og:title" content="DSAF v2026.12.3 — UI, Accessibility &amp; Design Token Audit CLI" />
   <meta property="og:description" content="Run npx @cyberskill/dsaf check to inspect accessibility, dark mode, layout bugs, and design system drift in seconds." />
   <meta property="og:image" content="https://cyberskill-official.github.io/dsaf/assets/og-card.png" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -28,14 +28,14 @@
 
   <header class="site-header">
     <div class="container nav-bar">
-      <a class="brand-link" href="#top" aria-label="DSAF v2026.12.2 — Home">
+      <a class="brand-link" href="#top" aria-label="DSAF v2026.12.3 — Home">
         <span class="logo-badge" aria-hidden="true">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="4"></rect>
             <path d="M8 8h5a4 4 0 0 1 0 8H8z"></path>
           </svg>
         </span>
-        <span class="brand-title">DSAF v2026.12.2</span>
+        <span class="brand-title">DSAF v2026.12.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
@@ -194,7 +194,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.2
+      - uses: cyberskill-official/dsaf@v2026.12.3
         with:
           target: .
           fail-on-floor: "true"
@@ -266,7 +266,7 @@ npx @cyberskill/dsaf update .</code></pre>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
-                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.2</span></th>
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.3</span></th>
                 <td role="cell" data-label="Highlights">Security fixes from the first whole-codebase review, on top of the first release: policy, scale and proof: waivers with an owner and an expiry, one <code>--fail-on</code> gate rule across commands, gate profiles, JUnit, GitLab Code Quality and SARIF reports, JSON Schemas for every versioned output, a programmatic API with TypeScript types, runtime action states, and scanners that fail the same way on deeply nested code (141 rules).</td>
                 <td role="cell" data-label="Status"><span class="pass-chip">Pre-release (next)</span></td>
               </tr>
@@ -281,7 +281,7 @@ npx @cyberskill/dsaf update .</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-row">
-      <div><strong>DSAF v2026.12.2</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
+      <div><strong>DSAF v2026.12.3</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
       <div class="footer-links">
         <a href="https://github.com/cyberskill-official/dsaf">GitHub</a>
         <a href="https://www.npmjs.com/package/@cyberskill/dsaf">npm</a>

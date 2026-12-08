@@ -38,6 +38,8 @@ All 12 are required, the three Windows jobs included; none is allowed to fail.
 
 It runs on a push of a tag matching `v*.*.*`, or by hand (`workflow_dispatch`).
 
+The `publish` job runs in the GitHub environment `npm-release`. With required reviewers on that environment (Settings → Environments), a tag push waits for approval before anything is published; the npm trusted publisher should name the same environment.
+
 1. **`ci` job.** Runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
 2. **`publish` job.**
    1. Runs `npm test`.
@@ -46,7 +48,8 @@ It runs on a push of a tag matching `v*.*.*`, or by hand (`workflow_dispatch`).
    4. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `next` for a pre-release; `maintenance-v<major>` for a stable version older than an existing stable tag; otherwise `latest`.
    5. Decides whether the floating tag may move: only for a tag push of a stable version that is not older than another stable tag of the same major.
    6. Checks that npm is 11.5.1 or later (needed for trusted publishing).
-   7. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored.
+   7. Checks that the commit is on `main`. A maintenance line needs its branch added to this check first.
+   8. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored.
 3. **`update-floating-tag` job.** When step 5 allowed it, force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
 
 A manual `npm publish` from a laptop does not read `publishConfig.tag` (npm 12 dry run reports `latest`), so pass the channel yourself: `npm publish --tag next`.
@@ -57,17 +60,17 @@ The workflow does not create a GitHub Release, does not wait for a soak period, 
 
 ### 1. Pre-release on `next`
 
-1. Set the version (for example `2026.12.2`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
+1. Set the version (for example `2026.12.3`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
 3. Commit, then tag and push:
    ```bash
-   git tag v2026.12.2
-   git push origin v2026.12.2
+   git tag v2026.12.3
+   git push origin v2026.12.3
    ```
 4. The workflow publishes to `next`. `latest` and `v2026` do not move.
 5. Create the GitHub Release, marked as a pre-release:
    ```bash
-   gh release create v2026.12.2 --prerelease --title "v2026.12.2" --notes "See RELEASE_NOTES.md"
+   gh release create v2026.12.3 --prerelease --title "v2026.12.3" --notes "See RELEASE_NOTES.md"
    ```
 6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
 
@@ -124,7 +127,7 @@ Users whose generated configs pin an exact version are not affected by a bad rel
 ## Version numbers
 
 Versions are `YYYY.M.N`: year and month of the release, then a counter `N` that only goes up and never restarts
-(`2026.12.2`, `2026.12.3`, `2027.1.4`). The month has no leading zero, because npm rejects one. Change the version
+(`2026.12.3`, `2026.12.4`, `2027.1.5`). The month has no leading zero, because npm rejects one. Change the version
 with `node scripts/bump-version.mjs <version>`.
 
 - There are no `-alpha` / `-rc` suffixes. While `publishConfig.tag` in `package.json` is `next`, every publish goes
@@ -133,7 +136,6 @@ with `node scripts/bump-version.mjs <version>`.
   floating tag move with each release.
 - The floating Action tag is `v<major>`, and the major is the year: `cyberskill-official/dsaf@v2026`. Workflows that track it
   need the new name each January; `dsaf setup --track-latest` writes the current one.
-- Rule metadata still carries `since` values from before the calendar scheme (`0.18.0`, `0.19.0`). They sort below every calendar version, so `--rule-set 2026.12` includes all of them.
 
 ## General-availability checklist (owner)
 

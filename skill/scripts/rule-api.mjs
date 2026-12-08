@@ -65,7 +65,7 @@ export function elementVisitor(host) {
 
 async function runSelfTest() {
   const assert = (await import("node:assert/strict")).default;
-  const meta = { id: "acme/no-foo", tier: "reflex", defaultLevel: "warning", shortDescription: "s", help: "h", basis: "best-practice", standards: [], rationale: "r", fixable: false, maturity: "experimental", since: "0.19.0" };
+  const meta = { id: "acme/no-foo", tier: "reflex", defaultLevel: "warning", shortDescription: "s", help: "h", basis: "best-practice", standards: [], rationale: "r", fixable: false, maturity: "experimental", since: "2026.12.1" };
   assert.throws(() => defineRule({ meta }), /expected \{ meta, create/);
   assert.throws(() => defineRule({ meta: { ...meta, id: "NoNamespace" }, create() {} }), /invalid meta\.id/);
   assert.throws(() => defineRule({ meta: { ...meta, rationale: undefined }, create() {} }), /missing rationale/);

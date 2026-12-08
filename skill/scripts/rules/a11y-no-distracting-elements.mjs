@@ -13,7 +13,7 @@ export default defineRule({
     rationale: "Marquee and blink content moves or flashes with no way to stop it, distracting users with attention or cognitive disabilities.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   create(context) {
     return {

@@ -221,7 +221,7 @@
     },
     "ruleSet": {
       "type": "string",
-      "description": "Optional (0.19+). Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version."
+      "description": "Optional. Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version."
     },
     "files": {
       "type": "object",
