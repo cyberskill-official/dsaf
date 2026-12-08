@@ -45,11 +45,20 @@ function fixtureExample(fixturesDir, slug, kind) {
   return [`${kind === "invalid" ? "Invalid" : "Valid"} (\`tests/rules/${slug}/${kind}/${name}\`):`, "", `${fence}${extname(name).slice(1)}`, ...shown, fence, ""];
 }
 
-/** Prose outside code spans: keep `<img>` in a description from being rendered as an HTML element. */
-const escProse = (val) => String(val ?? "").trim().replace(/&/g, "&amp;").replace(/</g, "&lt;");
+/**
+ * Prose outside code spans: keep `<img>` in a description from being rendered as an HTML element (GitHub drops or
+ * swallows the tag; the VitePress site compiles the page as a Vue template and fails on an unclosed one).
+ * Text inside a `code span` is left as written, where Markdown already shows it literally.
+ */
+const escProse = (val) =>
+  String(val ?? "")
+    .trim()
+    .split(/(`[^`]*`)/)
+    .map((part, i) => (i % 2 ? part : part.replace(/&/g, "&amp;").replace(/</g, "&lt;")))
+    .join("");
 
 function escCell(val) {
-  return String(val ?? "")
+  return escProse(val)
     .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ")
     .trim();

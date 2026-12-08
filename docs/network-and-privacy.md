@@ -28,7 +28,7 @@ Who triggers it:
 
 | Trigger | When |
 |---|---|
-| Update notice after a command (`bin/dsaf.mjs`) | After a run of commands such as `check`, `audit`, `fix`, `setup`, `tokens`, `runtime`. Never for `mcp`, `hook`, `integrity`, `verify`, `version`, `update`, `upgrade`, `doctor`, `help`, `recon`, `manifest`, `ds-manifest`, `rules`; never with `--json`, `--sarif`, `--github`, `--help`, `--self-test`, `--offline`, `--format json\|sarif\|dense`; never when the command exited 2; never when `CI=true`, `DSAF_NO_UPDATE_CHECK=1` or `DSAF_OFFLINE=1`. |
+| Update notice after a command (`bin/dsaf.mjs`) | After a run of commands such as `check`, `audit`, `fix`, `setup`, `tokens`, `runtime`. Never for `mcp`, `hook`, `integrity`, `verify`, `version`, `update`, `upgrade`, `doctor`, `help`, `recon`, `manifest`, `ds-manifest`, `rules`; never with `--json`, `--sarif`, `--github`, `--help`, `--self-test`, `--offline`, `--format json\|sarif\|dense`; never for `figma-diff` unless it is run with another `--format` (its default output is JSON); never when the command exited 2; never when `CI=true`, `DSAF_NO_UPDATE_CHECK=1` or `DSAF_OFFLINE=1`. |
 | `dsaf update`, `dsaf update --check` | Every run whose cache is older than 24 hours, unless `--offline` is passed. `CI=true` and `DSAF_NO_UPDATE_CHECK=1` do not stop it. |
 | `dsaf doctor` and the MCP tool `dsaf_doctor` | Every run whose cache is older than 24 hours, unless `--offline` (tool argument `offline`) is passed, `CI=true`, or `DSAF_NO_UPDATE_CHECK=1`. |
 | The GitHub Action (`action.yml`) | Once per run, for the "update available" notice, unless `DSAF_NO_UPDATE_CHECK=1` is set on the step. |

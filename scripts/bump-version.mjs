@@ -14,10 +14,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
 // History and records of past releases keep the version they were written for.
-const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md"]);
+const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/results.json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache"]);
-// "was re-run on the same cases": the benchmark paragraph names the version that was measured.
-const SKIP_LINE = /What.s New in|compareSemver\(|since: "|was re-run on the same cases/;
+const SKIP_LINE = /What.s New in|compareSemver\(|since: "/;
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|html|css|txt)$/;
 const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
