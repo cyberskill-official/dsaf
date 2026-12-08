@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Zero-Dep AST/Template Component Adoption, Prop Usage & Story Coverage Scanner.
+ * DSAF v2026.12.2 — Zero-Dep AST/Template Component Adoption, Prop Usage & Story Coverage Scanner.
  * Scans .jsx, .tsx, .vue, .svelte files for DS component adoption vs raw native interactive HTML
  * elements, prop frequencies, spread/inline-style/className overrides, deprecated props via
  * .dsaf/rules.json, and Mode S Storybook story coverage.
@@ -39,7 +39,7 @@ import {
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, isDesignSystemLibraryName } from "./recon.mjs";
 
-export const ADOPTION_VERSION = "2026.12.1";
+export const ADOPTION_VERSION = "2026.12.2";
 
 const CODE_EXTS = new Set([".jsx", ".tsx", ".vue", ".svelte"]);
 const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte"];

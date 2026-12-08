@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
+ * DSAF v2026.12.2 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
  * 3-Tier Gate / Inline Waiver Engine (`Floor` / `Reflex` / `Finish`).
  * Zero external dependencies.
  */
@@ -20,7 +20,7 @@ import { escCtl } from "./term-safe.mjs";
 /** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
 const escLogLine = (line) => String(line).split("\t").map(escCtl).join("\t");
 
-export const CI_REPORT_VERSION = "2026.12.1";
+export const CI_REPORT_VERSION = "2026.12.2";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function isCtrlParenAt(
   src,
@@ -20641,7 +20641,7 @@ function runSelfTest() {
 
     // Wave 1 RULE_CATALOG parity & tier enforcement checks
     {
-      assert.equal(CI_REPORT_VERSION, "2026.12.1");
+      assert.equal(CI_REPORT_VERSION, "2026.12.2");
       // Rule metadata (rule-metadata.mjs): every catalog rule is classified; wcag-failure rules map to an A/AA criterion.
       for (const id of Object.keys(RULE_METADATA)) {
         assert.ok(Object.prototype.hasOwnProperty.call(RULE_CATALOG, id), `RULE_METADATA key ${id} is not in RULE_CATALOG`);

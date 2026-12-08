@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
+ * DSAF v2026.12.2 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`), Chromium or WebKit, or attach via `--cdp`.
  */
@@ -8847,7 +8847,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   if (!s.found) {
     return {
       schema: "dsaf-inspect/1",
-      version: "2026.12.1",
+      version: "2026.12.2",
       selector,
       url,
       found: false,
@@ -8917,7 +8917,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 
   return {
     schema: "dsaf-inspect/1",
-    version: "2026.12.1",
+    version: "2026.12.2",
     selector: s.resolvedSelector || selector,
     url,
     found: true,

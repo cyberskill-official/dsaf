@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
+ * DSAF v2026.12.2 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
  * Inspects and safely updates any repository using DSAF:
  * - Installed CLI vs npm `latest`
  * - Installed agent skills (Claude, Cursor, Codex, Antigravity, `.agents`)
@@ -27,7 +27,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
 
-export const UPDATE_VERSION = "2026.12.1";
+export const UPDATE_VERSION = "2026.12.2";
 
 function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";

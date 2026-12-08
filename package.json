@@ -1,6 +1,6 @@
 {
   "name": "@cyberskill/dsaf",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "description": "DSAF — Agent-native Design System & Product UX/UI Audit Framework with 1-command CLI checks, setup wizard, interactive HTML reports, Playwright/axe verification, DESIGN.md validation, scale-aware token drift & CSS census, 4-vertex Figma triangulation, pre-edit/post-edit hooks, SARIF/CI gates, and automated updates.",
   "type": "module",
   "publishConfig": {

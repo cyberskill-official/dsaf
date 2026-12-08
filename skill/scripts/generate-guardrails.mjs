@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — CI & AI-Agent Design Guardrail Generator (+SG) & Standalone DS Plugin Compiler.
+ * DSAF v2026.12.2 — CI & AI-Agent Design Guardrail Generator (+SG) & Standalone DS Plugin Compiler.
  * Emits zero-dependency discipline checker script, GitHub Actions workflow template,
  * concise AI agent coding rules, or installable standalone DS Agent Plugins (`--plugin`).
  */
@@ -16,7 +16,7 @@ import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile
 import { auditDesignMd, generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 
-export const GENERATOR_VERSION = "2026.12.1";
+export const GENERATOR_VERSION = "2026.12.2";
 
 // Weak-reason test of the generated checker: the scanner's own code (ci-report.mjs), printed into the standalone file.
 const WEAK_WAIVER_REASON_SRC = `const BOILERPLATE_REASON_RE = ${BOILERPLATE_REASON_RE};
@@ -16557,7 +16557,7 @@ export const Logo = () => (
       const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
       const symRoots = [["fx", join(repoRoot, "fixtures")], ["rules", join(repoRoot, "tests/rules")]].filter(([, src]) => existsSync(src));
       if (symRoots.length === 2) {
-        // Known differences, each one a place where the copy has drifted from dsaf-hook.mjs. Empty since 2026.12.1
+        // Known differences, each one a place where the copy has drifted from dsaf-hook.mjs. Empty since 2026.12.2
         // (weak waiver reasons are rejected by both); any entry or new difference fails the assertions below.
         const KNOWN_CHECKER_DRIFT = [];
         // The checker's copy of the weak-reason test must agree with the scanner's isBoilerplateReason.

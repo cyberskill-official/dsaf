@@ -1,6 +1,6 @@
 # Exit codes
 
-DSAF `2026.12.1`. Checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
+DSAF `2026.12.2`. Checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
 
 ## `dsaf check`, `dsaf audit`, `dsaf hook check`
 
@@ -150,7 +150,7 @@ Each line was run with this version in an empty temporary directory.
 
 ```bash
 set +e
-npx -y @cyberskill/dsaf@2026.12.1 check . --sarif dsaf.sarif
+npx -y @cyberskill/dsaf@2026.12.2 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in

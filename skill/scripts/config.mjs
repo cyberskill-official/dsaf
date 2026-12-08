@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Project and organisation policy file (D4).
- * DSAF v2026.12.1 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
+ * DSAF v2026.12.2 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
  *
  * {
  *   "extends": "../org-policy/dsaf.config.json" | "@org/dsaf-policy" | [ ... ],
@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const CONFIG_VERSION = "2026.12.1";
+export const CONFIG_VERSION = "2026.12.2";
 export const CONFIG_FILE = "dsaf.config.json";
 const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
