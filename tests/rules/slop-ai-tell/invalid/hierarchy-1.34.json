@@ -1,0 +1,5 @@
+{
+  "$description": "Boundary: h1 21.44px over body 16px = 1.34x.",
+  "h1FontSizePx": 21.44,
+  "bodyFontSizePx": 16
+}

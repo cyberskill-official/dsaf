@@ -1,0 +1,6 @@
+/* expect: 1 */
+:root {
+  --text-default: #111827;
+  --text-muted: #6b7280;
+}
+body { color: var(--text-default); }

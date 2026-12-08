@@ -1,0 +1,15 @@
+{
+  "$description": "Success and warning share one colour.",
+  "color": {
+    "status": {
+      "success": {
+        "$type": "color",
+        "$value": "#16a34a"
+      },
+      "warning": {
+        "$type": "color",
+        "$value": "#16a34a"
+      }
+    }
+  }
+}

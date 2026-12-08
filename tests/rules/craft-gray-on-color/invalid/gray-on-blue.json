@@ -1,0 +1,10 @@
+{
+  "$description": "Mid gray on saturated blue.",
+  "graySamples": [
+    {
+      "label": "meta",
+      "fg": "#808080",
+      "bg": "#2563eb"
+    }
+  ]
+}

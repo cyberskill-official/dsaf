@@ -1,0 +1,7 @@
+{
+  "$description": "A system stack with no authored family; DESIGN.md lists system-ui and sans-serif.",
+  "mode": "light",
+  "fontFamilies": [
+    "system-ui, sans-serif"
+  ]
+}

@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-wcag-summary-1.schema.json",
+  "title": "dsaf-wcag-summary/1",
+  "description": "Per-criterion WCAG summary written by `dsaf audit --wcag-summary <file>`. Not a conformance claim.",
+  "type": "object",
+  "required": [
+    "schema",
+    "toolVersion",
+    "standard",
+    "disclaimer",
+    "evidence",
+    "totals",
+    "criteria"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-wcag-summary/1"
+    },
+    "toolVersion": {
+      "type": "string"
+    },
+    "standard": {
+      "type": "string"
+    },
+    "disclaimer": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "findingsSha256",
+        "findingCount"
+      ],
+      "properties": {
+        "findingsSha256": {
+          "type": "string"
+        },
+        "findingCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "required": [
+        "failsFound",
+        "noAutomatedFailureFound",
+        "notTested"
+      ],
+      "properties": {
+        "failsFound": {
+          "type": "number"
+        },
+        "noAutomatedFailureFound": {
+          "type": "number"
+        },
+        "notTested": {
+          "type": "number"
+        }
+      }
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "sc",
+          "level",
+          "status",
+          "findings",
+          "rules"
+        ],
+        "properties": {
+          "sc": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "A",
+              "AA",
+              "AAA"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "fails found",
+              "no automated failure found",
+              "not tested by DSAF"
+            ]
+          },
+          "findings": {
+            "type": "number"
+          },
+          "rules": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

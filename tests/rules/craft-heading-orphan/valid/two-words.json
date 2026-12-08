@@ -1,0 +1,13 @@
+{
+  "$description": "Boundary: a two-word heading on two lines is not a straggler (needs 3 words).",
+  "headings": [
+    {
+      "tag": "h2",
+      "text": "Design tokens",
+      "lines": [
+        "Design",
+        "tokens"
+      ]
+    }
+  ]
+}

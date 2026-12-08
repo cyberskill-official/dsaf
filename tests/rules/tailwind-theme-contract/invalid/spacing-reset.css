@@ -1,0 +1,9 @@
+/* expect: 1 */
+@import "tailwindcss";
+@theme {
+  --spacing-*: initial;
+  --spacing-sm: 8px;
+}
+.card {
+  @apply p-4 gap-sm;
+}

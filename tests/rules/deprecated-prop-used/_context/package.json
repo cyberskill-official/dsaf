@@ -1,0 +1,8 @@
+{
+  "name": "web-app",
+  "private": true,
+  "dependencies": {
+    "react": "^19.0.0",
+    "@acme/ui": "^1.0.0"
+  }
+}

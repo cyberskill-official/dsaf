@@ -1,0 +1,11 @@
+{
+  "$description": "A large red area does not count against a blue accent.",
+  "accent": [
+    "#2563eb"
+  ],
+  "width": 20,
+  "bands": [
+    [50, [220, 38, 38, 255]],
+    [50, [255, 255, 255, 255]]
+  ]
+}

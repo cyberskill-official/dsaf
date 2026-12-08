@@ -1,0 +1,13 @@
+{
+  "$description": "Copy typed in capitals.",
+  "proseBlocks": [
+    {
+      "tag": "p",
+      "text": "DESIGN TOKENS KEEP SPACING, COLOUR AND TYPE DECISIONS IN ONE PLACE SO EVERY SCREEN OF THE PRODUCT READS AS ONE SYSTEM.",
+      "fontSize": 16,
+      "lineHeight": 24,
+      "lineCount": 3,
+      "charsPerLine": 60
+    }
+  ]
+}

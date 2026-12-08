@@ -1,0 +1,17 @@
+{
+  "$description": "#f8f8f8 on white is invisible.",
+  "color": {
+    "skeleton": {
+      "base": {
+        "$type": "color",
+        "$value": "#f8f8f8"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

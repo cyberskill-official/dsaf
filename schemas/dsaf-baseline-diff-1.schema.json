@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-baseline-diff-1.schema.json",
+  "title": "dsaf-baseline-diff/1",
+  "description": "Result of comparing current findings with a finding baseline (`dsaf baseline --finding-baseline <file> --findings <file> --json`).",
+  "type": "object",
+  "required": [
+    "schema",
+    "engine_version",
+    "baselineSchema",
+    "passed",
+    "totalCurrent",
+    "baselinedCount",
+    "baselinedByTier",
+    "newCount",
+    "resolvedCount",
+    "movedCount",
+    "newFindings",
+    "baselinedFindings",
+    "movedFindings",
+    "resolvedBaselineEntries",
+    "ratchet"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-baseline-diff/1"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "baselineSchema": {
+      "type": "string"
+    },
+    "baselineMismatch": {
+      "type": "object",
+      "description": "Optional (0.19+). Present only when the baseline was written by another major.minor tool version, gate profile or rule set than this run uses; one entry per differing aspect. Information only: it never changes a count, `passed` or the exit code.",
+      "properties": {
+        "toolVersion": {
+          "type": "object",
+          "required": [
+            "baseline",
+            "current"
+          ],
+          "properties": {
+            "baseline": {
+              "type": "string"
+            },
+            "current": {
+              "type": "string"
+            }
+          }
+        },
+        "profile": {
+          "type": "object",
+          "required": [
+            "baseline",
+            "current"
+          ],
+          "properties": {
+            "baseline": {
+              "type": "string"
+            },
+            "current": {
+              "type": "string"
+            }
+          }
+        },
+        "ruleSet": {
+          "type": "object",
+          "required": [
+            "baseline",
+            "current"
+          ],
+          "properties": {
+            "baseline": {
+              "type": "string"
+            },
+            "current": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "totalCurrent": {
+      "type": "number"
+    },
+    "baselinedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "baselinedByTier": {
+      "type": "object",
+      "required": [
+        "total",
+        "floor",
+        "reflex",
+        "finish"
+      ],
+      "properties": {
+        "total": {
+          "type": "number"
+        },
+        "floor": {
+          "type": "number"
+        },
+        "reflex": {
+          "type": "number"
+        },
+        "finish": {
+          "type": "number"
+        }
+      }
+    },
+    "newCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resolvedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "movedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "newFindings": {
+      "type": "array"
+    },
+    "baselinedFindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "line",
+          "ruleId",
+          "tier",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "column": {
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's fingerprint; a finding baseline uses it only to choose the declaration or tag behind the optional preciseHash.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "demotedBy": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "movedFindings": {
+      "type": "array"
+    },
+    "resolvedBaselineEntries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ruleId",
+          "tier",
+          "file",
+          "snippetHash",
+          "occurrence"
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "snippetHash": {
+            "type": "string"
+          },
+          "occurrence": {
+            "type": "number"
+          },
+          "preciseHash": {
+            "type": "string",
+            "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
+          }
+        }
+      }
+    },
+    "ratchet": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "newAllowed",
+        "toleratedCount",
+        "fixedCount"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "newAllowed": {
+          "type": "number"
+        },
+        "toleratedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fixedCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

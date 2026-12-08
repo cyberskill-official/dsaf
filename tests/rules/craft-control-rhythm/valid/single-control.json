@@ -1,0 +1,16 @@
+{
+  "$description": "A row with one control has no sibling.",
+  "controlRows": [
+    {
+      "rowLabel": "solo",
+      "controls": [
+        {
+          "label": "Save",
+          "left": 0,
+          "top": 10,
+          "height": 40
+        }
+      ]
+    }
+  ]
+}

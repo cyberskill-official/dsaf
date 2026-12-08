@@ -1,0 +1,10 @@
+{
+  "$description": "Hidden text is exempt.",
+  "elements": [
+    {
+      "text": "skip link",
+      "fontSize": 1,
+      "isHidden": true
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "$description": "A square parent has nothing to be concentric with.",
+  "concentricPairs": [
+    {
+      "label": "panel > card",
+      "parentRadiusPx": 0,
+      "childRadiusPx": 12,
+      "paddingPx": 8
+    }
+  ]
+}

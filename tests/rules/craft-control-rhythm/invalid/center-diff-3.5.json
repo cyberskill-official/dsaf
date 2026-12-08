@@ -1,0 +1,22 @@
+{
+  "$description": "Boundary: 3.5px centerline difference, equal heights.",
+  "controlRows": [
+    {
+      "rowLabel": "toolbar",
+      "controls": [
+        {
+          "label": "Search",
+          "left": 0,
+          "top": 10,
+          "height": 40
+        },
+        {
+          "label": "Go",
+          "left": 200,
+          "top": 13.5,
+          "height": 40
+        }
+      ]
+    }
+  ]
+}

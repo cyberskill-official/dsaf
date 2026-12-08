@@ -1,0 +1,2 @@
+.card { transition: var(--all-fast); }
+.wall { transition: opacity 1s; }

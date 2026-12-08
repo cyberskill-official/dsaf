@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-waivers-list-1.schema.json",
+  "title": "dsaf-waivers-list/1",
+  "description": "Result of `dsaf waivers list --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "file",
+    "today",
+    "days",
+    "counts",
+    "waivers"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "const": "dsaf-waivers-list/1"
+    },
+    "file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "today": {
+      "type": "string"
+    },
+    "days": {
+      "type": "integer"
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "total",
+        "active",
+        "expiring",
+        "expired"
+      ]
+    },
+    "waivers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule",
+          "reason",
+          "owner",
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "enum": [
+              "active",
+              "expiring",
+              "expired"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+@import "tailwindcss";
+@theme {
+  --color-brand: #1d4ed8;
+  --spacing-gutter: 12px;
+  --radius-card: 10px;
+}
+.card {
+  @apply bg-brand p-gutter p-18 rounded-card rounded-t-lg m-auto gap-px;
+}

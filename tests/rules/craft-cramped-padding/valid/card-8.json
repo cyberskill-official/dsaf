@@ -1,0 +1,10 @@
+{
+  "$description": "Boundary: 8px on a card is the minimum allowed.",
+  "containers": [
+    {
+      "label": "card",
+      "selector": ".card",
+      "padding": 8
+    }
+  ]
+}

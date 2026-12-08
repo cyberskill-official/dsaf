@@ -1,0 +1,2 @@
+/* dsaf-ignore dsaf/hardcoded-color -- partner logo colour fixed by contract */
+.logo { color: var(--brand); }

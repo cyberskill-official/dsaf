@@ -1,0 +1,629 @@
+#!/usr/bin/env node
+/**
+ * DSAF v2026.12.1 — Single-Source Command & MCP Tool Manifest.
+ * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
+ */
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+export const MANIFEST_VERSION = "2026.12.1";
+
+function canonPathSimple(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export function isDirectCliEntry(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const direct = canonPathSimple(argv1) === canonPathSimple(fileURLToPath(metaUrl));
+  // Every CLI enters through here. Piped stdout/stderr are asynchronous on macOS, so process.exit() right after a
+  // large write cut the output at 8 KiB (seen in CI, Node 20). Blocking pipes make every write complete first.
+  if (direct) for (const s of [process.stdout, process.stderr]) s?._handle?.setBlocking?.(true);
+  return direct;
+}
+
+export const CLI_COMMANDS = {
+  check: {
+    script: "skill/scripts/audit-pipeline.mjs",
+    defaultArgs: ["--compact"],
+    defaultTarget: ".",
+    desc: "Fast 1-command UI, token & persona check on your project",
+  },
+  setup: {
+    script: "skill/scripts/setup.mjs",
+    desc: "Install DSAF agent skill, wire MCP config & optional hooks/CI/auto-update",
+  },
+  update: {
+    script: "skill/scripts/update.mjs",
+    desc: "Check or apply DSAF CLI, skill, guardrail & workflow updates",
+  },
+  upgrade: {
+    script: "skill/scripts/update.mjs",
+    desc: "Alias for `dsaf update`",
+  },
+  audit: {
+    script: "skill/scripts/audit-pipeline.mjs",
+    desc: "Full Tier 0 Read-Only audit pipeline (JSON / Markdown / --html / SARIF / dense)",
+  },
+  fix: {
+    script: "skill/scripts/fix-floor.mjs",
+    desc: "Dry-run preview or apply safe Floor fixes (--apply --backup)",
+  },
+  personas: {
+    script: "skill/scripts/generate-personas.mjs",
+    desc: "Generate uncapped signal-driven user personas (.dsaf/personas.json)",
+  },
+  adoption: {
+    script: "skill/scripts/audit-adoption.mjs",
+    desc: "Scan AST/template component adoption, prop overrides & Mode S story coverage",
+  },
+  "classify-diff": {
+    script: "skill/scripts/classify-visual-diff.mjs",
+    desc: "Classify git diff visual/interaction impact bucket (logic-only / appearance-only / interaction-affecting)",
+  },
+  baseline: {
+    script: "skill/scripts/audit-diff.mjs",
+    desc: "Write or compare churn-proof finding baseline (`dsaf baseline write`)",
+  },
+  manifest: {
+    script: "skill/scripts/command-manifest.mjs",
+    desc: "Print single-source CLI & MCP command manifest (`--json`)",
+  },
+  "ds-manifest": {
+    script: "skill/scripts/ds-manifest.mjs",
+    desc: "Extract Tier 0 machine design-system contract (`dsaf-ds-manifest/1`)",
+  },
+  rules: {
+    script: "skill/scripts/ds-manifest.mjs",
+    defaultArgs: ["--mode", "rules"],
+    desc: "Route applicable DSAF rules, tokens & DESIGN.md constraints for changed paths (`--for` / `--diff`)",
+  },
+  mcp: {
+    script: "skill/scripts/mcp-server.mjs",
+    desc: "Stdio MCP server (16 tools) + `dsaf mcp install` client configurator",
+  },
+  recon: {
+    script: "skill/scripts/recon.mjs",
+    desc: "Read-only topology & Surface Mode recon (Mode S / C / P)",
+  },
+  tokens: {
+    script: "skill/scripts/audit-tokens.mjs",
+    desc: "W3C DTCG validator, Light/Dark parity & CSS/Tailwind drift",
+  },
+  "design-md": {
+    script: "skill/scripts/audit-design-md.mjs",
+    desc: "Validate DESIGN.md frontmatter tokens, WCAG/APCA contrast & completeness",
+  },
+  "craft-slop": {
+    script: "skill/scripts/audit-craft-slop.mjs",
+    desc: "Audit visual craft, concentric radius, control rhythm & advisory AI-slop tells",
+  },
+  "figma-diff": {
+    script: "skill/scripts/audit-figma-diff.mjs",
+    desc: "Compare Figma variables / DTCG tokens / DESIGN.md against live CSS runtime",
+  },
+  runtime: {
+    script: "skill/scripts/audit-runtime.mjs",
+    desc: "Playwright APCA/WCAG, keyboard map, Storybook, screenshot & interaction checks",
+  },
+  inspect: {
+    script: "skill/scripts/audit-runtime.mjs",
+    defaultArgs: ["--inspect"],
+    desc: "Inspect live DOM element box model, WCAG+APCA contrast, CSS variables & ARIA state",
+  },
+  scorecard: {
+    script: "skill/scripts/compute-scorecard.mjs",
+    desc: "Deterministic weighted scorecard & blocker calculator",
+  },
+  diff: {
+    script: "skill/scripts/audit-diff.mjs",
+    desc: "No-silent-regression diff verifier with override logging",
+  },
+  guardrails: {
+    script: "skill/scripts/generate-guardrails.mjs",
+    desc: "Generate runnable CI, AI-agent design guardrails & installable `--plugin` bundle",
+  },
+  "install-skill": {
+    script: "skill/scripts/install-skill.mjs",
+    desc: "Install Tier 1 DSAF skill into Claude/Cursor/Codex/Antigravity/Agents",
+  },
+  hook: {
+    script: "skill/scripts/dsaf-hook.mjs",
+    desc: "Edit-time agent Floor/Reflex hook checker & installer",
+  },
+  config: {
+    script: "skill/scripts/config.mjs",
+    desc: "Print the resolved dsaf.config.json (after extends) with its source path and hash",
+  },
+  waivers: {
+    script: "skill/scripts/waivers.mjs",
+    desc: "List .dsaf/waivers.json entries with their state (`list [--expiring] [--days <n>] [--json]`)",
+  },
+  doctor: {
+    script: "skill/scripts/doctor.mjs",
+    desc: "Inspect guardrail/token/hook/waiver drift & runtime setup",
+  },
+  integrity: {
+    script: "skill/scripts/check-integrity.mjs",
+    desc: "Tier 1 skill integrity & self-test runner",
+  },
+  verify: {
+    script: "scripts/verify-repo.mjs",
+    desc: "Full repo isolation, schema & version parity gate",
+  },
+};
+
+export const CHECK_VALUE_FLAGS = new Set([
+  "--scope",
+  "--out",
+  "--sarif",
+  "--junit",
+  "--gitlab-codequality",
+  "--metrics",
+  "--wcag-summary",
+  "--fail-on",
+  "--sarif-max-results",
+  "--findings-ndjson",
+  "--max-findings-in-summary",
+  "--jobs",
+  "--cache-dir",
+  "--html",
+  "--format",
+  "--url",
+  "--routes",
+  "--cdp",
+  "--target",
+  "--figma",
+  "--design-md",
+  "--code-connect",
+  "--prefix",
+  "--storybook",
+  "--baseline",
+  "--current",
+  "--axe",
+  "--executable-path",
+  "--theme-toggle",
+  "--ds-css",
+  "--preview-href",
+  "--brand",
+  "--mask",
+  "--browser",
+  "--max-accent-area",
+  "--finding-baseline",
+  "--ratchet-tolerance",
+  "--changed",
+]);
+
+const FORMAT_SCHEMA_PROP = {
+  type: "string",
+  enum: ["json", "dense"],
+  description: "Output format: 'json' (default) or 'dense' (lossless agent-compressed lines).",
+};
+
+export const MCP_TOOL_DEFINITIONS = [
+  {
+    name: "dsaf_recon",
+    description: "Read-only repository recon: detect DSAF mode (S/C/P), Surface Mode (Persuade/Operate/Read/Experience), frameworks, and token files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory path." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_tokens",
+    description: "Measure W3C DTCG tokens, CSS custom property parity, hardcoded colors, SVG/swatch separation, !important overrides, and spacing grid.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory or file path." },
+        scope: { type: "string", description: "Optional scope subpath." },
+        includeDemos: { type: "boolean", description: "Include demo files." },
+        reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_doctor",
+    description: "Run setup health diagnostics for hooks, guardrails, tokens, CLI freshness, and DSAF prerequisites.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target workspace directory." },
+        scope: { type: "string", description: "Optional subdirectory scope." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        offline: { type: "boolean", description: "Skip remote npm registry check (default: false)." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_hook_check",
+    description: "Run Floor/Reflex discipline scanner (removed focus outlines across all selector branches, unnamed controls, aria mismatches).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory or file path." },
+        tier: { type: "string", enum: ["floor", "reflex", "all"], description: "Severity gate tier ('floor', 'reflex', or 'all')." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_figma_diff",
+    description: "Compare Defined tokens against Shipped runtime vars (2-vertex) or Designed Figma vars + Shipped (3-vertex).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tokens: { type: "string", description: "Tokens directory, JSON, or report path." },
+        figma: { type: "string", description: "Optional Figma variables JSON path for 3-vertex mode." },
+        runtime: { type: "string", description: "Optional audit-runtime --json report path." },
+        codeConnect: { type: "string", description: "Optional Code Connect directory." },
+        prefix: { type: "string", description: "Optional CSS variable prefix override." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["tokens"],
+      anyOf: [{ required: ["figma"] }, { required: ["runtime"] }],
+    },
+  },
+  {
+    name: "dsaf_audit",
+    description: "Execute the unified DSAF static + triangulation + scorecard audit pipeline and return JSON findings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory path." },
+        scope: { type: "string", description: "Optional scope subpath." },
+        figmaPath: { type: "string", description: "Optional Figma variables JSON path." },
+        outDir: { type: "string", description: "Optional output directory." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_fix_preview",
+    description: "Read-only dry-run planner for deterministic Floor remediations (respects .dsaf/rules.json protectedFiles).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory or file path." },
+        rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule ID filter." },
+        maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
+        ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_personas",
+    description: "Uncapped signal-driven Multi-Axis Persona Matrix generator seeded from repository topology, surface mode, and optional .dsaf/personas.custom.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target repository directory." },
+        depth: { type: "string", enum: ["auto", "quick", "deep"], description: "Persona depth: auto (uncapped signal-driven), quick (5 baseline), or deep (full signal scan)." },
+        customPath: { type: "string", description: "Optional custom personas JSON file overriding .dsaf/personas.custom.json." },
+        max: { type: "integer", minimum: 1, description: "Optional ceiling if caller wants a cap (default uncapped)." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_design_md",
+    description: "Audit DESIGN.md YAML frontmatter tokens, alias resolution, WCAG 2.2 / APCA contrast pairs, and 7-section spec completeness.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Path to DESIGN.md file or workspace directory containing DESIGN.md." },
+        rootDir: { type: "string", description: "Optional workspace root directory for path containment and relative reporting." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_adoption",
+    description: "Scan React/JSX/Vue/Svelte files for DS component adoption %, prop overrides, deprecated props, and Mode S Storybook coverage.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target directory or file path." },
+        scope: { type: "string", description: "Optional subdirectory scope." },
+        mode: { type: "string", enum: ["S", "C", "P"], description: "Optional DSAF mode override ('S', 'C', or 'P')." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_ds_manifest",
+    description: "Build Tier 0 Read-Only machine design-system contract (topology, tokens, DESIGN.md summary, components, guardrails, active rules).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target workspace directory." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_rules_for",
+    description: "Route applicable DSAF rules, token prefixes, and DESIGN.md constraints specifically for changed or targeted file paths.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target workspace directory." },
+        paths: { type: "array", items: { type: "string" }, description: "Target file paths to inspect." },
+        diffBase: { type: "string", description: "Optional git base ref (e.g. 'HEAD~1') to discover changed paths." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_classify_diff",
+    description: "Classify unified git diff into logic-only, appearance-only, or interaction-affecting impact bucket to scope verification.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target git repository directory (used when diffText is omitted)." },
+        diffBase: { type: "string", description: "Optional git base ref (default: 'HEAD')." },
+        diffText: { type: "string", description: "Optional raw unified diff text to classify directly." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      anyOf: [{ required: ["target"] }, { required: ["diffText"] }],
+    },
+  },
+  {
+    name: "dsaf_design_md_export",
+    description: "Compile DESIGN.md tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 @theme.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Path to DESIGN.md file or workspace directory." },
+        exportFormat: {
+          type: "string",
+          enum: ["dtcg", "css", "tailwind-v4"],
+          description: "Output target format: 'dtcg' (default), 'css', or 'tailwind-v4'.",
+        },
+        rootDir: { type: "string", description: "Optional workspace root containment directory." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "dsaf_design_md_diff",
+    description: "Semantically diff two DESIGN.md files (added/removed/modified tokens and Floor/contrast delta).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        base: { type: "string", description: "Baseline DESIGN.md file or directory." },
+        head: { type: "string", description: "Head/current DESIGN.md file or directory." },
+        rootDir: { type: "string", description: "Optional workspace root containment directory." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      required: ["base", "head"],
+    },
+  },
+  {
+    name: "dsaf_inspect",
+    description: "Live-inspect a DOM element (box model, typography, WCAG+APCA contrast, matched CSS custom properties, ARIA & focusability) from a sample snapshot or live target/CDP.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "HTML file path or URL to inspect." },
+        selector: { type: "string", description: "CSS selector to inspect (pierces open Shadow DOM)." },
+        cdp: { type: "string", description: "Optional CDP port or WebSocket/HTTP endpoint." },
+        patch: { type: "string", description: "Optional non-destructive CSS declarations preview (e.g. 'color: #0f172a; background-color: #ffffff')." },
+        patchSample: { type: "object", description: "Optional post-patch element sample object for offline patch-delta inspection." },
+        interactive: { type: "boolean", description: "Inject click-to-inspect + live CSS-patch HUD overlay on live/CDP page." },
+        sample: { type: "object", description: "Optional pre-captured element sample object (pure offline inspection)." },
+        format: { ...FORMAT_SCHEMA_PROP },
+      },
+      anyOf: [{ required: ["target"] }, { required: ["cdp"] }, { required: ["sample"] }],
+    },
+  },
+];
+
+export function renderCliHelp(version = MANIFEST_VERSION) {
+  const lines = [
+    `DSAF v${version} — Design System & Product UX/UI Audit CLI`,
+    "",
+    "Quick Start:",
+    "  npx @cyberskill/dsaf check .                   Check your repo in one command",
+    "  npx @cyberskill/dsaf setup --agent claude      Install AI skill + wire MCP server",
+    "  npx @cyberskill/dsaf fix . --dry-run           Preview safe accessibility/CSS fixes",
+    "  npx @cyberskill/dsaf audit . --html report.html  Export an editorial HTML report",
+    "",
+    "Usage: dsaf <command|path> [args...] [--help|-h]",
+    "",
+    "All Commands:",
+  ];
+  for (const [name, info] of Object.entries(CLI_COMMANDS)) {
+    lines.push(`  ${name.padEnd(14)} ${info.desc}`);
+  }
+  lines.push("  version        Print installed DSAF CLI version");
+  lines.push("  help           Show this help message");
+  return lines.join("\n");
+}
+
+export function getManifest(version = MANIFEST_VERSION) {
+  return {
+    schema: "dsaf-command-manifest/1",
+    version,
+    cli: {
+      commands: Object.entries(CLI_COMMANDS).map(([name, info]) => ({
+        name,
+        script: info.script,
+        desc: info.desc,
+        ...(info.defaultArgs ? { defaultArgs: [...info.defaultArgs] } : {}),
+        ...(info.defaultTarget ? { defaultTarget: info.defaultTarget } : {}),
+      })),
+      builtins: [
+        { name: "version", desc: "Print installed DSAF CLI version" },
+        { name: "help", desc: "Show this help message" },
+      ],
+      checkValueFlags: [...CHECK_VALUE_FLAGS],
+    },
+    mcp: {
+      toolCount: MCP_TOOL_DEFINITIONS.length,
+      tools: MCP_TOOL_DEFINITIONS,
+    },
+  };
+}
+
+function runSelfTest() {
+  assert.equal(MANIFEST_VERSION, "2026.12.1");
+  assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
+  assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
+
+  const selfSrc = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const staticImports = [...selfSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+  assert.ok(staticImports.length > 0, "Expected Node built-in static imports");
+  assert.ok(
+    staticImports.every((spec) => spec.startsWith("node:")),
+    `command-manifest.mjs must import ONLY Node built-ins; found: ${staticImports.join(", ")}`
+  );
+
+  assert.equal(MCP_TOOL_DEFINITIONS.length, 16, "Expected exactly 16 MCP tool definitions");
+  const expectedTools = [
+    "dsaf_recon",
+    "dsaf_tokens",
+    "dsaf_doctor",
+    "dsaf_hook_check",
+    "dsaf_figma_diff",
+    "dsaf_audit",
+    "dsaf_fix_preview",
+    "dsaf_personas",
+    "dsaf_design_md",
+    "dsaf_adoption",
+    "dsaf_ds_manifest",
+    "dsaf_rules_for",
+    "dsaf_classify_diff",
+    "dsaf_design_md_export",
+    "dsaf_design_md_diff",
+    "dsaf_inspect",
+  ];
+  assert.deepEqual(
+    MCP_TOOL_DEFINITIONS.map((t) => t.name),
+    expectedTools
+  );
+  for (const tool of MCP_TOOL_DEFINITIONS) {
+    assert.deepEqual(tool.inputSchema?.properties?.format?.enum, ["json", "dense"], `${tool.name} must support format=json|dense`);
+  }
+
+  for (const requiredCmd of ["check", "audit", "manifest", "ds-manifest", "rules", "mcp", "tokens", "hook", "doctor", "inspect", "integrity", "verify"]) {
+    assert.ok(Object.hasOwn(CLI_COMMANDS, requiredCmd), `Missing CLI command '${requiredCmd}'`);
+  }
+  assert.deepEqual(CLI_COMMANDS.rules.defaultArgs, ["--mode", "rules"]);
+  assert.deepEqual(CLI_COMMANDS.inspect.defaultArgs, ["--inspect"]);
+
+  const scriptDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(scriptDir, "../..");
+  const hasRepoScriptsDir = existsSync(join(repoRoot, "scripts"));
+  for (const [name, info] of Object.entries(CLI_COMMANDS)) {
+    if (name === "verify" && !hasRepoScriptsDir) continue;
+    const absScript = join(repoRoot, info.script);
+    assert.equal(existsSync(absScript), true, `CLI command '${name}' target missing: ${info.script}`);
+  }
+
+  const manifest = getManifest(MANIFEST_VERSION);
+  assert.equal(manifest.schema, "dsaf-command-manifest/1");
+  assert.equal(manifest.version, MANIFEST_VERSION);
+  assert.equal(manifest.mcp.toolCount, 16);
+  assert.ok(manifest.cli.commands.length >= 29);
+  assert.ok(manifest.cli.checkValueFlags.includes("--finding-baseline"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--ratchet-tolerance"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--max-accent-area"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--changed"));
+
+  const helpText = renderCliHelp(MANIFEST_VERSION);
+  assert.match(helpText, new RegExp(`DSAF v${MANIFEST_VERSION.replace(/\./g, "\\.")}`));
+  assert.match(helpText, /Usage: dsaf/);
+  assert.match(helpText, /\bmanifest\b/);
+  assert.match(helpText, /\bds-manifest\b/);
+  assert.match(helpText, /\brules\b/);
+  assert.match(helpText, /\binspect\b/);
+
+  const selfPath = fileURLToPath(import.meta.url);
+  const jsonRun = spawnSync(process.execPath, [selfPath, "--json"], { encoding: "utf8" });
+  assert.equal(jsonRun.status, 0, `--json must exit 0: ${jsonRun.stderr}`);
+  const parsedJson = JSON.parse(jsonRun.stdout);
+  assert.equal(parsedJson.schema, "dsaf-command-manifest/1");
+  assert.equal(parsedJson.mcp.toolCount, 16);
+
+  const badRun = spawnSync(process.execPath, [selfPath, "--bogus-flag"], { encoding: "utf8" });
+  assert.equal(badRun.status, 2, "Unknown flag must exit 2");
+
+  console.log(`COMMAND_MANIFEST_SELF_TEST_PASSED (v${MANIFEST_VERSION} ${manifest.cli.commands.length} CLI commands + ${manifest.mcp.toolCount} MCP tools)`);
+  return 0;
+}
+
+function main() {
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      strict: true,
+      allowPositionals: true,
+      options: {
+        json: { type: "boolean", default: false },
+        "self-test": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+  if (values.help) {
+    console.log(
+      [
+        `DSAF v${MANIFEST_VERSION} — Single-Source Command & MCP Tool Manifest`,
+        "Usage:",
+        "  dsaf manifest [--json] [--self-test] [--help]",
+      ].join("\n")
+    );
+    process.exit(0);
+  }
+  if (values["self-test"]) {
+    process.exit(runSelfTest());
+  }
+  if (positionals.length > 0) {
+    console.error(`Error: unexpected argument '${positionals[0]}'.`);
+    process.exit(2);
+  }
+  const manifest = getManifest(MANIFEST_VERSION);
+  if (values.json) {
+    process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
+    return; // no process.exit here: it can cut a piped stdout at 8 KiB (seen on macOS, Node 20)
+  }
+  console.log(`DSAF Command Manifest (v${manifest.version}): ${manifest.cli.commands.length} CLI commands, ${manifest.mcp.toolCount} MCP tools`);
+  console.log("Pass --json for machine-readable manifest or `dsaf help` for CLI usage.");
+}
+
+if (isDirectCliEntry(import.meta.url)) main();

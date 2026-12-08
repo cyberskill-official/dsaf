@@ -1,0 +1,27 @@
+{
+  "schema": "dsaf-design-md-diff/1",
+  "version": "<version>",
+  "baseFile": "<tmp>/repo/DESIGN.md",
+  "headFile": "<tmp>/inputs/DESIGN.head.md",
+  "tokens": {
+    "addedCount": 0,
+    "removedCount": 0,
+    "modifiedCount": 1,
+    "added": [],
+    "removed": [],
+    "modified": [
+      {
+        "token": "colors.primary-disabled",
+        "before": "#e2e8f0",
+        "after": "#cbd5e1"
+      }
+    ]
+  },
+  "findingsDelta": {
+    "floorDelta": 0,
+    "reflexDelta": 0,
+    "contrastFailureDelta": 0
+  },
+  "regression": false,
+  "passed": true
+}

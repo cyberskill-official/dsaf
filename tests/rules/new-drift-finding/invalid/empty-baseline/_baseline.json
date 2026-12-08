@@ -1,0 +1,15 @@
+{
+  "schema": "dsaf-finding-baseline/2",
+  "version": 2,
+  "engine_version": "2026.12.1",
+  "profile": "strict",
+  "generated": "2026-06-15T00:00:00.000Z",
+  "totalEntries": 0,
+  "summary": {
+    "total": 0,
+    "floor": 0,
+    "reflex": 0,
+    "finish": 0
+  },
+  "entries": []
+}

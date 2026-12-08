@@ -1,0 +1,9 @@
+{
+  "$description": "Paragraph covered by a sticky header.",
+  "textOcclusion": [
+    {
+      "text": "Pricing starts at",
+      "coveredBy": "header.sticky"
+    }
+  ]
+}

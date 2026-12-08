@@ -1,0 +1,15 @@
+{
+  "$description": "Plain values.",
+  "color": {
+    "blue": {
+      "$type": "color",
+      "$value": "#2563eb"
+    }
+  },
+  "space": {
+    "md": {
+      "$type": "dimension",
+      "$value": "16px"
+    }
+  }
+}

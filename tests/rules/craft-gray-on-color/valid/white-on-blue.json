@@ -1,0 +1,10 @@
+{
+  "$description": "White ink on a chromatic surface is not gray.",
+  "graySamples": [
+    {
+      "label": "cta",
+      "fg": "#ffffff",
+      "bg": "#2563eb"
+    }
+  ]
+}

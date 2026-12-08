@@ -1,0 +1,6 @@
+{
+  "name": "@acme/charts",
+  "dependencies": {
+    "lottie-web": "^5.12.0"
+  }
+}

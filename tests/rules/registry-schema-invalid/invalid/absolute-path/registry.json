@@ -1,0 +1,12 @@
+{
+  "name": "acme",
+  "items": [
+    {
+      "name": "button",
+      "type": "registry:ui",
+      "files": [
+        "/etc/Button.tsx"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "$description": "One route has nothing to compare with.",
+  "routeSnapshots": [
+    {
+      "route": "/",
+      "colors": [
+        "#111827"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    }
+  ]
+}

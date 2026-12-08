@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-craft-slop-1.schema.json",
+  "title": "dsaf-craft-slop/1",
+  "description": "Result of `dsaf craft-slop <snapshot.json> --json`: craft checks and the advisory AI-slop score for a runtime snapshot.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "passed",
+    "grayOnColor",
+    "concentricRadius",
+    "controlRhythm",
+    "typographyCraft",
+    "aiSlop",
+    "multiPageConsistency",
+    "brandDrift",
+    "findings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-craft-slop/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "grayOnColor": {
+      "type": "object",
+      "required": [
+        "passed",
+        "checkedCount",
+        "violations",
+        "findings"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "checkedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "violations": {
+          "type": "array"
+        },
+        "findings": {
+          "type": "array"
+        }
+      }
+    },
+    "concentricRadius": {
+      "type": "object",
+      "required": [
+        "passed",
+        "checkedCount",
+        "violations",
+        "findings"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "checkedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "violations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "controlRhythm": {
+      "type": "object",
+      "required": [
+        "passed",
+        "rowsChecked",
+        "pairsChecked",
+        "violations",
+        "findings"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "rowsChecked": {
+          "type": "number"
+        },
+        "pairsChecked": {
+          "type": "number"
+        },
+        "violations": {
+          "type": "array"
+        },
+        "findings": {
+          "type": "array"
+        }
+      }
+    },
+    "typographyCraft": {
+      "type": "object",
+      "required": [
+        "findings",
+        "counts",
+        "passed",
+        "floorPassed",
+        "clean"
+      ],
+      "properties": {
+        "findings": {
+          "type": "array"
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "crampedPadding",
+            "tightLeading",
+            "lineLength",
+            "skippedHeading",
+            "unbalancedHeading",
+            "tinyText",
+            "allCapsBody",
+            "justifiedText",
+            "brokenImage",
+            "edgeFlushCards",
+            "textOcclusion",
+            "clippedOverflowContainer",
+            "scriptError",
+            "floor",
+            "reflex",
+            "finish",
+            "total"
+          ],
+          "properties": {
+            "crampedPadding": {
+              "type": "number"
+            },
+            "tightLeading": {
+              "type": "number"
+            },
+            "lineLength": {
+              "type": "number"
+            },
+            "skippedHeading": {
+              "type": "number"
+            },
+            "unbalancedHeading": {
+              "type": "number"
+            },
+            "tinyText": {
+              "type": "number"
+            },
+            "allCapsBody": {
+              "type": "number"
+            },
+            "justifiedText": {
+              "type": "number"
+            },
+            "brokenImage": {
+              "type": "number"
+            },
+            "edgeFlushCards": {
+              "type": "number"
+            },
+            "textOcclusion": {
+              "type": "number"
+            },
+            "clippedOverflowContainer": {
+              "type": "number"
+            },
+            "scriptError": {
+              "type": "number"
+            },
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            },
+            "total": {
+              "type": "number"
+            }
+          }
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "floorPassed": {
+          "type": "boolean"
+        },
+        "clean": {
+          "type": "boolean"
+        }
+      }
+    },
+    "aiSlop": {
+      "type": "object",
+      "required": [
+        "slopScore",
+        "grade",
+        "tells",
+        "tellCounts",
+        "maxPossible",
+        "advisoryOnly",
+        "passed",
+        "findings"
+      ],
+      "properties": {
+        "slopScore": {
+          "type": "number"
+        },
+        "grade": {
+          "type": "string"
+        },
+        "tells": {
+          "type": "array"
+        },
+        "tellCounts": {
+          "type": "object",
+          "properties": {}
+        },
+        "maxPossible": {
+          "type": "number"
+        },
+        "advisoryOnly": {
+          "type": "boolean"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "findings": {
+          "type": "array"
+        }
+      }
+    },
+    "multiPageConsistency": {},
+    "brandDrift": {},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ruleId",
+          "tier",
+          "severity",
+          "file",
+          "line",
+          "label",
+          "message"
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

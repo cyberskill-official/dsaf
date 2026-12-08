@@ -1,0 +1,15 @@
+{
+  "$description": "Red and green of similar lightness collapse under deuteranopia.",
+  "color": {
+    "status": {
+      "success": {
+        "$type": "color",
+        "$value": "#4d9a2a"
+      },
+      "error": {
+        "$type": "color",
+        "$value": "#c0504d"
+      }
+    }
+  }
+}

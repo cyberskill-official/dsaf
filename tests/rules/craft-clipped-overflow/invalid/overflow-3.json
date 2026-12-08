@@ -1,0 +1,10 @@
+{
+  "$description": "Boundary: 3px of horizontal overflow.",
+  "clippedContainers": [
+    {
+      "label": "card",
+      "scrollWidth": 303,
+      "clientWidth": 300
+    }
+  ]
+}

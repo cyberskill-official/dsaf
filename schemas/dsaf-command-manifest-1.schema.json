@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-command-manifest-1.schema.json",
+  "title": "dsaf-command-manifest/1",
+  "description": "Result of `dsaf manifest --json`: every CLI command and MCP tool from the single-source manifest.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "cli",
+    "mcp"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-command-manifest/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "cli": {
+      "type": "object",
+      "required": [
+        "commands",
+        "builtins",
+        "checkValueFlags"
+      ],
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "builtins": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "checkValueFlags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "required": [
+        "toolCount",
+        "tools"
+      ],
+      "properties": {
+        "toolCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,11 @@
+{
+  "$description": "Same check through lineCount + lastLineWords.",
+  "headings": [
+    {
+      "tag": "h3",
+      "text": "Everything you need to know today",
+      "lineCount": 2,
+      "lastLineWords": 1
+    }
+  ]
+}

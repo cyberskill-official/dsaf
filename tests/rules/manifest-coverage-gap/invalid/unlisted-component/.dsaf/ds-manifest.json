@@ -1,0 +1,5 @@
+{
+  "components": [
+    "src/components/Button.tsx"
+  ]
+}

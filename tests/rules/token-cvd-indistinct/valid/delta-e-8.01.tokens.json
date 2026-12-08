@@ -1,0 +1,15 @@
+{
+  "$description": "Boundary: worst simulated delta E 8.01.",
+  "color": {
+    "status": {
+      "error": {
+        "$type": "color",
+        "$value": "#c0504d"
+      },
+      "success": {
+        "$type": "color",
+        "$value": "#5aa62a"
+      }
+    }
+  }
+}

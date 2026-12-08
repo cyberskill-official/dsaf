@@ -1,0 +1,10 @@
+{
+  "$description": "Boundary: a 3px gutter is not flush (rule fires at 2px or less).",
+  "edgeCards": [
+    {
+      "label": "promo",
+      "leftGapPx": 3,
+      "rightGapPx": 3
+    }
+  ]
+}

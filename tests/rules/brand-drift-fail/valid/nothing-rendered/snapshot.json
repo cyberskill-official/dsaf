@@ -1,0 +1,4 @@
+{
+  "$description": "An empty snapshot has nothing to drift.",
+  "mode": "light"
+}

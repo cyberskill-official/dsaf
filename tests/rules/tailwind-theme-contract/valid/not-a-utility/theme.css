@@ -1,0 +1,10 @@
+@import "tailwindcss";
+@theme {
+  --color-brand: #1d4ed8;
+}
+@utility p-shell {
+  padding: 3px;
+}
+.rounded-blob {
+  border-radius: 40% 60%;
+}

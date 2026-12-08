@@ -1,0 +1,17 @@
+{
+  "$description": "#111827 on white = 17.7:1.",
+  "color": {
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "#111827"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Forensic Clean Reference Page</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --surface-elevated: #f1f5f9;
+      --ink: #0f172a;
+      --ink-muted: #475569;
+      --border: #94a3b8;
+      --accent: #1d4ed8;
+      --accent-ink: #ffffff;
+      --invalid-bg: #fef2f2;
+      --invalid-border: #b91c1c;
+      --invalid-ink: #991b1b;
+      --disabled-bg: #e2e8f0;
+      --disabled-border: #cbd5e1;
+      --disabled-ink: #64748b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-elevated: #1e293b;
+        --ink: #f8fafc;
+        --ink-muted: #cbd5e1;
+        --border: #475569;
+        --accent: #60a5fa;
+        --accent-ink: #0b1120;
+        --invalid-bg: #450a0a;
+        --invalid-border: #f87171;
+        --invalid-ink: #fecaca;
+        --disabled-bg: #1e293b;
+        --disabled-border: #334155;
+        --disabled-ink: #94a3b8;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 88px 20px 32px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    .sticky-header {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      z-index: 20;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    a, button, input, select, [tabindex] {
+      scroll-margin-top: 84px;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, [role="tab"]:focus-visible, [role="menuitem"]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .btn {
+      font: inherit;
+      padding: 8px 14px;
+      min-height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .btn:not(:disabled):not([aria-disabled="true"]):hover {
+      filter: brightness(0.95);
+    }
+    .btn:disabled {
+      background: var(--disabled-bg);
+      border-color: var(--disabled-border);
+      color: var(--disabled-ink);
+      cursor: default;
+    }
+    .outer-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 12px;
+      margin: 16px 0;
+    }
+    .inner-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .field-row {
+      display: grid;
+      gap: 12px;
+      margin: 12px 0;
+    }
+    input[type="text"], input[type="email"] {
+      font: inherit;
+      font-size: 16px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      width: 100%;
+    }
+    input[aria-invalid="true"] {
+      background: var(--invalid-bg);
+      border-color: var(--invalid-border);
+      color: var(--invalid-ink);
+    }
+    input:disabled {
+      background: var(--disabled-bg);
+      border-color: var(--disabled-border);
+      color: var(--disabled-ink);
+      cursor: default;
+    }
+    .tablist {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .tab[aria-selected="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .rtl-box {
+      padding-inline: 16px;
+      border-inline-start: 3px solid var(--accent);
+      text-align: start;
+      margin-top: 16px;
+    }
+    .menu-wrap {
+      position: relative;
+      display: inline-block;
+    }
+    [role="menu"] {
+      margin-top: 6px;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    [role="menu"][hidden] {
+      display: none;
+    }
+    dialog {
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      max-width: 420px;
+    }
+    @media (forced-colors: active) {
+      .btn, .outer-card, .inner-card, input {
+        border: 1px solid ButtonText;
+      }
+      button:focus-visible, a:focus-visible, input:focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="sticky-header">
+    <strong>DSAF Clean Probe Target</strong>
+    <nav aria-label="Header Navigation">
+      <a href="#controls">Controls</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Interactive Accessibility &amp; Craft Baseline</h1>
+    <p>Tiếng Việt diacritics check: Ẫ Ỗ Ữ ặ ỵ with ample line-height and zero clipping.</p>
+
+    <div class="outer-card">
+      <div class="inner-card">
+        <h2 id="controls" style="margin-top: 0;">Concentric Geometry &amp; Controls</h2>
+        <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+          <button type="button" class="btn btn-primary" id="open-dialog-btn">Open settings dialog</button>
+          <button type="button" class="btn" disabled>Disabled action</button>
+          <div class="menu-wrap">
+            <button type="button" class="btn" id="menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu">
+              Actions menu
+            </button>
+            <div id="actions-menu" role="menu" aria-labelledby="menu-trigger" hidden>
+              <button type="button" role="menuitem" class="btn">Duplicate</button>
+              <button type="button" role="menuitem" class="btn">Archive</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section aria-label="APG Tabs" style="margin-top: 20px;">
+      <div class="tablist" role="tablist" aria-label="Sections">
+        <button type="button" role="tab" id="tab-1" class="btn tab" aria-selected="true" aria-controls="panel-1" tabindex="0">Overview</button>
+        <button type="button" role="tab" id="tab-2" class="btn tab" aria-selected="false" aria-controls="panel-2" tabindex="-1">Details</button>
+      </div>
+      <div role="tabpanel" id="panel-1" aria-labelledby="tab-1">
+        <p>Overview panel content reflows smoothly across 320px and 1440px viewports.</p>
+      </div>
+      <div role="tabpanel" id="panel-2" aria-labelledby="tab-2" hidden>
+        <p>Details panel content with full APG keyboard navigation.</p>
+      </div>
+    </section>
+
+    <form class="field-row" aria-label="Validation states">
+      <div>
+        <label for="email-invalid">Work email (invalid example)</label>
+        <input id="email-invalid" type="email" value="invalid@" aria-invalid="true" />
+      </div>
+      <div>
+        <label for="org-locked">Organization ID (disabled)</label>
+        <input id="org-locked" type="text" value="org_42" disabled />
+      </div>
+    </form>
+
+    <div class="rtl-box" dir="rtl" lang="ar">
+      <p>واجهة عربية نظيفة تدعم الاتجاه من اليمين إلى اليسار بدون قص أو تباعد أحرف.</p>
+    </div>
+
+    <dialog id="settings-dialog" aria-labelledby="dialog-title">
+      <h2 id="dialog-title" style="margin-top: 0;">Workspace Settings</h2>
+      <p>Press Escape or click Close to dismiss and restore focus.</p>
+      <button type="button" class="btn btn-primary" id="close-dialog-btn">Close</button>
+    </dialog>
+  </main>
+
+  <script>
+    // APG Tabs
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    function selectTab(nextTab) {
+      tabs.forEach((t) => {
+        const selected = t === nextTab;
+        t.setAttribute("aria-selected", String(selected));
+        t.tabIndex = selected ? 0 : -1;
+        const panel = document.getElementById(t.getAttribute("aria-controls"));
+        if (panel) panel.hidden = !selected;
+      });
+      nextTab.focus();
+    }
+    tabs.forEach((t, idx) => {
+      t.addEventListener("click", () => selectTab(t));
+      t.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          selectTab(tabs[(idx + 1) % tabs.length]);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          selectTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
+        }
+      });
+    });
+
+    // APG Dialog
+    const dialog = document.getElementById("settings-dialog");
+    const openBtn = document.getElementById("open-dialog-btn");
+    const closeBtn = document.getElementById("close-dialog-btn");
+    openBtn.addEventListener("click", () => {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+      closeBtn.focus();
+    });
+    closeBtn.addEventListener("click", () => {
+      if (typeof dialog.close === "function") dialog.close();
+      else dialog.removeAttribute("open");
+      openBtn.focus();
+    });
+    dialog.addEventListener("close", () => openBtn.focus());
+
+    // APG Menu
+    const menuTrigger = document.getElementById("menu-trigger");
+    const menu = document.getElementById("actions-menu");
+    const menuItems = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+    function setMenuOpen(open) {
+      menu.hidden = !open;
+      menuTrigger.setAttribute("aria-expanded", String(open));
+      if (open && menuItems[0]) menuItems[0].focus();
+    }
+    menuTrigger.addEventListener("click", () => setMenuOpen(menu.hidden));
+    menuTrigger.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMenuOpen(true);
+      }
+    });
+    menu.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const idx = menuItems.indexOf(document.activeElement);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuOpen(false);
+        menuTrigger.focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        menuItems[(idx + 1) % menuItems.length].focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        menuItems[(idx - 1 + menuItems.length) % menuItems.length].focus();
+      }
+    });
+  </script>
+</body>
+</html>

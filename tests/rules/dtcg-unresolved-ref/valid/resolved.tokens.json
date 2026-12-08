@@ -1,0 +1,13 @@
+{
+  "$description": "Alias to an existing token.",
+  "color": {
+    "blue": {
+      "$type": "color",
+      "$value": "#2563eb"
+    },
+    "brand": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    }
+  }
+}

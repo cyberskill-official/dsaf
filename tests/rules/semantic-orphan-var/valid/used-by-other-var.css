@@ -1,0 +1,5 @@
+:root {
+  --brand: #2563eb;
+  --action-bg: var(--brand);
+}
+.btn { background: var(--action-bg); }

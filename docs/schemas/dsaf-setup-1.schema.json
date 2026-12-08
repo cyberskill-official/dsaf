@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-setup-1.schema.json",
+  "title": "dsaf-setup/1",
+  "description": "Result of `dsaf setup --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "agent",
+    "scope",
+    "target",
+    "dryRun",
+    "skills",
+    "mcp",
+    "ci"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-setup/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "dryRun": {
+      "type": "boolean"
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "agent",
+          "scope",
+          "path",
+          "installedItems",
+          "dryRun"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "installedItems": {
+            "type": "array"
+          },
+          "dryRun": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "mcp": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "agent",
+          "scope",
+          "path",
+          "dryRun",
+          "serverKey",
+          "packageSpec"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "serverKey": {
+            "type": "string"
+          },
+          "packageSpec": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ci": {}
+  },
+  "additionalProperties": true
+}

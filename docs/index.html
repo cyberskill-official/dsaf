@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var savedScheme = localStorage.getItem("color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (e) {}
+  </script>
+  <title>DSAF v2026.12.1 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
+  <meta name="description" content="One command to audit contrast, 26 static HTML/JSX a11y rules, runtime table headers, Machado 2009 protan/deutan/tritan CVD, Forensic Browser 2.0, 20 behavioral WAI-ARIA APG patterns, 400% reflow, Mode S enterprise engineering (RSC barrels, registry.json, transitive peer graph, gzip budget), Shadow ::part() linting, 5-way &amp; bilingual parity, llms.txt &amp; llms-full.txt, motion tokens, multi-platform DTCG token export (CSS, Tailwind v4, Swift, Android XML), live DOM inspection + --patch preview, DESIGN.md export/diff/linter, and design tokens — locally, via 16-tool lazy MCP, or in GitHub CI (124 rules)." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="DSAF v2026.12.1 — UI, Accessibility &amp; Design Token Audit CLI" />
+  <meta property="og:description" content="Run npx @cyberskill/dsaf check to inspect accessibility, dark mode, layout bugs, and design system drift in seconds." />
+  <meta property="og:image" content="https://cyberskill-official.github.io/dsaf/assets/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://cyberskill-official.github.io/dsaf/assets/og-card.png" />
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand-link" href="#top" aria-label="DSAF v2026.12.1 — Home">
+        <span class="logo-badge" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+            <path d="M8 8h5a4 4 0 0 1 0 8H8z"></path>
+          </svg>
+        </span>
+        <span class="brand-title">DSAF v2026.12.1</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a class="nav-link" href="#how-it-works">How it works</a>
+        <a class="nav-link" href="#quickstart">Quickstart</a>
+        <a class="nav-link" href="#demos">Live Demos</a>
+        <a class="nav-link" href="#releases">Releases</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" class="btn btn-secondary" id="theme-toggle-btn">Theme</button>
+        <a class="btn btn-primary" href="https://www.npmjs.com/package/@cyberskill/dsaf">npm</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="hero-section">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Zero-dependency CLI · Agent Skill · CI Gate</p>
+          <h1 class="hero-title">Catch UI, accessibility, and token bugs before they ship.</h1>
+          <p class="lead">Run one command to check keyboard focus, light/dark contrast, mobile layouts, and design token drift — directly in your terminal, inside Claude/Cursor/Codex/Antigravity, or in GitHub CI.</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#quickstart">Start in 30 seconds</a>
+            <a class="btn btn-secondary" href="./demo/preview-shell.html">Compare Preview Demo</a>
+            <a class="btn btn-secondary" href="./demo/sample-report.html">Sample Audit Report</a>
+          </div>
+        </div>
+
+        <section class="terminal-card" aria-label="One-command quick start">
+          <div class="code-head">
+            <span class="badge badge--mono">Quick Start</span>
+            <button type="button" class="copy-btn" data-copy-target="hero-cmd" aria-label="Copy quick start commands">Copy</button>
+          </div>
+          <div role="region" aria-label="Quick start commands">
+            <pre><code id="hero-cmd"># 1. Scan any project directory
+npx @cyberskill/dsaf check .
+
+# 2. Install AI skill + MCP tool config
+npx @cyberskill/dsaf setup --agent claude
+
+# 3. Export an interactive HTML report
+npx @cyberskill/dsaf audit . --html report.html</code></pre>
+          </div>
+          <p class="terminal-note">Works on Node &ge; 20 with zero runtime dependencies. Playwright checks are optional for live browser audits.</p>
+        </section>
+      </div>
+    </section>
+
+    <section id="how-it-works" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">How it works in 3 simple steps</h2>
+            <p class="section-sub">Works whether your app uses a full design system library or plain CSS and Tailwind.</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <p class="step-num">STEP 01</p>
+            <h3>Scan your repo or URL</h3>
+            <p>Auto-detects your stack, checks DTCG tokens, CSS focus rings, dark-mode contrast, and maps every defect to real user personas.</p>
+          </article>
+          <article class="card">
+            <p class="step-num">STEP 02</p>
+            <h3>Preview fixes safely</h3>
+            <p>Inspect clean Before vs. Pragmatic vs. North-Star drafts in an offline preview shell, or fix safe CSS issues with <code>dsaf fix</code>.</p>
+          </article>
+          <article class="card">
+            <p class="step-num">STEP 03</p>
+            <h3>Guard PRs &amp; keep repos current</h3>
+            <p>Block accessibility regressions in GitHub CI with SARIF reports and keep skills, guardrails, and workflows updated automatically with <code>dsaf update</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Pick your workflow</h2>
+            <p class="section-sub">Copy the exact command or workflow snippet for local checks, AI agents, or CI.</p>
+          </div>
+        </div>
+
+        <div role="tablist" class="tab-list" focusgroup="tablist nomemory" aria-label="DSAF workflows">
+          <button type="button" role="tab" id="tab-check" aria-selected="true" aria-controls="panel-check" tabindex="0" focusgroupstart>Quick Check</button>
+          <button type="button" role="tab" id="tab-agent" aria-selected="false" aria-controls="panel-agent" tabindex="-1">AI Agents &amp; MCP</button>
+          <button type="button" role="tab" id="tab-ci" aria-selected="false" aria-controls="panel-ci" tabindex="-1">GitHub CI Gate</button>
+          <button type="button" role="tab" id="tab-fix" aria-selected="false" aria-controls="panel-fix" tabindex="-1">Fix &amp; Auto-Update</button>
+        </div>
+
+        <div class="panels-stack">
+          <div role="tabpanel" id="panel-check" aria-labelledby="tab-check">
+            <div class="panel-card">
+              <h3>Audit any folder in one command</h3>
+              <p>Shows Floor blockers, Reflex warnings, token compliance %, and impacted user personas — or renders a shareable offline HTML file.</p>
+              <div class="code-block" role="region" aria-label="Quick check CLI commands">
+                <div class="code-head">
+                  <span class="badge badge--mono">Terminal</span>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-check" aria-label="Copy quick check commands">Copy</button>
+                </div>
+                <pre><code id="cmd-check">npx @cyberskill/dsaf check . --changed origin/main --format dense
+npx @cyberskill/dsaf ds-manifest . --json
+npx @cyberskill/dsaf rules --for src/styles.css,src/Button.tsx --format dense
+npx @cyberskill/dsaf audit . --html audit-report.html --out ./audit-output
+npx @cyberskill/dsaf doctor . --refresh-receipts
+npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN.md --browser webkit</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden="until-found">
+            <div class="panel-card">
+              <h3>One command for Skill + 16-Tool Lazy MCP + DS Plugin</h3>
+              <p><code>dsaf setup</code> installs the thin-router skill and registers the lazy-load async 13-tool MCP server (original 8 plus <code>dsaf_design_md</code>, <code>dsaf_adoption</code>, <code>dsaf_ds_manifest</code>, <code>dsaf_rules_for</code>, and <code>dsaf_classify_diff</code> with <code>format: "dense"</code> and zero heavy static imports at startup; read-only on project files unless <code>dsaf_audit</code> receives <code>outDir</code>) without overwriting your existing config, or compile your repo's DS into an installable agent plugin via <code>dsaf guardrails --plugin</code>.</p>
+              <div class="code-block" role="region" aria-label="Agent skill and MCP setup commands">
+                <div class="code-head">
+                  <span class="badge badge--mono">Setup, MCP &amp; DS Plugin</span>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-agent" aria-label="Copy agent setup and MCP commands">Copy</button>
+                </div>
+                <pre><code id="cmd-agent"># Claude, Cursor, Codex, Antigravity, or all at once
+npx @cyberskill/dsaf setup --agent all --scope user
+
+# Query machine-readable CLI/MCP manifest or compile a standalone DS plugin
+npx @cyberskill/dsaf manifest --json
+npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
+
+# Or install only the MCP server entry into the current project
+npx @cyberskill/dsaf mcp install --agent cursor --scope project</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-ci" aria-labelledby="tab-ci" hidden="until-found">
+            <div class="panel-card">
+              <h3>Block accessibility &amp; CSS regressions on PRs</h3>
+              <p>Uploads SARIF 2.1.0 alerts to GitHub Code Scanning and posts a sticky persona-impact summary comment on every pull request.</p>
+              <div class="code-block" role="region" aria-label="GitHub Actions DSAF workflow">
+                <div class="code-head">
+                  <span class="badge badge--mono">.github/workflows/dsaf-gate.yml</span>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-ci" aria-label="Copy GitHub Actions DSAF workflow">Copy</button>
+                </div>
+                <pre><code id="cmd-ci">name: DSAF Gate
+on: [pull_request]
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+jobs:
+  dsaf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cyberskill-official/dsaf@v2026
+        with:
+          target: .
+          fail-on-floor: "true"
+          upload-sarif: "true"
+          comment-pr: "true"</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-fix" aria-labelledby="tab-fix" hidden="until-found">
+            <div class="panel-card">
+              <h3>Safe fixes, CI guardrails &amp; automatic updates</h3>
+              <p>Preview safe CSS fixes with <code>dsaf fix src --dry-run</code>, wire edit-time hooks and GitHub workflows with <code>dsaf setup</code>, or keep external repos synced weekly via <code>dsaf update</code>.</p>
+              <div class="code-block" role="region" aria-label="Fix, setup, and update CLI commands">
+                <div class="code-head">
+                  <span class="badge badge--mono">Fix, Setup &amp; Update</span>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-fix" aria-label="Copy fix, setup, and update commands">Copy</button>
+                </div>
+                <pre><code id="cmd-fix">npx @cyberskill/dsaf fix src --dry-run
+npx @cyberskill/dsaf fix src --apply --backup
+npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
+npx @cyberskill/dsaf update .</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="demos" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Live Interactive Demos</h2>
+            <p class="section-sub">Explore the before/after UI workbench and an editorial HTML audit report — built cleanly with native container queries and zero external frameworks.</p>
+          </div>
+          <div class="demo-links">
+            <a class="btn btn-primary" href="./demo/preview-shell.html">Open Preview Shell</a>
+            <a class="btn btn-secondary" href="./demo/sample-report.html">Open Sample Report</a>
+          </div>
+        </div>
+
+        <figure class="showcase-frame">
+          <img class="showcase-img showcase-img--light" src="./assets/preview-shell-showcase.png" alt="DSAF Preview Shell in Light mode comparing Before, Track A Pragmatic, and Track B North-Star UI on a workspace billing screen" width="1440" height="900" decoding="async" />
+          <img class="showcase-img showcase-img--dark" src="./assets/preview-shell-showcase-dark.png" alt="DSAF Preview Shell in Dark mode comparing Before, Track A Pragmatic, and Track B North-Star UI on a workspace billing screen" width="1440" height="900" decoding="async" />
+        </figure>
+      </div>
+    </section>
+
+    <section id="releases" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Recent Releases</h2>
+            <p class="section-sub">Verified highlights across recent DSAF milestones.</p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/cyberskill-official/dsaf/releases">GitHub Releases</a>
+        </div>
+
+        <div role="region" aria-label="Release notes summary table">
+          <div class="table-wrap">
+            <table role="table">
+            <thead class="table-head" role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">Version</th>
+                <th role="columnheader" scope="col">Highlights</th>
+                <th role="columnheader" scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.1</span></th>
+                <td role="cell" data-label="Highlights">26 Static HTML/JSX A11y Rules, 11.2x Runtime &amp; 2.36x Pipeline Speedups, Multi-Platform Token Export &amp; Wave 9 Calibration: zero-dep <code>dsaf/a11y-*</code> Floor rules + <code>dsaf/runtime-table-headers</code> (124 rules, 0 clean FPs, 20/20 Neutral &amp; 21/21 Forensic UX), <code>axe.run</code> <code>preload: false</code> (11.2x faster), single-pass workspace cache (-45% RSS), refined <code>Mode S</code> recon, multi-platform DTCG export (<code>dtcg</code>, <code>css</code>, <code>tailwind-v4</code>, <code>ios-swift</code>, <code>android-xml</code>), expanded <code>dsaf fix</code> auto-fixes, and 0 IBM EA / 0 DSAF / 100-100-100 Lighthouse docs.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.17.0</span></th>
+                <td role="cell" data-label="Highlights">20-Pattern Behavioral APG Suite, Tritanopia/Hover-Invalid Forensic &amp; Interactive Patch Inspect: executable keyboard contracts across 20 APG patterns, Machado tritanopia, CDP <code>:hover</code> on <code>aria-invalid</code>, <code>contenteditable</code> iOS check, Surface-calibrated accent budgets, <code>--reflow-400</code>, Zero-JS <code>&lt;details&gt;</code>/form check, <code>--inline-screenshots</code>, <code>--llms-full</code>, non-destructive <code>dsaf inspect --patch</code>/<code>--interactive</code>, transitive optional-peer BFS graph, and Shadow DOM <code>::part()</code> linting (97 rules).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.16.0</span></th>
+                <td role="cell" data-label="Highlights">Mode S Enterprise Engineering &amp; Spec-from-Config: RSC <code>'use client'</code> barrel check, <code>registry.json</code> schema validator, optional-peer leak, animation lib dedup, <code>gzipSync</code> CSS/JS bundle budget, context-gated motion token guard, 20-pattern WAI-ARIA APG suite, 5-way &amp; bilingual parity, <code>llms.txt</code> compiler (<code>--llms-txt</code>), Spec-from-Config <code>docs/rules-reference.md</code>, and <code>dsaf inspect</code> / 16th MCP tool <code>dsaf_inspect</code> (95 rules).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.15.0</span></th>
+                <td role="cell" data-label="Highlights">Forensic Browser 2.0: Open Shadow DOM piercing across probes, Pixel-Diff Focus Appearance (WCAG 2.4.7 &amp; <code>--focus-aaa</code> 2.4.13), 5 forensic resilience probes (WCAG 1.4.12 text-spacing, 1.4.4 200% zoom, Dark-Mode light-patch &amp; nested ThemeScope/portal leaks, Canvas diacritics <code>Ẫ Ỗ Ữ ặ ỵ</code> + mobile <code>&lt; 16px</code> iOS input + Invalid/Disabled OKLab &Delta;E, <code>--zero-js</code> fallback), 3-engine <code>chromium|firefox|webkit</code> support, <code>--max-accent-area</code> 60-30-10 screen budget, and <code>--annotate-failures</code> overlay gallery (86 rules).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.14.0</span></th>
+                <td role="cell" data-label="Highlights"><code>DESIGN.md</code> Full Compiler, Diff &amp; Linter (interleaved <code>yaml</code> blocks, <code>omitted</code>, Levenshtein hints, external anchor validation, MD3 color-family orphan detection, <code>token-like-ignored</code>, <code>fixSectionOrder</code>, bi-directional <code>export</code> to DTCG / CSS / Tailwind v4 <code>@theme</code>, semantic <code>diff</code>, 15-tool MCP), Machado 2009 CVD Color-Blind Distinctness &amp; USWDS/Material Tonal Grade Scale Math, CI Honesty Verdict (fail-closed <code>--fail-on-soft-skip</code>), Build Provenance SHA-256 &amp; Manifest Coverage checks in <code>doctor.mjs</code>, and Cross-OS Advisory Ratchet Tolerance (76 rules).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.13.0</span></th>
+                <td role="cell" data-label="Highlights">Agent-Native Runtime: Thin-Router <code>skill/SKILL.md</code> (&le; 120 lines) &amp; single-source <code>command-manifest.mjs</code> (<code>dsaf manifest --json</code>), Lazy-Load Async 13-Tool MCP Server (<code>mcp-server.mjs</code>: original 8 + <code>dsaf_design_md</code>, <code>dsaf_adoption</code>, <code>dsaf_ds_manifest</code>, <code>dsaf_rules_for</code>, <code>dsaf_classify_diff</code>, serialized stdio queue, zero heavy imports at <code>initialize</code>/<code>tools/list</code>), Lossless <code>--format dense</code> agent compression (&ge; 50% size reduction across pipeline, tokens, hooks, DS manifest, and MCP), Mechanical CLI startup &amp; import budgets (<code>scripts/command-costs.json</code>), DS Machine Contract &amp; Concern-Routed Rules (<code>dsaf ds-manifest</code>, <code>dsaf rules --for</code> / <code>--diff</code>), Installable DS Agent Plugin Compiler (<code>dsaf guardrails --plugin</code> emitting <code>plugin.json</code>, <code>SKILL.md</code>, contrast-verified <code>DESIGN.md</code>, <code>tokens.css</code>, <code>check-design-discipline.mjs</code>), and Repo-Only Offline Vibe Evals (<code>benchmarks/vibe-evals/</code>, 12 prompts across 4 Surface Modes, excluded from npm).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.12.0</span></th>
+                <td role="cell" data-label="Highlights">Component Adoption, Prop Census &amp; Story Coverage (<code>dsaf adoption</code> / <code>audit-adoption.mjs</code>: opportunity-weighted DS vs raw HTML <code>&lt;button&gt;/&lt;input&gt;/&lt;select&gt;/&lt;textarea&gt;/&lt;dialog&gt;/&lt;table&gt;</code> census, <code>{...props}</code> &amp; style/class overrides, <code>.dsaf/rules.json</code> <code>deprecatedProps</code>, Mode S <code>storyCoveragePct</code>), Churn-Proof Finding Baselines (<code>dsaf baseline write</code>, <code>--finding-baseline</code>, <code>--scope new</code>, <code>--fail-on-new</code> with line-number-free keys &amp; <code>resolvedBaselineEntries</code>), Cryptographic SHA-256 Receipts (<code>.dsaf/waivers.json</code> &amp; <code>scores.json</code> <code>evidence</code> verification, <code>doctor</code> <code>receipt_drift</code> &amp; <code>--refresh-receipts</code>), and 4-signal Static Visual-Impact PR Diff Classifier (<code>dsaf classify-diff</code> / <code>dsaf check --changed &lt;baseRef&gt;</code> routing <code>"logic-only"</code>, <code>"appearance-only"</code>, and <code>"interaction-affecting"</code>).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.11.0</span></th>
+                <td role="cell" data-label="Highlights">5 Zero-Tolerance Browser Probes (CDP disabled <code>:hover</code>, disabled cursor hit-test, nested Modal Escape-stack + trigger focus restoration across Chromium &amp; <code>--browser webkit</code>, <code>forced-colors: active</code>, outcome-driven Storybook <code>waitForStoryReadiness</code>), WCAG 2.2 behavioral probes (<code>2.4.11</code>, <code>2.5.3</code>, <code>2.5.2</code>) &amp; WAI-ARIA pattern probes, deterministic Visual Craft &amp; advisory <code>0..100</code> AI-slop engine (<code>audit-craft-slop.mjs</code> with square-callout exception), anti-flaky <code>--mask</code> &amp; animation/caret freeze screenshot stabilization, live <code>--brand DESIGN.md</code> verification, multi-page <code>--routes</code> consistency grading, and expanded CWV telemetry (<code>tbtEstimateMs</code>, render-blocking count, oversized images, font-display, optional <code>--lighthouse</code>).</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Verified + Ready</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.10.0</span></th>
+                <td role="cell" data-label="Highlights"><code>DESIGN.md</code> Superpower (<code>dsaf design-md</code> Schema A/B parser, WCAG/APCA contrast &amp; 7 design-intent sections, 4-vertex <code>figma-diff --design-md</code>, <code>guardrails --design-md</code>), scale-aware token drift (<code>exact</code>/<code>near</code>/<code>novel</code>), <code>light-dark()</code> &amp; role contrast matrix, CSS proliferation census, 11 new static hook rules + <code>--gate pre-edit</code> + 3 new auto-fixes, and FR5 mandatory <code>N/A</code> ownership (<code>--strict-na</code>) + 2026 UX/UI doctrine.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.7</span></th>
+                <td role="cell" data-label="Highlights">30-round hardening &amp; monorepo stabilization (Rounds 131–160): mixed mode-file + <code>$extensions.mode</code> hoisting, flat component slug pairing, space refs, scoped <code>--ds-css</code> discovery, dual wrapper-prefix &amp; mode+prefix Figma triangulation, isolated <code>&lt;style jsx&gt;</code> scopes &amp; escape-mapped Floor auto-fixes, YAML apostrophe/comment parsing, idempotent hook checks, UNC/Windows URIs, and container theme-toggle verification.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.6</span></th>
+                <td role="cell" data-label="Highlights">10-round blind-audit hardening sweep (Rounds 121–130): hardened <code>ci-report.mjs</code> multiline JSX/opening-tag comment &amp; nested attribute quote tracking, PascalCase <code>&lt;Style&gt;</code>/<code>&lt;Script&gt;</code> handling, full-file <code>isTsNonNullBang</code> &amp; <code>isCtrlParenAt</code> lookback, TS modifier generic defaults &amp; template prefixes, <code>findBlockCommentOpenBack</code> JSX/postfix-operator/keyword-quote lexing, CSS <code>${...}</code> gap masking, and quoted Tailwind arbitrary bracket strings.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.5</span></th>
+                <td role="cell" data-label="Highlights">25-round blind-audit hardening sweep (Rounds 96–120): hardened CSS-in-JS conditional spread &amp; outline focus guards, quote-aware Tailwind variant splitting &amp; <code>@apply</code> remediation, multiline inline waivers, Stylis <code>//</code> template comments, generic JSX <code>&lt;Comp&lt;T&gt;&gt;</code> tags, JS regex/closing-tag disambiguation in <code>ci-report.mjs</code>, and YAML comment parsing in <code>recon.mjs</code>.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.4</span></th>
+                <td role="cell" data-label="Highlights">39-round blind-audit hardening sweep (Rounds 57–95): hardened W3C DTCG <code>$extends</code>/mode resolution, dark-mode CSS override precedence, <code>&lt;style jsx&gt;</code> &amp; CSS-in-JS focus composition, balanced nested-bracket Tailwind rules, Base UI <code>data-[focus-visible]</code> parity, dynamic color expressions, and guardrail/pipeline accuracy.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.3</span></th>
+                <td role="cell" data-label="Highlights">Added universal auto-distribution &amp; freshness checks (<code>dsaf update</code>, cached npm update notices, <code>cyberskill-official/dsaf@v2026</code> floating channel, <code>dsaf setup --with-ci --with-auto-update</code>, <code>doctor</code> Check #7, <code>@latest</code> MCP default), removed built-in auto-evolve scaffolding (8-tool MCP), and completed a full-codebase scanner, runtime, Preview Shell, and CLI hardening sweep.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Zero-Dep + Auto-Update</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.2</span></th>
+                <td role="cell" data-label="Highlights">Added 1-command onboarding (<code>dsaf check</code>, <code>dsaf setup</code>, <code>dsaf mcp install</code>); linked findings directly to user personas; added standalone HTML reports (<code>--html</code>); added live tab/disclosure/theme runtime checks; redesigned Preview Shell and docs homepage cleanly without filler boxes; adopted <code>auto-evolve-strategy v1.2.0</code>.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Zero-Dep + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.1</span></th>
+                <td role="cell" data-label="Highlights">Uncapped signal-driven personas + <code>.dsaf/personas.custom.json</code> merge; container-query Preview Shell responsiveness and simulated tablet/mobile checks.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Container + Playwright</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.0</span></th>
+                <td role="cell" data-label="Highlights">Added <code>dsaf personas</code>, 9th MCP tool, CSS Nesting (<code>&amp;</code>) + Base UI rules, monorepo DTCG discovery, and mobile header/pill/table runtime probes.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Playwright + OIDC</span></td>
+              </tr>
+            </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div id="copy-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div><strong>DSAF v2026.12.1</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
+      <div class="footer-links">
+        <a href="https://github.com/cyberskill-official/dsaf">GitHub</a>
+        <a href="https://www.npmjs.com/package/@cyberskill/dsaf">npm</a>
+        <a href="./demo/preview-shell.html">Preview Shell</a>
+        <a href="./demo/sample-report.html">Sample Report</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

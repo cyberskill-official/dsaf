@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@theme {
+  --brand-primary: #1d4ed8;
+}

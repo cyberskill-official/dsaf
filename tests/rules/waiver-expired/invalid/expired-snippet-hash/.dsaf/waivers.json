@@ -1,0 +1,12 @@
+{
+  "waivers": [
+    {
+      "rule": "dsaf/important-override",
+      "file": "src/a.css",
+      "snippetHash": "ec56d316eee19a4a58282dca6c781db8c04b23f7c605b23d555746ee3a0593ed",
+      "reason": "Third-party widget cascade needs the override",
+      "owner": "web-platform",
+      "expires": "2026-01-01"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "$description": "Child rounder than its parent.",
+  "concentricPairs": [
+    {
+      "label": "card > button",
+      "parentRadiusPx": 8,
+      "childRadiusPx": 16,
+      "paddingPx": 8
+    }
+  ]
+}

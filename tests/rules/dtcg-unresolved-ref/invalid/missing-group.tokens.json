@@ -1,0 +1,9 @@
+{
+  "$description": "Alias into a group that does not exist.",
+  "color": {
+    "brand": {
+      "$type": "color",
+      "$value": "{palette.blue.600}"
+    }
+  }
+}

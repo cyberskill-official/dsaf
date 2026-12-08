@@ -1,0 +1,7 @@
+{
+  "color": {
+    "ink": { "$type": "color", "$value": "#0f172a" },
+    "brand": { "$type": "color", "$value": "#1d4ed8" }
+  },
+  "space": { "md": { "$type": "dimension", "$value": "24px" } }
+}

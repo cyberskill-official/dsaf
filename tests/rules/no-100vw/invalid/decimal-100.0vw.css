@@ -1,0 +1,2 @@
+/* 100.0vw is the same length as 100vw. */
+.hero { width: 100.0vw; }

@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var saved = localStorage.getItem("dsaf-report-theme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (e) {}
+  </script>
+  <title>DSAF Audit Report — billing-web-specimen</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #F6F7F9;
+      --surface: #FFFFFF;
+      --surface-alt: #EEF1F5;
+      --border: #D8DFE8;
+      --border-strong: #5E6F88;
+      --fg: #101926;
+      --muted: #455264;
+      --accent: #132540;
+      --pass-bg: #E7F3EC;
+      --pass-border: #A9D4BC;
+      --pass-fg: #0D5935;
+      --warn-bg: #FCF3DC;
+      --warn-border: #D9B75A;
+      --warn-fg: #664900;
+      --fail-bg: #FDECEC;
+      --fail-border: #E5A5A5;
+      --fail-fg: #8E1B1B;
+      --ring: #132540;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+      &:has(> head > meta[name="color-scheme"][content="dark"]) {
+        color-scheme: dark;
+        --bg: #0B111B;
+        --surface: #121B29;
+        --surface-alt: #182334;
+        --border: #283549;
+        --border-strong: #6A7A91;
+        --fg: #EBF0F7;
+        --muted: #B6C2D4;
+        --accent: #F4BA17;
+        --pass-bg: #123326;
+        --pass-border: #2A6E53;
+        --pass-fg: #7DE0B1;
+        --warn-bg: #362C12;
+        --warn-border: #8A6E1C;
+        --warn-fg: #F7D469;
+        --fail-bg: #3D191B;
+        --fail-border: #8F373B;
+        --fail-fg: #F7A3A7;
+        --ring: #F4BA17;
+      }
+
+      &:has(> head > meta[name="color-scheme"][content="light"]) {
+        color-scheme: light;
+      }
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+        --bg: #0B111B;
+        --surface: #121B29;
+        --surface-alt: #182334;
+        --border: #283549;
+        --border-strong: #6A7A91;
+        --fg: #EBF0F7;
+        --muted: #B6C2D4;
+        --accent: #F4BA17;
+        --pass-bg: #123326;
+        --pass-border: #2A6E53;
+        --pass-fg: #7DE0B1;
+        --warn-bg: #362C12;
+        --warn-border: #8A6E1C;
+        --warn-fg: #F7D469;
+        --fail-bg: #3D191B;
+        --fail-border: #8F373B;
+        --fail-fg: #F7A3A7;
+        --ring: #F4BA17;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms; animation-duration: 0.01ms; }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+    }
+
+    a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+
+    .skip-link {
+      position: fixed;
+      left: 16px;
+      top: 12px;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      border: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      z-index: 100;
+      background: var(--surface);
+      color: var(--fg);
+      border-radius: 8px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus,
+    .skip-link:focus-visible {
+      width: auto;
+      height: auto;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      padding: 8px 16px;
+      clip-path: none;
+      border: 2px solid var(--ring);
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-block: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--surface-alt); }
+
+    .report-head {
+      padding: 28px 0 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .report-head > div {
+      min-width: 0;
+      max-width: 100%;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: clamp(1.375rem, 1rem + 1.5vw, 2rem);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      overflow-wrap: anywhere;
+    }
+    .meta-line {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      overflow-wrap: anywhere;
+    }
+
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .stat-label {
+      margin: 0 0 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .stat-val {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--fg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      line-height: 1;
+    }
+    .pill--pass { background: var(--pass-bg); border-color: var(--pass-border); color: var(--pass-fg); }
+    .pill--warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-fg); }
+    .pill--fail { background: var(--fail-bg); border-color: var(--fail-border); color: var(--fail-fg); }
+
+    .tablist {
+      display: flex;
+      overflow-x: auto;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+      scrollbar-width: thin;
+      scroll-padding-inline: 12px;
+    }
+    [role="tab"] {
+      position: relative;
+      flex: none;
+      appearance: none;
+      border: 1px solid transparent; /* stays visible in forced-colors mode */
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 9px 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    [role="tab"]:hover { color: var(--fg); }
+    [role="tab"]:focus-visible,
+    .table-wrap:focus-visible {
+      outline-offset: -2px;
+    }
+    [role="tab"][aria-selected="true"] {
+      color: var(--fg);
+    }
+    [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 8px 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    [role="tabpanel"] {
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+    .panel-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .table-wrap {
+      overflow: auto;
+      max-inline-size: 100%;
+      container-type: inline-size;
+      border-radius: inherit;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 12px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+    thead th {
+      background: var(--surface-alt);
+      font-weight: 700;
+      font-size: 13px;
+    }
+    tbody tr:last-child th,
+    tbody tr:last-child td { border-bottom: 0; }
+    code, .mono-text {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      overflow-wrap: anywhere;
+    }
+    .sub-line {
+      margin-top: 3px;
+      font-weight: 400;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .muted-cell {
+      color: var(--muted);
+      padding: 20px 16px;
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tbody tr {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+      }
+      tbody tr:last-child { border-bottom: 0; }
+      tbody th, tbody td {
+        padding: 4px 0;
+        border-bottom: 0;
+      }
+      tbody td[data-label]::before {
+        content: attr(data-label) ": ";
+        font-weight: 600;
+        color: var(--muted);
+        margin-right: 6px;
+      }
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+    }
+    .metric-cell {
+      background: var(--surface);
+      padding: 14px 16px;
+    }
+    .metric-k { font-size: 12.5px; color: var(--muted); margin: 0 0 2px; }
+    .metric-v { font-family: var(--font-mono); font-size: 15px; font-weight: 600; margin: 0; }
+    .gallery-section { margin-top: 20px; }
+    .gallery-section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 10px; }
+    .gallery-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .gallery-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; overflow-wrap: anywhere; }
+    .gallery-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .gallery-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); margin-top: 8px; display: block; }
+
+    .report-foot {
+      padding: 24px 0 36px;
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metrics-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <span>DSAF Audit Report</span>
+        <span class="pill pill--pass">PASS</span>
+      </div>
+      <div class="top-actions">
+        <a class="btn" href="./preview-shell.html">Open Preview Shell</a>
+        <button type="button" class="btn" id="theme-toggle-btn">Switch theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap" id="main-content">
+    <section class="report-head">
+      <div>
+        <h1>billing-web-specimen</h1>
+        <p class="meta-line">Topology: <strong>Mode C</strong> (Mode C — Product Conformance &amp; Drift) · Surface: <strong>operate</strong> · DSAF v2026.12.1</p>
+      </div>
+      <span class="pill">2026-12-06</span>
+    </section>
+
+    <section class="summary-strip" aria-label="Audit key counts">
+      <div class="stat">
+        <p class="stat-label">Floor Defects</p>
+        <p class="stat-val">0</p>
+      </div>
+      <div class="stat">
+        <p class="stat-label">Reflex Warnings</p>
+        <p class="stat-val">4</p>
+      </div>
+      <div class="stat">
+        <p class="stat-label">Token Compliance</p>
+        <p class="stat-val">92.7%</p>
+      </div>
+      <div class="stat">
+        <p class="stat-label">Personas Checked</p>
+        <p class="stat-val">10</p>
+      </div>
+    </section>
+    
+
+    <div class="tabs">
+      <div role="tablist" class="tablist" focusgroup="tablist nomemory" aria-label="Audit report sections">
+        <button type="button" role="tab" id="tab-findings" aria-selected="true" focusgroupstart>Findings (4)</button>
+        <button type="button" role="tab" id="tab-personas" aria-selected="false">Persona Matrix (10)</button>
+        <button type="button" role="tab" id="tab-tokens" aria-selected="false">Tokens &amp; Telemetry</button>
+      </div>
+
+      <div role="tabpanel" aria-labelledby="tab-findings">
+        <div class="panel-box">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Active findings mapped to personas">
+            <table role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th role="columnheader" scope="col">Rule &amp; Detail</th>
+                  <th role="columnheader" scope="col">Tier</th>
+                  <th role="columnheader" scope="col">Location</th>
+                  <th role="columnheader" scope="col">Personas Impacted</th>
+                </tr>
+              </thead>
+              <tbody role="rowgroup">
+                <tr role="row">
+              <th role="rowheader" scope="row" data-label="Rule"><code>dsaf/hardcoded-color</code><div class="sub-line">Hardcoded hex color <code>#ffffff</code> outside token definitions; bind <code>--dsaf-surface-elevated</code>.</div></th>
+              <td role="cell" data-label="Tier"><span class="pill pill--warn">Reflex</span></td>
+              <td role="cell" data-label="Location"><code>src/components/PlanSummaryCard.tsx:28</code></td>
+              <td role="cell" data-label="Personas"><span class="mono-text">P04, P08</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Rule"><code>dsaf/hardcoded-color</code><div class="sub-line">Hardcoded hex color <code>#f8fafc</code> outside token definitions; bind <code>--dsaf-surface-subtle</code>.</div></th>
+              <td role="cell" data-label="Tier"><span class="pill pill--warn">Reflex</span></td>
+              <td role="cell" data-label="Location"><code>src/components/UpgradeBanner.tsx:14</code></td>
+              <td role="cell" data-label="Personas"><span class="mono-text">P04, P07, P08</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Rule"><code>dsaf/hardcoded-color</code><div class="sub-line">Hardcoded hex color <code>#0f172a</code> outside token definitions; bind <code>--dsaf-ink-primary</code>.</div></th>
+              <td role="cell" data-label="Tier"><span class="pill pill--warn">Reflex</span></td>
+              <td role="cell" data-label="Location"><code>src/components/InvoiceBadge.tsx:19</code></td>
+              <td role="cell" data-label="Personas"><span class="mono-text">P04, P08</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Rule"><code>dsaf/off-grid-spacing</code><div class="sub-line">Off-grid spacing literal <code>18px</code>; snap to <code>16px</code> or <code>20px</code> grid token.</div></th>
+              <td role="cell" data-label="Tier"><span class="pill pill--warn">Reflex</span></td>
+              <td role="cell" data-label="Location"><code>src/styles/billing.css:64</code></td>
+              <td role="cell" data-label="Personas"><span class="mono-text">P01, P03</span></td>
+            </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div role="tabpanel" aria-labelledby="tab-personas" hidden="until-found">
+        <div class="panel-box">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Persona impact matrix">
+            <table role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th role="columnheader" scope="col">Persona &amp; Axis</th>
+                  <th role="columnheader" scope="col">Viewport</th>
+                  <th role="columnheader" scope="col">Signal</th>
+                  <th role="columnheader" scope="col">Impact</th>
+                </tr>
+              </thead>
+              <tbody role="rowgroup">
+                <tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P01</strong> · First-Time Visitor (Cold Arrival)<div class="sub-line">Onboarding &amp; Information Architecture</div></th>
+              <td role="cell" data-label="Viewport">1440x900</td>
+              <td role="cell" data-label="Signal"><code>signal:baseline</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--warn">1 issue</span><div class="sub-line"><code>dsaf/off-grid-spacing</code></div></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P02</strong> · Keyboard-Only Power User<div class="sub-line">Keyboard Navigation &amp; Focus Discipline</div></th>
+              <td role="cell" data-label="Viewport">1280x800</td>
+              <td role="cell" data-label="Signal"><code>signal:baseline</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--pass">Clean</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P03</strong> · Mobile Commuter (390px One-Handed + 3G)<div class="sub-line">Responsive Layout &amp; Touch Ergonomics</div></th>
+              <td role="cell" data-label="Viewport">390x844</td>
+              <td role="cell" data-label="Signal"><code>signal:baseline</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--warn">1 issue</span><div class="sub-line"><code>dsaf/off-grid-spacing</code></div></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P04</strong> · Low-Vision &amp; Reduced-Motion Reader<div class="sub-line">Contrast, Zoom 200% &amp; Motion Sensitivity</div></th>
+              <td role="cell" data-label="Viewport">720x900</td>
+              <td role="cell" data-label="Signal"><code>signal:baseline</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--warn">3 issues</span><div class="sub-line"><code>dsaf/hardcoded-color</code></div></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P05</strong> · International / Heavy-Data Stress User<div class="sub-line">Localization Diacritics &amp; Scale Resilience</div></th>
+              <td role="cell" data-label="Viewport">768x1024</td>
+              <td role="cell" data-label="Signal"><code>signal:baseline</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--pass">Clean</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P06</strong> · Form-Error &amp; Browser Autofill User<div class="sub-line">Form Validation, Labels &amp; Autofill Ergonomics</div></th>
+              <td role="cell" data-label="Viewport">390x844</td>
+              <td role="cell" data-label="Signal"><code>signal:forms_autofill</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--pass">Clean</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P07</strong> · Billing &amp; Seat Quota Manager<div class="sub-line">High-Risk Plan Confirmation &amp; Clarity</div></th>
+              <td role="cell" data-label="Viewport">1440x900</td>
+              <td role="cell" data-label="Signal"><code>signal:operate_billing</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--warn">1 issue</span><div class="sub-line"><code>dsaf/hardcoded-color</code></div></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P08</strong> · Night-Shift Dark-Mode Browser<div class="sub-line">Dark Surface Cohesion &amp; Eye Strain</div></th>
+              <td role="cell" data-label="Viewport">1440x900</td>
+              <td role="cell" data-label="Signal"><code>signal:dark_mode</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--warn">3 issues</span><div class="sub-line"><code>dsaf/hardcoded-color</code></div></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P09</strong> · Invoice &amp; Audit Table Analyst<div class="sub-line">Dense Data Scanability &amp; Export Flow</div></th>
+              <td role="cell" data-label="Viewport">1280x800</td>
+              <td role="cell" data-label="Signal"><code>signal:dense_tables</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--pass">Clean</span></td>
+            </tr>
+<tr role="row">
+              <th role="rowheader" scope="row" data-label="Persona"><strong>P10</strong> · Constrained Bandwidth Operator<div class="sub-line">Graceful Loading &amp; Offline Resilience</div></th>
+              <td role="cell" data-label="Viewport">390x844</td>
+              <td role="cell" data-label="Signal"><code>signal:low_bandwidth</code></td>
+              <td role="cell" data-label="Impact"><span class="pill pill--pass">Clean</span></td>
+            </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div role="tabpanel" aria-labelledby="tab-tokens" hidden="until-found">
+        <div class="panel-box">
+          <div class="metrics-grid">
+            <div class="metric-cell"><p class="metric-k">UI &amp; Style Files Scanned</p><p class="metric-v">18</p></div>
+            <div class="metric-cell"><p class="metric-k">DTCG Tokens</p><p class="metric-v">48</p></div>
+            <div class="metric-cell"><p class="metric-k">Hardcoded Colors / var() Refs</p><p class="metric-v">3 / 38</p></div>
+            <div class="metric-cell"><p class="metric-k">CSS Orphans (Semantic / Scale)</p><p class="metric-v">0 / 0</p></div>
+            <div class="metric-cell"><p class="metric-k">!important / Off-Grid Spacing</p><p class="metric-v">0 / 1</p></div>
+            <div class="metric-cell"><p class="metric-k">Waived / Unused Ignores</p><p class="metric-v">0 / 0</p></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="wrap report-foot">
+    <span>Generated offline by @cyberskill/dsaf v2026.12.1</span>
+    <span>Read-Only Tier 0 Evidence Report</span>
+  </footer>
+
+  <script>
+    (function() {
+      var meta = document.querySelector('meta[name="color-scheme"]');
+      var themeBtn = document.getElementById("theme-toggle-btn");
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      var manualTheme = meta && (meta.content === "light" || meta.content === "dark") ? meta.content : null;
+      function currentScheme() {
+        if (meta && (meta.content === "light" || meta.content === "dark")) return meta.content;
+        return mq.matches ? "dark" : "light";
+      }
+      function syncThemeBtn() {
+        if (!themeBtn) return;
+        var next = currentScheme() === "dark" ? "light" : "dark";
+        themeBtn.textContent = next === "dark" ? "Dark theme" : "Light theme";
+        themeBtn.setAttribute("aria-label", "Switch to " + next + " theme");
+      }
+      if (themeBtn && meta) {
+        syncThemeBtn();
+        themeBtn.addEventListener("click", function() {
+          var target = currentScheme() === "dark" ? "light" : "dark";
+          var sys = mq.matches ? "dark" : "light";
+          manualTheme = target === sys ? null : target;
+          meta.content = manualTheme || "light dark";
+          try {
+            if (target === sys) {
+              localStorage.removeItem("dsaf-report-theme");
+            } else {
+              localStorage.setItem("dsaf-report-theme", target);
+            }
+          } catch (e) {}
+          syncThemeBtn();
+        });
+        window.addEventListener("storage", function(e) {
+          if (e.key !== null && e.key !== "dsaf-report-theme") return;
+          var nextVal = e.key === null ? null : e.newValue;
+          manualTheme = nextVal === "light" || nextVal === "dark" ? nextVal : null;
+          meta.content = manualTheme || "light dark";
+          syncThemeBtn();
+        });
+        if (typeof mq.addEventListener === "function") {
+          mq.addEventListener("change", function() {
+            var stored = null;
+            var storageOk = false;
+            try { stored = localStorage.getItem("dsaf-report-theme"); storageOk = true; } catch (e) {}
+            if (storageOk) {
+              manualTheme = stored === "light" || stored === "dark" ? stored : null;
+            }
+            meta.content = manualTheme === "light" || manualTheme === "dark" ? manualTheme : "light dark";
+            syncThemeBtn();
+          });
+        }
+      }
+
+      var tablist = document.querySelector('[focusgroup^="tablist"]');
+      if (tablist) {
+        var tabs = Array.prototype.slice.call(tablist.querySelectorAll("button"));
+        var panels = Array.prototype.slice.call(document.querySelectorAll('[role="tabpanel"]'));
+        function selectTab(nextTab, shouldFocus) {
+          for (var i = 0; i < tabs.length; i++) {
+            var isSel = tabs[i] === nextTab;
+            tabs[i].setAttribute("aria-selected", String(isSel));
+            tabs[i].setAttribute("role", "tab");
+            tabs[i].tabIndex = isSel ? 0 : -1;
+            if (isSel) tabs[i].setAttribute("focusgroupstart", "");
+            else tabs[i].removeAttribute("focusgroupstart");
+          }
+          for (var j = 0; j < panels.length; j++) {
+            if (panels[j].getAttribute("aria-labelledby") === nextTab.id) {
+              panels[j].removeAttribute("hidden");
+            } else {
+              panels[j].setAttribute("hidden", "until-found");
+            }
+          }
+          if (shouldFocus) {
+            nextTab.focus();
+            var tablistEl = nextTab.parentElement;
+            if (tablistEl && tablistEl.scrollWidth > tablistEl.clientWidth) {
+              var tr = nextTab.getBoundingClientRect();
+              var lr = tablistEl.getBoundingClientRect();
+              var tPad = 8;
+              if (tr.right > lr.right - tPad) tablistEl.scrollLeft += tr.right - (lr.right - tPad);
+              else if (tr.left < lr.left + tPad) tablistEl.scrollLeft -= (lr.left + tPad) - tr.left;
+            }
+          }
+        }
+        tablist.addEventListener("focusin", function(ev) {
+          var t = ev.target;
+          if (!t || !t.closest) return;
+          var tab = t.closest('[role="tab"]');
+          if (!tab || tablist.scrollWidth <= tablist.clientWidth) return;
+          var tr = tab.getBoundingClientRect();
+          var lr = tablist.getBoundingClientRect();
+          var tPad = 8;
+          if (tr.right > lr.right - tPad) tablist.scrollLeft += tr.right - (lr.right - tPad);
+          else if (tr.left < lr.left + tPad) tablist.scrollLeft -= (lr.left + tPad) - tr.left;
+        });
+        selectTab(tabs[0], false);
+        for (var i = 0; i < tabs.length; i++) {
+          (function(tab, idx) {
+            tab.addEventListener("click", function() { selectTab(tab, false); });
+            tab.addEventListener("keydown", function(e) {
+              var next = -1;
+              if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+              else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+              else if (e.key === "Home") next = 0;
+              else if (e.key === "End") next = tabs.length - 1;
+              if (next !== -1) {
+                e.preventDefault();
+                selectTab(tabs[next], true);
+              }
+            });
+          })(tabs[i], i);
+        }
+        for (var k = 0; k < panels.length; k++) {
+          panels[k].addEventListener("beforematch", function(ev) {
+            var id = ev.currentTarget.getAttribute("aria-labelledby");
+            var owner = tabs.find(function(t) { return t.id === id; });
+            if (owner) selectTab(owner, false);
+          });
+        }
+      }
+    })();
+  </script>
+</body>
+</html>

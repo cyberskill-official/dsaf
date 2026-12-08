@@ -1,0 +1,14 @@
+{
+  "$description": "Boundary: five uppercase words is a label, not body copy (needs 6).",
+  "proseBlocks": [
+    {
+      "tag": "p",
+      "text": "FREE SHIPPING ON ALL ORDERS",
+      "fontSize": 16,
+      "lineHeight": 24,
+      "lineCount": 1,
+      "charsPerLine": 60,
+      "textTransform": "uppercase"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "$description": "Boundary: 6.5px off the expected radius (expected 8, got 14.5).",
+  "concentricPairs": [
+    {
+      "label": "card > media",
+      "parentRadiusPx": 24,
+      "childRadiusPx": 14.5,
+      "paddingPx": 16
+    }
+  ]
+}

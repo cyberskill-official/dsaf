@@ -1,0 +1,9 @@
+{
+  "$description": "8px label through the elements key.",
+  "elements": [
+    {
+      "label": "badge",
+      "fontSize": 8
+    }
+  ]
+}

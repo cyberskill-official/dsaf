@@ -1,0 +1,14 @@
+{
+  "$description": "6 % against an explicit 5 % budget (--max-accent-area 0.05).",
+  "accent": [
+    "#2563eb"
+  ],
+  "width": 20,
+  "opts": {
+    "maxRatio": 0.05
+  },
+  "bands": [
+    [6, [37, 99, 235, 255]],
+    [94, [255, 255, 255, 255]]
+  ]
+}

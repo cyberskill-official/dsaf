@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F05 - APG Tabs Failure</title>
+  
+  <style>
+    :root { color-scheme: light; --ds-ink: #0f172a; --ds-bg: #ffffff; --ds-focus: #1d4ed8; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ds-ink);
+      background: var(--ds-bg);
+    }
+    button, a, input, select {
+      font: inherit;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ds-focus);
+      outline-offset: 2px;
+    }
+    .tablist { display: flex; gap: 8px; } .tab { padding: 8px 14px; border: 1px solid #475569; background: #f8fafc; color: #0f172a; }
+  </style>
+</head>
+<body>
+<main id="main">
+<h1>F05 APG Tabs Failure</h1>
+<div role="tablist" aria-label="Settings tabs" class="tablist">
+  <button type="button" role="tab" id="t1" class="tab" aria-selected="true" aria-controls="p1" tabindex="0">General</button>
+  <button type="button" role="tab" id="t2" class="tab" aria-selected="false" aria-controls="p2" tabindex="-1">Security</button>
+</div>
+<div role="tabpanel" id="p1" aria-labelledby="t1"><p>General settings</p></div>
+<div role="tabpanel" id="p2" aria-labelledby="t2" hidden><p>Security settings</p></div>
+</main>
+
+</body>
+</html>

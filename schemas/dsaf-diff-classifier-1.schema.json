@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-diff-classifier-1.schema.json",
+  "title": "dsaf-diff-classifier/1",
+  "description": "Result of `dsaf classify-diff --json`: the visual/interaction impact bucket of a git diff.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "bucket",
+    "score",
+    "appearanceOnly",
+    "signals",
+    "interactionAffectingReasons",
+    "recommendedChecks",
+    "changedFiles",
+    "evidence"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-diff-classifier/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "bucket": {
+      "type": "string",
+      "enum": [
+        "logic-only",
+        "appearance-only",
+        "interaction-affecting"
+      ]
+    },
+    "score": {
+      "type": "number"
+    },
+    "appearanceOnly": {
+      "type": "boolean"
+    },
+    "signals": {
+      "type": "object",
+      "required": [
+        "cssPropertyLines",
+        "designTokenRefs",
+        "styleSurfaceFiles",
+        "structuralOrTailwindEdits"
+      ],
+      "properties": {
+        "cssPropertyLines": {
+          "type": "object",
+          "required": [
+            "count",
+            "weight",
+            "score"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weight": {
+              "type": "number"
+            },
+            "score": {
+              "type": "number"
+            }
+          }
+        },
+        "designTokenRefs": {
+          "type": "object",
+          "required": [
+            "count",
+            "weight",
+            "score"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weight": {
+              "type": "number"
+            },
+            "score": {
+              "type": "number"
+            }
+          }
+        },
+        "styleSurfaceFiles": {
+          "type": "object",
+          "required": [
+            "count",
+            "weight",
+            "score"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weight": {
+              "type": "number"
+            },
+            "score": {
+              "type": "number"
+            }
+          }
+        },
+        "structuralOrTailwindEdits": {
+          "type": "object",
+          "required": [
+            "count",
+            "weight",
+            "cap",
+            "score"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "weight": {
+              "type": "number"
+            },
+            "cap": {
+              "type": "number"
+            },
+            "score": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "interactionAffectingReasons": {
+      "type": "array"
+    },
+    "recommendedChecks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "changedFiles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "scannedFiles",
+        "ignoredFiles",
+        "styleSurfaceFiles",
+        "cssPropertyHits",
+        "appearanceProperties",
+        "interactionProperties",
+        "designTokenRefs",
+        "structuralOrTailwindHits",
+        "hunksAnalyzed"
+      ],
+      "properties": {
+        "scannedFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignoredFiles": {
+          "type": "array"
+        },
+        "styleSurfaceFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cssPropertyHits": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "appearanceProperties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "interactionProperties": {
+          "type": "array"
+        },
+        "designTokenRefs": {
+          "type": "array"
+        },
+        "structuralOrTailwindHits": {
+          "type": "array"
+        },
+        "hunksAnalyzed": {
+          "type": "number"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

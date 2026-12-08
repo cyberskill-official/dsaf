@@ -1,0 +1,9 @@
+{
+  "$description": "Explicit isBroken flag.",
+  "images": [
+    {
+      "src": "/missing.png",
+      "isBroken": true
+    }
+  ]
+}

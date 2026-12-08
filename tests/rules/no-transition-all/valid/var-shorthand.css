@@ -1,0 +1,3 @@
+/* The property list lives in the token: unknown, not `all`. */
+.card { transition: var(--transition-fade); }
+.chip { transition: var(--duration-fast) ease; }

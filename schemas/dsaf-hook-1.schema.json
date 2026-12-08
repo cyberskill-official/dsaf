@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-hook-1.schema.json",
+  "title": "dsaf-hook/1",
+  "description": "Result of `dsaf hook check <file-or-dir> --json`: static Floor/Reflex/Finish findings for the scanned files.",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "tier",
+    "passed",
+    "profile",
+    "coverageStatus",
+    "files",
+    "counts",
+    "waivers",
+    "active",
+    "findings",
+    "waived",
+    "unusedIgnores"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-hook/1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "floor",
+        "reflex",
+        "finish",
+        "all"
+      ]
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "wcag22-aa",
+        "wcag21-aa",
+        "design-system",
+        "strict"
+      ]
+    },
+    "coverageStatus": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "incomplete",
+        "no_files"
+      ]
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "discovered",
+        "analysed",
+        "excludedCount",
+        "excluded",
+        "skippedCount",
+        "skipped",
+        "failedCount",
+        "failed"
+      ],
+      "properties": {
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "analysed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excludedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded": {
+          "type": "array"
+        },
+        "skippedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "failedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "array"
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "floor",
+        "reflex",
+        "finish",
+        "waived",
+        "unusedIgnores"
+      ],
+      "properties": {
+        "floor": {
+          "type": "number"
+        },
+        "reflex": {
+          "type": "number"
+        },
+        "finish": {
+          "type": "number"
+        },
+        "waived": {
+          "type": "number"
+        },
+        "unusedIgnores": {
+          "type": "number"
+        }
+      }
+    },
+    "waivers": {
+      "type": "object",
+      "required": [
+        "waived",
+        "expired",
+        "expiringSoon"
+      ],
+      "properties": {
+        "waived": {
+          "type": "number"
+        },
+        "expired": {
+          "type": "number"
+        },
+        "expiringSoon": {
+          "type": "number"
+        }
+      }
+    },
+    "unknownValues": {
+      "description": "Followed attribute values (alt, aria-label, aria-labelledby, role, href, type, autocomplete, lang, title) that could not be resolved statically, and spreads on named elements: the rule that reads them neither reported nor passed them.",
+      "type": "object",
+      "required": [
+        "count",
+        "byRule"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byRule": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "active": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "line",
+          "ruleId",
+          "tier",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "column": {
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "demotedBy": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "line",
+          "ruleId",
+          "tier",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "column": {
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "demotedBy": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "waived": {
+      "type": "array"
+    },
+    "unusedIgnores": {
+      "type": "array"
+    },
+    "changed": {
+      "description": "Present only with --changed <ref>.",
+      "type": "object",
+      "required": [
+        "ref",
+        "files"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "files": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

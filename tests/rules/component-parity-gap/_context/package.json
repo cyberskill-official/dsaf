@@ -1,0 +1,4 @@
+{
+  "name": "@acme/ui",
+  "exports": "./src/index.ts"
+}

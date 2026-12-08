@@ -1,0 +1,7 @@
+{
+  "$description": "Boundary: two icon tiles are not a stack (needs 3).",
+  "iconTiles": [
+    {},
+    {}
+  ]
+}

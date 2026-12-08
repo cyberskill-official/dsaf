@@ -1,0 +1,23 @@
+{
+  "schema": "dsaf-scores/2",
+  "type": "visual",
+  "criteria": {
+    "before": {
+      "V01": {"score": 1, "findings": ["F-1"]},
+      "V02": {"score": 1, "findings": ["F-1"]},
+      "V03": {"score": 1, "findings": ["F-1"]},
+      "V04": {"score": 1, "findings": ["F-1"]},
+      "V05": {"score": 1, "findings": ["F-1"]},
+      "V06": {"score": 1, "findings": ["F-1"]},
+      "V07": {"score": 1, "findings": ["F-1"]},
+      "V08": {"score": 1, "findings": ["F-1"]},
+      "V09": {"score": 1, "findings": ["F-1"]},
+      "V10": {"score": 1, "findings": ["F-1"]},
+      "V11": {"score": 1, "findings": ["F-1"]},
+      "V12": {"score": 1, "findings": ["F-1"]},
+      "V13": {"score": 1, "findings": ["F-1"]},
+      "V14": {"score": 1, "findings": ["F-1"]}
+    }
+  },
+  "phases": { "before": { "total": 50 } }
+}

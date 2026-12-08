@@ -1,0 +1,2 @@
+/* A transition shorthand without a property name transitions `all`. */
+.card { transition: 200ms ease; }

@@ -1,0 +1,2 @@
+.btn { cursor: pointer; }
+.btn:disabled { opacity: 0.5; cursor: default; }

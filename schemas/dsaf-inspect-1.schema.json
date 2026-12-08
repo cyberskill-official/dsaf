@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-inspect-1.schema.json",
+  "title": "dsaf-inspect/1",
+  "description": "Result of `dsaf inspect <html|url> --selector <sel> --json` (needs Playwright): box model, contrast and ARIA state of one element.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "selector",
+    "url",
+    "found",
+    "element",
+    "hints"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-inspect/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "selector": {
+      "type": "string"
+    },
+    "url": {
+      "type": "string"
+    },
+    "found": {
+      "type": "boolean"
+    },
+    "element": {
+      "type": "object",
+      "required": [
+        "tag",
+        "id",
+        "role",
+        "accessibleName",
+        "bbox",
+        "typography",
+        "colors",
+        "cssCustomProperties",
+        "ariaStates",
+        "focusable"
+      ],
+      "properties": {
+        "tag": {
+          "type": "string"
+        },
+        "id": {},
+        "role": {},
+        "accessibleName": {
+          "type": "string"
+        },
+        "bbox": {
+          "type": "object",
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "left": {
+              "type": "number"
+            },
+            "top": {
+              "type": "number"
+            },
+            "width": {
+              "type": "number"
+            },
+            "height": {
+              "type": "number"
+            }
+          }
+        },
+        "typography": {
+          "type": "object",
+          "required": [
+            "fontFamily",
+            "fontSizePx",
+            "lineHeightPx",
+            "fontWeight"
+          ],
+          "properties": {
+            "fontFamily": {
+              "type": "string"
+            },
+            "fontSizePx": {
+              "type": "number"
+            },
+            "lineHeightPx": {
+              "type": "number"
+            },
+            "fontWeight": {
+              "type": "string"
+            }
+          }
+        },
+        "colors": {
+          "type": "object",
+          "required": [
+            "color",
+            "backgroundColor",
+            "wcagContrast",
+            "apcaLc"
+          ],
+          "properties": {
+            "color": {
+              "type": "string"
+            },
+            "backgroundColor": {
+              "type": "string"
+            },
+            "wcagContrast": {
+              "type": "number"
+            },
+            "apcaLc": {
+              "type": "number"
+            }
+          }
+        },
+        "cssCustomProperties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "ariaStates": {
+          "type": "object",
+          "properties": {}
+        },
+        "focusable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "hints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

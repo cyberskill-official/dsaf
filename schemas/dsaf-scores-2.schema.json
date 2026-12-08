@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-scores-2.schema.json",
+  "title": "dsaf-scores/2",
+  "description": "Result of `dsaf scorecard --input <file> --json`; also the format of saved score files compared by `dsaf diff`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "engine_version",
+    "generated",
+    "type",
+    "profile",
+    "weights",
+    "review_provenance",
+    "waivers",
+    "na_justifications",
+    "naWarnings",
+    "phases",
+    "deltas",
+    "criterion_deltas",
+    "criteria"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-scores/2"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "type": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "weights": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number"
+      }
+    },
+    "review_provenance": {},
+    "waivers": {
+      "type": "array"
+    },
+    "na_justifications": {
+      "type": "object",
+      "properties": {}
+    },
+    "naWarnings": {
+      "type": "array"
+    },
+    "phases": {
+      "type": "object",
+      "required": [
+        "before"
+      ],
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "pillars",
+          "scored_weight_sum",
+          "total",
+          "hard_floor_blockers",
+          "grade",
+          "criterion_unit_points"
+        ],
+        "properties": {
+          "pillars": {
+            "type": "array"
+          },
+          "scored_weight_sum": {
+            "type": "number"
+          },
+          "total": {
+            "type": "number"
+          },
+          "hard_floor_blockers": {
+            "type": "array"
+          },
+          "grade": {
+            "type": "string"
+          },
+          "criterion_unit_points": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "deltas": {
+      "type": "object"
+    },
+    "criterion_deltas": {
+      "type": "object"
+    },
+    "criteria": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}

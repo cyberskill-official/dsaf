@@ -1,0 +1,10 @@
+{
+  "$description": "Boundary: 7px on a card.",
+  "containers": [
+    {
+      "label": "card",
+      "selector": ".card",
+      "padding": 7
+    }
+  ]
+}

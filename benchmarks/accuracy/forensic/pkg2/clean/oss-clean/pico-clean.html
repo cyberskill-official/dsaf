@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pico Classless Clean Template</title>
+  
+  <style>
+    :root { color-scheme: light; --ds-ink: #0f172a; --ds-bg: #ffffff; --ds-focus: #1d4ed8; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ds-ink);
+      background: var(--ds-bg);
+    }
+    button, a, input, select {
+      font: inherit;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ds-focus);
+      outline-offset: 2px;
+    }
+    
+        :root { --surface: #f8fafc; --border: #cbd5e1; --input-border: #475569; --accent: #1d4ed8; --accent-border: #1e40af; --on-accent: #ffffff; }
+        body > header, body > main, body > footer { max-width: 760px; margin: 0 auto; padding: 16px; }
+        article { border: 1px solid var(--border); border-radius: 8px; padding: 20px; background: var(--surface); }
+        input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid var(--input-border); }
+        button { background: var(--accent); color: var(--on-accent); border-color: var(--accent-border); cursor: pointer; }
+        a { color: var(--accent); }
+      
+  </style>
+</head>
+<body>
+<header><nav aria-label="Site"><a href="#article">Article</a></nav></header>
+<main id="article">
+  <article>
+    <h1>Minimal Classless Article</h1>
+    <p>Semantic HTML5 layout modeled after Pico CSS classless conventions.</p>
+    <form>
+      <label for="pico-email">Subscribe by email</label><br />
+      <input id="pico-email" type="email" placeholder="you@example.com" />
+      <button type="submit">Subscribe</button>
+    </form>
+  </article>
+</main>
+<footer><p>Published 2026</p></footer>
+
+</body>
+</html>

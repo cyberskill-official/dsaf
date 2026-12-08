@@ -1,0 +1,10 @@
+{
+  "$description": "Neutral gray on a neutral surface is fine.",
+  "graySamples": [
+    {
+      "label": "caption",
+      "fg": "#6b7280",
+      "bg": "#ffffff"
+    }
+  ]
+}

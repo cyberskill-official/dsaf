@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-error-1.schema.json",
+  "title": "dsaf-error/1",
+  "description": "Printed on stdout when a command run with --json ends with exit code 2 (usage, config or input error) or 3 (the tool could not finish) before printing its result.",
+  "type": "object",
+  "required": [
+    "schema",
+    "error"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-error/1"
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "exitCode"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "usage_or_input_error",
+            "internal_error"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "exitCode": {
+          "enum": [
+            2,
+            3
+          ]
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

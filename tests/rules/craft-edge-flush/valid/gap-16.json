@@ -1,0 +1,10 @@
+{
+  "$description": "Normal 16px gutters.",
+  "edgeCards": [
+    {
+      "label": "promo",
+      "leftGapPx": 16,
+      "rightGapPx": 16
+    }
+  ]
+}

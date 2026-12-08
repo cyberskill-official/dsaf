@@ -1,0 +1,11 @@
+{
+  "$description": "Boundary: child radius equal to the parent radius.",
+  "concentricPairs": [
+    {
+      "label": "card > media",
+      "parentRadiusPx": 12,
+      "childRadiusPx": 12,
+      "paddingPx": 8
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "$description": "One status colour has nothing to collide with.",
+  "color": {
+    "status": {
+      "error": {
+        "$type": "color",
+        "$value": "#dc2626"
+      }
+    },
+    "brand": {
+      "$type": "color",
+      "$value": "#2563eb"
+    }
+  }
+}

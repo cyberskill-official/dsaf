@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-personas-1.schema.json",
+  "title": "dsaf-personas/1",
+  "description": "Result of `dsaf personas <target> --json` (also written to .dsaf/personas.json).",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "generated",
+    "target",
+    "repository",
+    "depth",
+    "uncapped",
+    "maxCap",
+    "signalsMatched",
+    "customPersonaCount",
+    "recommendedMode",
+    "surfaceMode",
+    "t2MockRequired",
+    "personaCount",
+    "personas",
+    "seededJourneys",
+    "cognitiveWalkthroughQuestions",
+    "syntheticEdgeDatasets",
+    "epistemicRules"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-personas/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "repository": {
+      "type": "string"
+    },
+    "depth": {
+      "type": "string"
+    },
+    "uncapped": {
+      "type": "boolean"
+    },
+    "maxCap": {},
+    "signalsMatched": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "customPersonaCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "recommendedMode": {
+      "type": "string",
+      "enum": [
+        "S",
+        "C",
+        "P"
+      ]
+    },
+    "surfaceMode": {
+      "type": "string",
+      "enum": [
+        "read",
+        "operate",
+        "experience",
+        "persuade"
+      ]
+    },
+    "t2MockRequired": {
+      "type": "boolean"
+    },
+    "personaCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "personas": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "name",
+          "axis",
+          "basis",
+          "device",
+          "viewport",
+          "network",
+          "assistive",
+          "goal",
+          "expectations",
+          "failureModes",
+          "id"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "axis": {
+            "type": "string"
+          },
+          "basis": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "viewport": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "assistive": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "expectations": {
+            "type": "array"
+          },
+          "failureModes": {
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "seededJourneys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cognitiveWalkthroughQuestions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "syntheticEdgeDatasets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "verify"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "verify": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "epistemicRules": {
+      "type": "object",
+      "required": [
+        "simulatedTagRequired",
+        "noSourceLeakage",
+        "conditionalFraming"
+      ],
+      "properties": {
+        "simulatedTagRequired": {
+          "type": "boolean"
+        },
+        "noSourceLeakage": {
+          "type": "boolean"
+        },
+        "conditionalFraming": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

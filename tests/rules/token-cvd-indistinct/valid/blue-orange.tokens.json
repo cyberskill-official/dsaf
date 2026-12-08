@@ -1,0 +1,15 @@
+{
+  "$description": "Blue vs orange survives all three simulations.",
+  "color": {
+    "status": {
+      "info": {
+        "$type": "color",
+        "$value": "#1d4ed8"
+      },
+      "warning": {
+        "$type": "color",
+        "$value": "#f59e0b"
+      }
+    }
+  }
+}

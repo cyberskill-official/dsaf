@@ -1,0 +1,2 @@
+/* dsaf-ignore dsaf/important-override -- third-party widget resets our styles */
+.card { transition: opacity 200ms; color: var(--ink) !important; }

@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+/**
+ * Rule fixtures as data (roadmap E1). Run: node --test tests/rules/run.mjs
+ *
+ *   tests/rules/<rule-id-without-dsaf-prefix>/valid/<file>       must produce 0 findings of that rule
+ *   tests/rules/<rule-id-without-dsaf-prefix>/invalid/<file>     must produce >= 1 (exactly N when the first line says `expect: N`)
+ *   tests/rules/<rule-id-without-dsaf-prefix>/known-bugs/<file>  named valid-* or invalid-*: scanner bugs, reported as todo
+ *   tests/rules/<rule-id-without-dsaf-prefix>/_context/          optional repo context (.dsaf/rules.json, tokens.css, package.json ...)
+ *   tests/rules/NOT_STATIC.json                                  rule ids without fixtures, with a one-line reason (needs a browser)
+ *
+ *   tests/rules/<rule-id-without-dsaf-prefix>/_scanner           optional, one word: which scanner emits the rule (default: hook)
+ *
+ * Scanners (a fixture is one entry of valid/ or invalid/):
+ *   hook       a file, scanned the way `dsaf hook check <file> --tier all --report-unused-ignores` scans it (profile strict)
+ *   tokens     a file or a directory (a small repo), scanned the way `dsaf tokens <path>` scans it (audit-tokens.mjs scanTarget)
+ *   design-md  a .md file, or a directory holding DESIGN.md plus the files it links to (`dsaf design-md <path>`)
+ *   craft      a snapshot .json (the JSON `dsaf craft-slop <snapshot.json>` reads); static evaluators only, no browser.
+ *              A directory holding snapshot.json + DESIGN.md is `dsaf craft-slop snapshot.json --brand DESIGN.md`
+ *   accent-area  a .json of pixel bands standing in for the decoded screenshot that the runtime audit hands to
+ *              computeAccentColorArea (audit-craft-slop.mjs): { accent: [css colors], width, bands: [[rows, [r,g,b,a]], ...], opts? }
+ *   pipeline   a directory (a small repo) run through audit() of skill/scripts/index.mjs, the engine behind `dsaf check <dir>`
+ *              (profile strict). It is copied to a temp dir on top of the rule's _context/ (shared base repo) first.
+ *   mode-s     a directory run through auditModeSEngineeringDiscipline (audit-adoption.mjs) as Mode S; only for
+ *              bundle-gzip-budget, whose byte budgets the pipeline cannot lower (default 30 KB gzip would need big fixtures)
+ * Top-level entries of a directory fixture named `_*` are runner inputs, not project files: `_options.json` holds options
+ * for pipeline / mode-s (keys ending in `Path` are resolved against the fixture, `$`-keys are comments).
+ * "Today" is pinned to 2026-06-15 (SOURCE_DATE_EPOCH) so waiver expiry fixtures do not rot.
+ * `expect: N` works for file fixtures whose first line can carry a comment. JSON fixtures explain themselves in a "$description" key.
+ */
+import assert from "node:assert/strict";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, sep } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+process.env.DSAF_PROFILE = "strict";
+process.env.SOURCE_DATE_EPOCH = "1781481600"; // 2026-06-15
+const HERE = dirname(fileURLToPath(import.meta.url));
+const { checkFile, discoverRepoHookContext } = await import("../../skill/scripts/dsaf-hook.mjs");
+const { RULE_CATALOG } = await import("../../skill/scripts/ci-report.mjs");
+const { scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
+const { auditDesignMd } = await import("../../skill/scripts/audit-design-md.mjs");
+const craft = await import("../../skill/scripts/audit-craft-slop.mjs");
+const { audit } = await import("../../skill/scripts/index.mjs");
+const { auditModeSEngineeringDiscipline } = await import("../../skill/scripts/audit-adoption.mjs");
+
+const optionsOf = (abs) => {
+  const file = join(abs, "_options.json");
+  if (!existsSync(file)) return {};
+  const entries = Object.entries(JSON.parse(readFileSync(file, "utf8"))).filter(([k]) => !k.startsWith("$"));
+  return Object.fromEntries(entries.map(([k, v]) => [k, k.endsWith("Path") ? join(abs, v) : v]));
+};
+
+// Non-hook scanners: fixture path -> findings. `craft` mirrors the aggregation in audit-craft-slop.mjs main() (no --brand, no PNG).
+const SCANNERS = {
+  tokens: (abs) => scanTarget(abs).ciFindings.active,
+  "design-md": (abs) => auditDesignMd(abs, { rootDir: statSync(abs).isDirectory() ? abs : dirname(abs) }).findings,
+  craft: (abs) => {
+    const isDir = statSync(abs).isDirectory();
+    const s = JSON.parse(readFileSync(isDir ? join(abs, "snapshot.json") : abs, "utf8"));
+    return [
+      ...(isDir ? [craft.evaluateBrandAgainstDesignMd(s, join(abs, "DESIGN.md"))] : []),
+      craft.evaluateGrayOnColor(s.graySamples || s.textSamples || s.colors || []),
+      craft.evaluateConcentricRadius(s.concentricPairs || s.radiusPairs || []),
+      craft.evaluateSiblingControlRhythm(s.controlRows || s.rows || []),
+      craft.evaluateTypographyCraft(s),
+      craft.scoreAiSlop(s),
+      ...(Array.isArray(s.routeSnapshots) ? [craft.evaluateMultiPageConsistency(s.routeSnapshots)] : []),
+    ].flatMap((r) => r.findings);
+  },
+  "accent-area": (abs) => {
+    const s = JSON.parse(readFileSync(abs, "utf8"));
+    const px = s.bands.flatMap(([rows, rgba]) => Array(rows * s.width).fill(rgba)).flat();
+    return craft.computeAccentColorArea({ width: s.width, height: px.length / 4 / s.width, rgba: Uint8Array.from(px) }, s.accent, s.opts).findings;
+  },
+  pipeline: (abs, ruleDir) => {
+    // A known-bugs case runs where it lies: one of the known bugs is about the path of the repo itself.
+    const inPlace = abs.includes(`${sep}known-bugs${sep}`);
+    const dir = inPlace ? abs : mkdtempSync(join(tmpdir(), "dsaf-rule-"));
+    try {
+      if (!inPlace) {
+        for (const src of [join(ruleDir, "_context"), abs]) {
+          if (existsSync(src)) cpSync(src, dir, { recursive: true, filter: (p) => !(dirname(p) === abs && basename(p).startsWith("_")) });
+        }
+      }
+      return audit(dir, { profile: "strict", ...optionsOf(abs) }).ciFindings;
+    } finally {
+      if (!inPlace) rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  "mode-s": (abs) => auditModeSEngineeringDiscipline(abs, { mode: "S", ...optionsOf(abs) }).findings,
+};
+const scannerOf = (ruleDir) => (existsSync(join(ruleDir, "_scanner")) ? readFileSync(join(ruleDir, "_scanner"), "utf8").trim() : "hook");
+
+// Ratchet: number of static rules with at least 3 valid + 3 invalid fixtures. Raise it when you complete a rule; never lower it.
+const MIN_COMPLETE_RULES = 108;
+const NOT_STATIC = JSON.parse(readFileSync(join(HERE, "NOT_STATIC.json"), "utf8"));
+
+// Directory fixtures (a small repo) only exist for the non-hook scanners.
+const filesIn = (dir, allowDirs = false) =>
+  existsSync(dir)
+    ? readdirSync(dir, { withFileTypes: true })
+        .filter((e) => (e.isFile() || (allowDirs && e.isDirectory())) && !/^[._]/.test(e.name))
+        .map((e) => e.name)
+        .sort()
+    : [];
+
+function countFindings(ruleDir, kind, name) {
+  const abs = join(ruleDir, kind, name);
+  const ctxDir = join(ruleDir, "_context");
+  const ctx = existsSync(ctxDir) ? { repoContext: discoverRepoHookContext(ctxDir), dsCssBaseDir: ctxDir } : {};
+  const ruleId = `dsaf/${ruleDir.slice(HERE.length + 1)}`;
+  const scanner = scannerOf(ruleDir);
+  if (scanner !== "hook") {
+    assert.ok(SCANNERS[scanner], `unknown scanner '${scanner}' in _scanner`);
+    return SCANNERS[scanner](abs, ruleDir).filter((f) => f.ruleId === ruleId).length;
+  }
+  // displayPath is the bare file name so that no rule sees the `tests/` path segment.
+  return checkFile(abs, { tier: "all", reportUnusedIgnores: true, displayPath: name, ...ctx }).active.filter((f) => f.ruleId === ruleId).length;
+}
+
+const expectedCount = (ruleDir, kind, name) => {
+  if (statSync(join(ruleDir, kind, name)).isDirectory()) return null;
+  const m = /\bexpect:\s*(\d+)/.exec(readFileSync(join(ruleDir, kind, name), "utf8").split("\n", 1)[0]);
+  return m ? Number(m[1]) : null;
+};
+
+const ruleDirs = readdirSync(HERE, { withFileTypes: true })
+  .filter((e) => e.isDirectory() && !/^[._]/.test(e.name))
+  .map((e) => e.name)
+  .sort();
+const coverage = {};
+
+for (const rule of ruleDirs) {
+  const ruleDir = join(HERE, rule);
+  const dirsOk = scannerOf(ruleDir) !== "hook";
+  const valid = filesIn(join(ruleDir, "valid"), dirsOk);
+  const invalid = filesIn(join(ruleDir, "invalid"), dirsOk);
+  coverage[rule] = { valid: valid.length, invalid: invalid.length };
+  for (const name of valid) {
+    test(`${rule} valid/${name}`, () => assert.equal(countFindings(ruleDir, "valid", name), 0));
+  }
+  for (const name of invalid) {
+    test(`${rule} invalid/${name}`, () => {
+      const n = countFindings(ruleDir, "invalid", name);
+      const want = expectedCount(ruleDir, "invalid", name);
+      if (want === null) assert.ok(n >= 1, "expected at least one finding, got 0");
+      else assert.equal(n, want);
+    });
+  }
+  for (const name of filesIn(join(ruleDir, "known-bugs"), dirsOk)) {
+    test(`${rule} known-bugs/${name}`, { todo: "scanner bug, see the comment in the file" }, () => {
+      const n = countFindings(ruleDir, "known-bugs", name);
+      if (name.startsWith("valid-")) assert.equal(n, 0);
+      else if (name.startsWith("invalid-")) assert.ok(n >= 1);
+      else assert.fail("known-bugs files must be named valid-* or invalid-*");
+    });
+  }
+}
+
+test("coverage: every catalog rule is static-with-fixtures or listed in NOT_STATIC.json", () => {
+  const ids = Object.keys(RULE_CATALOG).map((id) => id.replace(/^dsaf\//, ""));
+  const staticIds = ids.filter((id) => !(id in NOT_STATIC));
+  assert.deepEqual(ruleDirs.filter((d) => !ids.includes(d)), [], "fixture directory without a catalog rule");
+  assert.deepEqual(ruleDirs.filter((d) => d in NOT_STATIC), [], "rule has fixtures but is listed in NOT_STATIC.json");
+  assert.deepEqual(Object.keys(NOT_STATIC).filter((id) => !ids.includes(id)), [], "NOT_STATIC.json names an unknown rule");
+  assert.deepEqual(staticIds.filter((id) => !coverage[id]), [], "static rule without any fixture (add fixtures or list it in NOT_STATIC.json)");
+  const below = staticIds.filter((id) => coverage[id].valid < 3 || coverage[id].invalid < 3);
+  console.log(`rule fixtures: ${staticIds.length} static rules, ${staticIds.length - below.length} with >= 3 valid + 3 invalid, ${Object.keys(NOT_STATIC).length} not static`);
+  for (const id of staticIds) console.log(`  ${id}: ${coverage[id].valid} valid, ${coverage[id].invalid} invalid`);
+  if (below.length > 0) console.log(`below 3 + 3: ${below.join(", ")}`);
+  assert.ok(staticIds.length - below.length >= MIN_COMPLETE_RULES, `complete rules dropped below ${MIN_COMPLETE_RULES}`);
+});

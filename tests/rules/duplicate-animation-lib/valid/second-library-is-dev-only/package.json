@@ -1,0 +1,10 @@
+{
+  "name": "@acme/ui",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "gsap": "^3.12.0"
+  },
+  "devDependencies": {
+    "animejs": "^3.2.0"
+  }
+}

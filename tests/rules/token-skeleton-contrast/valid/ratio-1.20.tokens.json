@@ -1,0 +1,17 @@
+{
+  "$description": "Boundary: #e8e8e8 at 0.925 on white = 1.2:1, the lightest 8-bit gray that passes.",
+  "color": {
+    "skeleton": {
+      "base": {
+        "$type": "color",
+        "$value": "#e8e8e8"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "$description": "A three-step alias chain that ends in a value.",
+  "color": {
+    "blue": {
+      "$type": "color",
+      "$value": "#2563eb"
+    },
+    "brand": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    },
+    "action": {
+      "$type": "color",
+      "$value": "{color.brand}"
+    }
+  }
+}

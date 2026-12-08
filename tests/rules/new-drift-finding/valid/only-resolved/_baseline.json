@@ -1,0 +1,23 @@
+{
+  "schema": "dsaf-finding-baseline/2",
+  "version": 2,
+  "engine_version": "2026.12.1",
+  "profile": "strict",
+  "generated": "2026-06-15T00:00:00.000Z",
+  "totalEntries": 1,
+  "summary": {
+    "total": 1,
+    "floor": 0,
+    "reflex": 1,
+    "finish": 0
+  },
+  "entries": [
+    {
+      "ruleId": "dsaf/important-override",
+      "tier": "reflex",
+      "file": "src/a.css",
+      "snippetHash": "06a56c5d711c53ef",
+      "occurrence": 0
+    }
+  ]
+}

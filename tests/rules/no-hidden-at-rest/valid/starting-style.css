@@ -1,0 +1,2 @@
+.reveal { opacity: 1; transition: opacity 300ms; }
+@starting-style { .reveal { opacity: 0; } }

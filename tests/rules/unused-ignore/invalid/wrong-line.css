@@ -1,0 +1,4 @@
+/* dsaf-ignore dsaf/hardcoded-color -- partner logo colour fixed by contract */
+.a { color: var(--brand); }
+.b { color: var(--ink); }
+.logo { color: #ff00aa; }

@@ -1,0 +1,3 @@
+@media (prefers-reduced-motion: reduce) {
+  .card { transition-duration: 1ms; animation-duration: 0.001s; }
+}

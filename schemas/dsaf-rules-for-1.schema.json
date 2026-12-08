@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-rules-for-1.schema.json",
+  "title": "dsaf-rules-for/1",
+  "description": "Result of `dsaf rules --for <paths> --json`: rules, token guidance and DESIGN.md constraints that apply to the given paths.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "target",
+    "paths",
+    "classifiedPaths",
+    "domains",
+    "repoContext",
+    "applicableRules",
+    "tokenGuidance",
+    "designMdConstraints",
+    "summary"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-rules-for/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "classifiedPaths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "domain",
+          "subKind"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "subKind": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "repoContext": {
+      "type": "object",
+      "required": [
+        "mode",
+        "surfaceMode",
+        "rtl",
+        "dsComponents",
+        "componentSources",
+        "semanticTokens",
+        "tailwind",
+        "designMd",
+        "modeS"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "surfaceMode": {
+          "type": "string",
+          "enum": [
+            "read",
+            "operate",
+            "experience",
+            "persuade"
+          ]
+        },
+        "rtl": {
+          "type": "boolean"
+        },
+        "dsComponents": {
+          "type": "boolean"
+        },
+        "componentSources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "semanticTokens": {
+          "type": "boolean"
+        },
+        "tailwind": {
+          "type": "boolean"
+        },
+        "designMd": {
+          "type": "boolean"
+        },
+        "modeS": {
+          "type": "boolean"
+        }
+      }
+    },
+    "applicableRules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "tier",
+          "defaultLevel",
+          "shortDescription",
+          "help",
+          "domains",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "defaultLevel": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "help": {
+            "type": "string"
+          },
+          "domains": {
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tokenGuidance": {
+      "type": "object",
+      "required": [
+        "hasSemanticTokens",
+        "tailwindTokensConfigured",
+        "cssPrefixes",
+        "sampleVariables",
+        "tokenFiles",
+        "guidance"
+      ],
+      "properties": {
+        "hasSemanticTokens": {
+          "type": "boolean"
+        },
+        "tailwindTokensConfigured": {
+          "type": "boolean"
+        },
+        "cssPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sampleVariables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tokenFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "guidance": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "designMdConstraints": {
+      "type": "object",
+      "required": [
+        "present",
+        "file",
+        "name",
+        "hasDarkParity",
+        "colors",
+        "typography",
+        "spacing",
+        "rounded",
+        "components",
+        "invariants"
+      ],
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "file": {},
+        "name": {},
+        "hasDarkParity": {
+          "type": "boolean"
+        },
+        "colors": {
+          "type": "array"
+        },
+        "typography": {
+          "type": "array"
+        },
+        "spacing": {
+          "type": "array"
+        },
+        "rounded": {
+          "type": "array"
+        },
+        "components": {
+          "type": "array"
+        },
+        "invariants": {
+          "type": "array"
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "pathCount",
+        "domainCount",
+        "applicableRuleCount",
+        "catalogTotalCount",
+        "filteredOutCount",
+        "byTier",
+        "rtlContext",
+        "dsComponentContext",
+        "diffBase",
+        "diffFallbackUsed",
+        "diffWarning"
+      ],
+      "properties": {
+        "pathCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "domainCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "applicableRuleCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "catalogTotalCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "filteredOutCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byTier": {
+          "type": "object",
+          "required": [
+            "floor",
+            "reflex",
+            "finish"
+          ],
+          "properties": {
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            }
+          }
+        },
+        "rtlContext": {
+          "type": "boolean"
+        },
+        "dsComponentContext": {
+          "type": "boolean"
+        },
+        "diffBase": {},
+        "diffFallbackUsed": {
+          "type": "boolean"
+        },
+        "diffWarning": {}
+      }
+    }
+  },
+  "additionalProperties": true
+}

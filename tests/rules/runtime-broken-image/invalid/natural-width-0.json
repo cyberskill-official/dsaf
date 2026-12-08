@@ -1,0 +1,9 @@
+{
+  "$description": "naturalWidth of 0.",
+  "images": [
+    {
+      "src": "/missing.png",
+      "naturalWidth": 0
+    }
+  ]
+}

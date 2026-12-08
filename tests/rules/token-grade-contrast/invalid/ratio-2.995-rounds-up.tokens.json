@@ -1,0 +1,23 @@
+{
+  "$description": "Scanner bug: 100 vs 500 = 2.995:1, below 3:1, but the ratio is rounded to 2 decimals (3.00) before the comparison, so it passes.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#ffffff"
+      },
+      "200": {
+        "$type": "color",
+        "$value": "#e5e7eb"
+      },
+      "300": {
+        "$type": "color",
+        "$value": "#d1d5db"
+      },
+      "500": {
+        "$type": "color",
+        "$value": "#959595"
+      }
+    }
+  }
+}

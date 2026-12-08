@@ -1,0 +1,43 @@
+{
+  "schema": "dsaf-metrics/1",
+  "toolVersion": "<version>",
+  "generated": "2023-11-14T22:13:20.000Z",
+  "profile": "wcag22-aa",
+  "passed": false,
+  "verdict": "hard_fail",
+  "files": {
+    "discovered": 2,
+    "analysed": 2,
+    "excluded": 0,
+    "skipped": 0,
+    "failed": 0
+  },
+  "findings": {
+    "total": 10,
+    "byTier": {
+      "floor": 3,
+      "reflex": 7,
+      "finish": 0
+    },
+    "byBasis": {
+      "best-practice": 1,
+      "design-system": 5,
+      "engineering": 1,
+      "wcag-failure": 3
+    },
+    "byRule": {
+      "dsaf/a11y-anchor-is-valid": 1,
+      "dsaf/a11y-button-name": 1,
+      "dsaf/a11y-image-alt": 1,
+      "dsaf/hardcoded-color": 4,
+      "dsaf/no-outline-none-naked": 1,
+      "dsaf/no-transition-all": 1,
+      "dsaf/off-grid-spacing": 1
+    },
+    "byWcagSc": {
+      "1.1.1": 1,
+      "2.4.7": 1,
+      "4.1.2": 1
+    }
+  }
+}

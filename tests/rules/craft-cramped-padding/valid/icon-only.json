@@ -1,0 +1,11 @@
+{
+  "$description": "Icon-only controls are exempt.",
+  "containers": [
+    {
+      "label": "icon",
+      "selector": ".icon",
+      "padding": 2,
+      "isIconOnly": true
+    }
+  ]
+}

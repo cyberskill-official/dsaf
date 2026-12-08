@@ -1,0 +1,2 @@
+/* A zero duration animates nothing (reduced-motion reset). */
+.card { transition: 0s; }

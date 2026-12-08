@@ -1,0 +1,11 @@
+{
+  "$description": "16 outer, 8 padding, 8 inner: concentric.",
+  "concentricPairs": [
+    {
+      "label": "card > media",
+      "parentRadiusPx": 16,
+      "childRadiusPx": 8,
+      "paddingPx": 8
+    }
+  ]
+}

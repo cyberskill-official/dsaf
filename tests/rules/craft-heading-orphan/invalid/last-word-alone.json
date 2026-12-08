@@ -1,0 +1,13 @@
+{
+  "$description": "One word alone on the last line.",
+  "headings": [
+    {
+      "tag": "h2",
+      "text": "Ship faster with design tokens",
+      "lines": [
+        "Ship faster with design",
+        "tokens"
+      ]
+    }
+  ]
+}

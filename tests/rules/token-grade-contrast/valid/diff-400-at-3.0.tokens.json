@@ -1,0 +1,23 @@
+{
+  "$description": "Boundary: 100 vs 500 (diff 400) = 3.03:1 meets 3:1.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#ffffff"
+      },
+      "200": {
+        "$type": "color",
+        "$value": "#e5e7eb"
+      },
+      "300": {
+        "$type": "color",
+        "$value": "#d1d5db"
+      },
+      "500": {
+        "$type": "color",
+        "$value": "#949494"
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "@acme/ui",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "framer-motion": "^11.0.0",
+    "gsap": "^3.12.0"
+  }
+}

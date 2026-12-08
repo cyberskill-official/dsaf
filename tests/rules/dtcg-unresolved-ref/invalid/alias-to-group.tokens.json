@@ -1,0 +1,15 @@
+{
+  "$description": "Alias to a group, not a token.",
+  "color": {
+    "blue": {
+      "500": {
+        "$type": "color",
+        "$value": "#3b82f6"
+      }
+    },
+    "brand": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    }
+  }
+}

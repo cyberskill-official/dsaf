@@ -1,0 +1,451 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-adoption-1.schema.json",
+  "title": "dsaf-adoption/1",
+  "description": "Result of `dsaf adoption <target> --json`: component adoption, prop overrides and story coverage.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "target",
+    "scope",
+    "mode",
+    "passed",
+    "filesScanned",
+    "componentAdoptionPct",
+    "dsInstances",
+    "rawHtmlInstances",
+    "totalOpportunities",
+    "components",
+    "rawHtmlBreakdown",
+    "propCensus",
+    "propsSpreadCount",
+    "inlineStyleOverrides",
+    "classNameColorSpacingOverrides",
+    "deprecatedPropHits",
+    "storyCoverage",
+    "storyCoveragePct",
+    "exportedComponentsCount",
+    "coveredComponentsCount",
+    "missingStories",
+    "protectedFilesSkipped",
+    "engineeringDiscipline",
+    "rulesConfig",
+    "summary",
+    "findings",
+    "waivedFindings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-adoption/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "scope": {},
+    "mode": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "filesScanned": {
+      "type": "object",
+      "required": [
+        "total",
+        "consumerFiles",
+        "dsSourceFiles",
+        "storyFiles",
+        "protectedSkipped",
+        "testSkipped"
+      ],
+      "properties": {
+        "total": {
+          "type": "number"
+        },
+        "consumerFiles": {
+          "type": "number"
+        },
+        "dsSourceFiles": {
+          "type": "number"
+        },
+        "storyFiles": {
+          "type": "number"
+        },
+        "protectedSkipped": {
+          "type": "number"
+        },
+        "testSkipped": {
+          "type": "number"
+        }
+      }
+    },
+    "componentAdoptionPct": {},
+    "dsInstances": {
+      "type": "number"
+    },
+    "rawHtmlInstances": {
+      "type": "number"
+    },
+    "totalOpportunities": {
+      "type": "number"
+    },
+    "components": {
+      "type": "array"
+    },
+    "rawHtmlBreakdown": {
+      "type": "array"
+    },
+    "propCensus": {
+      "type": "object",
+      "required": [
+        "perComponent",
+        "propsSpreadCount",
+        "inlineStyleOverrides",
+        "classNameColorSpacingOverrides",
+        "deprecatedPropHits",
+        "deprecatedPropDetails",
+        "overrideDetails"
+      ],
+      "properties": {
+        "perComponent": {
+          "type": "object",
+          "properties": {}
+        },
+        "propsSpreadCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inlineStyleOverrides": {
+          "type": "number"
+        },
+        "classNameColorSpacingOverrides": {
+          "type": "number"
+        },
+        "deprecatedPropHits": {
+          "type": "number"
+        },
+        "deprecatedPropDetails": {
+          "type": "array"
+        },
+        "overrideDetails": {
+          "type": "array"
+        }
+      }
+    },
+    "propsSpreadCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "inlineStyleOverrides": {
+      "type": "number"
+    },
+    "classNameColorSpacingOverrides": {
+      "type": "number"
+    },
+    "deprecatedPropHits": {
+      "type": "number"
+    },
+    "storyCoverage": {
+      "type": "object",
+      "required": [
+        "applicable",
+        "storyCoveragePct",
+        "exportedComponentsCount",
+        "coveredComponentsCount",
+        "missingStories",
+        "missingStoryDetails",
+        "components"
+      ],
+      "properties": {
+        "applicable": {
+          "type": "boolean"
+        },
+        "storyCoveragePct": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "exportedComponentsCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coveredComponentsCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missingStories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missingStoryDetails": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "storyCoveragePct": {
+      "type": [
+        "null",
+        "number"
+      ]
+    },
+    "exportedComponentsCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "coveredComponentsCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "missingStories": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "protectedFilesSkipped": {
+      "type": "array"
+    },
+    "engineeringDiscipline": {
+      "type": "object",
+      "required": [
+        "applicable",
+        "mode",
+        "registry",
+        "rscBarrelViolations",
+        "optionalPeerLeaks",
+        "animationFamilies",
+        "bundleOverages",
+        "findings",
+        "passed"
+      ],
+      "properties": {
+        "applicable": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "object",
+          "required": [
+            "present",
+            "valid",
+            "itemCount",
+            "errors",
+            "findings"
+          ],
+          "properties": {
+            "present": {
+              "type": "boolean"
+            },
+            "valid": {
+              "type": "boolean"
+            },
+            "itemCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "errors": {
+              "type": "array"
+            },
+            "findings": {
+              "type": "array"
+            }
+          }
+        },
+        "rscBarrelViolations": {
+          "type": "array"
+        },
+        "optionalPeerLeaks": {
+          "type": "array"
+        },
+        "animationFamilies": {
+          "type": "array"
+        },
+        "bundleOverages": {
+          "type": "array"
+        },
+        "findings": {
+          "type": "array"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "rulesConfig": {
+      "type": "object",
+      "required": [
+        "filesLoaded",
+        "componentSources",
+        "deprecatedProps",
+        "protectedFilesCount"
+      ],
+      "properties": {
+        "filesLoaded": {
+          "type": "array"
+        },
+        "componentSources": {
+          "type": "array"
+        },
+        "deprecatedProps": {
+          "type": "object",
+          "properties": {}
+        },
+        "protectedFilesCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "passed",
+        "floorFindings",
+        "reflexFindings",
+        "finishFindings",
+        "waivedFindings",
+        "componentAdoptionPct",
+        "storyCoveragePct",
+        "dsInstances",
+        "rawHtmlInstances",
+        "totalOpportunities",
+        "propsSpreadCount",
+        "inlineStyleOverrides",
+        "classNameColorSpacingOverrides",
+        "deprecatedPropHits"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "floorFindings": {
+          "type": "number"
+        },
+        "reflexFindings": {
+          "type": "number"
+        },
+        "finishFindings": {
+          "type": "number"
+        },
+        "waivedFindings": {
+          "type": "number"
+        },
+        "componentAdoptionPct": {},
+        "storyCoveragePct": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "dsInstances": {
+          "type": "number"
+        },
+        "rawHtmlInstances": {
+          "type": "number"
+        },
+        "totalOpportunities": {
+          "type": "number"
+        },
+        "propsSpreadCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inlineStyleOverrides": {
+          "type": "number"
+        },
+        "classNameColorSpacingOverrides": {
+          "type": "number"
+        },
+        "deprecatedPropHits": {
+          "type": "number"
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "line",
+          "ruleId",
+          "tier",
+          "severity",
+          "storyCoveragePct",
+          "exportedComponentsCount",
+          "coveredComponentsCount",
+          "missingStories",
+          "message"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "storyCoveragePct": {
+            "type": "number"
+          },
+          "exportedComponentsCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coveredComponentsCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "missingStories": {
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "waivedFindings": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,49 @@
+{
+  "$description": "Boundary: 2 shared of 4 colours = 50% similarity passes.",
+  "routeSnapshots": [
+    {
+      "route": "/",
+      "colors": [
+        "#111827",
+        "#2563eb",
+        "#f59e0b"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    },
+    {
+      "route": "/pricing",
+      "colors": [
+        "#111827",
+        "#2563eb",
+        "#10b981"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "$description": "Alias between dimension tokens.",
+  "space": {
+    "base": {
+      "$type": "dimension",
+      "$value": "8px"
+    },
+    "gap": {
+      "$type": "dimension",
+      "$value": "{space.base}"
+    }
+  }
+}

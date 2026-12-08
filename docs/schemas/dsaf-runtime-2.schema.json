@@ -1,0 +1,512 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-runtime-2.schema.json",
+  "title": "dsaf-runtime/2",
+  "description": "Result of `dsaf runtime <html|dir|url> --json` (needs Playwright): per-file browser checks and findings.",
+  "type": "object",
+  "required": [
+    "schema",
+    "browser",
+    "axeLoaded",
+    "cdpAttached",
+    "files",
+    "wiringDiff",
+    "screenshotDiff",
+    "lighthouse",
+    "multiPageConsistency",
+    "brandDrift",
+    "craftQuality",
+    "slopScore",
+    "disabledAudit",
+    "forcedColors",
+    "wcag22Probes",
+    "modalEscapeStack",
+    "forensicResilience",
+    "annotatedScreenshots",
+    "findings",
+    "allPassed",
+    "needsReview",
+    "profile",
+    "failOn"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-runtime/2"
+    },
+    "browser": {
+      "type": "string"
+    },
+    "axeLoaded": {
+      "type": "boolean"
+    },
+    "cdpAttached": {
+      "type": "boolean"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "sourcePath",
+          "pageErrors",
+          "consoleErrors",
+          "hiddenOverlaysCount",
+          "storyReadiness",
+          "webVitals",
+          "computedVars",
+          "shell",
+          "interactions",
+          "screenshot",
+          "reducedMotion",
+          "pixelBehind",
+          "disabledAudit",
+          "forcedColors",
+          "wcag22Probes",
+          "modalEscapeStack",
+          "focusPixelDiff",
+          "textSpacingTorture",
+          "zoom200Resilience",
+          "darkLightPatches",
+          "diacriticsAndStates",
+          "zeroJsResilience",
+          "accentArea",
+          "annotatedScreenshot",
+          "craftQuality",
+          "slopScore",
+          "brandDrift",
+          "findings",
+          "checks",
+          "passed",
+          "needsReview",
+          "probeCoverage"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "pageErrors": {
+            "type": "array"
+          },
+          "consoleErrors": {
+            "type": "array"
+          },
+          "hiddenOverlaysCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "storyReadiness": {},
+          "webVitals": {
+            "type": "object"
+          },
+          "computedVars": {
+            "type": "object"
+          },
+          "shell": {},
+          "interactions": {},
+          "screenshot": {},
+          "reducedMotion": {},
+          "pixelBehind": {
+            "type": "array"
+          },
+          "disabledAudit": {
+            "type": "object"
+          },
+          "forcedColors": {
+            "type": "object"
+          },
+          "wcag22Probes": {
+            "type": "object"
+          },
+          "modalEscapeStack": {
+            "type": "object"
+          },
+          "focusPixelDiff": {
+            "type": "object"
+          },
+          "textSpacingTorture": {
+            "type": "object"
+          },
+          "zoom200Resilience": {
+            "type": "object"
+          },
+          "darkLightPatches": {
+            "type": "object"
+          },
+          "diacriticsAndStates": {
+            "type": "object"
+          },
+          "zeroJsResilience": {},
+          "accentArea": {
+            "type": "object"
+          },
+          "annotatedScreenshot": {},
+          "craftQuality": {
+            "type": "object"
+          },
+          "slopScore": {
+            "type": "object"
+          },
+          "brandDrift": {},
+          "findings": {
+            "type": "array"
+          },
+          "checks": {
+            "type": "array"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "needsReview": {
+            "type": "array"
+          },
+          "probeCoverage": {
+            "type": "array"
+          },
+          "actionStates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "reached",
+                "steps"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "reached": {
+                  "type": "boolean"
+                },
+                "steps": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "failedStep": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "wiringDiff": {},
+    "screenshotDiff": {},
+    "lighthouse": {},
+    "multiPageConsistency": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "consistencyScore",
+        "grade",
+        "routesCompared",
+        "dimensionScores",
+        "driftItems",
+        "findings",
+        "passed"
+      ],
+      "properties": {
+        "consistencyScore": {
+          "type": "number"
+        },
+        "grade": {
+          "type": "string"
+        },
+        "routesCompared": {
+          "type": "number"
+        },
+        "dimensionScores": {
+          "type": "object",
+          "properties": {}
+        },
+        "driftItems": {
+          "type": "array"
+        },
+        "findings": {
+          "type": "array"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "brandDrift": {},
+    "craftQuality": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "passed",
+        "floorPassed",
+        "findingsCount"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "floorPassed": {
+          "type": "boolean"
+        },
+        "findingsCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "slopScore": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "slopScore",
+        "grade",
+        "advisoryOnly",
+        "tells"
+      ],
+      "properties": {
+        "slopScore": {
+          "type": "number"
+        },
+        "grade": {
+          "type": "string"
+        },
+        "advisoryOnly": {
+          "type": "boolean"
+        },
+        "tells": {
+          "type": "array"
+        }
+      }
+    },
+    "disabledAudit": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "passed",
+        "floorPassed",
+        "hoverViolations",
+        "cursorViolations"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "floorPassed": {
+          "type": "boolean"
+        },
+        "hoverViolations": {
+          "type": "number"
+        },
+        "cursorViolations": {
+          "type": "number"
+        }
+      }
+    },
+    "forcedColors": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "passed",
+        "violations"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "violations": {
+          "type": "number"
+        }
+      }
+    },
+    "wcag22Probes": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "passed",
+        "violations"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "violations": {
+          "type": "number"
+        }
+      }
+    },
+    "modalEscapeStack": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "passed",
+        "violations"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "violations": {
+          "type": "number"
+        }
+      }
+    },
+    "forensicResilience": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "focusPixelPassed",
+        "textSpacingPassed",
+        "zoom200Passed",
+        "reflow400Passed",
+        "iosInputZoomPassed",
+        "darkLightPatches",
+        "themeScopeLeaks",
+        "accentBudgetExceeded"
+      ],
+      "properties": {
+        "focusPixelPassed": {
+          "type": "boolean"
+        },
+        "textSpacingPassed": {
+          "type": "boolean"
+        },
+        "zoom200Passed": {
+          "type": "boolean"
+        },
+        "reflow400Passed": {
+          "type": "boolean"
+        },
+        "iosInputZoomPassed": {
+          "type": "boolean"
+        },
+        "darkLightPatches": {
+          "type": "number"
+        },
+        "themeScopeLeaks": {
+          "type": "number"
+        },
+        "accentBudgetExceeded": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotatedScreenshots": {
+      "type": "array"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ruleId",
+          "tier",
+          "severity",
+          "line",
+          "message",
+          "file"
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "engine": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "selector": {
+            "type": "string"
+          },
+          "states": {
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "demotedBy": {
+            "type": "string"
+          },
+          "helpUri": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array"
+          },
+          "bbox": {
+            "type": "object"
+          },
+          "check": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "allPassed": {
+      "type": "boolean"
+    },
+    "needsReview": {
+      "type": "array"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "wcag22-aa",
+        "wcag21-aa",
+        "design-system",
+        "strict"
+      ]
+    },
+    "failOn": {
+      "type": "string",
+      "enum": [
+        "floor",
+        "reflex",
+        "finish",
+        "none"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

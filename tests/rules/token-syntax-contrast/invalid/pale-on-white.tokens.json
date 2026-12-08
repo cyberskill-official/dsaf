@@ -1,0 +1,17 @@
+{
+  "$description": "#9ca3af on white = 2.54:1.",
+  "color": {
+    "syntax": {
+      "punctuation": {
+        "$type": "color",
+        "$value": "#9ca3af"
+      }
+    },
+    "code": {
+      "background": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

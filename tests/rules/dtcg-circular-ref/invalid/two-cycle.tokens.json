@@ -1,0 +1,13 @@
+{
+  "$description": "a -> b -> a.",
+  "color": {
+    "a": {
+      "$type": "color",
+      "$value": "{color.b}"
+    },
+    "b": {
+      "$type": "color",
+      "$value": "{color.a}"
+    }
+  }
+}

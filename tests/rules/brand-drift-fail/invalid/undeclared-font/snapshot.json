@@ -1,0 +1,7 @@
+{
+  "$description": "Comic Sans MS is not in DESIGN.md typography.",
+  "mode": "light",
+  "fontFamilies": [
+    "Comic Sans MS, cursive"
+  ]
+}

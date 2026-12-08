@@ -1,0 +1,21 @@
+{
+  "$description": "Going back up several levels is fine.",
+  "headings": [
+    {
+      "tag": "h1",
+      "text": "Docs"
+    },
+    {
+      "tag": "h2",
+      "text": "Install"
+    },
+    {
+      "tag": "h3",
+      "text": "npm"
+    },
+    {
+      "tag": "h1",
+      "text": "API"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "$description": "Other snapshot keys do not trigger it.",
+  "textSamples": [
+    {
+      "text": "Hello",
+      "fontSize": 16
+    }
+  ]
+}

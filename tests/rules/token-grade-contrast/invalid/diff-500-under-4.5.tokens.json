@@ -1,0 +1,23 @@
+{
+  "$description": "Boundary: 100 vs 600 (diff 500) = 4.48:1 needs 4.5:1.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#ffffff"
+      },
+      "200": {
+        "$type": "color",
+        "$value": "#f3f4f6"
+      },
+      "300": {
+        "$type": "color",
+        "$value": "#e5e7eb"
+      },
+      "600": {
+        "$type": "color",
+        "$value": "#777777"
+      }
+    }
+  }
+}

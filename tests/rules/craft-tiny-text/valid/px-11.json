@@ -1,0 +1,9 @@
+{
+  "$description": "Boundary: 11px is the minimum.",
+  "textSamples": [
+    {
+      "text": "Terms apply",
+      "fontSize": 11
+    }
+  ]
+}

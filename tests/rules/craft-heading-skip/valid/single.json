@@ -1,0 +1,9 @@
+{
+  "$description": "One heading cannot skip.",
+  "headings": [
+    {
+      "tag": "h3",
+      "text": "Only"
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-design-md-diff-1.schema.json",
+  "title": "dsaf-design-md-diff/1",
+  "description": "Result of `dsaf design-md diff <base.md> <head.md> --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "baseFile",
+    "headFile",
+    "tokens",
+    "findingsDelta",
+    "regression",
+    "passed"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-design-md-diff/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "baseFile": {
+      "type": "string"
+    },
+    "headFile": {
+      "type": "string"
+    },
+    "tokens": {
+      "type": "object",
+      "required": [
+        "addedCount",
+        "removedCount",
+        "modifiedCount",
+        "added",
+        "removed",
+        "modified"
+      ],
+      "properties": {
+        "addedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "removedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "modifiedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "added": {
+          "type": "array"
+        },
+        "removed": {
+          "type": "array"
+        },
+        "modified": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "findingsDelta": {
+      "type": "object",
+      "required": [
+        "floorDelta",
+        "reflexDelta",
+        "contrastFailureDelta"
+      ],
+      "properties": {
+        "floorDelta": {
+          "type": "number"
+        },
+        "reflexDelta": {
+          "type": "number"
+        },
+        "contrastFailureDelta": {
+          "type": "number"
+        }
+      }
+    },
+    "regression": {
+      "type": "boolean"
+    },
+    "passed": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,9 @@
+{
+  "$description": "Boundary: 10.9px.",
+  "textSamples": [
+    {
+      "text": "Terms apply",
+      "fontSize": 10.9
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "$description": "5 % of a long page, but half of one 40-row viewport window.",
+  "accent": [
+    "#2563eb"
+  ],
+  "width": 20,
+  "opts": {
+    "windowHeight": 40
+  },
+  "bands": [
+    [180, [255, 255, 255, 255]],
+    [20, [37, 99, 235, 255]],
+    [200, [255, 255, 255, 255]]
+  ]
+}

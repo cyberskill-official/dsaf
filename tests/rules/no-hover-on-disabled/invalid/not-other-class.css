@@ -1,0 +1,3 @@
+/* `:not(.is-disabledish)` does not exclude the disabled state. */
+.btn:not(.is-disabledish):hover { background: var(--accent-hover); }
+.btn.is-disabled { opacity: 0.5; }

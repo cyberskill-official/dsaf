@@ -1,0 +1,9 @@
+{
+  "$description": "Body size.",
+  "textSamples": [
+    {
+      "text": "Hello",
+      "fontSize": 16
+    }
+  ]
+}

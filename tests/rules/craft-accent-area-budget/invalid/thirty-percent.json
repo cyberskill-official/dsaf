@@ -1,0 +1,11 @@
+{
+  "$description": "30 of 100 rows are accent; the budget is 10 %.",
+  "accent": [
+    "#2563eb"
+  ],
+  "width": 20,
+  "bands": [
+    [30, [37, 99, 235, 255]],
+    [70, [255, 255, 255, 255]]
+  ]
+}

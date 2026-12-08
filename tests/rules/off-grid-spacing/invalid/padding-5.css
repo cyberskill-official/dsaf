@@ -1,0 +1,2 @@
+/* Boundary: 5px is the first off-grid value above the 4px floor. */
+.chip { padding: 5px; }

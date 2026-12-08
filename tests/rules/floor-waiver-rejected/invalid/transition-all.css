@@ -1,0 +1,2 @@
+/* dsaf-ignore dsaf/no-transition-all -- legacy carousel, rewrite planned */
+.card { transition: all 200ms; }

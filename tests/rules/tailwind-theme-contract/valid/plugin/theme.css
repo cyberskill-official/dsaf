@@ -1,0 +1,5 @@
+@import "tailwindcss";
+@plugin "./spacing-plugin.js";
+@theme {
+  --gap: 8px;
+}

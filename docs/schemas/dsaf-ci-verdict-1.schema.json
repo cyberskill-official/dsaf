@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-ci-verdict-1.schema.json",
+  "title": "dsaf-ci-verdict/1",
+  "description": "The gate verdict (`ciVerdict` inside dsaf-audit/1): status, exit code and the counts it was computed from.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "status",
+    "exitCode",
+    "passed",
+    "failOn",
+    "floorCount",
+    "reflexCount",
+    "finishCount",
+    "skippedCount",
+    "skippedChecks",
+    "isProtectedBranch",
+    "failOnSoftSkip",
+    "softSkipOnProtected",
+    "gateFailures",
+    "coverageStatus",
+    "files"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-ci-verdict/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "success",
+        "dry_run",
+        "hard_fail",
+        "incomplete",
+        "soft_skip",
+        "no_files",
+        "partial"
+      ]
+    },
+    "exitCode": {
+      "enum": [
+        0,
+        1,
+        3
+      ]
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "failOn": {
+      "type": "string",
+      "enum": [
+        "floor",
+        "reflex",
+        "finish",
+        "none"
+      ]
+    },
+    "floorCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "reflexCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "finishCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "skippedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "skippedChecks": {
+      "type": "array"
+    },
+    "isProtectedBranch": {
+      "type": "boolean"
+    },
+    "failOnSoftSkip": {
+      "type": "boolean"
+    },
+    "softSkipOnProtected": {
+      "type": "boolean"
+    },
+    "gateFailures": {
+      "type": "array"
+    },
+    "coverageStatus": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "incomplete",
+        "no_files"
+      ]
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "discovered",
+        "analysed",
+        "excluded",
+        "skipped",
+        "failed"
+      ],
+      "properties": {
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "analysed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded": {
+          "type": "number"
+        },
+        "skipped": {
+          "type": "number"
+        },
+        "failed": {
+          "type": "number"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,10 @@
+{
+  "$description": "Text tinted towards the surface hue.",
+  "graySamples": [
+    {
+      "label": "hint",
+      "fg": "#bfdbfe",
+      "bg": "#1d4ed8"
+    }
+  ]
+}

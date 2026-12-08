@@ -1,0 +1,17 @@
+{
+  "$description": "Boundary: #686868 on #e7e7e7 = 4.506:1.",
+  "color": {
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "#686868"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#e7e7e7"
+      }
+    }
+  }
+}

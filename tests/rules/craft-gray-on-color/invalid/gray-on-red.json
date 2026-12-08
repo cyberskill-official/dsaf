@@ -1,0 +1,10 @@
+{
+  "$description": "Light gray on red.",
+  "graySamples": [
+    {
+      "label": "badge",
+      "fg": "#9ca3af",
+      "bg": "#dc2626"
+    }
+  ]
+}

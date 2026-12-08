@@ -1,0 +1,9 @@
+{
+  "$description": "A token that references itself.",
+  "color": {
+    "brand": {
+      "$type": "color",
+      "$value": "{color.brand}"
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "$description": "Same palette, different radius scale.",
+  "routeSnapshots": [
+    {
+      "route": "/",
+      "colors": [
+        "#111827"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    },
+    {
+      "route": "/pricing",
+      "colors": [
+        "#111827"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        2,
+        24
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    }
+  ]
+}

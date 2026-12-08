@@ -1,0 +1,8 @@
+{
+  "$description": "Same check through the coveredText key.",
+  "coveredText": [
+    {
+      "tag": "p"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+/* expect: 1 */
+@import "tailwindcss";
+@theme {
+  --color-surface: #ffffff;
+  --gap: 8px;
+}
+@source inline("bg-surface gap-gap");

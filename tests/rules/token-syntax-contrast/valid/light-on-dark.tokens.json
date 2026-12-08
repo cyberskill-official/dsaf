@@ -1,0 +1,17 @@
+{
+  "$description": "#d1d5db on #111827.",
+  "color": {
+    "syntax": {
+      "punctuation": {
+        "$type": "color",
+        "$value": "#d1d5db"
+      }
+    },
+    "code": {
+      "background": {
+        "$type": "color",
+        "$value": "#111827"
+      }
+    }
+  }
+}

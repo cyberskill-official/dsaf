@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref replaces the run in progress: macOS runners are scarce, and queued jobs of stale commits
+# were being cancelled by the 15-minute pickup limit, which failed the run without a single step having started.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm test
+      - run: node bin/dsaf.mjs version
+      - name: Verify live Preview Shell demo matches canonical skill shell
+        run: cmp -s skill/resources/preview-shell.html docs/demo/preview-shell.html
+      - name: Dogfood DSAF static checks on GitHub Pages site (docs/)
+        run: |
+          node bin/dsaf.mjs hook check docs/styles.css --tier all --report-unused-ignores
+          node bin/dsaf.mjs hook check docs/index.html --tier floor
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const out = JSON.parse(execFileSync(process.execPath, ["bin/dsaf.mjs", "tokens", "docs", "--json"], { encoding: "utf8" }));
+            const { hardcodedColorHits, offGridSpacingHits, orphanCssVariableCount, importantOverrides } = out.drift;
+            if (hardcodedColorHits !== 0 || offGridSpacingHits !== 0 || orphanCssVariableCount !== 0 || importantOverrides !== 0) {
+              console.error("ERROR: token drift in docs/:", JSON.stringify({ hardcodedColorHits, offGridSpacingHits, orphanCssVariableCount, importantOverrides }));
+              process.exit(1);
+            }
+            console.log("DOCS_TOKENS_CLEAN (hardcodedColorHits=0 offGrid=0 orphan=0 important=0)");
+          '
+      - run: npm pack --dry-run
+      - name: Smoke-test packed CLI tarball
+        run: |
+          PKG=$(npm pack --silent)
+          npm install --prefix "$RUNNER_TEMP/dsaf-pkg-test" "./$PKG"
+          "$RUNNER_TEMP/dsaf-pkg-test/node_modules/.bin/dsaf" version
+          rm -rf "$RUNNER_TEMP/dsaf-pkg-test" "$PKG"
+
+  runtime-playwright:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Install Playwright & axe-core into isolated temp dir
+        run: |
+          mkdir -p /tmp/dsaf-pw
+          npm install --prefix /tmp/dsaf-pw --no-save playwright@1.65.1 axe-core@4.14.1
+          /tmp/dsaf-pw/node_modules/.bin/playwright install chromium --with-deps
+      - name: Verify Canonical Preview Shell, Live Report, Storybook Static, Product App & Defect Detection
+        env:
+          NODE_PATH: /tmp/dsaf-pw/node_modules
+        run: |
+          node bin/dsaf.mjs runtime skill/resources/preview-shell.html --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime docs/demo/preview-shell.html --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime docs/index.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime docs/demo/sample-report.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-app/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime --storybook fixtures/synthetic/storybook-static/index.json --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          if node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-defects/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js; then
+            echo "ERROR: defect fixture unexpectedly passed!"
+            exit 1
+          fi
+          echo "DEFECT_FIXTURE_FAILED_AS_EXPECTED"
+      - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet
+        env:
+          NODE_PATH: /tmp/dsaf-pw/node_modules
+          DSAF_PROFILE: strict
+        run: |
+          node skill/scripts/audit-runtime.mjs --self-test > /tmp/dsaf-runtime-self-test.log
+          grep -E '^RUNTIME_RULE_COVERAGE: [0-9]+/[0-9]+ rule ids asserted' /tmp/dsaf-runtime-self-test.log
+          node benchmarks/accuracy/run-forensic-runtime.mjs --check
+      - name: Type-check the public API (index.d.ts) with a pinned TypeScript installed outside the repo
+        env:
+          DSAF_TSC: /tmp/dsaf-tsc/node_modules/typescript/bin/tsc
+        run: |
+          npm install --prefix /tmp/dsaf-tsc --no-save --no-audit --no-fund typescript@7.0.2
+          node --test tests/api/run.mjs
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Run local composite GitHub Action against docs/
+        uses: ./
+        env:
+          DSAF_CLI_BIN: bin/dsaf.mjs
+        with:
+          target: docs
+          out-dir: .tmp-action-smoke
+          sarif-file: .tmp-action-smoke/dsaf.sarif
+          extra-reports: "true"
+          fail-on-floor: "true"
+          run-doctor: "false"
+          upload-sarif: "false"
+          comment-pr: "false"
+      - name: Verify action-smoke outputs
+        run: |
+          test -f .tmp-action-smoke/audit-summary.json
+          test -f .tmp-action-smoke/dsaf.sarif
+          for f in junit.xml gl-code-quality-report.json metrics.json wcag-summary.md; do test -s ".tmp-action-smoke/$f"; done
+          node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); console.log("ACTION_SMOKE_PASSED");'
+
+  accuracy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: W3C ACT accuracy ratchet (fails when worse than the committed scorecard)
+        run: node benchmarks/accuracy/run-act.mjs --check
+      - name: Regenerate scorecard (ACT + forensic) and publish it to the job summary
+        if: always()
+        run: |
+          node benchmarks/accuracy/run-act.mjs
+          node benchmarks/accuracy/run-forensic.mjs
+          cat benchmarks/accuracy/SCORECARD.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: accuracy-scorecard
+          path: |
+            benchmarks/accuracy/scorecard.json
+            benchmarks/accuracy/SCORECARD.md

@@ -1,0 +1,5 @@
+{
+  "$description": "Budgets lowered from the defaults (30 KB CSS, 150 KB JS, gzip) so that the fixtures stay small.",
+  "maxCssGzipBytes": 256,
+  "maxJsGzipBytes": 256
+}

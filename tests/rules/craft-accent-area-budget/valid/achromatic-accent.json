@@ -1,0 +1,11 @@
+{
+  "$description": "A gray 'accent' has no chroma to budget; the check is skipped.",
+  "accent": [
+    "#64748b"
+  ],
+  "width": 20,
+  "bands": [
+    [50, [100, 116, 139, 255]],
+    [50, [255, 255, 255, 255]]
+  ]
+}

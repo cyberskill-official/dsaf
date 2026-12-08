@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-baseline-prune-1.schema.json",
+  "title": "dsaf-baseline-prune/1",
+  "description": "Result of `dsaf baseline prune <target> --finding-baseline <file> --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "prunedCount",
+    "keptCount",
+    "movedCount",
+    "notBaselinedCount",
+    "prunedEntries",
+    "baseline"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-baseline-prune/1"
+    },
+    "prunedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "keptCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "movedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "notBaselinedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "prunedEntries": {
+      "type": "array"
+    },
+    "baseline": {
+      "type": "object",
+      "required": [
+        "schema",
+        "version",
+        "engine_version",
+        "profile",
+        "generated",
+        "totalEntries",
+        "summary",
+        "entries"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "version": {
+          "type": "number"
+        },
+        "engine_version": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string",
+          "enum": [
+            "wcag22-aa",
+            "wcag21-aa",
+            "design-system",
+            "strict"
+          ]
+        },
+        "generated": {
+          "type": "string"
+        },
+        "totalEntries": {
+          "type": "number"
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "total",
+            "floor",
+            "reflex",
+            "finish"
+          ],
+          "properties": {
+            "total": {
+              "type": "number"
+            },
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            }
+          }
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

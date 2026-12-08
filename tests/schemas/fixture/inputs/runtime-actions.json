@@ -1,0 +1,53 @@
+{
+  "schema": "dsaf-runtime-actions/1",
+  "states": [
+    {
+      "name": "heading-focused",
+      "steps": [
+        {
+          "waitFor": "h1"
+        },
+        {
+          "hover": "h1",
+          "timeout": 2000
+        },
+        {
+          "expect": "h1",
+          "state": "visible"
+        }
+      ]
+    },
+    {
+      "name": "all-step-kinds",
+      "match": "index.html",
+      "steps": [
+        {
+          "click": "body"
+        },
+        {
+          "focus": "body"
+        },
+        {
+          "press": "Tab"
+        },
+        {
+          "press": "Escape",
+          "selector": "body"
+        },
+        {
+          "expect": "html",
+          "attribute": "lang"
+        },
+        {
+          "expect": "html",
+          "attribute": "lang",
+          "value": "en"
+        },
+        {
+          "waitFor": "#never-there",
+          "state": "detached"
+        }
+      ]
+    }
+  ]
+}

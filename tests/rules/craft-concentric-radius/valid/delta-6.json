@@ -1,0 +1,11 @@
+{
+  "$description": "Boundary: 6px off the expected radius is still tolerated (rule fires above 6).",
+  "concentricPairs": [
+    {
+      "label": "card > media",
+      "parentRadiusPx": 24,
+      "childRadiusPx": 14,
+      "paddingPx": 16
+    }
+  ]
+}

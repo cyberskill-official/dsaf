@@ -1,0 +1,8 @@
+{
+  "$description": "Uncaught exception.",
+  "pageErrors": [
+    {
+      "message": "TypeError: x is not a function"
+    }
+  ]
+}

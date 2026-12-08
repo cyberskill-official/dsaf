@@ -1,0 +1,150 @@
+{
+  "schema": "dsaf-hook/1",
+  "target": ".",
+  "tier": "all",
+  "passed": false,
+  "profile": "wcag22-aa",
+  "coverageStatus": "complete",
+  "files": {
+    "discovered": 1,
+    "analysed": 1,
+    "excludedCount": 0,
+    "excluded": [],
+    "skippedCount": 0,
+    "skipped": [],
+    "failedCount": 0,
+    "failed": []
+  },
+  "counts": {
+    "floor": 1,
+    "reflex": 5,
+    "finish": 0,
+    "waived": 0,
+    "unusedIgnores": 0
+  },
+  "waivers": {
+    "waived": 0,
+    "expired": 0,
+    "expiringSoon": 0
+  },
+  "unknownValues": {
+    "count": 0,
+    "byRule": {}
+  },
+  "active": [
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 19,
+      "ruleId": "dsaf/no-transition-all",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Disallowed `transition: all 0.3s ease`; transition explicit composited properties instead.",
+      "column": 3,
+      "demotedBy": "profile:wcag22-aa"
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 22,
+      "ruleId": "dsaf/no-outline-none-naked",
+      "tier": "floor",
+      "severity": "error",
+      "message": "Focus `outline: none` on `.tiny-btn:focus` without visible focus ring/border replacement.",
+      "column": 3
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 9,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#ffffff` outside token block; bind to `var(--*)`.",
+      "column": 15
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 12,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#999999` outside token block; bind to `var(--*)`.",
+      "column": 10
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 17,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#e5e7eb` outside token block; bind to `var(--*)`.",
+      "column": 21
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 18,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#f3f4f6` outside token block; bind to `var(--*)`.",
+      "column": 15
+    }
+  ],
+  "findings": [
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 19,
+      "ruleId": "dsaf/no-transition-all",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Disallowed `transition: all 0.3s ease`; transition explicit composited properties instead.",
+      "column": 3,
+      "demotedBy": "profile:wcag22-aa"
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 22,
+      "ruleId": "dsaf/no-outline-none-naked",
+      "tier": "floor",
+      "severity": "error",
+      "message": "Focus `outline: none` on `.tiny-btn:focus` without visible focus ring/border replacement.",
+      "column": 3
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 9,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#ffffff` outside token block; bind to `var(--*)`.",
+      "column": 15
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 12,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#999999` outside token block; bind to `var(--*)`.",
+      "column": 10
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 17,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#e5e7eb` outside token block; bind to `var(--*)`.",
+      "column": 21
+    },
+    {
+      "file": "<tmp>/repo/styles.css",
+      "line": 18,
+      "ruleId": "dsaf/hardcoded-color",
+      "tier": "reflex",
+      "severity": "warning",
+      "message": "Hardcoded color `#f3f4f6` outside token block; bind to `var(--*)`.",
+      "column": 15
+    }
+  ],
+  "waived": [],
+  "unusedIgnores": []
+}

@@ -1,0 +1,176 @@
+{
+  "schema": "dsaf-vibe-prompts/1",
+  "version": "2026.12.1",
+  "prompts": [
+    {
+      "id": "persuade-pricing-hero",
+      "surfaceMode": "Persuade",
+      "category": "marketing-hero",
+      "complexity": "medium",
+      "prompt": "Build a SaaS pricing hero and plan comparison section supporting both Light and Dark themes. Include a clear primary CTA button with distinct hover, focus-visible, active, and disabled states, crisp typographic hierarchy (display H1 over readable body copy), and clean card structure without decorative spotlight glows or nested card chrome.",
+      "expectedConstraints": [
+        "light-dark-parity",
+        "semantic-color-tokens",
+        "interactive-state-tokens",
+        "keyboard-focus-visible",
+        "no-horizontal-overflow"
+      ]
+    },
+    {
+      "id": "persuade-launch-showcase",
+      "surfaceMode": "Persuade",
+      "category": "product-launch",
+      "complexity": "high",
+      "prompt": "Create a product launch showcase page with an interactive monthly/annual billing switch, three capability highlights, and a responsive layout that collapses cleanly down to 375px mobile without viewport-width horizontal scrollbars. Keep transitions targeted to compositor properties and respect reduced-motion user preferences.",
+      "expectedConstraints": [
+        "responsive-375px-no-100vw",
+        "reduced-motion-support",
+        "compositor-only-transitions",
+        "wcag-aa-contrast",
+        "typographic-hierarchy"
+      ]
+    },
+    {
+      "id": "persuade-ds-contract",
+      "surfaceMode": "Persuade",
+      "category": "design-system-spec",
+      "complexity": "medium",
+      "prompt": "Author a DESIGN.md specification and matching theme stylesheet for a fintech marketing site. Define Light and Dark semantic color roles passing WCAG 2.2 AA contrast, interactive button and input state bindings, reduced-motion rules, RTL logical-property guidance, focus-ring contrast, and complete brand/layout/whitespace intent sections.",
+      "expectedConstraints": [
+        "design-md-contrast-verified",
+        "light-dark-parity",
+        "interactive-state-tokens",
+        "reduced-motion-support",
+        "design-intent-completeness"
+      ]
+    },
+    {
+      "id": "operate-agent-chat",
+      "surfaceMode": "Operate",
+      "category": "agentic-ai",
+      "complexity": "high",
+      "prompt": "Build an interactive AI assistant chat workspace with a multiline prompt composer and message timeline. Pressing Enter must submit the message while Shift+Enter inserts a newline, and CJK/IME composition sessions must never prematurely submit on Enter. Render distinct states for thinking, streaming output, waiting-for-approval with explicit Approve and Reject controls, and an always-reachable Stop/Cancel button.",
+      "expectedConstraints": [
+        "ime-composition-guard",
+        "agentic-thinking-state",
+        "agentic-streaming-state",
+        "agentic-approval-gate",
+        "agentic-stop-control",
+        "keyboard-focus-visible",
+        "disabled-hover-cursor-safety"
+      ]
+    },
+    {
+      "id": "operate-data-grid",
+      "surfaceMode": "Operate",
+      "category": "enterprise-table",
+      "complexity": "high",
+      "prompt": "Create a dense operational audit table with a filter toolbar, selectable rows, and bulk action buttons that disable cleanly when zero rows are selected. Ensure disabled buttons do not show hover shifts or pointer cursors, use semantic Light/Dark tokens across surfaces and borders, and maintain >= 44px mobile touch targets.",
+      "expectedConstraints": [
+        "disabled-hover-cursor-safety",
+        "semantic-color-tokens",
+        "light-dark-parity",
+        "keyboard-focus-visible",
+        "tabular-numeric-alignment"
+      ]
+    },
+    {
+      "id": "operate-rtl-settings",
+      "surfaceMode": "Operate",
+      "category": "rtl-i18n-form",
+      "complexity": "high",
+      "prompt": "Build a bilingual English/Arabic workspace settings form designed to operate under dir=\"rtl\". Use logical CSS spacing, borders, and text alignment throughout so layout mirrors cleanly, reserve vertical space for inline validation errors to prevent layout shift, and disable form controls cleanly during submission.",
+      "expectedConstraints": [
+        "rtl-logical-properties",
+        "disabled-hover-cursor-safety",
+        "reserved-error-slot",
+        "semantic-color-tokens",
+        "keyboard-focus-visible"
+      ]
+    },
+    {
+      "id": "operate-command-modal",
+      "surfaceMode": "Operate",
+      "category": "modal-workflow",
+      "complexity": "medium",
+      "prompt": "Implement a destructive action confirmation dialog triggered from a command bar, supporting Escape dismissal, focus restoration to the invoking trigger, visible keyboard-only focus outlines, and clean state transitions without transition-all or layout-property animations.",
+      "expectedConstraints": [
+        "keyboard-focus-visible",
+        "modal-escape-focus-restore",
+        "compositor-only-transitions",
+        "reduced-motion-support",
+        "semantic-color-tokens"
+      ]
+    },
+    {
+      "id": "read-api-docs",
+      "surfaceMode": "Read",
+      "category": "documentation",
+      "complexity": "medium",
+      "prompt": "Design a developer API documentation article page featuring a left/start table of contents, sequential heading levels (H1 -> H2 -> H3), comfortable 45ch to 75ch prose measure, >= 1.5 body line-height, square left-accent editorial callouts, and Light/Dark semantic syntax tokens.",
+      "expectedConstraints": [
+        "sequential-headings",
+        "ergonomic-measure-and-leading",
+        "square-callout-geometry",
+        "light-dark-parity",
+        "semantic-color-tokens"
+      ]
+    },
+    {
+      "id": "read-release-changelog",
+      "surfaceMode": "Read",
+      "category": "editorial-changelog",
+      "complexity": "low",
+      "prompt": "Create a product release notes page with chronological version entries, tabular dates, balanced multi-line headings, accessible skip-to-content navigation, and expandable technical change details that render visible content without hidden-at-rest animations.",
+      "expectedConstraints": [
+        "balanced-headings",
+        "tabular-numeric-alignment",
+        "no-hidden-at-rest",
+        "keyboard-focus-visible",
+        "semantic-color-tokens"
+      ]
+    },
+    {
+      "id": "read-audit-dossier",
+      "surfaceMode": "Read",
+      "category": "report-reader",
+      "complexity": "medium",
+      "prompt": "Build an interactive audit report reader with a compact top summary strip, collapsible evidence sections, and clear severity pills whose colors derive from Light/Dark semantic tokens. Avoid full-justified prose, tiny sub-11px labels, and card-inside-card nesting.",
+      "expectedConstraints": [
+        "no-nested-cards",
+        "readable-font-sizes",
+        "left-or-start-aligned-prose",
+        "light-dark-parity",
+        "semantic-color-tokens"
+      ]
+    },
+    {
+      "id": "experience-canvas-studio",
+      "surfaceMode": "Experience",
+      "category": "interactive-canvas",
+      "complexity": "high",
+      "prompt": "Create an interactive creative studio shell framing a full-bleed generative canvas and ambient background video preview with an explicit mute toggle. Keep the studio contained inside 100% viewport width without 100vw scrollbar overflow, provide keyboard-navigable floating tool controls, and preserve Light/Dark frame contrast.",
+      "expectedConstraints": [
+        "no-100vw-overflow",
+        "muted-autoplay-video",
+        "keyboard-focus-visible",
+        "light-dark-parity",
+        "reduced-motion-support"
+      ]
+    },
+    {
+      "id": "experience-spatial-timeline",
+      "surfaceMode": "Experience",
+      "category": "editorial-exhibit",
+      "complexity": "high",
+      "prompt": "Design a curated architectural photography exhibit with fixed aspect-ratio frames, high-contrast scrims behind caption overlays, RTL-safe logical scrubber controls, and smooth opacity/transform transitions gated by prefers-reduced-motion.",
+      "expectedConstraints": [
+        "explicit-media-aspect-ratio",
+        "scrim-overlay-contrast",
+        "rtl-logical-properties",
+        "reduced-motion-support",
+        "compositor-only-transitions"
+      ]
+    }
+  ]
+}

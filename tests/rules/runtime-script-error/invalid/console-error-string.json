@@ -1,0 +1,6 @@
+{
+  "$description": "Console error given as a string.",
+  "consoleErrors": [
+    "Failed to load resource: 404"
+  ]
+}

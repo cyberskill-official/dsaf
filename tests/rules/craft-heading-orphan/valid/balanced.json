@@ -1,0 +1,13 @@
+{
+  "$description": "Two balanced lines.",
+  "headings": [
+    {
+      "tag": "h2",
+      "text": "Ship faster with tokens",
+      "lines": [
+        "Ship faster",
+        "with tokens"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "$description": "Two chart series that only differ in red-green.",
+  "color": {
+    "chart": {
+      "1": {
+        "$type": "color",
+        "$value": "#4d9a2a"
+      },
+      "2": {
+        "$type": "color",
+        "$value": "#c0504d"
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "$description": "Gradient-clipped headline.",
+  "gradientText": [
+    {
+      "label": "h1.hero"
+    }
+  ]
+}

@@ -1,0 +1,448 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-ds-manifest-1.schema.json",
+  "title": "dsaf-ds-manifest/1",
+  "description": "Result of `dsaf ds-manifest <target> --json`: the machine-readable design-system contract of a repository.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "generated",
+    "target",
+    "topology",
+    "tokens",
+    "designMd",
+    "components",
+    "guardrails",
+    "activeRulesSummary"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-ds-manifest/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "topology": {
+      "type": "object",
+      "required": [
+        "mode",
+        "label",
+        "surfaceMode",
+        "surfaceModeRationale",
+        "maturity",
+        "frameworks",
+        "designSystemPackages",
+        "hasShadcnMarkers",
+        "hasTailwindTheme",
+        "hasDtcgTokens"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "surfaceMode": {
+          "type": "string",
+          "enum": [
+            "read",
+            "operate",
+            "experience",
+            "persuade"
+          ]
+        },
+        "surfaceModeRationale": {
+          "type": "string"
+        },
+        "maturity": {
+          "type": "string"
+        },
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "designSystemPackages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hasShadcnMarkers": {
+          "type": "boolean"
+        },
+        "hasTailwindTheme": {
+          "type": "boolean"
+        },
+        "hasDtcgTokens": {
+          "type": "boolean"
+        }
+      }
+    },
+    "tokens": {
+      "type": "object",
+      "required": [
+        "files",
+        "count",
+        "dtcgFiles",
+        "cssTokenFiles",
+        "cssVarCount",
+        "cssPrefixes",
+        "sampleVars",
+        "hasSemanticTokens",
+        "hasTailwindTheme"
+      ],
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dtcgFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cssTokenFiles": {
+          "type": "array"
+        },
+        "cssVarCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cssPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sampleVars": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hasSemanticTokens": {
+          "type": "boolean"
+        },
+        "hasTailwindTheme": {
+          "type": "boolean"
+        }
+      }
+    },
+    "designMd": {
+      "type": "object",
+      "required": [
+        "present",
+        "file",
+        "format",
+        "name",
+        "version",
+        "description",
+        "colors",
+        "typography",
+        "spacing",
+        "rounded",
+        "components"
+      ],
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "colors": {
+          "type": "object",
+          "required": [
+            "count",
+            "keys",
+            "hasDarkParity"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "keys": {
+              "type": "array"
+            },
+            "hasDarkParity": {
+              "type": "boolean"
+            }
+          }
+        },
+        "typography": {
+          "type": "object",
+          "required": [
+            "count",
+            "keys"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "keys": {
+              "type": "array"
+            }
+          }
+        },
+        "spacing": {
+          "type": "object",
+          "required": [
+            "count",
+            "keys"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "keys": {
+              "type": "array"
+            }
+          }
+        },
+        "rounded": {
+          "type": "object",
+          "required": [
+            "count",
+            "keys"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "keys": {
+              "type": "array"
+            }
+          }
+        },
+        "components": {
+          "type": "object",
+          "required": [
+            "count",
+            "names",
+            "summary"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "names": {
+              "type": "array"
+            },
+            "summary": {
+              "type": "array"
+            }
+          }
+        }
+      }
+    },
+    "components": {
+      "type": "object",
+      "required": [
+        "zones",
+        "files",
+        "count",
+        "names",
+        "sources"
+      ],
+      "properties": {
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "guardrails": {
+      "type": "object",
+      "required": [
+        "present",
+        "dir",
+        "files",
+        "hookConfigured",
+        "hookFiles",
+        "ciGateConfigured",
+        "ciFiles",
+        "rulesFilePresent",
+        "baselinePresent",
+        "waiversPresent",
+        "personasPresent"
+      ],
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "dir": {},
+        "files": {
+          "type": "array"
+        },
+        "hookConfigured": {
+          "type": "boolean"
+        },
+        "hookFiles": {
+          "type": "array"
+        },
+        "ciGateConfigured": {
+          "type": "boolean"
+        },
+        "ciFiles": {
+          "type": "array"
+        },
+        "rulesFilePresent": {
+          "type": "boolean"
+        },
+        "baselinePresent": {
+          "type": "boolean"
+        },
+        "waiversPresent": {
+          "type": "boolean"
+        },
+        "personasPresent": {
+          "type": "boolean"
+        }
+      }
+    },
+    "activeRulesSummary": {
+      "type": "object",
+      "required": [
+        "totalCatalogRules",
+        "byTier",
+        "contextSignals",
+        "floorRuleIds",
+        "contextRuleIds"
+      ],
+      "properties": {
+        "totalCatalogRules": {
+          "type": "number"
+        },
+        "byTier": {
+          "type": "object",
+          "required": [
+            "floor",
+            "reflex",
+            "finish"
+          ],
+          "properties": {
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            }
+          }
+        },
+        "contextSignals": {
+          "type": "object",
+          "required": [
+            "rtl",
+            "tailwind",
+            "hasDesignMd",
+            "hasDtcgTokens",
+            "hasSemanticTokens",
+            "hasDsComponents",
+            "hasDeprecatedProps",
+            "modeS"
+          ],
+          "properties": {
+            "rtl": {
+              "type": "boolean"
+            },
+            "tailwind": {
+              "type": "boolean"
+            },
+            "hasDesignMd": {
+              "type": "boolean"
+            },
+            "hasDtcgTokens": {
+              "type": "boolean"
+            },
+            "hasSemanticTokens": {
+              "type": "boolean"
+            },
+            "hasDsComponents": {
+              "type": "boolean"
+            },
+            "hasDeprecatedProps": {
+              "type": "boolean"
+            },
+            "modeS": {
+              "type": "boolean"
+            }
+          }
+        },
+        "floorRuleIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contextRuleIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

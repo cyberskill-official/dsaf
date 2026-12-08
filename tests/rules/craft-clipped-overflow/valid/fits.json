@@ -1,0 +1,12 @@
+{
+  "$description": "Content fits its box.",
+  "clippedContainers": [
+    {
+      "label": "card",
+      "scrollWidth": 300,
+      "clientWidth": 300,
+      "scrollHeight": 120,
+      "clientHeight": 120
+    }
+  ]
+}

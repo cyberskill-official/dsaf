@@ -1,0 +1,8 @@
+{
+  "$description": "Same check through the brokenImages key.",
+  "brokenImages": [
+    {
+      "src": "/logo.svg"
+    }
+  ]
+}

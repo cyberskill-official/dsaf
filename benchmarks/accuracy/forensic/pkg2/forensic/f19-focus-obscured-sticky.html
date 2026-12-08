@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F19 - Focus Obscured by Sticky Header</title>
+  
+  <style>
+    :root { color-scheme: light; --ds-ink: #0f172a; --ds-bg: #ffffff; --ds-focus: #1d4ed8; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ds-ink);
+      background: var(--ds-bg);
+    }
+    button, a, input, select {
+      font: inherit;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ds-focus);
+      outline-offset: 2px;
+    }
+    .sticky-nav { position: fixed; top: 0; left: 0; right: 0; height: 96px; background: #0f172a; color: #ffffff; z-index: 100; display: flex; align-items: center; padding: 0 24px; }
+.spacer { height: 920px; }
+.target-btn { padding: 10px 16px; background: #1d4ed8; color: #ffffff; border: 1px solid #1e40af; border-radius: 6px; }
+  </style>
+</head>
+<body>
+<header class="sticky-nav"><strong>Fixed 96px Header</strong></header>
+<main style="padding-top: 24px;">
+  <h1>F19 Focus Obscured</h1>
+  <div class="spacer"><p>Scroll down to reach lower controls.</p></div>
+  <button type="button" class="target-btn" id="low-btn">Lower Action</button>
+  <div class="spacer"></div>
+</main>
+
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "$description": "Vertical clip.",
+  "clippedContainers": [
+    {
+      "label": "panel",
+      "scrollHeight": 240,
+      "clientHeight": 120
+    }
+  ]
+}

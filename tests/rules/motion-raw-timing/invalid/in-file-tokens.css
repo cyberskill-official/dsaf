@@ -1,0 +1,4 @@
+:root {
+  --duration-fast: 150ms;
+}
+.card { transition: opacity .2s; }

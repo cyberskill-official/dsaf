@@ -1,0 +1,17 @@
+{
+  "$description": "Skeleton equal to the surface.",
+  "color": {
+    "skeleton": {
+      "base": {
+        "$type": "color",
+        "$value": "#f3f4f6"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#f3f4f6"
+      }
+    }
+  }
+}

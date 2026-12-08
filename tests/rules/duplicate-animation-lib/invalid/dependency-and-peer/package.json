@@ -1,0 +1,10 @@
+{
+  "name": "@acme/ui",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "motion": "^11.0.0"
+  },
+  "peerDependencies": {
+    "animejs": "^3.2.0"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@acme/ui",
+  "exports": "./src/index.ts",
+  "peerDependencies": {
+    "lucide-react": "^0.400.0"
+  },
+  "peerDependenciesMeta": {
+    "lucide-react": {
+      "optional": true
+    }
+  }
+}

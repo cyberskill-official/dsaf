@@ -1,0 +1,2 @@
+/* Boundary: 9998 is below the spike threshold. */
+.toast { z-index: 9998; }

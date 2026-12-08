@@ -1,0 +1,47 @@
+{
+  "$description": "Two routes with the same palette and scales.",
+  "routeSnapshots": [
+    {
+      "route": "/",
+      "colors": [
+        "#111827",
+        "#2563eb"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    },
+    {
+      "route": "/pricing",
+      "colors": [
+        "#111827",
+        "#2563eb"
+      ],
+      "fontFamilies": [
+        "Inter"
+      ],
+      "fontSizes": [
+        16,
+        24
+      ],
+      "borderRadii": [
+        8
+      ],
+      "spacing": [
+        8,
+        16
+      ]
+    }
+  ]
+}

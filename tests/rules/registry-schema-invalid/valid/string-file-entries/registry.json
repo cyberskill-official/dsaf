@@ -1,0 +1,12 @@
+{
+  "name": "acme",
+  "items": [
+    {
+      "name": "button",
+      "type": "registry:ui",
+      "files": [
+        "src/components/Button.tsx"
+      ]
+    }
+  ]
+}

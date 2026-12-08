@@ -1,0 +1,23 @@
+{
+  "$description": "Steps 100 and 600 are almost the same blue.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#dbeafe"
+      },
+      "200": {
+        "$type": "color",
+        "$value": "#bfdbfe"
+      },
+      "300": {
+        "$type": "color",
+        "$value": "#b0d0fd"
+      },
+      "600": {
+        "$type": "color",
+        "$value": "#93c5fd"
+      }
+    }
+  }
+}

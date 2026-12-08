@@ -1,0 +1,2415 @@
+{
+  "act": {
+    "dsafVersion": "2026.12.1",
+    "corpus": {
+      "repo": "w3c/wcag-act-rules",
+      "commit": "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d",
+      "htmlCases": 1195,
+      "rules": 87,
+      "failed": 393,
+      "passed": 472,
+      "inapplicable": 330
+    },
+    "gate": {
+      "cleanPages": 802,
+      "cleanPagesPassing": 513,
+      "cleanPassShare": 0.6397,
+      "allPagesPassing": 701,
+      "topBlockers": [
+        {
+          "rule": "dsaf/a11y-landmark-main",
+          "pages": 284
+        },
+        {
+          "rule": "dsaf/a11y-document-title",
+          "pages": 186
+        },
+        {
+          "rule": "dsaf/a11y-html-has-lang",
+          "pages": 58
+        },
+        {
+          "rule": "dsaf/a11y-interactive-supports-focus",
+          "pages": 29
+        },
+        {
+          "rule": "dsaf/a11y-media-has-caption",
+          "pages": 29
+        }
+      ]
+    },
+    "totals": {
+      "mapped": 22,
+      "consistent": 7,
+      "partial": 9,
+      "inconsistent": 5,
+      "inconsistentGating": 0,
+      "none": 1,
+      "failedDetected": 76,
+      "failedTotal": 105,
+      "falsePositives": 9,
+      "cleanTotal": 203
+    },
+    "byBasis": {
+      "name": {
+        "mapped": 14,
+        "consistent": 6,
+        "partial": 8,
+        "inconsistent": 0,
+        "inconsistentGating": 0,
+        "none": 0,
+        "failedDetected": 61,
+        "failedTotal": 81,
+        "falsePositives": 0,
+        "cleanTotal": 144
+      },
+      "meaning": {
+        "mapped": 8,
+        "consistent": 1,
+        "partial": 1,
+        "inconsistent": 5,
+        "inconsistentGating": 0,
+        "none": 1,
+        "failedDetected": 15,
+        "failedTotal": 24,
+        "falsePositives": 9,
+        "cleanTotal": 59
+      }
+    },
+    "rules": [
+      {
+        "act": "23a2a8",
+        "gates": true,
+        "name": "Image has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-image-alt"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 2,
+        "failedTotal": 5,
+        "falsePositives": 0,
+        "cleanTotal": 13,
+        "missedCases": [
+          "Failed Example 2",
+          "Failed Example 4",
+          "Failed Example 5"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "2779a5",
+        "gates": true,
+        "name": "HTML page has non-empty title",
+        "dsafRules": [
+          "dsaf/a11y-document-title"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 4,
+        "failedTotal": 6,
+        "falsePositives": 0,
+        "cleanTotal": 6,
+        "missedCases": [
+          "Failed Example 4",
+          "Failed Example 6"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "307n5z",
+        "gates": true,
+        "name": "Element with presentational children has no focusable content",
+        "dsafRules": [
+          "dsaf/a11y-nested-interactive"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 1,
+        "failedTotal": 5,
+        "falsePositives": 0,
+        "cleanTotal": 7,
+        "missedCases": [
+          "Failed Example 2",
+          "Failed Example 3",
+          "Failed Example 4",
+          "Failed Example 5"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "4c31df",
+        "gates": false,
+        "name": "Audio or video element that plays automatically has a control mechanism",
+        "dsafRules": [
+          "dsaf/no-autoplay-unmuted"
+        ],
+        "basis": "meaning",
+        "verdict": "inconsistent",
+        "failedDetected": 4,
+        "failedTotal": 5,
+        "falsePositives": 2,
+        "cleanTotal": 6,
+        "missedCases": [
+          "Failed Example 1"
+        ],
+        "falsePositiveCases": [
+          "Inapplicable Example 2",
+          "Passed Example 3"
+        ]
+      },
+      {
+        "act": "4e8ab6",
+        "gates": true,
+        "name": "Element with role attribute has required states and properties",
+        "dsafRules": [
+          "dsaf/a11y-aria-required-attr"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 4,
+        "failedTotal": 5,
+        "falsePositives": 0,
+        "cleanTotal": 11,
+        "missedCases": [
+          "Failed Example 4"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "5f99a7",
+        "gates": true,
+        "name": "ARIA attribute is defined in WAI-ARIA",
+        "dsafRules": [
+          "dsaf/a11y-aria-props"
+        ],
+        "basis": "meaning",
+        "verdict": "consistent",
+        "failedDetected": 2,
+        "failedTotal": 2,
+        "falsePositives": 0,
+        "cleanTotal": 6,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "674b10",
+        "gates": true,
+        "name": "Role attribute has valid value",
+        "dsafRules": [
+          "dsaf/a11y-aria-roles"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 2,
+        "failedTotal": 2,
+        "falsePositives": 0,
+        "cleanTotal": 9,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "6a7281",
+        "gates": true,
+        "name": "ARIA state or property has valid value",
+        "dsafRules": [
+          "dsaf/a11y-aria-valid-attr-value"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 7,
+        "failedTotal": 7,
+        "falsePositives": 0,
+        "cleanTotal": 13,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "6cfa84",
+        "gates": true,
+        "name": "Element with aria-hidden has no content in sequential focus navigation",
+        "dsafRules": [
+          "dsaf/a11y-aria-hidden-focus"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 6,
+        "failedTotal": 6,
+        "falsePositives": 0,
+        "cleanTotal": 9,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "73f2c2",
+        "gates": true,
+        "name": "`autocomplete` attribute has valid value",
+        "dsafRules": [
+          "dsaf/a11y-autocomplete-valid"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 10,
+        "failedTotal": 10,
+        "falsePositives": 0,
+        "cleanTotal": 20,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "80f0bf",
+        "gates": false,
+        "name": "Audio or video element avoids automatically playing audio",
+        "dsafRules": [
+          "dsaf/no-autoplay-unmuted"
+        ],
+        "basis": "meaning",
+        "verdict": "inconsistent",
+        "failedDetected": 1,
+        "failedTotal": 2,
+        "falsePositives": 2,
+        "cleanTotal": 6,
+        "missedCases": [
+          "Failed Example 1"
+        ],
+        "falsePositiveCases": [
+          "Inapplicable Example 2",
+          "Passed Example 3"
+        ]
+      },
+      {
+        "act": "97a4e1",
+        "gates": true,
+        "name": "Button has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-button-name"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 3,
+        "failedTotal": 5,
+        "falsePositives": 0,
+        "cleanTotal": 12,
+        "missedCases": [
+          "Failed Example 3",
+          "Failed Example 5"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "a25f45",
+        "gates": true,
+        "name": "Headers attribute specified on a cell refers to cells in the same table element",
+        "dsafRules": [
+          "dsaf/a11y-table-headers"
+        ],
+        "basis": "meaning",
+        "verdict": "partial",
+        "failedDetected": 2,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 15,
+        "missedCases": [
+          "Failed Example 1",
+          "Failed Example 3"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "aaa1bf",
+        "gates": false,
+        "name": "Audio or video element that plays automatically has no audio that lasts more than 3 seconds",
+        "dsafRules": [
+          "dsaf/no-autoplay-unmuted"
+        ],
+        "basis": "meaning",
+        "verdict": "inconsistent",
+        "failedDetected": 1,
+        "failedTotal": 2,
+        "falsePositives": 1,
+        "cleanTotal": 5,
+        "missedCases": [
+          "Failed Example 1"
+        ],
+        "falsePositiveCases": [
+          "Inapplicable Example 2"
+        ]
+      },
+      {
+        "act": "b5c3f8",
+        "gates": true,
+        "name": "HTML page has lang attribute",
+        "dsafRules": [
+          "dsaf/a11y-html-has-lang"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 3,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 1,
+        "missedCases": [
+          "Failed Example 4"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "c487ae",
+        "gates": true,
+        "name": "Link has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-link-name"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 7,
+        "failedTotal": 11,
+        "falsePositives": 0,
+        "cleanTotal": 17,
+        "missedCases": [
+          "Failed Example 10",
+          "Failed Example 6",
+          "Failed Example 7",
+          "Failed Example 9"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "cae760",
+        "gates": true,
+        "name": "Iframe element has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-frame-title"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 4,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 7,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "d0f69e",
+        "gates": false,
+        "name": "Table header cell has assigned cells",
+        "dsafRules": [
+          "dsaf/a11y-table-headers"
+        ],
+        "basis": "meaning",
+        "verdict": "none",
+        "failedDetected": 0,
+        "failedTotal": 3,
+        "falsePositives": 0,
+        "cleanTotal": 13,
+        "missedCases": [
+          "Failed Example 1",
+          "Failed Example 2",
+          "Failed Example 3"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "e086e5",
+        "gates": true,
+        "name": "Form field has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-label",
+          "dsaf/a11y-select-name"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 6,
+        "failedTotal": 9,
+        "falsePositives": 0,
+        "cleanTotal": 13,
+        "missedCases": [
+          "Failed Example 4",
+          "Failed Example 6",
+          "Failed Example 7"
+        ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "eac66b",
+        "gates": false,
+        "name": "Video element auditory content has accessible alternative",
+        "dsafRules": [
+          "dsaf/a11y-media-has-caption"
+        ],
+        "basis": "meaning",
+        "verdict": "inconsistent",
+        "failedDetected": 2,
+        "failedTotal": 2,
+        "falsePositives": 2,
+        "cleanTotal": 4,
+        "missedCases": [],
+        "falsePositiveCases": [
+          "Inapplicable Example 2",
+          "Passed Example 2"
+        ]
+      },
+      {
+        "act": "f51b46",
+        "gates": false,
+        "name": "Video element auditory content has captions",
+        "dsafRules": [
+          "dsaf/a11y-media-has-caption"
+        ],
+        "basis": "meaning",
+        "verdict": "inconsistent",
+        "failedDetected": 3,
+        "failedTotal": 4,
+        "falsePositives": 2,
+        "cleanTotal": 4,
+        "missedCases": [
+          "Failed Example 2"
+        ],
+        "falsePositiveCases": [
+          "Inapplicable Example 1",
+          "Passed Example 1"
+        ]
+      },
+      {
+        "act": "m6b1q3",
+        "gates": true,
+        "name": "Menuitem has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-button-name"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 2,
+        "failedTotal": 2,
+        "falsePositives": 0,
+        "cleanTotal": 6,
+        "missedCases": [],
+        "falsePositiveCases": []
+      }
+    ]
+  },
+  "forensic": {
+    "dsafVersion": "2026.12.1",
+    "totals": {
+      "staticCases": 6,
+      "detected": 4,
+      "missed": 2,
+      "needsRuntime": 48,
+      "clean": 23,
+      "cleanPassing": 23
+    },
+    "cases": [
+      {
+        "path": "dsaf/contrast.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-contrast"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/contrast.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/covered-text.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-covered-text"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/covered-text.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/focus-leak.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-focus-leak"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/a11y-aria-hidden-focus",
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/focus-leak.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/a11y-anchor-is-valid",
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/interaction-fail.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-interaction-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/interaction-fail.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/label-in-name.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-label-in-name"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/label-in-name.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/a11y-anchor-is-valid",
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/layout-clip.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-layout-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/layout-clip.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/screenshot-diff.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-screenshot-diff"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/screenshot-diff.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/shell-contract.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-shell-contract"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/shell-contract.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/table-headers.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-table-headers"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/a11y-table-headers",
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/table-headers.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/target-size.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-target-size"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/target-size.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/theme-scope-leak.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-theme-scope-leak"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/theme-scope-leak.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/wiring-diff.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-wiring-diff"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/wiring-diff.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/zero-js-fail.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-zero-js-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "dsaf/zero-js-fail.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/calibration/reversible.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/controls/forensic-clean.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/controls/neutral-clean.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/controls/target-30.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/accent-area.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/craft-accent-area-budget"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/accessible-name.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/button-name",
+          "dsaf/a11y-button-name"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/a11y-button-name",
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/apg-dialog.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dialog-escape"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/apg-menu.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "menu-arrow"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/apg-tabs.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/concentricRadius.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/coveredText.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/craft-text-occlusion"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/diacritic.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-diacritic-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/disabled-dark.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/disabled-light.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/focus-visible.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-focus-pixel-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-outline-none-naked"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/forced-colors.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/invalid-dark.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/invalid-light.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/ios-input.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/keyboard-trap.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "keyboard-trap"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-unguarded-ime-keydown"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/pointer-cancel.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/reflow-320.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-reflow-400-overflow"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/resize-text.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/rtl.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "dsaf/no-physical-properties",
+          "rtl-physical-align"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-physical-properties"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/target-size.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "rules": [
+          "axe/target-size"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/clean/forensic-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": []
+      },
+      {
+        "path": "pkg2/clean/neutral-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/govuk-pattern-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/pico-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/tailwind-dashboard-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "rules": [],
+        "result": "clean-pass",
+        "reported": []
+      },
+      {
+        "path": "pkg2/forensic/f01-keyboard-trap.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "wcag212-no-keyboard-trap"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-unguarded-ime-keydown"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f02-pointer-cancellation.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f03-zoom-200-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f04-reflow-400-overflow.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-reflow-400-overflow"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f05-apg-tabs-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f06-apg-dialog-escape-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-modal-stack"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-unguarded-ime-keydown"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f07-apg-menu-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f08-invalid-disabled-light.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-invalid-disabled-distinction"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f09-dark-mode-collapse.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-dark-light-patch",
+          "dsaf/runtime-invalid-disabled-distinction"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f10-forced-colors-loss.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f11-concentric-radius.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/craft-concentric-radius"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f12-covered-text.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/craft-text-occlusion"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f13-accent-area-budget.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/craft-accent-area-budget"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f14-ios-input-zoom.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f15-rtl-physical-break.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/no-physical-properties"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-physical-properties"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f16-vietnamese-diacritic-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-diacritic-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f17-disabled-hover-mutation.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/no-hover-on-disabled",
+          "dsaf/runtime-disabled-hover"
+        ],
+        "result": "missed",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f18-disabled-cursor-pointer.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/disabled-cursor",
+          "dsaf/runtime-disabled-cursor"
+        ],
+        "result": "missed",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f19-focus-obscured-sticky.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-focus-obscured"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f20-text-spacing-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/runtime-text-spacing-clip"
+        ],
+        "result": "needs-runtime",
+        "reported": [
+          "dsaf/hardcoded-color"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f21-focus-pixel-invisible.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "rules": [
+          "dsaf/no-outline-none-naked",
+          "dsaf/runtime-focus-pixel-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/hardcoded-color",
+          "dsaf/no-outline-none-naked"
+        ]
+      }
+    ]
+  },
+  "forensicRuntime": {
+    "dsafVersion": "2026.12.1",
+    "totals": {
+      "defectCases": 54,
+      "detected": 53,
+      "otherRule": 1,
+      "missed": 0,
+      "clean": 23,
+      "cleanPassingStrict": 23,
+      "cleanPassingDefault": 23
+    },
+    "cases": [
+      {
+        "path": "dsaf/contrast.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-contrast"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-contrast"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/contrast.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/covered-text.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-covered-text"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-text-occlusion",
+          "dsaf/runtime-covered-text"
+        ],
+        "needsReview": [
+          "axe/color-contrast"
+        ]
+      },
+      {
+        "path": "dsaf/covered-text.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/focus-leak.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-focus-leak"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/aria-hidden-focus",
+          "dsaf/runtime-focus-leak"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/focus-leak.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/interaction-fail.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-interaction-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-interaction-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/interaction-fail.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/label-in-name.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-label-in-name"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-label-in-name"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/label-in-name.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/layout-clip.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-layout-clip"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-control-rhythm",
+          "dsaf/runtime-layout-clip"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/layout-clip.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/screenshot-diff.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-screenshot-diff"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-accent-area-budget",
+          "dsaf/runtime-screenshot-diff"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/screenshot-diff.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/shell-contract.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-shell-contract"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-shell-contract"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/shell-contract.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/table-headers.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-table-headers"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-table-headers"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/table-headers.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/target-size.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-target-size"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/target-size",
+          "dsaf/craft-tiny-text",
+          "dsaf/runtime-target-size"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/target-size.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/theme-scope-leak.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-theme-scope-leak"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-theme-scope-leak"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/theme-scope-leak.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/wiring-diff.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-wiring-diff"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-wiring-diff"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/wiring-diff.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "dsaf/zero-js-fail.bad.html",
+        "source": "dsaf",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-zero-js-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-zero-js-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "dsaf/zero-js-fail.good.html",
+        "source": "dsaf",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/calibration/reversible.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/controls/forensic-clean.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/controls/neutral-clean.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/controls/target-30.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/forensic/accent-area.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/craft-accent-area-budget"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-accent-area-budget",
+          "dsaf/craft-cramped-padding"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/accessible-name.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "axe/button-name",
+          "dsaf/a11y-button-name"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/button-name"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/apg-dialog.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-modal-stack"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-modal-stack"
+        ],
+        "needsReview": [
+          "dsaf/runtime-wai-aria-fail"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/apg-menu.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/apg-tabs.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/concentricRadius.html",
+        "source": "pkg1",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg1/forensic/coveredText.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/craft-text-occlusion"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-text-occlusion",
+          "dsaf/runtime-covered-text"
+        ],
+        "needsReview": [
+          "axe/color-contrast"
+        ]
+      },
+      {
+        "path": "pkg1/forensic/diacritic.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-diacritic-clip"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-diacritic-clip",
+          "dsaf/runtime-zoom-200-clip",
+          "dsaf/slop-ai-tell"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/disabled-dark.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-disabled-contrast"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-disabled-contrast"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/disabled-light.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-disabled-contrast"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-disabled-contrast"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/focus-visible.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-focus-pixel-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-focus-pixel-fail",
+          "dsaf/runtime-forced-colors"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/forced-colors.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/invalid-dark.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/color-contrast"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/invalid-light.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "axe/color-contrast"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/color-contrast"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/ios-input.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/keyboard-trap.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-keyboard-trap"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-keyboard-trap"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/pointer-cancel.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/reflow-320.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-reflow-400-overflow",
+          "dsaf/runtime-overflow"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-overflow"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/resize-text.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-line-length",
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/rtl.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "dsaf/runtime-rtl"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-rtl"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg1/forensic/target-size.html",
+        "source": "pkg1",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "axe/target-size"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/target-size",
+          "dsaf/craft-tiny-text",
+          "dsaf/runtime-target-size"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/clean/forensic-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg2/clean/neutral-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/govuk-pattern-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/pico-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg2/clean/oss-clean/tailwind-dashboard-clean.html",
+        "source": "pkg2",
+        "expected": "clean",
+        "strict": "pass",
+        "strictBlockers": [],
+        "default": "pass",
+        "defaultBlockers": []
+      },
+      {
+        "path": "pkg2/forensic/f01-keyboard-trap.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-keyboard-trap"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-keyboard-trap"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f02-pointer-cancellation.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-pointer-cancellation"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f03-zoom-200-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f04-reflow-400-overflow.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-reflow-400-overflow",
+          "dsaf/runtime-overflow"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-overflow"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f05-apg-tabs-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f06-apg-dialog-escape-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-modal-stack"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-covered-text",
+          "dsaf/runtime-modal-stack",
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "needsReview": [
+          "dsaf/runtime-wai-aria-fail"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f07-apg-menu-fail.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-wai-aria-fail"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f08-invalid-disabled-light.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-invalid-disabled-distinction"
+        ],
+        "result": "detected",
+        "reported": [
+          "axe/color-contrast",
+          "dsaf/runtime-contrast",
+          "dsaf/runtime-invalid-disabled-distinction"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f09-dark-mode-collapse.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-dark-light-patch",
+          "dsaf/runtime-invalid-disabled-distinction"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-contrast",
+          "dsaf/runtime-dark-light-patch",
+          "dsaf/runtime-invalid-disabled-distinction",
+          "dsaf/runtime-overflow"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f10-forced-colors-loss.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-forced-colors"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f11-concentric-radius.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/craft-concentric-radius"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-concentric-radius",
+          "dsaf/runtime-overflow"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f12-covered-text.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/craft-text-occlusion"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-text-occlusion",
+          "dsaf/runtime-covered-text"
+        ],
+        "needsReview": [
+          "axe/color-contrast"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f13-accent-area-budget.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/craft-accent-area-budget"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-accent-area-budget"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f14-ios-input-zoom.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-ios-input-zoom"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f15-rtl-physical-break.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "dsaf/runtime-rtl"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-rtl"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f16-vietnamese-diacritic-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-diacritic-clip"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-diacritic-clip",
+          "dsaf/runtime-text-spacing-clip",
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f17-disabled-hover-mutation.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "dsaf/no-hover-on-disabled",
+          "dsaf/runtime-disabled-hover"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-disabled-hover"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f18-disabled-cursor-pointer.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "dsaf/disabled-cursor",
+          "dsaf/runtime-disabled-cursor"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-disabled-cursor"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f19-focus-obscured-sticky.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-focus-obscured"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/craft-text-occlusion",
+          "dsaf/runtime-contrast",
+          "dsaf/runtime-covered-text",
+          "dsaf/runtime-focus-obscured"
+        ],
+        "needsReview": []
+      },
+      {
+        "path": "pkg2/forensic/f20-text-spacing-clip.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "runtime",
+        "rules": [
+          "dsaf/runtime-text-spacing-clip"
+        ],
+        "result": "other-rule",
+        "reported": [
+          "dsaf/runtime-zoom-200-clip"
+        ],
+        "needsReview": [
+          "dsaf/runtime-text-spacing-clip"
+        ]
+      },
+      {
+        "path": "pkg2/forensic/f21-focus-pixel-invisible.html",
+        "source": "pkg2",
+        "expected": "fail",
+        "layer": "static",
+        "rules": [
+          "dsaf/no-outline-none-naked",
+          "dsaf/runtime-focus-pixel-fail"
+        ],
+        "result": "detected",
+        "reported": [
+          "dsaf/runtime-focus-pixel-fail"
+        ],
+        "needsReview": []
+      }
+    ]
+  }
+}

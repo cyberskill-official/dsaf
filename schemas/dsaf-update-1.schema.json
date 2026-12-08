@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-update-1.schema.json",
+  "title": "dsaf-update/1",
+  "description": "Result of `dsaf update --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "target",
+    "cli",
+    "skills",
+    "personas",
+    "guardrails",
+    "workflows",
+    "mcpConfigs",
+    "hooks",
+    "outdatedCount",
+    "beforeOutdatedCount",
+    "mode",
+    "updated",
+    "preserved"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-update/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "cli": {
+      "type": "object",
+      "required": [
+        "ok",
+        "currentVersion",
+        "latestVersion",
+        "outdated",
+        "fromCache",
+        "checkedAt",
+        "reason"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "currentVersion": {
+          "type": "string"
+        },
+        "latestVersion": {},
+        "outdated": {
+          "type": "boolean"
+        },
+        "fromCache": {
+          "type": "boolean"
+        },
+        "checkedAt": {},
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "skills": {
+      "type": "array"
+    },
+    "personas": {},
+    "guardrails": {},
+    "workflows": {
+      "type": "array"
+    },
+    "mcpConfigs": {
+      "type": "array"
+    },
+    "hooks": {
+      "type": "array"
+    },
+    "outdatedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "beforeOutdatedCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "mode": {
+      "type": "string"
+    },
+    "updated": {
+      "type": "array"
+    },
+    "preserved": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

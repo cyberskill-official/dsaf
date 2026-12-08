@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-integrity-1.schema.json",
+  "title": "dsaf-integrity/1",
+  "description": "Result of `dsaf integrity --json`: the four integrity steps and the self-test of each script.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "passed",
+    "steps",
+    "selfTests",
+    "error"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-integrity/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "step",
+          "name",
+          "status"
+        ],
+        "properties": {
+          "step": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed"
+            ]
+          }
+        }
+      }
+    },
+    "selfTests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "script",
+          "passed"
+        ],
+        "properties": {
+          "script": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "error": {}
+  },
+  "additionalProperties": true
+}

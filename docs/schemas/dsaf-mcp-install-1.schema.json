@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-mcp-install-1.schema.json",
+  "title": "dsaf-mcp-install/1",
+  "description": "Result of `dsaf mcp install --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "results"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-mcp-install/1"
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "agent",
+          "scope",
+          "path",
+          "dryRun",
+          "serverKey",
+          "packageSpec"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "serverKey": {
+            "type": "string"
+          },
+          "packageSpec": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

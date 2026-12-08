@@ -1,0 +1,12 @@
+@import "tailwindcss";
+@theme {
+  --*: initial;
+  --spacing: 4px;
+  --header: 64px;
+}
+@theme inline {
+  --gap: 8px;
+}
+.bar {
+  height: var(--header);
+}

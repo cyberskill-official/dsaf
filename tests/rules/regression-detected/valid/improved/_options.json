@@ -1,0 +1,5 @@
+{
+  "$description": "what `dsaf audit --baseline _baseline.json --current _current.json` passes",
+  "baselinePath": "_baseline.json",
+  "currentPath": "_current.json"
+}

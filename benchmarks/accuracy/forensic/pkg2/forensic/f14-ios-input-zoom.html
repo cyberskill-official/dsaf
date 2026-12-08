@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F14 - iOS Input Auto-Zoom</title>
+  
+  <style>
+    :root { color-scheme: light; --ds-ink: #0f172a; --ds-bg: #ffffff; --ds-focus: #1d4ed8; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ds-ink);
+      background: var(--ds-bg);
+    }
+    button, a, input, select {
+      font: inherit;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ds-focus);
+      outline-offset: 2px;
+    }
+    .small-input { font-size: 12px; padding: 6px 8px; border: 1px solid #475569; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main id="main">
+<h1>F14 iOS Input Auto-Zoom</h1>
+<form>
+  <label for="phone-in">Phone number</label>
+  <input id="phone-in" type="tel" class="small-input" placeholder="+1 555 0100" />
+</form>
+</main>
+
+</body>
+</html>

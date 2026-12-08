@@ -1,0 +1,17 @@
+{
+  "$description": "Scanner bug: #656565 on #e2e2e2 = 4.4995:1, below 4.5, but the ratio is rounded to 2 decimals (4.50) before the comparison, so it passes. WCAG thresholds are not rounded.",
+  "color": {
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "#656565"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#e2e2e2"
+      }
+    }
+  }
+}

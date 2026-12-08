@@ -1,0 +1,13 @@
+{
+  "$description": "One cramped side is enough.",
+  "cards": [
+    {
+      "label": "panel",
+      "selector": ".panel",
+      "paddingTop": 16,
+      "paddingRight": 16,
+      "paddingBottom": 16,
+      "paddingLeft": 4
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+.toggle:hover { background: var(--accent-hover); }
+.toggle[aria-disabled="true"] { opacity: 0.5; }

@@ -1,0 +1,14 @@
+{
+  "waivers": [
+    {
+      "rule": "dsaf/no-transition-all",
+      "files": [
+        "src/a.css"
+      ],
+      "reason": "Vendor animation shim pending replacement",
+      "owner": "web-platform",
+      "approvedBy": "a11y-lead",
+      "expires": "2025-01-31"
+    }
+  ]
+}

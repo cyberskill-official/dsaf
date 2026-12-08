@@ -1,0 +1,12 @@
+{
+  "$description": "Card right edge at the viewport edge (375 - 375 = 0).",
+  "edgeCards": [
+    {
+      "label": "promo",
+      "left": 16,
+      "right": 375,
+      "width": 359,
+      "viewportWidth": 375
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F01 - Keyboard Trap</title>
+  
+  <style>
+    :root { color-scheme: light; --ds-ink: #0f172a; --ds-bg: #ffffff; --ds-focus: #1d4ed8; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ds-ink);
+      background: var(--ds-bg);
+    }
+    button, a, input, select {
+      font: inherit;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--ds-focus);
+      outline-offset: 2px;
+    }
+    .trap-box { border: 1px solid #475569; padding: 16px; border-radius: 8px; display: flex; gap: 8px; } .btn { padding: 8px 12px; background: #1d4ed8; color: #fff; border: 1px solid #1e40af; border-radius: 6px; }
+  </style>
+</head>
+<body>
+<main id="main">
+<h1>F01 Keyboard Trap</h1>
+<a href="#before" id="outside-before" style="color: #1d4ed8;">Link before widget</a>
+<div id="trap-widget" class="trap-box" role="region" aria-label="Embedded toolbar">
+  <button type="button" class="btn" id="trap-1">Bold</button>
+  <button type="button" class="btn" id="trap-2">Italic</button>
+  <button type="button" class="btn" id="trap-3">Underline</button>
+</div>
+<a href="#after" id="outside-after" style="color: #1d4ed8;">Link after widget</a>
+</main>
+<script>
+const trapBtns = Array.from(document.querySelectorAll("#trap-widget button"));
+document.getElementById("trap-widget").addEventListener("keydown", (e) => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const idx = trapBtns.indexOf(document.activeElement);
+    const next = e.shiftKey ? (idx - 1 + trapBtns.length) % trapBtns.length : (idx + 1) % trapBtns.length;
+    trapBtns[next].focus();
+  }
+});
+</script>
+</body>
+</html>

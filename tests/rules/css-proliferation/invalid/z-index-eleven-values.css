@@ -1,0 +1,12 @@
+/* Boundary: 11 unique z-index values (limit 10). */
+.layer-0 { z-index: 1; }
+.layer-1 { z-index: 2; }
+.layer-2 { z-index: 3; }
+.layer-3 { z-index: 4; }
+.layer-4 { z-index: 5; }
+.layer-5 { z-index: 6; }
+.layer-6 { z-index: 7; }
+.layer-7 { z-index: 8; }
+.layer-8 { z-index: 9; }
+.layer-9 { z-index: 10; }
+.layer-10 { z-index: 11; }

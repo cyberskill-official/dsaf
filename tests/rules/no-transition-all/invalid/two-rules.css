@@ -1,0 +1,3 @@
+/* expect: 2 */
+.a { transition: all 1s; }
+.b { transition: opacity 1s, all 2s; }

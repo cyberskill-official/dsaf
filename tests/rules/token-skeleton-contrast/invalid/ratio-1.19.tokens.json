@@ -1,0 +1,17 @@
+{
+  "$description": "Boundary: #e9e9e9 at 0.925 on white = 1.19:1.",
+  "color": {
+    "skeleton": {
+      "base": {
+        "$type": "color",
+        "$value": "#e9e9e9"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

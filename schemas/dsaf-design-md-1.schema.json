@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-design-md-1.schema.json",
+  "title": "dsaf-design-md/1",
+  "description": "Result of `dsaf design-md <file-or-dir> --json`: parsed tokens, contrast, completeness and findings for a DESIGN.md.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "file",
+    "designMdFormat",
+    "hasFrontmatter",
+    "hasInterleavedYaml",
+    "hasNumberedSections",
+    "metadata",
+    "tokens",
+    "aliases",
+    "agentPromptGuideColors",
+    "contrast",
+    "externalRefs",
+    "orphanTokens",
+    "ignoredTokenLikes",
+    "sectionOrderViolations",
+    "completeness",
+    "findings",
+    "summary",
+    "passed"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-design-md/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "file": {
+      "type": "string"
+    },
+    "designMdFormat": {
+      "type": "string"
+    },
+    "hasFrontmatter": {
+      "type": "boolean"
+    },
+    "hasInterleavedYaml": {
+      "type": "boolean"
+    },
+    "hasNumberedSections": {
+      "type": "boolean"
+    },
+    "metadata": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "description"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "tokens": {
+      "type": "object",
+      "required": [
+        "colors",
+        "typography",
+        "rounded",
+        "spacing",
+        "components",
+        "flat"
+      ],
+      "properties": {
+        "colors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "object",
+              "string"
+            ],
+            "additionalProperties": {
+              "type": [
+                "object",
+                "string"
+              ],
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "typography": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "rounded": {
+          "type": "object"
+        },
+        "spacing": {
+          "type": "object"
+        },
+        "components": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "flat": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "aliases": {
+      "type": "object",
+      "required": [
+        "resolvedCount",
+        "unresolvedCount",
+        "circularCount",
+        "unresolved",
+        "circular"
+      ],
+      "properties": {
+        "resolvedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolvedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "circularCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved": {
+          "type": "array"
+        },
+        "circular": {
+          "type": "array"
+        }
+      }
+    },
+    "agentPromptGuideColors": {
+      "type": "array"
+    },
+    "contrast": {
+      "type": "object",
+      "required": [
+        "pairsEvaluated",
+        "passedCount",
+        "wcagFailures",
+        "apcaWarnings",
+        "checks",
+        "failingPairs",
+        "cvd"
+      ],
+      "properties": {
+        "pairsEvaluated": {
+          "type": "number"
+        },
+        "passedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wcagFailures": {
+          "type": "number"
+        },
+        "apcaWarnings": {
+          "type": "number"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "failingPairs": {
+          "type": "array"
+        },
+        "cvd": {
+          "type": "object",
+          "required": [
+            "pairsChecked",
+            "failures",
+            "checks"
+          ],
+          "properties": {
+            "pairsChecked": {
+              "type": "number"
+            },
+            "failures": {
+              "type": "array"
+            },
+            "checks": {
+              "type": "array"
+            }
+          }
+        }
+      }
+    },
+    "externalRefs": {
+      "type": "object",
+      "required": [
+        "brokenCount",
+        "errors"
+      ],
+      "properties": {
+        "brokenCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "errors": {
+          "type": "array"
+        }
+      }
+    },
+    "orphanTokens": {
+      "type": "array"
+    },
+    "ignoredTokenLikes": {
+      "type": "array"
+    },
+    "sectionOrderViolations": {
+      "type": "array"
+    },
+    "completeness": {
+      "type": "object",
+      "required": [
+        "passed",
+        "totalChecks",
+        "presentCount",
+        "missingCount",
+        "omittedCount",
+        "scorePct",
+        "present",
+        "missing",
+        "omitted",
+        "checks"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "totalChecks": {
+          "type": "number"
+        },
+        "presentCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missingCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "omittedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scorePct": {
+          "type": "number"
+        },
+        "present": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "missing": {
+          "type": "array"
+        },
+        "omitted": {
+          "type": "array"
+        },
+        "checks": {
+          "type": "object",
+          "required": [
+            "lightDarkParity",
+            "stateTokens",
+            "prefersReducedMotion",
+            "rtlSupport",
+            "focusRing",
+            "sections"
+          ],
+          "properties": {
+            "lightDarkParity": {
+              "type": "object"
+            },
+            "stateTokens": {
+              "type": "object"
+            },
+            "prefersReducedMotion": {
+              "type": "object"
+            },
+            "rtlSupport": {
+              "type": "object"
+            },
+            "focusRing": {
+              "type": "object"
+            },
+            "sections": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "passed",
+        "floorFindings",
+        "reflexFindings",
+        "finishFindings",
+        "contrastFailures",
+        "cvdFailures",
+        "brokenRefs",
+        "completenessGaps",
+        "unresolvedAliases",
+        "circularAliases"
+      ],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "floorFindings": {
+          "type": "number"
+        },
+        "reflexFindings": {
+          "type": "number"
+        },
+        "finishFindings": {
+          "type": "number"
+        },
+        "contrastFailures": {
+          "type": "number"
+        },
+        "cvdFailures": {
+          "type": "number"
+        },
+        "brokenRefs": {
+          "type": "number"
+        },
+        "completenessGaps": {
+          "type": "number"
+        },
+        "unresolvedAliases": {
+          "type": "number"
+        },
+        "circularAliases": {
+          "type": "number"
+        }
+      }
+    },
+    "passed": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}

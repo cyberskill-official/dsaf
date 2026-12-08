@@ -1,0 +1,13 @@
+{
+  "$description": "Boundary: three words, the last one alone.",
+  "headings": [
+    {
+      "tag": "h1",
+      "text": "Audit your system",
+      "lines": [
+        "Audit your",
+        "system"
+      ]
+    }
+  ]
+}

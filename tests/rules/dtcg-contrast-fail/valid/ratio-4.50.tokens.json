@@ -1,0 +1,17 @@
+{
+  "$description": "Boundary: #6a6a6a on #eaeaec = 4.502:1 (8-bit sRGB has no pair at exactly 4.5; this is the closest above).",
+  "color": {
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "#6a6a6a"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#eaeaec"
+      }
+    }
+  }
+}

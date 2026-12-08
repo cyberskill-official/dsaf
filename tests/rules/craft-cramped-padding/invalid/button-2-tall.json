@@ -1,0 +1,12 @@
+{
+  "$description": "Boundary: button with 2px vertical padding.",
+  "containers": [
+    {
+      "label": "btn",
+      "selector": ".btn",
+      "tag": "button",
+      "paddingX": 12,
+      "paddingY": 2
+    }
+  ]
+}

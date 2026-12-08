@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clean AA Control Fixture</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --ink: #0f172a;
+      --ink-aa: #747474;
+      --ui-border: #8a8a8a;
+      --accent: #1d4ed8;
+      --accent-border: #1e40af;
+      --on-accent: #ffffff;
+    }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--ink);
+      background: var(--bg);
+    }
+    header, main {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    nav {
+      display: flex;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    a {
+      color: var(--accent);
+    }
+    .secondary-note {
+      color: var(--ink-aa);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--ui-border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .icon-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--on-accent);
+      border: 1px solid var(--accent-border);
+      cursor: pointer;
+    }
+    button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 16px;
+    }
+    th, td {
+      border: 1px solid var(--ui-border);
+      padding: 8px 12px;
+      text-align: left;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav aria-label="Primary">
+      <a href="#overview">Overview</a>
+      <a href="#metrics">Metrics</a>
+    </nav>
+  </header>
+  <main id="overview">
+    <h1>Service Health Summary</h1>
+    <p class="secondary-note">Updated every 5 minutes using WCAG 2.2 AA compliant contrast (4.64:1).</p>
+    <section class="panel" aria-label="Notification">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+        <p style="margin: 0;">All scheduled audits completed cleanly.</p>
+        <button type="button" class="icon-close" aria-label="Dismiss notification">
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </section>
+    <section id="metrics">
+      <h2>Endpoint Status</h2>
+      <table>
+        <caption>API Availability</caption>
+        <thead>
+          <tr>
+            <th scope="col">Service</th>
+            <th scope="col">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Tokens API</th>
+            <td>Healthy</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

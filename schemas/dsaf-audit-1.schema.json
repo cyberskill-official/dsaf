@@ -1,0 +1,894 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-audit-1.schema.json",
+  "title": "dsaf-audit/1",
+  "description": "Summary printed by `dsaf audit <target> --json` and `dsaf check <target> --json`. Sections that did not run are null.",
+  "type": "object",
+  "required": [
+    "schema",
+    "engine_version",
+    "generated",
+    "dataTier",
+    "target",
+    "passed",
+    "ciGate",
+    "ciVerdict",
+    "profile",
+    "files",
+    "recon",
+    "tokens",
+    "personas",
+    "runtime",
+    "figmaDiff",
+    "designMd",
+    "regressionDiff",
+    "adoption",
+    "parity",
+    "ciFindings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-audit/1"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "dataTier": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "ciGate": {
+      "type": "object",
+      "required": [
+        "floor",
+        "reflex",
+        "finish",
+        "waived",
+        "waiversExpired",
+        "waiversExpiringSoon",
+        "unusedIgnores"
+      ],
+      "properties": {
+        "floor": {
+          "type": "number"
+        },
+        "reflex": {
+          "type": "number"
+        },
+        "finish": {
+          "type": "number"
+        },
+        "waived": {
+          "type": "number"
+        },
+        "waiversExpired": {
+          "type": "number"
+        },
+        "waiversExpiringSoon": {
+          "type": "number"
+        },
+        "unusedIgnores": {
+          "type": "number"
+        }
+      }
+    },
+    "ciVerdict": {
+      "type": "object",
+      "required": [
+        "schema",
+        "version",
+        "status",
+        "exitCode",
+        "passed",
+        "failOn",
+        "floorCount",
+        "reflexCount",
+        "finishCount",
+        "skippedCount",
+        "skippedChecks",
+        "isProtectedBranch",
+        "failOnSoftSkip",
+        "softSkipOnProtected",
+        "gateFailures",
+        "coverageStatus",
+        "files"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "success",
+            "dry_run",
+            "hard_fail",
+            "incomplete",
+            "soft_skip",
+            "no_files",
+            "partial"
+          ]
+        },
+        "exitCode": {
+          "enum": [
+            0,
+            1,
+            3
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failOn": {
+          "type": "string",
+          "enum": [
+            "floor",
+            "reflex",
+            "finish",
+            "none"
+          ]
+        },
+        "floorCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reflexCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "finishCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skippedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skippedChecks": {
+          "type": "array"
+        },
+        "isProtectedBranch": {
+          "type": "boolean"
+        },
+        "failOnSoftSkip": {
+          "type": "boolean"
+        },
+        "softSkipOnProtected": {
+          "type": "boolean"
+        },
+        "gateFailures": {
+          "type": "array"
+        },
+        "coverageStatus": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "partial",
+            "incomplete",
+            "no_files"
+          ]
+        },
+        "files": {
+          "type": "object",
+          "required": [
+            "discovered",
+            "analysed",
+            "excluded",
+            "skipped",
+            "failed"
+          ],
+          "properties": {
+            "discovered": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "analysed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "excluded": {
+              "type": "number"
+            },
+            "skipped": {
+              "type": "number"
+            },
+            "failed": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "wcag22-aa",
+        "wcag21-aa",
+        "design-system",
+        "strict"
+      ]
+    },
+    "ruleSet": {
+      "type": "string",
+      "description": "Optional (0.19+). Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version."
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "discovered",
+        "analysed",
+        "excludedCount",
+        "excluded",
+        "skippedCount",
+        "skipped",
+        "failedCount",
+        "failed"
+      ],
+      "properties": {
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "analysed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excludedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded": {
+          "type": "array"
+        },
+        "skippedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "failedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "array"
+        }
+      }
+    },
+    "unknownValues": {
+      "description": "Followed attribute values (alt, aria-label, aria-labelledby, role, href, type, autocomplete, lang, title) that could not be resolved statically, and spreads on named elements: the rule that reads them neither reported nor passed them.",
+      "type": "object",
+      "required": [
+        "count",
+        "byRule"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byRule": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "recon": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "recommendedMode",
+        "topologyLabel",
+        "surfaceMode",
+        "estimatedMaturity",
+        "filesScanned",
+        "t2MockRequired",
+        "frameworks",
+        "designSystemPackages"
+      ],
+      "properties": {
+        "recommendedMode": {
+          "type": "string",
+          "enum": [
+            "S",
+            "C",
+            "P"
+          ]
+        },
+        "topologyLabel": {
+          "type": "string"
+        },
+        "surfaceMode": {
+          "type": "string",
+          "enum": [
+            "read",
+            "operate",
+            "experience",
+            "persuade"
+          ]
+        },
+        "estimatedMaturity": {
+          "type": "string"
+        },
+        "filesScanned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "t2MockRequired": {
+          "type": "boolean"
+        },
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "designSystemPackages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tokens": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "target",
+        "filesScanned",
+        "dtcgTokenCount",
+        "drift"
+      ],
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "filesScanned": {
+          "type": "object",
+          "required": [
+            "tokenJson",
+            "uiAndStyle",
+            "invalidTokenJson"
+          ],
+          "properties": {
+            "tokenJson": {
+              "type": "number"
+            },
+            "uiAndStyle": {
+              "type": "number"
+            },
+            "invalidTokenJson": {
+              "type": "number"
+            }
+          }
+        },
+        "dtcgTokenCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "drift": {
+          "type": "object",
+          "required": [
+            "definedCssVariables",
+            "usedCssVariables",
+            "orphanCssVariableCount",
+            "orphanCssVariablesSample",
+            "semanticOrphanCount",
+            "semanticOrphansSample",
+            "paletteScaleUnusedCount",
+            "paletteScaleUnusedSample",
+            "demoFilesSkipped",
+            "recommendedScope",
+            "colorTokenRefs",
+            "hardcodedColorHits",
+            "svgPaletteHits",
+            "swatchPaletteHits",
+            "tokenCompliancePct",
+            "scaleClassification",
+            "repoScales",
+            "cssCensus",
+            "primitiveLeakVariables",
+            "nearDuplicateHexClusters",
+            "importantOverrides",
+            "offGridSpacingHits",
+            "serverImageFiles",
+            "tailwind",
+            "sampleViolations"
+          ],
+          "properties": {
+            "definedCssVariables": {
+              "type": "number"
+            },
+            "usedCssVariables": {
+              "type": "number"
+            },
+            "orphanCssVariableCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "orphanCssVariablesSample": {
+              "type": "array"
+            },
+            "semanticOrphanCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "semanticOrphansSample": {
+              "type": "array"
+            },
+            "paletteScaleUnusedCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "paletteScaleUnusedSample": {
+              "type": "array"
+            },
+            "demoFilesSkipped": {
+              "type": "array"
+            },
+            "recommendedScope": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "colorTokenRefs": {
+              "type": "number"
+            },
+            "hardcodedColorHits": {
+              "type": "number"
+            },
+            "svgPaletteHits": {
+              "type": "number"
+            },
+            "swatchPaletteHits": {
+              "type": "number"
+            },
+            "tokenCompliancePct": {
+              "type": "number"
+            },
+            "scaleClassification": {
+              "type": "object"
+            },
+            "repoScales": {
+              "type": "object"
+            },
+            "cssCensus": {
+              "type": "object"
+            },
+            "primitiveLeakVariables": {
+              "type": "array"
+            },
+            "nearDuplicateHexClusters": {
+              "type": "array"
+            },
+            "importantOverrides": {
+              "type": "number"
+            },
+            "offGridSpacingHits": {
+              "type": "number"
+            },
+            "serverImageFiles": {
+              "type": "array"
+            },
+            "tailwind": {
+              "type": "object"
+            },
+            "sampleViolations": {
+              "type": "array"
+            }
+          }
+        }
+      }
+    },
+    "personas": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "count",
+        "source",
+        "items"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "runtime": {},
+    "figmaDiff": {},
+    "designMd": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "file",
+        "format",
+        "passed",
+        "name",
+        "version",
+        "pairsEvaluated",
+        "contrastFailures",
+        "completenessGaps",
+        "completenessScorePct",
+        "unresolvedAliases",
+        "circularAliases"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "pairsEvaluated": {
+          "type": "number"
+        },
+        "contrastFailures": {
+          "type": "number"
+        },
+        "completenessGaps": {
+          "type": "number"
+        },
+        "completenessScorePct": {
+          "type": "number"
+        },
+        "unresolvedAliases": {
+          "type": "number"
+        },
+        "circularAliases": {
+          "type": "number"
+        }
+      }
+    },
+    "regressionDiff": {},
+    "adoption": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "schema",
+        "mode",
+        "componentAdoptionPct",
+        "dsInstances",
+        "rawHtmlInstances",
+        "totalOpportunities",
+        "propsSpreadCount",
+        "inlineStyleOverrides",
+        "classNameColorSpacingOverrides",
+        "deprecatedPropHits",
+        "storyCoverageApplicable",
+        "storyCoveragePct",
+        "exportedComponentsCount",
+        "coveredComponentsCount",
+        "missingStories",
+        "components",
+        "rawHtmlBreakdown",
+        "filesScanned",
+        "summary"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "componentAdoptionPct": {},
+        "dsInstances": {
+          "type": "number"
+        },
+        "rawHtmlInstances": {
+          "type": "number"
+        },
+        "totalOpportunities": {
+          "type": "number"
+        },
+        "propsSpreadCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inlineStyleOverrides": {
+          "type": "number"
+        },
+        "classNameColorSpacingOverrides": {
+          "type": "number"
+        },
+        "deprecatedPropHits": {
+          "type": "number"
+        },
+        "storyCoverageApplicable": {
+          "type": "boolean"
+        },
+        "storyCoveragePct": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "exportedComponentsCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coveredComponentsCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missingStories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "components": {
+          "type": "array"
+        },
+        "rawHtmlBreakdown": {
+          "type": "array"
+        },
+        "filesScanned": {
+          "type": "object",
+          "required": [
+            "total",
+            "consumerFiles",
+            "dsSourceFiles",
+            "storyFiles",
+            "protectedSkipped",
+            "testSkipped"
+          ],
+          "properties": {
+            "total": {
+              "type": "number"
+            },
+            "consumerFiles": {
+              "type": "number"
+            },
+            "dsSourceFiles": {
+              "type": "number"
+            },
+            "storyFiles": {
+              "type": "number"
+            },
+            "protectedSkipped": {
+              "type": "number"
+            },
+            "testSkipped": {
+              "type": "number"
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "passed",
+            "floorFindings",
+            "reflexFindings",
+            "finishFindings",
+            "waivedFindings",
+            "componentAdoptionPct",
+            "storyCoveragePct",
+            "dsInstances",
+            "rawHtmlInstances",
+            "totalOpportunities",
+            "propsSpreadCount",
+            "inlineStyleOverrides",
+            "classNameColorSpacingOverrides",
+            "deprecatedPropHits"
+          ],
+          "properties": {
+            "passed": {
+              "type": "boolean"
+            },
+            "floorFindings": {
+              "type": "number"
+            },
+            "reflexFindings": {
+              "type": "number"
+            },
+            "finishFindings": {
+              "type": "number"
+            },
+            "waivedFindings": {
+              "type": "number"
+            },
+            "componentAdoptionPct": {},
+            "storyCoveragePct": {
+              "type": [
+                "null",
+                "number"
+              ]
+            },
+            "dsInstances": {
+              "type": "number"
+            },
+            "rawHtmlInstances": {
+              "type": "number"
+            },
+            "totalOpportunities": {
+              "type": "number"
+            },
+            "propsSpreadCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "inlineStyleOverrides": {
+              "type": "number"
+            },
+            "classNameColorSpacingOverrides": {
+              "type": "number"
+            },
+            "deprecatedPropHits": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "parity": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "componentParity",
+        "bilingualParity",
+        "llmsTxt"
+      ],
+      "properties": {
+        "componentParity": {},
+        "bilingualParity": {},
+        "llmsTxt": {}
+      }
+    },
+    "ciFindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "line",
+          "ruleId",
+          "tier",
+          "severity",
+          "message",
+          "personaIds"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "column": {
+            "description": "1-based column (UTF-16 code units) of the offending token, or of the line's first non-blank character when the scanner only knows the line. Optional: token, adoption and runtime findings have none. Not part of a finding's identity.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "note",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "personaIds": {
+            "type": "array"
+          },
+          "demotedBy": {
+            "type": "string"
+          },
+          "scaleClass": {
+            "type": "string"
+          },
+          "nearestToken": {
+            "type": "string"
+          },
+          "scaleCandidates": {
+            "type": "array"
+          },
+          "scaleDistance": {
+            "type": "number"
+          },
+          "storyCoveragePct": {
+            "type": "number"
+          },
+          "exportedComponentsCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coveredComponentsCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "missingStories": {
+            "type": "array"
+          },
+          "scaleDistancePx": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "truncated": {
+      "description": "Present only when the summary lists fewer findings than were found (--max-findings-in-summary).",
+      "type": "object",
+      "required": [
+        "total",
+        "included"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer"
+        },
+        "included": {
+          "type": "integer"
+        },
+        "lists": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

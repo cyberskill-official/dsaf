@@ -1,0 +1,13 @@
+{
+  "$description": "The target is defined after the alias.",
+  "color": {
+    "brand": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    },
+    "blue": {
+      "$type": "color",
+      "$value": "#2563eb"
+    }
+  }
+}

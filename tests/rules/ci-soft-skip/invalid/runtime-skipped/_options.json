@@ -1,0 +1,8 @@
+{
+  "skippedChecks": [
+    {
+      "check": "runtime",
+      "reason": "playwright missing in CI container"
+    }
+  ]
+}

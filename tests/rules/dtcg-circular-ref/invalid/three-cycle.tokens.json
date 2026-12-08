@@ -1,0 +1,17 @@
+{
+  "$description": "a -> b -> c -> a.",
+  "space": {
+    "a": {
+      "$type": "dimension",
+      "$value": "{space.b}"
+    },
+    "b": {
+      "$type": "dimension",
+      "$value": "{space.c}"
+    },
+    "c": {
+      "$type": "dimension",
+      "$value": "{space.a}"
+    }
+  }
+}

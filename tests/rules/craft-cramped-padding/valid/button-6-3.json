@@ -1,0 +1,12 @@
+{
+  "$description": "Boundary: a button may go down to 6px horizontal and 3px vertical.",
+  "containers": [
+    {
+      "label": "btn",
+      "selector": ".btn",
+      "tag": "button",
+      "paddingX": 6,
+      "paddingY": 3
+    }
+  ]
+}

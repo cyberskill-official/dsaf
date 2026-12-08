@@ -1,0 +1,10 @@
+{
+  "$description": "Decorative text is exempt.",
+  "textSamples": [
+    {
+      "text": "01",
+      "fontSize": 8,
+      "isDecorative": true
+    }
+  ]
+}

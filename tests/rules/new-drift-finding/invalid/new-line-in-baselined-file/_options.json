@@ -1,0 +1,5 @@
+{
+  "$description": "the baseline is passed like --finding-baseline",
+  "findingBaselinePath": "_baseline.json",
+  "scopeNew": true
+}

@@ -1,0 +1,7 @@
+{
+  "$description": "28px is not on the 4 / 8 / 12 scale.",
+  "mode": "light",
+  "borderRadii": [
+    28
+  ]
+}

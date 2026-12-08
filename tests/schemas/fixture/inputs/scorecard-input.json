@@ -1,0 +1,65 @@
+{
+  "type": "visual",
+  "before": {
+    "V01": {
+      "score": 1,
+      "findings": [
+        "V-01"
+      ]
+    },
+    "V02": {
+      "score": 1,
+      "findings": [
+        "V-02"
+      ]
+    },
+    "V03": {
+      "score": 2,
+      "findings": []
+    },
+    "V04": {
+      "score": 2,
+      "findings": []
+    },
+    "V05": {
+      "score": 2,
+      "findings": []
+    },
+    "V06": {
+      "score": 2,
+      "findings": []
+    },
+    "V07": {
+      "score": 2,
+      "findings": []
+    },
+    "V08": {
+      "score": 2,
+      "findings": []
+    },
+    "V09": {
+      "score": 2,
+      "findings": []
+    },
+    "V10": {
+      "score": 2,
+      "findings": []
+    },
+    "V11": {
+      "score": 2,
+      "findings": []
+    }
+  },
+  "after_track_a": {
+    "V01": {
+      "score": 2,
+      "findings": []
+    },
+    "V02": {
+      "score": 1,
+      "findings": [
+        "V-02"
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "$description": "A single-line heading cannot have a straggler.",
+  "headings": [
+    {
+      "tag": "h2",
+      "text": "Ship faster with tokens",
+      "lineCount": 1
+    }
+  ]
+}

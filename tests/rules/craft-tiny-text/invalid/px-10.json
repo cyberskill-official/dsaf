@@ -1,0 +1,9 @@
+{
+  "$description": "10px caption.",
+  "textSamples": [
+    {
+      "text": "Updated 2 min ago",
+      "fontSize": "10px"
+    }
+  ]
+}

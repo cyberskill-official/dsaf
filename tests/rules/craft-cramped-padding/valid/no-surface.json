@@ -1,0 +1,11 @@
+{
+  "$description": "A box without background or border is not a container.",
+  "containers": [
+    {
+      "label": "wrap",
+      "selector": ".wrap",
+      "padding": 2,
+      "hasBackgroundOrBorder": false
+    }
+  ]
+}

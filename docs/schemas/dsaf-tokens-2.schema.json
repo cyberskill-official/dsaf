@@ -1,0 +1,523 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-tokens-2.schema.json",
+  "title": "dsaf-tokens/2",
+  "description": "Result of `dsaf tokens <target> --json`: DTCG validation, mode parity and contrast, CSS/Tailwind drift.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generated",
+    "target",
+    "filesScanned",
+    "invalidTokenFiles",
+    "coverageStatus",
+    "dtcg",
+    "dtcgModes",
+    "dtcgFiles",
+    "drift",
+    "ciFindings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-tokens/2"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "filesScanned": {
+      "type": "object",
+      "required": [
+        "tokenJson",
+        "uiAndStyle",
+        "invalidTokenJson"
+      ],
+      "properties": {
+        "tokenJson": {
+          "type": "number"
+        },
+        "uiAndStyle": {
+          "type": "number"
+        },
+        "invalidTokenJson": {
+          "type": "number"
+        }
+      }
+    },
+    "invalidTokenFiles": {
+      "type": "array"
+    },
+    "coverageStatus": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "incomplete",
+        "no_files"
+      ]
+    },
+    "dtcg": {
+      "type": "object",
+      "required": [
+        "tokenCount",
+        "typedCount",
+        "describedCount",
+        "aliasCount",
+        "componentScopedCount",
+        "modernColorCount",
+        "blockingIssues",
+        "missingTypeIssues"
+      ],
+      "properties": {
+        "tokenCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "typedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "describedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "aliasCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "componentScopedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "modernColorCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blockingIssues": {
+          "type": "array"
+        },
+        "missingTypeIssues": {
+          "type": "array"
+        }
+      }
+    },
+    "dtcgModes": {
+      "type": "object",
+      "required": [
+        "parity",
+        "contrast"
+      ],
+      "properties": {
+        "parity": {
+          "type": "object",
+          "required": [
+            "hasModes",
+            "lightCount",
+            "darkCount",
+            "missingInDark",
+            "missingInLight"
+          ],
+          "properties": {
+            "hasModes": {
+              "type": "boolean"
+            },
+            "lightCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "darkCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missingInDark": {
+              "type": "array"
+            },
+            "missingInLight": {
+              "type": "array"
+            }
+          }
+        },
+        "contrast": {
+          "type": "object",
+          "required": [
+            "pairsEvaluated",
+            "wcagFailures",
+            "apcaWarnings",
+            "failingPairs",
+            "samplePairs",
+            "cvdDistinctness",
+            "tonalGradeChecks",
+            "roleMatrix",
+            "roleFindings"
+          ],
+          "properties": {
+            "pairsEvaluated": {
+              "type": "number"
+            },
+            "wcagFailures": {
+              "type": "number"
+            },
+            "apcaWarnings": {
+              "type": "number"
+            },
+            "failingPairs": {
+              "type": "array"
+            },
+            "samplePairs": {
+              "type": "array"
+            },
+            "cvdDistinctness": {
+              "type": "object"
+            },
+            "tonalGradeChecks": {
+              "type": "object"
+            },
+            "roleMatrix": {
+              "type": "object"
+            },
+            "roleFindings": {
+              "type": "array"
+            }
+          }
+        }
+      }
+    },
+    "dtcgFiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "tokenCount",
+          "typedCount",
+          "describedCount",
+          "aliasCount",
+          "componentScopedCount",
+          "modernColorCount",
+          "blockingIssues",
+          "missingTypeIssues"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "tokenCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "typedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "describedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "aliasCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "componentScopedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modernColorCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blockingIssues": {
+            "type": "array"
+          },
+          "missingTypeIssues": {
+            "type": "array"
+          }
+        }
+      }
+    },
+    "drift": {
+      "type": "object",
+      "required": [
+        "definedCssVariables",
+        "usedCssVariables",
+        "orphanCssVariableCount",
+        "orphanCssVariablesSample",
+        "semanticOrphanCount",
+        "semanticOrphansSample",
+        "paletteScaleUnusedCount",
+        "paletteScaleUnusedSample",
+        "demoFilesSkipped",
+        "recommendedScope",
+        "colorTokenRefs",
+        "hardcodedColorHits",
+        "svgPaletteHits",
+        "swatchPaletteHits",
+        "tokenCompliancePct",
+        "scaleClassification",
+        "repoScales",
+        "cssCensus",
+        "primitiveLeakVariables",
+        "nearDuplicateHexClusters",
+        "importantOverrides",
+        "offGridSpacingHits",
+        "serverImageFiles",
+        "tailwind",
+        "sampleViolations"
+      ],
+      "properties": {
+        "definedCssVariables": {
+          "type": "number"
+        },
+        "usedCssVariables": {
+          "type": "number"
+        },
+        "orphanCssVariableCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orphanCssVariablesSample": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "semanticOrphanCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "semanticOrphansSample": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paletteScaleUnusedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "paletteScaleUnusedSample": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "demoFilesSkipped": {
+          "type": "array"
+        },
+        "recommendedScope": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "colorTokenRefs": {
+          "type": "number"
+        },
+        "hardcodedColorHits": {
+          "type": "number"
+        },
+        "svgPaletteHits": {
+          "type": "number"
+        },
+        "swatchPaletteHits": {
+          "type": "number"
+        },
+        "tokenCompliancePct": {
+          "type": "number"
+        },
+        "scaleClassification": {
+          "type": "object",
+          "required": [
+            "exact",
+            "near",
+            "novel",
+            "unresolved"
+          ],
+          "properties": {
+            "exact": {
+              "type": "number"
+            },
+            "near": {
+              "type": "number"
+            },
+            "novel": {
+              "type": "number"
+            },
+            "unresolved": {
+              "type": "number"
+            }
+          }
+        },
+        "repoScales": {
+          "type": "object",
+          "required": [
+            "colors",
+            "spacing",
+            "radii",
+            "fontSizes"
+          ],
+          "properties": {
+            "colors": {
+              "type": "number"
+            },
+            "spacing": {
+              "type": "number"
+            },
+            "radii": {
+              "type": "number"
+            },
+            "fontSizes": {
+              "type": "number"
+            }
+          }
+        },
+        "cssCensus": {
+          "type": "object",
+          "required": [
+            "uniqueZIndexes",
+            "uniqueBoxShadows",
+            "uniqueBorderRadii",
+            "uniqueFontSizes",
+            "uniqueFontFamilies",
+            "uniqueDurations",
+            "uniqueTimingFunctions",
+            "specificitySpikes",
+            "tokenizableDeclarations",
+            "tokenizedDeclarations",
+            "opportunityWeightedCompliancePct"
+          ],
+          "properties": {
+            "uniqueZIndexes": {
+              "type": "object"
+            },
+            "uniqueBoxShadows": {
+              "type": "object"
+            },
+            "uniqueBorderRadii": {
+              "type": "object"
+            },
+            "uniqueFontSizes": {
+              "type": "object"
+            },
+            "uniqueFontFamilies": {
+              "type": "object"
+            },
+            "uniqueDurations": {
+              "type": "object"
+            },
+            "uniqueTimingFunctions": {
+              "type": "object"
+            },
+            "specificitySpikes": {
+              "type": "object"
+            },
+            "tokenizableDeclarations": {
+              "type": "number"
+            },
+            "tokenizedDeclarations": {
+              "type": "number"
+            },
+            "opportunityWeightedCompliancePct": {
+              "type": "number"
+            }
+          }
+        },
+        "primitiveLeakVariables": {
+          "type": "array"
+        },
+        "nearDuplicateHexClusters": {
+          "type": "array",
+          "items": {
+            "type": "array"
+          }
+        },
+        "importantOverrides": {
+          "type": "number"
+        },
+        "offGridSpacingHits": {
+          "type": "number"
+        },
+        "serverImageFiles": {
+          "type": "array"
+        },
+        "tailwind": {
+          "type": "object",
+          "required": [
+            "arbitraryColors",
+            "arbitrarySpacing",
+            "primitiveColors"
+          ],
+          "properties": {
+            "arbitraryColors": {
+              "type": "number"
+            },
+            "arbitrarySpacing": {
+              "type": "number"
+            },
+            "primitiveColors": {
+              "type": "number"
+            }
+          }
+        },
+        "sampleViolations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "ciFindings": {
+      "type": "object",
+      "required": [
+        "active",
+        "waived",
+        "unusedIgnores",
+        "counts"
+      ],
+      "properties": {
+        "active": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "waived": {
+          "type": "array"
+        },
+        "unusedIgnores": {
+          "type": "array"
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "floor",
+            "reflex",
+            "finish",
+            "waived",
+            "unusedIgnores"
+          ],
+          "properties": {
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            },
+            "waived": {
+              "type": "number"
+            },
+            "unusedIgnores": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

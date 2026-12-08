@@ -1,0 +1,9 @@
+diff --git a/styles.css b/styles.css
+index 1111111..2222222 100644
+--- a/styles.css
++++ b/styles.css
+@@ -11,3 +11,3 @@ body {
+ .muted {
+-  color: #999999;
++  color: #595959;
+ }

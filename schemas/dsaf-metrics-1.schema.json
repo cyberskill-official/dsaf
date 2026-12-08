@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-metrics-1.schema.json",
+  "title": "dsaf-metrics/1",
+  "description": "Flat counters written by `dsaf audit --metrics <file>`, meant for dashboards and trend lines.",
+  "type": "object",
+  "required": [
+    "schema",
+    "toolVersion",
+    "generated",
+    "profile",
+    "passed",
+    "verdict",
+    "files",
+    "findings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-metrics/1"
+    },
+    "toolVersion": {
+      "type": "string"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "wcag22-aa",
+        "wcag21-aa",
+        "design-system",
+        "strict"
+      ]
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "success",
+        "dry_run",
+        "hard_fail",
+        "incomplete",
+        "soft_skip",
+        "no_files",
+        "partial"
+      ]
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "discovered",
+        "analysed",
+        "excluded",
+        "skipped",
+        "failed"
+      ],
+      "properties": {
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "analysed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excluded": {
+          "type": "number"
+        },
+        "skipped": {
+          "type": "number"
+        },
+        "failed": {
+          "type": "number"
+        }
+      }
+    },
+    "findings": {
+      "type": "object",
+      "required": [
+        "total",
+        "byTier",
+        "byBasis",
+        "byRule",
+        "byWcagSc"
+      ],
+      "properties": {
+        "total": {
+          "type": "number"
+        },
+        "byTier": {
+          "type": "object",
+          "required": [
+            "floor",
+            "reflex",
+            "finish"
+          ],
+          "properties": {
+            "floor": {
+              "type": "number"
+            },
+            "reflex": {
+              "type": "number"
+            },
+            "finish": {
+              "type": "number"
+            }
+          }
+        },
+        "byBasis": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "byRule": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "byWcagSc": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

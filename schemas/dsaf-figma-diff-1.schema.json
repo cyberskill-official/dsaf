@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-figma-diff-1.schema.json",
+  "title": "dsaf-figma-diff/1",
+  "description": "Result of `dsaf figma-diff --tokens <...> --figma <...> --json`: defined vs shipped (vs DESIGN.md) token comparison.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generated",
+    "triangulationStatus",
+    "summary",
+    "matchedTokens",
+    "valueDrift",
+    "designOnlyTokens",
+    "codeOnlyTokens",
+    "codeConnect",
+    "shippedSummary",
+    "designMdDrift"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-figma-diff/1"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "triangulationStatus": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "figmaVariables",
+        "definedVariablesSampled",
+        "detectedPrefix",
+        "matchedCount",
+        "valueDriftCount",
+        "designOnlyCount",
+        "codeOnlyCount",
+        "triangulationCoveragePct"
+      ],
+      "properties": {
+        "figmaVariables": {
+          "type": "number"
+        },
+        "definedVariablesSampled": {
+          "type": "number"
+        },
+        "detectedPrefix": {},
+        "matchedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "valueDriftCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "designOnlyCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "codeOnlyCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "triangulationCoveragePct": {
+          "type": "number"
+        }
+      }
+    },
+    "matchedTokens": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "value"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "valueDrift": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "figmaValue",
+          "definedValue"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "figmaValue": {
+            "type": "string"
+          },
+          "definedValue": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "designOnlyTokens": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "figmaValue"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "figmaValue": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "codeOnlyTokens": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "definedValue"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "definedValue": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "codeConnect": {},
+    "shippedSummary": {},
+    "designMdDrift": {
+      "type": "object",
+      "required": [
+        "file",
+        "format",
+        "checkedCount",
+        "matchedCount",
+        "missingInDesignMd",
+        "missingInCode",
+        "valueMismatches"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "checkedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matchedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missingInDesignMd": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "missingInCode": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "valueMismatches": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

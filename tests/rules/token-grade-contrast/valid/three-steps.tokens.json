@@ -1,0 +1,19 @@
+{
+  "$description": "Fewer than four grades: not treated as a tonal scale.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#dbeafe"
+      },
+      "500": {
+        "$type": "color",
+        "$value": "#93c5fd"
+      },
+      "900": {
+        "$type": "color",
+        "$value": "#60a5fa"
+      }
+    }
+  }
+}

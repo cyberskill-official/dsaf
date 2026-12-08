@@ -1,0 +1,92 @@
+{
+  "schema": "dsaf-craft-slop/1",
+  "version": "<version>",
+  "passed": true,
+  "grayOnColor": {
+    "passed": true,
+    "checkedCount": 0,
+    "violations": [],
+    "findings": []
+  },
+  "concentricRadius": {
+    "passed": false,
+    "checkedCount": 1,
+    "violations": [
+      {
+        "label": "card",
+        "parentRadiusPx": 16,
+        "childRadiusPx": 16,
+        "paddingPx": 8,
+        "expectedRadiusPx": 8,
+        "deltaPx": 8,
+        "reason": "childRadius (16px) >= parentRadius (16px)"
+      }
+    ],
+    "findings": [
+      {
+        "ruleId": "dsaf/craft-concentric-radius",
+        "tier": "reflex",
+        "severity": "warning",
+        "file": "runtime",
+        "line": 1,
+        "label": "card",
+        "message": "Non-concentric nested radius on card: childRadius (16px) >= parentRadius (16px) (R_inner = max(0, R_outer - padding) = 8px)."
+      }
+    ]
+  },
+  "controlRhythm": {
+    "passed": true,
+    "rowsChecked": 0,
+    "pairsChecked": 0,
+    "violations": [],
+    "findings": []
+  },
+  "typographyCraft": {
+    "findings": [],
+    "counts": {
+      "crampedPadding": 0,
+      "tightLeading": 0,
+      "lineLength": 0,
+      "skippedHeading": 0,
+      "unbalancedHeading": 0,
+      "tinyText": 0,
+      "allCapsBody": 0,
+      "justifiedText": 0,
+      "brokenImage": 0,
+      "edgeFlushCards": 0,
+      "textOcclusion": 0,
+      "clippedOverflowContainer": 0,
+      "scriptError": 0,
+      "floor": 0,
+      "reflex": 0,
+      "finish": 0,
+      "total": 0
+    },
+    "passed": true,
+    "floorPassed": true,
+    "clean": true
+  },
+  "aiSlop": {
+    "slopScore": 0,
+    "grade": "A",
+    "tells": [],
+    "tellCounts": {},
+    "maxPossible": 100,
+    "advisoryOnly": true,
+    "passed": true,
+    "findings": []
+  },
+  "multiPageConsistency": null,
+  "brandDrift": null,
+  "findings": [
+    {
+      "ruleId": "dsaf/craft-concentric-radius",
+      "tier": "reflex",
+      "severity": "warning",
+      "file": "runtime",
+      "line": 1,
+      "label": "card",
+      "message": "Non-concentric nested radius on card: childRadius (16px) >= parentRadius (16px) (R_inner = max(0, R_outer - padding) = 8px)."
+    }
+  ]
+}

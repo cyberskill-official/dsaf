@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@theme {
+  --spacing-gutter: 12px;
+}

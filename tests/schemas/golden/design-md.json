@@ -1,0 +1,565 @@
+{
+  "schema": "dsaf-design-md/1",
+  "version": "<version>",
+  "file": "<tmp>/repo/DESIGN.md",
+  "designMdFormat": "schema-a",
+  "hasFrontmatter": true,
+  "hasInterleavedYaml": false,
+  "hasNumberedSections": false,
+  "metadata": {
+    "name": "Acme UI",
+    "version": "1.0.0",
+    "description": "Editorial workspace system"
+  },
+  "tokens": {
+    "colors": {
+      "palette": {
+        "blue-600": "#1d4ed8",
+        "blue-700": "#1e40af"
+      },
+      "canvas": "#ffffff",
+      "surface": "#f8fafc",
+      "ink": "#0f172a",
+      "ink-muted": "#475569",
+      "ink-subtle": "#52525b",
+      "primary": "#1d4ed8",
+      "primary-hover": "#1e40af",
+      "primary-focus": "#1e3a8a",
+      "primary-pressed": "#172554",
+      "primary-disabled": "#e2e8f0",
+      "on-primary": "#ffffff",
+      "focus-ring": "#1d4ed8",
+      "error": "#b91c1c",
+      "success": "#0f766e",
+      "dark": {
+        "palette": {
+          "blue-400": "#60a5fa"
+        },
+        "canvas": "#0b1120",
+        "surface": "#111827",
+        "ink": "#f8fafc",
+        "ink-muted": "#cbd5e1",
+        "ink-subtle": "#a1a1aa",
+        "primary": "#60a5fa",
+        "primary-hover": "#93c5fd",
+        "primary-focus": "#3b82f6",
+        "primary-pressed": "#bfdbfe",
+        "primary-disabled": "#1e293b",
+        "on-primary": "#0b1120",
+        "focus-ring": "#93c5fd",
+        "error": "#f87171",
+        "success": "#2dd4bf"
+      }
+    },
+    "typography": {
+      "font-sans": "Inter, system-ui, sans-serif",
+      "scale-body": "1rem"
+    },
+    "rounded": {
+      "md": "8px"
+    },
+    "spacing": {
+      "sm": "8px",
+      "md": "16px"
+    },
+    "components": {
+      "button-primary": {
+        "background": "#1d4ed8",
+        "color": "#ffffff",
+        "border-radius": "8px",
+        "padding": "8px 16px",
+        "font-family": "Inter, system-ui, sans-serif"
+      }
+    },
+    "flat": {
+      "colors.palette.blue-600": "#1d4ed8",
+      "colors.palette.blue-700": "#1e40af",
+      "colors.canvas": "#ffffff",
+      "colors.surface": "#f8fafc",
+      "colors.ink": "#0f172a",
+      "colors.ink-muted": "#475569",
+      "colors.ink-subtle": "#52525b",
+      "colors.primary": "#1d4ed8",
+      "colors.primary-hover": "#1e40af",
+      "colors.primary-focus": "#1e3a8a",
+      "colors.primary-pressed": "#172554",
+      "colors.primary-disabled": "#e2e8f0",
+      "colors.on-primary": "#ffffff",
+      "colors.focus-ring": "#1d4ed8",
+      "colors.error": "#b91c1c",
+      "colors.success": "#0f766e",
+      "colors.dark.palette.blue-400": "#60a5fa",
+      "colors.dark.canvas": "#0b1120",
+      "colors.dark.surface": "#111827",
+      "colors.dark.ink": "#f8fafc",
+      "colors.dark.ink-muted": "#cbd5e1",
+      "colors.dark.ink-subtle": "#a1a1aa",
+      "colors.dark.primary": "#60a5fa",
+      "colors.dark.primary-hover": "#93c5fd",
+      "colors.dark.primary-focus": "#3b82f6",
+      "colors.dark.primary-pressed": "#bfdbfe",
+      "colors.dark.primary-disabled": "#1e293b",
+      "colors.dark.on-primary": "#0b1120",
+      "colors.dark.focus-ring": "#93c5fd",
+      "colors.dark.error": "#f87171",
+      "colors.dark.success": "#2dd4bf",
+      "typography.font-sans": "Inter, system-ui, sans-serif",
+      "typography.scale-body": "1rem",
+      "rounded.md": "8px",
+      "spacing.sm": "8px",
+      "spacing.md": "16px"
+    }
+  },
+  "aliases": {
+    "resolvedCount": 12,
+    "unresolvedCount": 0,
+    "circularCount": 0,
+    "unresolved": [],
+    "circular": []
+  },
+  "agentPromptGuideColors": [],
+  "contrast": {
+    "pairsEvaluated": 14,
+    "passedCount": 14,
+    "wcagFailures": 0,
+    "apcaWarnings": 1,
+    "checks": [
+      {
+        "pair": "body-ink-on-canvas",
+        "label": "Body Ink on Canvas",
+        "mode": "light",
+        "fgKey": "ink",
+        "bgKey": "canvas",
+        "fgHex": "#0f172a",
+        "bgHex": "#ffffff",
+        "wcagRatio": 17.85,
+        "apcaLc": 105,
+        "requiredWcag": 4.5,
+        "requiredApca": 60,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 11
+      },
+      {
+        "pair": "ink-muted-on-canvas",
+        "label": "Muted Ink on Canvas",
+        "mode": "light",
+        "fgKey": "ink-muted",
+        "bgKey": "canvas",
+        "fgHex": "#475569",
+        "bgHex": "#ffffff",
+        "wcagRatio": 7.57,
+        "apcaLc": 86,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 12
+      },
+      {
+        "pair": "ink-subtle-on-canvas",
+        "label": "Subtle Ink on Canvas",
+        "mode": "light",
+        "fgKey": "ink-subtle",
+        "bgKey": "canvas",
+        "fgHex": "#52525b",
+        "bgHex": "#ffffff",
+        "wcagRatio": 7.72,
+        "apcaLc": 87,
+        "requiredWcag": 3,
+        "requiredApca": 30,
+        "largeOrUi": true,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 13
+      },
+      {
+        "pair": "on-primary-on-primary",
+        "label": "On-Primary on Primary",
+        "mode": "light",
+        "fgKey": "on-primary",
+        "bgKey": "primary",
+        "fgHex": "#ffffff",
+        "bgHex": "#1d4ed8",
+        "wcagRatio": 6.7,
+        "apcaLc": -87,
+        "requiredWcag": 4.5,
+        "requiredApca": 60,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 19
+      },
+      {
+        "pair": "primary-on-canvas",
+        "label": "Primary on Canvas",
+        "mode": "light",
+        "fgKey": "primary",
+        "bgKey": "canvas",
+        "fgHex": "#1d4ed8",
+        "bgHex": "#ffffff",
+        "wcagRatio": 6.7,
+        "apcaLc": 82,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 14
+      },
+      {
+        "pair": "error-on-canvas",
+        "label": "Error on Canvas",
+        "mode": "light",
+        "fgKey": "error",
+        "bgKey": "canvas",
+        "fgHex": "#b91c1c",
+        "bgHex": "#ffffff",
+        "wcagRatio": 6.47,
+        "apcaLc": 80,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 21
+      },
+      {
+        "pair": "success-on-canvas",
+        "label": "Success on Canvas",
+        "mode": "light",
+        "fgKey": "success",
+        "bgKey": "canvas",
+        "fgHex": "#0f766e",
+        "bgHex": "#ffffff",
+        "wcagRatio": 5.47,
+        "apcaLc": 77,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 22
+      },
+      {
+        "pair": "body-ink-on-canvas",
+        "label": "Body Ink on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.ink",
+        "bgKey": "dark.canvas",
+        "fgHex": "#f8fafc",
+        "bgHex": "#0b1120",
+        "wcagRatio": 17.99,
+        "apcaLc": -104,
+        "requiredWcag": 4.5,
+        "requiredApca": 60,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 28
+      },
+      {
+        "pair": "ink-muted-on-canvas",
+        "label": "Muted Ink on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.ink-muted",
+        "bgKey": "dark.canvas",
+        "fgHex": "#cbd5e1",
+        "bgHex": "#0b1120",
+        "wcagRatio": 12.68,
+        "apcaLc": -80,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 29
+      },
+      {
+        "pair": "ink-subtle-on-canvas",
+        "label": "Subtle Ink on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.ink-subtle",
+        "bgKey": "dark.canvas",
+        "fgHex": "#a1a1aa",
+        "bgHex": "#0b1120",
+        "wcagRatio": 7.34,
+        "apcaLc": -51,
+        "requiredWcag": 3,
+        "requiredApca": 30,
+        "largeOrUi": true,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 30
+      },
+      {
+        "pair": "on-primary-on-primary",
+        "label": "On-Primary on Primary",
+        "mode": "dark",
+        "fgKey": "dark.on-primary",
+        "bgKey": "dark.primary",
+        "fgHex": "#0b1120",
+        "bgHex": "#60a5fa",
+        "wcagRatio": 7.4,
+        "apcaLc": 54,
+        "requiredWcag": 4.5,
+        "requiredApca": 60,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": false,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 36
+      },
+      {
+        "pair": "primary-on-canvas",
+        "label": "Primary on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.primary",
+        "bgKey": "dark.canvas",
+        "fgHex": "#60a5fa",
+        "bgHex": "#0b1120",
+        "wcagRatio": 7.4,
+        "apcaLc": -52,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 31
+      },
+      {
+        "pair": "error-on-canvas",
+        "label": "Error on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.error",
+        "bgKey": "dark.canvas",
+        "fgHex": "#f87171",
+        "bgHex": "#0b1120",
+        "wcagRatio": 6.8,
+        "apcaLc": -49,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 38
+      },
+      {
+        "pair": "success-on-canvas",
+        "label": "Success on Canvas",
+        "mode": "dark",
+        "fgKey": "dark.success",
+        "bgKey": "dark.canvas",
+        "fgHex": "#2dd4bf",
+        "bgHex": "#0b1120",
+        "wcagRatio": 10.11,
+        "apcaLc": -67,
+        "requiredWcag": 4.5,
+        "requiredApca": 45,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 39
+      }
+    ],
+    "failingPairs": [],
+    "cvd": {
+      "pairsChecked": 2,
+      "failures": [],
+      "checks": [
+        {
+          "mode": "light",
+          "group": "status-fg",
+          "tokenA": "error",
+          "tokenB": "success",
+          "hexA": "#b91c1c",
+          "hexB": "#0f766e",
+          "normalDeltaE": 27.26,
+          "protanDeltaE": 15.26,
+          "deutanDeltaE": 11.89,
+          "tritanDeltaE": 30.37,
+          "worstCvdAxis": "deuteranopia",
+          "minCvdDeltaE": 11.89,
+          "requiredNormalDeltaE": 15,
+          "requiredCvdDeltaE": 8,
+          "passed": true,
+          "line": 21
+        },
+        {
+          "mode": "dark",
+          "group": "status-fg",
+          "tokenA": "error",
+          "tokenB": "success",
+          "hexA": "#f87171",
+          "hexB": "#2dd4bf",
+          "normalDeltaE": 30.32,
+          "protanDeltaE": 19.88,
+          "deutanDeltaE": 10.71,
+          "tritanDeltaE": 35.09,
+          "worstCvdAxis": "deuteranopia",
+          "minCvdDeltaE": 10.71,
+          "requiredNormalDeltaE": 15,
+          "requiredCvdDeltaE": 8,
+          "passed": true,
+          "line": 38
+        }
+      ]
+    }
+  },
+  "externalRefs": {
+    "brokenCount": 0,
+    "errors": []
+  },
+  "orphanTokens": [],
+  "ignoredTokenLikes": [],
+  "sectionOrderViolations": [],
+  "completeness": {
+    "passed": true,
+    "totalChecks": 12,
+    "presentCount": 12,
+    "missingCount": 0,
+    "omittedCount": 0,
+    "scorePct": 100,
+    "present": [
+      {
+        "id": "light-dark-parity",
+        "label": "Light/Dark parity"
+      },
+      {
+        "id": "state-tokens",
+        "label": "Interactive state tokens (-hover/-focus/-pressed/-disabled)"
+      },
+      {
+        "id": "prefers-reduced-motion",
+        "label": "prefers-reduced-motion contract"
+      },
+      {
+        "id": "rtl-support",
+        "label": "RTL / logical-property support"
+      },
+      {
+        "id": "focus-ring",
+        "label": "Focus ring (:focus-visible) contract"
+      },
+      {
+        "id": "font-substitutes",
+        "label": "Font Substitutes"
+      },
+      {
+        "id": "photography-geometry",
+        "label": "Photography Geometry"
+      },
+      {
+        "id": "whitespace-philosophy",
+        "label": "Whitespace Philosophy"
+      },
+      {
+        "id": "collapsing-strategy",
+        "label": "Collapsing Strategy"
+      },
+      {
+        "id": "signature-components",
+        "label": "Signature Components"
+      },
+      {
+        "id": "known-gaps",
+        "label": "Known Gaps"
+      },
+      {
+        "id": "iteration-or-agent-guide",
+        "label": "Iteration Guide / Agent Prompt Guide"
+      }
+    ],
+    "missing": [],
+    "omitted": [],
+    "checks": {
+      "lightDarkParity": {
+        "passed": true,
+        "detail": "Light/Dark parity present."
+      },
+      "stateTokens": {
+        "passed": true,
+        "missingStates": [],
+        "detail": "All 4 interactive states (-hover, -focus, -pressed, -disabled) present."
+      },
+      "prefersReducedMotion": {
+        "passed": true,
+        "detail": "prefers-reduced-motion contract present."
+      },
+      "rtlSupport": {
+        "passed": true,
+        "detail": "RTL / logical-property contract present."
+      },
+      "focusRing": {
+        "passed": true,
+        "detail": "Focus ring (:focus-visible) contract present."
+      },
+      "sections": {
+        "font-substitutes": true,
+        "photography-geometry": true,
+        "whitespace-philosophy": true,
+        "collapsing-strategy": true,
+        "signature-components": true,
+        "known-gaps": true,
+        "iteration-or-agent-guide": true
+      }
+    }
+  },
+  "findings": [],
+  "summary": {
+    "passed": true,
+    "floorFindings": 0,
+    "reflexFindings": 0,
+    "finishFindings": 0,
+    "contrastFailures": 0,
+    "cvdFailures": 0,
+    "brokenRefs": 0,
+    "completenessGaps": 0,
+    "unresolvedAliases": 0,
+    "circularAliases": 0
+  },
+  "passed": true
+}

@@ -1,0 +1,11 @@
+{
+  "$description": "Disabled text is out of scope.",
+  "graySamples": [
+    {
+      "label": "disabled",
+      "fg": "#808080",
+      "bg": "#2563eb",
+      "isDisabled": true
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-install-skill-1.schema.json",
+  "title": "dsaf-install-skill/1",
+  "description": "Result of `dsaf install-skill --json`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "results"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-install-skill/1"
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "agent",
+          "scope",
+          "path",
+          "installedItems",
+          "dryRun"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "installedItems": {
+            "type": "array"
+          },
+          "dryRun": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

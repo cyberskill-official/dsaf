@@ -1,0 +1,12 @@
+{
+  "skippedChecks": [
+    {
+      "check": "runtime",
+      "reason": "no browser"
+    },
+    {
+      "check": "figma",
+      "reason": "no token"
+    }
+  ]
+}

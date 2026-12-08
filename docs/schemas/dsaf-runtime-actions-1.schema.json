@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-runtime-actions-1.schema.json",
+  "title": "dsaf runtime action states (input of `dsaf runtime --actions <file>`)",
+  "description": "Named page states reached by a short chain of selector-driven steps. After a state's steps the per-state runtime probes run again and their findings carry `action:<name>` in `states`. No step evaluates script.",
+  "type": "object",
+  "required": [
+    "schema",
+    "states"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "const": "dsaf-runtime-actions/1"
+    },
+    "states": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "steps"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+          },
+          "match": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Only run this state on targets whose label or URL contains this text."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/step"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Click the first element matching the selector.",
+          "required": [
+            "click"
+          ],
+          "properties": {
+            "click": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Move the pointer over the first element matching the selector.",
+          "required": [
+            "hover"
+          ],
+          "properties": {
+            "hover": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Focus the first element matching the selector.",
+          "required": [
+            "focus"
+          ],
+          "properties": {
+            "focus": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Replace the value of a field.",
+          "required": [
+            "fill",
+            "value"
+          ],
+          "properties": {
+            "fill": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "value": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Press a key (Playwright key name, e.g. Escape, ArrowDown, Control+A), on `selector` or on the focused element.",
+          "required": [
+            "press"
+          ],
+          "properties": {
+            "press": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "selector": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Wait until the selector reaches a state (default visible).",
+          "required": [
+            "waitFor"
+          ],
+          "properties": {
+            "waitFor": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "state": {
+              "enum": [
+                "visible",
+                "hidden",
+                "attached",
+                "detached"
+              ]
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Require the selector to be visible or hidden.",
+          "required": [
+            "expect",
+            "state"
+          ],
+          "properties": {
+            "expect": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "state": {
+              "enum": [
+                "visible",
+                "hidden"
+              ]
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Require an attribute to be present, or to equal `value`.",
+          "required": [
+            "expect",
+            "attribute"
+          ],
+          "properties": {
+            "expect": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "attribute": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "value": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds this step may take (1 to 30000, default 4000)."
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

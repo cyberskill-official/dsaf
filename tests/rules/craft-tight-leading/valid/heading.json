@@ -1,0 +1,13 @@
+{
+  "$description": "Headings may run tight.",
+  "proseBlocks": [
+    {
+      "tag": "h2",
+      "text": "Design tokens keep spacing, colour and type decisions in one place so every screen of the product reads as one system.",
+      "fontSize": 16,
+      "lineHeight": 17,
+      "lineCount": 3,
+      "charsPerLine": 60
+    }
+  ]
+}

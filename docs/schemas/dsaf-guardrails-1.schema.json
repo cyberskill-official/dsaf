@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-guardrails-1.schema.json",
+  "title": "dsaf-guardrails/1",
+  "description": "Result of `dsaf guardrails --json`: the files that were written.",
+  "type": "object",
+  "required": [
+    "schema",
+    "kind",
+    "files"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-guardrails/1"
+    },
+    "kind": {
+      "enum": [
+        "guardrails",
+        "plugin",
+        "llms"
+      ]
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

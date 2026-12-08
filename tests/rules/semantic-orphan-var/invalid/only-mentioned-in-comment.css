@@ -1,0 +1,3 @@
+:root { --border-strong: #111827; }
+/* .card { border-color: var(--border-strong); } */
+.card { border-color: currentColor; }

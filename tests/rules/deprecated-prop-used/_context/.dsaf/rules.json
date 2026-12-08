@@ -1,0 +1,11 @@
+{
+  "deprecatedProps": {
+    "Button": [
+      "isPrimary",
+      {
+        "prop": "kind",
+        "replacement": "variant"
+      }
+    ]
+  }
+}

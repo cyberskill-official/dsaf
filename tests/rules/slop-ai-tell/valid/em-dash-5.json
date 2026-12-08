@@ -1,0 +1,5 @@
+{
+  "$description": "Boundary: 5 em dashes in 400 words (1.25 per 100 words) stays under both limits.",
+  "emDashCount": 5,
+  "wordCount": 400
+}

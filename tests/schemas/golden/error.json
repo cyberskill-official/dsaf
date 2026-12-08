@@ -1,0 +1,8 @@
+{
+  "schema": "dsaf-error/1",
+  "error": {
+    "code": "usage_or_input_error",
+    "message": "Audit target not found: <tmp>/does-not-exist",
+    "exitCode": 2
+  }
+}

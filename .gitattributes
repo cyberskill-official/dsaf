@@ -1,0 +1,5 @@
+# One line-ending everywhere, so receipts, hashes and SARIF fingerprints match across operating systems.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.woff2 binary

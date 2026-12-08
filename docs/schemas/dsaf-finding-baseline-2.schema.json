@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-finding-baseline-2.schema.json",
+  "title": "dsaf-finding-baseline/2",
+  "description": "The finding baseline file written by `dsaf baseline write`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "engine_version",
+    "profile",
+    "generated",
+    "totalEntries",
+    "summary",
+    "entries"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-finding-baseline/2"
+    },
+    "version": {
+      "type": "number"
+    },
+    "engine_version": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "wcag22-aa",
+        "wcag21-aa",
+        "design-system",
+        "strict"
+      ]
+    },
+    "ruleSet": {
+      "type": "string",
+      "description": "Optional (0.19+). The rule set the baseline was written against, as major.minor: the `--rule-set` / config `ruleSet` pin of that run, else the version of the tool that wrote it. Together with `engine_version` and `profile` it lets a later run warn when it compares against a baseline written by another major.minor version, gate profile or rule set."
+    },
+    "generated": {
+      "type": "string"
+    },
+    "totalEntries": {
+      "type": "number"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total",
+        "floor",
+        "reflex",
+        "finish"
+      ],
+      "properties": {
+        "total": {
+          "type": "number"
+        },
+        "floor": {
+          "type": "number"
+        },
+        "reflex": {
+          "type": "number"
+        },
+        "finish": {
+          "type": "number"
+        }
+      }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ruleId",
+          "tier",
+          "file",
+          "snippetHash",
+          "occurrence"
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "floor",
+              "reflex",
+              "finish"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "snippetHash": {
+            "type": "string"
+          },
+          "occurrence": {
+            "type": "number"
+          },
+          "preciseHash": {
+            "type": "string",
+            "description": "Optional. Hash of the single declaration or tag under the finding's column, written only when the source line holds two or more of them. Matched before snippetHash; readers that do not know it match by snippetHash."
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

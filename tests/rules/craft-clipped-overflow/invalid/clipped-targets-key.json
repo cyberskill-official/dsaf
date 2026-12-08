@@ -1,0 +1,10 @@
+{
+  "$description": "Same check through the clippedTargets key.",
+  "clippedTargets": [
+    {
+      "label": "tag-list",
+      "scrollW": 500,
+      "clientW": 320
+    }
+  ]
+}

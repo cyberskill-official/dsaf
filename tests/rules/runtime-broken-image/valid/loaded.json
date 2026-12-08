@@ -1,0 +1,9 @@
+{
+  "$description": "Image decoded.",
+  "images": [
+    {
+      "src": "/hero.png",
+      "naturalWidth": 1200
+    }
+  ]
+}

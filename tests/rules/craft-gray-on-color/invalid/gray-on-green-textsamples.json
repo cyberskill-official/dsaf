@@ -1,0 +1,10 @@
+{
+  "$description": "Same check through the textSamples key.",
+  "textSamples": [
+    {
+      "selector": ".note",
+      "color": "rgb(120,120,120)",
+      "backgroundColor": "rgb(22,163,74)"
+    }
+  ]
+}

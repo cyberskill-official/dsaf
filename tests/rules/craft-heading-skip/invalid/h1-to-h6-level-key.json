@@ -1,0 +1,13 @@
+{
+  "$description": "Same check through the numeric level key.",
+  "headings": [
+    {
+      "level": 1,
+      "text": "Docs"
+    },
+    {
+      "level": 6,
+      "text": "Fine print"
+    }
+  ]
+}

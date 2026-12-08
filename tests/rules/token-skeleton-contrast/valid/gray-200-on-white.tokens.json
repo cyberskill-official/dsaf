@@ -1,0 +1,17 @@
+{
+  "$description": "#d1d5db on white.",
+  "color": {
+    "skeleton": {
+      "base": {
+        "$type": "color",
+        "$value": "#d1d5db"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "$description": "Boundary: 4.490:1.",
+  "color": {
+    "syntax": {
+      "punctuation": {
+        "$type": "color",
+        "$value": "#676767"
+      }
+    },
+    "code": {
+      "background": {
+        "$type": "color",
+        "$value": "#e5e5e5"
+      }
+    }
+  }
+}

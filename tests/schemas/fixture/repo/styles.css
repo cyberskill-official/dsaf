@@ -1,0 +1,23 @@
+:root {
+  --color-ink: #0f172a;
+  --space-md: 16px;
+}
+body {
+  margin: 0;
+  padding: 13px;
+  color: var(--color-ink);
+  background: #ffffff;
+}
+.muted {
+  color: #999999;
+}
+.tiny-btn {
+  width: 26px;
+  height: 26px;
+  border: 1px solid #e5e7eb;
+  background: #f3f4f6;
+  transition: all 0.3s ease;
+}
+.tiny-btn:focus {
+  outline: none;
+}

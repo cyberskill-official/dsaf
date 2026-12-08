@@ -1,0 +1,11 @@
+{
+  "$description": "Intentional ellipsis truncation is exempt.",
+  "clippedContainers": [
+    {
+      "label": "title",
+      "scrollWidth": 400,
+      "clientWidth": 300,
+      "ellipsis": true
+    }
+  ]
+}

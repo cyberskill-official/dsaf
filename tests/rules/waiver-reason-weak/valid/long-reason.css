@@ -1,0 +1,2 @@
+/* dsaf-ignore dsaf/important-override -- overrides inline style injected by the map widget */
+.map { height: 100% !important; }

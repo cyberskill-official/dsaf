@@ -1,0 +1,27 @@
+{
+  "$description": "The failing pair is reached through aliases.",
+  "color": {
+    "gray": {
+      "mid": {
+        "$type": "color",
+        "$value": "#777777"
+      }
+    },
+    "white": {
+      "$type": "color",
+      "$value": "#ffffff"
+    },
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "{color.gray.mid}"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "{color.white}"
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "$description": "Boundary: a 2px gutter counts as flush.",
+  "edgeCards": [
+    {
+      "label": "promo",
+      "leftGapPx": 2,
+      "rightGapPx": 16
+    }
+  ]
+}

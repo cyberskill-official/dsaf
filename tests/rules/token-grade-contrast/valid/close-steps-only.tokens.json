@@ -1,0 +1,23 @@
+{
+  "$description": "No two steps are 400 apart.",
+  "color": {
+    "blue": {
+      "100": {
+        "$type": "color",
+        "$value": "#dbeafe"
+      },
+      "200": {
+        "$type": "color",
+        "$value": "#bfdbfe"
+      },
+      "300": {
+        "$type": "color",
+        "$value": "#93c5fd"
+      },
+      "400": {
+        "$type": "color",
+        "$value": "#60a5fa"
+      }
+    }
+  }
+}

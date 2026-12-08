@@ -1,0 +1,12 @@
+{
+  "waivers": [
+    {
+      "rule": "dsaf/important-override",
+      "files": "src/**",
+      "reason": "Third-party widget cascade needs the override",
+      "owner": "web-platform",
+      "ticket": "WEB-42",
+      "expires": "2026-06-14"
+    }
+  ]
+}

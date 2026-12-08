@@ -1,0 +1,13 @@
+{
+  "$description": "Sentence case.",
+  "proseBlocks": [
+    {
+      "tag": "p",
+      "text": "Design tokens keep spacing, colour and type decisions in one place so every screen of the product reads as one system.",
+      "fontSize": 16,
+      "lineHeight": 24,
+      "lineCount": 3,
+      "charsPerLine": 60
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "$description": "Two aliases of the same token are not a cycle.",
+  "color": {
+    "blue": {
+      "$type": "color",
+      "$value": "#2563eb"
+    },
+    "link": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    },
+    "focus": {
+      "$type": "color",
+      "$value": "{color.blue}"
+    }
+  }
+}

@@ -1,0 +1,5 @@
+@import "tailwindcss";
+@import "@acme/tokens/theme.css";
+@theme {
+  --color-brand: #1d4ed8;
+}

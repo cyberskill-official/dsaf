@@ -1,0 +1,11 @@
+{
+  "$description": "Intentional full-bleed sections are exempt.",
+  "edgeCards": [
+    {
+      "label": "hero",
+      "leftGapPx": 0,
+      "rightGapPx": 0,
+      "isFullBleed": true
+    }
+  ]
+}

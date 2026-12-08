@@ -1,0 +1,5 @@
+{
+  "graySamples": [{ "label": "badge", "color": "#808080", "background": "#2563eb" }],
+  "concentricPairs": [{ "label": "card", "parentRadiusPx": 16, "childRadiusPx": 16, "paddingPx": 8 }],
+  "controlRows": [{ "label": "toolbar", "controls": [{ "label": "a", "heightPx": 32 }, { "label": "b", "heightPx": 36 }] }]
+}

@@ -1,0 +1,1 @@
+.btn:focus { outline: none; } /* dsaf-ignore dsaf/no-outline-none-naked -- ring drawn by parent */

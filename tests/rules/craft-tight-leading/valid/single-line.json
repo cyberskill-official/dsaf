@@ -1,0 +1,13 @@
+{
+  "$description": "Tight leading on a single short line is not a prose problem.",
+  "proseBlocks": [
+    {
+      "tag": "p",
+      "text": "Save changes",
+      "fontSize": 16,
+      "lineHeight": 16,
+      "lineCount": 1,
+      "charsPerLine": 60
+    }
+  ]
+}

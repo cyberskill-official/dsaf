@@ -1,0 +1,2 @@
+.btn:enabled:hover { background: var(--accent-hover); }
+.btn:disabled { opacity: 0.5; }

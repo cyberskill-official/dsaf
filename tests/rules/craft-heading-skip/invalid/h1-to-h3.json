@@ -1,0 +1,13 @@
+{
+  "$description": "h1 followed by h3.",
+  "headings": [
+    {
+      "tag": "h1",
+      "text": "Docs"
+    },
+    {
+      "tag": "h3",
+      "text": "npm"
+    }
+  ]
+}

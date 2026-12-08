@@ -1,0 +1,9 @@
+{
+  "$description": "Same check through the occludedTexts key.",
+  "occludedTexts": [
+    {
+      "label": "caption",
+      "coveredBy": "img.hero"
+    }
+  ]
+}

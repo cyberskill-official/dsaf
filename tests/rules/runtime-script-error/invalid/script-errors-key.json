@@ -1,0 +1,8 @@
+{
+  "$description": "Same check through the scriptErrors key.",
+  "scriptErrors": [
+    {
+      "text": "ReferenceError: app is not defined"
+    }
+  ]
+}

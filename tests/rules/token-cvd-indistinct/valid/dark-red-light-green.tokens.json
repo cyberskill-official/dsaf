@@ -1,0 +1,15 @@
+{
+  "$description": "Red-green pair separated by lightness.",
+  "color": {
+    "status": {
+      "success": {
+        "$type": "color",
+        "$value": "#86efac"
+      },
+      "error": {
+        "$type": "color",
+        "$value": "#7f1d1d"
+      }
+    }
+  }
+}

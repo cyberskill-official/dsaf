@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-doctor-1.schema.json",
+  "title": "dsaf-doctor/1",
+  "description": "Result of `dsaf doctor <target> --json`: drift checks for guardrails, tokens, hooks and waivers.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "target",
+    "passed",
+    "summary",
+    "checks",
+    "designMdSummary"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-doctor/1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "ok",
+        "warn",
+        "action"
+      ],
+      "properties": {
+        "ok": {
+          "type": "number"
+        },
+        "warn": {
+          "type": "number"
+        },
+        "action": {
+          "type": "number"
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "detail",
+          "fix"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OK",
+              "WARN",
+              "ACTION"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "fix": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "designMdSummary": {
+            "type": "object"
+          },
+          "samples": {
+            "type": "array"
+          },
+          "checked": {
+            "type": "number"
+          },
+          "changed": {
+            "type": "array"
+          },
+          "missing": {
+            "type": "array"
+          },
+          "malformed": {
+            "type": "array"
+          }
+        }
+      }
+    },
+    "designMdSummary": {
+      "type": "object",
+      "required": [
+        "file",
+        "format",
+        "passed",
+        "contrastFailures",
+        "completenessGaps",
+        "unresolvedAliases",
+        "failingPairs",
+        "missingItems"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "contrastFailures": {
+          "type": "number"
+        },
+        "completenessGaps": {
+          "type": "number"
+        },
+        "unresolvedAliases": {
+          "type": "number"
+        },
+        "failingPairs": {
+          "type": "array"
+        },
+        "missingItems": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

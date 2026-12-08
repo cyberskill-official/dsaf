@@ -1,0 +1,2 @@
+.js .reveal { opacity: 0; }
+.js .reveal.is-visible { opacity: 1; }

@@ -1,0 +1,17 @@
+{
+  "$description": "#767676 on white = 4.54:1, the classic lightest AA gray.",
+  "color": {
+    "text": {
+      "default": {
+        "$type": "color",
+        "$value": "#767676"
+      }
+    },
+    "surface": {
+      "default": {
+        "$type": "color",
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

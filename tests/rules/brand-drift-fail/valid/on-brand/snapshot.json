@@ -1,0 +1,19 @@
+{
+  "$description": "Every rendered colour, font and radius is declared in DESIGN.md.",
+  "mode": "light",
+  "primaryColor": "#1d4ed8",
+  "canvasColor": "#ffffff",
+  "colors": [
+    "#ffffff",
+    "#0f172a",
+    "#1d4ed8"
+  ],
+  "fontFamilies": [
+    "Inter, system-ui, sans-serif"
+  ],
+  "borderRadii": [
+    4,
+    8,
+    12
+  ]
+}

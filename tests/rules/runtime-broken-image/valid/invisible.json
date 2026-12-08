@@ -1,0 +1,10 @@
+{
+  "$description": "Invisible images are skipped.",
+  "images": [
+    {
+      "src": "/pixel.gif",
+      "naturalWidth": 0,
+      "visible": false
+    }
+  ]
+}

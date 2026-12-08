@@ -1,0 +1,17 @@
+{
+  "$description": "#6b7280 on #111827 = 3.9:1 in a dark editor.",
+  "color": {
+    "syntax": {
+      "punctuation": {
+        "$type": "color",
+        "$value": "#6b7280"
+      }
+    },
+    "code": {
+      "background": {
+        "$type": "color",
+        "$value": "#111827"
+      }
+    }
+  }
+}

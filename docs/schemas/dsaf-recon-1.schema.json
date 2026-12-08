@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-recon-1.schema.json",
+  "title": "dsaf-recon/1",
+  "description": "Result of `dsaf recon <repo-dir-or-url>`: topology, recommended audit mode and stack signals.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generated",
+    "target",
+    "kind",
+    "filesScanned",
+    "recommendedMode",
+    "topologyLabel",
+    "surfaceMode",
+    "surfaceModeRationale",
+    "estimatedMaturity",
+    "recommendedDataTier",
+    "t2MockRequired",
+    "cloudEnvKeysDetected",
+    "cloudSdkDeps",
+    "stack",
+    "counts",
+    "samples"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dsaf-recon/1"
+    },
+    "generated": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "directory",
+        "url"
+      ]
+    },
+    "filesScanned": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "recommendedMode": {
+      "type": "string",
+      "enum": [
+        "S",
+        "C",
+        "P"
+      ]
+    },
+    "topologyLabel": {
+      "type": "string"
+    },
+    "surfaceMode": {
+      "type": "string",
+      "enum": [
+        "read",
+        "operate",
+        "experience",
+        "persuade"
+      ]
+    },
+    "surfaceModeRationale": {
+      "type": "string"
+    },
+    "estimatedMaturity": {
+      "type": "string"
+    },
+    "recommendedDataTier": {
+      "type": "string"
+    },
+    "t2MockRequired": {
+      "type": "boolean"
+    },
+    "cloudEnvKeysDetected": {
+      "type": "array"
+    },
+    "cloudSdkDeps": {
+      "type": "array"
+    },
+    "stack": {
+      "type": "object",
+      "required": [
+        "frameworks",
+        "designSystemPackages",
+        "hasShadcnMarkers",
+        "hasTailwindTheme",
+        "hasDtcgTokens"
+      ],
+      "properties": {
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "designSystemPackages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hasShadcnMarkers": {
+          "type": "boolean"
+        },
+        "hasTailwindTheme": {
+          "type": "boolean"
+        },
+        "hasDtcgTokens": {
+          "type": "boolean"
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "packages",
+        "components",
+        "appRoutes",
+        "stories",
+        "tokenJsonFiles",
+        "cssTokenFiles",
+        "cssCustomPropDefsSampled",
+        "figmaCodeConnect",
+        "styleFiles",
+        "testFiles",
+        "aiRuleFiles",
+        "governanceFiles"
+      ],
+      "properties": {
+        "packages": {
+          "type": "number"
+        },
+        "components": {
+          "type": "number"
+        },
+        "appRoutes": {
+          "type": "number"
+        },
+        "stories": {
+          "type": "number"
+        },
+        "tokenJsonFiles": {
+          "type": "number"
+        },
+        "cssTokenFiles": {
+          "type": "number"
+        },
+        "cssCustomPropDefsSampled": {
+          "type": "number"
+        },
+        "figmaCodeConnect": {
+          "type": "number"
+        },
+        "styleFiles": {
+          "type": "number"
+        },
+        "testFiles": {
+          "type": "number"
+        },
+        "aiRuleFiles": {
+          "type": "number"
+        },
+        "governanceFiles": {
+          "type": "number"
+        }
+      }
+    },
+    "samples": {
+      "type": "object",
+      "required": [
+        "appRoutes",
+        "stories",
+        "tokenFiles",
+        "figmaCodeConnect",
+        "aiRuleFiles",
+        "envFiles"
+      ],
+      "properties": {
+        "appRoutes": {
+          "type": "array"
+        },
+        "stories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tokenFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "figmaCodeConnect": {
+          "type": "array"
+        },
+        "aiRuleFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "envFiles": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

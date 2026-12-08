@@ -1,0 +1,10 @@
+{
+  "$description": "No gutter at all.",
+  "edgeCards": [
+    {
+      "label": "promo",
+      "leftGapPx": 0,
+      "rightGapPx": 0
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "$description": "48px input next to a 32px button.",
+  "controlRows": [
+    {
+      "rowLabel": "form",
+      "controls": [
+        {
+          "label": "Email",
+          "left": 0,
+          "top": 0,
+          "height": 48
+        },
+        {
+          "label": "Send",
+          "left": 300,
+          "top": 8,
+          "height": 32
+        }
+      ]
+    }
+  ]
+}
