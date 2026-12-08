@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Tier 1 Skill Integrity & Self-Test Runner.
+ * DSAF v2026.12.2 — Tier 1 Skill Integrity & Self-Test Runner.
  * Verifies required structure, YAML frontmatter, relative markdown links, Canonical
  * Preview Shell attributes, zero contamination in `skill/`, and all CLI self-tests.
  */
@@ -14,7 +14,7 @@ import { isDirectCliEntry } from "./ci-report.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
-export const INTEGRITY_VERSION = "2026.12.1";
+export const INTEGRITY_VERSION = "2026.12.2";
 
 const REQUIRED_FILES = [
   "SKILL.md",
@@ -34,6 +34,7 @@ const REQUIRED_FILES = [
   "scripts/waivers.mjs",
   "scripts/report-formats.mjs",
   "scripts/worker-pool.mjs",
+  "scripts/term-safe.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
@@ -271,6 +272,7 @@ function main() {
     "waivers.mjs",
     "report-formats.mjs",
     "worker-pool.mjs",
+    "term-safe.mjs",
     "rule-api.mjs",
     "recon.mjs",
     "generate-personas.mjs",

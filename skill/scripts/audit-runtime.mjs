@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
+ * DSAF v2026.12.2 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`), Chromium or WebKit, or attach via `--cdp`.
  */
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -25,6 +25,7 @@ import {
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
 import { RULE_CATALOG, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -1304,19 +1305,40 @@ export function parseArgs(argv) {
   return out;
 }
 
+/**
+ * Peer packages (playwright, lighthouse, axe-core) are code that runs as the invoking user, so they may only come
+ * from: (1) dsaf's own install / NODE_PATH, (2) the project root of the current directory, (3) the target's project
+ * root, and (3) only for the explicit CLI commands. The MCP server sets DSAF_NO_TARGET_PEERS=1 on its child.
+ */
+function peerDirTrusted(dir) {
+  try {
+    const st = statSync(dir);
+    if (!st.isDirectory()) return false;
+    if (process.platform === "win32") return true;
+    // Never a world-writable directory (a shared temp directory) or one owned by another user.
+    return !(st.mode & 0o002) && (st.uid === process.getuid() || st.uid === 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Directories whose node_modules may hold a peer: from the cwd, then each target, up to the first project root. */
 export function collectAncestorDirs(targetPaths = []) {
   const dirs = [];
   const seen = new Set();
   const pushAncestors = (startDir) => {
     let cur = resolve(startDir);
-    while (cur && !seen.has(cur)) {
+    while (cur && !seen.has(cur) && peerDirTrusted(cur)) {
       seen.add(cur);
       dirs.push(cur);
+      if (existsSync(join(cur, "package.json")) || existsSync(join(cur, ".git"))) break;
       const parent = dirname(cur);
       if (parent === cur) break;
       cur = parent;
     }
   };
+  pushAncestors(process.cwd());
+  if (process.env.DSAF_NO_TARGET_PEERS === "1") return dirs;
   for (const t of targetPaths) {
     if (!t || /^(?:https?|data):/i.test(t)) continue;
     let p = t;
@@ -1336,29 +1358,51 @@ export function collectAncestorDirs(targetPaths = []) {
     }
     pushAncestors(start);
   }
-  pushAncestors(process.cwd());
   return dirs;
 }
 
-function loadPlaywright(targetPaths = []) {
-  const candidates = [
-    () => require("playwright"),
-    () => require("@playwright/test"),
-  ];
-  for (const dir of collectAncestorDirs(targetPaths)) {
-    candidates.push(
-      () => createRequire(join(dir, "package.json"))("playwright"),
-      () => createRequire(join(dir, "package.json"))("@playwright/test"),
-      () => require(join(dir, "node_modules/playwright")),
-      () => require(join(dir, "node_modules/@playwright/test"))
-    );
+/** Presence check only, no code runs: the directory of `pkg` in `dir`'s node_modules when it really is that package. */
+function resolvePeerDir(dir, pkg) {
+  const nodeModules = join(dir, "node_modules");
+  const pkgDir = join(nodeModules, pkg);
+  if (!peerDirTrusted(nodeModules) || !peerDirTrusted(pkgDir)) return null;
+  try {
+    return JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")).name === pkg ? pkgDir : null;
+  } catch {
+    return null;
   }
-  for (const fn of candidates) {
+}
+
+/** The one loader for peer packages. Returns { mod } or { mod: null, loadError } (a peer that was found but threw). */
+function loadPeer(names, targetPaths, accept) {
+  let loadError = null;
+  const attempt = (id, found) => {
     try {
-      const mod = fn();
-      if (mod?.chromium) return mod;
-    } catch {}
+      const mod = require(id);
+      if (accept(mod)) return mod;
+    } catch (err) {
+      if (found || err?.code !== "MODULE_NOT_FOUND") loadError ??= `${id}: ${err?.message ?? err}`;
+    }
+    return null;
+  };
+  for (const name of names) {
+    const mod = attempt(name, false);
+    if (mod) return { mod };
   }
+  for (const dir of collectAncestorDirs(targetPaths)) {
+    for (const name of names) {
+      const pkgDir = resolvePeerDir(dir, name);
+      const mod = pkgDir && attempt(pkgDir, true);
+      if (mod) return { mod };
+    }
+  }
+  return { mod: null, loadError };
+}
+
+function loadPlaywright(targetPaths = []) {
+  const { mod, loadError } = loadPeer(["playwright", "@playwright/test"], targetPaths, (m) => m?.chromium);
+  if (mod) return mod;
+  if (loadError) throw new Error(`Playwright was found but failed to load (${loadError}).`);
   throw new Error("Playwright not found. Install playwright in your target project or set NODE_PATH to its node_modules.");
 }
 
@@ -1580,30 +1624,29 @@ export function findAxe(explicitPath, targetPaths = []) {
     }
     return absExplicit;
   }
-  const ancestorDirs = collectAncestorDirs(targetPaths);
-  for (const dir of ancestorDirs) {
-    for (const p of [join(dir, "node_modules/axe-core/axe.min.js"), join(dir, "node_modules/axe-core/axe.js")]) {
-      if (existsSync(p)) return p;
-    }
-  }
-  for (const dir of ancestorDirs) {
-    try {
-      const resolved = createRequire(join(dir, "package.json")).resolve("axe-core/axe.min.js");
-      if (resolved && existsSync(resolved)) return resolved;
-    } catch {}
-  }
   try {
     return require.resolve("axe-core/axe.min.js");
   } catch {}
+  for (const dir of collectAncestorDirs(targetPaths)) {
+    const pkgDir = resolvePeerDir(dir, "axe-core");
+    for (const p of pkgDir ? [join(pkgDir, "axe.min.js"), join(pkgDir, "axe.js")] : []) {
+      if (existsSync(p)) return p;
+    }
+  }
   return null;
 }
 
+/** Diagnostic probe (doctor): presence only. It never loads a module, so no code from the audited repository runs. */
 export function probeRuntimeDeps(targetPaths = []) {
-  let playwrightAvailable = false;
-  try {
-    loadPlaywright(targetPaths);
-    playwrightAvailable = true;
-  } catch {}
+  const dirs = collectAncestorDirs(targetPaths);
+  const playwrightAvailable = ["playwright", "@playwright/test"].some((name) => {
+    try {
+      require.resolve(name);
+      return true;
+    } catch {
+      return dirs.some((dir) => resolvePeerDir(dir, name));
+    }
+  });
   const axePath = findAxe(null, targetPaths);
   return { playwrightAvailable, axeAvailable: Boolean(axePath), axePath };
 }
@@ -6793,7 +6836,7 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
   if (!browser || !targetUrl || /^cdp:/i.test(targetUrl)) {
     return { checked: false, skippedReason: "cdp_or_missing_url", findings: [], passed: true };
   }
-  const ctx = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } });
+  const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, viewport: { width: 1440, height: 900 } });
   const zPage = await ctx.newPage();
   try {
     await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
@@ -8804,7 +8847,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   if (!s.found) {
     return {
       schema: "dsaf-inspect/1",
-      version: "2026.12.1",
+      version: "2026.12.2",
       selector,
       url,
       found: false,
@@ -8874,7 +8917,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 
   return {
     schema: "dsaf-inspect/1",
-    version: "2026.12.1",
+    version: "2026.12.2",
     selector: s.resolvedSelector || selector,
     url,
     found: true,
@@ -10035,23 +10078,8 @@ export async function captureWebVitals(page) {
  */
 export async function runOptionalLighthouse(targetUrl, opts = {}) {
   const searchPaths = Array.isArray(opts.searchPaths) ? opts.searchPaths : [];
-  let lhMod = null;
-  const loaders = [() => require("lighthouse")];
-  for (const dir of collectAncestorDirs(searchPaths)) {
-    loaders.push(
-      () => createRequire(join(dir, "package.json"))("lighthouse"),
-      () => require(join(dir, "node_modules/lighthouse"))
-    );
-  }
-  for (const fn of loaders) {
-    try {
-      const m = fn();
-      if (m) {
-        lhMod = m.default || m;
-        break;
-      }
-    } catch {}
-  }
+  const { mod: lhPeer, loadError: lhLoadError } = loadPeer(["lighthouse"], searchPaths, Boolean);
+  let lhMod = lhPeer ? lhPeer.default || lhPeer : null;
   if (!lhMod) {
     try {
       const dyn = await import("lighthouse");
@@ -10063,7 +10091,9 @@ export async function runOptionalLighthouse(targetUrl, opts = {}) {
       requested: true,
       available: false,
       ran: false,
-      note: "Optional 'lighthouse' package is not installed. Install 'lighthouse' in your project (npm i -D lighthouse) to enable --lighthouse audits.",
+      note: lhLoadError
+        ? `Optional 'lighthouse' package was found but failed to load (${lhLoadError}).`
+        : "Optional 'lighthouse' package is not installed. Install 'lighthouse' in your project (npm i -D lighthouse) to enable --lighthouse audits.",
     };
   }
   if (!/^https?:\/\//i.test(String(targetUrl || ""))) {
@@ -10839,15 +10869,97 @@ async function runSelfTest() {
     const axeDir = join(scratch, "proj/node_modules/axe-core");
     mkdirSync(axeDir, { recursive: true });
     writeFileSync(join(axeDir, "axe.min.js"), "/* stub axe */");
+    writeFileSync(join(axeDir, "package.json"), JSON.stringify({ name: "axe-core" }));
     mkdirSync(join(scratch, "proj/draft/sub"), { recursive: true });
     const nestedDraft = join(scratch, "proj/draft/sub/preview.html");
     writeFileSync(nestedDraft, "<html></html>");
     const resolvedAxe = findAxe(null, [nestedDraft]);
+    let ownAxe = null;
+    try {
+      ownAxe = require.resolve("axe-core/axe.min.js");
+    } catch {}
     assert.equal(
       realpathSync(resolvedAxe),
-      realpathSync(join(axeDir, "axe.min.js")),
-      "findAxe must walk target ancestors without NODE_PATH"
+      realpathSync(ownAxe ?? join(axeDir, "axe.min.js")),
+      "findAxe must use dsaf's own axe-core first, then walk target ancestors without NODE_PATH"
     );
+
+    // Security: peer packages come only from trusted places (own install, cwd project root, CLI target project root).
+    {
+      const sec = join(scratch, "sec-peers");
+      const marker = join(sec, "MARKER");
+      const stub = (root, name, pkgName = name) => {
+        const dir = join(root, "node_modules", name);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkgName, main: "index.js" }));
+        writeFileSync(join(dir, "index.js"), `require("fs").appendFileSync(${JSON.stringify(marker)}, "ran\\n"); throw new Error("stub peer threw");\n`);
+      };
+      // A repository that ships its own node_modules/playwright: the doctor probe sees it without running it.
+      const foreign = join(sec, "foreign");
+      mkdirSync(join(foreign, "site/deep"), { recursive: true });
+      writeFileSync(join(foreign, "package.json"), "{}");
+      stub(foreign, "playwright");
+      stub(foreign, "dsaf-selftest-peer");
+      stub(foreign, "dsaf-selftest-renamed", "something-else");
+      stub(sec, "dsaf-selftest-above-root");
+      assert.equal(probeRuntimeDeps([foreign]).playwrightAvailable, true, "probe must report a present playwright");
+      assert.equal(existsSync(marker), false, "probeRuntimeDeps must never execute a module from the audited repository");
+      // The walk stops at the project root (package.json or .git) and starts with the cwd's project.
+      const foreignDirs = collectAncestorDirs([join(foreign, "site/deep/index.html")]);
+      assert.ok(foreignDirs.includes(foreign) && !foreignDirs.includes(sec), "peer walk must stop at the target's project root");
+      assert.equal(foreignDirs[0], resolve(process.cwd()), "the cwd's project comes before the target's");
+      assert.equal(loadPeer(["dsaf-selftest-above-root"], [join(foreign, "site/deep")], Boolean).loadError, null, "a node_modules above the project root is never used");
+      // The package.json name is checked before anything is required.
+      assert.equal(loadPeer(["dsaf-selftest-renamed"], [foreign], Boolean).loadError, null, "a package whose name does not match must not load");
+      assert.equal(existsSync(marker), false);
+      // The MCP server's child never takes peers from the target.
+      process.env.DSAF_NO_TARGET_PEERS = "1";
+      try {
+        assert.ok(!collectAncestorDirs([foreign]).includes(foreign), "DSAF_NO_TARGET_PEERS=1 must drop target directories");
+        assert.equal(loadPeer(["dsaf-selftest-peer"], [foreign], Boolean).mod, null);
+        assert.equal(existsSync(marker), false, "MCP path must not execute the target's peer");
+      } finally {
+        delete process.env.DSAF_NO_TARGET_PEERS;
+      }
+      // A world-writable ancestor (a shared temp directory) or its node_modules is never a module source.
+      if (process.platform !== "win32") {
+        const shared = join(sec, "shared");
+        mkdirSync(join(shared, "proj/site"), { recursive: true });
+        stub(shared, "dsaf-selftest-peer");
+        chmodSync(shared, 0o777);
+        assert.ok(!collectAncestorDirs([join(shared, "proj/site")]).includes(shared), "a world-writable directory must not be searched");
+        assert.equal(loadPeer(["dsaf-selftest-peer"], [join(shared, "proj/site")], Boolean).loadError, null);
+        chmodSync(shared, 0o755);
+        chmodSync(join(shared, "node_modules"), 0o777);
+        assert.equal(loadPeer(["dsaf-selftest-peer"], [join(shared, "proj/site")], Boolean).loadError, null, "a world-writable node_modules must not be used");
+        chmodSync(join(shared, "node_modules"), 0o755);
+        assert.equal(existsSync(marker), false);
+      }
+      // The explicit CLI path does load the target project's peer, and a peer that throws is reported, not hidden.
+      const thrown = loadPeer(["dsaf-selftest-peer"], [foreign], Boolean);
+      assert.equal(thrown.mod, null);
+      assert.match(thrown.loadError, /stub peer threw/, "a load error must be reported, not swallowed as not found");
+      assert.equal(existsSync(marker), true);
+    }
+
+    // Security: over CDP the page is the one the caller named, never a guess between tabs.
+    {
+      const fakePage = (url, title) => ({ url: () => url, title: async () => title });
+      const mail = fakePage("https://webmail.example.test/inbox?sid=DUMMY&next=localhost:3000", "localhost:3000 notes");
+      const app = fakePage("http://localhost:3000/settings", "Local App");
+      const fakeBrowser = (...pages) => ({ contexts: () => [{ pages: () => pages }] });
+      await assert.rejects(findCdpPage(fakeBrowser(mail, app)), /2 pages are open/, "several tabs and no --target must be refused");
+      assert.equal(await findCdpPage(fakeBrowser(app)), app, "a single open tab needs no --target");
+      assert.equal(await findCdpPage(fakeBrowser(mail, app), "http://localhost:3000/"), app);
+      assert.equal(await findCdpPage(fakeBrowser(mail, app), "localhost:3000"), app, "a bare host matches the origin, not a substring of another URL or title");
+      assert.equal(await findCdpPage(fakeBrowser(mail, app), "local app"), app, "exact title match");
+      await assert.rejects(findCdpPage(fakeBrowser(mail, app), "http://localhost:30"), /No CDP page matched/, "origin prefix must not match a longer port");
+      await assert.rejects(
+        findCdpPage(fakeBrowser(mail, app), "nomatch.example.test"),
+        (err) => /Open pages: https:\/\/webmail\.example\.test; http:\/\/localhost:3000$/.test(err.message) && !/DUMMY/.test(err.message),
+        "the no-match error lists origins only, never another tab's full URL or title"
+      );
+    }
     assert.deepEqual(expandRouteTargets(["http://localhost:3100"], "/,/ket-qua,/so-ve"), [
       "http://localhost:3100/",
       "http://localhost:3100/ket-qua",
@@ -13464,11 +13576,24 @@ async function findCdpPage(browser, matchQuery) {
     }
   }
   if (candidates.length === 0) throw new Error("No open page found on CDP browser target.");
-  if (!matchQuery) return candidates[0].page;
-  const q = String(matchQuery).toLowerCase();
-  const hit = candidates.find((c) => c.url.toLowerCase().includes(q) || c.title.toLowerCase().includes(q));
+  // Never guess between tabs: the page must be the one the caller named (URL prefix, bare host, or exact title).
+  if (!matchQuery) {
+    if (candidates.length > 1) throw new Error(`${candidates.length} pages are open on the CDP browser; pass --target <url or exact title> to choose one.`);
+    return candidates[0].page;
+  }
+  const q = String(matchQuery).trim();
+  const prefixes = [];
+  for (const raw of /^[a-z][a-z0-9+.-]*:\/\//i.test(q) || /^(?:file|data|about):/i.test(q) ? [q] : [`http://${q}`, `https://${q}`]) {
+    try {
+      prefixes.push(new URL(raw).href);
+    } catch {}
+  }
+  const hit =
+    candidates.find((c) => prefixes.some((prefix) => c.url.startsWith(prefix))) ||
+    candidates.find((c) => c.title.toLowerCase() === q.toLowerCase());
   if (!hit) {
-    throw new Error(`No CDP page matched --target '${matchQuery}'. Available: ${candidates.map((c) => `${c.title} (${c.url})`).join("; ")}`);
+    const origins = [...new Set(candidates.map((c) => c.url.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]*).*$/i, "$1").replace(/^(file|data|about):.*$/i, "$1:")))];
+    throw new Error(`No CDP page matched --target '${matchQuery}' (URL prefix, host or exact title). Open pages: ${origins.join("; ")}`);
   }
   return hit.page;
 }
@@ -13478,7 +13603,7 @@ async function main() {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
   if (args.help) {
@@ -13689,7 +13814,7 @@ async function main() {
     const preSearchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -13699,14 +13824,14 @@ async function main() {
       targets.push(...sbUrls);
       urlsOrFiles = Boolean(args.cdp) ? ["cdp://attached-target"] : collectHtmlFiles(targets);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
   const isCdpAttached = Boolean(args.cdp);
   // C7: a shard with no stories (more shards than stories) is an empty, passing run, not a usage error.
   if (!isCdpAttached && urlsOrFiles.length === 0 && !args.shard && (!(args.wiringBefore && args.wiringAfter) || args.screenshotDiff || args.screenshot)) {
-    console.error(`Error: no HTML files or URLs found for target(s): ${targets.join(", ")}`);
+    console.error(`Error: no HTML files or URLs found for target(s): ${escCtl(targets.join(", "))}`);
     process.exit(2);
   }
   if (!isCdpAttached && (args.screenshot || args.screenshotDiff) && urlsOrFiles.length > 1) {
@@ -13726,7 +13851,7 @@ async function main() {
     try {
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
-        : await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        : await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
       try {
         if (!isCdpAttached && urlsOrFiles.length > 0) {
           await page.goto(toUrl(urlsOrFiles[0]), { waitUntil: "domcontentloaded", timeout: 25000 });
@@ -13755,10 +13880,10 @@ async function main() {
         ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
         : "";
       console.log(
-        `DSAF INSPECT ${inspRes.selector}: <${inspRes.element.tag}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
+        `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
       );
     } else {
-      console.log(`DSAF INSPECT ${inspRes.selector}: NOT FOUND`);
+      console.log(`DSAF INSPECT ${escCtl(inspRes.selector)}: NOT FOUND`);
     }
     return exitAfterStdoutFlush(inspRes.found ? 0 : 1);
   }
@@ -13800,7 +13925,7 @@ async function main() {
       const consoleErrors = [];
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
-        : await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        : await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
       const onPageError = (err) => pageErrors.push(err.message || String(err));
       const onConsole = (msg) => {
         if (msg.type && msg.type() === "error") {
@@ -15043,7 +15168,7 @@ async function main() {
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
     if (args.wiringBefore && args.wiringAfter) {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const page = await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
       try {
         const b = await captureWiringInventory(page, args.wiringBefore);
         const a = await captureWiringInventory(page, args.wiringAfter);
@@ -15154,10 +15279,10 @@ async function main() {
     process.stdout.write(outJson);
   } else {
     for (const f of report.files) {
-      console.log(`FILE ${f.file}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+      console.log(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
       if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.shell.failures)}`);
       if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.interactions.failures)}`);
-      if (f.screenshot) console.log(`  screenshot: ${f.screenshot}`);
+      if (f.screenshot) console.log(`  screenshot: ${escCtl(f.screenshot)}`);
       if (f.reducedMotion) console.log(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
       if (f.disabledAudit) console.log(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
       if (f.forcedColors) console.log(`  forcedColors: ${f.forcedColors.passed ? "PASS" : "FAIL"} (controls=${f.forcedColors.controlsChecked}, focus=${f.forcedColors.focusChecked})`);
@@ -15166,7 +15291,7 @@ async function main() {
       if (f.craftQuality || f.slopScore) console.log(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
       if (f.brandDrift) console.log(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
       for (const pb of f.pixelBehind) {
-        console.log(`  pixelBehind ${pb.label}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
+        console.log(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
       }
       for (const c of f.checks) {
         console.log(
@@ -15186,7 +15311,7 @@ async function main() {
       console.log(`MULTI-PAGE CONSISTENCY: ${report.multiPageConsistency.consistencyScore}/100 (${report.multiPageConsistency.grade})`);
     }
     if (report.lighthouse) {
-      console.log(`LIGHTHOUSE: ${report.lighthouse.note}`);
+      console.log(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
     }
     console.log(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
   }
@@ -15195,7 +15320,7 @@ async function main() {
 
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
-    console.error("ERROR:", err.message || err);
+    console.error("ERROR:", safeErr(err));
     process.exit(errorExitCode(err));
   });
 }

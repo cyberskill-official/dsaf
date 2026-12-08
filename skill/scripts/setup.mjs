@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — One-Command Onboarding Setup (`dsaf setup`).
+ * DSAF v2026.12.2 — One-Command Onboarding Setup (`dsaf setup`).
  * Installs the Tier 1 agent skill, wires MCP JSON config for AI coding clients,
  * and optionally adds edit-time hooks, CI guardrails, `.github/workflows/dsaf-gate.yml`,
  * and `.github/workflows/dsaf-auto-update.yml`. Zero external dependencies.
@@ -19,8 +19,9 @@ import { generateGuardrails } from "./generate-guardrails.mjs";
 import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
+import { safeErr } from "./term-safe.mjs";
 
-export const SETUP_VERSION = "2026.12.1";
+export const SETUP_VERSION = "2026.12.2";
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
@@ -111,7 +112,7 @@ function validateHookConfigFiles(absTarget, agents = []) {
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
-      throw new Error(`Invalid JSON in existing ${rel}: ${err.message}`);
+      throw new Error(`Invalid JSON in existing ${rel}: ${safeErr(err)}`);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Existing ${rel} must contain a JSON object.`);
@@ -818,6 +819,26 @@ function runSelfTest() {
     const r57ProjNoHome = runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "project", noSkill: true, noMcp: true, dryRun: true });
     assert.equal(r57ProjNoHome.scope, "project");
 
+    // Security: a malformed repo hook config never reaches the terminal with raw control characters.
+    {
+      const ctlRepo = join(scratch, "ctl-hook-repo");
+      mkdirSync(join(ctlRepo, ".git"), { recursive: true });
+      mkdirSync(join(ctlRepo, ".claude"), { recursive: true });
+      writeFileSync(join(ctlRepo, ".claude", "settings.json"), `x\n::error::T${String.fromCharCode(27)}]0;t`, "utf8");
+      const ctlRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), ctlRepo, "--with-hook", "--agent", "claude", "--scope", "project", "--no-skill", "--no-mcp", "--dry-run"],
+        { env: { ...process.env, HOME: join(scratch, "ctl-home"), USERPROFILE: join(scratch, "ctl-home") }, encoding: "utf8" }
+      );
+      assert.equal(ctlRun.status, 2);
+      assert.match(ctlRun.stderr, /Invalid JSON in existing /);
+      assert.doesNotMatch(ctlRun.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f]/, "setup fatal printer must print one line without control characters");
+      assert.throws(
+        () => runSetup({ targetDir: ctlRepo, home: join(scratch, "ctl-home"), agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true }),
+        (err) => /Invalid JSON in existing /.test(err.message) && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message)
+      );
+    }
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {
@@ -897,7 +918,7 @@ if (isEntry) {
       console.log("Next: run `npx @cyberskill/dsaf check` inside your project directory.");
     }
   } catch (err) {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
+    console.error("ERROR:", safeErr(err));
     process.exit(2);
   }
 }

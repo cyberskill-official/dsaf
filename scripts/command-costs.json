@@ -1,6 +1,6 @@
 {
   "schema": "dsaf-command-costs/1",
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "description": "Mechanical startup & static import closure budgets for DSAF CLI and lazy-load MCP server.",
   "entrypoints": {
     "bin/dsaf.mjs": {

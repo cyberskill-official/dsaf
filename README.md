@@ -1,4 +1,4 @@
-# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v2026.12.1`)
+# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v2026.12.2`)
 
 [![Website](https://img.shields.io/badge/site-cyberskill-official.github.io%2Fdsaf-14243D)](https://cyberskill-official.github.io/dsaf/)
 [![CI](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml/badge.svg)](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml)
@@ -43,7 +43,7 @@ npx @cyberskill/dsaf setup --agent claude
 npx @cyberskill/dsaf setup --agent all --scope user
 ```
 
-Generated MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.1`); `dsaf update` moves the pin. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
+Generated MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.2`); `dsaf update` moves the pin. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
 
 ### 3. Preview Before/After Fixes or Enforce on GitHub PRs
 
@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.1
+      - uses: cyberskill-official/dsaf@v2026.12.2
         with:
           target: .
           fail-on-floor: "true"
@@ -83,7 +83,7 @@ The action also comments on the pull request (`comment-pr`, on by default). All 
 
 - **Update check.** Interactive commands look up the latest npm version at most once per 24 hours (cached in `~/.dsaf/update-check.json`) and print a notice when a newer one exists. The lookup never blocks or fails a run. It is skipped when `CI` is set, with `--json` / `--sarif`, in `dsaf mcp` and `dsaf hook`, and when `DSAF_NO_UPDATE_CHECK=1` or `DSAF_OFFLINE=1` is set. `dsaf doctor` reports an outdated CLI.
 - **`dsaf update`.** Refreshes installed skills, `.dsaf/personas.json`, `.dsaf-guardrails/`, version-pinned workflows, and pinned MCP and hook configs. It keeps `.dsaf/personas.custom.json` and floating `@v2026` pins as they are. In CI, `dsaf update --check --fail-if-outdated` fails when the repository is behind.
-- **Weekly update pull request.** `dsaf setup --with-ci --with-auto-update` writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.1` pin instead.
+- **Weekly update pull request.** `dsaf setup --with-ci --with-auto-update` writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.2` pin instead.
 
 ---
 

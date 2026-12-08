@@ -82,6 +82,8 @@ runs:
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
       with:
         node-version: ${{ inputs.node-version }}
+        # The working directory is the audited checkout: its package.json must not switch on dependency caching.
+        package-manager-cache: false
 
     - name: Run DSAF Audit Pipeline
       id: audit
@@ -389,7 +391,14 @@ runs:
           elif [ "$DSAF_VER_TRIMMED" = "bundled" ] || [ -z "$DSAF_VER_TRIMMED" ]; then
             CLI_CMD=(node "${DSAF_ACTION_PATH}/bin/dsaf.mjs")
           else
-            CLI_CMD=(npx --yes "@cyberskill/dsaf@${DSAF_VER_TRIMMED}")
+            # A pinned dsaf-version is installed into a private prefix from outside the audited checkout, so a node_modules
+            # directory or .npmrc committed there cannot choose the code that runs. The checkout is only the audit target.
+            DSAF_PREFIX="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dsaf-cli-${DSAF_VER_TRIMMED}"
+            if [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
+              mkdir -p "$DSAF_PREFIX"
+              (cd "$DSAF_PREFIX" && npm install --prefix "$DSAF_PREFIX" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" >&2)
+            fi
+            CLI_CMD=(node "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs")
           fi
           "${CLI_CMD[@]}" "${ARGS[@]}"
           AUDIT_EXIT=$?
@@ -712,7 +721,14 @@ runs:
           elif [ "$DSAF_VER_TRIMMED" = "bundled" ] || [ -z "$DSAF_VER_TRIMMED" ]; then
             node "${DSAF_ACTION_PATH}/bin/dsaf.mjs" "${DOCTOR_ARGS[@]}"
           else
-            npx --yes "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" "${DOCTOR_ARGS[@]}"
+            # A pinned dsaf-version is installed into a private prefix from outside the audited checkout, so a node_modules
+            # directory or .npmrc committed there cannot choose the code that runs. The checkout is only the audit target.
+            DSAF_PREFIX="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dsaf-cli-${DSAF_VER_TRIMMED}"
+            if [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
+              mkdir -p "$DSAF_PREFIX"
+              (cd "$DSAF_PREFIX" && npm install --prefix "$DSAF_PREFIX" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" >&2)
+            fi
+            node "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" "${DOCTOR_ARGS[@]}"
           fi
           DOCTOR_EXIT=$?
         else

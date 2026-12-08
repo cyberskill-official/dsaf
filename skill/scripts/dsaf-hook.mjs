@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
+ * DSAF v2026.12.2 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
  * Zero external dependencies. Supports:
  * - `dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--rtl] [--sarif <f>] [--github] [--report-unused-ignores] [--json]`
  * - `dsaf hook stdin [--tier floor|reflex|all] [--rtl] [--gate pre-edit|post-edit] [--ds-css <path>]` (PreToolUse / PostToolUse Edit|Write hook)
@@ -9,9 +9,9 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -19,6 +19,7 @@ import vm from "node:vm";
 import { threadId } from "node:worker_threads";
 import { applyConfigRules, ignoreMatcher, loadConfig } from "./config.mjs";
 import { resolveJobs, startWorkers } from "./worker-pool.mjs";
+import { escCtl } from "./term-safe.mjs";
 import { elementVisitor } from "./rule-api.mjs";
 import "./rules/index.mjs";
 import {
@@ -19975,6 +19976,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
 
 function runSelfTest() {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
+  process.env.DSAF_CACHE_KEY = "self-test-cache-key"; // keeps the self-test (and the CLIs it spawns) from creating the per-user key file
   try {
     // 1. Floor violations & safe non-violations (line-height, :focus:not(:focus-visible))
     const badCss = join(scratch, "bad.css");
@@ -28088,6 +28090,57 @@ function runSelfTest() {
           assert.equal(c6Entries.length, 26, "C6: one cache entry per analysed file (bin.css is skipped, so not cached)");
           for (const n of c6Entries) writeFileSync(join(c6Cache, String(n)), JSON.stringify({ active: [], waived: [], unusedIgnores: [] }));
           assert.equal(JSON.parse(c5Cli("--cache-dir", c6Cache).stdout).active.length, 0, "C6: the second run is served from the cache");
+          // Security: entry names are keyed by a secret the checkout cannot know, so entries that came with it are never hit.
+          const c6OtherKey = spawnSync(process.execPath, [c5Self, "check", c5Dir, "--tier", "all", "--profile", "strict", "--json", "--cache-dir", c6Cache], {
+            encoding: "utf8",
+            env: { ...process.env, DSAF_CACHE_KEY: "another-host-key" },
+          });
+          assert.equal(c6OtherKey.stdout, c5One.stdout, "cache entries written under another key must not change the result");
+          // Security: an entry that does not have the shape this tool writes is rescanned.
+          for (const n of c6Entries) writeFileSync(join(c6Cache, String(n)), JSON.stringify({ active: [{ tier: 1 }], waived: [], unusedIgnores: [] }));
+          assert.equal(c5Cli("--cache-dir", c6Cache).stdout, c5One.stdout, "a malformed cache entry must be ignored");
+          // Security: a cache directory or bucket that is a symlink is never written through.
+          const c6Outside = mkdtempSync(join(tmpdir(), "dsaf-cache-outside-"));
+          try {
+            mkdirSync(join(c5Dir, ".dsaf"));
+            let c6Linked = true;
+            try {
+              symlinkSync(c6Outside, join(c5Dir, ".dsaf", "cache"), "dir");
+            } catch {
+              c6Linked = false; // no symlink permission (Windows without developer mode)
+            }
+            if (c6Linked) {
+              assert.equal(c5Cli("--cache-dir", join(c5Dir, ".dsaf", "cache")).status, 2, "a symlinked cache directory inside the target must be refused");
+              assert.deepEqual(readdirSync(c6Outside), [], "nothing may be written through a symlinked cache directory");
+              rmSync(c6Cache, { recursive: true, force: true });
+              mkdirSync(c6Cache);
+              for (let b = 0; b < 256; b++) symlinkSync(c6Outside, join(c6Cache, b.toString(16).padStart(2, "0")), "dir");
+              assert.equal(c5Cli("--cache-dir", c6Cache).stdout, c5One.stdout);
+              assert.deepEqual(readdirSync(c6Outside), [], "nothing may be written through a symlinked cache bucket");
+            }
+          } finally {
+            rmSync(join(c5Dir, ".dsaf"), { recursive: true, force: true });
+            rmSync(c6Outside, { recursive: true, force: true });
+          }
+          // Security: file names with control characters are printed escaped in text mode.
+          const c6Ctl = mkdtempSync(join(tmpdir(), "dsaf-hook-ctl-"));
+          try {
+            let c6CtlMade = true;
+            try {
+              writeFileSync(join(c6Ctl, `x\n::warning file=README.md::T\n${String.fromCharCode(27)}[2Jy.css`), ".a { transition: all 200ms; }\n");
+              writeFileSync(join(c6Ctl, "p\n::notice::N\nq.css"), ".b { color: red; }\n".repeat(20));
+            } catch {
+              c6CtlMade = false; // file system refuses control characters in names (Windows)
+            }
+            if (c6CtlMade) {
+              const c6CtlRun = spawnSync(process.execPath, [c5Self, "check", c6Ctl, "--tier", "all", "--profile", "strict", "--max-file-size", "100"], { encoding: "utf8" });
+              assert.match(c6CtlRun.stdout, /::warning file=README\.md::T/, `control-character fixture must be reported: ${c6CtlRun.stdout}${c6CtlRun.stderr}`);
+              assert.match(c6CtlRun.stdout, /\[NOT ANALYSED\] p\\x0a::notice::N/);
+              assert.doesNotMatch(c6CtlRun.stdout, /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m, "hook check text output must escape control characters");
+            }
+          } finally {
+            rmSync(c6Ctl, { recursive: true, force: true });
+          }
           rmSync(c6Cache, { recursive: true, force: true });
           c5Cli("--cache-dir", c6Cache);
           assert.equal(c5Cli("--cache-dir", c6Cache, "--jobs", "3").stdout, c5One.stdout, "C6: a cache-hit run equals the cold run byte for byte");
@@ -28366,7 +28419,12 @@ function scanOneTargetFile(f, ctx, state) {
       }
       const key = sha256Hex(`${dirKey}\0${f.rel}\0${sha256Hex(bytes)}`);
       cacheFile = join(ctx.cacheDir, key.slice(0, 2), key);
-      if (existsSync(cacheFile)) return { r: JSON.parse(readFileSync(cacheFile, "utf8")) };
+      if (isSymlink(dirname(cacheFile)) || isSymlink(cacheFile)) {
+        cacheFile = null; // a linked entry or bucket is never read or written through
+      } else if (existsSync(cacheFile)) {
+        const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
+        if (isCacheEntry(cached)) return { r: cached };
+      }
       readText = () => bytes.toString("utf8");
     } catch {
       cacheFile = null; // unreadable source or damaged entry: scan normally, which reports the real error
@@ -28414,6 +28472,68 @@ function scanOneTargetFile(f, ctx, state) {
 }
 
 const sha256Hex = (data) => createHash("sha256").update(data).digest("hex");
+
+const isSymlink = (p) => {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+/** A cache entry is used only when it has the shape this tool writes; anything else is rescanned. */
+function isCacheEntry(e) {
+  const isObj = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
+  const isFinding = (x) => isObj(x) && [x.file, x.ruleId, x.tier, x.message].every((v) => typeof v === "string") && Number.isFinite(x.line);
+  return (
+    isObj(e) &&
+    Array.isArray(e.active) &&
+    e.active.every(isFinding) &&
+    Array.isArray(e.waived) &&
+    e.waived.every(isFinding) &&
+    Array.isArray(e.unusedIgnores) &&
+    e.unusedIgnores.every(isObj) &&
+    (e.unknownValues === undefined || (isObj(e.unknownValues) && Object.values(e.unknownValues).every(Number.isFinite)))
+  );
+}
+
+/**
+ * The secret that keys cache entry names. Everything else in a cache key is public (tool build, flags, file bytes), so
+ * without it anyone could compute the names and ship forged "no findings" entries with the checkout being audited.
+ * DSAF_CACHE_KEY (set it from a CI secret to share a cache between jobs), else a per-user file that is created once.
+ * Never stored in the cache directory or the target. No secret available: null, and the cache is not used.
+ */
+function cacheSecret() {
+  if (process.env.DSAF_CACHE_KEY) return process.env.DSAF_CACHE_KEY;
+  if (!homedir()) return null;
+  const file = join(homedir(), ".dsaf", "cache-key");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const got = readFileSync(file, "utf8").trim();
+      if (got.length >= 32) return got;
+    } catch {}
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" });
+    } catch {
+      // lost a race with another process (read again) or the home directory is not writable (no cache)
+    }
+  }
+  return null;
+}
+
+/** A cache directory inside the working directory or the target must not be reached through a symlink: a committed link would send cache writes elsewhere. */
+function assertCacheDirNotLinked(cacheDir, roots) {
+  for (const root of roots) {
+    const rel = relative(root, cacheDir);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    let cur = root;
+    for (const seg of rel.split(sep)) {
+      cur = join(cur, seg);
+      if (isSymlink(cur)) throw new Error(`Refusing cache directory reached through a symlink: ${cur}`);
+    }
+  }
+}
 
 /** C6: identity of this tool build for cache keys — version plus size and mtime of every script (alpha builds share a version). */
 function toolBuildStamp() {
@@ -28505,10 +28625,13 @@ export function startCheckTarget(target, options = {}) {
   const ctx = { tier, reportUnusedIgnores, externalCssBlocks, rtl: Boolean(options.rtl), dsCss: options.dsCss, dsBaseDirs, maxFileBytes, fileTimeoutMs };
   if (options.endWorkerForTest) ctx.endWorkerForTest = true;
   if (options.cacheDir) {
-    ctx.cacheDir = resolve(options.cacheDir); // relative to the working directory, like every other path flag
-    ctx.cacheBase = sha256Hex(
+    const cacheDir = resolve(options.cacheDir); // relative to the working directory, like every other path flag
+    assertCacheDirNotLinked(cacheDir, [process.cwd(), startDir]);
+    const secret = cacheSecret();
+    if (secret) ctx.cacheDir = cacheDir;
+    ctx.cacheBase = createHmac("sha256", secret || "").update(
       JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, options.profile || "strict", options.ruleSet || null, cfg?.hash || null, externalCssBlocks])
-    );
+    ).digest("hex");
   }
   const jobs = Math.min(Number(options.jobs) || 1, files.length);
   // Workers read from disk themselves: the caller's readText cache is a function and stays in this thread.
@@ -28762,7 +28885,7 @@ function main() {
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${escCtl(err instanceof Error ? err.message : String(err))}`);
     process.exit(2);
   }
   const { filesScanned, files: coverage, counts, waived: allWaived, unusedIgnores: allUnused } = checkRes;
@@ -28785,7 +28908,7 @@ function main() {
   }
 
   if (checkRes.unknownValues.count > 0) {
-    console.error(`DSAF_HOOK_UNKNOWN: ${formatUnknownValues(checkRes.unknownValues)}`);
+    console.error(`DSAF_HOOK_UNKNOWN: ${escCtl(formatUnknownValues(checkRes.unknownValues))}`);
   }
   if (flags.github) {
     const ann = formatGithubAnnotations(outputFindings, { repoRoot });
@@ -28809,13 +28932,13 @@ function main() {
     console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${counts.floor} reflex=${counts.reflex} waived=${counts.waived} unusedIgnores=${counts.unusedIgnores}`);
     console.log(`DSAF_HOOK_WAIVERS: waived=${checkRes.waivers.waived} expired=${checkRes.waivers.expired} expiringWithin30Days=${checkRes.waivers.expiringSoon}`);
     for (const f of allActive.slice(0, 30)) {
-      console.log(`  [${f.tier.toUpperCase()}] ${f.file}:${f.line} ${f.ruleId} — ${f.message}`);
+      console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {
       console.log(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
-      for (const x of [...coverage.failed, ...coverage.skipped].slice(0, 10)) console.log(`  [NOT ANALYSED] ${x.path} — ${x.reason}`);
+      for (const x of [...coverage.failed, ...coverage.skipped].slice(0, 10)) console.log(`  [NOT ANALYSED] ${escCtl(x.path)} — ${escCtl(x.reason)}`);
     }
     console.log(passed ? "DSAF_HOOK_PASSED" : "DSAF_HOOK_FAILED");
   }

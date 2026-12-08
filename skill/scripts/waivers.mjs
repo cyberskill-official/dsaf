@@ -13,6 +13,11 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadWaivers, waiverToday } from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
+
+/** One text line of `waivers list`. Every value comes from the repository's waiver file, so control characters are made visible. */
+export const waiverLine = (e) =>
+  `${e.state.padEnd(8)} ${escCtl(e.rule)}  ${escCtl(e.files ? e.files.join(", ") : e.file)}  owner=${escCtl(e.owner)}  expires=${e.expires || "never"}${e.ticket ? `  ticket=${escCtl(e.ticket)}` : ""}`;
 
 export function listWaivers(target = ".", { days = 30, today = waiverToday(), expiringOnly = false } = {}) {
   const loaded = loadWaivers(target);
@@ -42,6 +47,10 @@ function runSelfTest() {
     assert.deepEqual(all.waivers.map((e) => e.state), ["active", "expired", "expiring", "active"]);
     assert.deepEqual(listWaivers(root, { today: "2026-06-15", expiringOnly: true }).counts, { total: 2, active: 0, expiring: 1, expired: 1 });
     assert.equal(listWaivers(root, { today: "2026-06-15", days: 365 }).counts.expiring, 2);
+    assert.equal(waiverLine(all.waivers[1]), "expired  dsaf/hardcoded-color  legacy/**  owner=design-systems  expires=2026-06-01", "clean values print unchanged");
+    const nl = String.fromCharCode(10);
+    const evil = waiverLine({ state: "active", rule: "axe/x" + nl + "::notice::R", files: ["a" + nl + "b"], owner: "o" + String.fromCharCode(27) + "[2J", ticket: "T" + nl + "::error::T" });
+    assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(evil) && evil.includes("axe/x\\x0a::notice::R"), "waiver strings cannot start a log line or carry a terminal sequence");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -66,13 +75,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (values.json) console.log(JSON.stringify(res, null, 2));
     else if (!res.file) console.log("No .dsaf/waivers.json found.");
     else {
-      for (const e of res.waivers) {
-        console.log(`${e.state.padEnd(8)} ${e.rule}  ${e.files ? e.files.join(", ") : e.file}  owner=${e.owner}  expires=${e.expires || "never"}${e.ticket ? `  ticket=${e.ticket}` : ""}`);
-      }
+      for (const e of res.waivers) console.log(waiverLine(e));
       console.log(`DSAF_WAIVERS: total=${res.counts.total} active=${res.counts.active} expiringWithin${res.days}Days=${res.counts.expiring} expired=${res.counts.expired}`);
     }
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 }

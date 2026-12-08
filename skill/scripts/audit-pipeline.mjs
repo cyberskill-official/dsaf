@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
+ * DSAF v2026.12.2 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
  * Chains `recon` (incl. Surface Mode), `tokens`, `adoption`, `design-md`, `personas` impact mapping,
  * optional PR diff `classify-visual-diff`, optional live/Storybook/CDP `runtime`,
  * optional 2/3/4-vertex `figma-diff`, optional `audit-diff` (scorecard + churn-proof `--finding-baseline`),
@@ -24,7 +24,8 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 import { applyConfigRules, ignoreMatcher, loadConfig } from "./config.mjs";
-import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, isDirectCliEntry } from "./ci-report.mjs";
+import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
@@ -36,7 +37,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-export const PIPELINE_VERSION = "2026.12.1";
+export const PIPELINE_VERSION = "2026.12.2";
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 
 export function resolveScopedDir(target, rawScope) {
@@ -293,7 +294,7 @@ function loadOrGeneratePersonas(target, recon) {
     try {
       parsed = JSON.parse(readFileSync(existingPath, "utf8"));
     } catch (err) {
-      throw new Error(`Invalid .dsaf/personas.json: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`Invalid .dsaf/personas.json: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.personas)) {
       throw new Error("Invalid .dsaf/personas.json: expected object with 'personas' array.");
@@ -546,9 +547,14 @@ export function runAuditPipeline(opts = {}) {
       }
     }
   }
-  if (outDir) assertWritableOutputDir(opts.outDir, "--out", { rootDir: target, allowEqualRoot: true });
-  if (absSarif) assertWritableOutputFile(opts.sarifPath, "--sarif", { rootDir: target });
-  if (absHtml) assertWritableOutputFile(opts.htmlPath, "--html", { rootDir: target });
+  // Outputs are confined against the audit target and against the repository that holds it: with a subdirectory target,
+  // a path elsewhere in the repository must not leave it through a committed symlink (reports -> /somewhere/else).
+  const outRepoRoot = findGitRoot(target);
+  const outGuardRoots = outRepoRoot && resolve(outRepoRoot) !== resolve(target) ? [target, outRepoRoot] : [target];
+  const guardOutput = (assertFn, path, label, extra = {}) => outGuardRoots.forEach((rootDir) => assertFn(path, label, { rootDir, ...extra }));
+  if (outDir) guardOutput(assertWritableOutputDir, opts.outDir, "--out", { allowEqualRoot: true });
+  if (absSarif) guardOutput(assertWritableOutputFile, opts.sarifPath, "--sarif");
+  if (absHtml) guardOutput(assertWritableOutputFile, opts.htmlPath, "--html");
   // D7: extra report files follow the --sarif output-path rules.
   const extraReports = [
     ["junit", "junitPath", "--junit"],
@@ -569,11 +575,11 @@ export function runAuditPipeline(opts = {}) {
       throw new Error(`Output path collision between ${r.label} and another output: ${r.abs}`);
     }
     takenReportPaths.push(canonReport);
-    assertWritableOutputFile(opts[r.key], r.label, { rootDir: target });
+    guardOutput(assertWritableOutputFile, opts[r.key], r.label);
   }
   if (outDir && existsSync(outDir)) {
     for (const reserved of OUT_RESERVED_FILES) {
-      assertWritableOutputFile(join(outDir, reserved), `--out/${reserved}`, { rootDir: target });
+      guardOutput(assertWritableOutputFile, join(outDir, reserved), `--out/${reserved}`);
     }
   }
   const rawScopeVal = typeof opts.scope === "string" ? opts.scope.trim() : "";
@@ -1770,7 +1776,7 @@ export function renderCheckSummary(summary) {
       `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${cov.excludedCount} excluded by default patterns` +
         (cov.analysed === 0 ? " — NO UI FILES WERE ANALYSED; this is not a pass on your code" : "")
     );
-    for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`.replace(/[\x00-\x1f\x7f]/g, "?")); // a file name with a newline must not start a new log line (GitHub workflow commands)
+    for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
@@ -1787,7 +1793,9 @@ export function renderCheckSummary(summary) {
   } else {
     lines.push("Next: run `npx @cyberskill/dsaf audit . --html audit-report.html` for a shareable report.");
   }
-  return lines.join("\n") + "\n";
+  // Every line is one log line: a file name, rule id or persona id from the repository must not start a line of its own
+  // (GitHub workflow commands) or carry a terminal sequence.
+  return lines.map(escCtl).join("\n") + "\n";
 }
 
 export function renderAuditMarkdown(summary) {
@@ -1965,6 +1973,46 @@ function runSelfTest() {
     const trFinding = floorSummary.ciFindings.find((f) => f.ruleId === "dsaf/no-transition-all");
     assert.ok(trFinding && trFinding.personaIds.length >= 1, "Must map finding to impacted personas");
     assert.match(renderCheckSummary(floorSummary), /Floor blockers: 1/);
+    {
+      // Repository strings in the check summary and in fatal errors are escaped; clean output is unchanged.
+      const nl = String.fromCharCode(10);
+      const esc = String.fromCharCode(27);
+      const ctlRe = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
+      const evilName = "src/a" + nl + "::warning title=X::INJ" + nl + "b" + esc + "]0;T" + String.fromCharCode(7) + ".css";
+      const evilCheck = renderCheckSummary({
+        ...floorSummary,
+        ciFindings: [{ ...floorSummary.ciFindings[0], file: evilName, personaIds: ["p" + nl + "::error::P"] }],
+        files: { analysed: 1, skippedCount: 0, failedCount: 1, excludedCount: 0, failed: [{ path: evilName, reason: "r" + esc + "[2J" }], skipped: [] },
+      });
+      assert.ok(!ctlRe.test(evilCheck) && !/^::/m.test(evilCheck), `check summary escapes repository strings: ${JSON.stringify(evilCheck)}`);
+      assert.match(evilCheck, /at src\/a\\x0a::warning title=X::INJ\\x0ab\\x1b\]0;T\\x07\.css:/);
+      assert.match(evilCheck, /not analysed: src\/a\\x0a::warning/);
+      const escApp = join(scratch, "esc-fatal-app");
+      mkdirSync(join(escApp, "src"), { recursive: true });
+      mkdirSync(join(escApp, ".dsaf"), { recursive: true });
+      writeFileSync(join(escApp, "src/a.css"), ".a { color: red; }\n");
+      writeFileSync(join(escApp, ".dsaf/personas.json"), "x" + nl + "::error::PERSONAS" + esc + "[2J");
+      const escRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), escApp, "--out", join(scratch, "esc-fatal-out")], { encoding: "utf8" });
+      assert.equal(escRun.status, 2);
+      assert.ok(/ERROR: Invalid \.dsaf\/personas\.json/.test(escRun.stderr) && !ctlRe.test(escRun.stderr) && !/^::error::/m.test(escRun.stderr), `fatal error text is escaped: ${JSON.stringify(escRun.stderr)}`);
+
+      // An output path inside the repository does not leave it through a committed directory symlink when the target is a subdirectory.
+      const symRepo = join(scratch, "sym-out-repo");
+      const symOutside = join(scratch, "sym-out-outside");
+      mkdirSync(join(symRepo, ".git"), { recursive: true });
+      mkdirSync(join(symRepo, "packages/web/src"), { recursive: true });
+      mkdirSync(symOutside, { recursive: true });
+      writeFileSync(join(symRepo, "packages/web/src/a.css"), ".a { color: red; }\n");
+      writeFileSync(join(symOutside, "KEEP"), "keep");
+      symlinkSync(symOutside, join(symRepo, "reports"), "dir");
+      const symTarget = join(symRepo, "packages/web");
+      assert.throws(() => runAuditPipeline({ target: symTarget, outDir: join(symRepo, "reports/dsaf") }), /escapes repository root/);
+      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/x.sarif") }), /escapes repository root/);
+      assert.throws(() => runAuditPipeline({ target: symTarget, sarifPath: join(symRepo, "reports/KEEP") }), /escapes repository root/);
+      assert.deepEqual([readdirSync(symOutside), readFileSync(join(symOutside, "KEEP"), "utf8")], [["KEEP"], "keep"], "nothing was written through the symlink");
+      runAuditPipeline({ target: symTarget, outDir: join(symRepo, "out/dsaf"), sarifPath: join(symRepo, "out/x.sarif") });
+      assert.ok(existsSync(join(symRepo, "out/dsaf/audit-summary.json")) && existsSync(join(symRepo, "out/x.sarif")), "a plain repository directory outside the target is still a valid output place");
+    }
 
     // Round 2 regressions: --scope packages/web dedup + waived dedup + JSX off-grid waiver without unused-ignore leak + SARIF scoped URIs
     const scopedRepo = join(scratch, "scoped-repo");
@@ -2942,7 +2990,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmPipeDir, "DESIGN.md"),
         `---
-version: "2026.12.1"
+version: "2026.12.2"
 name: "Bad Spec"
 colors:
   canvas: "#ffffff"
@@ -2975,7 +3023,7 @@ colors:
       writeFileSync(
         dmExtSpec,
         `---
-version: "2026.12.1"
+version: "2026.12.2"
 name: "Good External Spec"
 colors:
   canvas: "#ffffff"
@@ -3567,7 +3615,7 @@ function main() {
     if (values.profile !== undefined) assertGateProfile(String(values.profile));
     parseRuleSet(values["rule-set"]);
   } catch (err) {
-    console.error(`Error: ${err.message}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -3674,7 +3722,7 @@ function main() {
       throw new Error(`--profile ${values.profile} conflicts with "profile": "${cliConfig.profile}", locked by ${cliConfig.path}`);
     }
   } catch (err) {
-    console.error(`Error: ${err.message}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
   const summary = runAuditPipeline({
@@ -3766,7 +3814,7 @@ if (isDirectCliEntry(import.meta.url)) {
   try {
     main();
   } catch (err) {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
+    console.error("ERROR:", safeErr(err));
     process.exit(err?.code === "DSAF_WORKER_LOST" ? 3 : 2); // a --jobs thread that ended (worker-pool.mjs): tool could not finish
   }
 }

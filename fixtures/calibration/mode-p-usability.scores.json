@@ -1,6 +1,6 @@
 {
   "schema": "dsaf-scores/2",
-  "engine_version": "2026.12.1",
+  "engine_version": "2026.12.2",
   "generated": "2026-11-27T06:15:14.518Z",
   "type": "usability",
   "profile": "consumer_mobile",

@@ -1,6 +1,6 @@
 # Configuration: `dsaf.config.json`
 
-DSAF `2026.12.1`. Checked against `skill/scripts/config.mjs`. The file is optional; without it the defaults in the table apply.
+DSAF `2026.12.2`. Checked against `skill/scripts/config.mjs`. The file is optional; without it the defaults in the table apply.
 
 ```json
 {
@@ -22,7 +22,7 @@ DSAF `2026.12.1`. Checked against `skill/scripts/config.mjs`. The file is option
 Print what DSAF resolved, with the files it came from and its hash:
 
 ```bash
-npx -y @cyberskill/dsaf@2026.12.1 config .
+npx -y @cyberskill/dsaf@2026.12.2 config .
 ```
 
 The output has `path`, `sources` (every file in the `extends` chain, parents first), `hash`, and the effective keys. It prints `null` when no config applies. An invalid config exits `2`.
@@ -45,7 +45,7 @@ Any other key is an error (exit `2`), not ignored.
 | `$schema` | string | none | Accepted and ignored, for editors. |
 | `extends` | string or array of strings | none | Parent config(s). See below. |
 | `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Which Floor findings block the gate. `strict` is every Floor rule plus axe best-practice rules. |
-| `ruleSet` | version string such as `"2026.12"` or `"2026.12.1"` | none | Rules introduced after that version are reported at Finish and never block. |
+| `ruleSet` | version string such as `"2026.12"` or `"2026.12.2"` | none | Rules introduced after that version are reported at Finish and never block. |
 | `rules` | object: rule id to `"off"`, `"warn"`, `"error"` | `{}` | `off` drops the finding, `warn` reports it at Reflex, `error` makes it Floor. Applied after the profile. |
 | `ignores` | array of globs | `[]` | Files that are not analysed. `*`, `**` and `?` are supported; a trailing `/` matches a directory. Paths are relative to the config file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Exit `1` when no file was analysed or some file was skipped. Same as `--fail-on-unanalysed`. |

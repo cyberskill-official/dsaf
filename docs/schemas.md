@@ -1,7 +1,7 @@
 # JSON Schemas for DSAF output
 
 The JSON documents listed below carry a `schema` field of the form `dsaf-<name>/<N>`. Each one has a JSON Schema
-(draft 2020-12) in the `schemas/` directory of the npm package and of the repository: 33 files in DSAF `2026.12.1`, 32 for
+(draft 2020-12) in the `schemas/` directory of the npm package and of the repository: 33 files in DSAF `2026.12.2`, 32 for
 outputs and one for an input file you write (`dsaf-runtime-actions/1`). The `$id` of a schema is
 `https://cyberskill-official.github.io/dsaf/schemas/<file>`; `docs/schemas/` in the repository is a byte copy of `schemas/` that the
 documentation site serves at that address. Documents without a schema file are under "Not covered".

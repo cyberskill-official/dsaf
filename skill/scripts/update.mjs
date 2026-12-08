@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
+ * DSAF v2026.12.2 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
  * Inspects and safely updates any repository using DSAF:
  * - Installed CLI vs npm `latest`
  * - Installed agent skills (Claude, Cursor, Codex, Antigravity, `.agents`)
@@ -24,9 +24,10 @@ import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { installMcpConfig, resolveMcpTargets } from "./mcp-server.mjs";
 import { assertPathWithinRoot, exitAfterStdoutFlush } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
 
-export const UPDATE_VERSION = "2026.12.1";
+export const UPDATE_VERSION = "2026.12.2";
 
 function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
@@ -872,7 +873,8 @@ function renderUpdateText(res) {
   }
   if (res.preserved.length > 0) lines.push(`Preserved: ${res.preserved.join(", ")}`);
   lines.push(`Outdated items detected: ${res.outdatedCount}`);
-  return lines.join("\n") + "\n";
+  // Versions, package specs and workflow file names come from the repository: no line may carry a control character.
+  return lines.map(escCtl).join("\n") + "\n";
 }
 
 async function runSelfTest() {
@@ -1422,6 +1424,34 @@ async function runSelfTest() {
     assert.match(r160After, /# commented out @cyberskill\/dsaf@0\.9\.1 check \./);
     assert.match(r160After, new RegExp(`npx @cyberskill/dsaf@${UPDATE_VERSION.replaceAll(".", "\\.")} check \\. # comment @cyberskill/dsaf@0\\.9\\.0`));
 
+    // Security: repo-controlled versions, MCP package specs, workflow file names and JSON parse errors are printed escaped.
+    {
+      const esc = String.fromCharCode(27);
+      const ctlRepo = join(scratch, "ctl-repo");
+      mkdirSync(join(ctlRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(ctlRepo, ".git"), { recursive: true });
+      mkdirSync(join(ctlRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(ctlRepo, ".dsaf/personas.json"), JSON.stringify({ version: `1.0.0${esc}[1A${esc}[2KHIDDEN`, personas: [] }), "utf8");
+      writeFileSync(join(ctlRepo, ".mcp.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: [`@cyberskill/dsaf${esc}[2KSPEC`] } } }), "utf8");
+      let ctlWfMade = true;
+      try {
+        writeFileSync(join(ctlRepo, ".github/workflows", `x${esc}[2KWF.yml`), "jobs:\n  a:\n    steps:\n      - run: npx @cyberskill/dsaf@1.0.0 audit\n", "utf8");
+      } catch {
+        ctlWfMade = false; // file system refuses control characters in names (Windows)
+      }
+      const ctlRun = spawnSync(process.execPath, [updateSelfPath, ctlRepo, "--scope", "project", "--check", "--offline"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(ctlRun.status, 0, ctlRun.stderr);
+      assert.match(ctlRun.stdout, /HIDDEN/);
+      assert.match(ctlRun.stdout, /SPEC/);
+      if (ctlWfMade) assert.match(ctlRun.stdout, /WF\.yml/);
+      assert.doesNotMatch(ctlRun.stdout, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/, "update text output must escape control characters");
+      writeFileSync(join(ctlRepo, ".dsaf/personas.json"), `x\n::error::T${esc}`, "utf8");
+      const ctlFatal = spawnSync(process.execPath, [updateSelfPath, ctlRepo, "--scope", "project", "--check", "--offline"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(ctlFatal.status, 2);
+      assert.match(ctlFatal.stderr, /is invalid JSON/);
+      assert.doesNotMatch(ctlFatal.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f]/, "update fatal printer must print one line without control characters");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {
@@ -1502,7 +1532,7 @@ if (isEntry) {
       exitAfterStdoutFlush(0);
     }
   } catch (err) {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
+    console.error("ERROR:", safeErr(err));
     process.exit(2);
   }
 }

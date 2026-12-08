@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Project and organisation policy file (D4).
- * DSAF v2026.12.1 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
+ * DSAF v2026.12.2 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
  *
  * {
  *   "extends": "../org-policy/dsaf.config.json" | "@org/dsaf-policy" | [ ... ],
@@ -23,15 +23,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const CONFIG_VERSION = "2026.12.1";
+export const CONFIG_VERSION = "2026.12.2";
 export const CONFIG_FILE = "dsaf.config.json";
 const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
 const fail = (file, msg) => {
-  throw new Error(`${file}: ${msg}`);
+  throw new Error(escCtl(`${file}: ${msg}`)); // keys, rule ids, extends specs and JSON.parse snippets come from the file: no control character reaches a log
 };
 
 /** Nearest config from startDir up to (and including) the repository root; never above it. */
@@ -96,6 +97,30 @@ function resolveExtends(spec, fromFile) {
 
 const RANK = { off: 0, warn: 1, error: 2 };
 
+/** A locked name may only be kept or strengthened: `cand` (the values a config brings) is checked against `base` (what was merged before it, with its locks). */
+function assertLocks(cand, base, file) {
+  for (const name of base.locked) {
+    const by = base.lockedBy[name];
+    if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
+    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
+      if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
+    }
+    if (cand.rules && cand.rules[name] !== undefined && RANK[cand.rules[name]] < RANK[base.rules[name] ?? "error"]) {
+      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${cand.rules[name]}"`);
+    }
+  }
+}
+
+/** What config `a` would change in `b` when both are parents of one file: the values `b` does not set itself, and ignores `b` does not have (ignores add up). */
+function siblingView(a, b) {
+  const extra = a.ignores.filter((g) => !b.ignores.includes(g));
+  return {
+    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
+    rules: a.rules,
+    ignores: extra.length > 0 ? extra : undefined,
+  };
+}
+
 function loadChain(file, seen = []) {
   if (seen.includes(file)) fail(file, `"extends" cycle: ${[...seen, file].join(" -> ")}`);
   if (seen.length > 8) fail(file, `"extends" chain is deeper than 8`);
@@ -106,6 +131,13 @@ function loadChain(file, seen = []) {
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
     const parent = loadChain(resolveExtends(spec, file), [...seen, file]);
+    // Locks hold between sibling parents too: a later parent may not lower what an earlier one locked, and a value an
+    // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
+    assertLocks(siblingView(parent, merged), merged, file);
+    const survives = siblingView(merged, parent);
+    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"]) if (parent[k] !== undefined) delete survives[k];
+    survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => parent.rules[id] === undefined));
+    assertLocks(survives, parent, file);
     merged = {
       ...merged,
       ...parent,
@@ -117,16 +149,7 @@ function loadChain(file, seen = []) {
     };
   }
   // A locked name may only be kept or strengthened by a config that extends the one that locked it.
-  for (const name of merged.locked) {
-    const by = merged.lockedBy[name];
-    if (PROFILES.includes(own.profile) && name === "profile" && own.profile !== merged.profile) fail(file, `"profile" is locked by ${by}`);
-    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
-      if (name === k && own[k] !== undefined && JSON.stringify(own[k]) !== JSON.stringify(merged[k])) fail(file, `"${k}" is locked by ${by}`);
-    }
-    if (own.rules && own.rules[name] !== undefined && RANK[own.rules[name]] < RANK[merged.rules[name] ?? "error"]) {
-      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${own.rules[name]}"`);
-    }
-  }
+  assertLocks(own, merged, file);
   const out = {
     ...merged,
     ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
@@ -229,6 +252,24 @@ function runSelfTest() {
     w("org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
     w("repo/dsaf.config.json", { extends: "../org", allowFloorWaivers: true });
     assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" is locked/);
+    // A second parent may not weaken what the first one locked, in either order; a harmless second parent is fine.
+    w("org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, locked: ["profile", "dsaf/a11y-image-alt", "allowFloorWaivers"], allowFloorWaivers: false });
+    for (const [weak, re] of [[{ profile: "design-system" }, /"profile" is locked by .*org/], [{ rules: { "dsaf/a11y-image-alt": "off" } }, /rule "dsaf\/a11y-image-alt" is locked by .*org/], [{ allowFloorWaivers: true }, /"allowFloorWaivers" is locked by .*org/]]) {
+      w("repo/weak.json", weak);
+      w("repo/dsaf.config.json", { extends: ["../org", "./weak.json"] });
+      assert.throws(() => loadConfig(join(root, "repo")), re, "a later sibling parent cannot weaken a lock");
+    }
+    w("org/dsaf.config.json", { locked: ["allowFloorWaivers", "dsaf/a11y-image-alt"] });
+    w("repo/weak.json", { allowFloorWaivers: true });
+    w("repo/dsaf.config.json", { extends: ["./weak.json", "../org"] });
+    assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" is locked by .*org/, "an earlier sibling's value does not survive a lock that leaves the name unset");
+    w("org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "warn" }, ignores: ["vendor/**"], locked: ["profile", "dsaf/a11y-image-alt", "ignores"] });
+    w("repo/weak.json", { extends: "../org", rules: { "dsaf/a11y-image-alt": "error", "dsaf/hardcoded-color": "off" } });
+    w("repo/dsaf.config.json", { extends: ["../org", "./weak.json"] });
+    assert.deepEqual([loadConfig(join(root, "repo")).profile, loadConfig(join(root, "repo")).rules["dsaf/a11y-image-alt"]], ["strict", "error"], "a second parent that keeps or raises locked names loads");
+    w("repo/dsaf.config.json", { ["bad" + String.fromCharCode(10) + "::error::x" + String.fromCharCode(27)]: 1 });
+    assert.throws(() => loadConfig(join(root, "repo")), (err) => !/[\u0000-\u001f\u007f-\u009f]/.test(err.message) && err.message.includes("bad\\x0a::error::x\\x1b"), "config error text carries no control character");
+    w("org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
     w("repo/dsaf.config.json", "{ not json");
     assert.throws(() => loadConfig(join(root, "repo")), /cannot be read as JSON/);
     w("repo/dsaf.config.json", { extends: "./dsaf.config.json" });
@@ -266,7 +307,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const cfg = loadConfig(process.argv[2] || ".");
     console.log(JSON.stringify(cfg, null, 2));
   } catch (err) {
-    console.error(`ERROR: ${err.message}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 }

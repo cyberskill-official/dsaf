@@ -1,6 +1,6 @@
 # CI recipes
 
-DSAF `2026.12.1`. Each recipe pins the version, uploads the reports the platform can show, and fails the job on the [exit codes](exit-codes.md) `1`, `2` and `3`.
+DSAF `2026.12.2`. Each recipe pins the version, uploads the reports the platform can show, and fails the job on the [exit codes](exit-codes.md) `1`, `2` and `3`.
 
 Flags used below (all on `dsaf check` and `dsaf audit`):
 
@@ -13,7 +13,7 @@ Flags used below (all on `dsaf check` and `dsaf audit`):
 | `--wcag-summary <file.json\|file.md>` | Findings per WCAG success criterion, with the criteria DSAF does not test |
 | `--fail-on floor\|reflex\|finish\|none` | The lowest tier that fails the job (default `floor`) |
 
-The static check needs Node 20 or later and nothing else. The update lookup is off when `CI=true`; the recipes for platforms that do not set it use `DSAF_OFFLINE=1` (see [network and privacy](network-and-privacy.md)). To install from an internal registry instead of `npx`, add `@cyberskill/dsaf` as a dev dependency and replace `npx -y @cyberskill/dsaf@2026.12.1` with `npx dsaf`.
+The static check needs Node 20 or later and nothing else. The update lookup is off when `CI=true`; the recipes for platforms that do not set it use `DSAF_OFFLINE=1` (see [network and privacy](network-and-privacy.md)). To install from an internal registry instead of `npx`, add `@cyberskill/dsaf` as a dev dependency and replace `npx -y @cyberskill/dsaf@2026.12.2` with `npx dsaf`.
 
 ## GitHub Actions
 
@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.1
+      - uses: cyberskill-official/dsaf@v2026.12.2
         with:
           target: .
           profile: wcag22-aa
@@ -62,7 +62,7 @@ jobs:
         with:
           node-version: 22
       - name: DSAF check
-        run: npx -y @cyberskill/dsaf@2026.12.1 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
+        run: npx -y @cyberskill/dsaf@2026.12.2 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -86,7 +86,7 @@ The `run` step fails on any non-zero exit code; `if: always()` keeps the uploads
 dsaf:
   image: node:22
   script:
-    - npx -y @cyberskill/dsaf@2026.12.1 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
+    - npx -y @cyberskill/dsaf@2026.12.2 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
   artifacts:
     when: always
     reports:
@@ -117,7 +117,7 @@ steps:
   - task: UseNode@1
     inputs:
       version: "22.x"
-  - script: npx -y @cyberskill/dsaf@2026.12.1 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
+  - script: npx -y @cyberskill/dsaf@2026.12.2 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
     displayName: DSAF check
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -152,7 +152,7 @@ pipeline {
         script {
           def code = sh(
             returnStatus: true,
-            script: 'npx -y @cyberskill/dsaf@2026.12.1 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
+            script: 'npx -y @cyberskill/dsaf@2026.12.2 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
           )
           if (code == 1) {
             error('DSAF: gate failed, see the test report')
@@ -188,7 +188,7 @@ pipeline {
 | Fail on stale `dsaf-ignore` comments | `--fail-on-unused-ignores` |
 | See waivers that have expired or expire soon | `dsaf waivers list --expiring --days 30` (add `--json` for `dsaf-waivers-list/1`). It always exits `0` on a readable file: it reports, it does not gate. |
 | Use more cores on a large repository | `--jobs auto` (cores minus one) or `--jobs <n>`. The findings are the same as without it. |
-| Reuse results of unchanged files between runs | `--cache`, and keep `.dsaf/cache` between jobs with your CI's cache step (`--cache-dir <dir>` puts it elsewhere). Do not commit the directory. |
+| Reuse results of unchanged files between runs | `--cache`, and keep `.dsaf/cache` between jobs with your CI's cache step (`--cache-dir <dir>` puts it elsewhere). Set `DSAF_CACHE_KEY` from a CI secret so jobs on fresh runners can read each other's entries; without it each runner starts cold. Do not commit the directory. |
 | Check only the files a pull request changed | `dsaf hook check . --changed origin/main` (static rules only; needs the base ref in the clone, so fetch with enough depth). On `dsaf check` / `dsaf audit`, `--changed <baseRef>` still analyses every file; it only classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`) in the result. |
 | Fail when files were skipped or nothing was analysed | `--fail-on-unanalysed` |
 | Fail on warnings too | `--fail-on reflex` |

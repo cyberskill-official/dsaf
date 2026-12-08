@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
+ * DSAF v2026.12.2 — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
  * Deterministically patches verified Floor defects (`dsaf/no-transition-all`,
  * `dsaf/no-100vw`, `dsaf/no-outline-none-naked`, `dsaf/no-autoplay-unmuted`)
  * while respecting `.dsaf/rules.json` protectedFiles and dry-run previews.
@@ -15,6 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve, relative } from 
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
@@ -82,7 +83,7 @@ import {
   stripQuotedAttrValues,
 } from "./dsaf-hook.mjs";
 
-export const FIX_VERSION = "2026.12.1";
+export const FIX_VERSION = "2026.12.2";
 
 const ALLOWED_FIXED_RULES = new Set([
   "dsaf/no-transition-all",
@@ -6823,6 +6824,35 @@ function runSelfTest() {
       assert.equal(readFileSync(scopedHtml, "utf8"), '<html lang="en"><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
     }
 
+    // Security: repo file names and a malformed .dsaf/rules.json never reach the terminal with raw control characters.
+    {
+      const ctlRe = /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m;
+      const ctlRepo = join(scratch, "ctl-out");
+      const ctlName = `x\n::error::T${String.fromCharCode(27)}[31m`;
+      let ctlMade = true;
+      try {
+        mkdirSync(join(ctlRepo, ctlName), { recursive: true });
+      } catch {
+        ctlMade = false; // file system refuses control characters in names (Windows)
+      }
+      if (ctlMade) {
+        writeFileSync(join(ctlRepo, ctlName, "b.css"), "button:focus { outline: none; }\n", "utf8");
+        const ctlDry = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ctlRepo], { encoding: "utf8" });
+        assert.match(ctlDry.stdout, /::error::T/, `control-character fixture must be planned: ${ctlDry.stdout}${ctlDry.stderr}`);
+        assert.doesNotMatch(ctlDry.stdout, ctlRe, "dry-run text must escape control characters in file names");
+      }
+      const ctlRules = join(scratch, "ctl-rules");
+      mkdirSync(join(ctlRules, ".dsaf"), { recursive: true });
+      mkdirSync(join(ctlRules, ".git"));
+      writeFileSync(join(ctlRules, "a.css"), "a { color: red; }\n", "utf8");
+      writeFileSync(join(ctlRules, ".dsaf", "rules.json"), `\n::add-mask::X${String.fromCharCode(27)}`, "utf8");
+      const ctlFatal = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ctlRules], { encoding: "utf8" });
+      assert.equal(ctlFatal.status, 1);
+      assert.match(ctlFatal.stderr, /Invalid JSON in /);
+      assert.doesNotMatch(ctlFatal.stderr.trimEnd(), ctlRe, "fatal printer must escape control characters");
+      assert.equal(ctlFatal.stderr.trimEnd().split("\n").length, 1, "fatal error must stay on one line");
+    }
+
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;
   } finally {
@@ -6940,15 +6970,15 @@ if (isDirectCliEntry(import.meta.url)) {
     } else if (out.dryRun) {
       console.log(`DSAF_FIX v${FIX_VERSION} (DRY-RUN): beforeFloor=${out.beforeFloor} plannedFiles=${out.filesPlanned} plannedPatches=${out.patchesPlanned} protectedSkipped=${out.protectedSkipped.length}`);
       for (const f of out.files) {
-        console.log(`  ${f.rel} (${f.patchCount} patch(es))`);
-        for (const p of f.patches) console.log(`    - L${p.line} [${p.ruleId}] ${p.summary}`);
+        console.log(`  ${escCtl(f.rel)} (${f.patchCount} patch(es))`);
+        for (const p of f.patches) console.log(`    - L${p.line} [${p.ruleId}] ${escCtl(p.summary)}`);
       }
     } else {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
     }
     exitAfterStdoutFlush(out.dryRun || out.afterFloor === 0 ? 0 : 1);
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(1);
   }
 }

@@ -1,4 +1,4 @@
-# Unified Deterministic Scoring Model & No-Silent-Regression Policy (`v2026.12.1`)
+# Unified Deterministic Scoring Model & No-Silent-Regression Policy (`v2026.12.2`)
 
 Load this reference during criterion scoring and baseline comparison in every mode (`Mode S`, `Mode C`, `Mode P`). Pair with `./scripts/compute-scorecard.mjs` and `./scripts/audit-diff.mjs` to guarantee zero arithmetic drift, strict evidence linkage, and mechanical regression blocking.
 
@@ -15,7 +15,7 @@ Every criterion across all three rubrics uses the same verifiable discrete scale
 | **0** | **Fail** | One or more verified **Blocker** or **systemic Major** findings (or complete absence of evidence across audited scope). **MUST cite linked Finding IDs.** |
 | **N/A** | **Not Applicable / Untested** | Does not apply to product topology OR blocked by confirmed Data Tier (e.g. post-submit flows at `T0`). Excluded from that pillar's denominator; **MUST supply FR5 ownership metadata (`na_justifications[cid]: { reason, owner, verifiedBy, coversRemainderOnly? }`)**. |
 
-### FR5 Mandatory `N/A` Ownership Contract (`v2026.12.1`)
+### FR5 Mandatory `N/A` Ownership Contract (`v2026.12.2`)
 Because `N/A` criteria are removed from a pillar's denominator and redistribute weight across remaining scored criteria, silent or bare `"N/A"` entries can inflate scores. Every `"N/A"` score is governed by **FR5**:
 - **`na_justifications` (`{ [cid]: { reason, owner, verifiedBy, coversRemainderOnly?, evidence? } }`):**
   - `reason`: Concrete, project-specific non-boilerplate justification (`>= 12` chars; rejects `"ok"`, `"n/a"`, `"not applicable"`, `"out of scope"`, `"todo"`, etc.).
@@ -169,14 +169,14 @@ Regressions between two runs (`baseline-scores.json` -> `current-scores.json` of
 
 Run `node ./scripts/audit-diff.mjs --baseline <old.json> --current <new.json>` (add `--allow-regressions` ONLY after recording signed override rows).
 
-### Churn-Proof Finding Baselines, SHA-256 Receipts, Visual-Impact PR Classification & Agent-Native Telemetry (`v2026.12.1`)
+### Churn-Proof Finding Baselines, SHA-256 Receipts, Visual-Impact PR Classification & Agent-Native Telemetry (`v2026.12.2`)
 - **Churn-Proof Finding Baselines (`dsaf baseline write` / `--finding-baseline` / `--scope new` / `--fail-on-new`):** To prevent line-number churn from invalidating legacy debt baselines when blank lines or unrelated functions move, `audit-diff.mjs` derives line-number-free stable keys:
   - Static/token findings: `relPath::ruleId::normalizedValue` (normalizing POSIX path, rule ID, and whitespace-normalized snippet/value/prop).
   - Runtime/Storybook/a11y findings (when `storyId`, `route`, or `url` is present): `componentOrRoute::storyId::ruleId`.
   - Write a canonical `dsaf-finding-baseline/2` snapshot via `dsaf baseline write` (or `node ./scripts/audit-diff.mjs --write-baseline <path> --findings <audit-summary.json>`), then filter PR runs via `--finding-baseline <path> --scope new --fail-on-new` (`dsaf-baseline-diff/1`). Exits `1` whenever genuinely new unbaselined findings (`dsaf/new-drift-finding`) appear while automatically reporting **`resolvedBaselineEntries`** so obsolete baseline rows can be pruned cleanly.
 - **Cryptographic SHA-256 Receipts (`doctor.mjs`, `audit-diff.mjs`, `.dsaf/waivers.json`, `scores.json`):** `waivers` and FR5 `na_justifications` entries may attach `evidence: { "<relPath>": "sha256:<64-hex>" }`. `computeFileReceipt` / `verifyReceiptMap` enforce strict `realpathSync` repo containment (rejecting absolute paths, `..` traversal, and external symlinks) and `doctor.mjs` flags `changed`, `missing`, or `malformed` receipts as **`receipt_drift`** (`ACTION`, rule `dsaf/waiver-receipt-drift`). Run `dsaf doctor --refresh-receipts` to compute refreshed receipt maps read-only before re-attesting intentional source edits.
 - **Static Visual-Impact Diff Classifier (`dsaf classify-diff` / `dsaf check --changed <baseRef>`):** Evaluates unified `git diff` hunks across UI/style surfaces using 4 weighted signals — CSS property lines in style context (**×3**), design token refs `var(--...)` / `*Vars.*` / `{colors.*}` (**×2**), style-surface files (`*.css`, `*.scss`, `*.stylex.*`, `tokens/**`, `DESIGN.md`) (**×3 per file**), and JSX/HTML/Vue/Svelte structural tags or Tailwind `className`/`class` edits (**×1**, capped at 10) — while ignoring non-UI files (`.github/`, `scripts/`, `*.test.*`, `*.spec.*`). Routes PRs cleanly into `"logic-only"` (skip heavy browser runtime), `"appearance-only"` (tokens + contrast + visual diff), or `"interaction-affecting"` (when `pointer-events`, `cursor`, `overflow`, `position`, `z-index`, `display`, `touch-action`, `visibility`, `inset`, `top`/`left`/`right`/`bottom`, `tabindex`, `disabled`, or `aria-hidden` change — run full runtime + keyboard + disabled hover/cursor + modal/hit-target probes).
-- **Agent-Native Manifests, Concern-Routed Rules, Lossless Dense Output & Cost Budgets (`v2026.12.1`):**
+- **Agent-Native Manifests, Concern-Routed Rules, Lossless Dense Output & Cost Budgets (`v2026.12.2`):**
   - **Single-Source CLI/MCP Manifest (`command-manifest.mjs`, `dsaf manifest --json`):** Exposes canonical `CLI_COMMANDS` and all 13 `MCP_TOOL_DEFINITIONS` from a zero-heavy-import metadata module enforced against `scripts/command-costs.json` startup/import budgets in `scripts/verify-repo.mjs`, alongside lazy-load async MCP execution (`mcp-server.mjs`: original 8 + `dsaf_design_md`, `dsaf_adoption`, `dsaf_ds_manifest`, `dsaf_rules_for`, `dsaf_classify_diff`).
   - **DS Machine Contract & Concern-Routed Rules (`ds-manifest.mjs`, `dsaf ds-manifest`, `dsaf rules --for <paths> | --diff <baseRef>`):** Emits non-scoring `dsaf-ds-manifest/1` repository state and concern-filtered `dsaf-rules-for/1` rule/token/`DESIGN.md` subsets scoped strictly to the touched file domains.
   - **Lossless `--format dense` Compression (`formatDenseOutput` in `ci-report.mjs`):** Cuts output size `>= 50%` vs formatted JSON across `audit-pipeline.mjs`, `audit-tokens.mjs`, `dsaf-hook.mjs`, `ds-manifest.mjs`, and MCP (`format: "dense"`) while preserving 100% of `ruleId`, `tier`, `file:line`, `measured/expected`, `fix`/`help`, `personaIds`, and verdict counts.

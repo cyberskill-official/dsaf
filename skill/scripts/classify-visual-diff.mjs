@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.1 — Static Visual-Impact Diff Classifier (`classify-visual-diff`).
+ * DSAF v2026.12.2 — Static Visual-Impact Diff Classifier (`classify-visual-diff`).
  * Pure zero-dependency unified `git diff` parser across CSS/SCSS/SASS/LESS,
  * Tailwind, CSS-in-JS, StyleX, JSX/TSX, Vue, Svelte, HTML, DESIGN.md & DTCG tokens.
  * Classifies PR/branch diffs into `"logic-only"`, `"appearance-only"`, or
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, escMdCell, escMdInline, isDirectCliEntry } from "./ci-report.mjs";
 
-export const CLASSIFIER_VERSION = "2026.12.1";
+export const CLASSIFIER_VERSION = "2026.12.2";
 
 export const INTERACTION_AFFECTING_PROPERTIES = new Set([
   "pointer-events",

@@ -57,17 +57,17 @@ The workflow does not create a GitHub Release, does not wait for a soak period, 
 
 ### 1. Pre-release on `next`
 
-1. Set the version (for example `2026.12.1`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
+1. Set the version (for example `2026.12.2`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
 3. Commit, then tag and push:
    ```bash
-   git tag v2026.12.1
-   git push origin v2026.12.1
+   git tag v2026.12.2
+   git push origin v2026.12.2
    ```
 4. The workflow publishes to `next`. `latest` and `v2026` do not move.
 5. Create the GitHub Release, marked as a pre-release:
    ```bash
-   gh release create v2026.12.1 --prerelease --title "v2026.12.1" --notes "See RELEASE_NOTES.md"
+   gh release create v2026.12.2 --prerelease --title "v2026.12.2" --notes "See RELEASE_NOTES.md"
    ```
 6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
 
@@ -124,7 +124,7 @@ Users whose generated configs pin an exact version are not affected by a bad rel
 ## Version numbers
 
 Versions are `YYYY.M.N`: year and month of the release, then a counter `N` that only goes up and never restarts
-(`2026.12.1`, `2026.12.2`, `2027.1.3`). The month has no leading zero, because npm rejects one. Change the version
+(`2026.12.2`, `2026.12.3`, `2027.1.4`). The month has no leading zero, because npm rejects one. Change the version
 with `node scripts/bump-version.mjs <version>`.
 
 - There are no `-alpha` / `-rc` suffixes. While `publishConfig.tag` in `package.json` is `next`, every publish goes
