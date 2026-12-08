@@ -56,9 +56,9 @@ start a browser and need Playwright installed by the caller.
 
 ## Stability
 
-From 0.19, semantic versioning applies to this surface: the six exports above, the option and result fields that
+This surface is stable: the six exports above, the option and result fields that
 `index.d.ts` names with a concrete type, and the `dsaf-audit/1` / `dsaf-ci-verdict/1` schema ids. A breaking change to
-any of them follows semver and is listed in the release notes.
+any of them is listed under "Behaviour change" in the release notes.
 
 Not covered:
 

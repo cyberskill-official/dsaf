@@ -92,7 +92,6 @@ The action also comments on the pull request (`comment-pr`, on by default). All 
 - [Rule reference](docs/rules-reference.md): every rule with its basis, success criteria, examples and how to configure or waive it
 - [Configuration](docs/configuration.md): `dsaf.config.json` keys, `extends`, `locked`, precedence with flags and environment
 - [Exit codes](docs/exit-codes.md) and [CI recipes](docs/ci-recipes.md): GitHub Actions, GitLab CI, Azure DevOps, Jenkins
-- [Upgrading 0.18 to 0.19](docs/upgrading-0.18-to-0.19.md)
 - [Network and privacy](docs/network-and-privacy.md): every network access, how to turn it off, what is written outside the repository
 - [Releasing](docs/releasing.md): pre-release train, tags, the floating `v2026` tag, rollback
 
@@ -115,7 +114,7 @@ The action also comments on the pull request (`comment-pr`, on by default). All 
 | **`Mode C` — Product on DS** | App consuming an internal/external DS package | Token compliance %, scale-aware drift (`exact`/`near`/`novel`), CSS census, `dsaf adoption` opportunity-weighted DS adoption % (vs raw `<button>/<input>/<select>/<textarea>/<dialog>/<table>`), `{...props}` & override/`deprecatedProps` census, hardcoded/arbitrary/spectral/dark-variant drift, `!important` overrides, live `--brand <DESIGN.md>` verification, multi-page route consistency (`--routes`), live `N-of-1` clusters, `--ds-css` focus check |
 | **`Mode P` — Product UI (No DS)** | Web/mobile app or prototype with custom CSS/Tailwind | Accessibility (`WCAG 2.2 AA` + DR2 suppression + `2.4.11`/`2.5.3`/`2.5.2` + `forced-colors` + `APCA-W3 Lc`), mobile `44x44` targets, header/table/badge clipping, raw HTML interactive element inventory, deterministic visual craft & advisory `0..100` AI-slop engine, Dual-Track drafts + contrast-verified `DESIGN.md` (`guardrails --design-md`) |
 
-### Exit codes and coverage (`0.19`)
+### Exit codes and coverage
 
 | Exit | Meaning |
 |---|---|
@@ -128,7 +127,7 @@ Every run reports `files: { discovered, analysed, excluded[], skipped[{path, rea
 
 Attribute values that only exist at runtime (`aria-label={props.label}`) are not judged: the run prints an `Unknown values:` line and `unknownValues: { count, byRule }` in `--json` ([details](docs/exit-codes.md)). Constants in the same file or behind a relative import are followed.
 
-### Scale, reports and policy flags (`0.19`)
+### Scale, reports and policy flags
 
 | Flag | Commands | What it does |
 |---|---|---|
@@ -152,7 +151,7 @@ Attribute values that only exist at runtime (`aria-label={props.label}`) are not
 
 Waivers with an owner and an expiry live in `.dsaf/waivers.json` ([format](docs/configuration.md#waivers)). `dsaf waivers list` prints every entry as `active`, `expiring` or `expired`; `--expiring` keeps the entries that have expired or expire within `--days <n>` (default 30). Every JSON output carries a `schema` field with a published JSON Schema in `schemas/` ([`docs/schemas.md`](docs/schemas.md)). To call DSAF from Node (`import { check } from "@cyberskill/dsaf"`), see [`docs/api.md`](docs/api.md). Writing a rule: [`docs/writing-a-rule.md`](docs/writing-a-rule.md).
 
-### Gate profiles (`0.19`)
+### Gate profiles
 
 `--profile` (or `DSAF_PROFILE`) decides which findings may fail the gate. Findings that do not gate are still reported, at Reflex, with `demotedBy`.
 
@@ -161,7 +160,7 @@ Waivers with an owner and an expiry live in `.dsaf/waivers.json` ([format](docs/
 | `wcag22-aa` (default) | WCAG 2.2 Level A/AA failures, plus tool-integrity rules (rejected waivers, regressions) |
 | `wcag21-aa` | the same, without the criteria that are new in WCAG 2.2 |
 | `design-system` | `wcag22-aa` plus design-system and engineering rules |
-| `strict` | every Floor rule and axe best-practice rules — the `0.18` gate. Use it to upgrade without a behaviour change |
+| `strict` | every Floor rule and axe best-practice rules |
 
 **Policy file.** `dsaf.config.json` holds the policy for a repository; the nearest one from the target up to the repository root is used (never above it), and `--config <file>` overrides the search.
 
@@ -169,7 +168,7 @@ Waivers with an owner and an expiry live in `.dsaf/waivers.json` ([format](docs/
 {
   "extends": "@your-org/dsaf-policy",
   "profile": "wcag22-aa",
-  "ruleSet": "0.19",
+  "ruleSet": "2026.12",
   "rules": { "dsaf/hardcoded-color": "error", "dsaf/craft-tiny-text": "off" },
   "ignores": ["legacy/**", "**/*.generated.css"],
   "failOnUnanalysed": true,
@@ -179,43 +178,11 @@ Waivers with an owner and an expiry live in `.dsaf/waivers.json` ([format](docs/
 
 `extends` takes a relative path or an installed package that ships a `dsaf.config.json`. `rules` sets a rule to `off`, `warn` or `error`. Names in `locked` cannot be changed by a config that extends this one (a locked rule can be raised, never lowered) and a locked `profile` cannot be overridden by `--profile`. An unknown key, an unresolved `extends` or a broken lock is exit `2`. When a config applies, the JSON result of `check`, `audit` and `hook check` carries `config: { path, hash }` so an auditor can tell which policy produced it. Print the effective policy with `dsaf config <dir>`. All keys are described in [configuration](docs/configuration.md).
 
-**Compatibility contract.** `--rule-set <version>` (for example `--rule-set 0.18`) pins the gate to the rules that existed in that version: findings of newer rules are reported at Finish and never fail the build, so upgrading DSAF cannot turn a green build red until you move the pin. New gate rules ship as `maturity: experimental` (non-gating) for one full minor release before they may block. While DSAF is `0.x`, a minor release may change the default gate and is announced under "Behaviour change" in the release notes; patch releases never add gate rules. The floating Action tag `@v2026` follows the latest `0.x` release — pin `@v2026.x.y` or a commit SHA for a reproducible gate.
+**Compatibility contract.** `--rule-set <version>` (for example `--rule-set 2026.12`) pins the gate to the rules that existed in that version: findings of newer rules are reported at Finish and never fail the build, so upgrading DSAF cannot turn a green build red until you move the pin. New gate rules ship as `maturity: experimental` (non-gating) for one release before they may block. A release that changes the default gate says so under "Behaviour change" in the release notes. The floating Action tag `@v2026` follows the latest stable release — pin `@v2026.x.y` or a commit SHA for a reproducible gate.
 
 Each rule states its `basis` and success criteria in [`docs/rules-reference.md`](docs/rules-reference.md). Accuracy against the W3C ACT test cases is measured in [`benchmarks/accuracy/SCORECARD.md`](benchmarks/accuracy/SCORECARD.md) and checked in CI.
 
-### Earlier releases
-
-Short summaries; the full notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
-
-**`v0.18.0`**
-
-- **26 static HTML/JSX accessibility rules** (`dsaf/a11y-*`, Floor): image `alt`, `html[lang]`, `<title>`, form and select labels, click/keyboard parity, focusable ARIA roles, positive `tabindex`, `autofocus`, ARIA roles, props, values and required attributes, `aria-hidden` focus, distracting elements, `<video>` captions, `<iframe>` title, duplicate IDs, nested interactive elements, button and link names, valid `<a>` hrefs, `autocomplete`, table headers, unique landmarks, heading order. Plus the runtime rule `dsaf/runtime-table-headers` (Floor). The catalogue went from 97 to 124 rules. The accuracy figures of that release (0 false positives on clean files, 20/20 Neutral HTML, 21/21 Forensic UX) were measured on DSAF's own calibration fixtures, not an independent corpus; since `0.19` accuracy is measured against the W3C ACT test cases (see above).
-- **Speed:** runtime verification overhead cut 11.2x; a 1,000-file `dsaf check` ran 2.36x faster with 45% less memory (RSS). Measured against `v0.17.0` on a synthetic fixture of small files; real component files run slower. Mode S is told apart from Mode P / C more reliably.
-- **Token export and more fixes:** `dsaf tokens <dir> --export dtcg|css|tailwind-v4|ios-swift|android-xml`. `dsaf fix` also repairs `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang`, and rewrites hover rules to `:hover:not(:disabled)`.
-
-**`v0.17.0`**
-
-- **Keyboard contracts for all 20 WAI-ARIA APG patterns:** `Space` / `Enter`, arrow keys (flipped in RTL), `Escape`, modal background isolation (`inert` / `aria-hidden`), tooltip viewport collision. `--zero-js` also checks native `<details>/<summary>` and `<form>`. `--reflow-400` checks WCAG 1.4.10 at a `320px` CSS viewport (`dsaf/runtime-reflow-400-overflow`, Floor).
-- **Runtime checks:** tritanopia simulation next to protanopia and deuteranopia; a forced `:hover` check on `[aria-invalid="true"]`; an iOS `< 16px` check on `contenteditable`; `--max-accent-area` defaults by Surface Mode (`operate` 0.05, `read` 0.08, `persuade` / `experience` 0.12); `--inline-screenshots` embeds PNGs in the standalone HTML report; `dsaf guardrails --llms-full`.
-- **Inspect and static checks:** `dsaf inspect --patch "<css>"` shows the WCAG and APCA contrast before and after a CSS change without touching files; `--interactive` adds a click-to-inspect overlay; optional peer dependencies are checked transitively; `::part(...)` rules are linted for token use (`dsaf/shadow-part-drift`).
-
-**`v0.16.0`**
-
-- **Design-system engineering rules (Mode S):** `dsaf/rsc-barrel-use-client`, `dsaf/optional-peer-leak`, `dsaf/duplicate-animation-lib`, `dsaf/bundle-gzip-budget` (gzip size budget for CSS/JS bundles), `dsaf/registry-schema-invalid` (`registry.json` schema and path safety), `dsaf/motion-raw-timing`.
-- **APG and inspect:** APG validation grew from 6 to 20 patterns. `dsaf inspect` (also `dsaf runtime --inspect --selector <sel>`) and the MCP tool `dsaf_inspect` return `dsaf-inspect/1`: box model, typography, WCAG and APCA contrast, CSS variables, ARIA state and hints.
-- **Parity and docs:** `dsaf/component-parity-gap`, `dsaf/bilingual-parity-gap`, `dsaf/llms-txt-missing`, `dsaf guardrails --llms-txt`, and the generated [`docs/rules-reference.md`](docs/rules-reference.md).
-
-**`v0.15.0`**
-
-- **Shadow DOM and browsers:** the contrast, keyboard/focus, tap-target, label-in-name and WAI-ARIA probes look inside open shadow roots. `--browser chromium|firefox|webkit`.
-- **Resilience probes:** focus appearance by pixel diff (WCAG 2.4.7 AA, or 2.4.13 AAA with `--focus-aaa`; `dsaf/runtime-focus-pixel-fail`), text spacing (1.4.12, `dsaf/runtime-text-spacing-clip`), 200% zoom (1.4.4, `dsaf/runtime-zoom-200-clip`), unthemed light patches in dark mode and theme-scope or portal leaks (`dsaf/runtime-dark-light-patch`, `dsaf/runtime-theme-scope-leak`), clipped diacritics (`dsaf/runtime-diacritic-clip`), iOS input zoom below `16px` (`dsaf/runtime-ios-input-zoom`), invalid versus disabled distinction (`dsaf/runtime-invalid-disabled-distinction`), and opt-in `--zero-js` (`dsaf/runtime-zero-js-fail`).
-- **Accent budget and evidence:** `--max-accent-area` (`dsaf/craft-accent-area-budget`), `--annotate-failures` screenshots with bounding boxes, and a failure-evidence gallery in HTML reports.
-
-**`v0.14.0`**
-
-- **`DESIGN.md`:** YAML blocks inside `##` sections are read next to the frontmatter and `omitted` declarations. External Markdown/HTML `#anchor` references are validated (`dsaf/design-md-broken-ref`, Floor). Also: "Did you mean?" hints for typos, `dsaf/design-md-orphan-token`, `dsaf/design-md-token-like-ignored`, a section-order check with a fixer (`dsaf fix --rule design-md-section-order`), `dsaf design-md export` (`dtcg`, `css`, `tailwind-v4`) and `dsaf design-md diff` (`dsaf-design-md-diff/1`).
-- **Colour maths for tokens:** protanopia and deuteranopia are simulated and token pairs must stay apart in OKLab (`>= 15` normal vision, `>= 8` simulated; `dsaf/token-cvd-indistinct`); tonal grade contrast (`dsaf/token-grade-contrast`).
-- **CI honesty:** the verdict `dsaf-ci-verdict/1` (`success`, `soft_skip`, `hard_fail`, `dry_run`); `--fail-on-soft-skip` (`dsaf/ci-soft-skip`) fails when a check was skipped; `dsaf doctor` verifies token and bundle SHA-256 provenance (`tokens/provenance.json`, `/* @dsaf-provenance */`) and manifest coverage; `--cross-os-ratchet` / `--ratchet-tolerance` (Floor findings stay zero-tolerance).
+Release notes: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ### Full CLI Reference (`dsaf help`)
 

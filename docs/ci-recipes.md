@@ -182,9 +182,9 @@ pipeline {
 
 | Goal | Add |
 |---|---|
-| Keep the `0.18` gate after upgrading | `--profile strict`, or `--rule-set 0.18` to keep new rules from blocking |
+| Keep today's rules as the gate after upgrading | `--rule-set 2026.12` keeps rules added later from blocking |
 | Fail only on findings that are new | `--finding-baseline .dsaf/baseline.json --scope-new --fail-on-new` (create the file with `dsaf baseline write . --out .dsaf/baseline.json`). Without `--scope-new`, baselined Floor findings still fail the gate. |
-| Write the baseline under a non-default gate | `dsaf baseline write . --out .dsaf/baseline.json --profile strict` (or `--rule-set 0.18`). The file records both, and a check under another gate prints a warning. `dsaf baseline prune . --finding-baseline .dsaf/baseline.json` drops resolved entries. |
+| Write the baseline under a non-default gate | `dsaf baseline write . --out .dsaf/baseline.json --profile strict` (or `--rule-set 2026.12`). The file records both, and a check under another gate prints a warning. `dsaf baseline prune . --finding-baseline .dsaf/baseline.json` drops resolved entries. |
 | Fail on stale `dsaf-ignore` comments | `--fail-on-unused-ignores` |
 | See waivers that have expired or expire soon | `dsaf waivers list --expiring --days 30` (add `--json` for `dsaf-waivers-list/1`). It always exits `0` on a readable file: it reports, it does not gate. |
 | Use more cores on a large repository | `--jobs auto` (cores minus one) or `--jobs <n>`. The findings are the same as without it. |

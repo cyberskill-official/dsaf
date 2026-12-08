@@ -1,7 +1,7 @@
 # Writing a rule
 
-From 0.19 a rule is one file in `skill/scripts/rules/` that exports `defineRule({ meta, create })`. Rules written
-before 0.19 are still branches inside `skill/scripts/dsaf-hook.mjs`; they move to this shape when they are next
+A rule is one file in `skill/scripts/rules/` that exports `defineRule({ meta, create })`. Older rules
+are still branches inside `skill/scripts/dsaf-hook.mjs`; they move to this shape when they are next
 changed, one at a time. `skill/scripts/rules/a11y-no-distracting-elements.mjs` is the worked example.
 
 A new gate rule is not accepted in a patch release, and ships as `maturity: "experimental"` (reported, never blocks
@@ -26,7 +26,7 @@ export default defineRule({
     rationale: "Marquee and blink content moves or flashes with no way to stop it, ...",
     fixable: false,
     maturity: "stable",            // experimental for a new rule
-    since: "0.18.0",               // the release that introduces the rule
+    since: "2027.1.3",              // the release that introduces the rule
   },
   create(context) {
     return {
