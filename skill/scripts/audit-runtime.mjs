@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
+ * DSAF v2026.12.3 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`), Chromium or WebKit, or attach via `--cdp`.
  */
@@ -1144,6 +1144,8 @@ export function parseArgs(argv) {
       profile: { type: "string", default: DEFAULT_GATE_PROFILE },
       "rule-set": { type: "string" },
       "skip-interactions": { type: "boolean", default: false },
+      "no-sandbox": { type: "boolean", default: false },
+      "same-origin-only": { type: "boolean", default: false },
       "zero-js": { type: "boolean", default: false },
       "focus-aaa": { type: "boolean", default: false },
       "reflow-400": { type: "boolean", default: false },
@@ -1286,6 +1288,8 @@ export function parseArgs(argv) {
     profile: assertGateProfile(String(values.profile)),
     ruleSet: parseRuleSet(values["rule-set"]),
     skipInteractions: Boolean(values["skip-interactions"]),
+    noSandbox: Boolean(values["no-sandbox"]) || process.env.DSAF_NO_SANDBOX === "1",
+    sameOriginOnly: Boolean(values["same-origin-only"]),
     zeroJs: Boolean(values["zero-js"]),
     focusAaa: Boolean(values["focus-aaa"]),
     reflow400: Boolean(values["reflow-400"]),
@@ -1449,20 +1453,37 @@ function discoverChromeFallbackPaths() {
   return paths;
 }
 
-async function launchChromium(chromium, explicitPath) {
-  if (explicitPath) return chromium.launch({ headless: true, executablePath: explicitPath });
+// Chromium runs inside its OS sandbox unless --no-sandbox / DSAF_NO_SANDBOX=1 is given (containers and CI that run
+// as root, where Chromium cannot start sandboxed). Firefox and WebKit have no such switch.
+export function chromiumLaunchOptions(noSandbox = false, extra = {}) {
+  return { headless: true, chromiumSandbox: !noSandbox, ...extra };
+}
+
+export function withSandboxHint(err, noSandbox = false) {
+  if (!noSandbox && err && /no usable sandbox|--no-sandbox|suid sandbox|failed to move to new namespace/i.test(String(err.message || ""))) {
+    err.message +=
+      "\nChromium could not start with its sandbox. If this is a container or CI job that runs as root, or a host that forbids unprivileged user namespaces, pass --no-sandbox or set DSAF_NO_SANDBOX=1.";
+  }
+  return err;
+}
+
+async function launchChromium(chromium, explicitPath, noSandbox = false) {
+  const opts = (extra) => chromiumLaunchOptions(noSandbox, extra);
   try {
-    return await chromium.launch({ headless: true });
+    if (explicitPath) return await chromium.launch(opts({ executablePath: explicitPath }));
+    return await chromium.launch(opts());
   } catch (primaryErr) {
-    try {
-      return await chromium.launch({ headless: true, channel: "chrome" });
-    } catch {}
-    for (const p of discoverChromeFallbackPaths()) {
+    if (!explicitPath) {
       try {
-        return await chromium.launch({ headless: true, executablePath: p });
+        return await chromium.launch(opts({ channel: "chrome" }));
       } catch {}
+      for (const p of discoverChromeFallbackPaths()) {
+        try {
+          return await chromium.launch(opts({ executablePath: p }));
+        } catch {}
+      }
     }
-    throw primaryErr;
+    throw withSandboxHint(primaryErr, noSandbox);
   }
 }
 
@@ -1497,7 +1518,7 @@ export function discoverWebkitFallbackPaths() {
   return paths;
 }
 
-async function launchBrowser(pw, browserName = "chromium", explicitPath = null) {
+async function launchBrowser(pw, browserName = "chromium", explicitPath = null, noSandbox = false) {
   if (browserName === "firefox") {
     if (!pw?.firefox) {
       throw new Error("Playwright Firefox engine is unavailable in the installed playwright package.");
@@ -1522,7 +1543,90 @@ async function launchBrowser(pw, browserName = "chromium", explicitPath = null) 
       throw primaryErr;
     }
   }
-  return launchChromium(pw.chromium, explicitPath);
+  return launchChromium(pw.chromium, explicitPath, noSandbox);
+}
+
+// Navigation policy for audited pages: the reason the top-level frame may not go from `base` to `next`, or null.
+// http(s) stays http(s) (any origin unless sameOriginOnly); a file: page stays inside its starting directory tree.
+// ponytail: the file: check compares URL paths, symlinks are not resolved; realpath both sides if that matters.
+export function navBlockReason(base, next, sameOriginOnly = false) {
+  const cls = (u) => (u.protocol === "http:" || u.protocol === "https:" ? "http(s):" : u.protocol);
+  let b;
+  try {
+    b = new URL(base);
+  } catch {
+    return null;
+  }
+  if (!["http(s):", "file:", "data:"].includes(cls(b))) return null;
+  let n;
+  try {
+    n = new URL(next);
+  } catch {
+    return "unparseable URL";
+  }
+  if (n.protocol === "about:" || n.protocol === "chrome-error:") return null; // empty / browser error documents
+  if (cls(n) !== cls(b)) return `${cls(b)} page may not navigate to ${cls(n)}`;
+  if (b.protocol === "file:" && (n.host !== b.host || !n.pathname.startsWith(new URL(".", b).pathname))) {
+    return "file outside the starting directory";
+  }
+  if (sameOriginOnly && cls(b) === "http(s):" && n.origin !== b.origin) return "--same-origin-only: leaves the starting origin";
+  return null;
+}
+
+export const NAV_POLICY_NOTE = "dsaf navigation policy: ";
+
+// Enforces navBlockReason on `page`: disallowed top-level navigations are cancelled, and (outside --cdp) popups the
+// audit did not open are closed. Each event is pushed once to `notes`. arm() is called after the initial navigation:
+// from then on the landed URL is the base, so server redirects during the first load (login/SSO) are not blocked.
+// With --cdp only the audited tab's navigations are cancelled; nothing is closed or blanked in the user's browser.
+async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = false, notes = [] } = {}) {
+  let base = startUrl;
+  let armed = false;
+  const note = (what, url) => {
+    const msg = `${NAV_POLICY_NOTE}${what}: ${String(url).slice(0, 300)}`;
+    if (!notes.includes(msg)) notes.push(msg);
+  };
+  const onRoute = async (route) => {
+    const req = route.request();
+    let top = req.isNavigationRequest();
+    if (top) {
+      try {
+        top = req.frame().parentFrame() === null;
+      } catch {}
+    }
+    const why = top ? navBlockReason(base, req.url(), armed && sameOriginOnly) : null;
+    if (!why) return route.fallback().catch(() => {});
+    note(`blocked navigation (${why})`, req.url());
+    // 204 cancels the navigation and keeps the current document; an aborted request would replace it with an error page.
+    return route.fulfill({ status: 204, body: "" }).catch(() => {});
+  };
+  // Redirect hops and data:/blob: navigations never reach the route handler, so the committed URL is checked too.
+  const onNavigated = (frame) => {
+    if (!armed || frame.parentFrame() !== null) return;
+    const why = navBlockReason(base, frame.url(), sameOriginOnly);
+    if (!why) return;
+    note(`page left the audited location (${why})${cdp ? "" : "; tab blanked"}`, frame.url());
+    if (!cdp) page.goto("about:blank").catch(() => {});
+  };
+  const onPopup = (p) => {
+    if (p === page) return;
+    note("closed popup", p.url() || "about:blank");
+    p.close().catch(() => {});
+  };
+  await page.route("**/*", onRoute);
+  page.on("framenavigated", onNavigated);
+  if (!cdp) page.context().on("page", onPopup);
+  return {
+    arm() {
+      const landed = page.url();
+      if (!armed && landed && !landed.startsWith("about:") && !navBlockReason(base, landed, false)) base = landed;
+      armed = true;
+    },
+    async dispose() {
+      page.off("framenavigated", onNavigated);
+      await page.unroute("**/*", onRoute).catch(() => {});
+    },
+  };
 }
 
 /**
@@ -6839,7 +6943,9 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
   const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, viewport: { width: 1440, height: 900 } });
   const zPage = await ctx.newPage();
   try {
+    const zNav = await installNavPolicy(zPage, targetUrl, { sameOriginOnly: opts.sameOriginOnly, notes: opts.navNotes });
     await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+    zNav.arm();
     const snap = await zPage.evaluate(() => {
       const txt = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
       const bodyHeight = document.body ? document.body.getBoundingClientRect().height : 0;
@@ -8847,7 +8953,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   if (!s.found) {
     return {
       schema: "dsaf-inspect/1",
-      version: "2026.12.2",
+      version: "2026.12.3",
       selector,
       url,
       found: false,
@@ -8917,7 +9023,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 
   return {
     schema: "dsaf-inspect/1",
-    version: "2026.12.2",
+    version: "2026.12.3",
     selector: s.resolvedSelector || selector,
     url,
     found: true,
@@ -10775,9 +10881,19 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
   };
 }
 
-async function captureWiringInventory(page, target) {
+async function captureWiringInventory(page, target, sameOriginOnly = false) {
   const url = toUrl(target);
+  const nav = await installNavPolicy(page, url, { sameOriginOnly });
+  try {
+    return await captureWiringInventoryOf(page, url, nav);
+  } finally {
+    await nav.dispose();
+  }
+}
+
+async function captureWiringInventoryOf(page, url, nav) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+  nav.arm();
   await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
   await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => null);
   if (/^https?:\/\//i.test(url)) await page.waitForTimeout(250);
@@ -12441,7 +12557,47 @@ async function runSelfTest() {
         /if\s*\(\s*textSamples\.length\s*>=\s*60\s*\|\|\s*!visible\(el\)\s*\|\|\s*isDisabledControl\(el\)\s*\)\s*continue;/,
         "R158 APCA textSamples collector must exclude disabled controls and their descendants"
       );
+      // Hardening: Chromium sandbox on by default (--no-sandbox / DSAF_NO_SANDBOX=1 opt out) and the navigation policy.
+      {
+        assert.equal(chromiumLaunchOptions().chromiumSandbox, true, "Chromium must launch with its sandbox by default");
+        assert.equal(chromiumLaunchOptions(true, { channel: "chrome" }).chromiumSandbox, false);
+        assert.equal(parseArgs(["x.html"]).noSandbox, process.env.DSAF_NO_SANDBOX === "1");
+        assert.equal(parseArgs(["x.html", "--no-sandbox"]).noSandbox, true, "--no-sandbox must opt out of the Chromium sandbox");
+        assert.match(withSandboxHint(new Error("browserType.launch: No usable sandbox!")).message, /--no-sandbox or set DSAF_NO_SANDBOX=1/);
+        assert.doesNotMatch(withSandboxHint(new Error("Executable doesn't exist")).message, /DSAF_NO_SANDBOX/);
+        assert.equal(parseArgs(["x.html", "--same-origin-only"]).sameOriginOnly, true);
+        assert.equal(navBlockReason("https://a.test/app", "https://sso.test/login"), null, "cross-origin http(s) stays allowed by default");
+        assert.match(navBlockReason("https://a.test/app", "https://sso.test/login", true), /same-origin-only/, "--same-origin-only must block leaving the starting origin");
+        assert.equal(navBlockReason("http://a.test/app", "https://a.test/other", false), null);
+        const navLocal = pathToFileURL(join(scratch, "nav", "site", "index.html")).href;
+        assert.ok(navBlockReason("https://a.test/", navLocal), "http(s) -> file: must be blocked");
+        assert.ok(navBlockReason("https://a.test/", "data:text/html,x"), "http(s) -> data: must be blocked");
+        assert.equal(navBlockReason(navLocal, new URL("sub/page.html", navLocal).href), null);
+        assert.ok(navBlockReason(navLocal, new URL("../secret.html", navLocal).href), "file: page must stay inside its starting directory");
+        assert.ok(navBlockReason(navLocal, new URL("%2e%2e/secret.html", navLocal).href));
+        assert.ok(navBlockReason(navLocal, "https://a.test/"));
+      }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
+        const navDir = join(scratch, "nav-policy", "site");
+        mkdirSync(navDir, { recursive: true });
+        writeFileSync(join(scratch, "nav-policy", "secret.html"), "<!doctype html><title>s</title><h1>NAV_POLICY_SECRET_MARKER</h1>\n");
+        const navHtml = join(navDir, "index.html");
+        writeFileSync(
+          navHtml,
+          '<!doctype html><html lang="en"><head><title>Nav Policy</title></head><body><main><h1 style="color:#0f172a;">Nav policy</h1><p style="color:#0f172a;">Stays here.</p></main><script>addEventListener("load",function(){window.open("../secret.html");setTimeout(function(){location.href="../secret.html"},0);setTimeout(function(){location.href="../secret.html"},50)})</script></body></html>\n'
+        );
+        const navOut = join(scratch, "nav-policy", "out.json");
+        const navRes = spawnSync(process.execPath, [rtSelfPath, navHtml, "--skip-shell-check", "--out", navOut], { encoding: "utf8" });
+        if (!/Executable doesn't exist|Playwright not found|browserType\.launch/i.test(navRes.stderr || "")) {
+          const navJson = JSON.parse(readFileSync(navOut, "utf8"));
+          const navNotes = navJson.files[0].consoleErrors.filter((n) => n.startsWith(NAV_POLICY_NOTE));
+          assert.equal(navNotes.filter((n) => /blocked navigation \(file outside the starting directory\)/.test(n)).length, 1, `blocked navigation must be noted once: ${JSON.stringify(navNotes)}\n${navRes.stderr}`);
+          assert.ok(navNotes.some((n) => /closed popup/.test(n)), `popup must be closed and noted: ${JSON.stringify(navNotes)}`);
+          assert.match(navJson.files[0].file, /index\.html$/);
+          assert.doesNotMatch(readFileSync(navOut, "utf8"), /NAV_POLICY_SECRET_MARKER/);
+          assert.equal((navRes.stdout.match(/dsaf navigation policy: blocked navigation/g) || []).length, 1, `text output must report the blocked navigation once: ${navRes.stdout}`);
+        }
         const gradDivHtml = join(scratch, "r158-grad-div.html");
         writeFileSync(
           gradDivHtml,
@@ -13608,8 +13764,8 @@ async function main() {
   }
   if (args.help) {
     console.log(
-      "Usage: node skill/scripts/audit-runtime.mjs <draft.html|draft-dir|url>... [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--cdp <port|url> --target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--storybook <url|index.json>] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--wiring-before a --wiring-after b] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
-        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON)"
+      "Usage: node skill/scripts/audit-runtime.mjs <draft.html|draft-dir|url>... [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--cdp <port|url> --target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--storybook <url|index.json>] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--wiring-before a --wiring-after b] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+        EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
     );
     process.exit(0);
   }
@@ -13844,7 +14000,7 @@ async function main() {
   const { chromium } = pw;
   const browser = isCdpAttached
     ? await chromium.connectOverCDP(normalizeCdpEndpoint(args.cdp))
-    : await launchBrowser(pw, args.browser, args.executablePath);
+    : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox);
 
   if (args.inspect) {
     let inspRes;
@@ -13852,18 +14008,27 @@ async function main() {
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
+      const inspNavNotes = [];
+      const inspNav = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(urlsOrFiles[0] || "about:blank"), {
+        cdp: isCdpAttached,
+        sameOriginOnly: args.sameOriginOnly,
+        notes: inspNavNotes,
+      });
       try {
         if (!isCdpAttached && urlsOrFiles.length > 0) {
           await page.goto(toUrl(urlsOrFiles[0]), { waitUntil: "domcontentloaded", timeout: 25000 });
           await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
         }
+        inspNav.arm();
         inspRes = await inspectElement(page, args.selector, {
           url: page.url(),
           patch: args.patch,
           interactive: args.interactive,
         });
       } finally {
-        if (!isCdpAttached) await page.close().catch(() => {});
+        if (isCdpAttached) await inspNav.dispose();
+        else await page.close().catch(() => {});
+        for (const n of inspNavNotes) console.error(escCtl(n));
       }
     } finally {
       await browser.close().catch(() => {});
@@ -13937,6 +14102,13 @@ async function main() {
       };
       page.on("pageerror", onPageError);
       page.on("console", onConsole);
+      // Blocked navigations and closed popups are reported as notes in consoleErrors (they do not gate).
+      const navPolicy = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(target), {
+        cdp: isCdpAttached,
+        sameOriginOnly: args.sameOriginOnly,
+        notes: consoleErrors,
+      });
+      if (isCdpAttached) navPolicy.arm();
       const findVisibleEl = async (sel) => {
         for (const h of await page.$$(sel)) {
           if (await h.isVisible().catch(() => false)) return h;
@@ -14012,6 +14184,7 @@ async function main() {
           page.on("requestfinished", reqEnd);
           page.on("requestfailed", reqEnd);
           await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+          navPolicy.arm();
           await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
           if (inflight.size > 0) {
             await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => null);
@@ -14791,7 +14964,7 @@ async function main() {
         }
 
         if (args.zeroJs && !isCdpAttached) {
-          fileRes.zeroJsResilience = await auditZeroJsResilience(browser, page.url(), { file: fileRes.file });
+          fileRes.zeroJsResilience = await auditZeroJsResilience(browser, page.url(), { file: fileRes.file, sameOriginOnly: args.sameOriginOnly, navNotes: consoleErrors });
         }
 
         const accentPalette = [
@@ -14961,7 +15134,7 @@ async function main() {
             );
           }
           if (hadFloor && !fileRes.findings.some((f) => f.tier === "floor")) fileRes.passed = true;
-          // strict (0.18 gate) promotes axe best-practice findings back to Floor.
+          // strict (every Floor rule plus axe best-practice rules) promotes axe best-practice findings back to Floor.
           if (args.profile === "strict" && fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
         }
         // A1 invariant: a page never fails without a Floor finding that names a rule. If a probe sets
@@ -15149,6 +15322,7 @@ async function main() {
               .catch(() => {});
           }
           if (cdpInitialScroll) await restoreScrollPosition(page, cdpInitialScroll);
+          await navPolicy.dispose();
         } else {
           await page.close().catch(() => {});
         }
@@ -15170,8 +15344,8 @@ async function main() {
     if (args.wiringBefore && args.wiringAfter) {
       const page = await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
       try {
-        const b = await captureWiringInventory(page, args.wiringBefore);
-        const a = await captureWiringInventory(page, args.wiringAfter);
+        const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly);
+        const a = await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly);
         report.wiringDiff = diffWiring(b, a);
         if (!report.wiringDiff.passed) report.allPassed = false;
       } finally {
@@ -15280,6 +15454,7 @@ async function main() {
   } else {
     for (const f of report.files) {
       console.log(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+      for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) console.log(`  ${escCtl(n)}`);
       if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.shell.failures)}`);
       if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.interactions.failures)}`);
       if (f.screenshot) console.log(`  screenshot: ${escCtl(f.screenshot)}`);

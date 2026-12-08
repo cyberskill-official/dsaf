@@ -1,6 +1,6 @@
 /**
  * Rule metadata registry (D1).
- * DSAF v2026.12.2 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
+ * DSAF v2026.12.3 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
  * Pure data with ZERO imports; merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
  *
  * basis:
@@ -15,7 +15,7 @@
  * since:     first release whose catalog contains the id.
  */
 
-export const RULE_METADATA_VERSION = "2026.12.2";
+export const RULE_METADATA_VERSION = "2026.12.3";
 
 export const RULE_BASES = ["wcag-failure", "best-practice", "design-system", "engineering", "meta"];
 export const RULE_MATURITIES = ["stable", "experimental", "deprecated"];
@@ -38,7 +38,7 @@ export const RULE_METADATA = {
     rationale: "A circular token alias cannot be resolved, so every consumer of the token graph gets a broken or missing value.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/dtcg-unresolved-ref": {
     basis: "design-system",
@@ -46,7 +46,7 @@ export const RULE_METADATA = {
     rationale: "An alias pointing at a missing token resolves to nothing, so components silently fall back to unstyled or wrong values.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/dtcg-contrast-fail": {
     basis: "wcag-failure",
@@ -54,7 +54,7 @@ export const RULE_METADATA = {
     rationale: "Text drawn with this semantic text/surface token pair is below 4.5:1, so low-vision users cannot read it wherever the pair is used.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-transition-all": {
     basis: "engineering",
@@ -62,7 +62,7 @@ export const RULE_METADATA = {
     rationale: "Transitioning every property animates layout and paint unintentionally, causing jank and surprise animations for all users.",
     fixable: true,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-layout-transition": {
     basis: "engineering",
@@ -70,7 +70,7 @@ export const RULE_METADATA = {
     rationale: "Animating layout geometry forces reflow on every frame, causing dropped frames and shifting content on slower devices.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-100vw": {
     basis: "engineering",
@@ -78,7 +78,7 @@ export const RULE_METADATA = {
     rationale: "100vw includes the scrollbar width, so the page gains accidental horizontal scroll on platforms with classic scrollbars.",
     fixable: true,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-outline-none-naked": {
     basis: "wcag-failure",
@@ -86,7 +86,7 @@ export const RULE_METADATA = {
     rationale: "Removing the focus outline with no replacement leaves sighted keyboard users unable to see which control has focus.",
     fixable: true,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-autoplay-unmuted": {
     basis: "best-practice",
@@ -94,7 +94,7 @@ export const RULE_METADATA = {
     rationale: "Video that starts playing sound on load startles users and talks over screen readers; browsers also block it, leaving a stalled player (a WCAG 1.4.2 failure only when no pause/stop/volume control is offered, which this rule does not check).",
     fixable: true,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/no-hidden-at-rest": {
     basis: "best-practice",
@@ -102,7 +102,7 @@ export const RULE_METADATA = {
     rationale: "Content that ships at opacity 0 and waits for JavaScript stays invisible to users when the script is slow, blocked or fails.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/floor-waiver-rejected": {
     basis: "meta",
@@ -110,7 +110,7 @@ export const RULE_METADATA = {
     rationale: "An inline waiver on a non-waivable rule would hide a blocking defect from reviewers, so the attempt itself is reported.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-check-failed": {
     basis: "meta",
@@ -118,7 +118,7 @@ export const RULE_METADATA = {
     rationale: "An aggregate runtime probe failed, so the page has at least one live defect that the static rules could not attribute to a specific rule id.",
     fixable: false,
     maturity: "stable",
-    since: "0.9.3",
+    since: "2026.12.1",
   },
   "dsaf/regression-detected": {
     basis: "meta",
@@ -126,7 +126,7 @@ export const RULE_METADATA = {
     rationale: "The audit scorecard dropped against the stored baseline, so the change makes the product measurably worse than what was last accepted.",
     fixable: false,
     maturity: "stable",
-    since: "0.9.3",
+    since: "2026.12.1",
   },
   "dsaf/design-md-contrast-fail": {
     basis: "wcag-failure",
@@ -134,7 +134,7 @@ export const RULE_METADATA = {
     rationale: "A text/surface colour pair specified in DESIGN.md is below the WCAG AA ratio, so every screen built to the spec is unreadable for low-vision users.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/token-syntax-contrast": {
     basis: "wcag-failure",
@@ -142,7 +142,7 @@ export const RULE_METADATA = {
     rationale: "Code punctuation drawn below 4.5:1 disappears for low-vision users, changing the meaning of the code they read.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-hover-on-disabled": {
     basis: "best-practice",
@@ -150,7 +150,7 @@ export const RULE_METADATA = {
     rationale: "A disabled control that reacts to hover looks operable, so users click it and get no response.",
     fixable: true,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-disabled-hover": {
     basis: "best-practice",
@@ -158,7 +158,7 @@ export const RULE_METADATA = {
     rationale: "A disabled control that visibly changes on hover in the rendered page looks operable, so users click it and get no response.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-modal-stack": {
     basis: "best-practice",
@@ -166,7 +166,7 @@ export const RULE_METADATA = {
     rationale: "A dialog that is not modal, closes in the wrong order on Escape or drops focus on close disorients keyboard and screen-reader users (WAI-ARIA APG dialog pattern; only some sub-checks relate to WCAG 2.4.3).",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-forced-colors": {
     basis: "best-practice",
@@ -174,7 +174,7 @@ export const RULE_METADATA = {
     rationale: "Controls or focus rings that vanish in forced-colors mode are unusable for people who rely on Windows High Contrast themes.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-focus-obscured": {
     basis: "wcag-failure",
@@ -182,7 +182,7 @@ export const RULE_METADATA = {
     rationale: "A focused control entirely covered by a sticky header, footer or banner cannot be seen by sighted keyboard users.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-label-in-name": {
     basis: "wcag-failure",
@@ -190,7 +190,7 @@ export const RULE_METADATA = {
     rationale: "When the accessible name does not contain the visible label, speech-input users cannot activate the control by saying what they see.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-pointer-cancellation": {
     basis: "wcag-failure",
@@ -198,7 +198,7 @@ export const RULE_METADATA = {
     rationale: "Actions that fire on pointer-down cannot be cancelled, so users with tremor or imprecise pointing trigger them by accident.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-wai-aria-fail": {
     basis: "best-practice",
@@ -206,7 +206,7 @@ export const RULE_METADATA = {
     rationale: "A custom widget that ignores the WAI-ARIA Authoring Practices keyboard and state conventions behaves unpredictably for keyboard and screen-reader users (the APG is non-normative).",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-broken-image": {
     basis: "engineering",
@@ -214,7 +214,7 @@ export const RULE_METADATA = {
     rationale: "An image that fails to load leaves users with a broken placeholder instead of the content.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-script-error": {
     basis: "engineering",
@@ -222,7 +222,7 @@ export const RULE_METADATA = {
     rationale: "An uncaught script error or console.error usually means a feature on the page is broken for users.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/brand-drift-fail": {
     basis: "design-system",
@@ -230,7 +230,7 @@ export const RULE_METADATA = {
     rationale: "Rendered colours, fonts or radii that differ from DESIGN.md mean the shipped UI no longer matches the agreed brand.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/design-md-broken-ref": {
     basis: "design-system",
@@ -238,7 +238,7 @@ export const RULE_METADATA = {
     rationale: "A broken link or anchor in DESIGN.md sends designers, engineers and coding agents to a missing source of truth.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/hardcoded-color": {
     basis: "design-system",
@@ -246,7 +246,7 @@ export const RULE_METADATA = {
     rationale: "A hard-coded colour bypasses the token system, so it does not follow theme, dark-mode or brand changes.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/important-override": {
     basis: "engineering",
@@ -254,7 +254,7 @@ export const RULE_METADATA = {
     rationale: "!important wins the cascade by force, so later themes, states and component variants cannot override it without escalating further.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/off-grid-spacing": {
     basis: "design-system",
@@ -262,7 +262,7 @@ export const RULE_METADATA = {
     rationale: "Spacing off the 4px/8px scale breaks the visual rhythm and multiplies one-off values that maintainers must track.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/tailwind-arbitrary": {
     basis: "design-system",
@@ -270,7 +270,7 @@ export const RULE_METADATA = {
     rationale: "Arbitrary bracket values bypass the theme scale, so they drift from tokens and are not updated with the design system.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/tailwind-theme-contract": {
     basis: "design-system",
@@ -278,7 +278,7 @@ export const RULE_METADATA = {
     rationale: "Tailwind v4 generates a utility only from a theme variable in the matching namespace; a class without one produces no CSS and the build does not warn.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/waiver-expired": {
     basis: "meta",
@@ -286,7 +286,7 @@ export const RULE_METADATA = {
     rationale: "A waiver past its expiry date is an exception nobody has re-approved; reporting it with its owner and ticket prompts a renewal or a fix. It warns; the findings it used to cover are active again and gate at their own tier.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/waiver-malformed": {
     basis: "meta",
@@ -294,7 +294,7 @@ export const RULE_METADATA = {
     rationale: "A dsaf-ignore comment that does not parse or names an unknown rule waives nothing, so the author believes a finding is handled when it is not.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/waiver-reason-weak": {
     basis: "meta",
@@ -302,7 +302,7 @@ export const RULE_METADATA = {
     rationale: "A waiver without a concrete reason cannot be reviewed, so suppressed findings accumulate with no accountability.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/token-skeleton-contrast": {
     basis: "best-practice",
@@ -310,7 +310,7 @@ export const RULE_METADATA = {
     rationale: "A skeleton loader that barely differs from its surface is invisible, so users see a blank area and cannot tell that content is loading.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-unguarded-ime-keydown": {
     basis: "best-practice",
@@ -318,7 +318,7 @@ export const RULE_METADATA = {
     rationale: "Handling Enter, Escape or Tab during IME composition submits or cancels half-composed text for Chinese, Japanese, Korean and Vietnamese typists.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/disabled-cursor": {
     basis: "best-practice",
@@ -326,7 +326,7 @@ export const RULE_METADATA = {
     rationale: "A pointer cursor on a disabled control signals that it can be clicked, misleading mouse users.",
     fixable: true,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-physical-properties": {
     basis: "best-practice",
@@ -334,7 +334,7 @@ export const RULE_METADATA = {
     rationale: "Physical left/right properties do not mirror in right-to-left layouts, so spacing and alignment are wrong for Arabic and Hebrew readers.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/focus-outline-keyboard-only": {
     basis: "best-practice",
@@ -342,7 +342,7 @@ export const RULE_METADATA = {
     rationale: "A focus ring bound to :focus also appears on mouse clicks, which pushes teams to remove it altogether and hurts keyboard users.",
     fixable: true,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-classname-clobber": {
     basis: "engineering",
@@ -350,7 +350,7 @@ export const RULE_METADATA = {
     rationale: "A component that discards the caller's className cannot be positioned or extended by consumers, who then fork or wrap it.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-dark-variant-override": {
     basis: "design-system",
@@ -358,7 +358,7 @@ export const RULE_METADATA = {
     rationale: "A local dark: colour override bypasses semantic tokens, so the element drifts from the theme whenever tokens change.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-spectral-tailwind-color": {
     basis: "design-system",
@@ -366,7 +366,7 @@ export const RULE_METADATA = {
     rationale: "Raw palette utilities bypass semantic tokens, so the element ignores theme, dark mode and rebranding.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/token-role-mismatch": {
     basis: "design-system",
@@ -374,7 +374,7 @@ export const RULE_METADATA = {
     rationale: "Using a surface token for text (or the reverse) breaks the contrast pairing the token system guarantees.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-useless-hover": {
     basis: "best-practice",
@@ -382,7 +382,7 @@ export const RULE_METADATA = {
     rationale: "A hover effect on a non-interactive element suggests it can be clicked, misleading pointer users.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/no-component-color-override": {
     basis: "design-system",
@@ -390,7 +390,7 @@ export const RULE_METADATA = {
     rationale: "Overriding a design-system component's colours from outside bypasses its variants, so it drifts from the system and breaks on upgrades.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-disabled-cursor": {
     basis: "best-practice",
@@ -398,7 +398,7 @@ export const RULE_METADATA = {
     rationale: "A disabled control that renders with a non-default cursor signals that it can be clicked, misleading mouse users.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-gray-on-color": {
     basis: "best-practice",
@@ -406,7 +406,7 @@ export const RULE_METADATA = {
     rationale: "Neutral grey text on a saturated surface looks washed out and is harder to read than tinted or high-contrast ink.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-concentric-radius": {
     basis: "best-practice",
@@ -414,7 +414,7 @@ export const RULE_METADATA = {
     rationale: "Nested corners whose radii are not concentric look visibly misaligned, lowering perceived quality.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-control-rhythm": {
     basis: "best-practice",
@@ -422,7 +422,7 @@ export const RULE_METADATA = {
     rationale: "Adjacent controls with different heights or baselines look misaligned and make a row harder to scan.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-cramped-padding": {
     basis: "best-practice",
@@ -430,7 +430,7 @@ export const RULE_METADATA = {
     rationale: "Text crowding a container's border is harder to read and looks unfinished.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-tight-leading": {
     basis: "best-practice",
@@ -438,7 +438,7 @@ export const RULE_METADATA = {
     rationale: "Tight line spacing in multi-line prose makes it hard to track from one line to the next, especially for readers with dyslexia or low vision.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-line-length": {
     basis: "best-practice",
@@ -446,7 +446,7 @@ export const RULE_METADATA = {
     rationale: "Lines that are too long or too short make readers lose their place, slowing reading for everyone and especially for people with cognitive disabilities.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-heading-skip": {
     basis: "best-practice",
@@ -454,7 +454,7 @@ export const RULE_METADATA = {
     rationale: "Skipped heading levels in the rendered page make the outline harder to follow for screen-reader users who navigate by heading.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-tiny-text": {
     basis: "best-practice",
@@ -462,7 +462,7 @@ export const RULE_METADATA = {
     rationale: "Text below 11px is unreadable for many users without zooming.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-text-occlusion": {
     basis: "best-practice",
@@ -470,7 +470,7 @@ export const RULE_METADATA = {
     rationale: "Text covered by an overlapping layer cannot be read by sighted users.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-clipped-overflow": {
     basis: "best-practice",
@@ -478,7 +478,7 @@ export const RULE_METADATA = {
     rationale: "Content clipped by its container without scrolling or ellipsis is silently lost to users.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/multipage-inconsistency": {
     basis: "design-system",
@@ -486,7 +486,7 @@ export const RULE_METADATA = {
     rationale: "Colours, type, radii or spacing that differ between routes make the product feel like several different products.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/deprecated-prop-used": {
     basis: "design-system",
@@ -494,7 +494,7 @@ export const RULE_METADATA = {
     rationale: "Deprecated component props will be removed, so their callers break on the next design-system upgrade.",
     fixable: false,
     maturity: "stable",
-    since: "0.12.0",
+    since: "2026.12.1",
   },
   "dsaf/waiver-receipt-drift": {
     basis: "meta",
@@ -502,15 +502,15 @@ export const RULE_METADATA = {
     rationale: "A waiver or N/A justification was approved for specific file bytes; once those bytes change, the approval no longer describes what ships.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/new-drift-finding": {
     basis: "meta",
     standards: [],
-    rationale: "A finding baseline hides accepted debt; one summary line for what is new keeps fresh drift visible next to it. Emitted from 0.19 with --finding-baseline.",
+    rationale: "A finding baseline hides accepted debt; one summary line for what is new keeps fresh drift visible next to it. Emitted with --finding-baseline.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/token-cvd-indistinct": {
     basis: "best-practice",
@@ -518,7 +518,7 @@ export const RULE_METADATA = {
     rationale: "Status or chart colours that collapse under colour-vision-deficiency simulation cannot be told apart by colour-blind users when colour is the only cue.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/design-md-token-like-ignored": {
     basis: "design-system",
@@ -526,7 +526,7 @@ export const RULE_METADATA = {
     rationale: "A token-like value under an unrecognised DESIGN.md key is silently dropped, so the design spec and the compiled tokens disagree.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/ci-soft-skip": {
     basis: "meta",
@@ -534,7 +534,7 @@ export const RULE_METADATA = {
     rationale: "A requested audit stage was skipped rather than run, so a green result does not mean that stage passed.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/provenance-stale": {
     basis: "design-system",
@@ -542,7 +542,7 @@ export const RULE_METADATA = {
     rationale: "A compiled token bundle whose recorded source hash no longer matches the source tokens ships values the design system has since changed.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/semantic-orphan-var": {
     basis: "design-system",
@@ -550,7 +550,7 @@ export const RULE_METADATA = {
     rationale: "An unused semantic custom property is dead weight that misleads maintainers about which tokens are in use.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/unused-ignore": {
     basis: "meta",
@@ -558,7 +558,7 @@ export const RULE_METADATA = {
     rationale: "A stale dsaf-ignore comment suppresses nothing today and may hide a real finding introduced later.",
     fixable: false,
     maturity: "stable",
-    since: "0.4.0",
+    since: "2026.12.1",
   },
   "dsaf/design-md-incomplete": {
     basis: "design-system",
@@ -566,7 +566,7 @@ export const RULE_METADATA = {
     rationale: "A DESIGN.md without state, accessibility or intent sections leaves designers, engineers and coding agents to guess, producing inconsistent UI.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/css-proliferation": {
     basis: "engineering",
@@ -574,7 +574,7 @@ export const RULE_METADATA = {
     rationale: "Many near-duplicate z-index, shadow, radius and duration values make the stylesheet hard to maintain and visually inconsistent.",
     fixable: false,
     maturity: "stable",
-    since: "0.10.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-heading-orphan": {
     basis: "best-practice",
@@ -582,7 +582,7 @@ export const RULE_METADATA = {
     rationale: "A single word stranded on a heading's last line looks unbalanced and weakens the headline.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-justified-text": {
     basis: "best-practice",
@@ -590,7 +590,7 @@ export const RULE_METADATA = {
     rationale: "Fully justified text creates uneven word gaps that make reading harder, particularly for people with dyslexia.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-all-caps-body": {
     basis: "best-practice",
@@ -598,7 +598,7 @@ export const RULE_METADATA = {
     rationale: "Long passages in capitals read more slowly and can be spelled out letter by letter by some screen readers.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-edge-flush": {
     basis: "best-practice",
@@ -606,7 +606,7 @@ export const RULE_METADATA = {
     rationale: "Cards touching the viewport edge look broken and are harder to read on small screens.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/slop-ai-tell": {
     basis: "best-practice",
@@ -614,7 +614,7 @@ export const RULE_METADATA = {
     rationale: "Generic template aesthetics make the product look unconsidered and reduce user trust.",
     fixable: false,
     maturity: "stable",
-    since: "0.11.0",
+    since: "2026.12.1",
   },
   "dsaf/adoption-low": {
     basis: "design-system",
@@ -622,7 +622,7 @@ export const RULE_METADATA = {
     rationale: "Raw native controls used instead of design-system components miss the system's styling, behaviour and accessibility fixes.",
     fixable: false,
     maturity: "stable",
-    since: "0.12.0",
+    since: "2026.12.1",
   },
   "dsaf/story-coverage-gap": {
     basis: "design-system",
@@ -630,7 +630,7 @@ export const RULE_METADATA = {
     rationale: "Components without stories have no documented, reviewable states, so regressions go unnoticed.",
     fixable: false,
     maturity: "stable",
-    since: "0.12.0",
+    since: "2026.12.1",
   },
   "dsaf/design-md-orphan-token": {
     basis: "design-system",
@@ -638,7 +638,7 @@ export const RULE_METADATA = {
     rationale: "A colour token nothing references is dead weight that misleads maintainers about the real palette.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/design-md-section-order": {
     basis: "design-system",
@@ -646,7 +646,7 @@ export const RULE_METADATA = {
     rationale: "DESIGN.md sections out of canonical order are harder for people and tooling to find and compare.",
     fixable: true,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/token-grade-contrast": {
     basis: "design-system",
@@ -654,7 +654,7 @@ export const RULE_METADATA = {
     rationale: "A tonal scale that breaks the grade-difference contrast rule makes it unsafe to pick text/background pairs by step number.",
     fixable: false,
     maturity: "stable",
-    since: "0.14.0",
+    since: "2026.12.1",
   },
   "dsaf/manifest-coverage-gap": {
     basis: "design-system",
@@ -662,7 +662,7 @@ export const RULE_METADATA = {
     rationale: "A shipped component or template that the design-system manifest does not list is invisible to the tools and agents that read the manifest.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-focus-pixel-fail": {
     basis: "wcag-failure",
@@ -670,7 +670,7 @@ export const RULE_METADATA = {
     rationale: "A control whose rendered appearance does not visibly change on keyboard focus leaves sighted keyboard users unable to tell where they are.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-text-spacing-clip": {
     basis: "wcag-failure",
@@ -678,7 +678,7 @@ export const RULE_METADATA = {
     rationale: "Text that clips when users increase line, letter, word or paragraph spacing becomes unreadable for people with dyslexia or low vision who need those overrides.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-zoom-200-clip": {
     basis: "wcag-failure",
@@ -686,7 +686,7 @@ export const RULE_METADATA = {
     rationale: "Content that clips or overflows when text is enlarged to 200% is lost to low-vision users who rely on text resizing.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-ios-input-zoom": {
     basis: "best-practice",
@@ -694,7 +694,7 @@ export const RULE_METADATA = {
     rationale: "Inputs below 16px make iOS Safari zoom the page on focus, disorienting mobile users.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-dark-light-patch": {
     basis: "best-practice",
@@ -702,7 +702,7 @@ export const RULE_METADATA = {
     rationale: "A bright unthemed patch on a dark page causes glare and looks broken to dark-mode users.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-theme-scope-leak": {
     basis: "design-system",
@@ -710,7 +710,7 @@ export const RULE_METADATA = {
     rationale: "A nested scope or portal that does not inherit the active theme renders in the wrong colours.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-diacritic-clip": {
     basis: "best-practice",
@@ -718,7 +718,7 @@ export const RULE_METADATA = {
     rationale: "Clipped diacritics change or obscure words for readers of Vietnamese and other accented scripts.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-invalid-disabled-distinction": {
     basis: "best-practice",
@@ -726,7 +726,7 @@ export const RULE_METADATA = {
     rationale: "If invalid and disabled fields look alike, users cannot tell an error they must fix from a field they cannot edit.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-zero-js-fail": {
     basis: "best-practice",
@@ -734,7 +734,7 @@ export const RULE_METADATA = {
     rationale: "A page that collapses without JavaScript shows nothing to users on slow or failed script loads.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/craft-accent-area-budget": {
     basis: "best-practice",
@@ -742,7 +742,7 @@ export const RULE_METADATA = {
     rationale: "Overusing the accent colour removes its ability to draw attention to primary actions.",
     fixable: false,
     maturity: "stable",
-    since: "0.15.0",
+    since: "2026.12.1",
   },
   "dsaf/rsc-barrel-use-client": {
     basis: "engineering",
@@ -750,7 +750,7 @@ export const RULE_METADATA = {
     rationale: "A blanket 'use client' on a barrel file forces every re-exported module into the client bundle, increasing download size for all users.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/registry-schema-invalid": {
     basis: "design-system",
@@ -758,7 +758,7 @@ export const RULE_METADATA = {
     rationale: "An invalid component registry or unsafe file path breaks or endangers consumers who install components from it.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/optional-peer-leak": {
     basis: "engineering",
@@ -766,7 +766,7 @@ export const RULE_METADATA = {
     rationale: "Statically importing an optional peer forces every consumer to install or bundle a dependency they do not use.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/duplicate-animation-lib": {
     basis: "engineering",
@@ -774,7 +774,7 @@ export const RULE_METADATA = {
     rationale: "Shipping several animation libraries increases bundle weight and produces inconsistent motion timing.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/motion-raw-timing": {
     basis: "engineering",
@@ -782,7 +782,7 @@ export const RULE_METADATA = {
     rationale: "Hard-coded durations and easings bypass motion tokens, so motion cannot be tuned or reduced consistently in one place.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/bundle-gzip-budget": {
     basis: "engineering",
@@ -790,7 +790,7 @@ export const RULE_METADATA = {
     rationale: "A bundle over the size budget slows first load, most of all for users on slow networks and low-end devices.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/component-parity-gap": {
     basis: "design-system",
@@ -798,7 +798,7 @@ export const RULE_METADATA = {
     rationale: "A component shipped without its story, test, docs or manifest entry cannot be verified or discovered by consumers.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/bilingual-parity-gap": {
     basis: "best-practice",
@@ -806,7 +806,7 @@ export const RULE_METADATA = {
     rationale: "Missing translation keys show users of that locale raw keys or text in the wrong language.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/llms-txt-missing": {
     basis: "engineering",
@@ -814,7 +814,7 @@ export const RULE_METADATA = {
     rationale: "Without an llms.txt index, coding agents cannot find the design system's tokens and rules and generate off-system UI.",
     fixable: false,
     maturity: "stable",
-    since: "0.16.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-reflow-400-overflow": {
     basis: "wcag-failure",
@@ -822,7 +822,7 @@ export const RULE_METADATA = {
     rationale: "Content that needs two-dimensional scrolling at 320 CSS px forces low-vision users at 400% zoom to scroll sideways to read every line.",
     fixable: false,
     maturity: "stable",
-    since: "0.17.0",
+    since: "2026.12.1",
   },
   "dsaf/shadow-part-drift": {
     basis: "design-system",
@@ -830,7 +830,7 @@ export const RULE_METADATA = {
     rationale: "Hard-coded or !important ::part() overrides bypass the web component's tokens and break when the component changes.",
     fixable: false,
     maturity: "stable",
-    since: "0.17.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-table-headers": {
     basis: "wcag-failure",
@@ -838,7 +838,7 @@ export const RULE_METADATA = {
     rationale: "A rendered data table without header cells gives screen-reader users no way to know what each cell means.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-overflow": {
     basis: "best-practice",
@@ -846,7 +846,7 @@ export const RULE_METADATA = {
     rationale: "Horizontal overflow hides content or forces two-dimensional scrolling, which is hardest for zoom and mobile users.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-layout-clip": {
     basis: "best-practice",
@@ -854,7 +854,7 @@ export const RULE_METADATA = {
     rationale: "Clipped or crushed components hide information that sighted users are expected to read.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-target-size": {
     basis: "wcag-failure",
@@ -862,7 +862,7 @@ export const RULE_METADATA = {
     rationale: "Small or partly off-screen targets cause mis-taps for people with limited dexterity.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-contrast": {
     basis: "wcag-failure",
@@ -870,7 +870,7 @@ export const RULE_METADATA = {
     rationale: "Low rendered contrast makes text and controls unreadable for low-vision users.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-focus-leak": {
     basis: "best-practice",
@@ -878,7 +878,7 @@ export const RULE_METADATA = {
     rationale: "Keyboard focus that lands on invisible elements leaves keyboard users lost.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-keyboard-trap": {
     basis: "wcag-failure",
@@ -886,7 +886,7 @@ export const RULE_METADATA = {
     rationale: "A keyboard user who tabs into a component and cannot tab out can no longer use the page.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-disabled-contrast": {
     basis: "best-practice",
@@ -894,7 +894,7 @@ export const RULE_METADATA = {
     rationale: "A disabled label that is too faint to read hides what the control would do; WCAG 1.4.3 exempts disabled controls, so this is advice.",
     fixable: false,
     maturity: "experimental",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-covered-text": {
     basis: "best-practice",
@@ -902,7 +902,7 @@ export const RULE_METADATA = {
     rationale: "Text hidden behind another element cannot be read by sighted users.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-rtl": {
     basis: "best-practice",
@@ -910,7 +910,7 @@ export const RULE_METADATA = {
     rationale: "Wrong direction or broken joining makes right-to-left text hard or impossible to read.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-shell-contract": {
     basis: "meta",
@@ -918,7 +918,7 @@ export const RULE_METADATA = {
     rationale: "Reviewers rely on the shell controls to compare Before and After under the same conditions.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-interaction-fail": {
     basis: "engineering",
@@ -926,7 +926,7 @@ export const RULE_METADATA = {
     rationale: "A control that breaks the page when used blocks every user of that feature.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-screenshot-diff": {
     basis: "engineering",
@@ -934,7 +934,7 @@ export const RULE_METADATA = {
     rationale: "Unreviewed visual changes can ship regressions nobody intended.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/runtime-wiring-diff": {
     basis: "engineering",
@@ -942,7 +942,7 @@ export const RULE_METADATA = {
     rationale: "Dropped links, fields or ids break navigation, form submission and automated tests.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-image-alt": {
     basis: "wcag-failure",
@@ -950,7 +950,7 @@ export const RULE_METADATA = {
     rationale: "An image without an alt attribute is announced by file name or skipped, so screen-reader users miss its content.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-html-has-lang": {
     basis: "wcag-failure",
@@ -958,7 +958,7 @@ export const RULE_METADATA = {
     rationale: "Without a page language, screen readers pronounce the content with the wrong speech rules.",
     fixable: true,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-document-title": {
     basis: "wcag-failure",
@@ -966,7 +966,7 @@ export const RULE_METADATA = {
     rationale: "Without a title, screen-reader and tab users cannot identify the page or tell it apart from others.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-label": {
     basis: "wcag-failure",
@@ -974,7 +974,7 @@ export const RULE_METADATA = {
     rationale: "A form field without an accessible label is announced only as 'edit text', so screen-reader and speech-input users do not know what to enter.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-select-name": {
     basis: "wcag-failure",
@@ -982,7 +982,7 @@ export const RULE_METADATA = {
     rationale: "A select without an accessible name is announced only as 'combo box', so screen-reader users do not know what they are choosing.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-click-events-have-key-events": {
     basis: "wcag-failure",
@@ -990,7 +990,7 @@ export const RULE_METADATA = {
     rationale: "A click handler on a non-interactive element with no keyboard handler cannot be operated by keyboard users.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-interactive-supports-focus": {
     basis: "wcag-failure",
@@ -998,7 +998,7 @@ export const RULE_METADATA = {
     rationale: "An element with an interactive role that cannot receive focus cannot be reached or operated by keyboard users.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-positive-tabindex": {
     basis: "best-practice",
@@ -1006,7 +1006,7 @@ export const RULE_METADATA = {
     rationale: "A positive tabindex pulls the element out of DOM order, making the keyboard focus sequence unpredictable (a WCAG 2.4.3 failure only when the resulting order breaks meaning or operability).",
     fixable: true,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-no-autofocus": {
     basis: "best-practice",
@@ -1014,7 +1014,7 @@ export const RULE_METADATA = {
     rationale: "Moving focus on load skips screen-reader users past preceding content and can disorient keyboard users.",
     fixable: true,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-aria-roles": {
     basis: "wcag-failure",
@@ -1022,7 +1022,7 @@ export const RULE_METADATA = {
     rationale: "An invalid role is ignored by assistive technology, so the element's purpose is not conveyed to screen-reader users.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-aria-props": {
     basis: "wcag-failure",
@@ -1030,7 +1030,7 @@ export const RULE_METADATA = {
     rationale: "A misspelled aria-* attribute is ignored, so the name, state or relationship it was meant to convey never reaches assistive technology.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-aria-valid-attr-value": {
     basis: "wcag-failure",
@@ -1038,7 +1038,7 @@ export const RULE_METADATA = {
     rationale: "An invalid ARIA attribute value is ignored or misreported, so screen-reader users get the wrong state.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-aria-required-attr": {
     basis: "wcag-failure",
@@ -1046,7 +1046,7 @@ export const RULE_METADATA = {
     rationale: "A role missing its required state (such as aria-checked) cannot report that state, so screen-reader users cannot tell whether it is on or off.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-aria-hidden-focus": {
     basis: "wcag-failure",
@@ -1054,7 +1054,7 @@ export const RULE_METADATA = {
     rationale: "A focusable control inside aria-hidden content receives keyboard focus but is silent to screen readers, leaving users on an unannounced element.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-no-distracting-elements": {
     basis: "wcag-failure",
@@ -1062,7 +1062,7 @@ export const RULE_METADATA = {
     rationale: "Marquee and blink content moves or flashes with no way to stop it, distracting users with attention or cognitive disabilities.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-media-has-caption": {
     // Markup cannot tell a silent video, burnt-in captions or a transcript from a real WCAG 1.2.2 failure
@@ -1072,7 +1072,7 @@ export const RULE_METADATA = {
     rationale: "Video with sound and no captions excludes deaf and hard-of-hearing users from its audio content.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-frame-title": {
     basis: "wcag-failure",
@@ -1080,7 +1080,7 @@ export const RULE_METADATA = {
     rationale: "An iframe without an accessible name is announced only as 'frame', so screen-reader users cannot decide whether to enter it.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-no-duplicate-id": {
     basis: "best-practice",
@@ -1088,7 +1088,7 @@ export const RULE_METADATA = {
     rationale: "Duplicate ids can make label and ARIA references resolve to the wrong element (WCAG 4.1.1 Parsing was removed in WCAG 2.2).",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-nested-interactive": {
     basis: "wcag-failure",
@@ -1096,7 +1096,7 @@ export const RULE_METADATA = {
     rationale: "A control nested inside another control is not exposed consistently, so assistive technology may skip it or announce the wrong role.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-button-name": {
     basis: "wcag-failure",
@@ -1104,7 +1104,7 @@ export const RULE_METADATA = {
     rationale: "A button without an accessible name is announced only as 'button', so screen-reader and speech-input users cannot tell what it does.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-link-name": {
     basis: "wcag-failure",
@@ -1112,7 +1112,7 @@ export const RULE_METADATA = {
     rationale: "A link without an accessible name is announced only as 'link' or by its URL, so screen-reader users cannot tell where it goes.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-anchor-is-valid": {
     basis: "best-practice",
@@ -1120,7 +1120,7 @@ export const RULE_METADATA = {
     rationale: "A placeholder href makes a link that goes nowhere or behaves like a button, misleading screen-reader users about what activating it will do.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-autocomplete-valid": {
     basis: "wcag-failure",
@@ -1128,7 +1128,7 @@ export const RULE_METADATA = {
     rationale: "An invalid autocomplete token stops browsers and assistive technology from identifying and filling the field, which hurts users with cognitive or motor disabilities.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-table-headers": {
     basis: "wcag-failure",
@@ -1136,7 +1136,7 @@ export const RULE_METADATA = {
     rationale: "A data table without header cells gives screen-reader users no way to know what each cell means.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-landmark-unique": {
     basis: "best-practice",
@@ -1144,7 +1144,7 @@ export const RULE_METADATA = {
     rationale: "Several nav landmarks with the same or no name make it harder for screen-reader users to jump to the right region.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-landmark-main": {
     basis: "best-practice",
@@ -1152,7 +1152,7 @@ export const RULE_METADATA = {
     rationale: "Without a main landmark, screen-reader users cannot jump straight to the primary content.",
     fixable: false,
     maturity: "stable",
-    since: "0.19.0",
+    since: "2026.12.1",
   },
   "dsaf/a11y-heading-order": {
     basis: "best-practice",
@@ -1160,6 +1160,6 @@ export const RULE_METADATA = {
     rationale: "Skipped heading levels make the page outline harder to follow for screen-reader users who navigate by heading.",
     fixable: false,
     maturity: "stable",
-    since: "0.18.0",
+    since: "2026.12.1",
   },
 };

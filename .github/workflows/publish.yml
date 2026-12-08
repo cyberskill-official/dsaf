@@ -22,6 +22,9 @@ jobs:
   publish:
     needs: ci
     runs-on: ubuntu-latest
+    # Give this environment required reviewers (Settings > Environments) and name it in the npm trusted publisher,
+    # so a tag push alone cannot publish.
+    environment: npm-release
     permissions:
       contents: read
       id-token: write
@@ -163,6 +166,16 @@ jobs:
             }
             console.log(`Bundled npm v${ver} satisfies >= 11.5.1 OIDC Trusted Publishing requirement.`);
           '
+      - name: Refuse a commit that is not on main
+        # ponytail: main only; a maintenance line (maintenance-v<major>) needs its branch added here first.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...main" --jq .status)
+          case "$status" in
+            ahead|identical) echo "Commit is on main ($status)." ;;
+            *) echo "ERROR: ${GITHUB_SHA} is not an ancestor of main (compare status: $status)." >&2; exit 1 ;;
+          esac
       - name: Publish @cyberskill/dsaf with provenance
         env:
           NPM_TAG: ${{ steps.release_meta.outputs.npm_tag }}

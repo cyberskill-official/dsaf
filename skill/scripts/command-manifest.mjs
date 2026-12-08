@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Single-Source Command & MCP Tool Manifest.
+ * DSAF v2026.12.3 — Single-Source Command & MCP Tool Manifest.
  * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
  */
 
@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const MANIFEST_VERSION = "2026.12.2";
+export const MANIFEST_VERSION = "2026.12.3";
 
 function canonPathSimple(p) {
   try {
@@ -440,7 +440,6 @@ export const MCP_TOOL_DEFINITIONS = [
         cdp: { type: "string", description: "Optional CDP port or WebSocket/HTTP endpoint." },
         patch: { type: "string", description: "Optional non-destructive CSS declarations preview (e.g. 'color: #0f172a; background-color: #ffffff')." },
         patchSample: { type: "object", description: "Optional post-patch element sample object for offline patch-delta inspection." },
-        interactive: { type: "boolean", description: "Inject click-to-inspect + live CSS-patch HUD overlay on live/CDP page." },
         sample: { type: "object", description: "Optional pre-captured element sample object (pure offline inspection)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
@@ -497,7 +496,7 @@ export function getManifest(version = MANIFEST_VERSION) {
 }
 
 function runSelfTest() {
-  assert.equal(MANIFEST_VERSION, "2026.12.2");
+  assert.equal(MANIFEST_VERSION, "2026.12.3");
   assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
   assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
 
@@ -541,6 +540,10 @@ function runSelfTest() {
   }
   assert.deepEqual(CLI_COMMANDS.rules.defaultArgs, ["--mode", "rules"]);
   assert.deepEqual(CLI_COMMANDS.inspect.defaultArgs, ["--inspect"]);
+  // The overlay is CLI only (dsaf inspect --interactive); the MCP tool must not offer it to a model.
+  assert.equal(Object.hasOwn(MCP_TOOL_DEFINITIONS.find((t) => t.name === "dsaf_inspect").inputSchema.properties, "interactive"), false);
+  // Boolean runtime flags must not be listed as value flags, or `dsaf check` would swallow the argument after them.
+  for (const boolFlag of ["--no-sandbox", "--same-origin-only"]) assert.equal(CHECK_VALUE_FLAGS.has(boolFlag), false);
 
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(scriptDir, "../..");

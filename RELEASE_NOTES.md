@@ -4,7 +4,23 @@ Version highlights for **DSAF (`@cyberskill/dsaf`)**. Versions are `YYYY.M.N`: t
 
 ---
 
-## v2026.12.2 (unreleased, dist-tag `next`) — security fixes
+## v2026.12.3 (unreleased, dist-tag `next`) — hardening
+
+Hardening that the security review recommended and the owner decided on.
+
+### Behaviour change
+
+- **Chromium runs in its OS sandbox.** `dsaf runtime`, `dsaf inspect` and the browser checks of `check` / `audit` start Chromium with the sandbox on. In a container or CI job that runs as root, or on a host that forbids unprivileged user namespaces, pass `--no-sandbox` to `runtime` / `inspect` or set `DSAF_NO_SANDBOX=1`; the launch error names both.
+- **Audited pages cannot navigate away or open popups.** A web page cannot take its tab to `file:`, `data:` or another non-web scheme, and a local file cannot navigate outside its own directory or to the web. Popups are closed. Cross-origin web navigation (login, SSO) is still allowed; `--same-origin-only` blocks it. Each blocked navigation or closed popup is listed once per page in `consoleErrors` (JSON) and under the `FILE` line (text), prefixed `dsaf navigation policy:`, and does not change the verdict. With `--cdp` only the audited tab is restricted.
+- **MCP `dsaf_inspect` no longer accepts `interactive`.** The click-to-inspect overlay can only be injected from the CLI (`dsaf inspect --interactive`). An MCP client that still sends the argument is ignored.
+- **User-scope MCP entry points at the install.** `dsaf setup` and `dsaf mcp install` with `--scope user` (the default for `setup`) write `node <absolute path>/bin/dsaf.mjs mcp` when DSAF is installed, so the project an agent is opened in can no longer choose the code that runs as the MCP server. Run through `npx`, they write `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@<version> mcp` and say how to get the path-based entry. Project-scope configs and `--track-latest` are unchanged. `dsaf update` leaves a path-based entry alone and reports it as up to date, outdated or broken; `dsaf doctor` adds an `mcp_entry` check when one exists. Run `dsaf setup` again to migrate an existing entry.
+- **Every rule's `since` is `2026.12.1`.** Pin the gate with `--rule-set 2026.12`. A three-part pin such as `2026.12.1` is compared in full, so rules added in a later release of the same month do not block; a two-part pin covers the whole month.
+
+### Release process
+
+- `publish.yml` runs in the GitHub environment `npm-release` and refuses a commit that is not on `main`.
+
+## v2026.12.2 (2026-12-08, dist-tag `next`) — security fixes
 
 Fixes for the 23 findings of the first whole-codebase security review (3 medium, 20 low; none high or critical). Upgrade from `2026.12.1`.
 
@@ -46,4 +62,3 @@ The first release of `@cyberskill/dsaf` and of the GitHub Action `cyberskill-off
 - Files nested deeper than 256 levels of JSX or template expressions are reported as not analysed.
 - `dsaf runtime --shard` splits only the first `--max-stories` stories (default 8).
 - Some secondary commands print absolute paths in `--json` output outside a git checkout.
-- Rule metadata carries `since` values from before the calendar version scheme (`0.18.0`, `0.19.0`); `--rule-set 2026.12` includes all of them.

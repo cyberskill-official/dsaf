@@ -35,7 +35,7 @@
     },
     "ruleSet": {
       "type": "string",
-      "description": "Optional (0.19+). The rule set the baseline was written against, as major.minor: the `--rule-set` / config `ruleSet` pin of that run, else the version of the tool that wrote it. Together with `engine_version` and `profile` it lets a later run warn when it compares against a baseline written by another major.minor version, gate profile or rule set."
+      "description": "Optional. The rule set the baseline was written against, as major.minor: the `--rule-set` / config `ruleSet` pin of that run, else the version of the tool that wrote it. Together with `engine_version` and `profile` it lets a later run warn when it compares against a baseline written by another major.minor version, gate profile or rule set."
     },
     "generated": {
       "type": "string"

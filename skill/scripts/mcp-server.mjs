@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
+ * DSAF v2026.12.3 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
  * Exposes 16 audit, inspect, manifest, rule-routing, diff-classification & dry-run preview tools
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
 
-export const MCP_SERVER_VERSION = "2026.12.2";
+export const MCP_SERVER_VERSION = "2026.12.3";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const TOOL_DEFINITIONS = MCP_TOOL_DEFINITIONS;
@@ -353,13 +353,13 @@ async function executeTool(name, args = {}) {
           url: optString(args, "url") || args.sample.url || "",
           patch,
           patchSample,
-          interactiveOverlayInjected: Boolean(args.interactive),
         });
       }
       const rtArgs = ["--inspect", "--json"];
       if (selector) rtArgs.push("--selector", selector);
       if (patch) rtArgs.push("--patch", patch);
-      if (args.interactive) rtArgs.push("--interactive");
+      // No `interactive` argument: a model-chosen call must not put a click-capturing overlay on the user's live tab
+      // (CLI only: dsaf inspect --interactive). A client that still sends it is ignored like any unknown argument.
       const cdp = optString(args, "cdp");
       if (cdp) {
         rtArgs.push("--cdp", cdp);
@@ -1724,6 +1724,22 @@ function assertWritableMcpPath(targetPath, projectRoot = null) {
   }
 }
 
+// A user-scope MCP entry is started by the agent client inside whatever project is open, so that project must not get
+// to pick the code. Stable install: launch this copy by absolute path. npx cache / temp run (no stable path to point at):
+// keep the pinned npx form but resolve from a directory outside any project.
+const DSAF_BIN = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "bin", "dsaf.mjs");
+
+export function isStableInstallPath(binPath, tmpRoots = [tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])]) {
+  if (!existsSync(binPath)) return false;
+  const bin = canonPathSimple(binPath);
+  // ponytail: path heuristic (npm `_npx` cache, pnpm `dlx` cache, OS temp dir); add a segment when another runner's cache shows up.
+  if (bin.split(/[\\/]/).some((seg) => seg === "_npx" || seg === "dlx")) return false;
+  return !tmpRoots.some((t) => {
+    const rel = relative(canonPathSimple(t), bin);
+    return !rel.startsWith("..") && !isAbsolute(rel);
+  });
+}
+
 export function installMcpConfig(opts = {}) {
   if (opts.pin && opts.packageTag !== undefined && opts.packageTag !== null) {
     throw new Error("Cannot combine --pin and --tag; choose one package specifier.");
@@ -1748,6 +1764,16 @@ export function installMcpConfig(opts = {}) {
     command: "npx",
     args: ["-y", pkgSpec, "mcp"],
   };
+  // Pinned user-scope entries only: project scope (committed, shared) and unpinned specs (--track-latest, dist-tags) keep the form above.
+  const binPath = opts.dsafBin || DSAF_BIN;
+  const userLaunch = !/^@cyberskill\/dsaf@v?\d/.test(pkgSpec) ? null : isStableInstallPath(binPath, opts.tmpRoots) ? "path" : "npx-prefix";
+  const prefixDir = userLaunch === "npx-prefix" && targets.some((t) => t.scope === "user") ? join(resolve(opts.home || homedir()), ".dsaf", "npx") : null;
+  const userEntry =
+    userLaunch === "path"
+      ? { command: "node", args: [binPath, "mcp"] }
+      : prefixDir
+      ? { command: "npx", args: ["--prefix", prefixDir, "-y", pkgSpec, "mcp"] }
+      : serverEntry;
   const projectRoot = opts.dir === undefined && targets.some((t) => t.scope === "project") ? resolve(opts.cwd || process.cwd()) : null;
   if (projectRoot !== null) {
     try {
@@ -1789,14 +1815,16 @@ export function installMcpConfig(opts = {}) {
       ...existing,
       mcpServers: {
         ...(existing.mcpServers || {}),
-        dsaf: serverEntry,
+        dsaf: t.scope === "user" ? userEntry : serverEntry,
       },
     };
     planned.push({ t, merged });
   }
   const results = [];
   for (const { t, merged } of planned) {
+    const launch = t.scope === "user" ? userLaunch : null;
     if (!opts.dryRun) {
+      if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true }); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
       writeFileSync(t.path, JSON.stringify(merged, null, 2) + "\n", "utf8");
     }
@@ -1807,6 +1835,8 @@ export function installMcpConfig(opts = {}) {
       dryRun: Boolean(opts.dryRun),
       serverKey: "dsaf",
       packageSpec: pkgSpec,
+      ...(launch ? { launch } : {}),
+      ...(launch === "path" ? { binPath } : {}),
     });
   }
   return results;
@@ -2010,6 +2040,38 @@ async function runSelfTest() {
     installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true });
     assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
     assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true, pin: true, dryRun: true }), /Cannot combine --track-latest/);
+    // User scope: a stable install is launched by absolute path; an npx cache / temp run keeps pinned npx with a --prefix outside any project;
+    // --track-latest and project scope keep the plain npx forms; a dry run writes nothing.
+    const usStable = join(scratch, "us-inst/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    const usNpx = join(scratch, "_npx/abc123/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    for (const b of [usStable, usNpx]) {
+      mkdirSync(dirname(b), { recursive: true });
+      writeFileSync(b, "");
+    }
+    const usNoTmp = [join(scratch, "not-the-temp-dir")];
+    assert.equal(isStableInstallPath(usStable, usNoTmp), true);
+    assert.equal(isStableInstallPath(usNpx, usNoTmp), false, "a path under an _npx cache is not a stable install");
+    assert.equal(isStableInstallPath(usStable), false, "a path under the OS temp dir is not a stable install");
+    assert.equal(isStableInstallPath(join(scratch, "us-missing/bin/dsaf.mjs"), usNoTmp), false);
+    const usHome = join(scratch, "us-home");
+    mkdirSync(usHome, { recursive: true });
+    const usRead = () => JSON.parse(readFileSync(join(usHome, ".claude.json"), "utf8")).mcpServers.dsaf;
+    const usDry = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usNpx, tmpRoots: usNoTmp, dryRun: true });
+    assert.equal(usDry[0].launch, "npx-prefix");
+    assert.equal(existsSync(join(usHome, ".claude.json")) || existsSync(join(usHome, ".dsaf")), false);
+    const usPath = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usStable, tmpRoots: usNoTmp });
+    assert.deepEqual(usRead(), { command: "node", args: [usStable, "mcp"] });
+    assert.equal(usPath[0].launch, "path");
+    assert.equal(existsSync(join(usHome, ".dsaf")), false);
+    for (const [bin, roots] of [[usNpx, usNoTmp], [usStable, undefined]]) {
+      installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: bin, tmpRoots: roots });
+      assert.deepEqual(usRead(), { command: "npx", args: ["--prefix", join(usHome, ".dsaf", "npx"), "-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
+      assert.ok(statSync(join(usHome, ".dsaf/npx")).isDirectory());
+    }
+    installMcpConfig({ agent: "claude", scope: "user", home: usHome, trackLatest: true, dsafBin: usStable, tmpRoots: usNoTmp });
+    assert.deepEqual(usRead(), { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
+    assert.equal(installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, dsafBin: usStable, tmpRoots: usNoTmp })[0].launch, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
     installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, pin: true });
     assert.deepEqual(
       JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf,
@@ -3692,6 +3754,7 @@ async function runSelfTest() {
           name: "dsaf_inspect",
           arguments: {
             selector: "#save",
+            interactive: true,
             sample: {
               found: true,
               tag: "button",
@@ -3714,6 +3777,8 @@ async function runSelfTest() {
       assert.equal(parsedInsp.schema, "dsaf-inspect/1");
       assert.equal(parsedInsp.found, true);
       assert.ok(parsedInsp.element.colors.wcagContrast > 6);
+      assert.equal(parsedInsp.interactiveOverlayInjected, undefined, "dsaf_inspect must ignore 'interactive' (overlay injection is CLI only)");
+      assert.equal(Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_inspect").inputSchema.properties, "interactive"), false);
       const inspDenseRes = await dispatch({
         jsonrpc: "2.0",
         id: 7011,
@@ -3874,6 +3939,9 @@ if (isEntrypoint) {
         } else {
           for (const r of results) {
             console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${r.agent}/${r.scope}) -> ${r.path}`);
+          }
+          if (results.some((r) => r.launch === "npx-prefix")) {
+            console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");
           }
           console.log("DSAF_MCP_INSTALL_COMPLETE");
         }

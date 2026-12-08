@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * Project and organisation policy file (D4).
- * DSAF v2026.12.2 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
+ * DSAF v2026.12.3 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
  *
  * {
  *   "extends": "../org-policy/dsaf.config.json" | "@org/dsaf-policy" | [ ... ],
  *   "profile": "wcag22-aa",                 // gate profile (see ci-report.mjs GATE_PROFILES)
- *   "ruleSet": "0.18",                      // pin the gate to the rules of a version
+ *   "ruleSet": "2026.12",                   // pin the gate to the rules of a version
  *   "rules": { "dsaf/hardcoded-color": "error", "dsaf/craft-tiny-text": "off" },   // off | warn | error
  *   "ignores": ["legacy/**", "**\/*.generated.css"],
  *   "failOnUnanalysed": true,
@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const CONFIG_VERSION = "2026.12.2";
+export const CONFIG_VERSION = "2026.12.3";
 export const CONFIG_FILE = "dsaf.config.json";
 const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
@@ -66,7 +66,7 @@ function readOne(file) {
   if (!json || typeof json !== "object" || Array.isArray(json)) fail(file, "must be a JSON object");
   for (const k of Object.keys(json)) if (!KEYS.includes(k)) fail(file, `unknown key "${k}" (allowed: ${KEYS.join(", ")})`);
   if (json.profile !== undefined && !PROFILES.includes(json.profile)) fail(file, `"profile" must be one of ${PROFILES.join(", ")}`);
-  if (json.ruleSet !== undefined && !/^\d+\.\d+(?:\.\d+)?$/.test(String(json.ruleSet))) fail(file, `"ruleSet" must be a version such as "0.18"`);
+  if (json.ruleSet !== undefined && !/^\d+\.\d+(?:\.\d+)?$/.test(String(json.ruleSet))) fail(file, `"ruleSet" must be a version such as "2026.12"`);
   if (json.rules !== undefined) {
     if (!json.rules || typeof json.rules !== "object" || Array.isArray(json.rules)) fail(file, `"rules" must be an object`);
     for (const [id, lvl] of Object.entries(json.rules)) if (!LEVELS.includes(lvl)) fail(file, `rule "${id}" must be one of ${LEVELS.join(", ")}`);

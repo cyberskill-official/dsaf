@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.2 — No-Silent-Regression Gate, Churn-Proof Baselines & Receipt Verifier (`audit-diff`).
+ * DSAF v2026.12.3 — No-Silent-Regression Gate, Churn-Proof Baselines & Receipt Verifier (`audit-diff`).
  * Compares two `dsaf-scores/2` JSON files across system, usability, or visual audits,
  * manages rename/format-proof `dsaf-finding-baseline/2` finding baselines (legacy `dsaf-baseline/1` still read), and verifies SHA-256 evidence receipts.
  * Exits 1 on any unapproved per-criterion score regression or new baselined finding violation.
@@ -18,7 +18,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertWritableOutputFile, escMdCell, exitAfterStdoutFlush, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
-export const DIFF_VERSION = "2026.12.2";
+export const DIFF_VERSION = "2026.12.3";
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -1884,8 +1884,9 @@ function runSelfTest() {
     {
       assert.equal(d6Doc.ruleSet, effectiveRuleSet());
       assert.equal(effectiveRuleSet(), /^\d+\.\d+/.exec(DIFF_VERSION)[0]);
-      assert.equal(effectiveRuleSet([0, 18]), "0.18");
-      assert.equal(writeFindingBaseline({ profile: "strict", ruleSet: "0.18", ciFindings: [fT] }, join(d6Tmp, "pinned.json"), { repoRoot: repoA }).ruleSet, "0.18");
+      assert.equal(effectiveRuleSet([2026, 11]), "2026.11");
+      assert.equal(effectiveRuleSet([2026, 12, 1]), "2026.12");
+      assert.equal(writeFindingBaseline({ profile: "strict", ruleSet: "2026.11", ciFindings: [fT] }, join(d6Tmp, "pinned.json"), { repoRoot: repoA }).ruleSet, "2026.11");
       assert.equal(d6Doc.engine_version, DIFF_VERSION);
       const stderrLines = [];
       const origError = console.error;
@@ -1900,11 +1901,11 @@ function runSelfTest() {
         assert.equal("baselineMismatch" in diffFindingsAgainstBaseline(cur, oldDoc, { repoRoot: repoA, profile: "wcag22-aa" }), false);
         assert.equal("baselineMismatch" in diffFindingsAgainstBaseline(cur, d6Doc, { repoRoot: repoA }), false, "run profile unknown");
         assert.deepEqual(stderrLines, [], "no warning without a mismatch or for a baseline without the fields");
-        const other = diffFindingsAgainstBaseline(cur, { ...d6Doc, engine_version: "0.1.5" }, { repoRoot: repoA, profile: "wcag22-aa", ruleSet: "0.18" });
+        const other = diffFindingsAgainstBaseline(cur, { ...d6Doc, engine_version: "0.1.5" }, { repoRoot: repoA, profile: "wcag22-aa", ruleSet: "2026.11" });
         assert.deepEqual(other.baselineMismatch, {
           toolVersion: { baseline: "0.1.5", current: DIFF_VERSION },
           profile: { baseline: "strict", current: "wcag22-aa" },
-          ruleSet: { baseline: effectiveRuleSet(), current: "0.18" },
+          ruleSet: { baseline: effectiveRuleSet(), current: "2026.11" },
         });
         assert.equal(stderrLines.length, 1);
         assert.match(stderrLines[0], /Warning: the finding baseline was written with another DSAF version \(0\.1\.5; this run: .*gate profile \(strict; this run: wcag22-aa\), rule set/);
