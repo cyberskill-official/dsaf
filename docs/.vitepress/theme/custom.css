@@ -1,0 +1,112 @@
+/* DSAF brand colours (ink and gold) on the VitePress default theme. Contrast on the page background:
+   light #6E4F00 on #FFFFFF 7.6:1, white on #14243D 15.6:1; dark #F4BA17 on #1B1B1F 9.7:1, #0A1019 on #F4BA17 10.8:1. */
+:root {
+  --dsaf-ink: #14243D;
+  --dsaf-ink-hover: #22375A;
+  --dsaf-gold: #F4BA17;
+  --dsaf-gold-hover: #F7CB52;
+  --dsaf-gold-text: #6E4F00;
+  --dsaf-gold-text-hover: #523B00;
+  --dsaf-night: #0A1019;
+
+  --vp-c-brand-1: var(--dsaf-gold-text);
+  --vp-c-brand-2: var(--dsaf-gold-text-hover);
+  --vp-c-brand-3: var(--dsaf-ink);
+  --vp-c-brand-soft: rgb(244 186 23 / 0.16);
+  --vp-home-hero-name-color: var(--dsaf-ink);
+  --vp-button-brand-bg: var(--dsaf-ink);
+  --vp-button-brand-hover-bg: var(--dsaf-ink-hover);
+  --vp-button-brand-active-bg: var(--dsaf-ink-hover);
+  --vp-local-search-highlight-bg: var(--dsaf-ink);
+}
+
+.dark {
+  --vp-c-brand-1: var(--dsaf-gold);
+  --vp-c-brand-2: var(--dsaf-gold-hover);
+  --vp-c-brand-3: var(--dsaf-gold);
+  --vp-home-hero-name-color: var(--dsaf-gold);
+  --vp-button-brand-bg: var(--dsaf-gold);
+  --vp-button-brand-text: var(--dsaf-night);
+  --vp-button-brand-hover-bg: var(--dsaf-gold-hover);
+  --vp-button-brand-hover-text: var(--dsaf-night);
+  --vp-button-brand-active-bg: var(--dsaf-gold-hover);
+  --vp-button-brand-active-text: var(--dsaf-night);
+  --vp-local-search-highlight-bg: var(--dsaf-gold);
+  --vp-local-search-highlight-text: var(--dsaf-night);
+}
+
+/* Default-theme fixes found by running DSAF on the built site. */
+:root {
+  /* The language label on code blocks: --vp-c-text-3 is below 4.5:1 on the code background. */
+  --vp-code-lang-color: var(--vp-c-text-2);
+  /* The theme switch has a 1.6:1 boundary by default (WCAG 1.4.11 needs 3:1). */
+  --vp-input-border-color: var(--vp-c-text-2);
+}
+
+
+/* Keeps a visible boundary on the nav menu button under forced-colors. */
+.VPFlyout > .button {
+  border: 1px solid transparent;
+}
+
+/* "On this page" links wrap instead of being cut with an ellipsis, which clipped them at 200% zoom
+   and under WCAG 1.4.12 text spacing. */
+.VPDocAsideOutline .VPDocOutlineItem .outline-link {
+  padding: 6px 0;
+  line-height: 20px;
+  white-space: normal;
+  overflow: visible;
+}
+
+/* One visible focus ring for links, buttons and code-group tabs, in both themes. */
+:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+
+.vp-code-group .tabs input:focus-visible + label {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: -2px;
+}
+
+/* Home page: the three steps side by side on wide screens. */
+.dsaf-steps {
+  display: grid;
+  gap: 16px;
+}
+
+@media (min-width: 960px) {
+  .dsaf-steps {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.dsaf-steps > div {
+  padding: 8px 24px 16px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  background-color: var(--vp-c-bg-soft);
+}
+
+/* Home page: keep prose lines readable in the wide home container. */
+.VPHome .vp-doc p,
+.VPHome .vp-doc li {
+  max-width: 65ch;
+}
+
+/* Home page: the screenshot that matches the current theme. */
+.VPHome .vp-doc .dsaf-showcase {
+  max-width: none;
+}
+
+.dsaf-showcase img {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+}
+
+.dark .dsaf-showcase .light-only,
+html:not(.dark) .dsaf-showcase .dark-only {
+  display: none;
+}

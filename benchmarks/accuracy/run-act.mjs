@@ -1,14 +1,10 @@
 #!/usr/bin/env node
 // Score dsaf's static checker against the official W3C ACT rules test cases.
 //   node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check]
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { HERE, dsafVersion, readScorecard, staticCheck, writeSection } from "./lib.mjs";
+import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCorpus, readScorecard, staticCheck, writeSection } from "./lib.mjs";
 
-const ACT_REPO = "w3c/wcag-act-rules";
-const ACT_COMMIT = "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d";
-const ASSETS = "content-assets/wcag-act-rules";
 
 const args = process.argv.slice(2);
 const check = args.includes("--check");
@@ -16,21 +12,6 @@ const actDirArg = args.includes("--act-dir") ? args[args.indexOf("--act-dir") + 
 if (args.includes("--act-dir") && !actDirArg) {
   console.error("--act-dir needs a path");
   process.exit(2);
-}
-
-/** Shallow, blob-less fetch of the pinned commit; only the test cases are checked out (~8 MB). */
-function fetchCorpus() {
-  const dir = join(HERE, ".cache", "wcag-act-rules");
-  const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: ["ignore", "ignore", "inherit"] });
-  if (!existsSync(join(dir, ASSETS, "testcases.json"))) {
-    console.error(`Fetching ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} into benchmarks/accuracy/.cache/ ...`);
-    mkdirSync(dir, { recursive: true });
-    git("init", "-q");
-    git("fetch", "-q", "--depth", "1", "--filter=blob:none", `https://github.com/${ACT_REPO}.git`, ACT_COMMIT);
-    git("sparse-checkout", "set", "--no-cone", `/${ASSETS}/testcases.json`, `/${ASSETS}/testcases/`);
-    git("checkout", "-q", "FETCH_HEAD");
-  }
-  return dir;
 }
 
 const actDir = actDirArg || fetchCorpus();

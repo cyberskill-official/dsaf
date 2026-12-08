@@ -46,6 +46,8 @@ function scanRepoTexts(dir, out = []) {
     if (["node_modules", ".git", ".DS_Store", "audit-output", "dsaf-audit-output", "draft", "coverage", ".tmp", ".tmp-action-smoke"].includes(e.name)) {
       continue;
     }
+    // Git-ignored VitePress build output and cache (docs/.vitepress/dist, docs/.vitepress/cache).
+    if (dir.endsWith(".vitepress") && (e.name === "dist" || e.name === "cache")) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) scanRepoTexts(full, out);
     else if (TEXT_EXTS.has(extname(e.name).toLowerCase())) out.push(full);
@@ -266,7 +268,7 @@ export function collectForbiddenPackProbes(repoRoot = REPO_ROOT) {
     ".evolve",
     ".evolve/STRATEGY.md",
     "docs",
-    "docs/index.html",
+    "docs/index.md",
     "fixtures",
     "scripts",
     "examples",
@@ -409,7 +411,7 @@ function main() {
   }
   for (const [docRel, marker] of [
     ["README.md", `v${pkg.version}`],
-    ["docs/index.html", `v${pkg.version}`],
+    ["docs/index.md", `v${pkg.version}`],
     ["examples/sample-mode-c-report.md", `v${pkg.version}`],
     ["RELEASE_NOTES.md", `## v${pkg.version}`],
   ]) {
@@ -487,7 +489,7 @@ function main() {
   if (
     !isPackageFilesSafe(["bin/", "skill/", "*.md"], forbiddenPackProbes) ||
     blockedPatterns.some((pat) => isPackageFilesSafe(["bin/", "skill/", pat], forbiddenPackProbes)) ||
-    !globEntryMatchesPath("d\\ocs/**", "docs/index.html") ||
+    !globEntryMatchesPath("d\\ocs/**", "docs/index.md") ||
     !globEntryMatchesPath("f[i]xtures/case-{9..10..02}.json", "fixtures/case-09.json") ||
     !globEntryMatchesPath("f[i]xtures/case-{10..9..-02}.json", "fixtures/case-09.json") ||
     globEntryMatchesPath("fixtures/a[\\d].js", "fixtures/a5.js") ||
@@ -760,43 +762,43 @@ function main() {
     }
   }
 
-  // The schema $id URLs point at the site, which serves docs/: docs/schemas/ must be a byte copy of schemas/.
-  for (const dir of ["schemas", "docs/schemas"]) {
-    const other = dir === "schemas" ? "docs/schemas" : "schemas";
+  // The schema $id URLs point at the site, which copies docs/public/ verbatim: docs/public/schemas/ must be a byte copy of schemas/.
+  for (const dir of ["schemas", "docs/public/schemas"]) {
+    const other = dir === "schemas" ? "docs/public/schemas" : "schemas";
     for (const name of readdirSync(join(REPO_ROOT, dir))) {
       const twin = join(REPO_ROOT, other, name);
       if (!existsSync(twin) || Buffer.compare(readFileSync(join(REPO_ROOT, dir, name)), readFileSync(twin)) !== 0) {
-        console.error(`ERROR: docs/schemas/ is out of step with schemas/ (${name}). Run: rm -rf docs/schemas && cp -R schemas docs/schemas`);
+        console.error(`ERROR: docs/public/schemas/ is out of step with schemas/ (${name}). Run: rm -rf docs/public/schemas && cp -R schemas docs/public/schemas`);
         process.exit(1);
       }
     }
   }
-  if (Buffer.compare(readFileSync(join(SKILL_DIR, "resources/preview-shell.html")), readFileSync(join(REPO_ROOT, "docs/demo/preview-shell.html"))) !== 0) {
-    console.error("ERROR: docs/demo/preview-shell.html differs from skill/resources/preview-shell.html");
+  if (Buffer.compare(readFileSync(join(SKILL_DIR, "resources/preview-shell.html")), readFileSync(join(REPO_ROOT, "docs/public/demo/preview-shell.html"))) !== 0) {
+    console.error("ERROR: docs/public/demo/preview-shell.html differs from skill/resources/preview-shell.html");
     process.exit(1);
   }
-  const sampleReportPath = join(REPO_ROOT, "docs/demo/sample-report.html");
+  const sampleReportPath = join(REPO_ROOT, "docs/public/demo/sample-report.html");
   if (!existsSync(sampleReportPath)) {
-    console.error("ERROR: missing docs/demo/sample-report.html");
+    console.error("ERROR: missing docs/public/demo/sample-report.html");
     process.exit(1);
   }
   const sampleReportHtml = readFileSync(sampleReportPath, "utf8");
   const refReportHtml = renderHtmlReport({});
   if (!sampleReportHtml.includes(`DSAF v${pkg.version}`)) {
-    console.error(`ERROR: docs/demo/sample-report.html missing version marker 'DSAF v${pkg.version}'`);
+    console.error(`ERROR: docs/public/demo/sample-report.html missing version marker 'DSAF v${pkg.version}'`);
     process.exit(1);
   }
   const extractTags = (html, tag) => [...html.matchAll(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "gi"))].map((m) => m[1]);
   const sampleStyles = extractTags(sampleReportHtml, "style");
   const refStyles = extractTags(refReportHtml, "style");
   if (sampleStyles.length === 0 || sampleStyles.length !== refStyles.length || sampleStyles.some((s, i) => s !== refStyles[i])) {
-    console.error("ERROR: docs/demo/sample-report.html <style> drifted from skill/scripts/generate-html-report.mjs");
+    console.error("ERROR: docs/public/demo/sample-report.html <style> drifted from skill/scripts/generate-html-report.mjs");
     process.exit(1);
   }
   const sampleScripts = extractTags(sampleReportHtml, "script");
   const refScripts = extractTags(refReportHtml, "script");
   if (sampleScripts.length === 0 || sampleScripts.length !== refScripts.length || sampleScripts.some((s, i) => s !== refScripts[i])) {
-    console.error("ERROR: docs/demo/sample-report.html <script> drifted from skill/scripts/generate-html-report.mjs");
+    console.error("ERROR: docs/public/demo/sample-report.html <script> drifted from skill/scripts/generate-html-report.mjs");
     process.exit(1);
   }
 

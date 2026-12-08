@@ -197,6 +197,24 @@ jobs:
           else
             npm publish --provenance --access public --tag "$NPM_TAG"
           fi
+      - name: Point latest at this version while the channel is next
+        # Until general availability every release goes to `next`, and there is no stable line for `latest` to stay on,
+        # so `latest` follows it: the npm page and a plain `npm install` then show the current version.
+        # ponytail: skipped once publishConfig.tag is `latest` (the publish itself sets the tag then). Needs the
+        # dist-tag permission on the npm trusted publisher; without it this step warns and the release continues.
+        if: steps.release_meta.outputs.npm_tag == 'next'
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          # The registry lists a new version some minutes after the publish call returns.
+          for i in $(seq 1 45); do
+            [ "$(npm view "@cyberskill/dsaf@$version" version 2>/dev/null)" = "$version" ] && break
+            sleep 20
+          done
+          if npm dist-tag add "@cyberskill/dsaf@$version" latest; then
+            echo "latest now points at $version."
+          else
+            echo "::warning::Could not move the latest dist-tag to $version. Run: npm dist-tag add @cyberskill/dsaf@$version latest"
+          fi
 
   # Runs only after a successful publish: creates the tag on the released commit and the GitHub Release from
   # RELEASE_NOTES.md. A tag created with the workflow token does not start another workflow run.

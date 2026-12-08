@@ -29,7 +29,7 @@ Never split Before and After into disconnected HTML files and never invent custo
 Verify 100% of `draft/` HTML files with:
 
 ```bash
-node ./scripts/audit-runtime.mjs <draft-file-or-dir> [--browser chromium|webkit] [--mask "<selectors>"] [--brand <DESIGN.md>] [--lighthouse] [--wiring-before <url-or-file> --wiring-after <url-or-file>] [--axe <path-to-axe.min.js>]
+node ./scripts/audit-runtime.mjs <draft-file-or-dir> [--browser chromium|firefox|webkit] [--mask "<selectors>"] [--brand <DESIGN.md>] [--lighthouse] [--wiring-before <url-or-file> --wiring-after <url-or-file>] [--axe <path-to-axe.min.js>]
 ```
 
 When verifying PR changes against a baseline branch (`dsaf classify-diff` / `dsaf check --changed <baseRef>`), `"appearance-only"` diffs route to tokens + contrast + visual diff, while `"interaction-affecting"` diffs run the full runtime, keyboard, disabled `:hover`/cursor, and modal/hit-target probes; runtime findings use line-number-free `componentOrRoute::storyId::ruleId` keys under `--finding-baseline`. Use `dsaf rules --for <paths> | --diff <baseRef>` to retrieve concern-filtered rules and `--format dense` (CLI or lazy 16-tool MCP `format: "dense"`) for lossless compressed agent telemetry.

@@ -2,6 +2,25 @@
 
 Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.N`: the year and month of the release, then a counter `N` that only goes up and does not restart with a new month (`2026.12.1`, `2026.12.2`, `2027.1.3`).
 
+## Unreleased
+
+### Behaviour change
+
+- `dsaf/runtime-contrast` on a control with its own text label. A button or link whose border is below 3:1 but which has a text label is not a WCAG 1.4.11 failure, and the finding already said so in its message. It was reported at the Reflex tier with severity `warning`, which read as a defect. It is now reported at the Finish tier with severity `note`. It still never fails the default gate. It no longer counts under `--fail-on reflex` and counts under `--fail-on finish` instead. Real contrast failures (text, hover text, and the boundary of an input, select or textarea) stay at Floor.
+
+### Releases
+
+- Until general availability the release workflow also points the npm dist-tag `latest` at each version it publishes to `next`, so the npm page and a plain `npm install` show the current version.
+
+### Benchmark
+
+- `benchmarks/comparison/` is a harness that installs pinned versions of seven other accessibility tools, runs them and DSAF on the same 78 pages (the 21 forensic defect pages, clean controls and 47 official W3C ACT test cases) and scores them with one rule. `benchmarks/accuracy/COMPARISON.md` is generated from its results and replaces the earlier comparison, which used results recorded by a third party. The static-linter and speed tables of the earlier comparison were not re-run and are removed.
+
+### Documentation
+
+- The skill references name Firefox next to Chromium and WebKit for `--browser` and list the 20 WAI-ARIA patterns that are checked, 14 of them with keyboard probes.
+- The website is built with VitePress from `docs/`. The reference pages (configuration, exit codes, CI recipes, network and privacy, Node API, JSON Schemas, rule reference, writing a rule, releasing) are now on the site with a sidebar and search, next to a new getting started page. The demo pages, the schema URLs and the images keep their addresses; their files moved to `docs/public/`.
+
 ## v2026.12.4 (2026-12-08, dist-tag `next`): documentation and benchmark
 
 No rule, gate or exit code changed in this release.

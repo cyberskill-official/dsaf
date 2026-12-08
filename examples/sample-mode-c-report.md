@@ -81,15 +81,15 @@ Each approved fix path is rendered in DSAF's single-file comparison shell (`Befo
 - no disabled `:hover` or cursor defects;
 - the geometry and typography craft checks of `audit-craft-slop.mjs` and its advisory `0..100` AI-slop score, with `--mask` to hide content that changes between runs.
 
-![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/assets/preview-shell-showcase.png)
+![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/public/assets/preview-shell-showcase.png)
 
-To check a live application with several routes against `DESIGN.md` in `v2026.12.4`, combine the static drift and adoption scans with the commands below. They print the manifests, select the rules that apply to a path, run the browser checks, write a finding baseline and check only what changed against it. `--lighthouse` adds Lighthouse scores only when the run is attached to a browser with `--cdp`. `--format dense` is available from the CLI and from the 16-tool MCP server.
+To check a live application with several routes against `DESIGN.md` in `v2026.12.4`, combine the static drift and adoption scans with the commands below. They print the manifests, select the rules that apply to a path, run the browser checks, write a finding baseline and check only what changed against it. `--format dense` is available from the CLI and from the 16-tool MCP server.
 
 ```bash
 node bin/dsaf.mjs manifest --json
 node bin/dsaf.mjs ds-manifest fixtures/synthetic/mode-c-app --format dense
 node bin/dsaf.mjs rules --for src/styles.css --target fixtures/synthetic/mode-c-app --format dense
-node bin/dsaf.mjs runtime http://localhost:3000 --live --routes /,/dashboard --brand DESIGN.md --browser webkit --mask ".timestamp" --lighthouse --out audit-output/conformance/runtime.json
+node bin/dsaf.mjs runtime http://localhost:3000 --live --routes /,/dashboard --brand DESIGN.md --browser webkit --mask ".timestamp" --out audit-output/conformance/runtime.json
 node bin/dsaf.mjs baseline write --findings audit-output/conformance/audit-summary.json --out .dsaf/finding-baseline.json
 node bin/dsaf.mjs check fixtures/synthetic/mode-c-app --changed origin/main --finding-baseline .dsaf/finding-baseline.json --scope new --fail-on-new --format dense
 node bin/dsaf.mjs doctor . --refresh-receipts

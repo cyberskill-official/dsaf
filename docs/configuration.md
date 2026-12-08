@@ -154,9 +154,7 @@ With `--finding-baseline`, a run that has new Floor or Reflex findings also repo
 
 ## Action states for `dsaf runtime`
 
-`dsaf runtime <target> --actions <file.json>` audits a page in states that only exist after interaction: an open dialog,
-an expanded menu, another tab. The file lists named states; each state is a short chain of steps. It is not read from
-`dsaf.config.json` (`dsaf runtime` does not read that file). Schema: `schemas/dsaf-runtime-actions-1.schema.json`.
+`dsaf runtime <target> --actions <file.json>` audits a page in states that only exist after interaction: an open dialog, an expanded menu, another tab. The file lists named states; each state is a short chain of steps. It is not read from `dsaf.config.json` (`dsaf runtime` does not read that file). Schema: `schemas/dsaf-runtime-actions-1.schema.json`.
 
 ```json
 {
@@ -190,12 +188,7 @@ an expanded menu, another tab. The file lists named states; each state is a shor
 - The vocabulary is closed. There is no step that runs script, and a step with an unknown key is a usage error (exit 2).
 - Every step has a `timeout` in milliseconds (1 to 30000, default 4000).
 - `name` is letters, digits, `-` and `_`. `match` is optional: the state only runs on targets whose file name or URL contains it.
-- Each state starts from a fresh load of the page. After its steps, the per-state probes (geometry, overflow, target size,
-  boundary contrast, focus leaks, covered text, axe-core) run again at desktop 1440x900 in the light theme. Their findings carry
-  `action:<name>` in `states`; a defect also present on the loaded page is one finding with both states. The hover-contrast
-  probe is skipped in an action state, because moving the pointer can undo the state.
-- A step that cannot be done is the finding `dsaf/runtime-interaction-fail` on that state (which step, and why). The state's
-  probes do not run, and the state is also listed under `needsReview`, so it is never counted as audited. Under the default
-  profile that finding is advice (Reflex); under `--profile strict`, or with `--fail-on-unreachable-action` under any profile, it fails the page.
+- Each state starts from a fresh load of the page. After its steps, the per-state probes (geometry, overflow, target size, boundary contrast, focus leaks, covered text, axe-core) run again at desktop 1440x900 in the light theme. Their findings carry `action:<name>` in `states`; a defect also present on the loaded page is one finding with both states. The hover-contrast probe is skipped in an action state, because moving the pointer can undo the state.
+- A step that cannot be done is the finding `dsaf/runtime-interaction-fail` on that state (which step, and why). The state's probes do not run, and the state is also listed under `needsReview`, so it is never counted as audited. Under the default profile that finding is advice (Reflex); under `--profile strict`, or with `--fail-on-unreachable-action` under any profile, it fails the page.
 - `files[].actionStates` in the JSON lists each state with `reached` and, when a step failed, `failedStep` (1-based).
 - `--actions` cannot be combined with `--cdp`: an attached live tab is never reloaded.

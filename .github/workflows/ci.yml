@@ -35,17 +35,19 @@ jobs:
       - run: npm test
       - run: node bin/dsaf.mjs version
       - name: Verify live Preview Shell demo matches canonical skill shell
-        run: cmp -s skill/resources/preview-shell.html docs/demo/preview-shell.html
-      - name: Dogfood DSAF static checks on GitHub Pages site (docs/)
+        run: cmp -s skill/resources/preview-shell.html docs/public/demo/preview-shell.html
+      - name: Dogfood DSAF static checks on the site's custom theme (docs/.vitepress/theme)
+        # The home page is Markdown now (docs/index.md); its built HTML is audited in a browser in the runtime-playwright job.
         run: |
-          node bin/dsaf.mjs hook check docs/styles.css --tier all --report-unused-ignores
-          node bin/dsaf.mjs hook check docs/index.html --tier floor
+          node bin/dsaf.mjs hook check docs/.vitepress/theme/custom.css --tier all --report-unused-ignores
           node -e '
             const { execFileSync } = require("node:child_process");
-            const out = JSON.parse(execFileSync(process.execPath, ["bin/dsaf.mjs", "tokens", "docs", "--json"], { encoding: "utf8" }));
-            const { hardcodedColorHits, offGridSpacingHits, orphanCssVariableCount, importantOverrides } = out.drift;
-            if (hardcodedColorHits !== 0 || offGridSpacingHits !== 0 || orphanCssVariableCount !== 0 || importantOverrides !== 0) {
-              console.error("ERROR: token drift in docs/:", JSON.stringify({ hardcodedColorHits, offGridSpacingHits, orphanCssVariableCount, importantOverrides }));
+            const out = JSON.parse(execFileSync(process.execPath, ["bin/dsaf.mjs", "tokens", "docs/.vitepress/theme", "--json"], { encoding: "utf8" }));
+            const { hardcodedColorHits, offGridSpacingHits, orphanCssVariablesSample, importantOverrides } = out.drift;
+            // --vp-* variables are overrides read by the VitePress default theme, which is not in the scanned directory.
+            const orphans = orphanCssVariablesSample.filter((name) => !name.startsWith("--vp-"));
+            if (hardcodedColorHits !== 0 || offGridSpacingHits !== 0 || orphans.length !== 0 || importantOverrides !== 0) {
+              console.error("ERROR: token drift in docs/.vitepress/theme:", JSON.stringify({ hardcodedColorHits, offGridSpacingHits, orphans, importantOverrides }));
               process.exit(1);
             }
             console.log("DOCS_TOKENS_CLEAN (hardcodedColorHits=0 offGrid=0 orphan=0 important=0)");
@@ -75,9 +77,8 @@ jobs:
           NODE_PATH: /tmp/dsaf-pw/node_modules
         run: |
           node bin/dsaf.mjs runtime skill/resources/preview-shell.html --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
-          node bin/dsaf.mjs runtime docs/demo/preview-shell.html --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
-          node bin/dsaf.mjs runtime docs/index.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
-          node bin/dsaf.mjs runtime docs/demo/sample-report.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime docs/public/demo/preview-shell.html --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime docs/public/demo/sample-report.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
           node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-app/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
           node bin/dsaf.mjs runtime --storybook fixtures/synthetic/storybook-static/index.json --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
           if node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-defects/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js; then
@@ -85,6 +86,20 @@ jobs:
             exit 1
           fi
           echo "DEFECT_FIXTURE_FAILED_AS_EXPECTED"
+      - name: Build the documentation site (VitePress; a dead link fails the build)
+        working-directory: docs
+        run: |
+          npm ci
+          npm run build
+      - name: Dogfood DSAF on the built home page
+        env:
+          NODE_PATH: /tmp/dsaf-pw/node_modules
+        # Audited over HTTP, not as a file: the build references its assets under the /dsaf/ base,
+        # so docs/.vitepress/dist/index.html opened from disk is an unstyled page.
+        run: |
+          (cd docs && npm run preview -- --port 4173 > /tmp/dsaf-site-preview.log 2>&1 &)
+          for i in $(seq 1 30); do curl -sf http://localhost:4173/dsaf/ > /dev/null && break; sleep 1; done
+          node bin/dsaf.mjs runtime http://localhost:4173/dsaf/ --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
       - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
@@ -108,12 +123,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
-      - name: Run local composite GitHub Action against docs/
+      - name: Run local composite GitHub Action against the site's custom theme
         uses: ./
         env:
           DSAF_CLI_BIN: bin/dsaf.mjs
         with:
-          target: docs
+          target: docs/.vitepress/theme
           out-dir: .tmp-action-smoke
           sarif-file: .tmp-action-smoke/dsaf.sarif
           extra-reports: "true"

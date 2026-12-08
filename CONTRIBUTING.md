@@ -10,12 +10,14 @@
 DSAF has no dependencies. You need Node 20 or newer.
 
 ```bash
-npm test                                   # every self-test and repo check (about 90 s)
+npm test                                   # every self-test and repo check (about two minutes)
 node skill/scripts/<script>.mjs --self-test # one script
 node benchmarks/accuracy/run-act.mjs --check # accuracy must not get worse
 ```
 
 Runtime checks need a browser: install `playwright` and `axe-core` anywhere and point `NODE_PATH` at that `node_modules`.
+
+The website is a VitePress project in `docs/` with its own `package.json`; the root package stays free of dependencies. Run `npm ci` and `npm run dev` in `docs/` to preview it, and `npm run build` to check for dead links. Files under `docs/public/` are served as they are.
 
 ## What a change needs
 

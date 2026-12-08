@@ -101,20 +101,20 @@ For a weekly update pull request, run `dsaf setup --with-ci --with-auto-update`.
 
 ## How it compares
 
-A third-party benchmark from December 2026 scored eight accessibility tools on 62 browser cases: 41 neutral pages and 21 pages with defects that need a rendered page, such as keyboard traps, clipping at 200% zoom and broken WAI-ARIA keyboard patterns. DSAF 2026.12.3 was re-run on the same cases.
+The repository has a harness that runs DSAF and seven other accessibility tools on the same 78 pages, in the same browser, with one scoring rule. The pages are 21 pages with defects that need a rendered page (keyboard traps, clipping at 200% zoom, broken WAI-ARIA keyboard patterns and similar) with 10 clean controls, and 47 official W3C ACT test cases (24 failing, 23 passing). 45 pages have a labelled defect and 33 have none.
 
-| Tool | Defects found (of 38) | Reports on pages without a defect (of 24) | F1 |
+| Tool | Defects found (of 45) | Reports on pages without a defect (of 33) | F1 |
 |---|---|---|---|
-| DSAF | 38 | 6 | 0.927 |
-| pa11y 10.0.0 | 20 | 8 | 0.606 |
-| axe-core 4.14.1 | 16 | 4 | 0.552 |
-| Lighthouse 13.7.0 (accessibility) | 16 | 4 | 0.552 |
-| IBM accessibility-checker 4.0.35 | 16 | 7 | 0.525 |
-| Siteimprove Alfa 0.121.0 | 15 | 5 | 0.517 |
-| HTML_CodeSniffer 2.5.1 | 15 | 6 | 0.508 |
-| QualWeb 0.9.5 | 12 | 0 | 0.480 |
+| DSAF | 44 | 12 | 0.871 |
+| pa11y 10.0.0 | 30 | 16 | 0.659 |
+| axe-core 4.14.1 | 25 | 7 | 0.649 |
+| Lighthouse 13.7.0 (accessibility), 11 pages not scored | 19 | 3 | 0.613 |
+| Siteimprove Alfa 0.121.0 | 21 | 8 | 0.568 |
+| QualWeb 0.9.5 | 20 | 6 | 0.563 |
+| HTML_CodeSniffer 2.5.1, 1 page not scored | 21 | 12 | 0.538 |
+| IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
-DSAF finds the most defects. It does not have the fewest false positives, and it is slower than linters written in Rust. The benchmark was commissioned to evaluate DSAF, its author wrote the 21 defect pages around the rules DSAF has, and the other tools were not run again for this version. [The full comparison](benchmarks/accuracy/COMPARISON.md) has every table, the method and the limits. The results of DSAF on the 1,195 official W3C ACT test cases are in the [scorecard](benchmarks/accuracy/SCORECARD.md).
+DSAF finds the most defects and has the highest F1 over all 78 pages. On the 47 ACT pages alone it is fourth of eight by F1, and four tools report on fewer clean pages. The 21 defect pages were written around the rules DSAF has, and the DSAF project wrote the harness and chose the ACT rules. [The full comparison](benchmarks/accuracy/COMPARISON.md) has every table, the method and the limits, and [benchmarks/comparison/](benchmarks/comparison/) has the commands to repeat the run. The results of DSAF on the 1,195 official W3C ACT test cases with its static checker are in the [scorecard](benchmarks/accuracy/SCORECARD.md).
 
 ## What it checks
 
@@ -251,11 +251,11 @@ There are 31 commands, plus `dsaf version` and `dsaf help`. `dsaf <command> --he
 
 ## Preview shell and HTML report
 
-![DSAF preview shell comparing Before, Track A and Track B](docs/assets/preview-shell-showcase.png)
+![DSAF preview shell comparing Before, Track A and Track B](docs/public/assets/preview-shell-showcase.png)
 
-The preview shell ([preview-shell.html](docs/demo/preview-shell.html)) shows `Before`, `Track A` (a minimal safe patch) and `Track B` (a North-Star layout) side by side. Each is rendered in `@container` responsive frames (`1440px`, `768px`, `390px`), in light and dark mode, in 4 UI states, with design review pins.
+The preview shell ([preview-shell.html](docs/public/demo/preview-shell.html)) shows `Before`, `Track A` (a minimal safe patch) and `Track B` (a North-Star layout) side by side. Each is rendered in `@container` responsive frames (`1440px`, `768px`, `390px`), in light and dark mode, in 4 UI states, with design review pins.
 
-`dsaf audit --html` writes a self-contained report ([sample](docs/demo/sample-report.html)) that maps every Floor and Reflex defect to the user personas it affects (`dsaf personas`).
+`dsaf audit --html` writes a self-contained report ([sample](docs/public/demo/sample-report.html)) that maps every Floor and Reflex defect to the user personas it affects (`dsaf personas`).
 
 ## Development
 

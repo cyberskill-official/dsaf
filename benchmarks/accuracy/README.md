@@ -5,7 +5,7 @@ reproduced with the commands below. Results are in [SCORECARD.md](SCORECARD.md) 
 the `accuracy` CI job regenerates and checks. Browser (runtime) checks are scored only by the forensic runtime
 run; the ACT and static forensic runs do not start a browser.
 
-[COMPARISON.md](COMPARISON.md) sets DSAF next to other tools on the cases of a third-party benchmark.
+[COMPARISON.md](COMPARISON.md) sets DSAF next to seven other tools. The harness that runs all of them is in [../comparison/](../comparison/).
 
 ## What is measured
 
@@ -60,7 +60,7 @@ score differently. ACT rules with no mapped dsaf rule are not scored.
   [W3C Document License](https://www.w3.org/copyright/document-license/). They are downloaded at run
   time and not redistributed here.
 - Forensic cases: copied unchanged from two third-party benchmark packages that evaluated dsaf 0.18.0
-  (`pkg1`: 21 defect fixtures, 3 controls, 1 calibration page; `pkg2`: 21 defect fixtures, 5 clean
+  (`pkg1`: 25 pages, labelled here as 20 defect cases and 5 clean pages; `pkg2`: 21 defect cases and 5 clean
   pages). Expected rules come from each package's own ground truth, refined by our adjudication of the
   cases where the two packages disagreed; the note on each case in `labels.json` records that.
 - `forensic/dsaf/` (source `dsaf`): 13 defect pages and 13 clean controls written for this repository, one pair

@@ -3147,7 +3147,7 @@ export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeVio
       out.push({
         ruleId,
         tier,
-        severity: tier === "floor" ? "error" : "warning",
+        severity: tier === "floor" ? "error" : tier === "finish" ? "note" : "warning",
         engine: "dsaf",
         line: 1,
         ...(i && i.selector ? { selector: i.selector } : {}),
@@ -3166,7 +3166,7 @@ export function stateChannelFindings({ state, geom = {}, hoverFails = [], axeVio
   add("dsaf/runtime-target-size", geom.smallTargets, (i) => `${lbl(i)} pointer target is ${i.w}x${i.h}px (minimum 24x24, WCAG 2.5.8).`);
   add("dsaf/runtime-target-size", geom.clippedTargets, (i) => `${lbl(i)} is clipped by the viewport edge (left ${i.left}, right ${i.right}, viewport ${i.vw}).`);
   add("dsaf/runtime-contrast", geom.borderFails, (i) => `${lbl(i)} control boundary contrast is ${i.ratio}:1 (needs 3:1, WCAG 1.4.11).`);
-  add("dsaf/runtime-contrast", geom.labelledBorderLows, (i) => `${lbl(i)} border contrast is ${i.ratio}:1; the control is identified by its text label, so WCAG 1.4.11 does not require 3:1 here (advice).`, "reflex");
+  add("dsaf/runtime-contrast", geom.labelledBorderLows, (i) => `${lbl(i)} border contrast is ${i.ratio}:1; the control is identified by its text label, so WCAG 1.4.11 does not require 3:1 here (advice).`, "finish");
   add("dsaf/runtime-disabled-contrast", geom.disabledLowContrast, (i) => `${lbl(i)} disabled label contrast is ${i.ratio}:1; under 3:1 the label is hard to read (disabled controls are exempt from WCAG 1.4.3, so this is advice).`, "reflex");
   add("dsaf/runtime-contrast", hoverFails, (i) => `${i.label || lbl(i)} hover-state text contrast is ${Number(i.ratio).toFixed(2)}:1 (needs ${i.threshold}:1).`);
   add("dsaf/runtime-focus-leak", geom.focusLeaks, (i) => `${lbl(i)} is focusable while visually hidden or inert.`);
@@ -13452,7 +13452,8 @@ async function runSelfTest() {
             const b5Json = JSON.parse(spawnSync(process.execPath, [rtSelfPath, b5Html, "--skip-shell-check", "--json"], { encoding: "utf8" }).stdout);
             const b5Tier = (ruleId, selector) => (b5Json.findings || []).find((f) => f.ruleId === ruleId && f.selector === selector)?.tier;
             assert.equal(b5Tier("dsaf/runtime-contrast", "#field"), "floor", "Faint border on an unlabelled-by-content text field stays a WCAG 1.4.11 Floor finding");
-            assert.equal(b5Tier("dsaf/runtime-contrast", "#faint"), "reflex", "Faint border on a button with a text label is advice, not a Floor finding");
+            assert.equal(b5Tier("dsaf/runtime-contrast", "#faint"), "finish", "Faint border on a button with a text label is not a WCAG 1.4.11 failure: advisory (Finish), never Floor or Reflex");
+            assert.equal((b5Json.findings || []).find((f) => f.ruleId === "dsaf/runtime-contrast" && f.selector === "#faint")?.severity, "note", "...and its severity is note");
             assert.equal(b5Tier("dsaf/runtime-disabled-contrast", "#dis"), "reflex", "Page-styled disabled label under 3:1 must be reported with its selector");
             assert.equal(b5Tier("dsaf/runtime-disabled-contrast", "#ua"), undefined, "A disabled control with the UA's own colours is not reported");
             assert.ok((b5Json.needsReview || []).some((n) => n.ruleId === "dsaf/runtime-text-spacing-clip"), "Already-truncated text that loses more under text spacing must be needs-review");

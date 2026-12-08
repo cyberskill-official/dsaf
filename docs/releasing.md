@@ -14,7 +14,7 @@ This page describes how a version of `@cyberskill/dsaf` is published, when the f
 | Channel | What it is | Who moves it |
 |---|---|---|
 | npm dist-tag `next` | Versions published before general availability | The publish workflow, while `publishConfig.tag` in `package.json` is `next` |
-| npm dist-tag `latest` | The newest stable version | The publish workflow, for a stable version that is not older than an existing stable tag |
+| npm dist-tag `latest` | The newest stable version | The publish workflow, for a stable version that is not older than an existing stable tag. Before general availability there is no stable version, so the workflow also points `latest` at each `next` release |
 | npm dist-tag `maintenance-v<major>` | A stable patch to an older line | The publish workflow, for a stable version older than an existing stable tag |
 | Git tag `vX.Y.Z` | One per published version, never moved, never reused | The publish workflow, right after the publish |
 | Git tag `v2026` | Floating: what `uses: cyberskill-official/dsaf@v2026` runs | The publish workflow, right after a stable publish (see below) |
@@ -25,9 +25,9 @@ This page describes how a version of `@cyberskill/dsaf` is published, when the f
 
 | Job | Count | What it runs |
 |---|---|---|
-| `verify` | 9 | `npm test` on `ubuntu-latest`, `macos-latest` and `windows-latest`, each with Node 20, 22 and 24; then a static check of `docs/` and a smoke test of the packed tarball |
-| `runtime-playwright` | 1 | The browser checks, the browser self-test, the runtime accuracy check, and the type check of the public API |
-| `action-smoke` | 1 | The composite GitHub Action against `docs/` |
+| `verify` | 9 | `npm test` on `ubuntu-latest`, `macos-latest` and `windows-latest`, each with Node 20, 22 and 24; then a static check of the site's custom theme (`docs/.vitepress/theme`) and a smoke test of the packed tarball |
+| `runtime-playwright` | 1 | The browser checks, the build of the documentation site (`docs/`, VitePress) with a browser check of its home page, the browser self-test, the runtime accuracy check, and the type check of the public API |
+| `action-smoke` | 1 | The composite GitHub Action against `docs/.vitepress/theme` |
 | `accuracy` | 1 | The W3C ACT accuracy check (`benchmarks/accuracy/run-act.mjs --check`) |
 
 All 12 are required, the three Windows jobs included; none is allowed to fail.
@@ -44,12 +44,13 @@ The `publish` job runs in the GitHub environment `npm-release`. With required re
 2. The `ci` job runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
 3. The `publish` job, after approval:
    1. Runs `npm test`.
-   2. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/` and `action.yml` must not be in the tarball.
+   2. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/`, `action.yml`, `.evolve` directories and `.DS_Store` files must not be in the tarball.
    3. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `maintenance-v<major>` for a version older than an existing tag; otherwise `latest`.
    4. Decides whether the floating tag may move: only for a `latest` publish that is not older than another tag of the same major.
    5. Checks that npm is 11.5.1 or later (needed for trusted publishing).
    6. Checks that the commit is on `main`. A maintenance line needs its branch added to this check first.
    7. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored. If the version is already on npm (a re-run), this step is skipped.
+   8. While the channel is `next`: waits until the registry lists the version, then runs `npm dist-tag add @cyberskill/dsaf@<version> latest`. This needs the dist-tag permission on the npm trusted publisher. If it fails, the step prints a warning with the command to run by hand and the release continues.
 4. The `tag-and-release` job creates the tag `v<version>` on the released commit and a GitHub Release whose text is that version's section of `RELEASE_NOTES.md` (marked pre-release unless the dist-tag is `latest`). The tag is created with the workflow token, so it is not signed by a maintainer and does not start another run.
 5. The `update-floating-tag` job runs when step 3.4 allowed it. It force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
 
@@ -67,8 +68,8 @@ The workflow does not wait for a soak period and does not roll anything back. Bo
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
 3. Commit and merge to `main` through a pull request.
 4. Approve the `npm-release` deployment of the "Publish to npm" run that the merge starts (Actions tab, open the run, then Review deployments).
-5. The workflow publishes to `next`, then creates the tag and a pre-release GitHub Release. `latest` and `v2026` do not move.
-6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
+5. The workflow publishes to `next`, then creates the tag and a pre-release GitHub Release. `latest` is pointed at the same version, and `v2026` does not move.
+6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next` and `latest`.
 
 ### 2. Soak
 

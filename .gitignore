@@ -12,3 +12,6 @@ coverage/
 .env*
 *.pem
 *.key
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

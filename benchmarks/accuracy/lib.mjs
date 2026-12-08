@@ -1,7 +1,7 @@
-// Shared by run-act.mjs and run-forensic.mjs: run the static checker on a batch of
+// Shared by run-act.mjs, run-forensic.mjs and ../comparison/run.mjs: fetch the pinned ACT test cases, run the static checker on a batch of
 // documents, and read/write the two scorecard files.
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,25 @@ export const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO = join(HERE, "..", "..");
 const SCORECARD_JSON = join(HERE, "scorecard.json");
 const SCORECARD_MD = join(HERE, "SCORECARD.md");
+
+export const ACT_REPO = "w3c/wcag-act-rules";
+export const ACT_COMMIT = "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d";
+export const ACT_ASSETS = "content-assets/wcag-act-rules";
+
+/** Shallow, blob-less fetch of the pinned commit; only the test cases and the small shared assets they load (images, frame documents) are checked out (~8 MB). */
+export function fetchCorpus() {
+  const dir = join(HERE, ".cache", "wcag-act-rules");
+  const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: ["ignore", "ignore", "inherit"] });
+  if (!existsSync(join(dir, ACT_ASSETS, "testcases.json")) || !existsSync(join(dir, ACT_ASSETS, "test-assets", "shared"))) {
+    console.error(`Fetching ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} into benchmarks/accuracy/.cache/ ...`);
+    mkdirSync(dir, { recursive: true });
+    git("init", "-q");
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", `https://github.com/${ACT_REPO}.git`, ACT_COMMIT);
+    git("sparse-checkout", "set", "--no-cone", `/${ACT_ASSETS}/testcases.json`, `/${ACT_ASSETS}/testcases/`, `/${ACT_ASSETS}/test-assets/shared/`, `/${ACT_ASSETS}/test-assets/*.html`);
+    git("checkout", "-q", "FETCH_HEAD");
+  }
+  return dir;
+}
 
 export const dsafVersion = () => JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")).version;
 
