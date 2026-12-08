@@ -6,7 +6,7 @@ DSAF `2026.12.1`. Checked against `skill/scripts/config.mjs`. The file is option
 {
   "extends": "../org-policy/dsaf.config.json",
   "profile": "wcag22-aa",
-  "ruleSet": "0.18",
+  "ruleSet": "2026.12",
   "rules": {
     "dsaf/hardcoded-color": "error",
     "dsaf/craft-tiny-text": "off"
@@ -44,8 +44,8 @@ Any other key is an error (exit `2`), not ignored.
 |---|---|---|---|
 | `$schema` | string | none | Accepted and ignored, for editors. |
 | `extends` | string or array of strings | none | Parent config(s). See below. |
-| `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Which Floor findings block the gate. `strict` is the `0.18` gate. |
-| `ruleSet` | version string such as `"0.18"` or `"0.18.1"` | none | Rules introduced after that minor version are reported at Finish and never block. |
+| `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Which Floor findings block the gate. `strict` is every Floor rule plus axe best-practice rules. |
+| `ruleSet` | version string such as `"2026.12"` or `"2026.12.1"` | none | Rules introduced after that version are reported at Finish and never block. |
 | `rules` | object: rule id to `"off"`, `"warn"`, `"error"` | `{}` | `off` drops the finding, `warn` reports it at Reflex, `error` makes it Floor. Applied after the profile. |
 | `ignores` | array of globs | `[]` | Files that are not analysed. `*`, `**` and `?` are supported; a trailing `/` matches a directory. Paths are relative to the config file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Exit `1` when no file was analysed or some file was skipped. Same as `--fail-on-unanalysed`. |

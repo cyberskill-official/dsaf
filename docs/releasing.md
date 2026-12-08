@@ -4,19 +4,19 @@ How a version of `@cyberskill/dsaf` gets out, when the floating `v2026` tag move
 
 ## Compatibility policy
 
-- Versions follow semver. While DSAF is `0.x`, a minor release may change the default gate; the change is announced under "Behaviour change" in `RELEASE_NOTES.md`. A patch release never adds a rule that gates.
-- `--rule-set <version>` pins the gate to the rules of that version: newer rules are reported at Finish and never block. A repository that is green on `0.18` stays green on `0.19` with `--profile strict --rule-set 0.18`.
-- A new rule enters with `maturity: experimental` and stays there for one full minor release before it is promoted to `stable`.
+- Versions are `YYYY.M.N` (see "Version numbers"). A release that changes the default gate says so under "Behaviour change" in `RELEASE_NOTES.md`.
+- `--rule-set <version>` pins the gate to the rules of that version: newer rules are reported at Finish and never block. A repository that is green on `2026.12` stays green on a later version with the same `--profile` and `--rule-set 2026.12`.
+- A new rule enters with `maturity: experimental` and stays there for one release before it is promoted to `stable`.
 - Generated configuration pins an exact version. Only `cyberskill-official/dsaf@v2026` and the npm dist-tags move.
 
 ## Channels
 
 | Channel | What it is | Who moves it |
 |---|---|---|
-| npm dist-tag `next` | Pre-releases: `X.Y.Z-alpha.N`, `-beta.N`, `-rc.N` | The publish workflow, for any version with a pre-release part |
+| npm dist-tag `next` | Versions published before general availability | The publish workflow, while `publishConfig.tag` in `package.json` is `next` |
 | npm dist-tag `latest` | The newest stable version | The publish workflow, for a stable version that is not older than an existing stable tag |
 | npm dist-tag `maintenance-v<major>` | A stable patch to an older line | The publish workflow, for a stable version older than an existing stable tag |
-| Git tag `vX.Y.Z` | One per published version from `0.18.0` on, never moved, never reused. Versions `0.10.0` to `0.17.0` have no git tag (see below) | The maintainer |
+| Git tag `vX.Y.Z` | One per published version, never moved, never reused | The maintainer |
 | Git tag `v2026` | Floating: what `uses: cyberskill-official/dsaf@v2026` runs | The publish workflow, right after a stable publish (see below) |
 
 ## CI and branch protection
@@ -62,7 +62,7 @@ The workflow does not create a GitHub Release, does not wait for a soak period, 
 3. Commit, then tag and push:
    ```bash
    git tag v2026.12.1
-   git push origin release/0.19 v2026.12.1
+   git push origin v2026.12.1
    ```
 4. The workflow publishes to `next`. `latest` and `v2026` do not move.
 5. Create the GitHub Release, marked as a pre-release:
@@ -71,30 +71,28 @@ The workflow does not create a GitHub Release, does not wait for a soak period, 
    ```
 6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
 
-Order: `alpha` (features still landing), `beta` (feature complete, behaviour may still change), `rc` (only regression fixes). Each one is a new version, tag and GitHub Release.
-
 ### 2. Soak
 
-A release candidate stays on `next` for at least 7 days. It becomes stable only when, at the end of that time:
+A version stays on `next` for at least 7 days. It becomes stable only when, at the end of that time:
 
 - no regression against the previous stable version is open (an issue labelled `regression`), and
 - CI on the release branch is green, including the accuracy check.
 
-A regression found during the soak is fixed in a new `rc`, and the 7 days start again.
+A regression found during the soak is fixed in a new version, and the 7 days start again.
 
 ### 3. Stable
 
-1. Set the version without a pre-release part (`0.19.0`), update `RELEASE_NOTES.md`, run `npm test`, and merge to `main` through a pull request (the 12 CI jobs must pass; see "CI and branch protection").
-2. Tag and push `v0.19.0`.
+1. Set `publishConfig.tag` to `latest` (or remove it), set the next version, update `RELEASE_NOTES.md`, run `npm test`, and merge to `main` through a pull request (the 12 CI jobs must pass; see "CI and branch protection").
+2. Tag and push `v<version>`.
 3. The workflow publishes to `latest` and moves `v2026` to this commit.
 4. Create the GitHub Release (no `--prerelease`).
 5. Check: `npm view @cyberskill/dsaf dist-tags`, and `git ls-remote origin refs/tags/v2026` shows the new commit.
 
 ### When `v2026` moves
 
-`v2026` moves in the same workflow run that publishes a stable version. There is no separate delay after a stable publish, so the soak in step 2 is the gate: a version is tagged stable only after its release candidate has soaked with no open regression. Pre-release tags never move `v2026`. A stable patch to an older line (published as `maintenance-v0`) does not move it either.
+`v2026` moves in the same workflow run that publishes a stable version. There is no separate delay after a stable publish, so the soak in step 2 is the gate: a version is tagged stable only after the version before it has soaked with no open regression. Pre-release tags never move `v2026`. A stable patch to an older line (published as `maintenance-v<major>`) does not move it either.
 
-From `0.18.0` on, every version in `RELEASE_NOTES.md` gets its own `vX.Y.Z` tag and a GitHub Release. Versions `0.10.0` to `0.17.0` are in `RELEASE_NOTES.md` but have no git tag, and none will be added: the tags in the repository go from `v0.9.7` to `v0.18.0`.
+Every version in `RELEASE_NOTES.md` gets its own `vX.Y.Z` tag and a GitHub Release.
 
 ## Rollback
 
@@ -135,7 +133,7 @@ with `node scripts/bump-version.mjs <version>`.
   floating tag move with each release.
 - The floating Action tag is `v<major>`, and the major is the year: `cyberskill-official/dsaf@v2026`. Workflows that track it
   need the new name each January; `dsaf setup --track-latest` writes the current one.
-- `since` in the rule metadata and `--rule-set` keep the pre-2026.12 numbers (`0.18`, `0.19`) for older rules.
+- Rule metadata still carries `since` values from before the calendar scheme (`0.18.0`, `0.19.0`). They sort below every calendar version, so `--rule-set 2026.12` includes all of them.
 
 ## General-availability checklist (owner)
 

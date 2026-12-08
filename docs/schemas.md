@@ -81,7 +81,7 @@ The two browser outputs are validated when Playwright is resolvable (`NODE_PATH`
 - SARIF, JUnit and GitLab Code Quality reports follow their own public formats.
 - `.dsaf/waivers.json` (`dsaf-waivers/1`) and `dsaf.config.json` are files you write; see [configuration.md](configuration.md).
 - `--findings-ndjson <file>` writes one finding object per line, without a `schema` field.
-- `dsaf-baseline/1` is the baseline format of 0.18. It is still read, never written.
+- `dsaf-baseline/1` is an older baseline format. It is still read, never written.
 - MCP tool results wrap the same documents; `dsaf-design-md-export/1` and `dsaf-pw/1` appear only there.
 - Internal cache files (`dsaf-update-cache/1`, `dsaf-receipts-refresh/1`) are not a public contract.
 - `dsaf config` has no versioned JSON document yet.
