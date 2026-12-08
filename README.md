@@ -9,7 +9,7 @@
 
 DSAF is a command-line tool that audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast failures, layout clipping and design token drift. You can run it in a terminal, inside an AI coding agent (as a skill and an MCP server), or on GitHub pull requests.
 
-It has no npm dependencies and needs Node 20 or later. The static checks run on source files with Node alone. The browser checks (`dsaf runtime`, `--url`) use Playwright when your project has it installed. This version, `v2026.12.3`, has 141 rules ([rule reference](docs/rules-reference.md)) and 31 commands (`dsaf help`).
+It has no npm dependencies and needs Node 20 or later. The static checks run on source files with Node alone. The browser checks (`dsaf runtime`, `--url`) use Playwright when your project has it installed. This version, `v2026.12.4`, has 141 rules ([rule reference](docs/rules-reference.md)) and 31 commands (`dsaf help`).
 
 See it before you install it: [website](https://cyberskill-official.github.io/dsaf/), [sample audit report](https://cyberskill-official.github.io/dsaf/demo/sample-report.html), [preview shell demo](https://cyberskill-official.github.io/dsaf/demo/preview-shell.html).
 
@@ -43,7 +43,7 @@ npx @cyberskill/dsaf setup --agent all --scope user
 
 `dsaf setup` installs the `dsaf` skill into Claude, Cursor, Codex, Antigravity, or generic `.agents` clients. It also adds the MCP server (`dsaf mcp`, 16 tools, stdio) to the MCP config of Claude, Cursor, Codex and Antigravity. The MCP tools do not write to project files unless `dsaf_audit` receives `outDir`. `dsaf_doctor` caches the npm version lookup in `~/.dsaf/update-check.json` unless it is called with `offline: true` or `DSAF_NO_UPDATE_CHECK=1` is set.
 
-Generated project-scope MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.3`), and `dsaf update` moves the pin. The user-scope MCP entry, which is the default for `dsaf setup`, points at the installed `bin/dsaf.mjs` by absolute path, so the project an agent is opened in cannot choose the code that runs. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
+Generated project-scope MCP, hook and CI configs pin the exact installed version (`@cyberskill/dsaf@2026.12.4`), and `dsaf update` moves the pin. The user-scope MCP entry, which is the default for `dsaf setup`, points at the installed `bin/dsaf.mjs` by absolute path, so the project an agent is opened in cannot choose the code that runs. Pass `--track-latest` to `setup`, `mcp install` or `hook install` to follow the registry instead. See [network and privacy](docs/network-and-privacy.md).
 
 ### Fix findings
 
@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.3
+      - uses: cyberskill-official/dsaf@v2026.12.4
         with:
           target: .
           fail-on-floor: "true"
@@ -87,7 +87,7 @@ Interactive commands look up the latest npm version at most once per 24 hours (c
 
 `dsaf update` refreshes installed skills, `.dsaf/personas.json`, `.dsaf-guardrails/`, version-pinned workflows, and pinned MCP and hook configs. It leaves `.dsaf/personas.custom.json` and floating `@v2026` pins as they are. In CI, `dsaf update --check --fail-if-outdated` fails when the repository is behind.
 
-For a weekly update pull request, run `dsaf setup --with-ci --with-auto-update`. It writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.3` pin instead.
+For a weekly update pull request, run `dsaf setup --with-ci --with-auto-update`. It writes `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml`. The second is the one generated file that follows the registry: once a week it runs `npx -y @cyberskill/dsaf@latest update . --all-agents` and opens or updates a pull request with `gh`. Dependabot or Renovate can track the `cyberskill-official/dsaf@v2026.12.4` pin instead.
 
 ## Documentation
 
@@ -98,6 +98,23 @@ For a weekly update pull request, run `dsaf setup --with-ci --with-auto-update`.
 - [JSON Schemas](docs/schemas.md) for every versioned output, the [Node API](docs/api.md), and [writing a rule](docs/writing-a-rule.md)
 - [Releasing](docs/releasing.md): pre-release train, tags, the floating `v2026` tag, rollback
 - [Release notes](RELEASE_NOTES.md)
+
+## How it compares
+
+A third-party benchmark from December 2026 scored eight accessibility tools on 62 browser cases: 41 neutral pages and 21 pages with defects that need a rendered page, such as keyboard traps, clipping at 200% zoom and broken WAI-ARIA keyboard patterns. DSAF 2026.12.3 was re-run on the same cases.
+
+| Tool | Defects found (of 38) | Reports on pages without a defect (of 24) | F1 |
+|---|---|---|---|
+| DSAF | 38 | 6 | 0.927 |
+| pa11y 10.0.0 | 20 | 8 | 0.606 |
+| axe-core 4.14.1 | 16 | 4 | 0.552 |
+| Lighthouse 13.7.0 (accessibility) | 16 | 4 | 0.552 |
+| IBM accessibility-checker 4.0.35 | 16 | 7 | 0.525 |
+| Siteimprove Alfa 0.121.0 | 15 | 5 | 0.517 |
+| HTML_CodeSniffer 2.5.1 | 15 | 6 | 0.508 |
+| QualWeb 0.9.5 | 12 | 0 | 0.480 |
+
+DSAF finds the most defects. It does not have the fewest false positives, and it is slower than linters written in Rust. The benchmark was commissioned to evaluate DSAF, its author wrote the 21 defect pages around the rules DSAF has, and the other tools were not run again for this version. [The full comparison](benchmarks/accuracy/COMPARISON.md) has every table, the method and the limits. The results of DSAF on the 1,195 official W3C ACT test cases are in the [scorecard](benchmarks/accuracy/SCORECARD.md).
 
 ## What it checks
 

@@ -5,6 +5,8 @@ reproduced with the commands below. Results are in [SCORECARD.md](SCORECARD.md) 
 the `accuracy` CI job regenerates and checks. Browser (runtime) checks are scored only by the forensic runtime
 run; the ACT and static forensic runs do not start a browser.
 
+[COMPARISON.md](COMPARISON.md) sets DSAF next to other tools on the cases of a third-party benchmark.
+
 ## What is measured
 
 1. W3C ACT rules (`run-act.mjs`). Every HTML test case of the official ACT rules test suite

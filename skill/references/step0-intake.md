@@ -1,4 +1,4 @@
-# Step 0: fast read-only recon and clarification gate (`v2026.12.3`)
+# Step 0: fast read-only recon and clarification gate (`v2026.12.4`)
 
 Always execute this gate at the start of every DSAF run BEFORE creating `audit-output/`, scoring criteria, writing `draft/` previews, or running state-mutating interactions.
 

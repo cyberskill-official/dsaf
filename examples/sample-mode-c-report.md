@@ -1,4 +1,4 @@
-# Sample Mode C conformance and drift report (`v2026.12.3`)
+# Sample Mode C conformance and drift report (`v2026.12.4`)
 
 This is an example of the report an agent writes when it runs the DSAF Mode C workflow (a product built on a design system). The target is the synthetic fixture `fixtures/synthetic/mode-c-app`, and every command below can be run from the repository root to reproduce the numbers.
 
@@ -8,7 +8,7 @@ The report has five parts:
 2. The token and style drift baseline (`audit-tokens.mjs`) and the component adoption scan (`audit-adoption.mjs`).
 3. The weighted scorecard (`dsaf-scores/2`).
 4. The drift findings in priority order.
-5. The Dual-Track comparison, the options for checking a live application with `v2026.12.3` (manifests with `dsaf manifest --json`, `dsaf ds-manifest` and `dsaf rules --for`, `--format dense` output, runtime and craft checks, finding baselines with `dsaf baseline write` and `--finding-baseline`, SHA-256 receipts with `doctor --refresh-receipts`, and diff classification with `dsaf classify-diff` and `dsaf check --changed`), and the `+SG` guardrail pack or plugin (`dsaf guardrails --plugin`).
+5. The Dual-Track comparison, the options for checking a live application with `v2026.12.4` (manifests with `dsaf manifest --json`, `dsaf ds-manifest` and `dsaf rules --for`, `--format dense` output, runtime and craft checks, finding baselines with `dsaf baseline write` and `--finding-baseline`, SHA-256 receipts with `doctor --refresh-receipts`, and diff classification with `dsaf classify-diff` and `dsaf check --changed`), and the `+SG` guardrail pack or plugin (`dsaf guardrails --plugin`).
 
 ## 1. Step 0: read-only recon summary
 
@@ -83,7 +83,7 @@ Each approved fix path is rendered in DSAF's single-file comparison shell (`Befo
 
 ![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/assets/preview-shell-showcase.png)
 
-To check a live application with several routes against `DESIGN.md` in `v2026.12.3`, combine the static drift and adoption scans with the commands below. They print the manifests, select the rules that apply to a path, run the browser checks, write a finding baseline and check only what changed against it. `--lighthouse` adds Lighthouse scores only when the run is attached to a browser with `--cdp`. `--format dense` is available from the CLI and from the 16-tool MCP server.
+To check a live application with several routes against `DESIGN.md` in `v2026.12.4`, combine the static drift and adoption scans with the commands below. They print the manifests, select the rules that apply to a path, run the browser checks, write a finding baseline and check only what changed against it. `--lighthouse` adds Lighthouse scores only when the run is attached to a browser with `--cdp`. `--format dense` is available from the CLI and from the 16-tool MCP server.
 
 ```bash
 node bin/dsaf.mjs manifest --json

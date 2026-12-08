@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.3 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
+ * DSAF v2026.12.4 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
  * Chains `recon` (incl. Surface Mode), `tokens`, `adoption`, `design-md`, `personas` impact mapping,
  * optional PR diff `classify-visual-diff`, optional live/Storybook/CDP `runtime`,
  * optional 2/3/4-vertex `figma-diff`, optional `audit-diff` (scorecard + churn-proof `--finding-baseline`),
@@ -37,7 +37,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-export const PIPELINE_VERSION = "2026.12.3";
+export const PIPELINE_VERSION = "2026.12.4";
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 
 export function resolveScopedDir(target, rawScope) {
@@ -2990,7 +2990,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmPipeDir, "DESIGN.md"),
         `---
-version: "2026.12.3"
+version: "2026.12.4"
 name: "Bad Spec"
 colors:
   canvas: "#ffffff"
@@ -3023,7 +3023,7 @@ colors:
       writeFileSync(
         dmExtSpec,
         `---
-version: "2026.12.3"
+version: "2026.12.4"
 name: "Good External Spec"
 colors:
   canvas: "#ffffff"

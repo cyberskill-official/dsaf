@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.3 — Single-Source Command & MCP Tool Manifest.
+ * DSAF v2026.12.4 — Single-Source Command & MCP Tool Manifest.
  * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
  */
 
@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const MANIFEST_VERSION = "2026.12.3";
+export const MANIFEST_VERSION = "2026.12.4";
 
 function canonPathSimple(p) {
   try {
@@ -496,7 +496,7 @@ export function getManifest(version = MANIFEST_VERSION) {
 }
 
 function runSelfTest() {
-  assert.equal(MANIFEST_VERSION, "2026.12.3");
+  assert.equal(MANIFEST_VERSION, "2026.12.4");
   assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
   assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
 

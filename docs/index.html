@@ -42,6 +42,7 @@
         <a class="nav-link" href="#how-it-works">How it works</a>
         <a class="nav-link" href="#quickstart">Quick start</a>
         <a class="nav-link" href="#demos">Demos</a>
+        <a class="nav-link" href="#benchmark">Benchmark</a>
         <a class="nav-link" href="#releases">Releases</a>
       </nav>
 
@@ -194,7 +195,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.3
+      - uses: cyberskill-official/dsaf@v2026.12.4
         with:
           target: .
           fail-on-floor: "true"
@@ -244,6 +245,84 @@ npx @cyberskill/dsaf update .</code></pre>
       </div>
     </section>
 
+    <section id="benchmark" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Benchmark</h2>
+            <p class="section-sub">A third-party benchmark from December 2026 scored eight accessibility tools on 62 browser cases: 41 neutral pages and 21 pages with defects that need a rendered page, such as keyboard traps, clipping at 200% zoom and broken WAI-ARIA keyboard patterns. DSAF 2026.12.3 was re-run on the same cases.</p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/cyberskill-official/dsaf/blob/main/benchmarks/accuracy/COMPARISON.md">Method and all tables</a>
+        </div>
+
+        <div role="region" aria-label="Benchmark results table">
+          <div class="table-wrap">
+            <table role="table">
+            <thead class="table-head" role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">Tool</th>
+                <th role="columnheader" scope="col">Defects found (of 38)</th>
+                <th role="columnheader" scope="col">Reports on clean pages (of 24)</th>
+                <th role="columnheader" scope="col">F1</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">DSAF</th>
+                <td role="cell" data-label="Defects found (of 38)">38</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">6</td>
+                <td role="cell" data-label="F1">0.927</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">pa11y 10.0.0</th>
+                <td role="cell" data-label="Defects found (of 38)">20</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">8</td>
+                <td role="cell" data-label="F1">0.606</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">axe-core 4.14.1</th>
+                <td role="cell" data-label="Defects found (of 38)">16</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">4</td>
+                <td role="cell" data-label="F1">0.552</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">Lighthouse 13.7.0 (accessibility)</th>
+                <td role="cell" data-label="Defects found (of 38)">16</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">4</td>
+                <td role="cell" data-label="F1">0.552</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">IBM accessibility-checker 4.0.35</th>
+                <td role="cell" data-label="Defects found (of 38)">16</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">7</td>
+                <td role="cell" data-label="F1">0.525</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">Siteimprove Alfa 0.121.0</th>
+                <td role="cell" data-label="Defects found (of 38)">15</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">5</td>
+                <td role="cell" data-label="F1">0.517</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">HTML_CodeSniffer 2.5.1</th>
+                <td role="cell" data-label="Defects found (of 38)">15</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">6</td>
+                <td role="cell" data-label="F1">0.508</td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Tool">QualWeb 0.9.5</th>
+                <td role="cell" data-label="Defects found (of 38)">12</td>
+                <td role="cell" data-label="Reports on clean pages (of 24)">0</td>
+                <td role="cell" data-label="F1">0.480</td>
+              </tr>
+            </tbody>
+            </table>
+          </div>
+        </div>
+        <p class="section-sub">DSAF finds the most defects. It does not have the fewest false positives, and it is slower than linters written in Rust. The benchmark was commissioned to evaluate DSAF, its author wrote the 21 defect pages around the rules DSAF has, and the other tools were not run again for this version.</p>
+      </div>
+    </section>
+
     <section id="releases" class="section">
       <div class="container">
         <div class="section-head">
@@ -266,8 +345,8 @@ npx @cyberskill/dsaf update .</code></pre>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
-                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.3</span></th>
-                <td role="cell" data-label="Highlights">Hardening on top of the first release. Chromium runs with its sandbox by default, browser audits block navigation to non-web schemes and close popups, and the user-scope MCP entry points at the installed CLI by absolute path. 141 rules.</td>
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.4</span></th>
+                <td role="cell" data-label="Highlights">The documentation, this site and <code>dsaf help</code> are rewritten in plain language, and a comparison with other tools on a third-party benchmark is published. Releases are tagged and published by a workflow after approval. No rule or gate changed: 141 rules.</td>
                 <td role="cell" data-label="Status"><span class="pass-chip">Pre-release (next)</span></td>
               </tr>
             </tbody>
@@ -281,7 +360,7 @@ npx @cyberskill/dsaf update .</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-row">
-      <div><strong>DSAF v2026.12.3</strong>, MIT licence</div>
+      <div><strong>DSAF v2026.12.4</strong>, MIT licence</div>
       <div class="footer-links">
         <a href="https://github.com/cyberskill-official/dsaf">GitHub</a>
         <a href="https://www.npmjs.com/package/@cyberskill/dsaf">npm</a>

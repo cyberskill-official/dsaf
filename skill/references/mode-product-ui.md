@@ -1,4 +1,4 @@
-<!-- Version 2026.12.3 (2026-12-06). English canonical specification for DSAF Visual UI, Tokens & Design-System Upgrade Audits (Mode P & Mode C Round 2). Automatically mirror the user's conversation language across reports, UI copy, and previews unless explicitly overridden. -->
+<!-- Version 2026.12.4 (2026-12-06). English canonical specification for DSAF Visual UI, Tokens & Design-System Upgrade Audits (Mode P & Mode C Round 2). Automatically mirror the user's conversation language across reports, UI copy, and previews unless explicitly overridden. -->
 
 # Visual design, layout, 3-tier design system and craft audit with a weighted rubric
 
@@ -52,7 +52,7 @@ Capture identical screenshots per screen × viewport × theme × state and run `
 - **3-Second Focal Test** + **Grayscale Test** directly on screenshots, followed by **Screen-by-Screen Visual Anatomy** across all functional regions.
 
 ### Step 3. Audit across 11 visual criteria (`V01–V11`)
-Audit all 11 criteria `V01–V11` across 6 pillars in [scoring-model.md](./scoring-model.md), checking objective CSS anti-slop and **v2026.12.3 Visual Craft, AI-Slop & Motion Contracts**:
+Audit all 11 criteria `V01–V11` across 6 pillars in [scoring-model.md](./scoring-model.md), checking objective CSS anti-slop and **v2026.12.4 Visual Craft, AI-Slop & Motion Contracts**:
 - **Baseline CSS/Motion Hygiene:** `transition: all` and `width`/`height`/`top`/`left` layout transitions banned, `overflow-x: clip`, zero `100vw`, `minmax(0, 1fr)` grid tracks, `min-height: 1lh` inline error slots, constant `border-width`, equal height inline input+button pairs, zero hidden-at-rest `opacity: 0` content, zero `:hover` on `:disabled`/`[aria-disabled="true"]` (`dsaf/no-hover-on-disabled` Floor static + `dsaf/runtime-disabled-hover` Floor runtime), zero `cursor: pointer` on disabled controls (`dsaf/disabled-cursor` static + `dsaf/runtime-disabled-cursor` runtime), zero `hover:*` on non-interactive tags (`dsaf/no-useless-hover`), and keyboard-only focus rings (`:focus-visible` / `focus-visible:ring-*`, `dsaf/focus-outline-keyboard-only`).
 - **Deterministic Visual Craft & Typography Engine (`audit-craft-slop.mjs` via `audit-runtime.mjs`):**
   - `evaluateGrayOnColor` (`dsaf/craft-gray-on-color`, Reflex): detects low-chroma neutral gray text rendered over chromatic colored surfaces.
@@ -77,7 +77,7 @@ Express a cohesive 3-tier system in the target repo's native syntax (inside repo
 - **Tier 2, Semantic Tokens (Light / Dark / High-Contrast):** canvas, surface-1/2, subtle/strong borders (`>= 3.00:1`), primary/secondary/muted ink (`>= 4.5:1` & APCA `Lc >= 60`), brand accents, semantic status roles.
 - **Tier 3, Component Tokens & CSS Hygiene Contracts:** 4-level buttons, uniform inputs, cards, numeric tables (`tabular-nums`), concentric outer/inner radius math (`R_outer = R_inner + padding`), Gestalt spacing rules, unified icon family & optical stroke weight, complete interaction states.
 - **When `Mode P` (No Formal DS Yet) and `(+SG)` Confirmed:** Also emit **`starter-design-system-spec.md`** + a starter **`tokens.starter.json`** (`W3C DTCG $value/$type`) + optional contrast-verified **`DESIGN.md`** (`node ./scripts/generate-guardrails.mjs --design-md ...`) prioritized by real usage frequency (`Button`, `Input`, `Select`, `Card`, `Dialog`, `Toast`, `Table`), naming conventions, lightweight governance checklist, and incremental adoption roadmap.
-- **7 `DESIGN.md` Design-Intent Specifications (`v2026.12.3`):** Every starter or upgraded `DESIGN.md` (audited via `node ./scripts/audit-design-md.mjs` and verified live against DOM via `audit-runtime.mjs --brand DESIGN.md`) MUST capture all 7 design-intent dimensions beyond raw hex tokens:
+- **7 `DESIGN.md` Design-Intent Specifications (`v2026.12.4`):** Every starter or upgraded `DESIGN.md` (audited via `node ./scripts/audit-design-md.mjs` and verified live against DOM via `audit-runtime.mjs --brand DESIGN.md`) MUST capture all 7 design-intent dimensions beyond raw hex tokens:
   1. **`Note on Font Substitutes`:** Exact fallback font stack with **optical compensation** (`font-size-adjust`, `letter-spacing`, `line-height`, and weight deltas) when licensed/custom fonts fall back to system typefaces.
   2. **`Photography Geometry`:** Canonical aspect ratios, focal-point crop rules (`object-fit: cover; object-position`), edge radius vs full-bleed rules, and overlay scrim contracts (`pixelBehind >= 4.5:1`).
   3. **`Whitespace Philosophy`:** Macro section rhythm vs micro component density ratios, Surface Mode posture (`Operate` vs `Persuade` vs `Read`), and anti-card-stack restraint.

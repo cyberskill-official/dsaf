@@ -1,6 +1,6 @@
 {
   "name": "@cyberskill/dsaf",
-  "version": "2026.12.3",
+  "version": "2026.12.4",
   "description": "Audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. A zero-dependency CLI, an agent skill with an MCP server, and a GitHub Action.",
   "type": "module",
   "publishConfig": {

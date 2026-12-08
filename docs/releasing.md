@@ -63,7 +63,7 @@ The workflow does not wait for a soak period and does not roll anything back. Bo
 
 ### 1. Pre-release on `next`
 
-1. Set the version (for example `2026.12.3`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
+1. Set the version (for example `2026.12.4`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
 3. Commit and merge to `main` through a pull request.
 4. Approve the `npm-release` deployment of the "Publish to npm" run that the merge starts (Actions tab, open the run, then Review deployments).
@@ -122,7 +122,7 @@ Users whose generated configs pin an exact version are not affected by a bad rel
 ## Version numbers
 
 Versions are `YYYY.M.N`: year and month of the release, then a counter `N` that only goes up and never restarts
-(`2026.12.3`, `2026.12.4`, `2027.1.5`). The month has no leading zero, because npm rejects one. Change the version
+(`2026.12.1`, `2026.12.2`, `2027.1.3`). The month has no leading zero, because npm rejects one. Change the version
 with `node scripts/bump-version.mjs <version>`.
 
 - There are no `-alpha` / `-rc` suffixes. While `publishConfig.tag` in `package.json` is `next`, every publish goes

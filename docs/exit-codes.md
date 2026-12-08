@@ -1,6 +1,6 @@
 # Exit codes
 
-The exit codes of each `dsaf` command and what a CI job should do with them. This page describes DSAF `2026.12.3` and was checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
+The exit codes of each `dsaf` command and what a CI job should do with them. This page describes DSAF `2026.12.4` and was checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
 
 ## `dsaf check`, `dsaf audit`, `dsaf hook check`
 
@@ -150,7 +150,7 @@ Each line was run with this version in an empty temporary directory.
 
 ```bash
 set +e
-npx -y @cyberskill/dsaf@2026.12.3 check . --sarif dsaf.sarif
+npx -y @cyberskill/dsaf@2026.12.4 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in

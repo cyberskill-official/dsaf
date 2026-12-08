@@ -2,6 +2,15 @@
 
 Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.N`: the year and month of the release, then a counter `N` that only goes up and does not restart with a new month (`2026.12.1`, `2026.12.2`, `2027.1.3`).
 
+## v2026.12.4 (2026-12-08, dist-tag `next`): documentation and benchmark
+
+No rule, gate or exit code changed in this release.
+
+- Documentation. The README, the website, the pages under `docs/`, the skill references and the descriptions in `dsaf help` and `dsaf manifest --json` are rewritten in plain language. Stale figures are corrected: the skill description and references said 124 rules and 13 MCP tools, and the tool has 141 rules and 16 MCP tools. `SECURITY.md` now lists the files written outside the repository and says that `DSAF_OFFLINE=1`, and not `DSAF_NO_UPDATE_CHECK=1`, stops the registry lookup of `dsaf update`.
+- Benchmark. `benchmarks/accuracy/COMPARISON.md` sets DSAF 2026.12.3 next to seven other accessibility tools and a group of linters on the cases of a third-party benchmark, with the method and the limits of the comparison. The README and the website carry the main table.
+- Releases. A version change on `main` starts the release workflow. After the `npm-release` environment is approved it publishes to npm, creates the tag and the GitHub Release (`docs/releasing.md`).
+- The copyright line in the README names CyberSkill, as `LICENSE` does.
+
 ## v2026.12.3 (2026-12-08, dist-tag `next`): hardening
 
 Hardening changes that the security review recommended and the owner decided to make.

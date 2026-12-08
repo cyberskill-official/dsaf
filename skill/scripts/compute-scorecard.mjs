@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.3 — Deterministic Weighted Scorecard Calculator & Validator (Node ESM).
+ * DSAF v2026.12.4 — Deterministic Weighted Scorecard Calculator & Validator (Node ESM).
  * Zero external dependencies. Supports three audit types under schema `dsaf-scores/2`:
  * - `usability` (U01..U18, 6 pillars, Hard Floor)
  * - `visual`    (V01..V11, 6 pillars, Hard Floor)
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escMdCell, escMdInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
 
-export const ENGINE_VERSION = "2026.12.3";
+export const ENGINE_VERSION = "2026.12.4";
 
 const USABILITY_PILLARS = [
   ["P1", "Onboarding & Value Clarity", ["U01", "U02", "U03"]],
@@ -1743,7 +1743,7 @@ function runSelfTest() {
   );
 
   // FR5 Mandatory N/A Ownership (--strict-na, na_justifications, naWarnings, prototype-pollution guard)
-  assert.equal(ENGINE_VERSION, "2026.12.3");
+  assert.equal(ENGINE_VERSION, "2026.12.4");
   assert.ok(Array.isArray(uRes.naWarnings) && uRes.naWarnings.some((w) => w.criterion === "U17"), "Non-strict N/A without na_justifications must record naWarnings");
   assert.throws(
     () =>

@@ -1,4 +1,4 @@
-# DSAF vibe evals (`v2026.12.3`)
+# DSAF vibe evals (`v2026.12.4`)
 
 This benchmark compares pairs of generated UI: a Baseline output and a DSAF-Hardened output written for the same prompt. It scores both with the same DSAF engines and reports the difference. The built-in corpus has 12 pairs and covers the four Surface Modes (`Persuade`, `Operate`, `Read`, `Experience`), light and dark themes, RTL layout, IME input, and the agent states `thinking`, `streaming`, `waiting-for-approval` and `stop`.
 
@@ -90,7 +90,7 @@ When `craft-snapshot.json` is absent, [`evaluate.mjs`](./evaluate.mjs) derives a
 
 | Export | Description |
 |---|---|
-| `VIBE_EVALS_VERSION` | `"2026.12.3"` |
+| `VIBE_EVALS_VERSION` | `"2026.12.4"` |
 | `VIBE_EVALS_SCHEMA` | `"dsaf-vibe-evals/1"` |
 | `FAIR_EVALUATOR_INVARIANTS` | The five evaluation rules, each with an `id` and a `description` |
 | `loadVibePrompts(promptsPath)` | Loads and validates the prompts file (default: `prompts.json` next to the module) |

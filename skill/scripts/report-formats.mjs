@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Report formats and integrations (D7).
- * DSAF v2026.12.3 — JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, WCAG success-criterion summary, CODEOWNERS owners.
+ * DSAF v2026.12.4 — JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, WCAG success-criterion summary, CODEOWNERS owners.
  *
  * Every formatter takes the findings array `audit` / `check` already produce (the one `formatSarif` receives).
  * Rule id, tier, message, repo-relative path, line and fingerprint are read from `formatSarif` itself, so these
@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RULE_CATALOG, escMdCell, findGitRoot, formatSarif } from "./ci-report.mjs";
 
-export const REPORT_FORMATS_VERSION = "2026.12.3";
+export const REPORT_FORMATS_VERSION = "2026.12.4";
 
 export const WCAG_DISCLAIMER =
   "Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.";
@@ -421,7 +421,7 @@ async function runSelfTest() {
     files: { discovered: 9, analysed: 7, excludedCount: 1, skippedCount: 1, failedCount: 0, skipped: [{ path: "/abs/x" }] },
   };
   const metrics = JSON.stringify(formatMetrics(summary, findings, opts));
-  assert.equal(metrics, `{"schema":"dsaf-metrics/1","toolVersion":"2026.12.3","generated":"2026-01-02T03:04:05.000Z","profile":"wcag22-aa","passed":false,"verdict":"hard_fail","files":{"discovered":9,"analysed":7,"excluded":1,"skipped":1,"failed":0},"findings":{"total":3,"byTier":{"floor":1,"reflex":2,"finish":0},"byBasis":{"engineering":1,"unclassified":1,"wcag-failure":1},"byRule":{"axe/color-contrast":1,"dsaf/dtcg-contrast-fail":1,"dsaf/no-transition-all":1},"byWcagSc":{"1.4.3":2},"byOwner":{"@css-team":2,"@org/all":1}}}`);
+  assert.equal(metrics, `{"schema":"dsaf-metrics/1","toolVersion":"2026.12.4","generated":"2026-01-02T03:04:05.000Z","profile":"wcag22-aa","passed":false,"verdict":"hard_fail","files":{"discovered":9,"analysed":7,"excluded":1,"skipped":1,"failed":0},"findings":{"total":3,"byTier":{"floor":1,"reflex":2,"finish":0},"byBasis":{"engineering":1,"unclassified":1,"wcag-failure":1},"byRule":{"axe/color-contrast":1,"dsaf/dtcg-contrast-fail":1,"dsaf/no-transition-all":1},"byWcagSc":{"1.4.3":2},"byOwner":{"@css-team":2,"@org/all":1}}}`);
   assert.ok(!metrics.includes("/abs/"), "metrics carry no paths");
 
   const catalog = Object.fromEntries(["dsaf/dtcg-contrast-fail", "dsaf/no-transition-all", "dsaf/focus-outline-none"].filter((id) => RULE_CATALOG[id]).map((id) => [id, RULE_CATALOG[id]]));
@@ -431,7 +431,7 @@ async function runSelfTest() {
   assert.equal(wcag.criteria.length, 56);
   assert.equal(
     JSON.stringify({ ...wcag, criteria: wcag.criteria.filter((c) => c.status !== "not tested by DSAF") }),
-    `{"schema":"dsaf-wcag-summary/1","toolVersion":"2026.12.3","standard":"WCAG 2.2","disclaimer":"Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.","evidence":{"findingsSha256":"3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4","findingCount":3},"totals":{"failsFound":1,"noAutomatedFailureFound":1,"notTested":54},"criteria":[{"sc":"1.4.3","level":"AA","status":"fails found","findings":2,"rules":["axe/color-contrast","dsaf/dtcg-contrast-fail"]},{"sc":"1.4.6","level":"AAA","status":"no automated failure found","findings":0,"rules":["test/aaa"]}]}`
+    `{"schema":"dsaf-wcag-summary/1","toolVersion":"2026.12.4","standard":"WCAG 2.2","disclaimer":"Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.","evidence":{"findingsSha256":"3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4","findingCount":3},"totals":{"failsFound":1,"noAutomatedFailureFound":1,"notTested":54},"criteria":[{"sc":"1.4.3","level":"AA","status":"fails found","findings":2,"rules":["axe/color-contrast","dsaf/dtcg-contrast-fail"]},{"sc":"1.4.6","level":"AAA","status":"no automated failure found","findings":0,"rules":["test/aaa"]}]}`
   );
   assert.equal(
     formatWcagSummaryMarkdown(wcag),
@@ -439,7 +439,7 @@ async function runSelfTest() {
 
 > Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.
 
-- Tool: DSAF 2026.12.3
+- Tool: DSAF 2026.12.4
 - Evidence: 3 finding(s), sha256 of the findings JSON \`3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4\`
 - Criteria: 1 with fails found, 1 with no automated failure found, 54 not tested by DSAF
 

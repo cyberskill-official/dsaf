@@ -1,4 +1,4 @@
-<!-- Version 2026.12.3 (2026-12-06). English canonical specification for DSAF Product Usability Audits (Mode P & Mode C Round 1). Automatically mirror the user's conversation language across reports, UI copy checks, and previews unless explicitly overridden. -->
+<!-- Version 2026.12.4 (2026-12-06). English canonical specification for DSAF Product Usability Audits (Mode P & Mode C Round 1). Automatically mirror the user's conversation language across reports, UI copy checks, and previews unless explicitly overridden. -->
 
 # Usability evaluation and redesign using multi-axis personas, tasks, and a weighted rubric
 
@@ -95,7 +95,7 @@ Write **Full Cognitive Walkthrough Traces** for **100% of Persona × Task runs**
 - Include 3 separate rationales (`Severity (reason)`, `Confidence (reason)`, `Effort (concrete basis)`) for 100% of findings (full deep-dive specs for Blocker/Major/Moderate; compact evidence format for Minor).
 - Run `node ./scripts/compute-scorecard.mjs --input <scorecard-input.json> --format markdown [--strict-na]` passing `finding_severities` and `hard_floor_blockers` (enforcing `U18`/data-loss Hard Floor). Document existing strengths to preserve.
 
-### Pattern-specific UX evaluation criteria (`v2026.12.3`)
+### Pattern-specific UX evaluation criteria (`v2026.12.4`)
 Whenever the product exposes conversational/autonomous AI surfaces or reorderable lists/boards, verify these explicit criteria alongside `U07–U18`:
 
 1. **Agentic / AI UI States (`U09`, `U10`, `U12`, `U13`, `U16`, `U18`):**
