@@ -9,3 +9,6 @@ coverage/
 .tmp-action-smoke/
 *.log
 *.tgz
+.env*
+*.pem
+*.key

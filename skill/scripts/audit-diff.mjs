@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertWritableOutputFile, escMdCell, exitAfterStdoutFlush, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
@@ -771,7 +772,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
         const f0 = grow.newFindings[0];
         throw new Error(
           `Refusing to grow finding baseline ${absOut}: ${grow.newCount} finding(s) are not covered by the existing baseline ` +
-            `(first: ${f0.ruleId || f0.rule || "unknown"} at ${f0.file || "unknown"}${f0.line ? `:${f0.line}` : ""}). ` +
+            `(first: ${escCtl(f0.ruleId || f0.rule || "unknown")} at ${escCtl(f0.file || "unknown")}${f0.line ? `:${escCtl(f0.line)}` : ""}). ` +
             "The ratchet only goes down: fix them, or pass --allow-increase to accept the new debt on purpose."
         );
       }
@@ -915,7 +916,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
     const label = { toolVersion: "DSAF version", profile: "gate profile", ruleSet: "rule set" };
     console.error(
       "[audit-diff] Warning: the finding baseline was written with another " +
-        Object.entries(baselineMismatch).map(([k, v]) => `${label[k]} (${v.baseline}; this run: ${v.current})`).join(", ") +
+        Object.entries(baselineMismatch).map(([k, v]) => `${label[k]} (${escCtl(v.baseline)}; this run: ${escCtl(v.current)})`).join(", ") +
         ". New and resolved counts can differ for that reason alone; rewrite the baseline with 'dsaf baseline write' to clear this."
     );
   }
@@ -1947,6 +1948,11 @@ function runSelfTest() {
     writeFileSync(d6Grow, JSON.stringify({ target: repoA, ciFindings: [fT, fC, fB, { ...fC, line: 3 }] }));
     const d6Before = readFileSync(d6Base, "utf8");
     assert.throws(() => writeFindingBaseline([fT, fC, fB, { ...fC, line: 3 }], d6Base, { repoRoot: repoA }), /Refusing to grow finding baseline/);
+    assert.throws(
+      () => writeFindingBaseline([fT, fC, fB, { ...fC, file: "n" + String.fromCharCode(10) + "::error::F" + String.fromCharCode(27) + "[2J.css", line: 3 }], d6Base, { repoRoot: repoA }),
+      (err) => /Refusing to grow finding baseline/.test(err.message) && err.message.includes("n\\x0a::error::F\\x1b[2J.css") && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message),
+      "a finding's file name is escaped in the ratchet error"
+    );
     const d6GrowCli = spawnSync(process.execPath, [d6Script, "--write-baseline", d6Base, "--findings", d6Grow], { encoding: "utf8" });
     assert.equal(d6GrowCli.status, 2, "growing a baseline must exit 2");
     assert.match(d6GrowCli.stderr, /--allow-increase/);
@@ -2117,7 +2123,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   try {
@@ -2375,7 +2381,7 @@ function main() {
       try {
         assertWritableOutputFile(values.out, "--out");
       } catch (err) {
-        console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
       }
     }
@@ -2407,7 +2413,7 @@ function main() {
       console.log(`[audit-diff] PASS (${diff.improvements.length} improvement(s), ${diff.regressions.length} allowed regression(s)).`);
     }
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 }

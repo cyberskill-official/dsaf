@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
 import {
   applyIgnores,
@@ -337,7 +338,7 @@ function loadRulesHierarchy(startDir, opts = {}) {
     try {
       parsed = JSON.parse(readFileSync(rulesFile, "utf8"));
     } catch (err) {
-      throw new Error(`Invalid JSON in ${rulesFile}: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`Invalid JSON in ${rulesFile}: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
     if (!isPlainObject(parsed)) {
       throw new Error(`Invalid .dsaf/rules.json in ${rulesFile}: expected a JSON object.`);
@@ -2619,6 +2620,14 @@ function runSelfTest() {
       assert.equal(scanAdoption(b7Dir).mode, "P");
     }
 
+    {
+      // A malformed .dsaf/rules.json cannot put a line of its own or a terminal sequence into the error text.
+      const escDir = join(scratch, "rules-esc");
+      mkdirSync(join(escDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(escDir, ".dsaf", "rules.json"), "x" + String.fromCharCode(10) + "::error::R" + String.fromCharCode(27) + "[2J");
+      assert.throws(() => scanAdoption(escDir), (err) => /Invalid JSON in .*rules\.json/.test(err.message) && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message));
+    }
+
     console.log(
       `ADOPTION_SELF_TEST_PASSED (v${ADOPTION_VERSION} React/TSX + Vue/Svelte + overrides/deprecatedProps + Mode S storyCoverage)`
     );
@@ -2644,7 +2653,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -2686,7 +2695,7 @@ function main() {
     try {
       resolveScopedTarget(absTarget, values.scope);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2694,7 +2703,7 @@ function main() {
     try {
       assertWritableOutputFile(values.out, "--out", { rootDir });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2703,7 +2712,7 @@ function main() {
   try {
     report = scanAdoption(positionals[0], { scope: values.scope });
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(1);
   }
 

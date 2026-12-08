@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import { parseArgs } from "node:util";
 import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, escMdCell, escMdInline, isDirectCliEntry } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const DESIGN_MD_VERSION = "2026.12.1";
 
@@ -2359,22 +2360,25 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
       .replace(/^-+|-+$/g, "")
       .toLowerCase();
 
+  // DESIGN.md values are repo-controlled and may decode to newlines / ESC: emit them as CSS escapes so a value never starts a line.
+  const cssVal = (v) =>
+    String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
   const lightColorLines = lightBucket
-    ? [...lightBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${e.raw};`)
+    ? [...lightBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${cssVal(e.raw)};`)
     : [];
   const darkColorLines = darkBucket
-    ? [...darkBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${e.raw};`)
+    ? [...darkBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${cssVal(e.raw)};`)
     : [];
   const spacingLines = Object.entries(flattenCategory(parsed.spacing, "")).map(
-    ([k, v]) => `  --spacing-${toSlug(k)}: ${v};`
+    ([k, v]) => `  --spacing-${toSlug(k)}: ${cssVal(v)};`
   );
   const radiusLines = Object.entries(flattenCategory(parsed.rounded, "")).map(
-    ([k, v]) => `  --radius-${toSlug(k)}: ${v};`
+    ([k, v]) => `  --radius-${toSlug(k)}: ${cssVal(v)};`
   );
   const typoLines = Object.entries(flattenCategory(parsed.typography, "")).map(([k, v]) => {
     const slug = toSlug(k);
     const varName = slug.startsWith("font-") ? `--${slug}` : `--typography-${slug}`;
-    return `  ${varName}: ${v};`;
+    return `  ${varName}: ${cssVal(v)};`;
   });
 
   if (cleanFmt === "css") {
@@ -2764,6 +2768,50 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     assert.equal(cliExp.status, 0, `export CLI failed: ${cliExp.stderr}`);
     assert.match(cliExp.stdout, /@theme \{/);
 
+    // Security: decoded control characters in DESIGN.md values never reach the export raw; --out does not echo to stdout.
+    const ctlDir = join(scratch, "ctl");
+    mkdirSync(ctlDir);
+    writeFileSync(
+      join(ctlDir, "DESIGN.md"),
+      '---\nname: X\ncolors:\n  primary: "#ffffff\\n::error::x \\u001b[31mRED"\nspacing:\n  sm: "4px\\n::warning::y"\n---\n',
+      "utf8"
+    );
+    for (const fmt of ["css", "tailwind-v4"]) {
+      const ctlExp = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", fmt], { encoding: "utf8" });
+      assert.equal(ctlExp.status, 0, `ctl export failed: ${ctlExp.stderr}`);
+      assert.match(ctlExp.stdout, /::error::/, "fixture must reach the export");
+      assert.doesNotMatch(ctlExp.stdout, /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m, `${fmt} export must not emit raw control characters`);
+    }
+    const ctlOut = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", "css", "--out", join(ctlDir, "o.css")], { encoding: "utf8" });
+    assert.equal(ctlOut.status, 0, `export --out failed: ${ctlOut.stderr}`);
+    assert.equal(ctlOut.stdout, "", "export --out must not echo the export to stdout");
+    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--color-primary: #ffffff\\a ::error::x \\1b \[31mRED;/);
+
+    // Security: --fix-order and the standalone audit refuse a DESIGN.md symlink that resolves outside the workspace.
+    const linkRepo = join(scratch, "link-repo");
+    const linkOutside = join(scratch, "link-outside.md");
+    mkdirSync(linkRepo);
+    const outsideText = "# Notes\r\n## Zeta\r\nz\r\n## Colors\r\nc\r\n";
+    writeFileSync(linkOutside, outsideText, "utf8");
+    let linkMade = true;
+    try {
+      symlinkSync(linkOutside, join(linkRepo, "DESIGN.md"));
+    } catch {
+      linkMade = false; // no symlink permission (Windows without developer mode)
+    }
+    if (linkMade) {
+      const linkFix = spawnSync(process.execPath, [selfScript, linkRepo, "--fix-order"], { encoding: "utf8" });
+      assert.equal(linkFix.status, 2, `--fix-order through an escaping symlink must exit 2: ${linkFix.stderr}`);
+      assert.equal(readFileSync(linkOutside, "utf8"), outsideText, "--fix-order must not rewrite a file outside the workspace");
+      assert.equal(spawnSync(process.execPath, [selfScript, linkRepo], { encoding: "utf8" }).status, 2, "audit of an escaping DESIGN.md symlink must exit 2");
+    }
+    const okRepo = join(scratch, "order-repo");
+    mkdirSync(okRepo);
+    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Zeta\nz\n## Colors\nc\n", "utf8");
+    spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
+    const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
+    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Zeta"), "--fix-order must still reorder a regular DESIGN.md");
+
     const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
       encoding: "utf8",
     });
@@ -2819,8 +2867,9 @@ function main() {
       if (values.out) {
         mkdirSync(dirname(resolve(values.out)), { recursive: true });
         writeFileSync(resolve(values.out), outText, "utf8");
+      } else {
+        process.stdout.write(outText);
       }
-      process.stdout.write(outText);
       process.exit(0);
     }
     if (positionals.length !== 2) {
@@ -2906,7 +2955,14 @@ function main() {
   }
 
   if (values["fix-order"]) {
-    const dmFile = resolveDesignMdTarget(positionals[0]);
+    let dmFile;
+    try {
+      // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
+      dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(2);
+    }
     const fixedText = fixSectionOrder(readFileSync(dmFile, "utf8"));
     const writeDest = values.out ? resolve(values.out) : dmFile;
     mkdirSync(dirname(writeDest), { recursive: true });
@@ -2919,9 +2975,10 @@ function main() {
 
   let report;
   try {
+    resolveDesignMdTarget(positionals[0], { rootDir }); // refuse a DESIGN.md symlink that leaves the workspace
     report = auditDesignMd(positionals[0]);
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
 

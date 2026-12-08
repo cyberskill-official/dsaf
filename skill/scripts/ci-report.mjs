@@ -15,6 +15,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { ignoreMatcher } from "./config.mjs";
+import { escCtl } from "./term-safe.mjs";
+
+/** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
+const escLogLine = (line) => String(line).split("\t").map(escCtl).join("\t");
 
 export const CI_REPORT_VERSION = "2026.12.1";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
@@ -1213,6 +1217,8 @@ export function computeCiVerdict({
 export const GATE_PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 // Self-tests pin the 0.18 gate ("strict") for themselves and the CLIs they spawn; DSAF_PROFILE sets an org-wide default.
 if (process.argv.includes("--self-test") && !process.env.DSAF_PROFILE) process.env.DSAF_PROFILE = "strict";
+// Same for the result-cache key (dsaf-hook.mjs cacheSecret): a self-test must not create the per-user key file in the home directory.
+if (process.argv.includes("--self-test") && !process.env.DSAF_CACHE_KEY) process.env.DSAF_CACHE_KEY = "self-test-cache-key";
 export const DEFAULT_GATE_PROFILE = GATE_PROFILES.includes(process.env.DSAF_PROFILE) ? process.env.DSAF_PROFILE : "wcag22-aa";
 const WCAG22_ONLY_SC = new Set(["2.4.11", "2.4.12", "2.4.13", "2.5.7", "2.5.8", "3.2.6", "3.3.7", "3.3.8", "3.3.9"]);
 
@@ -13155,7 +13161,7 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
   list.forEach((e, index) => {
     const name = `${label}: waivers[${index}]${e && typeof e.rule === "string" ? ` (${e.rule})` : ""}`;
     const fail = (msg) => {
-      throw new Error(`${name}: ${msg}`);
+      throw new Error(escCtl(`${name}: ${msg}`)); // rule ids and keys come from the waiver file
     };
     if (!e || typeof e !== "object" || Array.isArray(e)) fail("must be an object");
     // ponytail: scorecard waivers ({ id, tier, reason, guard, evidence }) share this file and are not gate waivers; they are
@@ -13219,7 +13225,7 @@ export function loadWaivers(startDir) {
       try {
         json = JSON.parse(readFileSync(real, "utf8"));
       } catch (err) {
-        throw new Error(`${file}: cannot be read as JSON (${err.message})`);
+        throw new Error(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }
       return { path: file, dir: cur, entries: parseWaivers(json, file) };
     }
@@ -13601,10 +13607,12 @@ export function formatSarif(findings, { toolVersion = CI_REPORT_VERSION, repoRoo
 }
 
 function escapeGithubData(str) {
-  return String(str || "")
-    .replaceAll("%", "%25")
-    .replaceAll("\r", "%0D")
-    .replaceAll("\n", "%0A");
+  return escLogLine(
+    String(str || "")
+      .replaceAll("%", "%25")
+      .replaceAll("\r", "%0D")
+      .replaceAll("\n", "%0A")
+  );
 }
 
 function escapeGithubProp(str) {
@@ -13927,7 +13935,7 @@ export function formatDenseOutput(payload, opts = {}) {
     lines.push(`U|${ruleId}|${loc}|${denseOneLine(u?.message || "unused-ignore")}`);
   }
 
-  return lines.join("\n") + "\n";
+  return lines.map(escLogLine).join("\n") + "\n";
 }
 
 function runSelfTest() {
@@ -13963,6 +13971,27 @@ function runSelfTest() {
     assert.equal(sarif.runs[0].tool.driver.name, "DSAF");
     assert.ok(sarif.runs[0].results.length >= 5);
 
+    {
+      // A file name, rule id or message from the repository never starts a log line of its own or carries a terminal sequence.
+      const evil = "a" + String.fromCharCode(10) + "::warning::x" + String.fromCharCode(27) + "[2J" + String.fromCharCode(0x9b) + ".css";
+      const evilF = [{ ruleId: "dsaf/no-transition-all", tier: "reflex", file: evil, line: 1, message: "m" + String.fromCharCode(7) }];
+      for (const out of [formatDenseOutput(evilF), formatDenseOutput({ ciFindings: { active: [], waived: evilF, unusedIgnores: evilF } }), formatGithubAnnotations(evilF)]) {
+        assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(out) && !/^::warning::x/m.test(out), `control characters escaped in log output: ${JSON.stringify(out)}`);
+      }
+      assert.match(formatDenseOutput(evilF), /a\\x0a::warning::x\\x1b\[2J\\x9b\.css:1/);
+      assert.equal(formatDenseOutput([{ ruleId: "dsaf/no-transition-all", tier: "reflex", file: "a.css", line: 1, message: "tab\there" }]).includes("tab\there"), true, "clean text is unchanged");
+      const wRoot = mkdtempSync(join(tmpdir(), "dsaf-waiver-esc-"));
+      try {
+        mkdirSync(join(wRoot, ".dsaf"));
+        const ctl = /[\u0000-\u001f\u007f-\u009f]/;
+        writeFileSync(join(wRoot, ".dsaf", "waivers.json"), "x" + String.fromCharCode(10) + "::error::W");
+        assert.throws(() => loadWaivers(wRoot), (err) => /cannot be read as JSON/.test(err.message) && !ctl.test(err.message));
+        writeFileSync(join(wRoot, ".dsaf", "waivers.json"), JSON.stringify({ waivers: [{ rule: "zz" + String.fromCharCode(10) + "::error::W" + String.fromCharCode(27), files: "x", reason: "legacy screens are replaced soon", owner: "o" }] }));
+        assert.throws(() => loadWaivers(wRoot), (err) => /unknown rule id/.test(err.message) && !ctl.test(err.message));
+      } finally {
+        rmSync(wRoot, { recursive: true, force: true });
+      }
+    }
     const gh = formatGithubAnnotations(res.active);
     assert.match(gh, /^::error file=src\/app\.css,line=2,title=dsaf\/no-transition-all::/m);
     assert.match(gh, /^::warning file=src\/app\.css,line=6,title=dsaf\/unused-ignore::/m);

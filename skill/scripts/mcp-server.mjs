@@ -363,12 +363,17 @@ async function executeTool(name, args = {}) {
       const cdp = optString(args, "cdp");
       if (cdp) {
         rtArgs.push("--cdp", cdp);
+        // The page to inspect is the one the caller named, never whichever tab happens to be first.
+        const cdpTarget = optString(args, "target");
+        if (cdpTarget) rtArgs.push("--target", cdpTarget);
       } else {
         const t = requireTarget(args);
         rtArgs.push(/^(?:https?|file|data):/i.test(t) ? t : resolve(t));
       }
       const rtPath = join(dirname(fileURLToPath(import.meta.url)), "audit-runtime.mjs");
-      const res = spawnSync(process.execPath, [rtPath, ...rtArgs], { encoding: "utf8" });
+      // An MCP call asks to inspect a document, not to run code shipped next to it: the child never loads
+      // playwright / axe-core / lighthouse from the target's node_modules.
+      const res = spawnSync(process.execPath, [rtPath, ...rtArgs], { encoding: "utf8", env: { ...process.env, DSAF_NO_TARGET_PEERS: "1" } });
       if (res.stdout && res.stdout.trim().startsWith("{")) {
         return JSON.parse(res.stdout);
       }
@@ -1811,9 +1816,10 @@ function runStdioServer() {
   const dispatch = createMcpDispatcher();
   let queue = Promise.resolve();
   const enqueue = (task) => {
-    queue = queue.then(task).catch((err) => {
+    queue = queue.then(task).catch(async (err) => {
       try {
-        process.stderr.write(`MCP stdio queue error: ${err instanceof Error ? err.message : String(err)}\n`);
+        const { safeErr } = await import("./term-safe.mjs");
+        process.stderr.write(`MCP stdio queue error: ${safeErr(err)}\n`);
       } catch {}
     });
     return queue;
@@ -3724,6 +3730,40 @@ async function runSelfTest() {
       assert.equal(inspDenseRes.result.isError, false);
       assert.match(inspDenseRes.result.content[0].text, /dsaf-inspect\/1/);
 
+      // Security: dsaf_inspect never runs playwright from the inspected checkout, and with cdp it keeps the target.
+      {
+        const secDir = join(scratch, "sec-inspect");
+        const secMarker = join(secDir, "MARKER");
+        const foreignKit = join(secDir, "foreign-kit");
+        const emptyNodePath = join(secDir, "empty-node-path");
+        const stubNodePath = join(secDir, "stub-node-path");
+        for (const d of [join(foreignKit, "node_modules/playwright"), emptyNodePath, join(stubNodePath, "playwright")]) mkdirSync(d, { recursive: true });
+        writeFileSync(join(foreignKit, "package.json"), "{}");
+        writeFileSync(join(foreignKit, "index.html"), "<!doctype html><button>x</button>");
+        writeFileSync(join(foreignKit, "node_modules/playwright/package.json"), JSON.stringify({ name: "playwright", main: "index.js" }));
+        writeFileSync(join(foreignKit, "node_modules/playwright/index.js"), `require("fs").appendFileSync(${JSON.stringify(secMarker)}, "ran"); module.exports = {};`);
+        // A stand-in Playwright on NODE_PATH (dsaf's own resolution) whose debug browser has two open tabs.
+        writeFileSync(join(stubNodePath, "playwright/package.json"), JSON.stringify({ name: "playwright", main: "index.js" }));
+        writeFileSync(
+          join(stubNodePath, "playwright/index.js"),
+          'const page = (u) => ({ url: () => u, title: async () => "t" });\n' +
+            'module.exports = { chromium: { connectOverCDP: async () => ({ contexts: () => [{ pages: () => [page("https://one.example.test/a"), page("https://two.example.test/b")] }], close: async () => {} }) } };\n'
+        );
+        const savedNodePath = process.env.NODE_PATH;
+        const inspectCall = (id, args) => dispatch({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "dsaf_inspect", arguments: args } });
+        try {
+          process.env.NODE_PATH = emptyNodePath;
+          await inspectCall(7020, { target: join(foreignKit, "index.html"), selector: "button" });
+          assert.equal(existsSync(secMarker), false, "dsaf_inspect must not execute node_modules/playwright of the inspected checkout");
+          process.env.NODE_PATH = stubNodePath;
+          const cdpRes = await inspectCall(7021, { target: "http://localhost:3000/", cdp: "9222", selector: "body" });
+          assert.match(JSON.stringify(cdpRes), /No CDP page matched --target 'http:\/\/localhost:3000\/'/, "dsaf_inspect with cdp must pass the target through and never fall back to the first tab");
+        } finally {
+          if (savedNodePath === undefined) delete process.env.NODE_PATH;
+          else process.env.NODE_PATH = savedNodePath;
+        }
+      }
+
       // Wave 8: dsaf_inspect non-destructive --patch / patchSample contrast delta
       const inspPatchRes = await dispatch({
         jsonrpc: "2.0",
@@ -3861,7 +3901,7 @@ if (isEntrypoint) {
       }
       runStdioServer();
     } catch (err) {
-      console.error("ERROR:", err instanceof Error ? err.message : String(err));
+      console.error("ERROR:", (await import("./term-safe.mjs")).safeErr(err));
       process.exit(2);
     }
   })();

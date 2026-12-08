@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   apcaContrast,
   evaluateCvdPaletteDistinctness,
@@ -10123,6 +10124,9 @@ function buildMergedTokensForExport(rawObjOrEntries, isSingleSource) {
  * Resolves `$extends`, `$type` inheritance, `{alias.path}` & `$ref` chains, Light/Dark modes,
  * and W3C DTCG 2025.10 structured objects. Fails closed on unresolved/circular references or invalid format.
  */
+/** Text line for a token file that could not be read: the path and the parser message come from the repository. */
+export const notAnalysedLine = (bad) => `  [NOT ANALYSED] ${escCtl(bad.path)} — ${escCtl(bad.reason)}`;
+
 export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
   const cleanFmt = String(format ?? "dtcg").trim().toLowerCase();
   if (!EXPORT_FORMATS.has(cleanFmt)) {
@@ -10229,6 +10233,16 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       return JSON.stringify(val);
     }
     return String(val);
+  };
+
+  // A line-oriented export (CSS, XML) holds one value per line: a control character in any part of a value (a string, a
+  // border style, a cubic-bezier item, a mode value) would start a line of its own in the file and in the log it is printed to.
+  const lineSafeVal = (ent, mode) => {
+    const str = formatCssVal(ent.value, ent.type, mode);
+    if (escCtl(str) !== str) {
+      throw new Error(`Cannot export token '${escCtl(ent.basePath)}': its value contains a control character (${escCtl(str).slice(0, 80)}). Remove it from the token file.`);
+    }
+    return str;
   };
 
   const resolveValue = (rawVal, mode = null, stack = [], callerPath = "") => {
@@ -10483,7 +10497,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       const rawVar = cleanFmt === "tailwind-v4" ? toTailwindV4VarName(ent.basePath, ent.type) : `--${toKebabSlug(ent.basePath) || "token"}`;
       const varName = allocCssVarName(rawVar, usedBaseVars);
       baseVarByPath.set(ent.basePath, varName);
-      baseLines.push(`  ${varName}: ${formatCssVal(ent.value, ent.type, "light")};`);
+      baseLines.push(`  ${varName}: ${lineSafeVal(ent, "light")};`);
     }
     const usedDarkVars = new Set();
     const darkLines = [];
@@ -10492,7 +10506,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
         baseVarByPath.get(ent.basePath) ||
         (cleanFmt === "tailwind-v4" ? toTailwindV4VarName(ent.basePath, ent.type) : `--${toKebabSlug(ent.basePath) || "token"}`);
       const varName = allocCssVarName(rawVar, usedDarkVars);
-      darkLines.push(`  ${varName}: ${formatCssVal(ent.value, ent.type, "dark")};`);
+      darkLines.push(`  ${varName}: ${lineSafeVal(ent, "dark")};`);
     }
     const lines = [
       cleanFmt === "tailwind-v4"
@@ -10691,7 +10705,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     if ((tLow === "fontweight" || tLow === "font-weight") && typeof ent.value === "number" && Number.isInteger(ent.value)) {
       return `  <integer name="${resName}">${ent.value}</integer>`;
     }
-    const strVal = formatCssVal(ent.value, ent.type, mode);
+    const strVal = lineSafeVal(ent, mode);
     return `  <string name="${resName}">${escapeXmlText(strVal)}</string>`;
   };
 
@@ -16506,6 +16520,36 @@ function runSelfTest() {
       assert.equal(cliExp1.status, 0, `--export ios-swift failed: ${cliExp1.stderr}`);
       assert.equal(readFileSync(outSwiftPath, "utf8"), dirSwift);
 
+      assert.equal(cliExp1.stdout, "", "--out writes the file only; the export is not echoed to stdout");
+      {
+        // Control characters in a token value (string, border style, cubic-bezier item, mode value) or key never reach an exported line or the error text.
+        const nl = String.fromCharCode(10);
+        const esc = String.fromCharCode(27);
+        const ctlRe = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
+        const brand = { $type: "color", $value: "#ff0000" };
+        const evilValues = [
+          { $type: "fontFamily", $value: "a" + nl + "::error::INJ " + esc + "[31mRED" },
+          { $type: "border", $value: { width: "1px", style: "solid" + nl + "::error::INJ", color: "#000000" } },
+          { $type: "cubicBezier", $value: [0, 0, 1, "1)" + nl + "::error::INJ"] },
+          { $type: "color", $value: "#000000", $extensions: { mode: { dark: "#fff" + nl + "::error::INJ" } } },
+        ];
+        for (const evilTok of evilValues) {
+          for (const fmt of ["css", "tailwind-v4", "android-xml"]) {
+            assert.throws(() => exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, fmt), (err) => /contains a control character/.test(err.message) && !ctlRe.test(err.message) && !err.message.includes(nl), `${fmt} export refuses ${evilTok.$type} with a control character`);
+          }
+          const swift = exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, "ios-swift");
+          assert.ok(!ctlRe.test(swift) && !/^::error::/m.test(swift), "swift export quotes the value");
+        }
+        const evilDir = join(scratch, "export-ctl");
+        mkdirSync(evilDir, { recursive: true });
+        writeFileSync(join(evilDir, "tokens.json"), JSON.stringify({ color: { brand, ["x" + nl + "::error::KEY"]: { $type: "color", $value: "{nope.missing}" } } }));
+        const evilCli = spawnSync(process.execPath, [tokSelf, evilDir, "--export", "css"], { encoding: "utf8" });
+        assert.equal(evilCli.status, 2);
+        assert.ok(evilCli.stderr.includes("x\\x0a::error::KEY") && !/^::error::/m.test(evilCli.stderr) && evilCli.stdout === "", `export error text is escaped: ${JSON.stringify(evilCli.stderr)}`);
+        assert.equal(notAnalysedLine({ path: "d" + nl + "::error::P/tokens.json", reason: "invalid-json (x" + esc + "]0;T)" }), "  [NOT ANALYSED] d\\x0a::error::P/tokens.json — invalid-json (x\\x1b]0;T)");
+        assert.equal(notAnalysedLine({ path: "src/tokens.json", reason: "invalid-json (Unexpected end)" }), "  [NOT ANALYSED] src/tokens.json — invalid-json (Unexpected end)");
+      }
+
       const cliExp2 = spawnSync(process.execPath, [tokSelf, "export", expDir, "--format", "android-xml"], { encoding: "utf8" });
       assert.equal(cliExp2.status, 0, `export subcommand failed: ${cliExp2.stderr}`);
       assert.match(cliExp2.stdout, /<color name="color_bg_dark">#FF0F172A<\/color>/);
@@ -16656,7 +16700,7 @@ function main() {
         },
       }));
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
     if (values.help) {
@@ -16701,7 +16745,7 @@ function main() {
       try {
         assertWritableOutputFile(values.out, "--out", { rootDir: targetRoot });
       } catch (err) {
-        console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
       }
     }
@@ -16710,11 +16754,10 @@ function main() {
       if (values.out) {
         mkdirSync(dirname(resolve(values.out)), { recursive: true });
         writeFileSync(resolve(values.out), exported, "utf8");
-      }
-      process.stdout.write(exported);
+      } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
       process.exit(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(errorExitCode(err));
     }
   }
@@ -16747,7 +16790,7 @@ function main() {
     failOn = values["fail-on"] === undefined ? "none" : assertFailOn(values["fail-on"]);
     sarifMaxResults = parseSarifMaxResults(values["sarif-max-results"]);
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -16801,7 +16844,7 @@ function main() {
       try {
         assertWritableOutputFile(values.out, "--out", { rootDir: targetRoot });
       } catch (err) {
-        console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
       }
     }
@@ -16810,11 +16853,10 @@ function main() {
       if (values.out) {
         mkdirSync(dirname(resolve(values.out)), { recursive: true });
         writeFileSync(resolve(values.out), exported, "utf8");
-      }
-      process.stdout.write(exported);
+      } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
       process.exit(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(errorExitCode(err));
     }
   }
@@ -16863,7 +16905,7 @@ function main() {
     try {
       assertWritableOutputFile(val, flagName, { rootDir: targetRoot });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -16958,12 +17000,12 @@ function main() {
       console.log(
         `CI Gate Tiers: floor=${cf.floor} reflex=${cf.reflex} finish=${cf.finish} waived=${cf.waived} unusedIgnores=${cf.unusedIgnores}`
       );
-      for (const bad of result.invalidTokenFiles) console.log(`  [NOT ANALYSED] ${bad.path} — ${bad.reason}`);
+      for (const bad of result.invalidTokenFiles) console.log(notAnalysedLine(bad));
     }
     // Exit contract: 1 gate findings (--fail-on), 3 a token file could not be analysed, else 0.
     return exitAfterStdoutFlush(failOnBlockingCount(failOn, result.ciFindings.counts) > 0 ? 1 : result.invalidTokenFiles.length > 0 ? 3 : 0);
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));
   }
 }

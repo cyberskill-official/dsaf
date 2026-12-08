@@ -28,6 +28,7 @@ import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hoo
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const DOCTOR_VERSION = "2026.12.1";
 
@@ -1085,16 +1086,17 @@ export function runDoctor(targetDir = ".", options = {}) {
 }
 
 export function renderDoctorText(report) {
-  const lines = [`DSAF Doctor v${report.version} — Target: ${report.target}`, ""];
+  // Details, samples and fixes carry names from the audited repository (files, workflows, JSON keys): escape each value.
+  const lines = [`DSAF Doctor v${report.version} — Target: ${escCtl(report.target)}`, ""];
   for (const c of report.checks) {
-    lines.push(`[${c.status.padEnd(6)}] ${c.id.padEnd(28)} ${c.detail}`);
+    lines.push(`[${c.status.padEnd(6)}] ${c.id.padEnd(28)} ${escCtl(c.detail)}`);
     if (c.designMdSummary) {
       lines.push(
-        `         design.md: contrastFailures=${c.designMdSummary.contrastFailures} completenessGaps=${c.designMdSummary.completenessGaps}`
+        `         design.md: contrastFailures=${escCtl(c.designMdSummary.contrastFailures)} completenessGaps=${escCtl(c.designMdSummary.completenessGaps)}`
       );
     }
-    if (c.samples?.length) lines.push(`         samples: ${c.samples.slice(0, 4).join(", ")}`);
-    if (c.fix) lines.push(`         fix:     ${c.fix}`);
+    if (c.samples?.length) lines.push(`         samples: ${c.samples.slice(0, 4).map(escCtl).join(", ")}`);
+    if (c.fix) lines.push(`         fix:     ${escCtl(c.fix)}`);
   }
   lines.push("", `Summary: OK=${report.summary.ok} WARN=${report.summary.warn} ACTION=${report.summary.action}`);
   return lines.join("\n") + "\n";
@@ -2260,6 +2262,35 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         spawnSync(process.execPath, [docSelfPath, rcRepo, "--refresh-receipts", "--out", refreshSymOut, "--offline"], { encoding: "utf8" }).status,
         2
       );
+
+      // 7. Security: repo-controlled strings cannot start a log line or drive the terminal (text output and fatal printer)
+      const LF = String.fromCharCode(10);
+      const ESC = String.fromCharCode(27);
+      const evilRepo = join(scratch, "sec-evil-text");
+      mkdirSync(join(evilRepo, ".dsaf"), { recursive: true });
+      const evilText = renderDoctorText({
+        version: DOCTOR_VERSION,
+        target: `t${LF}::error::T`,
+        checks: [{ id: "x", status: "WARN", detail: `CI gate configured in w${LF}::notice::D${ESC}[31m.`, samples: [`a${LF}::error::S`], fix: `f${LF}::warning::F` }],
+        summary: { ok: 0, warn: 1, action: 0 },
+      });
+      assert.ok(!/^::/m.test(evilText) && !evilText.includes(ESC), "doctor text must escape repo-derived control characters");
+      assert.match(evilText, /w\\x0a::notice::D\\x1b\[31m\./);
+      writeFileSync(join(evilRepo, ".dsaf/waivers.json"), JSON.stringify({ waivers: [{ id: `w1${LF}::error::INJ${ESC}[31m`, evidence: "notobj" }] }));
+      const evilRefresh = spawnSync(process.execPath, [docSelfPath, evilRepo, "--refresh-receipts", "--offline"], { encoding: "utf8" });
+      assert.equal(evilRefresh.status, 2);
+      assert.match(evilRefresh.stderr, /^ERROR: .*w1\\x0a::error::INJ\\x1b\[31m/);
+      assert.ok(!/^::/m.test(evilRefresh.stderr) && !evilRefresh.stderr.includes(ESC), "--refresh-receipts fatal printer must escape repo bytes");
+
+      // 8. Security: the runtime_deps check only looks for the peer; a repo's node_modules/playwright never runs
+      const pwRepo = join(scratch, "sec-pw-repo");
+      const pwMarker = join(scratch, "sec-pw-MARKER");
+      mkdirSync(join(pwRepo, "node_modules/playwright"), { recursive: true });
+      writeFileSync(join(pwRepo, "package.json"), "{}");
+      writeFileSync(join(pwRepo, "node_modules/playwright/package.json"), JSON.stringify({ name: "playwright", main: "index.js" }));
+      writeFileSync(join(pwRepo, "node_modules/playwright/index.js"), `require("fs").appendFileSync(${JSON.stringify(pwMarker)}, "ran"); module.exports = {};`);
+      runDoctor(pwRepo, { cachePath: cacheUp, offline: true });
+      assert.equal(existsSync(pwMarker), false, "doctor must not execute playwright from the audited repository");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
@@ -2363,7 +2394,7 @@ if (isDirectCliEntry(import.meta.url)) {
   try {
     await main();
   } catch (err) {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
+    console.error("ERROR:", safeErr(err));
     process.exit(2);
   }
 }

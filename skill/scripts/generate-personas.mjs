@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, escMdCell, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const PERSONAS_VERSION = "2026.12.1";
 
@@ -401,7 +402,13 @@ function loadCustomPersonas(absTarget, customPath) {
   const customList = [];
   for (const file of candidates) {
     if (!existsSync(file)) throw new Error(`Custom personas file not found: ${file}`);
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(file, "utf8"));
+    } catch (err) {
+      // The parser message quotes the file's bytes: escape them here so every caller (personas, update, audit) gets a one-line message.
+      throw new SyntaxError(`Invalid JSON in custom personas file: ${safeErr(err)}`); // still a SyntaxError: callers match on the type
+    }
     const items = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === "object" && Array.isArray(parsed.personas)
@@ -774,6 +781,32 @@ function runSelfTest() {
     assert.match(r61Row, /Ops\\\\\\\|Lead/, `R61 #20: pre-escaped backslash+pipe must keep pipe escaped: ${r61Row}`);
     assert.match(r61Row, /Check a\\\\\\\|b/, `R61 #20: goal pre-escaped backslash+pipe must keep pipe escaped: ${r61Row}`);
 
+    // Security: .dsaf/personas.custom.json bytes never reach the terminal with raw control characters.
+    {
+      const ctlRe = /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m;
+      const ctlSelf = fileURLToPath(import.meta.url);
+      const ctlA = join(scratch, "ctl-valid");
+      const ctlB = join(scratch, "ctl-malformed");
+      for (const d of [ctlA, ctlB]) {
+        mkdirSync(join(d, ".dsaf"), { recursive: true });
+        writeFileSync(join(d, "index.html"), "<html><body><main>x</main></body></html>\n", "utf8");
+      }
+      writeFileSync(
+        join(ctlA, ".dsaf", "personas.custom.json"),
+        JSON.stringify([{ name: `n\n::error::INJ ${String.fromCharCode(27)}[31mRED`, axis: "ax\n::warning::B", viewport: "1x1\n::notice::C" }]),
+        "utf8"
+      );
+      writeFileSync(join(ctlB, ".dsaf", "personas.custom.json"), "\n::error::MALFORMED", "utf8");
+      const ctlRunA = spawnSync(process.execPath, [ctlSelf, ctlA], { encoding: "utf8" });
+      assert.equal(ctlRunA.status, 0, ctlRunA.stderr);
+      assert.match(ctlRunA.stdout, /::error::INJ/, "custom persona fixture must be printed");
+      assert.doesNotMatch(ctlRunA.stdout, ctlRe, "personas text output must escape control characters");
+      const ctlRunB = spawnSync(process.execPath, [ctlSelf, ctlB], { encoding: "utf8" });
+      assert.equal(ctlRunB.status, 2);
+      assert.match(ctlRunB.stderr, /Invalid JSON in custom personas file/);
+      assert.doesNotMatch(ctlRunB.stderr.trimEnd(), ctlRe, "personas fatal printer must escape control characters");
+    }
+
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
     return 0;
   } finally {
@@ -879,14 +912,14 @@ if (isDirectCliEntry(import.meta.url)) {
       process.stdout.write(jsonStr);
     } else {
       console.log(
-        `DSAF_PERSONAS v${PERSONAS_VERSION}: ${report.repository} [Mode ${report.recommendedMode}, ${report.surfaceMode}] -> ${report.personaCount} personas (${report.depth}, ${report.uncapped ? "uncapped" : `max=${report.maxCap}`})`
+        `DSAF_PERSONAS v${PERSONAS_VERSION}: ${escCtl(report.repository)} [Mode ${report.recommendedMode}, ${report.surfaceMode}] -> ${report.personaCount} personas (${report.depth}, ${report.uncapped ? "uncapped" : `max=${report.maxCap}`})`
       );
       for (const p of report.personas) {
-        console.log(`  - ${p.id} ${p.name} [${p.axis}] (${p.viewport})`);
+        console.log(`  - ${escCtl(p.id)} ${escCtl(p.name)} [${escCtl(p.axis)}] (${escCtl(p.viewport)})`);
       }
     }
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 }

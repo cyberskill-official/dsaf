@@ -535,6 +535,7 @@ function main() {
     ["scripts/config.mjs", `CONFIG_VERSION = "${pkg.version}"`],
     ["scripts/report-formats.mjs", `REPORT_FORMATS_VERSION = "${pkg.version}"`],
     ["scripts/worker-pool.mjs", `WORKER_POOL_VERSION = "${pkg.version}"`],
+    ["scripts/term-safe.mjs", `TERM_SAFE_VERSION = "${pkg.version}"`],
     ["scripts/audit-pipeline.mjs", `PIPELINE_VERSION = "${pkg.version}"`],
     ["scripts/audit-pipeline.mjs", "engine_version: PIPELINE_VERSION"],
     ["scripts/generate-personas.mjs", `PERSONAS_VERSION = "${pkg.version}"`],
