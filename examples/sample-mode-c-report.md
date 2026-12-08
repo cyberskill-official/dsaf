@@ -1,10 +1,16 @@
-# Sample Mode C Conformance & Drift Report (`v2026.12.3`)
+# Sample Mode C conformance and drift report (`v2026.12.3`)
 
-Reproducible walkthrough against the synthetic fixture `fixtures/synthetic/mode-c-app` demonstrating **Step 0 Fast Recon**, single-source agent manifests (`dsaf manifest --json`, `dsaf ds-manifest`, `dsaf rules --for`), deterministic token drift & component adoption scanning (`audit-tokens.mjs` + `audit-adoption.mjs`), **2/3/4-vertex triangulation status reporting** (`Defined <-> Designed <-> Shipped <-> DESIGN.md`), weighted scorecard calculation (`dsaf-scores/2`), live `v2026.12.3` runtime probe & craft verification options, lossless `--format dense` agent compression, churn-proof finding baselines (`dsaf baseline write` / `--finding-baseline`), SHA-256 waiver receipts (`doctor --refresh-receipts`), PR visual-impact classification (`dsaf classify-diff` / `dsaf check --changed`), and executable `+SG` CI guardrails / standalone DS plugins (`dsaf guardrails --plugin`).
+This is an example of the report an agent writes when it runs the DSAF Mode C workflow (a product built on a design system). The target is the synthetic fixture `fixtures/synthetic/mode-c-app`, and every command below can be run from the repository root to reproduce the numbers.
 
----
+The report has five parts:
 
-## 1. Step 0 — Read-Only Recon Summary
+1. The Step 0 read-only recon summary, including the triangulation status (`Defined <-> Designed <-> Shipped <-> DESIGN.md`).
+2. The token and style drift baseline (`audit-tokens.mjs`) and the component adoption scan (`audit-adoption.mjs`).
+3. The weighted scorecard (`dsaf-scores/2`).
+4. The drift findings in priority order.
+5. The Dual-Track comparison, the options for checking a live application with `v2026.12.3` (manifests with `dsaf manifest --json`, `dsaf ds-manifest` and `dsaf rules --for`, `--format dense` output, runtime and craft checks, finding baselines with `dsaf baseline write` and `--finding-baseline`, SHA-256 receipts with `doctor --refresh-receipts`, and diff classification with `dsaf classify-diff` and `dsaf check --changed`), and the `+SG` guardrail pack or plugin (`dsaf guardrails --plugin`).
+
+## 1. Step 0: read-only recon summary
 
 ```bash
 node bin/dsaf.mjs recon fixtures/synthetic/mode-c-app
@@ -15,9 +21,7 @@ node bin/dsaf.mjs recon fixtures/synthetic/mode-c-app
 - **Environment & Isolation Tier:** `T2` (`t2MockRequired: false`)
 - **3-Vertex Triangulation Status:** `Static-only fixture — Defined (tokens/CSS) scanned via audit-tokens.mjs; Shipped (runtime computedVars via audit-runtime.mjs + audit-figma-diff.mjs --runtime): not tested (no HTML entry point or dev server); Designed (Figma MCP / Code Connect): not tested (not supplied)`
 
----
-
-## 2. Codebase Token & Style Drift Baseline (`audit-tokens.mjs`)
+## 2. Token and style drift baseline (`audit-tokens.mjs`)
 
 ```bash
 node bin/dsaf.mjs tokens fixtures/synthetic/mode-c-app --json
@@ -33,19 +37,22 @@ node bin/dsaf.mjs tokens fixtures/synthetic/mode-c-app --json
 | Scoped Off-Grid Spacing / Radius | **2 hits** (`src/styles.css`) | Off-grid literals on padding/margin/gap/border-radius |
 | Tailwind Arbitrary / Primitive Drift | `arbColor=0`, `arbPx=0`, `primitive=0` | Clean CSS-based project |
 
-Component adoption & prop override census (`audit-adoption.mjs`):
+The component adoption and prop override census comes from `audit-adoption.mjs`:
 
 ```bash
 node bin/dsaf.mjs adoption fixtures/synthetic/mode-c-app --json
 ```
 
-Tracks opportunity-weighted DS component adoption % vs raw native HTML (`<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>`, `<table>`), `{...props}` spreads, inline `style={{...}}` & `className` color/spacing overrides, `.dsaf/rules.json` `deprecatedProps` (`dsaf/deprecated-prop-used`), and Mode S `storyCoveragePct` (`dsaf/adoption-low`, `dsaf/story-coverage-gap`).
+It reports:
 
----
+- the opportunity-weighted share of design-system components against raw native HTML (`<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>`, `<table>`);
+- `{...props}` spreads, and colour and spacing overrides through inline `style={{...}}` and `className`;
+- uses of the `deprecatedProps` listed in `.dsaf/rules.json` (`dsaf/deprecated-prop-used`);
+- for Mode S, `storyCoveragePct` (`dsaf/adoption-low`, `dsaf/story-coverage-gap`).
 
-## 3. Deterministic Weighted Scorecard (`dsaf-scores/2`)
+## 3. Weighted scorecard (`dsaf-scores/2`)
 
-Generated programmatically via `node bin/dsaf.mjs scorecard --input <cal-c.json> --format markdown` and mirrored in `fixtures/calibration/mode-c-app.scores.json`:
+This table is the output of `node bin/dsaf.mjs scorecard --input <cal-c.json> --format markdown`. The same scores are stored in `fixtures/calibration/mode-c-app.scores.json`.
 
 | Pillar | Weight | Pts/Step (+1) | Before | Track A (Pragmatic) | Track B (North-Star) |
 |---|---|---|---|---|---|
@@ -56,9 +63,7 @@ Generated programmatically via `node bin/dsaf.mjs scorecard --input <cal-c.json>
 | **TOTAL (0–100)** | **100%** | — | **56.67** | **74.17** (`+17.50`) | **100.00** (`+43.33`) |
 | **Grade / Maturity** | — | — | `L2 — Defined Baseline` | `L3 — Built & Shipped` | `L5 — Optimizing & Agent-Ready (External verification required for public L4/L5)` |
 
----
-
-## 4. Prioritized Drift Findings
+## 4. Drift findings by priority
 
 | Finding ID | Criterion | Severity | Confidence | Effort | Summary |
 |---|---|---|---|---|---|
@@ -67,15 +72,18 @@ Generated programmatically via `node bin/dsaf.mjs scorecard --input <cal-c.json>
 | `DRIFT-03` | `DS07`, `DS09` | **Minor** — `2` defined CSS variables remain unreferenced | **High** — `orphanCssVariableCount=2` reported by `audit-tokens.mjs` | **Low (10m)** — Wire `--accent-action` and prune dead `--unused-legacy-badge` | Reconcile orphan variables between DS contract and stylesheet |
 | `DRIFT-04` | `DS12` | **Moderate** — Zero automated CI or AI-agent guardrails blocking future drift regressions | **High** — No discipline gate or agent rule file detected at `recon.mjs` | **Low (10m)** — Generate `+SG` pack and enable CI workflow | Install `.dsaf-guardrails/` discipline checks + `AGENTS-dsaf-rules.md` |
 
----
+## 5. Dual-Track comparison and guardrails
 
-## 5. Dual-Track Interactive Comparison & Executable Guardrails
+Each approved fix path is rendered in DSAF's single-file comparison shell (`Before · Track A · Track B · Compare`). The shell is verified in Chromium and WebKit for:
 
-Every approved fix path renders inside DSAF's single-file comparison shell (`Before · Track A · Track B · Compare`) verified in Chromium and WebKit (`0` overflow, APCA `Lc` verified, `0` `axe-core` violations, `forced-colors: active`, nested Modal Escape stack, zero disabled `:hover`/cursor defects, deterministic `audit-craft-slop.mjs` geometry/typography craft & advisory `0..100` AI-slop score, plus `--mask` anti-flaky stabilization):
+- `0` overflow, APCA `Lc` contrast and `0` `axe-core` violations;
+- `forced-colors: active` and the Escape stack of nested modals;
+- no disabled `:hover` or cursor defects;
+- the geometry and typography craft checks of `audit-craft-slop.mjs` and its advisory `0..100` AI-slop score, with `--mask` to hide content that changes between runs.
 
-![Canonical Comparison Shell — Before, Track A Pragmatic & Track B North-Star](../docs/assets/preview-shell-showcase.png)
+![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/assets/preview-shell-showcase.png)
 
-When verifying live multi-route applications alongside `DESIGN.md` in `v2026.12.3`, pair static drift & adoption scans with machine manifests, concern-routed rules, lossless `--format dense` compression (via CLI or lazy 16-tool MCP), runtime browser probes, expanded CWV telemetry, and smart PR/baseline gating:
+To check a live application with several routes against `DESIGN.md` in `v2026.12.3`, combine the static drift and adoption scans with the commands below. They print the manifests, select the rules that apply to a path, run the browser checks, write a finding baseline and check only what changed against it. `--lighthouse` adds Lighthouse scores only when the run is attached to a browser with `--cdp`. `--format dense` is available from the CLI and from the 16-tool MCP server.
 
 ```bash
 node bin/dsaf.mjs manifest --json
@@ -87,11 +95,17 @@ node bin/dsaf.mjs check fixtures/synthetic/mode-c-app --changed origin/main --fi
 node bin/dsaf.mjs doctor . --refresh-receipts
 ```
 
-- **Agent-Native Manifests, Concern-Routed Rules & Dense Output:** `dsaf manifest --json` exposes single-source CLI commands and 13 lazy-load async MCP tools (`command-manifest.mjs`); `dsaf ds-manifest` emits non-scoring `dsaf-ds-manifest/1` repository contracts; `dsaf rules --for <paths> | --diff <baseRef>` filters applicable rules/tokens/`DESIGN.md` constraints (`dsaf-rules-for/1`); and `--format dense` cuts agent payload size `>= 50%` losslessly.
-- **Churn-Proof Finding Baselines:** Line-number-free keys (`relPath::ruleId::normalizedValue`, `componentOrRoute::storyId::ruleId`) isolate genuinely new findings (`dsaf/new-drift-finding`) and automatically list resolved debt in `resolvedBaselineEntries`.
-- **SHA-256 Receipts & Visual-Impact PR Classification:** `doctor.mjs` checks `.dsaf/waivers.json` and `scores.json` `evidence` hash maps (`receipt_drift` / `dsaf/waiver-receipt-drift`), while `dsaf classify-diff` / `--changed` classifies diffs into `"logic-only"`, `"appearance-only"`, or `"interaction-affecting"`.
+What these commands do:
 
-After sign-off, generating and running DSAF's `+SG` guardrail pack (or compiling a standalone DS agent plugin via `dsaf guardrails --plugin`) against `fixtures/synthetic/mode-c-app/src`:
+- `dsaf manifest --json` prints the CLI commands and the 16 MCP tools from one source (`command-manifest.mjs`). The MCP tools are loaded on first use.
+- `dsaf ds-manifest` prints the repository's design-system contract (`dsaf-ds-manifest/1`). It does not score anything.
+- `dsaf rules --for <paths>` or `--diff <baseRef>` returns the rules, tokens and `DESIGN.md` constraints that apply to those paths (`dsaf-rules-for/1`).
+- `--format dense` prints the same data in a compact form at least 50% smaller.
+- Finding baselines use keys without line numbers (`relPath::ruleId::normalizedValue`, `componentOrRoute::storyId::ruleId`), so moving code does not create new findings. Findings that are not in the baseline are reported as `dsaf/new-drift-finding`, and baseline entries that no longer occur are listed in `resolvedBaselineEntries`.
+- `doctor.mjs` checks the SHA-256 `evidence` hash maps in `.dsaf/waivers.json` and `scores.json` and reports a mismatch as `receipt_drift` (`dsaf/waiver-receipt-drift`).
+- `dsaf classify-diff` and `--changed` classify a diff as `"logic-only"`, `"appearance-only"` or `"interaction-affecting"`.
+
+After sign-off, generate DSAF's `+SG` guardrail pack and run it against `fixtures/synthetic/mode-c-app/src`. `dsaf guardrails --plugin` compiles a standalone design-system agent plugin instead.
 
 ```bash
 node bin/dsaf.mjs guardrails --out .dsaf-guardrails --stack css --mode C
@@ -100,7 +114,7 @@ node bin/dsaf.mjs guardrails --out .dsaf-guardrails --stack css --mode C
 (cd fixtures/synthetic/mode-c-app && node ../../../.dsaf-guardrails/check-design-discipline.mjs src)
 ```
 
-Measured baseline failure before remediation (blocks regressions automatically in CI):
+Before any fix is applied the guardrail check fails with the output below. In CI the same check blocks a regression.
 
 ```text
 DSAF_DISCIPLINE_SCAN: styleColors=3 (max 0), important=1 (max 0), twArbitrary=0 (max 0) | info: svgColors=0, swatchColors=0

@@ -3,7 +3,7 @@
 ## Before you start
 
 - Bugs and false positives: open an issue with the smallest input that reproduces it. For a false positive, say why the code is correct (a WCAG technique, an ACT example, or the design-system rule it follows).
-- New gate rules are not accepted in a patch release. A new rule ships as `maturity: experimental` (non-gating) for one minor release first.
+- A new gate rule ships as `maturity: experimental` for one release first: it is reported and does not block outside `--profile strict`. [Writing a rule](docs/writing-a-rule.md) describes the steps.
 
 ## Development
 
@@ -26,4 +26,4 @@ Runtime checks need a browser: install `playwright` and `axe-core` anywhere and 
 
 ## Releases
 
-Versions follow the compatibility contract in the README. Pre-releases are published on the npm dist-tag `next`. A release is tagged from a commit whose CI is green; the publish workflow re-runs CI and refuses otherwise.
+Versions follow the compatibility policy in [docs/releasing.md](docs/releasing.md), which also describes the publish workflow. Versions published before general availability go to the npm dist-tag `next`. The publish workflow re-runs CI on the commit and refuses to publish if it fails, then creates the tag on the released commit.

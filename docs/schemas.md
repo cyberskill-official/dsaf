@@ -9,7 +9,7 @@ documentation site serves at that address. Documents without a schema file are u
 ## Compatibility rule
 
 - Within a version number, fields are only added. A consumer must ignore fields it does not know; the schemas leave objects open for that reason.
-- Removing a field, renaming it, changing its type or removing a value it used to take bumps the number (`dsaf-tokens/2` → `dsaf-tokens/3`) and gets its own schema file. The old file stays.
+- Removing a field, renaming it, changing its type or removing a value it used to take bumps the number (`dsaf-tokens/2` becomes `dsaf-tokens/3`) and gets its own schema file. The old file stays.
 - Enumerated values (`tier`, `severity`, `status`, `coverageStatus`, `failOn`, `profile`, error `code`) are closed: a new value is a schema change and is listed in the release notes.
 - Timestamps (`generated`) follow `SOURCE_DATE_EPOCH` when it is set. File paths are relative to the git root when the target is inside a repository. Outside a repository, `check`, `audit`, `hook check`, `tokens` and `waivers list` print `.`; the other commands print the absolute path of the target.
 
@@ -81,7 +81,7 @@ The two browser outputs are validated when Playwright is resolvable (`NODE_PATH`
 - SARIF, JUnit and GitLab Code Quality reports follow their own public formats.
 - `.dsaf/waivers.json` (`dsaf-waivers/1`) and `dsaf.config.json` are files you write; see [configuration.md](configuration.md).
 - `--findings-ndjson <file>` writes one finding object per line, without a `schema` field.
-- `dsaf-baseline/1` is an older baseline format. It is still read, never written.
+- `dsaf-baseline/1` is an older baseline format. DSAF reads it but does not write it.
 - MCP tool results wrap the same documents; `dsaf-design-md-export/1` and `dsaf-pw/1` appear only there.
 - Internal cache files (`dsaf-update-cache/1`, `dsaf-receipts-refresh/1`) are not a public contract.
 - `dsaf config` has no versioned JSON document yet.

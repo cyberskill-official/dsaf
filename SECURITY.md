@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release. Older releases are not patched; upgrade and, if needed, pin behaviour with `--rule-set` and `--profile strict`.
+Security fixes go into the latest release. Older releases are not patched. Upgrade to the latest release and, if needed, pin behaviour with `--rule-set` and `--profile strict`.
 
 ## Reporting a vulnerability
 
@@ -25,4 +25,8 @@ Out of scope: findings DSAF reports about your own code, and denial of service f
 
 ## What DSAF does on your machine
 
-DSAF reads the target directory and writes only where an output flag points. It makes one outbound request, the update check, which `DSAF_NO_UPDATE_CHECK=1` disables. Runtime checks drive a local browser through Playwright when you install it.
+The static audit reads the target directory and sends nothing over the network. Reports are written to the paths you pass or to stdout. A few files are written outside the repository, such as the update-check cache in `~/.dsaf/` and the skill and MCP entries that `dsaf setup` installs for the user.
+
+Without being given an address, DSAF makes one kind of request: a version lookup against the npm registry. `DSAF_NO_UPDATE_CHECK=1` turns off the update notice, and `DSAF_OFFLINE=1` stops the lookup in every command. Browser checks drive a local browser through Playwright, if you have installed it, and that browser opens the URLs you give it.
+
+[Network and privacy](docs/network-and-privacy.md) lists every request and every path written outside the repository.

@@ -12,11 +12,11 @@
       }
     } catch (e) {}
   </script>
-  <title>DSAF v2026.12.3 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
-  <meta name="description" content="One command to audit contrast, 26 static HTML/JSX a11y rules, runtime table headers, Machado 2009 protan/deutan/tritan CVD, Forensic Browser 2.0, 20 behavioral WAI-ARIA APG patterns, 400% reflow, Mode S enterprise engineering (RSC barrels, registry.json, transitive peer graph, gzip budget), Shadow ::part() linting, 5-way &amp; bilingual parity, llms.txt &amp; llms-full.txt, motion tokens, multi-platform DTCG token export (CSS, Tailwind v4, Swift, Android XML), live DOM inspection + --patch preview, DESIGN.md export/diff/linter, and design tokens — locally, via 16-tool lazy MCP, or in GitHub CI (124 rules)." />
+  <title>DSAF: accessibility, UI and design token audits from the command line</title>
+  <meta name="description" content="DSAF is a command-line tool with no npm dependencies that audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. Run it in a terminal, from an AI coding agent over MCP, or as a GitHub Action. 141 rules, Node 20 or later." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="DSAF v2026.12.3 — UI, Accessibility &amp; Design Token Audit CLI" />
-  <meta property="og:description" content="Run npx @cyberskill/dsaf check to inspect accessibility, dark mode, layout bugs, and design system drift in seconds." />
+  <meta property="og:title" content="DSAF: accessibility, UI and design token audits from the command line" />
+  <meta property="og:description" content="Run npx @cyberskill/dsaf check . to find accessibility failures, dark-mode contrast problems, layout clipping and design token drift in a project." />
   <meta property="og:image" content="https://cyberskill-official.github.io/dsaf/assets/og-card.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:image" content="https://cyberskill-official.github.io/dsaf/assets/og-card.png" />
@@ -28,20 +28,20 @@
 
   <header class="site-header">
     <div class="container nav-bar">
-      <a class="brand-link" href="#top" aria-label="DSAF v2026.12.3 — Home">
+      <a class="brand-link" href="#top" aria-label="DSAF home">
         <span class="logo-badge" aria-hidden="true">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="4"></rect>
             <path d="M8 8h5a4 4 0 0 1 0 8H8z"></path>
           </svg>
         </span>
-        <span class="brand-title">DSAF v2026.12.3</span>
+        <span class="brand-title">DSAF</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="nav-link" href="#how-it-works">How it works</a>
-        <a class="nav-link" href="#quickstart">Quickstart</a>
-        <a class="nav-link" href="#demos">Live Demos</a>
+        <a class="nav-link" href="#quickstart">Quick start</a>
+        <a class="nav-link" href="#demos">Demos</a>
         <a class="nav-link" href="#releases">Releases</a>
       </nav>
 
@@ -56,32 +56,32 @@
     <section id="top" class="hero-section">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow">Zero-dependency CLI · Agent Skill · CI Gate</p>
+          <p class="eyebrow">Command-line tool · agent skill · CI gate</p>
           <h1 class="hero-title">Catch UI, accessibility, and token bugs before they ship.</h1>
-          <p class="lead">Run one command to check keyboard focus, light/dark contrast, mobile layouts, and design token drift — directly in your terminal, inside Claude/Cursor/Codex/Antigravity, or in GitHub CI.</p>
+          <p class="lead">DSAF checks keyboard focus, light and dark contrast, mobile layout and design token drift. Run it in your terminal, inside Claude, Cursor, Codex or Antigravity, or on GitHub pull requests.</p>
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#quickstart">Start in 30 seconds</a>
-            <a class="btn btn-secondary" href="./demo/preview-shell.html">Compare Preview Demo</a>
-            <a class="btn btn-secondary" href="./demo/sample-report.html">Sample Audit Report</a>
+            <a class="btn btn-primary" href="#quickstart">Quick start</a>
+            <a class="btn btn-secondary" href="./demo/preview-shell.html">Preview shell demo</a>
+            <a class="btn btn-secondary" href="./demo/sample-report.html">Sample audit report</a>
           </div>
         </div>
 
-        <section class="terminal-card" aria-label="One-command quick start">
+        <section class="terminal-card" aria-label="Quick start">
           <div class="code-head">
-            <span class="badge badge--mono">Quick Start</span>
+            <span class="badge badge--mono">Quick start</span>
             <button type="button" class="copy-btn" data-copy-target="hero-cmd" aria-label="Copy quick start commands">Copy</button>
           </div>
           <div role="region" aria-label="Quick start commands">
-            <pre><code id="hero-cmd"># 1. Scan any project directory
+            <pre><code id="hero-cmd"># 1. Check a project directory
 npx @cyberskill/dsaf check .
 
-# 2. Install AI skill + MCP tool config
+# 2. Install the agent skill and the MCP config
 npx @cyberskill/dsaf setup --agent claude
 
-# 3. Export an interactive HTML report
+# 3. Write an HTML report
 npx @cyberskill/dsaf audit . --html report.html</code></pre>
           </div>
-          <p class="terminal-note">Works on Node &ge; 20 with zero runtime dependencies. Playwright checks are optional for live browser audits.</p>
+          <p class="terminal-note">Needs Node 20 or later and has no npm dependencies. The browser checks are optional and use Playwright when your project has it.</p>
         </section>
       </div>
     </section>
@@ -90,26 +90,26 @@ npx @cyberskill/dsaf audit . --html report.html</code></pre>
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 class="section-title">How it works in 3 simple steps</h2>
-            <p class="section-sub">Works whether your app uses a full design system library or plain CSS and Tailwind.</p>
+            <h2 class="section-title">How it works</h2>
+            <p class="section-sub">It works on a design system, on an app built with one, and on an app with plain CSS or Tailwind.</p>
           </div>
         </div>
 
         <div class="grid-3">
           <article class="card">
-            <p class="step-num">STEP 01</p>
-            <h3>Scan your repo or URL</h3>
-            <p>Auto-detects your stack, checks DTCG tokens, CSS focus rings, dark-mode contrast, and maps every defect to real user personas.</p>
+            <p class="step-num">Step 1</p>
+            <h3>Scan a repository or a URL</h3>
+            <p>DSAF detects your stack, then checks DTCG tokens, CSS focus rings and dark-mode contrast. Each defect is mapped to the user personas it affects.</p>
           </article>
           <article class="card">
-            <p class="step-num">STEP 02</p>
-            <h3>Preview fixes safely</h3>
-            <p>Inspect clean Before vs. Pragmatic vs. North-Star drafts in an offline preview shell, or fix safe CSS issues with <code>dsaf fix</code>.</p>
+            <p class="step-num">Step 2</p>
+            <h3>Preview the fixes</h3>
+            <p>Compare the current screen with a minimal patch and a full redesign draft in an offline preview shell, or apply the safe CSS fixes with <code>dsaf fix</code>.</p>
           </article>
           <article class="card">
-            <p class="step-num">STEP 03</p>
-            <h3>Guard PRs &amp; keep repos current</h3>
-            <p>Block accessibility regressions in GitHub CI with SARIF reports and keep skills, guardrails, and workflows updated automatically with <code>dsaf update</code>.</p>
+            <p class="step-num">Step 3</p>
+            <h3>Gate pull requests</h3>
+            <p>The GitHub Action fails a pull request that has a blocking finding and uploads a SARIF report. <code>dsaf update</code> keeps installed skills, guardrails and workflows on the current version.</p>
           </article>
         </div>
       </div>
@@ -119,23 +119,23 @@ npx @cyberskill/dsaf audit . --html report.html</code></pre>
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 class="section-title">Pick your workflow</h2>
-            <p class="section-sub">Copy the exact command or workflow snippet for local checks, AI agents, or CI.</p>
+            <h2 class="section-title">Quick start</h2>
+            <p class="section-sub">Commands for local checks, AI agents and CI.</p>
           </div>
         </div>
 
         <div role="tablist" class="tab-list" focusgroup="tablist nomemory" aria-label="DSAF workflows">
-          <button type="button" role="tab" id="tab-check" aria-selected="true" aria-controls="panel-check" tabindex="0" focusgroupstart>Quick Check</button>
-          <button type="button" role="tab" id="tab-agent" aria-selected="false" aria-controls="panel-agent" tabindex="-1">AI Agents &amp; MCP</button>
-          <button type="button" role="tab" id="tab-ci" aria-selected="false" aria-controls="panel-ci" tabindex="-1">GitHub CI Gate</button>
-          <button type="button" role="tab" id="tab-fix" aria-selected="false" aria-controls="panel-fix" tabindex="-1">Fix &amp; Auto-Update</button>
+          <button type="button" role="tab" id="tab-check" aria-selected="true" aria-controls="panel-check" tabindex="0" focusgroupstart>Local check</button>
+          <button type="button" role="tab" id="tab-agent" aria-selected="false" aria-controls="panel-agent" tabindex="-1">AI agents and MCP</button>
+          <button type="button" role="tab" id="tab-ci" aria-selected="false" aria-controls="panel-ci" tabindex="-1">GitHub Actions</button>
+          <button type="button" role="tab" id="tab-fix" aria-selected="false" aria-controls="panel-fix" tabindex="-1">Fix and update</button>
         </div>
 
         <div class="panels-stack">
           <div role="tabpanel" id="panel-check" aria-labelledby="tab-check">
             <div class="panel-card">
-              <h3>Audit any folder in one command</h3>
-              <p>Shows Floor blockers, Reflex warnings, token compliance %, and impacted user personas — or renders a shareable offline HTML file.</p>
+              <h3>Check a folder</h3>
+              <p>The summary lists Floor (blocking) and Reflex (warning) findings, token compliance % and the personas affected. <code>audit --html</code> writes the same result as an offline HTML report.</p>
               <div class="code-block" role="region" aria-label="Quick check CLI commands">
                 <div class="code-head">
                   <span class="badge badge--mono">Terminal</span>
@@ -154,17 +154,17 @@ npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN
 
           <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden="until-found">
             <div class="panel-card">
-              <h3>One command for Skill + 16-Tool Lazy MCP + DS Plugin</h3>
-              <p><code>dsaf setup</code> installs the thin-router skill and registers the 16-tool MCP server (tools load on first use; read-only on project files unless <code>dsaf_audit</code> receives <code>outDir</code>) without overwriting your existing config, or compile your repo's DS into an installable agent plugin via <code>dsaf guardrails --plugin</code>.</p>
+              <h3>Install the skill and the MCP server</h3>
+              <p><code>dsaf setup</code> installs the skill and registers the MCP server (16 tools) without overwriting your existing config. The tools load on first use and do not write to project files unless <code>dsaf_audit</code> receives <code>outDir</code>. <code>dsaf guardrails --plugin</code> compiles your repository's design system into an installable agent plugin.</p>
               <div class="code-block" role="region" aria-label="Agent skill and MCP setup commands">
                 <div class="code-head">
-                  <span class="badge badge--mono">Setup, MCP &amp; DS Plugin</span>
+                  <span class="badge badge--mono">Terminal</span>
                   <button type="button" class="copy-btn" data-copy-target="cmd-agent" aria-label="Copy agent setup and MCP commands">Copy</button>
                 </div>
                 <pre><code id="cmd-agent"># Claude, Cursor, Codex, Antigravity, or all at once
 npx @cyberskill/dsaf setup --agent all --scope user
 
-# Query machine-readable CLI/MCP manifest or compile a standalone DS plugin
+# Print the CLI and MCP manifest, or compile a design-system plugin
 npx @cyberskill/dsaf manifest --json
 npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
 
@@ -176,8 +176,8 @@ npx @cyberskill/dsaf mcp install --agent cursor --scope project</code></pre>
 
           <div role="tabpanel" id="panel-ci" aria-labelledby="tab-ci" hidden="until-found">
             <div class="panel-card">
-              <h3>Block accessibility &amp; CSS regressions on PRs</h3>
-              <p>Pin the exact version; <code>dsaf setup --with-ci</code> writes this file for you. Uploads SARIF 2.1.0 alerts to GitHub Code Scanning and posts a sticky persona-impact summary comment on every pull request.</p>
+              <h3>Fail pull requests that have blocking findings</h3>
+              <p><code>dsaf setup --with-ci</code> writes this file for you, pinned to the exact version. The action uploads SARIF 2.1.0 results to GitHub code scanning and keeps one comment on the pull request with the personas affected.</p>
               <div class="code-block" role="region" aria-label="GitHub Actions DSAF workflow">
                 <div class="code-head">
                   <span class="badge badge--mono">.github/workflows/dsaf-gate.yml</span>
@@ -206,11 +206,11 @@ jobs:
 
           <div role="tabpanel" id="panel-fix" aria-labelledby="tab-fix" hidden="until-found">
             <div class="panel-card">
-              <h3>Safe fixes, CI guardrails &amp; automatic updates</h3>
-              <p>Preview safe CSS fixes with <code>dsaf fix src --dry-run</code>, wire edit-time hooks and GitHub workflows with <code>dsaf setup</code>, or keep external repos synced weekly via <code>dsaf update</code>.</p>
+              <h3>Apply safe fixes and keep the setup current</h3>
+              <p><code>dsaf fix</code> previews or applies the safe CSS fixes. <code>dsaf setup</code> adds the edit-time hook, the CI workflow and a weekly update pull request, and <code>dsaf update</code> refreshes what is installed.</p>
               <div class="code-block" role="region" aria-label="Fix, setup, and update CLI commands">
                 <div class="code-head">
-                  <span class="badge badge--mono">Fix, Setup &amp; Update</span>
+                  <span class="badge badge--mono">Terminal</span>
                   <button type="button" class="copy-btn" data-copy-target="cmd-fix" aria-label="Copy fix, setup, and update commands">Copy</button>
                 </div>
                 <pre><code id="cmd-fix">npx @cyberskill/dsaf fix src --dry-run
@@ -228,12 +228,12 @@ npx @cyberskill/dsaf update .</code></pre>
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 class="section-title">Live Interactive Demos</h2>
-            <p class="section-sub">Explore the before/after UI workbench and an editorial HTML audit report — built cleanly with native container queries and zero external frameworks.</p>
+            <h2 class="section-title">Demos</h2>
+            <p class="section-sub">The preview shell compares a screen before and after a redesign. The sample report is what <code>dsaf audit --html</code> writes. Both are single HTML files with no external framework.</p>
           </div>
           <div class="demo-links">
-            <a class="btn btn-primary" href="./demo/preview-shell.html">Open Preview Shell</a>
-            <a class="btn btn-secondary" href="./demo/sample-report.html">Open Sample Report</a>
+            <a class="btn btn-primary" href="./demo/preview-shell.html">Open the preview shell</a>
+            <a class="btn btn-secondary" href="./demo/sample-report.html">Open the sample report</a>
           </div>
         </div>
 
@@ -248,7 +248,7 @@ npx @cyberskill/dsaf update .</code></pre>
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 class="section-title">Recent Releases</h2>
+            <h2 class="section-title">Current release</h2>
             <p class="section-sub">The current release of <code>@cyberskill/dsaf</code>.</p>
           </div>
           <a class="btn btn-secondary" href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Release notes</a>
@@ -267,7 +267,7 @@ npx @cyberskill/dsaf update .</code></pre>
             <tbody role="rowgroup">
               <tr role="row">
                 <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v2026.12.3</span></th>
-                <td role="cell" data-label="Highlights">Security fixes from the first whole-codebase review, on top of the first release: policy, scale and proof: waivers with an owner and an expiry, one <code>--fail-on</code> gate rule across commands, gate profiles, JUnit, GitLab Code Quality and SARIF reports, JSON Schemas for every versioned output, a programmatic API with TypeScript types, runtime action states, and scanners that fail the same way on deeply nested code (141 rules).</td>
+                <td role="cell" data-label="Highlights">Hardening on top of the first release. Chromium runs with its sandbox by default, browser audits block navigation to non-web schemes and close popups, and the user-scope MCP entry points at the installed CLI by absolute path. 141 rules.</td>
                 <td role="cell" data-label="Status"><span class="pass-chip">Pre-release (next)</span></td>
               </tr>
             </tbody>
@@ -281,12 +281,12 @@ npx @cyberskill/dsaf update .</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-row">
-      <div><strong>DSAF v2026.12.3</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
+      <div><strong>DSAF v2026.12.3</strong>, MIT licence</div>
       <div class="footer-links">
         <a href="https://github.com/cyberskill-official/dsaf">GitHub</a>
         <a href="https://www.npmjs.com/package/@cyberskill/dsaf">npm</a>
-        <a href="./demo/preview-shell.html">Preview Shell</a>
-        <a href="./demo/sample-report.html">Sample Report</a>
+        <a href="./demo/preview-shell.html">Preview shell</a>
+        <a href="./demo/sample-report.html">Sample report</a>
       </div>
     </div>
   </footer>

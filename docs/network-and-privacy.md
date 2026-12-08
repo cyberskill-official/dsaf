@@ -4,7 +4,7 @@ DSAF `2026.12.3`. This page lists every network access the tool can make, how to
 
 ## Summary
 
-- The static audit (`dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, `dsaf doctor` checks, the MCP server tools) reads local files only. It sends nothing anywhere. `figma-diff` reads a Figma export file from disk; it does not call the Figma API.
+- The static audit (`dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, `dsaf doctor` checks, the MCP server tools) reads local files only and sends nothing over the network. `figma-diff` reads a Figma export file from disk; it does not call the Figma API.
 - The tool has no telemetry, no analytics and no crash reporting.
 - Without being given an address, the tool makes one kind of request: a version lookup against the npm registry (section 1).
 - A browser audit opens the URLs you give it, and `--storybook <URL>` makes the tool itself fetch the Storybook index from that URL (section 2).
@@ -38,7 +38,7 @@ How to turn it off (each variable accepts `1` or `true`):
 | Switch | Effect |
 |---|---|
 | `DSAF_OFFLINE=1` | No version lookup from any command, including `dsaf update` and `dsaf doctor`. Only the cache file is read. It does not affect the browser audits in section 2. |
-| `DSAF_NO_UPDATE_CHECK=1` | No update notice, no lookup in `doctor` and in the GitHub Action. `dsaf update` still asks the registry, because that is its job; use `--offline` or `DSAF_OFFLINE=1` there. |
+| `DSAF_NO_UPDATE_CHECK=1` | No update notice, no lookup in `doctor` and in the GitHub Action. `dsaf update` still asks the registry; use `--offline` or `DSAF_OFFLINE=1` there. |
 | `CI=true` (or `CI=1`) | Same as `DSAF_NO_UPDATE_CHECK=1` for the notice and `doctor`. GitHub Actions and GitLab CI set it. Azure DevOps and Jenkins do not; set `DSAF_OFFLINE=1` there. |
 | `--offline` | On `dsaf update` and `dsaf doctor`: no request for that run. |
 

@@ -1,11 +1,11 @@
 # Writing a rule
 
-A rule is one file in `skill/scripts/rules/` that exports `defineRule({ meta, create })`. Older rules
-are still branches inside `skill/scripts/dsaf-hook.mjs`; they move to this shape when they are next
-changed, one at a time. `skill/scripts/rules/a11y-no-distracting-elements.mjs` is the worked example.
+A rule is one file in `skill/scripts/rules/` that exports `defineRule({ meta, create })`. Rules that do not
+have a file yet are branches inside `skill/scripts/dsaf-hook.mjs`; each one moves to this shape when it is
+next changed. `skill/scripts/rules/a11y-no-distracting-elements.mjs` is the worked example.
 
-A new gate rule is not accepted in a patch release, and ships as `maturity: "experimental"` (reported, never blocks
-outside `--profile strict`) for one minor release first. See CONTRIBUTING.md.
+A new gate rule ships as `maturity: "experimental"` (reported, never blocks outside `--profile strict`) for one
+release first. See CONTRIBUTING.md.
 
 ## 1. The rule file
 
@@ -26,7 +26,7 @@ export default defineRule({
     rationale: "Marquee and blink content moves or flashes with no way to stop it, ...",
     fixable: false,
     maturity: "stable",            // experimental for a new rule
-    since: "2027.1.3",              // the release that introduces the rule
+    since: "2026.12.1",             // the release that introduces the rule
   },
   create(context) {
     return {
@@ -40,7 +40,7 @@ export default defineRule({
 });
 ```
 
-`create(context)` runs once per scanned file and returns handlers. One handler exists today:
+`create(context)` runs once per scanned file and returns handlers. There is one handler:
 
 | Handler | Called | Argument |
 |---|---|---|

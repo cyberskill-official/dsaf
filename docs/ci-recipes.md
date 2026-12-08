@@ -17,7 +17,7 @@ The static check needs Node 20 or later and nothing else. The update lookup is o
 
 ## GitHub Actions
 
-With the action (`action.yml`). It writes the job summary, uploads SARIF to code scanning and comments on the pull request.
+The action (`action.yml`) writes the job summary, uploads SARIF to code scanning and comments on the pull request.
 
 ```yaml
 name: DSAF Gate
@@ -47,7 +47,7 @@ jobs:
 
 Other inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` also writes `junit.xml`, `gl-code-quality-report.json`, `metrics.json` and `wcag-summary.md` into `out-dir`), `run-doctor`, `node-version` (default `22`), `dsaf-version` (default `bundled`: the CLI of the action's own tag). Outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. With `fail-on-floor: "true"` the action exits `1` when the audit (or `doctor`, with `run-doctor`) exited non-zero or reported a Floor finding; the audit's own exit code is in the error message.
 
-With the CLI, when you want JUnit or your own upload step:
+Use the CLI directly when you want JUnit or your own upload step:
 
 ```yaml
 jobs:
@@ -99,7 +99,7 @@ dsaf:
 
 - The job fails on exit `1`, `2` and `3`. `artifacts: when: always` keeps the reports.
 - GitLab shows the JUnit report on the pipeline and merge request, and the Code Quality report in the merge request widget. GitLab does not ingest SARIF, so the SARIF file is kept as a plain artifact.
-- To report findings without failing the pipeline, add `--fail-on none`. Exit `2` and `3` still fail the job, which is what you want.
+- To report findings without failing the pipeline, add `--fail-on none`. Exit `2` and `3` still fail the job.
 - To let only tool problems pass as warnings, use `allow_failure: { exit_codes: [3] }`.
 
 ## Azure DevOps
@@ -138,7 +138,7 @@ steps:
 
 ## Jenkins
 
-Declarative pipeline. It needs Node 20 or later on the agent and the JUnit plugin.
+This declarative pipeline needs Node 20 or later on the agent and the JUnit plugin.
 
 ```groovy
 pipeline {
@@ -182,11 +182,11 @@ pipeline {
 
 | Goal | Add |
 |---|---|
-| Keep today's rules as the gate after upgrading | `--rule-set 2026.12` keeps rules added later from blocking |
+| Keep the current rules as the gate after upgrading | `--rule-set 2026.12` keeps rules added later from blocking |
 | Fail only on findings that are new | `--finding-baseline .dsaf/baseline.json --scope-new --fail-on-new` (create the file with `dsaf baseline write . --out .dsaf/baseline.json`). Without `--scope-new`, baselined Floor findings still fail the gate. |
 | Write the baseline under a non-default gate | `dsaf baseline write . --out .dsaf/baseline.json --profile strict` (or `--rule-set 2026.12`). The file records both, and a check under another gate prints a warning. `dsaf baseline prune . --finding-baseline .dsaf/baseline.json` drops resolved entries. |
 | Fail on stale `dsaf-ignore` comments | `--fail-on-unused-ignores` |
-| See waivers that have expired or expire soon | `dsaf waivers list --expiring --days 30` (add `--json` for `dsaf-waivers-list/1`). It always exits `0` on a readable file: it reports, it does not gate. |
+| See waivers that have expired or expire soon | `dsaf waivers list --expiring --days 30` (add `--json` for `dsaf-waivers-list/1`). It exits `0` on a readable file, whatever state the entries are in. |
 | Use more cores on a large repository | `--jobs auto` (cores minus one) or `--jobs <n>`. The findings are the same as without it. |
 | Reuse results of unchanged files between runs | `--cache`, and keep `.dsaf/cache` between jobs with your CI's cache step (`--cache-dir <dir>` puts it elsewhere). Set `DSAF_CACHE_KEY` from a CI secret so jobs on fresh runners can read each other's entries; without it each runner starts cold. Do not commit the directory. |
 | Check only the files a pull request changed | `dsaf hook check . --changed origin/main` (static rules only; needs the base ref in the clone, so fetch with enough depth). On `dsaf check` / `dsaf audit`, `--changed <baseRef>` still analyses every file; it only classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`) in the result. |

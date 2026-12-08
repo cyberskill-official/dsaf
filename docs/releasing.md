@@ -1,6 +1,6 @@
 # Releasing
 
-How a version of `@cyberskill/dsaf` gets out, when the floating `v2026` tag moves, and how to roll back. The description of the workflows was checked against `.github/workflows/publish.yml` and `.github/workflows/ci.yml`.
+This page describes how a version of `@cyberskill/dsaf` is published, when the floating `v2026` tag moves, and how to roll back a release. The workflows it refers to are `.github/workflows/publish.yml` and `.github/workflows/ci.yml`.
 
 ## Compatibility policy
 
@@ -21,7 +21,7 @@ How a version of `@cyberskill/dsaf` gets out, when the floating `v2026` tag move
 
 ## CI and branch protection
 
-`ci.yml` runs on every push to `main` and `release/**`, on every pull request to `main`, and as the first job of `publish.yml`. It has 12 jobs:
+`ci.yml` runs on every push to `main` and `release/**`, on every pull request to `main`, and as the `ci` job of `publish.yml`. It has 12 jobs:
 
 | Job | Count | What it runs |
 |---|---|---|
@@ -38,11 +38,11 @@ All 12 are required, the three Windows jobs included; none is allowed to fail.
 
 It runs when a commit on `main` changes `package.json`, or by hand (`workflow_dispatch`, on `main` only). A release happens only when the version in `package.json` has no git tag yet; otherwise the run ends after the first job. The maintainer never pushes a `v*.*.*` tag: the workflow creates it after the publish.
 
-The `publish` job runs in the GitHub environment `npm-release`. With required reviewers on that environment (Settings → Environments), the run waits for approval before anything is published; the npm trusted publisher should name the same environment. Approving is the only manual step of a release.
+The `publish` job runs in the GitHub environment `npm-release`. With required reviewers on that environment (Settings, then Environments), the run waits for approval before anything is published; the npm trusted publisher should name the same environment. Approving is the only manual step of a release.
 
-1. **`plan` job.** Reads the version and checks whether `v<version>` exists. If it does, the remaining jobs are skipped and nobody is asked to approve.
-2. **`ci` job.** Runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
-3. **`publish` job** (after approval).
+1. The `plan` job reads the version and checks whether `v<version>` exists. If it does, the remaining jobs are skipped and nobody is asked to approve.
+2. The `ci` job runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
+3. The `publish` job, after approval:
    1. Runs `npm test`.
    2. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/` and `action.yml` must not be in the tarball.
    3. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `maintenance-v<major>` for a version older than an existing tag; otherwise `latest`.
@@ -50,14 +50,14 @@ The `publish` job runs in the GitHub environment `npm-release`. With required re
    5. Checks that npm is 11.5.1 or later (needed for trusted publishing).
    6. Checks that the commit is on `main`. A maintenance line needs its branch added to this check first.
    7. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored. If the version is already on npm (a re-run), this step is skipped.
-4. **`tag-and-release` job.** Creates the tag `v<version>` on the released commit and a GitHub Release whose text is that version's section of `RELEASE_NOTES.md` (marked pre-release unless the dist-tag is `latest`). The tag is created with the workflow token, so it is not signed by a maintainer and does not start another run.
-5. **`update-floating-tag` job.** When step 3.4 allowed it, force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
+4. The `tag-and-release` job creates the tag `v<version>` on the released commit and a GitHub Release whose text is that version's section of `RELEASE_NOTES.md` (marked pre-release unless the dist-tag is `latest`). The tag is created with the workflow token, so it is not signed by a maintainer and does not start another run.
+5. The `update-floating-tag` job runs when step 3.4 allowed it. It force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
 
 If a ruleset protects `v*` tags, GitHub Actions needs to be on its bypass list, or steps 4 and 5 fail after the package is already published (re-run the failed jobs once the ruleset is fixed).
 
 A manual `npm publish` from a laptop does not read `publishConfig.tag` (npm 12 dry run reports `latest`), so pass the channel yourself: `npm publish --tag next`.
 
-The workflow does not wait for a soak period and does not roll anything back. Those are the manual steps below.
+The workflow does not wait for a soak period and does not roll anything back. Both are manual and are described below.
 
 ## The release train
 
@@ -66,7 +66,7 @@ The workflow does not wait for a soak period and does not roll anything back. Th
 1. Set the version (for example `2026.12.3`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
 3. Commit and merge to `main` through a pull request.
-4. Approve the `npm-release` deployment of the "Publish to npm" run that the merge starts (Actions tab → the run → Review deployments).
+4. Approve the `npm-release` deployment of the "Publish to npm" run that the merge starts (Actions tab, open the run, then Review deployments).
 5. The workflow publishes to `next`, then creates the tag and a pre-release GitHub Release. `latest` and `v2026` do not move.
 6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
 
@@ -96,26 +96,26 @@ Every version in `RELEASE_NOTES.md` gets its own `vX.Y.Z` tag and a GitHub Relea
 
 Use this when a published version has a regression. Do the steps in order; each one is safe to repeat.
 
-1. **Point users back at the last good version.**
+1. Point users back at the last good version.
    ```bash
    npm dist-tag add @cyberskill/dsaf@<good> latest     # or: next, for a bad pre-release
    npm view @cyberskill/dsaf dist-tags                 # confirm
    ```
-2. **Warn people who pinned the bad version.**
+2. Warn people who pinned the bad version.
    ```bash
    npm deprecate @cyberskill/dsaf@<bad> "Regression: <one line>. Use <good> or wait for <fix>."
    ```
    Do not `npm unpublish`: it breaks everyone who pinned the version, and the version number can never be used again either way.
-3. **Move the floating Action tag back** (only if the bad version was stable, so `v2026` moved).
+3. Move the floating Action tag back (only if the bad version was stable, so `v2026` moved).
    ```bash
    git fetch --tags origin
    git tag -f v2026 v<good>
    git push origin refs/tags/v2026 --force
    git ls-remote origin refs/tags/v2026                # confirm it equals v<good>
    ```
-4. **Leave the version tag in place.** Do not delete or move `v<bad>`: it is the record of what was published. Edit its GitHub Release to say it is withdrawn and link the fix.
-5. **Fix forward.** Publish the fix as a new patch version through the train above. Publishing it moves `latest` and `v2026` forward again. A stable fix for a regression may skip the 7-day soak when the previous stable version is the comparison and CI is green.
-6. **Undo the deprecation message only if it was wrong:** `npm deprecate @cyberskill/dsaf@<bad> ""`.
+4. Leave the version tag in place. Do not delete or move `v<bad>`: it is the record of what was published. Edit its GitHub Release to say it is withdrawn and link the fix.
+5. Fix forward: publish the fix as a new patch version through the train above. Publishing it moves `latest` and `v2026` forward again. A stable fix for a regression may skip the 7-day soak when the previous stable version is the comparison and CI is green.
+6. Undo the deprecation message only if it was wrong: `npm deprecate @cyberskill/dsaf@<bad> ""`.
 
 Users whose generated configs pin an exact version are not affected by a bad release until they run `dsaf update`. Users on `@latest`, `--track-latest` or `cyberskill-official/dsaf@v2026` are back on the good version after steps 1 and 3.
 
@@ -134,8 +134,8 @@ with `node scripts/bump-version.mjs <version>`.
 
 ## General-availability checklist (owner)
 
-Engineering work for this release is finished. These items are the owner's and block general availability, not
-the `next` channel:
+Engineering work for this release is finished. The items below belong to the owner. They block general
+availability; publishing to `next` does not depend on them.
 
 | Item | Done when |
 |---|---|
@@ -143,5 +143,5 @@ the `next` channel:
 | APCA licence review | Legal has confirmed the terms under which the APCA contrast figures (`Lc`) may ship in a commercially supported product, or the APCA output is removed. |
 | Copyright holder | `LICENSE` names the legal entity that owns the code. |
 | CODEOWNERS | `.github/CODEOWNERS` names a team of the organisation, with at least two maintainers. |
-| npm trusted publishing | The npm package is linked to `publish.yml` of the new repository (OIDC), and a `next` publish has succeeded. |
+| npm trusted publishing | The npm package is linked to `publish.yml` of `cyberskill-official/dsaf` (OIDC), and a `next` publish has succeeded. |
 | Trial feedback | False positives and misses reported by the trial users are triaged. |
