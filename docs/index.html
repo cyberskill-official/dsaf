@@ -146,6 +146,7 @@ npx @cyberskill/dsaf ds-manifest . --json
 npx @cyberskill/dsaf rules --for src/styles.css,src/Button.tsx --format dense
 npx @cyberskill/dsaf audit . --html audit-report.html --out ./audit-output
 npx @cyberskill/dsaf doctor . --refresh-receipts
+# Browser checks need Playwright in the project (npm i -D playwright)
 npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN.md --browser webkit</code></pre>
               </div>
             </div>
@@ -154,7 +155,7 @@ npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN
           <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden="until-found">
             <div class="panel-card">
               <h3>One command for Skill + 16-Tool Lazy MCP + DS Plugin</h3>
-              <p><code>dsaf setup</code> installs the thin-router skill and registers the lazy-load async 13-tool MCP server (original 8 plus <code>dsaf_design_md</code>, <code>dsaf_adoption</code>, <code>dsaf_ds_manifest</code>, <code>dsaf_rules_for</code>, and <code>dsaf_classify_diff</code> with <code>format: "dense"</code> and zero heavy static imports at startup; read-only on project files unless <code>dsaf_audit</code> receives <code>outDir</code>) without overwriting your existing config, or compile your repo's DS into an installable agent plugin via <code>dsaf guardrails --plugin</code>.</p>
+              <p><code>dsaf setup</code> installs the thin-router skill and registers the 16-tool MCP server (tools load on first use; read-only on project files unless <code>dsaf_audit</code> receives <code>outDir</code>) without overwriting your existing config, or compile your repo's DS into an installable agent plugin via <code>dsaf guardrails --plugin</code>.</p>
               <div class="code-block" role="region" aria-label="Agent skill and MCP setup commands">
                 <div class="code-head">
                   <span class="badge badge--mono">Setup, MCP &amp; DS Plugin</span>
@@ -176,7 +177,7 @@ npx @cyberskill/dsaf mcp install --agent cursor --scope project</code></pre>
           <div role="tabpanel" id="panel-ci" aria-labelledby="tab-ci" hidden="until-found">
             <div class="panel-card">
               <h3>Block accessibility &amp; CSS regressions on PRs</h3>
-              <p>Uploads SARIF 2.1.0 alerts to GitHub Code Scanning and posts a sticky persona-impact summary comment on every pull request.</p>
+              <p>Pin the exact version; <code>dsaf setup --with-ci</code> writes this file for you. Uploads SARIF 2.1.0 alerts to GitHub Code Scanning and posts a sticky persona-impact summary comment on every pull request.</p>
               <div class="code-block" role="region" aria-label="GitHub Actions DSAF workflow">
                 <div class="code-head">
                   <span class="badge badge--mono">.github/workflows/dsaf-gate.yml</span>
@@ -193,7 +194,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026
+      - uses: cyberskill-official/dsaf@v2026.12.1
         with:
           target: .
           fail-on-floor: "true"
