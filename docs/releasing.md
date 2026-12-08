@@ -43,11 +43,13 @@ It runs on a push of a tag matching `v*.*.*`, or by hand (`workflow_dispatch`).
    1. Runs `npm test`.
    2. Checks that the tag equals `v` + the version in `package.json`. For a manual run, the tag `v<version>` must already exist and point at the commit being built.
    3. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/` and `action.yml` must not be in the tarball.
-   4. Chooses the dist-tag: `next` for a pre-release; `maintenance-v<major>` for a stable version older than an existing stable tag; otherwise `latest`.
+   4. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `next` for a pre-release; `maintenance-v<major>` for a stable version older than an existing stable tag; otherwise `latest`.
    5. Decides whether the floating tag may move: only for a tag push of a stable version that is not older than another stable tag of the same major.
    6. Checks that npm is 11.5.1 or later (needed for trusted publishing).
    7. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored.
 3. **`update-floating-tag` job.** When step 5 allowed it, force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
+
+A manual `npm publish` from a laptop does not read `publishConfig.tag` (npm 12 dry run reports `latest`), so pass the channel yourself: `npm publish --tag next`.
 
 The workflow does not create a GitHub Release, does not wait for a soak period, and does not roll anything back. Those are the manual steps below.
 
