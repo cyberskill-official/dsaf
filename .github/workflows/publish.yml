@@ -1,9 +1,12 @@
 name: Publish to npm (OIDC)
 
+# A release starts when a commit on main carries a package.json version that has no git tag yet (the merged version-bump
+# pull request), or by hand (workflow_dispatch on main). After the npm-release approval this workflow publishes to npm,
+# then creates the tag and the GitHub Release itself. Do not push v*.*.* tags by hand.
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main]
+    paths: [package.json]
   workflow_dispatch:
 
 permissions: {}
@@ -13,14 +16,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Cheap gate: nothing below runs (and nobody is asked to approve) unless package.json names an untagged version.
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2; exit 1
+          fi
+          tag="v$(node -p 'require("./package.json").version')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists: nothing to release."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "$tag has no tag yet: releasing."
+          fi
+
   # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke) for this exact SHA.
   ci:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: ci
+    needs: [plan, ci]
     runs-on: ubuntu-latest
     # Give this environment required reviewers (Settings > Environments) and name it in the npm trusted publisher,
     # so a tag push alone cannot publish.
@@ -30,6 +60,7 @@ jobs:
       id-token: write
     outputs:
       major: ${{ steps.release_meta.outputs.major }}
+      npm_tag: ${{ steps.release_meta.outputs.npm_tag }}
       should_update_floating: ${{ steps.release_meta.outputs.should_update_floating }}
       skip_reason: ${{ steps.release_meta.outputs.skip_reason }}
     steps:
@@ -44,27 +75,8 @@ jobs:
         run: npm test
       - name: Fetch git tags for release verification
         run: git fetch --tags --force origin
-      - name: Verify tag matches package.json version & tarball excludes repo-only paths
+      - name: Verify the tarball excludes repo-only paths
         run: |
-          node -e '
-            const fs = require("fs");
-            const { execFileSync } = require("child_process");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const expectedTag = "v" + pkg.version;
-            const headSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-            if (process.env.GITHUB_REF_TYPE === "tag") {
-              if (process.env.GITHUB_REF_NAME !== expectedTag) {
-                console.error("Tag", process.env.GITHUB_REF_NAME, "does not match package.json", expectedTag);
-                process.exit(1);
-              }
-            } else {
-              const tagSha = execFileSync("git", ["rev-parse", "--verify", `refs/tags/${expectedTag}^{commit}`], { encoding: "utf8" }).trim();
-              if (tagSha !== headSha) {
-                console.error(`workflow_dispatch requires existing tag ${expectedTag} on HEAD (${headSha}), found ${tagSha}`);
-                process.exit(1);
-              }
-            }
-          '
           node --input-type=module -e '
             import { execFileSync } from "node:child_process";
             const raw = execFileSync("npm", ["pack", "--dry-run", "--json"], { encoding: "utf8" });
@@ -120,15 +132,13 @@ jobs:
               npmTag = `maintenance-${major}`;
             }
 
-            const refType = process.env.GITHUB_REF_TYPE || "";
-            const ref = process.env.GITHUB_REF_NAME || "";
-            const pRef = parseSemver(ref);
+            // The tag is created by this workflow after the publish, from the package.json version.
+            const ref = pkgTag;
+            const pRef = pPkg;
             let shouldUpdate = false;
-            let skipReason = "is not a tag push";
-            if (refType === "tag") {
-              if (!pRef) {
-                skipReason = "is not a valid semver tag";
-              } else if (pRef.pre.length > 0 || npmTag !== "latest") {
+            let skipReason = "";
+            {
+              if (pRef.pre.length > 0 || npmTag !== "latest") {
                 skipReason = "is not a general-availability release";
               } else {
                 const sameMajorStable = stableTags.filter((t) => {
@@ -179,11 +189,40 @@ jobs:
       - name: Publish @cyberskill/dsaf with provenance
         env:
           NPM_TAG: ${{ steps.release_meta.outputs.npm_tag }}
-        run: npm publish --provenance --access public --tag "$NPM_TAG"
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          # A re-run after a failed tag-and-release job must not fail here: the version is already on npm.
+          if [ "$(npm view "@cyberskill/dsaf@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "::notice::@cyberskill/dsaf@$version is already on npm; skipping the publish step."
+          else
+            npm publish --provenance --access public --tag "$NPM_TAG"
+          fi
+
+  # Runs only after a successful publish: creates the tag on the released commit and the GitHub Release from
+  # RELEASE_NOTES.md. A tag created with the workflow token does not start another workflow run.
+  tag-and-release:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
+        run: |
+          awk -v h="## $TAG " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
+          pre=""; if [ "$NPM_TAG" != "latest" ]; then pre="--prerelease"; fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre
 
   update-floating-tag:
-    needs: publish
-    if: github.ref_type == 'tag' && needs.publish.outputs.should_update_floating == 'true'
+    needs: [publish, tag-and-release]
+    if: needs.publish.outputs.should_update_floating == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

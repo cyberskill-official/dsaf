@@ -16,7 +16,7 @@ How a version of `@cyberskill/dsaf` gets out, when the floating `v2026` tag move
 | npm dist-tag `next` | Versions published before general availability | The publish workflow, while `publishConfig.tag` in `package.json` is `next` |
 | npm dist-tag `latest` | The newest stable version | The publish workflow, for a stable version that is not older than an existing stable tag |
 | npm dist-tag `maintenance-v<major>` | A stable patch to an older line | The publish workflow, for a stable version older than an existing stable tag |
-| Git tag `vX.Y.Z` | One per published version, never moved, never reused | The maintainer |
+| Git tag `vX.Y.Z` | One per published version, never moved, never reused | The publish workflow, right after the publish |
 | Git tag `v2026` | Floating: what `uses: cyberskill-official/dsaf@v2026` runs | The publish workflow, right after a stable publish (see below) |
 
 ## CI and branch protection
@@ -36,25 +36,28 @@ All 12 are required, the three Windows jobs included; none is allowed to fail.
 
 ## What `publish.yml` does
 
-It runs on a push of a tag matching `v*.*.*`, or by hand (`workflow_dispatch`).
+It runs when a commit on `main` changes `package.json`, or by hand (`workflow_dispatch`, on `main` only). A release happens only when the version in `package.json` has no git tag yet; otherwise the run ends after the first job. The maintainer never pushes a `v*.*.*` tag: the workflow creates it after the publish.
 
-The `publish` job runs in the GitHub environment `npm-release`. With required reviewers on that environment (Settings → Environments), a tag push waits for approval before anything is published; the npm trusted publisher should name the same environment.
+The `publish` job runs in the GitHub environment `npm-release`. With required reviewers on that environment (Settings → Environments), the run waits for approval before anything is published; the npm trusted publisher should name the same environment. Approving is the only manual step of a release.
 
-1. **`ci` job.** Runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
-2. **`publish` job.**
+1. **`plan` job.** Reads the version and checks whether `v<version>` exists. If it does, the remaining jobs are skipped and nobody is asked to approve.
+2. **`ci` job.** Runs the whole of `ci.yml` for the same commit. Nothing is published unless it passes.
+3. **`publish` job** (after approval).
    1. Runs `npm test`.
-   2. Checks that the tag equals `v` + the version in `package.json`. For a manual run, the tag `v<version>` must already exist and point at the commit being built.
-   3. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/` and `action.yml` must not be in the tarball.
-   4. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `next` for a pre-release; `maintenance-v<major>` for a stable version older than an existing stable tag; otherwise `latest`.
-   5. Decides whether the floating tag may move: only for a tag push of a stable version that is not older than another stable tag of the same major.
-   6. Checks that npm is 11.5.1 or later (needed for trusted publishing).
-   7. Checks that the commit is on `main`. A maintenance line needs its branch added to this check first.
-   8. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored.
-3. **`update-floating-tag` job.** When step 5 allowed it, force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
+   2. Checks the packed file list: `docs/`, `fixtures/`, `scripts/`, `examples/`, `.github/` and `action.yml` must not be in the tarball.
+   3. Chooses the dist-tag: the value of `publishConfig.tag` in `package.json` when it is set and is not `latest` (today `next`); otherwise `maintenance-v<major>` for a version older than an existing tag; otherwise `latest`.
+   4. Decides whether the floating tag may move: only for a `latest` publish that is not older than another tag of the same major.
+   5. Checks that npm is 11.5.1 or later (needed for trusted publishing).
+   6. Checks that the commit is on `main`. A maintenance line needs its branch added to this check first.
+   7. Runs `npm publish --provenance --access public --tag <dist-tag>` with an OIDC identity; no npm token is stored. If the version is already on npm (a re-run), this step is skipped.
+4. **`tag-and-release` job.** Creates the tag `v<version>` on the released commit and a GitHub Release whose text is that version's section of `RELEASE_NOTES.md` (marked pre-release unless the dist-tag is `latest`). The tag is created with the workflow token, so it is not signed by a maintainer and does not start another run.
+5. **`update-floating-tag` job.** When step 3.4 allowed it, force-moves `v<major>` (today `v2026`; the major is the year, so the floating tag changes name each January) to the released commit.
+
+If a ruleset protects `v*` tags, GitHub Actions needs to be on its bypass list, or steps 4 and 5 fail after the package is already published (re-run the failed jobs once the ruleset is fixed).
 
 A manual `npm publish` from a laptop does not read `publishConfig.tag` (npm 12 dry run reports `latest`), so pass the channel yourself: `npm publish --tag next`.
 
-The workflow does not create a GitHub Release, does not wait for a soak period, and does not roll anything back. Those are the manual steps below.
+The workflow does not wait for a soak period and does not roll anything back. Those are the manual steps below.
 
 ## The release train
 
@@ -62,16 +65,9 @@ The workflow does not create a GitHub Release, does not wait for a soak period, 
 
 1. Set the version (for example `2026.12.3`) with `node scripts/bump-version.mjs <version>` (it rewrites every copy of the current version), and add the `## v<version>` entry to `RELEASE_NOTES.md`.
 2. `npm test` must end with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
-3. Commit, then tag and push:
-   ```bash
-   git tag v2026.12.3
-   git push origin v2026.12.3
-   ```
-4. The workflow publishes to `next`. `latest` and `v2026` do not move.
-5. Create the GitHub Release, marked as a pre-release:
-   ```bash
-   gh release create v2026.12.3 --prerelease --title "v2026.12.3" --notes "See RELEASE_NOTES.md"
-   ```
+3. Commit and merge to `main` through a pull request.
+4. Approve the `npm-release` deployment of the "Publish to npm" run that the merge starts (Actions tab → the run → Review deployments).
+5. The workflow publishes to `next`, then creates the tag and a pre-release GitHub Release. `latest` and `v2026` do not move.
 6. Check: `npm view @cyberskill/dsaf dist-tags` shows the version under `next`.
 
 ### 2. Soak
@@ -86,10 +82,9 @@ A regression found during the soak is fixed in a new version, and the 7 days sta
 ### 3. Stable
 
 1. Set `publishConfig.tag` to `latest` (or remove it), set the next version, update `RELEASE_NOTES.md`, run `npm test`, and merge to `main` through a pull request (the 12 CI jobs must pass; see "CI and branch protection").
-2. Tag and push `v<version>`.
-3. The workflow publishes to `latest` and moves `v2026` to this commit.
-4. Create the GitHub Release (no `--prerelease`).
-5. Check: `npm view @cyberskill/dsaf dist-tags`, and `git ls-remote origin refs/tags/v2026` shows the new commit.
+2. Approve the `npm-release` deployment of the run that the merge starts.
+3. The workflow publishes to `latest`, creates the tag and the GitHub Release, and moves `v2026` to this commit.
+4. Check: `npm view @cyberskill/dsaf dist-tags`, and `git ls-remote origin refs/tags/v2026` shows the new commit.
 
 ### When `v2026` moves
 
@@ -132,7 +127,7 @@ with `node scripts/bump-version.mjs <version>`.
 
 - There are no `-alpha` / `-rc` suffixes. While `publishConfig.tag` in `package.json` is `next`, every publish goes
   to the dist-tag `next` and the floating Action tag does not move.
-- General availability: set `publishConfig.tag` to `latest` (or remove it), bump, tag. From then on `latest` and the
+- General availability: set `publishConfig.tag` to `latest` (or remove it), bump, merge and approve the publish. From then on `latest` and the
   floating tag move with each release.
 - The floating Action tag is `v<major>`, and the major is the year: `cyberskill-official/dsaf@v2026`. Workflows that track it
   need the new name each January; `dsaf setup --track-latest` writes the current one.
