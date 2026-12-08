@@ -1,6 +1,6 @@
 # Exit codes
 
-DSAF `2026.12.3`. Checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
+The exit codes of each `dsaf` command and what a CI job should do with them. This page describes DSAF `2026.12.4` and was checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
 
 ## `dsaf check`, `dsaf audit`, `dsaf hook check`
 
@@ -9,7 +9,7 @@ DSAF `2026.12.3`. Checked against `computeCiVerdict` in `skill/scripts/ci-report
 | `0` | Pass. No finding at the gated level. | Continue. |
 | `1` | The gate failed: findings at the gated level, or one of the opt-in conditions below. | Fail the job. The report says what to fix. |
 | `2` | Usage, configuration or input error: unknown flag, invalid flag value, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, a locked setting overridden, `--fail-on-new` without `--finding-baseline`. Nothing was analysed. | Fail the job. Fix the command or the config. |
-| `3` | The tool could not finish: a file in scope could not be read, crashed the analyser or is nested deeper than 256 levels, a token JSON file could not be parsed, or the worker process died. The files that were analysed are still reported, but the result is not a pass. | Fail the job and treat it as a tool problem, not a code problem. The file and the reason are in `files.failed`. |
+| `3` | The tool could not finish: a file in scope could not be read, crashed the analyser or is nested deeper than 256 levels, a token JSON file could not be parsed, or the worker process died. The files that were analysed are still reported, but the result is not a pass. | Fail the job. The cause is the tool or a file it could not process, and the audited code may be fine. The file and the reason are in `files.failed`. |
 | `130`, `143` | Interrupted by SIGINT or SIGTERM (forwarded to the worker). | The job was cancelled. |
 
 A gate failure wins over an incomplete run: findings at the gated level plus an unreadable file exits `1`.
@@ -36,7 +36,7 @@ Which findings are Floor depends on the gate profile (`--profile`, default `wcag
 | `--fail-on-unused-ignores` (`check`, `audit`, `hook check`) | A `dsaf-ignore` comment suppresses nothing (stale waiver). Implies `--report-unused-ignores`. |
 | `--fail-on-unanalysed` (`check`, `audit`, `hook check`; or `failOnUnanalysed` in the config) | No file was analysed, or at least one file was skipped (too large, binary, unsupported type). |
 | `--fail-on-new` with `--finding-baseline <file>` (`check`, `audit`) | A finding that is not in the baseline. Without `--finding-baseline` the flag is a usage error (exit `2`). |
-| `--fail-on-soft-skip` (`check`, `audit`) | A check was skipped (verdict `soft_skip`). The one skip today: browser checks were asked for (`--url`, `--storybook`, `--cdp`) with `--allow-soft-skip`, and Playwright or its browser is missing. |
+| `--fail-on-soft-skip` (`check`, `audit`) | A check was skipped (verdict `soft_skip`). The only check that can be skipped: browser checks were asked for (`--url`, `--storybook`, `--cdp`) with `--allow-soft-skip`, and Playwright or its browser is missing. |
 
 These conditions are independent of `--fail-on`: `--fail-on none` turns off the finding gate only.
 
@@ -150,7 +150,7 @@ Each line was run with this version in an empty temporary directory.
 
 ```bash
 set +e
-npx -y @cyberskill/dsaf@2026.12.3 check . --sarif dsaf.sarif
+npx -y @cyberskill/dsaf@2026.12.4 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in

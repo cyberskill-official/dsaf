@@ -1,6 +1,6 @@
 # Configuration: `dsaf.config.json`
 
-DSAF `2026.12.3`. Checked against `skill/scripts/config.mjs`. The file is optional; without it the defaults in the table apply.
+`dsaf.config.json` holds a repository's audit settings: the gate profile, rule levels, ignored files and limits. The file is optional; without it the defaults in the [keys](#keys) table apply. This page describes DSAF `2026.12.4` and was checked against `skill/scripts/config.mjs`.
 
 ```json
 {
@@ -22,7 +22,7 @@ DSAF `2026.12.3`. Checked against `skill/scripts/config.mjs`. The file is option
 Print what DSAF resolved, with the files it came from and its hash:
 
 ```bash
-npx -y @cyberskill/dsaf@2026.12.3 config .
+npx -y @cyberskill/dsaf@2026.12.4 config .
 ```
 
 The output has `path`, `sources` (every file in the `extends` chain, parents first), `hash`, and the effective keys. It prints `null` when no config applies. An invalid config exits `2`.
@@ -33,19 +33,19 @@ The output has `path`, `sources` (every file in the `extends` chain, parents fir
 - Nothing above the repository root is read.
 - Outside a repository only the target directory itself is checked.
 - `--config <file>` on `dsaf check`, `dsaf audit` and `dsaf hook check` names the file directly.
-- One file is used, not a merge of every file on the way up. Use `extends` to share settings.
+- Only that one file is used; files further up are not merged in. Use `extends` to share settings.
 - The file is read by `dsaf check`, `dsaf audit`, `dsaf hook check`, and by `dsaf baseline write` / `dsaf baseline prune` (they run the audit). `dsaf runtime` does not read it; pass `--profile` / `--rule-set` to it directly.
 
 ## Keys
 
-Any other key is an error (exit `2`), not ignored.
+A key that is not in this table is an error (exit `2`).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `$schema` | string | none | Accepted and ignored, for editors. |
 | `extends` | string or array of strings | none | Parent config(s). See below. |
 | `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Which Floor findings block the gate. `strict` is every Floor rule plus axe best-practice rules. |
-| `ruleSet` | version string such as `"2026.12"` or `"2026.12.3"` | none | Rules introduced after that version are reported at Finish and never block. |
+| `ruleSet` | version string such as `"2026.12"` or `"2026.12.4"` | none | Rules introduced after that version are reported at Finish and never block. |
 | `rules` | object: rule id to `"off"`, `"warn"`, `"error"` | `{}` | `off` drops the finding, `warn` reports it at Reflex, `error` makes it Floor. Applied after the profile. |
 | `ignores` | array of globs | `[]` | Files that are not analysed. `*`, `**` and `?` are supported; a trailing `/` matches a directory. Paths are relative to the config file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Exit `1` when no file was analysed or some file was skipped. Same as `--fail-on-unanalysed`. |
@@ -91,14 +91,14 @@ Flags that are not policy and have no config key: `--jobs <n|auto>` (worker thre
 
 ## The config hash
 
-`hash` is the first 12 hex characters of the SHA-256 of the effective config. It depends on the content only, not on the path. `dsaf hook check --json`, `dsaf check --json` and `dsaf audit --json` include it as `config.hash`, so a result can be tied to the policy that produced it. A finding changed by `rules` carries `raisedBy` or `demotedBy` with that hash.
+`hash` is the first 12 hex characters of the SHA-256 of the effective config. It depends only on the content, so the same config at another path has the same hash. `dsaf hook check --json`, `dsaf check --json` and `dsaf audit --json` include it as `config.hash`, so a result can be tied to the policy that produced it. A finding changed by `rules` carries `raisedBy` or `demotedBy` with that hash.
 
 ## Waivers
 
 Waivers are not part of `dsaf.config.json`:
 
 - Inline: `dsaf-ignore <rule id> -- <concrete reason, at least 12 characters>` in a comment next to the code. Accepted for Reflex and Finish findings. On a Floor finding it is rejected and reported as `dsaf/floor-waiver-rejected`. A comment that suppresses nothing is listed with `--report-unused-ignores` and fails the run (exit `1`) with `--fail-on-unused-ignores`, on `dsaf check`, `dsaf audit` and `dsaf hook check`.
-- Central: `.dsaf/waivers.json`, looked up the same way as the config. `dsaf waivers list [dir] [--expiring] [--days <n>] [--json]` lists the entries with their state: `active`, `expiring` (expires within `--days`, default 30) or `expired`. `--expiring` keeps only the expiring and expired entries. The command exits `0` when it could list and `2` on a malformed file, so it reports and does not gate.
+- Central: `.dsaf/waivers.json`, looked up the same way as the config. `dsaf waivers list [dir] [--expiring] [--days <n>] [--json]` lists the entries with their state: `active`, `expiring` (expires within `--days`, default 30) or `expired`. `--expiring` keeps only the expiring and expired entries. The command exits `0` when it could list and `2` on a malformed file; the state of the entries does not change the exit code.
 
 ```json
 {
@@ -133,7 +133,7 @@ Receipts. `evidence` maps a path to `sha256:<64 hex>` of the file bytes. `dsaf d
 { "na_justifications": { "D5": { "reason": "No motion on this surface", "evidence": { "src/app.css": "sha256:<64 hex>" } } } }
 ```
 
-Provenance. Your token build writes the hashes of the sources it compiled; DSAF only verifies them. A hash is 64 hex characters, with or without the `sha256:` prefix. `provenance.json` accepts any of `source` + `sourceSha256`, `sources`, and `artifacts[].sources`:
+Provenance. Your token build writes the hashes of the sources it compiled, and DSAF verifies them. A hash is 64 hex characters, with or without the `sha256:` prefix. `provenance.json` accepts any of `source` + `sourceSha256`, `sources`, and `artifacts[].sources`:
 
 ```json
 {

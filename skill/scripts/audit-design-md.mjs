@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.3 — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
+ * DSAF v2026.12.4 — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
  * Completeness Checker & Contrast-Verified DESIGN.md Generator.
  * Supports Schema A (YAML frontmatter + {token.ref} aliases) and
  * Schema B (Markdown numbered sections + Agent Prompt Guide hex colors).
@@ -19,7 +19,7 @@ import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, escMdCell, escMdInline, isDirectCliEntry } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
 
-export const DESIGN_MD_VERSION = "2026.12.3";
+export const DESIGN_MD_VERSION = "2026.12.4";
 
 const MAX_TOKEN_NESTING_DEPTH = 20;
 const MAX_REFERENCE_DEPTH = 10;
@@ -2470,7 +2470,7 @@ function runSelfTest() {
     writeFileSync(
       schemaAPath,
       `---
-version: "2026.12.3"
+version: "2026.12.4"
 name: "Acme UI"
 description: "Editorial workspace system"
 colors:
@@ -2562,7 +2562,7 @@ Verify prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-visi
     writeFileSync(
       failPath,
       `---
-version: "2026.12.3"
+version: "2026.12.4"
 name: "Low Contrast System"
 colors:
   canvas: "#ffffff"

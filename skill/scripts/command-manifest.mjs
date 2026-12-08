@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.3 — Single-Source Command & MCP Tool Manifest.
+ * DSAF v2026.12.4 — Single-Source Command & MCP Tool Manifest.
  * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
  */
 
@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const MANIFEST_VERSION = "2026.12.3";
+export const MANIFEST_VERSION = "2026.12.4";
 
 function canonPathSimple(p) {
   try {
@@ -35,15 +35,15 @@ export const CLI_COMMANDS = {
     script: "skill/scripts/audit-pipeline.mjs",
     defaultArgs: ["--compact"],
     defaultTarget: ".",
-    desc: "Fast 1-command UI, token & persona check on your project",
+    desc: "Check a project and print a summary (takes the same flags as audit)",
   },
   setup: {
     script: "skill/scripts/setup.mjs",
-    desc: "Install DSAF agent skill, wire MCP config & optional hooks/CI/auto-update",
+    desc: "Install the agent skill and the MCP config; optional hook, CI workflow and auto-update",
   },
   update: {
     script: "skill/scripts/update.mjs",
-    desc: "Check or apply DSAF CLI, skill, guardrail & workflow updates",
+    desc: "Check for or apply updates to the CLI, skill, guardrails and workflows",
   },
   upgrade: {
     script: "skill/scripts/update.mjs",
@@ -51,93 +51,93 @@ export const CLI_COMMANDS = {
   },
   audit: {
     script: "skill/scripts/audit-pipeline.mjs",
-    desc: "Full Tier 0 Read-Only audit pipeline (JSON / Markdown / --html / SARIF / dense)",
+    desc: "Full read-only audit (JSON, Markdown, --html, SARIF, dense)",
   },
   fix: {
     script: "skill/scripts/fix-floor.mjs",
-    desc: "Dry-run preview or apply safe Floor fixes (--apply --backup)",
+    desc: "Preview safe Floor fixes, or apply them (--apply --backup)",
   },
   personas: {
     script: "skill/scripts/generate-personas.mjs",
-    desc: "Generate uncapped signal-driven user personas (.dsaf/personas.json)",
+    desc: "Generate user personas from signals in the project (.dsaf/personas.json)",
   },
   adoption: {
     script: "skill/scripts/audit-adoption.mjs",
-    desc: "Scan AST/template component adoption, prop overrides & Mode S story coverage",
+    desc: "Measure component adoption, prop overrides and Mode S story coverage",
   },
   "classify-diff": {
     script: "skill/scripts/classify-visual-diff.mjs",
-    desc: "Classify git diff visual/interaction impact bucket (logic-only / appearance-only / interaction-affecting)",
+    desc: "Classify a git diff as logic-only, appearance-only or interaction-affecting",
   },
   baseline: {
     script: "skill/scripts/audit-diff.mjs",
-    desc: "Write or compare churn-proof finding baseline (`dsaf baseline write`)",
+    desc: "Write or compare a finding baseline (`dsaf baseline write`)",
   },
   manifest: {
     script: "skill/scripts/command-manifest.mjs",
-    desc: "Print single-source CLI & MCP command manifest (`--json`)",
+    desc: "Print the CLI and MCP command manifest (`--json`)",
   },
   "ds-manifest": {
     script: "skill/scripts/ds-manifest.mjs",
-    desc: "Extract Tier 0 machine design-system contract (`dsaf-ds-manifest/1`)",
+    desc: "Print the machine-readable design-system contract (`dsaf-ds-manifest/1`)",
   },
   rules: {
     script: "skill/scripts/ds-manifest.mjs",
     defaultArgs: ["--mode", "rules"],
-    desc: "Route applicable DSAF rules, tokens & DESIGN.md constraints for changed paths (`--for` / `--diff`)",
+    desc: "List the rules, tokens and DESIGN.md constraints that apply to changed paths (`--for` / `--diff`)",
   },
   mcp: {
     script: "skill/scripts/mcp-server.mjs",
-    desc: "Stdio MCP server (16 tools) + `dsaf mcp install` client configurator",
+    desc: "Run the stdio MCP server (16 tools); `dsaf mcp install` writes the client config",
   },
   recon: {
     script: "skill/scripts/recon.mjs",
-    desc: "Read-only topology & Surface Mode recon (Mode S / C / P)",
+    desc: "Detect the project mode (S, C or P) and the Surface Mode, read-only",
   },
   tokens: {
     script: "skill/scripts/audit-tokens.mjs",
-    desc: "W3C DTCG validator, Light/Dark parity & CSS/Tailwind drift",
+    desc: "Validate W3C DTCG tokens, light/dark parity and CSS/Tailwind drift",
   },
   "design-md": {
     script: "skill/scripts/audit-design-md.mjs",
-    desc: "Validate DESIGN.md frontmatter tokens, WCAG/APCA contrast & completeness",
+    desc: "Validate DESIGN.md front-matter tokens, WCAG/APCA contrast and completeness",
   },
   "craft-slop": {
     script: "skill/scripts/audit-craft-slop.mjs",
-    desc: "Audit visual craft, concentric radius, control rhythm & advisory AI-slop tells",
+    desc: "Check visual craft (concentric radius, control rhythm) and the advisory AI-slop score",
   },
   "figma-diff": {
     script: "skill/scripts/audit-figma-diff.mjs",
-    desc: "Compare Figma variables / DTCG tokens / DESIGN.md against live CSS runtime",
+    desc: "Compare Figma variables, DTCG tokens and DESIGN.md with the CSS a page ships",
   },
   runtime: {
     script: "skill/scripts/audit-runtime.mjs",
-    desc: "Playwright APCA/WCAG, keyboard map, Storybook, screenshot & interaction checks",
+    desc: "Browser checks with Playwright: WCAG/APCA contrast, keyboard map, Storybook, screenshots, interaction",
   },
   inspect: {
     script: "skill/scripts/audit-runtime.mjs",
     defaultArgs: ["--inspect"],
-    desc: "Inspect live DOM element box model, WCAG+APCA contrast, CSS variables & ARIA state",
+    desc: "Inspect a live element: box model, WCAG and APCA contrast, CSS variables, ARIA state",
   },
   scorecard: {
     script: "skill/scripts/compute-scorecard.mjs",
-    desc: "Deterministic weighted scorecard & blocker calculator",
+    desc: "Compute the weighted scorecard and the blockers",
   },
   diff: {
     script: "skill/scripts/audit-diff.mjs",
-    desc: "No-silent-regression diff verifier with override logging",
+    desc: "Compare two audit results and fail on a regression; overrides are logged",
   },
   guardrails: {
     script: "skill/scripts/generate-guardrails.mjs",
-    desc: "Generate runnable CI, AI-agent design guardrails & installable `--plugin` bundle",
+    desc: "Generate the CI check, the agent design guardrails and an installable `--plugin` bundle",
   },
   "install-skill": {
     script: "skill/scripts/install-skill.mjs",
-    desc: "Install Tier 1 DSAF skill into Claude/Cursor/Codex/Antigravity/Agents",
+    desc: "Install the skill into Claude, Cursor, Codex, Antigravity or .agents",
   },
   hook: {
     script: "skill/scripts/dsaf-hook.mjs",
-    desc: "Edit-time agent Floor/Reflex hook checker & installer",
+    desc: "Check files at edit time for Floor and Reflex findings; `hook install` installs the hook",
   },
   config: {
     script: "skill/scripts/config.mjs",
@@ -149,15 +149,15 @@ export const CLI_COMMANDS = {
   },
   doctor: {
     script: "skill/scripts/doctor.mjs",
-    desc: "Inspect guardrail/token/hook/waiver drift & runtime setup",
+    desc: "Diagnose guardrail, token, hook and waiver drift and the runtime setup",
   },
   integrity: {
     script: "skill/scripts/check-integrity.mjs",
-    desc: "Tier 1 skill integrity & self-test runner",
+    desc: "Run the skill integrity check and self-tests",
   },
   verify: {
     script: "scripts/verify-repo.mjs",
-    desc: "Full repo isolation, schema & version parity gate",
+    desc: "Run the repository isolation, schema and version parity gate",
   },
 };
 
@@ -453,10 +453,10 @@ export function renderCliHelp(version = MANIFEST_VERSION) {
     `DSAF v${version} — Design System & Product UX/UI Audit CLI`,
     "",
     "Quick Start:",
-    "  npx @cyberskill/dsaf check .                   Check your repo in one command",
-    "  npx @cyberskill/dsaf setup --agent claude      Install AI skill + wire MCP server",
-    "  npx @cyberskill/dsaf fix . --dry-run           Preview safe accessibility/CSS fixes",
-    "  npx @cyberskill/dsaf audit . --html report.html  Export an editorial HTML report",
+    "  npx @cyberskill/dsaf check .                   Check a repository",
+    "  npx @cyberskill/dsaf setup --agent claude      Install the agent skill and the MCP config",
+    "  npx @cyberskill/dsaf fix . --dry-run           Preview safe accessibility and CSS fixes",
+    "  npx @cyberskill/dsaf audit . --html report.html  Write an HTML report",
     "",
     "Usage: dsaf <command|path> [args...] [--help|-h]",
     "",
@@ -496,7 +496,7 @@ export function getManifest(version = MANIFEST_VERSION) {
 }
 
 function runSelfTest() {
-  assert.equal(MANIFEST_VERSION, "2026.12.3");
+  assert.equal(MANIFEST_VERSION, "2026.12.4");
   assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
   assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
 

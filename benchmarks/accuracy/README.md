@@ -1,12 +1,15 @@
 # Accuracy benchmark
 
-Reproducible accuracy numbers for dsaf's **static** checker (`dsaf hook check --tier all`). Results are in
-[SCORECARD.md](SCORECARD.md) (and `scorecard.json`), regenerated and checked by the `accuracy` CI job.
-Runtime (browser) checks are not scored here.
+This benchmark measures the accuracy of dsaf's static checker (`dsaf hook check --tier all`) and can be
+reproduced with the commands below. Results are in [SCORECARD.md](SCORECARD.md) and `scorecard.json`, which
+the `accuracy` CI job regenerates and checks. Browser (runtime) checks are scored only by the forensic runtime
+run; the ACT and static forensic runs do not start a browser.
+
+[COMPARISON.md](COMPARISON.md) sets DSAF next to other tools on the cases of a third-party benchmark.
 
 ## What is measured
 
-1. **W3C ACT rules** (`run-act.mjs`). Every HTML test case of the official ACT rules test suite
+1. W3C ACT rules (`run-act.mjs`). Every HTML test case of the official ACT rules test suite
    (1,195 cases, 87 rules) is run through the static checker. For each ACT rule that a dsaf rule claims
    to cover ([act-map.json](act-map.json)) the result gets a verdict using the ACT implementation convention:
 
@@ -21,7 +24,7 @@ Runtime (browser) checks are not scored here.
    on which the gate exits 0. ACT pages are minimal snippets, so this measures how noisy the gate is on
    fragments and components, not the false-positive rate on finished product pages.
 
-2. **Forensic cases** (`run-forensic.mjs`). 54 hand-labelled defect fixtures and 23 clean controls in
+2. Forensic cases (`run-forensic.mjs`). 54 hand-labelled defect fixtures and 23 clean controls in
    [forensic/](forensic/), labelled in [forensic/labels.json](forensic/labels.json). Defects that only a
    browser can observe are reported as `needs-runtime`, not as misses. A clean control counts as passing
    when the gate would exit 0 on it.
@@ -36,7 +39,7 @@ node benchmarks/accuracy/run-forensic-runtime.mjs          # browser run (needs 
 node benchmarks/accuracy/run-forensic-runtime.mjs --check  # ratchet: exit 1 if fewer defects detected or fewer clean controls pass
 ```
 
-Needs Node 20+ and `git`. A full run takes a few seconds. The ACT test cases are not vendored: the first
+The runs need Node 20 or later and `git`. A full run takes a few seconds. The ACT test cases are not vendored: the first
 run fetches the pinned commit of `w3c/wcag-act-rules` (test cases only, about 8 MB) into `.cache/`. To
 use an existing checkout of that commit instead, pass `--act-dir <path>`.
 
