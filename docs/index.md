@@ -133,7 +133,7 @@ What each tab does:
 
 The preview shell compares a screen before and after a redesign. The sample report is what `dsaf audit --html` writes. Both are single HTML files with no external framework.
 
-<p><a href="/dsaf/demo/preview-shell.html" target="_self">Open the preview shell</a> or <a href="/dsaf/demo/sample-report.html" target="_self">open the sample report</a>.</p>
+<p><a href="/demo/preview-shell.html" target="_self">Open the preview shell</a> or <a href="/demo/sample-report.html" target="_self">open the sample report</a>.</p>
 
 <p class="dsaf-showcase">
   <img class="light-only" src="/assets/preview-shell-showcase.png" alt="DSAF Preview Shell in Light mode comparing Before, Track A Pragmatic, and Track B North-Star UI on a workspace billing screen" width="1440" height="900" decoding="async">

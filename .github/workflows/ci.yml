@@ -94,12 +94,12 @@ jobs:
       - name: Dogfood DSAF on the built home page
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
-        # Audited over HTTP, not as a file: the build references its assets under the /dsaf/ base,
+        # Audited over HTTP, not as a file: the build references root-relative /assets/... paths,
         # so docs/.vitepress/dist/index.html opened from disk is an unstyled page.
         run: |
           (cd docs && npm run preview -- --port 4173 > /tmp/dsaf-site-preview.log 2>&1 &)
-          for i in $(seq 1 30); do curl -sf http://localhost:4173/dsaf/ > /dev/null && break; sleep 1; done
-          node bin/dsaf.mjs runtime http://localhost:4173/dsaf/ --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          for i in $(seq 1 30); do curl -sf http://localhost:4173/ > /dev/null && break; sleep 1; done
+          node bin/dsaf.mjs runtime http://localhost:4173/ --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
       - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules

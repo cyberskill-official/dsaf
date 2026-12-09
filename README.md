@@ -1,6 +1,6 @@
 # DSAF
 
-[![Website](https://img.shields.io/badge/site-cyberskill-official.github.io%2Fdsaf-14243D)](https://cyberskill-official.github.io/dsaf/)
+[![Website](https://img.shields.io/badge/site-dsaf.cyberskill.world-14243D)](https://dsaf.cyberskill.world/)
 [![CI](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml/badge.svg)](https://github.com/cyberskill-official/dsaf/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/@cyberskill/dsaf)](https://www.npmjs.com/package/@cyberskill/dsaf)
 [![Release](https://img.shields.io/github/v/release/cyberskill-official/dsaf)](https://github.com/cyberskill-official/dsaf/releases)
@@ -11,7 +11,7 @@ DSAF is a command-line tool that audits a web front end for accessibility failur
 
 It has no npm dependencies and needs Node 20 or later. The static checks run on source files with Node alone. The browser checks (`dsaf runtime`, `--url`) use Playwright when your project has it installed. This version, `v2026.12.4`, has 141 rules ([rule reference](docs/rules-reference.md)) and 31 commands (`dsaf help`).
 
-See it before you install it: [website](https://cyberskill-official.github.io/dsaf/), [sample audit report](https://cyberskill-official.github.io/dsaf/demo/sample-report.html), [preview shell demo](https://cyberskill-official.github.io/dsaf/demo/preview-shell.html).
+See it before you install it: [website](https://dsaf.cyberskill.world/), [sample audit report](https://dsaf.cyberskill.world/demo/sample-report.html), [preview shell demo](https://dsaf.cyberskill.world/demo/preview-shell.html).
 
 ## Quick start
 

@@ -13604,7 +13604,7 @@ export function formatSarif(findings, { toolVersion = CI_REPORT_VERSION, repoRoo
           driver: {
             name: "DSAF",
             version: toolVersion,
-            informationUri: "https://cyberskill-official.github.io/dsaf/",
+            informationUri: "https://dsaf.cyberskill.world/",
             rules,
           },
         },
