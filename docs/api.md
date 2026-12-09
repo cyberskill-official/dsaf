@@ -1,69 +1,56 @@
-# Programmatic API
+# Node.js Programmatic API
 
-`@cyberskill/dsaf` can be imported from Node (ESM, Node >= 20). The package has no dependencies, and importing it runs
-nothing: no CLI code, no output, no process handlers.
+`@cyberskill/dsaf` exposes a zero-dependency ECMAScript Module (ESM) API for Node.js 20 or later. Importing the package runs no CLI initialization, produces no console output, and registers no process handlers.
 
 ```js
 import { check, formatSarif, RULE_CATALOG } from "@cyberskill/dsaf";
 
-const result = check("src");                      // synchronous; same engine and defaults as `dsaf check src`
-for (const f of result.ciFindings) {
-  console.log(`${f.file}:${f.line ?? 0}  ${f.tier}  ${f.ruleId}  ${RULE_CATALOG[f.ruleId]?.shortDescription}`);
+const result = check("src"); // Synchronous; uses the same engine and defaults as `dsaf check src`
+for (const finding of result.ciFindings) {
+  console.log(
+    `${finding.file}:${finding.line ?? 0}  ${finding.tier}  ${finding.ruleId}  ${RULE_CATALOG[finding.ruleId]?.shortDescription}`
+  );
 }
 const sarif = formatSarif(result.ciFindings, { repoRoot: result.target });
-process.exitCode = result.ciVerdict.exitCode;     // 0 pass, 1 gate failed, 3 analysis could not finish
+process.exitCode = result.ciVerdict.exitCode; // 0 pass, 1 gate failed, 3 incomplete analysis
 ```
 
-## Surface
+## Public exports
 
-| Export | What it is |
+| Export | Description |
 |---|---|
-| `audit(target = ".", options?)` | Runs the audit on a directory and returns the `dsaf-audit/1` result (`passed`, `profile`, `ciVerdict`, `ciGate`, `files`, `unknownValues`, `ciFindings`, ...). Same engine as `dsaf audit`. |
-| `check(target = ".", options?)` | The same function as `audit`. On the command line `dsaf check` is `dsaf audit --compact`, which only changes how the result is printed. |
-| `formatSarif(findings, { repoRoot?, maxResults?, toolVersion? })` | SARIF 2.1.0 log object for a list of findings. |
-| `loadConfig(startDir, { configPath? })` | The effective `dsaf.config.json` for a directory, or `null`. Throws on an invalid config. |
-| `RULE_CATALOG` | Every rule by id: `tier`, `defaultLevel`, `shortDescription`, `help`, `helpUri`, plus the metadata fields. |
-| `RULE_METADATA` | Per rule: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`. |
+| `audit(target = ".", options?)` | Audits a directory and returns the `dsaf-audit/1` result (`passed`, `profile`, `ciVerdict`, `ciGate`, `files`, `unknownValues`, `ciFindings`, and related fields). Runs the same engine as `dsaf audit`. |
+| `check(target = ".", options?)` | Alias of `audit`. In the command-line tool, `dsaf check` maps to `dsaf audit --compact`, differing only in terminal formatting. |
+| `formatSarif(findings, { repoRoot?, maxResults?, toolVersion? })` | Generates a Static Analysis Results Interchange Format (SARIF 2.1.0) log object for a list of findings. |
+| `loadConfig(startDir, { configPath? })` | Resolves the effective `dsaf.config.json` policy for a directory, or returns `null` when absent. Throws an `Error` if configuration or lock validation fails. |
+| `RULE_CATALOG` | Lookup object keyed by rule identifier: `tier`, `defaultLevel`, `shortDescription`, `help`, `helpUri`, and rule metadata. |
+| `RULE_METADATA` | Metadata lookup keyed by rule identifier: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`. |
 
-Types ship with the package (`skill/scripts/index.d.ts`): `AuditOptions`, `AuditResult`, `Finding`, `Verdict`,
-`Coverage`, `Config`, `RuleCatalogEntry`, `RuleMetadata`.
+TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `AuditOptions`, `AuditResult`, `Finding`, `Verdict`, `Coverage`, `Config`, `RuleCatalogEntry`, and `RuleMetadata`.
 
-### Defaults of `audit` / `check`
+## Defaults and options of `audit` and `check`
 
-They match the CLI ([configuration](configuration.md), [exit codes](exit-codes.md)):
+Behavior matches the command-line tool ([Configuration & Policy](configuration.md), [Exit Codes & Coverage](exit-codes.md)):
 
-- `dsaf.config.json` and `.dsaf/waivers.json` are discovered from the target. Pass `config: null` or `waivers: null`
-  to run without them, or `configPath` to name a config file.
-- Gate profile: `options.profile`, else the config's profile, else the `DSAF_PROFILE` environment variable, else `wcag22-aa`.
-- `failOn` is `"floor"`.
-- Nothing is written to disk unless you pass an output option (`outDir`, `sarifPath`, `junitPath`,
-  `gitlabCodeQualityPath`, `metricsPath`, `wcagSummaryPath`, `htmlPath`).
-- Errors (target missing or not a directory, invalid config, bad option) are thrown as `Error`; the functions never
-  call `process.exit`.
-- `result.target` is an absolute path. Finding paths are relative to it.
-- `result.files` is the coverage (`discovered`, `analysed`, and `excluded` / `skipped` / `failed` lists with exact
-  `*Count` fields). `result.unknownValues` is `{ count, byRule }`: attribute values that only exist at runtime
-  (`aria-label={props.label}`) and were therefore not judged.
+- `dsaf.config.json` and `.dsaf/waivers.json` are discovered upward from `target`. Pass `config: null` or `waivers: null` to bypass discovery, or `configPath` to supply an explicit configuration file.
+- **Gate profile precedence:** `options.profile`, then `dsaf.config.json`, then `DSAF_PROFILE`, then `"wcag22-aa"`.
+- **Gate tier:** `failOn` defaults to `"floor"`.
+- **Side effects:** Zero files are written to disk unless an explicit output path option is passed (`outDir`, `sarifPath`, `junitPath`, `gitlabCodeQualityPath`, `metricsPath`, `wcagSummaryPath`, `htmlPath`).
+- **Error handling:** Missing targets, invalid configurations, and invalid options throw standard `Error` instances rather than calling `process.exit`.
+- **Coverage & unknown values:** `result.target` holds the resolved absolute path (finding paths are relative to it). `result.files` contains `discovered`, `analysed`, `excluded`, `skipped`, and `failed` lists with exact `*Count` totals. `result.unknownValues` (`{ count, byRule }`) counts dynamic runtime attribute expressions (`aria-label={props.label}`) that static analysis intentionally skips.
 
-Typed options (`AuditOptions`): `profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `configPath`, `config`, `waivers`,
-`scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`,
-`routes`, and the output paths above.
+### Typed `AuditOptions`
 
-The other `dsaf audit` flags are accepted in camelCase but are not typed, so they are outside the stability promise
-below: for example `jobs` (worker threads), `cacheDir` (per-file result cache, as `--cache-dir`),
-`failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `scopeNew`, `failOnNew`, `findingsNdjsonPath`. Runtime checks (`url`)
-start a browser and need Playwright installed by the caller.
+`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, and the output paths listed above.
 
-## Stability
+Additional `dsaf audit` command-line flags are accepted in camelCase (`jobs`, `cacheDir`, `failOnUnusedIgnores`, `findingBaselinePath`, `scopeNew`, `failOnNew`, `findingsNdjsonPath`) outside the typed stability contract. Passing `url` triggers Playwright browser checks and requires Playwright to be installed by the caller.
 
-This surface is stable: the six exports above, the option and result fields that
-`index.d.ts` names with a concrete type, and the `dsaf-audit/1` / `dsaf-ci-verdict/1` schema ids. A breaking change to
-any of them is listed under "Behaviour change" in the release notes.
+## Stability guarantee
 
-Not covered:
+The six exports above, concrete typed fields in `index.d.ts`, and the `dsaf-audit/1` and `dsaf-ci-verdict/1` schema identifiers form the supported public API surface. Any breaking change is documented explicitly under "Behaviour change" in [Release Notes](https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md).
 
-- Fields typed `unknown` or reached through an index signature in `index.d.ts`.
-- Which findings a release reports. New rules and scanner fixes arrive in minor versions; pin `ruleSet` in
-  `dsaf.config.json` to keep the gate steady across upgrades.
-- Everything else in the package. Deep imports such as `@cyberskill/dsaf/skill/scripts/ci-report.mjs` still resolve,
-  for existing integrations, but they are internal and can change in any release.
+Outside the stability promise:
+
+- Properties typed `unknown` or accessed through index signatures in `index.d.ts`.
+- Specific findings emitted across minor updates: new rules and scanner accuracy improvements ship in minor releases (pin `ruleSet` in `dsaf.config.json` to hold gates steady across upgrades).
+- Internal package modules: deep subpath imports (such as `@cyberskill/dsaf/skill/scripts/ci-report.mjs`) remain resolvable for existing scripts, though their internal exports may change across releases.

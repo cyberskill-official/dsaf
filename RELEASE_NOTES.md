@@ -18,6 +18,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ### Documentation
 
+- Comprehensive documentation overhaul positioning DSAF as the **Design System Audit Framework**, standardizing on American English, and eliminating unnecessary abbreviations across `README.md`, VitePress `docs/`, CLI help/manifests, Claude plugin docs, community templates, benchmarks, and `skill/` references.
+- Added six new VitePress guides (`concepts.md`, `design-system-auditing.md`, `browser-verification.md`, `ai-agents.md`, `cli-reference.md`, and `benchmarks.md`), refreshed `docs/public/assets/og-card.png`, and added VitePress subpage accessibility polish (`forced-colors` sidebar group borders and desktop WCAG 2.4.11 navbar/sidebar positioning).
+- Standardized HTML report guidance to `--html audit-output/report.html --out ./audit-output` across documentation, `dsaf help`, and `audit-pipeline.mjs`.
 - The skill references name Firefox next to Chromium and WebKit for `--browser` and list the 20 WAI-ARIA patterns that are checked, 14 of them with keyboard probes.
 - The website is built with VitePress from `docs/`. The reference pages (configuration, exit codes, CI recipes, network and privacy, Node API, JSON Schemas, rule reference, writing a rule, releasing) are now on the site with a sidebar and search, next to a new getting started page. The demo pages, the schema URLs and the images keep their addresses; their files moved to `docs/public/`.
 

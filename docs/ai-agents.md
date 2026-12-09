@@ -1,0 +1,121 @@
+# AI Coding Agents & Model Context Protocol
+
+DSAF is designed from the ground up to keep AI coding agents aligned with your design system, accessibility floor, and token architecture — without drowning agent context windows in noisy boilerplate.
+
+## 1. Install via the Claude Plugin Marketplace
+
+In Claude Code, install the bundled DSAF plugin directly from GitHub:
+
+```text
+/plugin install dsaf --marketplace cyberskill-official/dsaf
+# Or via the unified CyberSkill plugins marketplace:
+/plugin install dsaf --marketplace cyberskill-official/plugins
+```
+
+For **Claude.ai**, **Claude Desktop**, or **Claude Team** without command-line marketplace access:
+
+1. Download `dsaf-v*.plugin` (or `*-plugin.zip`) from [GitHub Releases](https://github.com/cyberskill-official/dsaf/releases).
+2. Import the archive under **Plugins -> Add plugins -> Upload a file**.
+
+When Node.js 20 or later is available locally, the plugin launches the bundled 16-tool Model Context Protocol server automatically via `${CLAUDE_PLUGIN_ROOT}`.
+
+## 2. Configure skills and Model Context Protocol across clients (`dsaf setup`)
+
+For **Claude Code**, **Cursor**, **Codex**, **Antigravity**, or generic `.agents` clients, run `dsaf setup` to install both the agent skill and the stdio Model Context Protocol (`dsaf mcp`) entry:
+
+```bash
+npx @cyberskill/dsaf setup --agent claude
+# Or configure all supported clients in user scope:
+npx @cyberskill/dsaf setup --agent all --scope user
+
+# Include edit-time hooks, Continuous Integration workflow, and weekly updates:
+npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
+```
+
+### Security model: user scope versus project scope
+
+- **User scope (`--scope user`, default):** When `@cyberskill/dsaf` is installed globally or as a dev dependency, `dsaf setup` writes `node <absolute path>/bin/dsaf.mjs mcp` into your home configuration (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/mcp.json`, `~/.gemini/antigravity/mcp_config.json`). This ensures an untrusted repository cannot override which code executes when an agent opens it. (If run directly through `npx` without a stable local install, it uses an isolated `--prefix ~/.dsaf/npx` entry and recommends installing globally or locally.)
+- **Project scope (`--scope project`):** Writes `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, or `.agent/mcp.json` pinned to the exact version (`npx -y @cyberskill/dsaf@2026.12.4 mcp`), which `dsaf update` upgrades explicitly.
+- Pass `--track-latest` to follow `@latest` instead of pinning versions, or `--dry-run` to preview exact file paths first. See [Network and Privacy](network-and-privacy.md) for all written paths.
+
+## 3. Sixteen-tool Model Context Protocol server (`dsaf mcp`)
+
+`dsaf mcp` runs over standard input and output (`stdio`) with lazy dynamic imports — startup takes under 40 milliseconds, and heavy audit modules load only when invoked. Every tool accepts `format: "json"` (default) or `format: "dense"` for lossless compressed output (cutting token payload size by at least 50%).
+
+| Tool | Purpose | Key required inputs |
+|---|---|---|
+| `dsaf_recon` | Read-only repository reconnaissance (audit mode, Surface Mode, stack, tokens) | `target` |
+| `dsaf_audit` | Unified static, triangulation, and scorecard audit pipeline | `target` (writes to disk only when `outDir` is passed) |
+| `dsaf_tokens` | W3C Design Tokens validation, contrast parity, hardcoded colors, and grid drift | `target` |
+| `dsaf_adoption` | Design system component adoption percentage, property overrides, deprecated properties, and story coverage | `target` |
+| `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness | `target` |
+| `dsaf_design_md_export` | Export `DESIGN.md` tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 `@theme` | `target` |
+| `dsaf_design_md_diff` | Semantically diff two `DESIGN.md` files for token and contrast regressions | `base`, `head` |
+| `dsaf_figma_diff` | Compare Defined tokens, Designed Figma variables, and Shipped runtime CSS | `tokens` + (`figma` or `runtime`) |
+| `dsaf_hook_check` | Fast Floor and Reflex static scanner (focus outlines, unnamed controls, ARIA mismatches) | `target` |
+| `dsaf_fix_preview` | Read-only dry-run preview of deterministic Floor remediations | `target` |
+| `dsaf_personas` | Signal-driven Multi-Axis Persona Matrix generator merged with `.dsaf/personas.custom.json` | `target` |
+| `dsaf_ds_manifest` | Non-scoring machine-readable design system contract (`dsaf-ds-manifest/1`) | `target` |
+| `dsaf_rules_for` | Route only the rules, token prefixes, and `DESIGN.md` constraints matching touched paths | `target` (`paths` or `diffBase`) |
+| `dsaf_classify_diff` | Classify a Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` | `target` or `diffText` |
+| `dsaf_inspect` | Inspect a live DOM element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA) | `target`, `cdp`, or `sample` |
+| `dsaf_doctor` | 10-point diagnostic for guardrails, tokens, hooks, receipts, and runtime prerequisites | `target` |
+
+To register only the Model Context Protocol entry without copying skill files:
+
+```bash
+npx @cyberskill/dsaf mcp install --agent cursor --scope project
+```
+
+## 4. Edit-time agent hooks (`dsaf hook`)
+
+Keep agents from introducing regressions during live code edits by wiring `dsaf hook stdin` into Claude Code, Cursor, or Codex hooks:
+
+```bash
+# Install project hook configurations (defaults to pinned version)
+npx @cyberskill/dsaf hook install --agent claude
+
+# Or install using local node_modules with zero network access:
+npx @cyberskill/dsaf hook install --agent claude --local
+
+# Check changed files directly in a terminal or pre-commit hook:
+npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
+```
+
+- **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
+- **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
+
+## 5. Agent-native contracts and lossless dense output
+
+Instead of feeding an entire rule book into every prompt, give coding agents exactly the context they need:
+
+```bash
+# Discover all CLI commands and all 16 MCP tool schemas from one source
+npx @cyberskill/dsaf manifest --json
+
+# Print your repository's design system contract (tokens, components, DESIGN.md, guardrails)
+npx @cyberskill/dsaf ds-manifest . --format dense
+
+# Fetch only the rules and token constraints that apply to edited files
+npx @cyberskill/dsaf rules --for src/styles.css,src/Button.tsx --format dense
+npx @cyberskill/dsaf rules --diff origin/main --format dense
+
+# Classify pull request visual impact to decide whether browser checks are needed
+npx @cyberskill/dsaf classify-diff --base origin/main --json
+```
+
+## 6. Compile standalone design system plugins (`dsaf guardrails --plugin`)
+
+For organizations shipping an internal design system to dozens of product teams, compile your repository's tokens and `DESIGN.md` into an installable agent plugin:
+
+```bash
+npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
+```
+
+The generated bundle contains:
+- `plugin.json` manifest
+- `skills/<name>-design/SKILL.md` agent skill instructions
+- Contrast-verified `DESIGN.md` and `tokens.css`
+- Standalone zero-dependency `scripts/check-design-discipline.mjs` guardrail check
+
+You can also generate standalone `llms.txt` and `llms-full.txt` agent indexes via `dsaf guardrails . --llms-txt --llms-full`.

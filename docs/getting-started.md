@@ -1,65 +1,92 @@
-# Getting started
+# Getting Started
 
-DSAF is a command-line tool that audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast failures, layout clipping and design token drift. You can run it in a terminal, inside an AI coding agent (as a skill and an MCP server), or on GitHub pull requests.
+**DSAF (Design System Audit Framework)** audits web front ends across every layer of UI engineering: W3C Design Tokens, component adoption and overrides, `DESIGN.md` intent specifications, live accessibility, dark-mode contrast, layout resilience, and visual craft. Run it from your terminal, inside an AI coding agent over Model Context Protocol (MCP), or on pull requests in Continuous Integration.
 
-## Install
+## Prerequisites and installation
 
-It has no npm dependencies and needs Node 20 or later. Run it with `npx`:
+DSAF requires **Node.js 20 or later** and ships with **zero npm runtime dependencies**. Run it immediately without installing packages globally:
 
 ```bash
 npx @cyberskill/dsaf check .
 ```
 
-The static checks run on source files with Node alone. The browser checks (`dsaf runtime`, `--url`) use Playwright when your project has it installed. This version has 141 rules ([rule reference](rules-reference.md)) and 31 commands (`dsaf help`).
+Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.4` includes **141 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
 
-## Check a project
+## 1. Run a quick repository check
 
 ```bash
 npx @cyberskill/dsaf check .
-# Or pass a path directly:
+# Or pass a target directory directly:
 npx @cyberskill/dsaf ./apps/web
 ```
 
-To write an offline HTML report with Findings, Persona Matrix, and Tokens & Telemetry tabs:
+DSAF automatically detects whether your repository is a standalone design system (**Design System Mode**), an application consuming a design system (**Conformance Mode**), or an application without a formal system (**Product Mode**) and selects relevant checks automatically.
+
+## 2. Generate an offline HTML audit report
+
+Write an interactive HTML dossier containing Findings, Persona Matrix impact, and Tokens & Telemetry tabs alongside machine-readable outputs:
 
 ```bash
 npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output
 ```
 
-`--out <dir>` writes `audit-summary.json`, `audit-summary.md`, `recon.json` and `tokens.json`, plus `runtime.json`, `figma-diff.json` / `.md` and `audit-diff.md` when those phases ran. Keep the HTML report inside that directory: `audit-output/` is excluded from later runs, while an `.html` file left elsewhere in the project is scanned like any other page.
+`--out <dir>` writes `audit-summary.json`, `audit-summary.md`, `recon.json`, and `tokens.json`, plus `runtime.json`, `figma-diff.json` / `.md`, and `audit-diff.md` when those phases execute.
 
-## Read the result
+::: tip Keep HTML reports inside `audit-output/`
+`audit-output/` is excluded automatically from later scans. Writing an HTML report file outside that directory causes subsequent `dsaf check` or `dsaf audit` runs to scan the report itself as an application page.
+:::
 
-The summary prints the verdict (`PASS` or `FAIL`), the number of Floor (blocking) and Reflex (warning) findings, a `Files:` line with how many files were analysed, and the top findings. Add `--json` for the full result.
+## 3. Read the verdict and exit codes
 
-| Exit | Meaning |
+The terminal summary prints the gate verdict (`PASS` or `FAIL`), active blocking (`Floor`) and warning (`Reflex`) finding counts, a `Files:` coverage summary showing how many files were analyzed, and the top findings. Pass `--json` for full structured output or `--format dense` for compact agent-ready text.
+
+| Exit code | Meaning |
 |---|---|
-| `0` | Gate passed. Read the `Files:` line (or `files` in `--json`): `no_files` and `partial` are reported, not failed, unless you pass `--fail-on-unanalysed`. |
-| `1` | Gate failed: a Floor finding, a runtime / regression / `--fail-on-new` failure, or unanalysed files under `--fail-on-unanalysed`. |
-| `2` | Usage, configuration or input error (unknown flag, missing target, unreadable input, unwritable output, invalid token file). |
-| `3` | The tool could not finish: an in-scope file could not be analysed, an internal error, or a worker that died. Never treat this as a pass. Set `DSAF_DEBUG=1` for a stack trace. |
+| `0` | Gate passed. Inspect `Files:` (or `files` in `--json`): `no_files` and `partial` statuses pass unless `--fail-on-unanalysed` is set. |
+| `1` | Gate failed: an active `Floor` finding, runtime failure, regression, `--fail-on-new` match, or unanalyzed files under `--fail-on-unanalysed`. |
+| `2` | Usage, configuration, or input error (unknown flag, missing target, invalid configuration, unreadable input, unwritable output, invalid token JSON). |
+| `3` | Incomplete execution: an in-scope file failed analysis, crashed, exceeded nesting limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 
-[Exit codes](exit-codes.md) has every case, and the [rule reference](rules-reference.md) describes each rule with its fix.
+See [Exit Codes & Coverage](exit-codes.md) for every status rule and [Rule Reference](rules-reference.md) for rule-level fixes.
 
-## Use it from an AI coding agent
+## 4. Connect to AI coding agents
+
+### Claude Plugin Marketplace
+
+Install directly inside Claude Code:
+
+```text
+/plugin install dsaf --marketplace cyberskill-official/dsaf
+# Or via the unified CyberSkill plugins marketplace:
+/plugin install dsaf --marketplace cyberskill-official/plugins
+```
+
+For Claude.ai, Claude Desktop, or Claude Team without command-line access, download `dsaf-v*.plugin` (or `*-plugin.zip`) from [GitHub Releases](https://github.com/cyberskill-official/dsaf/releases) and upload it under **Plugins -> Add plugins -> Upload a file**.
+
+### Configure skills and Model Context Protocol (`dsaf setup`)
 
 ```bash
 npx @cyberskill/dsaf setup --agent claude
-# Or configure all supported clients at once:
+# Or configure Claude, Cursor, Codex, Antigravity, and .agents clients together:
 npx @cyberskill/dsaf setup --agent all --scope user
 ```
 
-`dsaf setup` installs the `dsaf` skill into Claude, Cursor, Codex, Antigravity, or generic `.agents` clients. It also adds the MCP server (`dsaf mcp`, 16 tools, stdio) to the MCP config of Claude, Cursor, Codex and Antigravity. The MCP tools do not write to project files unless `dsaf_audit` receives `outDir`. See [network and privacy](network-and-privacy.md).
+`dsaf setup` installs the `dsaf` skill and registers the 16-tool stdio Model Context Protocol server (`dsaf mcp`). Model Context Protocol tools do not write files into your project unless `dsaf_audit` receives an explicit `outDir`. See [AI Coding Agents & MCP](ai-agents.md) and [Network and Privacy](network-and-privacy.md).
 
-## Fix findings
+## 5. Apply safe automated fixes
 
 ```bash
-# Preview or apply safe Floor CSS/a11y fixes
+# Preview deterministic Floor accessibility and stylesheet repairs
 npx @cyberskill/dsaf fix src --dry-run
+
+# Apply repairs with automatic file backups
 npx @cyberskill/dsaf fix src --apply --backup
 ```
 
 ## Next steps
 
-- [Configuration](configuration.md): `dsaf.config.json` keys, `extends`, `locked`, precedence with flags and environment
-- [CI recipes](ci-recipes.md): GitHub Actions, GitLab CI, Azure DevOps, Jenkins
+- [Core Concepts & Architecture](concepts.md): Audit modes, three-tier enforcement, scorecards, and Dual-Track previews
+- [Design System & Token Auditing](design-system-auditing.md): W3C Design Tokens, `DESIGN.md`, Figma triangulation, and component adoption
+- [Browser Verification & Visual Craft](browser-verification.md): Playwright verification, WCAG 2.2 probes, and visual craft checks
+- [Configuration & Policy](configuration.md): `dsaf.config.json`, `extends`, `locked`, precedence, and `.dsaf/waivers.json`
+- [Continuous Integration Recipes](ci-recipes.md): GitHub Actions, GitLab CI, Azure DevOps, and Jenkins pipelines

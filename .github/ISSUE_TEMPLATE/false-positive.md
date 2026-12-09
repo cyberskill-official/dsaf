@@ -1,16 +1,16 @@
 ---
 name: False positive or missed finding
-about: DSAF reported correct code, or did not report a real problem
+about: Report valid code flagged incorrectly or a real defect missed by DSAF
 labels: accuracy
 ---
 
-**Rule id** (for example `dsaf/a11y-label`):
+**Rule identifier** (for example `dsaf/a11y-label`):
 
-**DSAF version and command** (`dsaf version`, full command line, `--profile` if set):
+**DSAF version and command** (`dsaf version`, full command line, and active `--profile` if set):
 
-**Smallest input that reproduces it:**
+**Minimal reproduction input:**
 
 ```html
 ```
 
-**Why the result is wrong** (WCAG technique, ACT example, or design-system rule):
+**Rationale** (cite the relevant Web Content Accessibility Guidelines technique, W3C Accessibility Conformance Testing example, or design system rule):

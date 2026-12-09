@@ -39,11 +39,11 @@ export const CLI_COMMANDS = {
   },
   setup: {
     script: "skill/scripts/setup.mjs",
-    desc: "Install the agent skill and the MCP config; optional hook, CI workflow and auto-update",
+    desc: "Install the agent skill and Model Context Protocol configuration; optional hooks, Continuous Integration workflow, and auto-update",
   },
   update: {
     script: "skill/scripts/update.mjs",
-    desc: "Check for or apply updates to the CLI, skill, guardrails and workflows",
+    desc: "Check for or apply updates to the command-line tool, skill, guardrails, and workflows",
   },
   upgrade: {
     script: "skill/scripts/update.mjs",
@@ -51,23 +51,23 @@ export const CLI_COMMANDS = {
   },
   audit: {
     script: "skill/scripts/audit-pipeline.mjs",
-    desc: "Full read-only audit (JSON, Markdown, --html, SARIF, dense)",
+    desc: "Run the full read-only audit pipeline (JSON, Markdown, HTML report, SARIF, dense)",
   },
   fix: {
     script: "skill/scripts/fix-floor.mjs",
-    desc: "Preview safe Floor fixes, or apply them (--apply --backup)",
+    desc: "Preview safe blocking fixes, or apply them (--apply --backup)",
   },
   personas: {
     script: "skill/scripts/generate-personas.mjs",
-    desc: "Generate user personas from signals in the project (.dsaf/personas.json)",
+    desc: "Generate user personas from repository signals (.dsaf/personas.json)",
   },
   adoption: {
     script: "skill/scripts/audit-adoption.mjs",
-    desc: "Measure component adoption, prop overrides and Mode S story coverage",
+    desc: "Measure design system component adoption, property overrides, and Design System Mode story coverage",
   },
   "classify-diff": {
     script: "skill/scripts/classify-visual-diff.mjs",
-    desc: "Classify a git diff as logic-only, appearance-only or interaction-affecting",
+    desc: "Classify a Git diff as logic-only, appearance-only, or interaction-affecting",
   },
   baseline: {
     script: "skill/scripts/audit-diff.mjs",
@@ -75,32 +75,32 @@ export const CLI_COMMANDS = {
   },
   manifest: {
     script: "skill/scripts/command-manifest.mjs",
-    desc: "Print the CLI and MCP command manifest (`--json`)",
+    desc: "Print the command-line interface and Model Context Protocol manifest (`--json`)",
   },
   "ds-manifest": {
     script: "skill/scripts/ds-manifest.mjs",
-    desc: "Print the machine-readable design-system contract (`dsaf-ds-manifest/1`)",
+    desc: "Print the machine-readable design system contract (`dsaf-ds-manifest/1`)",
   },
   rules: {
     script: "skill/scripts/ds-manifest.mjs",
     defaultArgs: ["--mode", "rules"],
-    desc: "List the rules, tokens and DESIGN.md constraints that apply to changed paths (`--for` / `--diff`)",
+    desc: "List the rules, tokens, and DESIGN.md constraints that apply to changed paths (`--for` / `--diff`)",
   },
   mcp: {
     script: "skill/scripts/mcp-server.mjs",
-    desc: "Run the stdio MCP server (16 tools); `dsaf mcp install` writes the client config",
+    desc: "Run the stdio Model Context Protocol server (16 tools); `dsaf mcp install` writes the client configuration",
   },
   recon: {
     script: "skill/scripts/recon.mjs",
-    desc: "Detect the project mode (S, C or P) and the Surface Mode, read-only",
+    desc: "Detect the project audit mode (Design System, Conformance, or Product) and Surface Mode, read-only",
   },
   tokens: {
     script: "skill/scripts/audit-tokens.mjs",
-    desc: "Validate W3C DTCG tokens, light/dark parity and CSS/Tailwind drift",
+    desc: "Validate W3C Design Tokens (DTCG), light/dark contrast parity, and stylesheet or Tailwind drift",
   },
   "design-md": {
     script: "skill/scripts/audit-design-md.mjs",
-    desc: "Validate DESIGN.md front-matter tokens, WCAG/APCA contrast and completeness",
+    desc: "Validate DESIGN.md frontmatter tokens, accessibility contrast, and specification completeness",
   },
   "craft-slop": {
     script: "skill/scripts/audit-craft-slop.mjs",
@@ -108,56 +108,56 @@ export const CLI_COMMANDS = {
   },
   "figma-diff": {
     script: "skill/scripts/audit-figma-diff.mjs",
-    desc: "Compare Figma variables, DTCG tokens and DESIGN.md with the CSS a page ships",
+    desc: "Compare Figma variables, W3C Design Tokens, and DESIGN.md against shipped stylesheets",
   },
   runtime: {
     script: "skill/scripts/audit-runtime.mjs",
-    desc: "Browser checks with Playwright: WCAG/APCA contrast, keyboard map, Storybook, screenshots, interaction",
+    desc: "Run live browser verification with Playwright: WCAG and APCA contrast, keyboard contracts, Storybook, screenshots, and interaction states",
   },
   inspect: {
     script: "skill/scripts/audit-runtime.mjs",
     defaultArgs: ["--inspect"],
-    desc: "Inspect a live element: box model, WCAG and APCA contrast, CSS variables, ARIA state",
+    desc: "Inspect a live element: box model, WCAG and APCA contrast, CSS custom properties, and ARIA state",
   },
   scorecard: {
     script: "skill/scripts/compute-scorecard.mjs",
-    desc: "Compute the weighted scorecard and the blockers",
+    desc: "Compute the deterministic weighted scorecard and hard blockers",
   },
   diff: {
     script: "skill/scripts/audit-diff.mjs",
-    desc: "Compare two audit results and fail on a regression; overrides are logged",
+    desc: "Compare two audit scorecards and fail on regressions; overrides are logged",
   },
   guardrails: {
     script: "skill/scripts/generate-guardrails.mjs",
-    desc: "Generate the CI check, the agent design guardrails and an installable `--plugin` bundle",
+    desc: "Generate Continuous Integration checks, agent design guardrails, and an installable `--plugin` bundle",
   },
   "install-skill": {
     script: "skill/scripts/install-skill.mjs",
-    desc: "Install the skill into Claude, Cursor, Codex, Antigravity or .agents",
+    desc: "Install the agent skill into Claude, Cursor, Codex, Antigravity, or generic .agents clients",
   },
   hook: {
     script: "skill/scripts/dsaf-hook.mjs",
-    desc: "Check files at edit time for Floor and Reflex findings; `hook install` installs the hook",
+    desc: "Check files at edit time for Floor and Reflex findings; `hook install` writes the client hook",
   },
   config: {
     script: "skill/scripts/config.mjs",
-    desc: "Print the resolved dsaf.config.json (after extends) with its source path and hash",
+    desc: "Print the resolved dsaf.config.json (after inheritance) with its source path and hash",
   },
   waivers: {
     script: "skill/scripts/waivers.mjs",
-    desc: "List .dsaf/waivers.json entries with their state (`list [--expiring] [--days <n>] [--json]`)",
+    desc: "List .dsaf/waivers.json entries with their expiration state (`list [--expiring] [--days <n>] [--json]`)",
   },
   doctor: {
     script: "skill/scripts/doctor.mjs",
-    desc: "Diagnose guardrail, token, hook and waiver drift and the runtime setup",
+    desc: "Diagnose guardrail, token, hook, receipt, and waiver drift alongside runtime prerequisites",
   },
   integrity: {
     script: "skill/scripts/check-integrity.mjs",
-    desc: "Run the skill integrity check and self-tests",
+    desc: "Run the skill integrity check and script self-tests",
   },
   verify: {
     script: "scripts/verify-repo.mjs",
-    desc: "Run the repository isolation, schema and version parity gate",
+    desc: "Run the repository isolation, JSON Schema, and version parity gate",
   },
 };
 
@@ -211,7 +211,7 @@ const FORMAT_SCHEMA_PROP = {
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: "dsaf_recon",
-    description: "Read-only repository recon: detect DSAF mode (S/C/P), Surface Mode (Persuade/Operate/Read/Experience), frameworks, and token files.",
+    description: "Read-only repository reconnaissance: detect audit mode (Design System Mode S, Conformance Mode C, or Product Mode P), Surface Mode (Persuade, Operate, Read, Experience), frameworks, and token files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -223,7 +223,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_tokens",
-    description: "Measure W3C DTCG tokens, CSS custom property parity, hardcoded colors, SVG/swatch separation, !important overrides, and spacing grid.",
+    description: "Measure W3C Design Tokens (DTCG), CSS custom property parity, hardcoded colors, SVG/swatch separation, !important overrides, and spacing grid compliance.",
     inputSchema: {
       type: "object",
       properties: {
@@ -238,13 +238,13 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_doctor",
-    description: "Run setup health diagnostics for hooks, guardrails, tokens, CLI freshness, and DSAF prerequisites.",
+    description: "Run setup health diagnostics for hooks, guardrails, tokens, receipts, command-line freshness, and DSAF prerequisites.",
     inputSchema: {
       type: "object",
       properties: {
         target: { type: "string", description: "Target workspace directory." },
         scope: { type: "string", description: "Optional subdirectory scope." },
-        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         offline: { type: "boolean", description: "Skip remote npm registry check (default: false)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
@@ -253,13 +253,13 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_hook_check",
-    description: "Run Floor/Reflex discipline scanner (removed focus outlines across all selector branches, unnamed controls, aria mismatches).",
+    description: "Run Floor and Reflex discipline scanner (removed focus outlines across selector branches, unnamed controls, ARIA mismatches, and drift).",
     inputSchema: {
       type: "object",
       properties: {
         target: { type: "string", description: "Target directory or file path." },
         tier: { type: "string", enum: ["floor", "reflex", "all"], description: "Severity gate tier ('floor', 'reflex', or 'all')." },
-        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
@@ -268,7 +268,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_figma_diff",
-    description: "Compare Defined tokens against Shipped runtime vars (2-vertex) or Designed Figma vars + Shipped (3-vertex).",
+    description: "Compare Defined design tokens against Shipped runtime variables (2-vertex) or Designed Figma variables plus Shipped runtime (3-vertex).",
     inputSchema: {
       type: "object",
       properties: {
@@ -285,7 +285,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_audit",
-    description: "Execute the unified DSAF static + triangulation + scorecard audit pipeline and return JSON findings.",
+    description: "Execute the unified DSAF static, triangulation, and scorecard audit pipeline and return JSON findings.",
     inputSchema: {
       type: "object",
       properties: {
@@ -293,7 +293,7 @@ export const MCP_TOOL_DEFINITIONS = [
         scope: { type: "string", description: "Optional scope subpath." },
         figmaPath: { type: "string", description: "Optional Figma variables JSON path." },
         outDir: { type: "string", description: "Optional output directory." },
-        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -306,10 +306,10 @@ export const MCP_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         target: { type: "string", description: "Target directory or file path." },
-        rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule ID filter." },
+        rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule identifier filter." },
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
-        dsCss: { type: "array", items: { type: "string" }, description: "Optional external DS stylesheet paths." },
+        dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -317,7 +317,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_personas",
-    description: "Uncapped signal-driven Multi-Axis Persona Matrix generator seeded from repository topology, surface mode, and optional .dsaf/personas.custom.json.",
+    description: "Uncapped signal-driven Multi-Axis Persona Matrix generator seeded from repository topology, Surface Mode, and optional .dsaf/personas.custom.json.",
     inputSchema: {
       type: "object",
       properties: {
@@ -332,7 +332,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_design_md",
-    description: "Audit DESIGN.md YAML frontmatter tokens, alias resolution, WCAG 2.2 / APCA contrast pairs, and 7-section spec completeness.",
+    description: "Audit DESIGN.md YAML frontmatter tokens, alias resolution, WCAG 2.2 / APCA contrast pairs, and 7-section specification completeness.",
     inputSchema: {
       type: "object",
       properties: {
@@ -345,7 +345,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_adoption",
-    description: "Scan React/JSX/Vue/Svelte files for DS component adoption %, prop overrides, deprecated props, and Mode S Storybook coverage.",
+    description: "Scan React/JSX/Vue/Svelte files for design system component adoption percentage, property overrides, deprecated properties, and Mode S Storybook coverage.",
     inputSchema: {
       type: "object",
       properties: {
@@ -359,7 +359,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_ds_manifest",
-    description: "Build Tier 0 Read-Only machine design-system contract (topology, tokens, DESIGN.md summary, components, guardrails, active rules).",
+    description: "Build Tier 0 Read-Only machine-readable design system contract (topology, tokens, DESIGN.md summary, components, guardrails, active rules).",
     inputSchema: {
       type: "object",
       properties: {
@@ -377,7 +377,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         target: { type: "string", description: "Target workspace directory." },
         paths: { type: "array", items: { type: "string" }, description: "Target file paths to inspect." },
-        diffBase: { type: "string", description: "Optional git base ref (e.g. 'HEAD~1') to discover changed paths." },
+        diffBase: { type: "string", description: "Optional Git base reference (for example 'HEAD~1') to discover changed paths." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -385,12 +385,12 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_classify_diff",
-    description: "Classify unified git diff into logic-only, appearance-only, or interaction-affecting impact bucket to scope verification.",
+    description: "Classify unified Git diff into logic-only, appearance-only, or interaction-affecting impact bucket to scope verification.",
     inputSchema: {
       type: "object",
       properties: {
-        target: { type: "string", description: "Target git repository directory (used when diffText is omitted)." },
-        diffBase: { type: "string", description: "Optional git base ref (default: 'HEAD')." },
+        target: { type: "string", description: "Target Git repository directory (used when diffText is omitted)." },
+        diffBase: { type: "string", description: "Optional Git base reference (default: 'HEAD')." },
         diffText: { type: "string", description: "Optional raw unified diff text to classify directly." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
@@ -399,7 +399,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_design_md_export",
-    description: "Compile DESIGN.md tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 @theme.",
+    description: "Compile DESIGN.md tokens into W3C Design Tokens (DTCG) JSON, CSS custom properties, or Tailwind v4 @theme.",
     inputSchema: {
       type: "object",
       properties: {
@@ -431,14 +431,14 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_inspect",
-    description: "Live-inspect a DOM element (box model, typography, WCAG+APCA contrast, matched CSS custom properties, ARIA & focusability) from a sample snapshot or live target/CDP.",
+    description: "Live-inspect a DOM element (box model, typography, WCAG+APCA contrast, matched CSS custom properties, ARIA & focusability) from a sample snapshot or live target/Chrome DevTools Protocol endpoint.",
     inputSchema: {
       type: "object",
       properties: {
         target: { type: "string", description: "HTML file path or URL to inspect." },
         selector: { type: "string", description: "CSS selector to inspect (pierces open Shadow DOM)." },
-        cdp: { type: "string", description: "Optional CDP port or WebSocket/HTTP endpoint." },
-        patch: { type: "string", description: "Optional non-destructive CSS declarations preview (e.g. 'color: #0f172a; background-color: #ffffff')." },
+        cdp: { type: "string", description: "Optional Chrome DevTools Protocol port or WebSocket/HTTP endpoint." },
+        patch: { type: "string", description: "Optional non-destructive CSS declarations preview (for example 'color: #0f172a; background-color: #ffffff')." },
         patchSample: { type: "object", description: "Optional post-patch element sample object for offline patch-delta inspection." },
         sample: { type: "object", description: "Optional pre-captured element sample object (pure offline inspection)." },
         format: { ...FORMAT_SCHEMA_PROP },
@@ -450,13 +450,13 @@ export const MCP_TOOL_DEFINITIONS = [
 
 export function renderCliHelp(version = MANIFEST_VERSION) {
   const lines = [
-    `DSAF v${version} — Design System & Product UX/UI Audit CLI`,
+    `DSAF v${version} — Design System Audit Framework`,
     "",
     "Quick Start:",
-    "  npx @cyberskill/dsaf check .                   Check a repository",
-    "  npx @cyberskill/dsaf setup --agent claude      Install the agent skill and the MCP config",
-    "  npx @cyberskill/dsaf fix . --dry-run           Preview safe accessibility and CSS fixes",
-    "  npx @cyberskill/dsaf audit . --html report.html  Write an HTML report",
+    "  npx @cyberskill/dsaf check .                                        Audit a repository",
+    "  npx @cyberskill/dsaf setup --agent claude                           Install the agent skill and Model Context Protocol configuration",
+    "  npx @cyberskill/dsaf fix . --dry-run                                Preview safe accessibility and stylesheet fixes",
+    "  npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output  Write an offline HTML report",
     "",
     "Usage: dsaf <command|path> [args...] [--help|-h]",
     "",
@@ -465,7 +465,7 @@ export function renderCliHelp(version = MANIFEST_VERSION) {
   for (const [name, info] of Object.entries(CLI_COMMANDS)) {
     lines.push(`  ${name.padEnd(14)} ${info.desc}`);
   }
-  lines.push("  version        Print installed DSAF CLI version");
+  lines.push("  version        Print the installed DSAF version");
   lines.push("  help           Show this help message");
   return lines.join("\n");
 }

@@ -1,15 +1,12 @@
-# Writing a rule
+# Writing a Rule
 
-A rule is one file in `skill/scripts/rules/` that exports `defineRule({ meta, create })`. Rules that do not
-have a file yet are branches inside `skill/scripts/dsaf-hook.mjs`; each one moves to this shape when it is
-next changed. `skill/scripts/rules/a11y-no-distracting-elements.mjs` is the worked example.
+Modular static markup rules live individually in `skill/scripts/rules/` and export `defineRule({ meta, create })`. Legacy stylesheet and token rules inside `skill/scripts/dsaf-hook.mjs` migrate into standalone rule modules incrementally whenever modified. Use `skill/scripts/rules/a11y-no-distracting-elements.mjs` as a working reference.
 
-A new gate rule ships as `maturity: "experimental"` (reported, never blocks outside `--profile strict`) for one
-release first. See CONTRIBUTING.md.
+Every new gating rule enters with `maturity: "experimental"` (reported without failing builds outside `--profile strict`) for at least one release cycle; see [CONTRIBUTING.md](https://github.com/cyberskill-official/dsaf/blob/main/CONTRIBUTING.md).
 
-## 1. The rule file
+## 1. Create the rule module
 
-`skill/scripts/rules/<id-without-dsaf-prefix>.mjs`:
+Create `skill/scripts/rules/<id-without-dsaf-prefix>.mjs`:
 
 ```js
 import { defineRule } from "../rule-api.mjs";
@@ -25,8 +22,8 @@ export default defineRule({
     standards: [{ spec: "WCAG 2.2", sc: "2.2.2", level: "A" }],
     rationale: "Marquee and blink content moves or flashes with no way to stop it, ...",
     fixable: false,
-    maturity: "stable",            // experimental for a new rule
-    since: "2026.12.1",             // the release that introduces the rule
+    maturity: "stable",            // Use "experimental" for newly introduced rules
+    since: "2026.12.1",            // Release introducing the rule
   },
   create(context) {
     return {
@@ -40,70 +37,53 @@ export default defineRule({
 });
 ```
 
-`create(context)` runs once per scanned file and returns handlers. There is one handler:
+`create(context)` runs once per scanned file and returns element visitor handlers:
 
-| Handler | Called | Argument |
+| Handler | When invoked | Node fields |
 |---|---|---|
-| `element(node)` | once per markup element in HTML, JSX/TSX and Vue/Svelte templates, in document order; elements inside raw `<script>` are skipped | `node.tag` (lower-case for native elements), `node.byBase` (a `Map` from attribute name to the parsed attribute), `node.start` (offset of the tag), `node.isNative`, `node.hasSpread` (JSX spread present, so attributes may be incomplete), `node.notRendered` |
+| `element(node)` | Once per markup element across HTML, JSX/TSX, Vue, and Svelte templates in document order (raw `<script>` contents skipped). | `node.tag` (lowercase for native HTML tags), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative`, `node.hasSpread` (whether JSX spread props exist), `node.notRendered`. |
 
-`context.filePath` is the path the finding will carry. `context.report({ node, message })` adds a finding at the
-element's line; pass `offset` instead of `node` to point somewhere else. The finding's rule id, tier and severity come
-from `meta`, so a rule cannot report under another id.
+`context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error; dedicated CSS declaration and token visitors are not yet exposed via `defineRule` and live inside the token and hook scanners.
 
-Returning a handler name that does not exist is an error. CSS declarations, class lists and tokens have no handler
-yet; a rule that needs them is still written inside the scanner.
+Register the new file in:
+- `skill/scripts/rules/index.mjs` (import and array entry)
+- `REQUIRED_FILES` in `skill/scripts/check-integrity.mjs`
 
-Then add the rule to `skill/scripts/rules/index.mjs` (one import, one array entry) and to `REQUIRED_FILES` in
-`skill/scripts/check-integrity.mjs`.
+## 2. Register rule metadata
 
-## 2. Metadata
+The Rule Reference, SARIF 2.1.0 generator, and gate profiles synchronize from single-source catalogs:
 
-The rule reference, SARIF output and gate profiles read the catalogue, so the same values are registered there too:
+- **`RULE_CATALOG`** in `skill/scripts/ci-report.mjs`: `id`, `tier`, `defaultLevel`, `shortDescription`, `help`.
+- **`RULE_METADATA`** in `skill/scripts/rule-metadata.mjs`: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`.
+- **`RULE_DOMAIN_META`** in `skill/scripts/ds-manifest.mjs`: applicable file domains and context flags (enforced by self-test).
+- **`mapFindingToPersonas`** in `skill/scripts/audit-pipeline.mjs`: persona mapping (`a11y-`, `runtime-`, `tailwind-`, and related prefixes); add explicit mapping if no prefix matches.
 
-- `RULE_CATALOG` in `skill/scripts/ci-report.mjs`: `id`, `tier`, `defaultLevel`, `shortDescription`, `help`.
-- `RULE_METADATA` in `skill/scripts/rule-metadata.mjs`: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`.
-- `RULE_DOMAIN_META` in `skill/scripts/ds-manifest.mjs`: the rule's file domains. Its self-test fails on a catalogue
-  rule without an entry and on an entry without a catalogue rule.
-- `mapFindingToPersonas` in `skill/scripts/audit-pipeline.mjs`: which personas a finding of the rule affects. The map
-  matches rule ids by pattern (`a11y-`, `runtime-`, `tailwind-`, ...); add the new id to the right group when no pattern
-  covers it, otherwise its findings carry no persona.
+`node skill/scripts/rule-api.mjs --self-test` verifies exact parity between each rule module's `meta` and the centralized catalogs. Adding a rule also increments explicit rule count assertions in `skill/scripts/ci-report.mjs` and documentation counts; `npm test` identifies every affected check.
 
-`node skill/scripts/rule-api.mjs --self-test` fails when a rule file's `meta` differs from the catalogue. A new rule id
-also changes the literal rule counts that self-tests assert (`Object.keys(RULE_CATALOG).length` in
-`skill/scripts/ci-report.mjs`, and the counts printed in the README and the rule reference); `npm test` names each one.
+## 3. Add test fixtures
 
-## 3. Fixtures
+Create `tests/rules/<id-without-dsaf-prefix>/valid/` and `invalid/` with **at least three cases each**. Valid fixtures must emit zero findings of the rule; invalid fixtures must emit at least one (or exactly `N` when line 1 contains `expect: N`). Use descriptive bare filenames (such as `marquee.jsx` and `component-name.jsx`).
 
-`tests/rules/<id-without-dsaf-prefix>/valid/` and `invalid/`, at least three files each. A valid file must produce no
-finding of the rule; an invalid file at least one, or exactly N when its first line says `expect: N`. Use bare file
-names that say what the case is (`marquee.jsx`, `component-name.jsx`).
-
-A rule that is not emitted by `dsaf hook check` names its scanner in a one-word `_scanner` file in the rule's fixture
-directory (`tokens`, `design-md`, `craft`, `pipeline`, ...; the list is at the top of `tests/rules/run.mjs`).
-
-A rule that needs a browser has no fixture directory. List it in `tests/rules/NOT_STATIC.json` with a one-line reason
-instead, and assert it in the browser self-test of `skill/scripts/audit-runtime.mjs`.
-
-Every catalogue rule must be in exactly one of the two places; the fixture run fails otherwise. When the new rule has
-its three valid and three invalid files, raise `MIN_COMPLETE_RULES` in `tests/rules/run.mjs` by one.
+- Rules emitted by scanners outside `dsaf hook check` declare their scanner (`tokens`, `design-md`, `craft`, `pipeline`, and so on — see `tests/rules/run.mjs`) in a one-word `_scanner` file inside the rule fixture directory.
+- Browser-only rules list a one-line justification in `tests/rules/NOT_STATIC.json` and assert detection inside `skill/scripts/audit-runtime.mjs --self-test`.
+- Every catalog rule must appear in exactly one of those two locations. Once all three valid and invalid fixtures are added, increment `MIN_COMPLETE_RULES` in `tests/rules/run.mjs`.
 
 ```bash
 npm run test:rules
 ```
 
-## 4. Docs and checks
+## 4. Regenerate rule documentation and verify
 
 ```bash
-node scripts/generate-rule-docs.mjs            # regenerates docs/rules-reference.md from the catalogue and fixtures
+node scripts/generate-rule-docs.mjs            # Regenerates docs/rules-reference.md from catalog and fixtures
 node skill/scripts/rule-api.mjs --self-test
 node skill/scripts/dsaf-hook.mjs --self-test
-node benchmarks/accuracy/run-act.mjs --check   # accuracy must not get worse
+node benchmarks/accuracy/run-act.mjs --check   # Must not regress W3C ACT accuracy
 DSAF_NO_UPDATE_CHECK=1 npm test
 ```
 
-Add a line to `RELEASE_NOTES.md`; a rule that can fail the gate goes under "Behaviour change".
+Record the change in `RELEASE_NOTES.md`; any rule capable of failing a gate must appear under "Behaviour change".
 
-## Not supported yet
+## Custom project rules
 
-Rules loaded from a project's own config or package. The registry (`registerRule`) accepts any rule object, but the
-CLI only loads the files listed in `skill/scripts/rules/index.mjs`.
+Loading third-party or repository-local custom rules from `dsaf.config.json` is not currently supported. While `registerRule` accepts rule objects programmatically, the CLI executes only the rules registered in `skill/scripts/rules/index.mjs`.

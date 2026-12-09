@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF CLI — Single entry point for Design System & Product UX/UI audits.
+ * DSAF CLI — Single entry point for the Design System Audit Framework.
  * Dispatches cleanly to `skill/scripts/*` and repo verification tools.
  */
 

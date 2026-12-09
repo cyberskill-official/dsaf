@@ -1,0 +1,89 @@
+# Browser Verification & Visual Craft
+
+Static analysis catches code-level accessibility and token mistakes immediately, yet critical failures only appear after stylesheets cascade, fonts load, and layout geometry renders. DSAF's runtime engine (`dsaf runtime`, `dsaf inspect`, and `dsaf craft-slop`) verifies rendered pages and Storybook builds directly in real browsers.
+
+## 1. Browser runtime setup
+
+DSAF has zero bundled browser dependencies and never downloads binaries silently. When running `dsaf runtime`, `dsaf inspect`, or `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp`, DSAF searches for `playwright` (and optionally `axe-core`) in this exact security order:
+
+1. DSAF's own installation or `NODE_PATH`
+2. The current working directory's `node_modules/`
+3. The audited target project's `node_modules/` (skipped in `dsaf mcp` and `dsaf doctor` so untrusted repositories never execute arbitrary code under agent sessions)
+
+Directories owned by another user or marked world-writable are skipped.
+
+```bash
+# Install Playwright in your project (or globally / via NODE_PATH)
+npm install --save-dev playwright axe-core
+npx playwright install chromium
+
+# Run browser verification on a local file, dev server, or Storybook build
+npx @cyberskill/dsaf runtime http://localhost:3000 --live
+npx @cyberskill/dsaf runtime --storybook http://localhost:6006 --max-stories 100
+```
+
+See [Network and Privacy](network-and-privacy.md) for navigation policies and [Exit Codes](exit-codes.md) for `--allow-soft-skip` behavior when Playwright is absent.
+
+## 2. Live verification options (`dsaf runtime`)
+
+| Flag | Purpose |
+|---|---|
+| `--live` | Verify a running HTTP(S) application URL across viewports and themes. |
+| `--browser <chromium\|firefox\|webkit>` | Choose the rendering engine (defaults to Chromium; WebKit validates Safari-specific form zoom and dialog behavior). |
+| `--routes </a,/b>` | Audit multiple routes and evaluate cross-page color, typography, radius, and spacing consistency (`dsaf/multipage-inconsistency`). |
+| `--brand <DESIGN.md>` | Compare live rendered colors, font families, and border radii against `DESIGN.md` tokens (`dsaf/brand-drift-fail`). |
+| `--actions <file.json>` | Execute declarative interaction scripts (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) to audit open dialogs, menus, and tabs; see [Action States](configuration.md#action-states-for-dsaf-runtime). |
+| `--fail-on-unreachable-action` | Treat unreachable `--actions` states as page failures rather than `needsReview` warnings. |
+| `--storybook <url\|index.json>` | Audit rendered Storybook stories with deterministic readiness checks rather than fixed sleeps. |
+| `--max-stories <n>`, `--shard <i/n>` | Cap story count (default `8`) and split Storybook audits deterministically across parallel Continuous Integration workers. |
+| `--concurrency <n>` | Audit up to `n` pages concurrently (forced to `1` when using `--cdp` or `--lighthouse`). |
+| `--cdp <port-or-url> [--target <match>]` | Attach to an already-running Chrome DevTools Protocol instance without reloading or mutating tabs. |
+| `--mask <selectors>` | Mask dynamic regions (timestamps, avatars, counters) before screenshot comparison (`--screenshot-diff`). |
+| `--lighthouse` | Collect Lighthouse category scores on HTTP(S) targets attached via `--cdp` when `lighthouse` is installed. |
+| `--rtl` | Enable right-to-left layout and directional property checks. |
+| `--no-sandbox` | Disable the Chromium operating system sandbox inside root containers (or set `DSAF_NO_SANDBOX=1`). |
+| `--same-origin-only` | Block navigation away from the starting origin (cross-scheme navigation to `file:` or `data:` and popups are always blocked). |
+| `--extended-viewports` | Expand viewport coverage beyond standard desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
+
+## 3. Zero-tolerance browser and accessibility probes
+
+Across every audited viewport, light/dark theme, and `forced-colors: active` state, `dsaf runtime` executes specialized checks beyond standard DOM linters:
+
+### Rendering, contrast, and layout probes
+
+- **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and interactive input/control boundary contrast (`>= 3.0:1`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
+- **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
+- **Windows High Contrast / Forced Colors (`dsaf/runtime-forced-colors`):** Emulates `forced-colors: active` to confirm interactive controls and focus indicators retain visible boundaries and outlines.
+- **Zoom, 400% reflow, and mobile target checks:** Tests `200%` text scaling, `320px`/`375px` horizontal reflow, `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
+- **One-off inconsistent component variants (`N-of-1` clusters):** Collects rendered button and input signatures (`height`, `borderRadius`, `fontSize`, `borderWidth`) across pages to surface fragmented one-off implementations.
+
+### WCAG 2.2 behavioral and WAI-ARIA keyboard probes
+
+- **Focus Not Obscured (`2.4.11`):** Verifies that keyboard-focused controls are not hidden behind sticky headers, footers, or floating toolbars (`dsaf/runtime-focus-obscured`).
+- **Label in Name (`2.5.3`):** Confirms every control's accessible name contains its visible text label (`dsaf/runtime-label-in-name`).
+- **Pointer Cancellation (`2.5.2`):** Detects actions triggered prematurely on `pointerdown` / `mousedown` instead of release (`dsaf/runtime-pointer-cancellation`).
+- **Nested modal Escape stack (`dsaf/runtime-modal-stack`):** Tests `<dialog>`, `[role="dialog"]`, and `[role="alertdialog"]` dismissal order on `Escape` and confirms keyboard focus returns to the opening trigger control.
+- **20 WAI-ARIA Authoring Practices Guide patterns (`dsaf/runtime-wai-aria-fail`):** Validates roles, required states, and live keyboard navigation across 14 interactive keyboard patterns (`tabs`, `menu`, `menubar`, `combobox`, `listbox`, `switch`, `checkbox`, `radiogroup`, `accordion`, `disclosure`, `toolbar`, `grid`, `slider`, `spinbutton`) plus structural and dialog contracts.
+
+## 4. Live element inspection (`dsaf inspect`)
+
+Inspect a single rendered element (piercing open Shadow DOM) to debug box model geometry, matched CSS custom properties, typography, WCAG and APCA contrast, ARIA attributes, and keyboard focusability:
+
+```bash
+npx @cyberskill/dsaf inspect http://localhost:3000 --selector "button.primary" --json
+npx @cyberskill/dsaf inspect http://localhost:3000 --selector ".card-title" --patch "color: #0f172a"
+npx @cyberskill/dsaf inspect http://localhost:3000 --interactive
+```
+
+- `--patch "<declarations>"` previews the contrast and layout impact of CSS changes non-destructively without modifying source files.
+- `--interactive` launches a command-line click-to-inspect overlay in the browser window (CLI only; disabled over Model Context Protocol for security).
+
+## 5. Visual craft and advisory AI-slop engine (`dsaf craft-slop`)
+
+DSAF runs deterministic geometric and typographic craft checks automatically inside `dsaf runtime`, or standalone against a snapshot via `dsaf craft-slop`:
+
+- **Concentric nested radii (`dsaf/craft-concentric-radius`):** Flags nested rounded elements whose inner radius fails `outerRadius - padding` concentricity.
+- **Sibling control rhythm (`dsaf/craft-control-rhythm`):** Flags inline sibling controls (such as an input next to a submit button) whose height differs by more than `2px` or vertical centerline differs by more than `3px`.
+- **Gray-on-color (`dsaf/craft-gray-on-color`):** Flags low-chroma gray text rendered directly on chromatic surfaces.
+- **Typography and spacing hygiene:** Detects tight line height (`< 1.35` on prose), overly narrow or wide line lengths (`< 35ch` or `> 80ch`), skipped heading levels, single-word heading orphans, cramped padding, tiny text (`< 11px`), body copy in all-caps, justified body text, and edge-flush cards.
+- **Advisory AI-slop score (`dsaf/slop-ai-tell`, `0..100`):** Measures generic generated-UI patterns (nested box-in-box cards, stacked gradient icon tiles, gradient body text, spotlight dark glows, marquee strips, hero eyebrow chips, excessive em-dashes) while preserving rectangular callout borders (`border-accent-on-rounded` exception). Always advisory (`Finish`/`Reflex`), never blocking.

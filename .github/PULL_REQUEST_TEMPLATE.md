@@ -1,9 +1,9 @@
-## What changes for users
+## Summary of changes
 
-## Checklist
+## Verification checklist
 
-- [ ] A failing case and a clean control cover the change
-- [ ] `npm test` passes
-- [ ] `node benchmarks/accuracy/run-act.mjs --check` passes (rule changes)
-- [ ] `RELEASE_NOTES.md` updated; gate changes listed under "Behaviour change"
-- [ ] Rule metadata and `docs/rules-reference.md` updated (new or changed rule)
+- [ ] Added at least one failing test fixture and one clean control fixture
+- [ ] `npm test` passes completely
+- [ ] `node benchmarks/accuracy/run-act.mjs --check` passes (required for rule changes)
+- [ ] `RELEASE_NOTES.md` updated (gate changes recorded under "Behaviour change")
+- [ ] Rule metadata updated and `docs/rules-reference.md` regenerated (`node scripts/generate-rule-docs.mjs`)

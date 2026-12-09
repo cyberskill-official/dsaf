@@ -1791,7 +1791,7 @@ export function renderCheckSummary(summary) {
   if (cg.floor > 0) {
     lines.push("Next: run `npx @cyberskill/dsaf fix . --dry-run` to preview safe automatic fixes.");
   } else {
-    lines.push("Next: run `npx @cyberskill/dsaf audit . --html audit-report.html` for a shareable report.");
+    lines.push("Next: run `npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output` for an offline HTML report.");
   }
   // Every line is one log line: a file name, rule id or persona id from the repository must not start a line of its own
   // (GitHub workflow commands) or carry a terminal sequence.

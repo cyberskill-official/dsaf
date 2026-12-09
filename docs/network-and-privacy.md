@@ -1,118 +1,119 @@
-# Network and privacy
+# Network and Privacy
 
-DSAF `2026.12.4`. This page lists every network access the tool can make, how to turn each one off, and what it writes outside your repository. Each statement was checked against the code named next to it.
+DSAF is designed for offline-first execution in strict enterprise and Continuous Integration environments. This page documents every network request DSAF can initiate, every switch to disable it, and every file written outside the target repository.
 
 ## Summary
 
-- The static audit (`dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, `dsaf doctor` checks, the MCP server tools) reads local files only and sends nothing over the network. `figma-diff` reads a Figma export file from disk; it does not call the Figma API.
-- The tool has no telemetry, no analytics and no crash reporting.
-- Without being given an address, the tool makes one kind of request: a version lookup against the npm registry (section 1).
-- A browser audit opens the URLs you give it, and `--storybook <URL>` makes the tool itself fetch the Storybook index from that URL (section 2).
-- The tool does not listen on any port. `dsaf mcp` talks over stdin and stdout.
-- Set `DSAF_OFFLINE=1` to stop the version lookup everywhere.
-- CODEOWNERS e-mail addresses are masked in the reports that carry owners (section 5).
+- **Zero telemetry:** DSAF includes no analytics, crash reporting, or usage telemetry.
+- **Static audits are 100% local:** `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf design-md`, `dsaf figma-diff`, `dsaf doctor`, and the Model Context Protocol tools read local files only and transmit nothing over the network (`figma-diff` reads a Figma export JSON file from disk rather than calling the Figma API).
+- **Single autonomous request:** Without an explicit URL target, DSAF performs at most one lookup: checking the latest package version on the npm registry (Section 1).
+- **Explicit browser targets:** Browser audits navigate strictly to the URLs or Storybook indexes you provide (Section 2).
+- **No listening sockets:** `dsaf mcp` communicates exclusively over standard input and output (`stdio`).
+- **Disable all update lookups globally:** Set `DSAF_OFFLINE=1`.
+- **Privacy redaction:** `CODEOWNERS` email addresses are masked in exported reports (Section 5).
 
-## 1. Version lookup (the only request the tool makes on its own)
+## 1. npm version lookup
 
-Code: `skill/scripts/update-check.mjs` (`checkLatestVersion`). The code has two `fetch` calls: this one, and the Storybook index in section 2.
+Implementation: `checkLatestVersion` in `skill/scripts/update-check.mjs`.
 
-| | |
+| Property | Value |
 |---|---|
 | Request | `GET https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest` |
-| Sent | The URL and an `accept: application/json` header, plus whatever Node's built-in `fetch` adds by default. No body. No project path, file name, finding or machine identifier. |
-| Read from the reply | The `version` field. |
-| Timeout | 1.2 s for the notice and for `doctor`, 1.5 s for `dsaf update`. A failure or timeout is ignored. |
-| Cache | The answer is stored for 24 hours in `~/.dsaf/update-check.json` (`latestVersion`, `checkedAt`, `registryUrl`). No request is made while the cache is fresh. |
+| Headers / body | Request URL and `accept: application/json` header only. No request body, repository path, file name, finding, or host identifier is sent. |
+| Response parsed | Only the `version` field. |
+| Timeout | `1.2s` for post-command notices and `dsaf doctor`; `1.5s` for `dsaf update`. Timeouts and errors fail silently without blocking execution. |
+| Cache | Cached for 24 hours in `~/.dsaf/update-check.json` (`latestVersion`, `checkedAt`, `registryUrl`). |
 
-Who triggers it:
+### When lookups trigger
 
-| Trigger | When |
+| Context | Behavior |
 |---|---|
-| Update notice after a command (`bin/dsaf.mjs`) | After a run of commands such as `check`, `audit`, `fix`, `setup`, `tokens`, `runtime`. Never for `mcp`, `hook`, `integrity`, `verify`, `version`, `update`, `upgrade`, `doctor`, `help`, `recon`, `manifest`, `ds-manifest`, `rules`; never with `--json`, `--sarif`, `--github`, `--help`, `--self-test`, `--offline`, `--format json\|sarif\|dense`; never for `figma-diff` unless it is run with another `--format` (its default output is JSON); never when the command exited 2; never when `CI=true`, `DSAF_NO_UPDATE_CHECK=1` or `DSAF_OFFLINE=1`. |
-| `dsaf update`, `dsaf update --check` | Every run whose cache is older than 24 hours, unless `--offline` is passed. `CI=true` and `DSAF_NO_UPDATE_CHECK=1` do not stop it. |
-| `dsaf doctor` and the MCP tool `dsaf_doctor` | Every run whose cache is older than 24 hours, unless `--offline` (tool argument `offline`) is passed, `CI=true`, or `DSAF_NO_UPDATE_CHECK=1`. |
-| The GitHub Action (`action.yml`) | Once per run, for the "update available" notice, unless `DSAF_NO_UPDATE_CHECK=1` is set on the step. |
+| Post-command update notice (`bin/dsaf.mjs`) | Runs after interactive commands (`check`, `audit`, `fix`, `setup`, `tokens`, `runtime`). Skipped for `mcp`, `hook`, `integrity`, `verify`, `version`, `update`, `upgrade`, `doctor`, `help`, `recon`, `manifest`, `ds-manifest`, and `rules`; skipped when passing `--json`, `--sarif`, `--github`, `--help`, `--self-test`, `--offline`, or `--format json\|sarif\|dense`; skipped when `figma-diff` emits its default JSON; skipped on exit code `2`; skipped when `CI=true`, `DSAF_NO_UPDATE_CHECK=1`, or `DSAF_OFFLINE=1`. |
+| `dsaf update`, `dsaf update --check` | Queries the registry when the 24-hour cache is stale unless `--offline` or `DSAF_OFFLINE=1` is set (`CI=true` and `DSAF_NO_UPDATE_CHECK=1` do not block explicit `dsaf update`). |
+| `dsaf doctor` and `dsaf_doctor` | Queries when cache is stale unless `--offline` (or `offline: true`), `CI=true`, `DSAF_NO_UPDATE_CHECK=1`, or `DSAF_OFFLINE=1` is active. |
+| GitHub Action (`action.yml`) | Runs once per workflow job unless `DSAF_NO_UPDATE_CHECK=1` is set on the step. |
 
-How to turn it off (each variable accepts `1` or `true`):
+### Disabling version checks
+
+Every variable accepts `1` or `true`:
 
 | Switch | Effect |
 |---|---|
-| `DSAF_OFFLINE=1` | No version lookup from any command, including `dsaf update` and `dsaf doctor`. Only the cache file is read. It does not affect the browser audits in section 2. |
-| `DSAF_NO_UPDATE_CHECK=1` | No update notice, no lookup in `doctor` and in the GitHub Action. `dsaf update` still asks the registry; use `--offline` or `DSAF_OFFLINE=1` there. |
-| `CI=true` (or `CI=1`) | Same as `DSAF_NO_UPDATE_CHECK=1` for the notice and `doctor`. GitHub Actions and GitLab CI set it. Azure DevOps and Jenkins do not; set `DSAF_OFFLINE=1` there. |
-| `--offline` | On `dsaf update` and `dsaf doctor`: no request for that run. |
+| `DSAF_OFFLINE=1` | Disables all registry requests across every command, including `dsaf update` and `dsaf doctor` (reads local cache only). Does not block explicit browser URLs in Section 2. |
+| `DSAF_NO_UPDATE_CHECK=1` | Suppresses post-command notices, `dsaf doctor`, and GitHub Action update checks (`dsaf update` still connects unless `--offline` or `DSAF_OFFLINE=1` is set). |
+| `CI=true` (or `CI=1`) | Equivalent to `DSAF_NO_UPDATE_CHECK=1` for notices and `doctor`. GitHub Actions and GitLab CI set this automatically; Azure DevOps and Jenkins require `DSAF_OFFLINE=1`. |
+| `--offline` | Disables registry lookups for a single `dsaf update` or `dsaf doctor` invocation. |
 
-Private registry and proxy:
+### Private registries and proxies
 
-- `npm_config_registry` (or `NPM_CONFIG_REGISTRY`) with an `http(s)://` value replaces `https://registry.npmjs.org`. The request becomes `<registry>/%40cyberskill%2Fdsaf/latest`. `npm` and `npx` export this variable to the processes they start when you have a registry configured.
-- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (either case): Node's built-in `fetch` uses them only when Node is started with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (Node 22.21 or later, Node 24). When a proxy variable applies to the registry URL and Node would connect directly, DSAF skips the request instead of going around the proxy; `dsaf update` then prints `proxy_set_but_node_env_proxy_off`. To use the proxy, set `NODE_USE_ENV_PROXY=1`.
-- `DSAF_UPDATE_CACHE=<file>` or `DSAF_UPDATE_CACHE_DIR=<dir>` moves the cache file.
+- `npm_config_registry` (or `NPM_CONFIG_REGISTRY`) with an `http(s)://` URL replaces `https://registry.npmjs.org`.
+- When `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, or `NO_PROXY` applies to the registry URL while Node's built-in `fetch` does not have `NODE_USE_ENV_PROXY=1` (or `--use-env-proxy` on Node 22.21+ / 24), DSAF skips the lookup rather than bypassing your proxy (`dsaf update` reports `proxy_set_but_node_env_proxy_off`). Set `NODE_USE_ENV_PROXY=1` to route requests through the proxy.
+- Relocate the cache path with `DSAF_UPDATE_CACHE=<file>` or `DSAF_UPDATE_CACHE_DIR=<dir>`.
 
-## 2. Browser audits open the URLs you give them
+## 2. Browser verification URLs
 
-Code: `skill/scripts/audit-runtime.mjs`. A browser is started only by `dsaf runtime`, `dsaf inspect`, and by `dsaf check` / `dsaf audit` when you pass `--url`, `--storybook` or `--cdp`. Without those flags `check` and `audit` are static.
+Browser processes launch only during `dsaf runtime`, `dsaf inspect`, and `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp`.
 
-| What | Network access |
+| Target or flag | Network activity |
 |---|---|
-| `--url <file or directory>` | Local HTML files are opened from disk. |
-| `--url <http(s) URL>`, `--routes` | The browser loads that address. |
-| `--storybook <URL>` | The tool itself (Node's `fetch`, not the browser) requests `<URL>/index.json`, then `<URL>/stories.json` if the first fails, and the browser loads each story. `DSAF_OFFLINE` and the proxy check of section 1 do not apply to this request. A local `index.json` path is read from disk. |
-| `--cdp <port or URL>` | The tool connects to a browser you already run. |
-| `--lighthouse` | Runs only for an `http(s)` page and together with `--cdp`: the `lighthouse` package from your `node_modules` audits that page through the same browser. Lighthouse is third-party code; DSAF passes it the URL and the debugging port and reads the four category scores. |
-| `dsaf recon <URL>` | No request. The URL text is classified; nothing is fetched. |
-| `dsaf figma-diff`, `--figma <file>` | No request. Figma variables are read from a JSON export on disk. |
-| Any audited page | The page loads whatever it references (fonts, scripts, images, API calls). DSAF does not block these requests. It does stop the page from taking its tab to another kind of address: a web page cannot navigate to `file:` or `data:`, a local file cannot navigate outside its own directory or to the web, and popups are closed (`--same-origin-only` also blocks leaving the starting origin; with `--cdp` only the audited tab is restricted). Chromium runs in its OS sandbox unless you pass `--no-sandbox` or set `DSAF_NO_SANDBOX=1`. Audit a page with no external references, or run the job in a network sandbox, when that matters. |
+| `--url <file-or-dir>` | Loads local HTML files from disk. |
+| `--url <http(s)-url>`, `--routes` | Navigates Chromium, Firefox, or WebKit to the supplied address. |
+| `--storybook <url>` | Node `fetch` requests `<url>/index.json` (falling back to `<url>/stories.json`), then the browser opens each story. Local `index.json` paths read from disk. |
+| `--cdp <port-or-url>` | Attaches to an already-running browser instance over Chrome DevTools Protocol. |
+| `--lighthouse` | Executes the local `lighthouse` package from `node_modules` over the `--cdp` endpoint for HTTP(S) pages. |
+| `dsaf recon <url>` | Inspects URL strings statically; performs zero network requests. |
+| `dsaf figma-diff`, `--figma <file>` | Reads exported Figma JSON files from disk; never calls the Figma API. |
+| Page subresources & navigation guard | Audited pages load whatever external scripts, fonts, or APIs they reference. DSAF blocks web pages from navigating to `file:` or `data:`, blocks local files from navigating outside their directory or onto the web, closes popups, disables browser downloads, and with `--same-origin-only` blocks leaving the initial origin. |
 
-Playwright, `axe-core` and Lighthouse are not bundled and are never downloaded by DSAF. They are looked up in this order: DSAF's own install or `NODE_PATH`, then the project of the current directory, then the project of the audited target (`dsaf runtime`, `dsaf inspect` and `check` / `audit --url` only; never from the MCP server or `dsaf doctor`). The search stops at the first directory with a `package.json` or `.git` and skips directories that are world-writable or owned by another user. Those three commands execute the Playwright they find, so run them only on projects whose `node_modules` you trust. `dsaf doctor` only checks that Playwright is present; `axe-core` is injected from that local file, not from a CDN. When Playwright is missing, `dsaf runtime` and `dsaf inspect` stop with exit code 2, and so do `dsaf check` / `dsaf audit` with `--url` unless `--allow-soft-skip` is passed (then the static checks run and the verdict is `soft_skip`); nothing is downloaded. See [exit codes](exit-codes.md).
+`playwright`, `axe-core`, and `lighthouse` are never downloaded by DSAF. Lookups check DSAF's installation or `NODE_PATH`, then the current working directory, then the target project (`runtime`, `inspect`, and `check`/`audit --url` only — never `mcp` or `doctor`), stopping at `package.json` or `.git` and skipping world-writable or foreign-owned directories. Only run browser commands on target projects whose `node_modules` you trust.
 
-## 3. `npx` and generated configuration
+## 3. Package execution (`npx`) and generated configurations
 
-`npx -y @cyberskill/dsaf@<version> ...` is npm downloading the package, not DSAF. It follows your npm configuration (registry, proxy, certificates). `npx` looks in the current directory first: run inside a checkout you do not trust, it runs that checkout's `node_modules` copy of the package and honours its `.npmrc`.
+Running `npx -y @cyberskill/dsaf@<version>` delegates package resolution to `npm` (honoring your `.npmrc`, registry, and proxy). Note that `npx` prefers a matching package inside the current directory's `node_modules` if present — only invoke `npx` inside repositories you trust.
 
-Generated configuration inside a repository pins the exact installed version, so a new release is never executed without a reviewed change. The user-scope MCP entry instead points at the DSAF install by absolute path:
+Generated repository configurations pin exact installed versions so updates occur only through explicit reviewed changes:
 
-| Generated by | File | Content |
+| Generator command | File path | Written entry |
 |---|---|---|
 | `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, `.agent/mcp.json` | `npx -y @cyberskill/dsaf@2026.12.4 mcp` |
-| `dsaf setup`, `dsaf mcp install` with `--scope user` | The same clients' files in your home directory | `node <absolute path>/bin/dsaf.mjs mcp` when DSAF is installed (globally or as a dev dependency). When the command itself was run through `npx`, there is no stable path: the entry is `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.4 mcp`, and the command tells you to install DSAF and run it again. |
+| `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.4 mcp` when invoked via `npx`). |
 | `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.4 hook stdin` |
 | `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.4` |
-| `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | `npx -y @cyberskill/dsaf@latest update . --all-agents --json`, weekly. This is the one generated file that follows the registry: it exists to move the pins above and open a pull request. It does not touch `.github/workflows/`, because the default token may not edit workflows; move the pin in `dsaf-gate.yml` by hand or with Dependabot. |
+| `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). |
 
-- `--track-latest` on `setup`, `mcp install` and `hook install` writes the unpinned forms instead (`@cyberskill/dsaf@latest`, `npx -y @cyberskill/dsaf`, `cyberskill-official/dsaf@v2026`).
-- `dsaf update` moves an older pinned version in MCP, hook and workflow files to the version of the CLI that runs it. Unpinned forms are left as they are. A path-based MCP entry is never rewritten: it is reported as up to date, outdated (the install it points at is older) or broken (the install is gone; run `dsaf setup` again). On Windows a `node.cmd` or `npx.cmd` in the root of the opened project can still be picked up by the client; open only projects you trust.
-- No network at all: add `@cyberskill/dsaf` as a dev dependency from your internal registry, then use `dsaf hook install --local` (the hook runs `node <path>/dsaf-hook.mjs`, no `npx`) and set the MCP command to the installed binary.
+- `--track-latest` writes unpinned `@latest` / `@v2026` references instead.
+- `dsaf update` updates pinned repository configurations to match the running CLI version while leaving unpinned references untouched and validating path-based user-scope Model Context Protocol entries.
+- **Air-gapped environments:** Install `@cyberskill/dsaf` as a dev dependency from your internal npm mirror, run `dsaf hook install --local`, and point your Model Context Protocol configuration directly to the local package binary.
 
-The GitHub Action runs the CLI that is checked out with the action (`dsaf-version: bundled`, the default). Setting `dsaf-version` to a version or tag makes it run `npx --yes @cyberskill/dsaf@<that>`. With `upload-sarif: "true"` it uploads the SARIF file to GitHub code scanning, and with `comment-pr: "true"` it writes a pull request comment through the GitHub API. Both inputs default to `"true"`; set them to `"false"` to keep the results inside the job.
+The GitHub Action defaults to `dsaf-version: bundled` (executing the action checkout's CLI). Passing `upload-sarif: "true"` or `comment-pr: "true"` interacts with GitHub APIs; set both to `"false"` to keep artifacts strictly inside the runner.
 
-## 4. What is written outside the repository
+## 4. Files written outside the target repository
 
-| Path | Written by | Content |
+| Path | Created by | Contents |
 |---|---|---|
-| `~/.dsaf/update-check.json` | The version lookup | Latest version, time of the check, registry URL. Nothing is written when `HOME` is empty. |
-| Agent skill directories in your home directory | `dsaf setup` and `dsaf install-skill` with `--scope user` (the default for `setup`) | A copy of the DSAF skill. |
-| `~/.dsaf/npx/` | `dsaf setup` / `dsaf mcp install` with `--scope user`, only when run through `npx` | An empty directory that the generated `npx --prefix` entry points at. |
-| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/mcp.json`, `~/.gemini/antigravity/mcp_config.json` | `dsaf setup` and `dsaf mcp install` with `--scope user` | One `mcpServers.dsaf` entry; other keys are kept. |
-| The system temporary directory | Some commands | Scratch directories named `dsaf-*`, removed when the command ends. |
-| `~/.dsaf/cache-key` | The first run with `--cache` or `--cache-dir` when `DSAF_CACHE_KEY` is not set | A random key (mode 0600) that names the cache entries, so entries that arrive with a checkout are never used. |
-| `.dsaf/cache/` under the working directory (or the `--cache-dir` you pass) | `hook check`, `check`, `audit` with `--cache` | Per-file scan results. Not written without `--cache` or `--cache-dir`. |
+| `~/.dsaf/update-check.json` | Version lookup | Latest version, timestamp, registry URL (skipped when `HOME` is unset). |
+| Home agent skill directories | `dsaf setup` / `dsaf install-skill` (`--scope user`) | Copy of the `dsaf` skill bundle. |
+| `~/.dsaf/npx/` | `dsaf setup` / `mcp install` (`--scope user` via `npx`) | Empty prefix directory targeted by fallback `npx` entries. |
+| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/mcp.json`, `~/.gemini/antigravity/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry (preserves existing servers). |
+| System temp directory | Subprocess tasks | Temporary `dsaf-*` scratch directories cleaned up on exit. |
+| `~/.dsaf/cache-key` | First `--cache` or `--cache-dir` run without `DSAF_CACHE_KEY` | Random `0600` cache namespace key preventing pre-seeded repository caches from affecting verdicts. |
+| `.dsaf/cache/` (or `--cache-dir`) | `hook check`, `check`, `audit` with `--cache` | Keyed per-file scan cache. |
 
-Use `--scope project` to keep skill and MCP files inside the repository, and `--dry-run` to see the paths first. Everything else (reports, SARIF, baselines, `.dsaf/`, `.dsaf-guardrails/`) is written inside the target directory or to the path you pass.
+Pass `--scope project` to contain skill and Model Context Protocol files within the repository, and `--dry-run` to preview every path prior to writing.
 
-## 5. What the reports contain
+## 5. Report contents and redaction
 
-Reports are written only to the paths you pass (`--sarif`, `--junit`, `--gitlab-codequality`, `--metrics`, `--wcag-summary`, `--html`, `--out`, `--findings-ndjson`) or to stdout. Nothing is uploaded by the CLI.
+Reports write exclusively to stdout or explicit output paths (`--sarif`, `--junit`, `--gitlab-codequality`, `--metrics`, `--wcag-summary`, `--html`, `--out`, `--findings-ndjson`).
 
-- File paths in findings are relative to the git root. `dsaf config` and, outside a git repository, commands other than `check`, `audit`, `hook check`, `tokens` and `waivers list` print absolute paths of the target (see [schemas](schemas.md)).
-- When the repository has a CODEOWNERS file, findings in JUnit, GitLab Code Quality and metrics output carry `owners`. An e-mail owner keeps its first character and its domain: an owner written as `jane.doe` at `corp.example` appears as `j***` at `corp.example`. `@handles` and `@org/team` names are written as they are.
-- `--metrics` output has counts only, no file paths.
+- File paths inside Git repositories are normalized relative to the repository root.
+- When `CODEOWNERS` is present, JUnit, GitLab Code Quality, and metrics outputs attach `owners`. Email addresses are redacted to their initial character plus domain (for example `jane.doe` at `corp.example` becomes `j***` at `corp.example`), while `@handle` and `@org/team` entries are preserved.
+- `--metrics` emits aggregate counts only, with zero file paths.
 
-## 6. Check it yourself
+## 6. Self-verifying offline behavior
 
 ```bash
-# No request leaves the machine; the result says where the answer came from.
 DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.4 update --check --json
-# -> "cli": { ..., "reason": "offline_cache_miss" }   (or "fromCache": true)
+# Returns "reason": "offline_cache_miss" or "fromCache": true with zero outbound traffic
 ```
 
-The self-test `node skill/scripts/update-check.mjs --self-test` asserts that `DSAF_OFFLINE=1` makes zero requests and that a configured proxy is not bypassed.
+From a source clone, `node skill/scripts/update-check.mjs --self-test` verifies programmatically that `DSAF_OFFLINE=1` performs zero network requests and that configured proxies are never bypassed.
