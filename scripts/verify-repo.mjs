@@ -274,6 +274,8 @@ export function collectForbiddenPackProbes(repoRoot = REPO_ROOT) {
     "examples",
     "benchmarks",
     ".github",
+    ".claude-plugin",
+    "plugins",
     ".github/workflows",
     "action.yml",
   ]);
@@ -289,7 +291,7 @@ export function collectForbiddenPackProbes(repoRoot = REPO_ROOT) {
       if (e.isDirectory()) walk(full);
     }
   };
-  for (const top of ["docs", "fixtures", "scripts", "examples", "benchmarks", ".github"]) {
+  for (const top of ["docs", "fixtures", "scripts", "examples", "benchmarks", ".github", ".claude-plugin", "plugins"]) {
     walk(join(repoRoot, top));
   }
   if (existsSync(join(repoRoot, "action.yml"))) probes.add("action.yml");
@@ -313,7 +315,7 @@ export function isPackageFilesSafe(entries, forbiddenProbes = collectForbiddenPa
     if (!entry) return false;
     hasPositive = true;
     if (/(?:^|\/)\.\.(?:\/|$)/.test(entry)) return false;
-    if (/(?:^|[/,{])(?:\.?evolve|docs|fixtures|scripts|examples|benchmarks|\.github|action\.yml)(?:[/,}]|$)/i.test(entry)) return false;
+    if (/(?:^|[/,{])(?:\.?evolve|docs|fixtures|scripts|examples|benchmarks|\.github|\.claude-plugin|plugins|action\.yml)(?:[/,}]|$)/i.test(entry)) return false;
     if (forbiddenProbes.some((p) => globEntryMatchesPath(entry, p))) return false;
   }
   return hasPositive;
@@ -482,6 +484,8 @@ function main() {
     "d[a-{]cs/**/[.-}]*",
     "d[${o,]cs/**/*[a-z}]",
     ".github/**",
+    ".claude-plugin/**",
+    "plugins/**",
     "benchmarks/**",
     "!!benchmarks/**",
     "action.yml",
@@ -522,7 +526,7 @@ function main() {
     console.error("ERROR: npm pack --dry-run --json produced an empty file list");
     process.exit(1);
   }
-  const packForbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|\.github)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
+  const packForbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
   const leakedPackPaths = packedFiles.filter((p) => packForbiddenRe.test(p));
   if (leakedPackPaths.length > 0) {
     console.error(`ERROR: non-publishable repo path(s) leaked into npm tarball: ${leakedPackPaths.join(", ")}`);
@@ -773,6 +777,16 @@ function main() {
       }
     }
   }
+  const syncPluginPath = join(REPO_ROOT, "scripts/sync-claude-plugin.mjs");
+  if (spawnSync(process.execPath, [syncPluginPath, "--help"], { encoding: "utf8" }).status !== 0) {
+    console.error("ERROR: sync-claude-plugin.mjs --help must exit 0");
+    process.exit(1);
+  }
+  if (spawnSync(process.execPath, [syncPluginPath, "--bogus"], { encoding: "utf8" }).status !== 2) {
+    console.error("ERROR: sync-claude-plugin.mjs --bogus must exit 2");
+    process.exit(1);
+  }
+  runNode(syncPluginPath, ["--check"]);
   if (Buffer.compare(readFileSync(join(SKILL_DIR, "resources/preview-shell.html")), readFileSync(join(REPO_ROOT, "docs/public/demo/preview-shell.html"))) !== 0) {
     console.error("ERROR: docs/public/demo/preview-shell.html differs from skill/resources/preview-shell.html");
     process.exit(1);
@@ -804,7 +818,13 @@ function main() {
 
   for (const file of scanRepoTexts(REPO_ROOT)) {
     const rel = relative(REPO_ROOT, file).replace(/\\/g, "/");
-    if (rel === "scripts/verify-repo.mjs" || rel === "skill/scripts/check-integrity.mjs") continue;
+    if (
+      rel === "scripts/verify-repo.mjs" ||
+      rel === "skill/scripts/check-integrity.mjs" ||
+      rel === "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"
+    ) {
+      continue;
+    }
     const text = readFileSync(file, "utf8");
     const m = PRIVATE_LEAK_RE.exec(text);
     if (m) {

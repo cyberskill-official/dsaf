@@ -82,6 +82,8 @@
     "guardrails": "node skill/scripts/generate-guardrails.mjs",
     "hook": "node skill/scripts/dsaf-hook.mjs",
     "install:skill": "node skill/scripts/install-skill.mjs",
+    "sync:plugin": "node scripts/sync-claude-plugin.mjs",
+    "sync:plugin:check": "node scripts/sync-claude-plugin.mjs --check",
     "doctor": "node skill/scripts/doctor.mjs"
   }
 }

@@ -87,7 +87,7 @@ jobs:
               console.error("ERROR: npm pack --dry-run --json produced an empty file list.");
               process.exit(1);
             }
-            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|\.github)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
+            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
             const leaked = files.filter((p) => forbiddenRe.test(p));
             if (leaked.length > 0) {
               console.error("ERROR: non-publishable repo path(s) leaked into npm tarball:", leaked);
@@ -257,3 +257,40 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f "$MAJOR" "$TARGET_SHA"
           git push origin "refs/tags/$MAJOR" --force
+
+  notify-plugins:
+    needs: [plan, publish, tag-and-release]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check plugins sync GitHub App configuration
+        id: check
+        env:
+          APP_ID: ${{ secrets.PLUGINS_SYNC_APP_ID }}
+          APP_KEY: ${{ secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PLUGINS_SYNC_APP_ID / PLUGINS_SYNC_APP_PRIVATE_KEY not configured; skipping instant dispatch to cyberskill-official/plugins (scheduled cron sync will pick up the release)."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate GitHub App installation token
+        id: app_token
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PLUGINS_SYNC_APP_ID }}
+          private-key: ${{ secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
+          owner: cyberskill-official
+          repositories: plugins
+      - name: Dispatch sync-plugin event to cyberskill-official/plugins
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          payload="$(jq -nc --arg plugin "dsaf" --arg repo "$GITHUB_REPOSITORY" --arg ref "$TAG" --arg sha "$SHA" \
+            '{event_type: "sync-plugin", client_payload: {plugin: $plugin, repo: $repo, ref: $ref, sha: $sha}}')"
+          gh api repos/cyberskill-official/plugins/dispatches --method POST --input - <<< "$payload"

@@ -35,6 +35,16 @@ npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-outpu
 
 ### Use it from an AI coding agent
 
+Install via the **Claude plugin marketplace** (standalone or via the unified CyberSkill marketplace):
+
+```text
+/plugin install dsaf --marketplace cyberskill-official/dsaf
+# Or via the unified CyberSkill plugins hub (dsaf + umlimator):
+/plugin install dsaf --marketplace cyberskill-official/plugins
+```
+
+Or configure the CLI skill and 16-tool stdio MCP server across Claude, Cursor, Codex, Antigravity, or generic `.agents` clients:
+
 ```bash
 npx @cyberskill/dsaf setup --agent claude
 # Or configure all supported clients at once:

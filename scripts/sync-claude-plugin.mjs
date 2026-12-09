@@ -1,0 +1,234 @@
+#!/usr/bin/env node
+/**
+ * Synchronize `.claude-plugin/marketplace.json` and `plugins/dsaf/` from `skill/` and `package.json`.
+ *
+ * Usage:
+ *   node scripts/sync-claude-plugin.mjs           # write/update plugin distribution files
+ *   node scripts/sync-claude-plugin.mjs --check   # exit 0 if in sync, 1 if drifted
+ */
+
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(SCRIPT_DIR, "..");
+const SKILL_DIR = join(REPO_ROOT, "skill");
+const MARKETPLACE_DIR = join(REPO_ROOT, ".claude-plugin");
+const PLUGIN_DIR = join(REPO_ROOT, "plugins", "dsaf");
+
+const TIER1_ITEMS = ["SKILL.md", "references", "resources", "scripts"];
+const SKIP_NAMES = new Set([".DS_Store", "__pycache__", "node_modules"]);
+const KEYWORDS = ["design-system", "ux-audit", "ui-audit", "accessibility", "wcag", "apca", "design-tokens", "figma"];
+
+function normalizeRepoUrl(rawRepo) {
+  const raw = typeof rawRepo === "string" ? rawRepo : rawRepo?.url || "";
+  return raw.replace(/^git\+/, "").replace(/\.git$/, "") || "https://github.com/cyberskill-official/dsaf";
+}
+
+function collectSkillEntries(absDir, relBase, out) {
+  const lst = lstatSync(absDir);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Symlinks are not permitted in skill payload: ${relative(REPO_ROOT, absDir)}`);
+  }
+  if (lst.isFile()) {
+    out.set(relBase, { buf: readFileSync(absDir), mode: lst.mode & 0o777 });
+    return;
+  }
+  if (!lst.isDirectory()) return;
+  for (const name of readdirSync(absDir).sort()) {
+    if (SKIP_NAMES.has(name)) continue;
+    collectSkillEntries(join(absDir, name), `${relBase}/${name}`, out);
+  }
+}
+
+function buildExpectedArtifacts() {
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+  const repoUrl = normalizeRepoUrl(pkg.repository);
+  const homepage = pkg.homepage || "https://dsaf.cyberskill.world/";
+  const license = pkg.license || "MIT";
+
+  const pluginManifest = {
+    name: "dsaf",
+    version: pkg.version,
+    description: pkg.description,
+    author: {
+      name: "CyberSkill",
+      url: "https://github.com/cyberskill-official",
+    },
+    homepage,
+    repository: repoUrl,
+    license,
+    keywords: KEYWORDS,
+  };
+
+  const mcpConfig = {
+    mcpServers: {
+      dsaf: {
+        command: "node",
+        args: ["${CLAUDE_PLUGIN_ROOT}/skills/dsaf/scripts/mcp-server.mjs"],
+      },
+    },
+  };
+
+  const marketplaceManifest = {
+    $schema: "https://anthropic.com/claude-code/marketplace.schema.json",
+    name: "dsaf",
+    description: pkg.description,
+    owner: {
+      name: "CyberSkill",
+      url: "https://github.com/cyberskill-official",
+    },
+    plugins: [
+      {
+        name: "dsaf",
+        description: pkg.description,
+        version: pkg.version,
+        source: "./plugins/dsaf",
+        category: "development",
+        homepage,
+      },
+    ],
+  };
+
+  const pluginFiles = new Map();
+  pluginFiles.set(".claude-plugin/plugin.json", {
+    buf: Buffer.from(JSON.stringify(pluginManifest, null, 2) + "\n", "utf8"),
+    mode: 0o644,
+  });
+  pluginFiles.set(".mcp.json", {
+    buf: Buffer.from(JSON.stringify(mcpConfig, null, 2) + "\n", "utf8"),
+    mode: 0o644,
+  });
+
+  for (const item of TIER1_ITEMS) {
+    const srcPath = join(SKILL_DIR, item);
+    if (!existsSync(srcPath)) {
+      throw new Error(`Missing required Tier 1 skill entry: skill/${item}`);
+    }
+    collectSkillEntries(srcPath, `skills/dsaf/${item}`, pluginFiles);
+  }
+
+  return {
+    marketplaceBuf: Buffer.from(JSON.stringify(marketplaceManifest, null, 2) + "\n", "utf8"),
+    pluginFiles,
+  };
+}
+
+function listActualPluginFiles(absDir, relBase = "", out = new Map()) {
+  if (!existsSync(absDir)) return out;
+  const lst = lstatSync(absDir);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Symlink not permitted inside plugins/dsaf/: ${relBase || "."}`);
+  }
+  if (!lst.isDirectory()) return out;
+  for (const name of readdirSync(absDir).sort()) {
+    const full = join(absDir, name);
+    const rel = relBase ? `${relBase}/${name}` : name;
+    const childLst = lstatSync(full);
+    if (childLst.isSymbolicLink()) {
+      throw new Error(`Symlink not permitted inside plugins/dsaf/: ${rel}`);
+    }
+    if (childLst.isDirectory()) {
+      listActualPluginFiles(full, rel, out);
+    } else if (childLst.isFile()) {
+      out.set(rel, readFileSync(full));
+    }
+  }
+  return out;
+}
+
+function checkInSync() {
+  const { marketplaceBuf, pluginFiles } = buildExpectedArtifacts();
+  const problems = [];
+
+  const marketplacePath = join(MARKETPLACE_DIR, "marketplace.json");
+  if (!existsSync(marketplacePath)) {
+    problems.push("missing .claude-plugin/marketplace.json");
+  } else {
+    const st = lstatSync(marketplacePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      problems.push(".claude-plugin/marketplace.json must be a regular file");
+    } else if (Buffer.compare(readFileSync(marketplacePath), marketplaceBuf) !== 0) {
+      problems.push(".claude-plugin/marketplace.json is out of sync with package.json");
+    }
+  }
+
+  const actualFiles = listActualPluginFiles(PLUGIN_DIR);
+  for (const [rel, expected] of pluginFiles) {
+    const actualBuf = actualFiles.get(rel);
+    if (!actualBuf) {
+      problems.push(`missing plugins/dsaf/${rel}`);
+    } else if (Buffer.compare(actualBuf, expected.buf) !== 0) {
+      problems.push(`drifted plugins/dsaf/${rel}`);
+    }
+  }
+  for (const rel of actualFiles.keys()) {
+    if (!pluginFiles.has(rel)) {
+      problems.push(`stale file plugins/dsaf/${rel}`);
+    }
+  }
+
+  if (problems.length > 0) {
+    console.error(`ERROR: Claude plugin bundle is out of sync (${problems.length} issue(s)):`);
+    for (const p of problems.slice(0, 20)) console.error(`  - ${p}`);
+    if (problems.length > 20) console.error(`  ... and ${problems.length - 20} more`);
+    console.error("Run: node scripts/sync-claude-plugin.mjs");
+    process.exit(1);
+  }
+  console.log(`CLAUDE_PLUGIN_SYNC_OK (${pluginFiles.size} plugin files + .claude-plugin/marketplace.json)`);
+}
+
+function writeSync() {
+  const { marketplaceBuf, pluginFiles } = buildExpectedArtifacts();
+  mkdirSync(MARKETPLACE_DIR, { recursive: true });
+  writeFileSync(join(MARKETPLACE_DIR, "marketplace.json"), marketplaceBuf);
+
+  if (existsSync(PLUGIN_DIR)) {
+    rmSync(PLUGIN_DIR, { recursive: true, force: true });
+  }
+  for (const [rel, entry] of pluginFiles) {
+    const dest = join(PLUGIN_DIR, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, entry.buf, { mode: entry.mode });
+  }
+  console.log(`SYNCED_CLAUDE_PLUGIN (${pluginFiles.size} files in plugins/dsaf/ + .claude-plugin/marketplace.json)`);
+}
+
+function main() {
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      allowPositionals: true,
+      options: {
+        check: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+  if (values.help) {
+    console.log("Usage: node scripts/sync-claude-plugin.mjs [--check] [--help]");
+    process.exit(0);
+  }
+  if (positionals.length > 0) {
+    console.error(`Error: unexpected argument '${positionals[0]}'.`);
+    process.exit(2);
+  }
+
+  try {
+    if (values.check) checkInSync();
+    else writeSync();
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}
