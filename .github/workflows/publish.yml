@@ -227,6 +227,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Package plugin archive for direct Claude upload
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 -I - "plugins/dsaf" "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" <<'PY'
+          import os, sys, zipfile
+          root, plugin_out, zip_out = sys.argv[1], sys.argv[2], sys.argv[3]
+          entries = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(d for d in dirnames if d not in {".DS_Store", "__pycache__", "node_modules"})
+              for fname in sorted(filenames):
+                  if fname in {".DS_Store"}:
+                      continue
+                  full = os.path.join(dirpath, fname)
+                  rel = os.path.relpath(full, root).replace(os.sep, "/")
+                  entries.append((full, rel))
+          entries.sort(key=lambda x: x[1])
+          assert any(rel == ".claude-plugin/plugin.json" for _, rel in entries), "missing .claude-plugin/plugin.json at archive root"
+          for out_path in (plugin_out, zip_out):
+              with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for full, rel in entries:
+                      zf.write(full, rel)
+          print(f"Packaged {len(entries)} files into {plugin_out} and {zip_out}")
+          PY
       - name: Create tag and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -236,7 +260,8 @@ jobs:
           awk -v h="## $TAG " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
           pre=""; if [ "$NPM_TAG" != "latest" ]; then pre="--prerelease"; fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
+            "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
 
   update-floating-tag:
     needs: [publish, tag-and-release]

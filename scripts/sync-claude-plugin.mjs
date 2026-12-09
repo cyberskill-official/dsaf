@@ -17,6 +17,7 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const SKILL_DIR = join(REPO_ROOT, "skill");
 const MARKETPLACE_DIR = join(REPO_ROOT, ".claude-plugin");
 const PLUGIN_DIR = join(REPO_ROOT, "plugins", "dsaf");
+const ICON_SRC = join(REPO_ROOT, "docs", "public", "assets", "plugin-icon.png");
 
 const TIER1_ITEMS = ["SKILL.md", "references", "resources", "scripts"];
 const SKIP_NAMES = new Set([".DS_Store", "__pycache__", "node_modules"]);
@@ -97,10 +98,55 @@ function buildExpectedArtifacts() {
     buf: Buffer.from(JSON.stringify(pluginManifest, null, 2) + "\n", "utf8"),
     mode: 0o644,
   });
+  if (!existsSync(ICON_SRC)) {
+    throw new Error(`Missing canonical plugin icon: ${relative(REPO_ROOT, ICON_SRC)}`);
+  }
+  pluginFiles.set(".claude-plugin/icon.png", {
+    buf: readFileSync(ICON_SRC),
+    mode: 0o644,
+  });
   pluginFiles.set(".mcp.json", {
     buf: Buffer.from(JSON.stringify(mcpConfig, null, 2) + "\n", "utf8"),
     mode: 0o644,
   });
+  pluginFiles.set("README.md", {
+    buf: Buffer.from(
+      [
+        "# DSAF Plugin for Claude",
+        "",
+        "DSAF (Design System & Product UX/UI Audit Framework) audits web front ends for accessibility defects, keyboard focus visibility, dark-mode contrast failures, layout clipping, design token drift, and visual craft quality.",
+        "",
+        "## What Is Included",
+        "",
+        "- **Agent Skill (`dsaf`)**: Guided, evidence-first workflow covering Step 0 read-only recon, Mode S (Design System Core), Mode C (Conformance & Drift), and Mode P (Product UX/UI), plus deterministic Node checks and Playwright runtime verification.",
+        "- **MCP Server (`dsaf`)**: Bundled 16-tool stdio Model Context Protocol server (`dsaf_recon`, `dsaf_tokens`, `dsaf_adoption`, `dsaf_figma_diff`, `dsaf_audit`, `dsaf_fix_preview`, `dsaf_inspect`, `dsaf_doctor`, and more) launched via `node` using `${CLAUDE_PLUGIN_ROOT}`.",
+        "",
+        "## Requirements & Setup",
+        "",
+        "- **Claude Code CLI**: `/plugin install dsaf --marketplace cyberskill-official/dsaf`",
+        "- **Claude.ai / Desktop / Team**: The `dsaf` skill works directly with zero extra setup. On local developer environments with Node.js 20+, the bundled stdio MCP server runs automatically.",
+        "- **Standalone CLI**: Install or run anytime via `npx @cyberskill/dsaf check .` without adding dependencies.",
+        "",
+        "## Resources",
+        "",
+        `- **Documentation**: ${homepage}`,
+        `- **Repository**: ${repoUrl}`,
+        `- **License**: ${license}`,
+        "",
+      ].join("\n"),
+      "utf8"
+    ),
+    mode: 0o644,
+  });
+
+  const skillMdPath = join(SKILL_DIR, "SKILL.md");
+  const skillMdRaw = readFileSync(skillMdPath, "utf8");
+  const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMdRaw);
+  const descMatch = fmMatch && /^description:[ \t]*(.+)$/m.exec(fmMatch[1]);
+  const skillDesc = descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, "") : "";
+  if (!skillDesc || skillDesc.length > 1024) {
+    throw new Error(`skill/SKILL.md frontmatter 'description' must be 1..1024 characters (got ${skillDesc.length})`);
+  }
 
   for (const item of TIER1_ITEMS) {
     const srcPath = join(SKILL_DIR, item);
