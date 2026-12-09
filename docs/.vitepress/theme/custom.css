@@ -1,4 +1,4 @@
-/* DSAF brand colours (ink and gold) on the VitePress default theme. Contrast on the page background:
+/* DSAF brand colors (ink and gold) on the VitePress default theme. Contrast on the page background:
    light #6E4F00 on #FFFFFF 7.6:1, white on #14243D 15.6:1; dark #F4BA17 on #1B1B1F 9.7:1, #0A1019 on #F4BA17 10.8:1. */
 :root {
   --dsaf-ink: #14243D;
@@ -35,22 +35,37 @@
   --vp-local-search-highlight-text: var(--dsaf-night);
 }
 
-/* Default-theme fixes found by running DSAF on the built site. */
+/* Default-theme accessibility adjustments verified by running DSAF on the built site. */
 :root {
-  /* The language label on code blocks: --vp-c-text-3 is below 4.5:1 on the code background. */
+  /* Code block language label: --vp-c-text-3 falls below 4.5:1 against the code background. */
   --vp-code-lang-color: var(--vp-c-text-2);
-  /* The theme switch has a 1.6:1 boundary by default (WCAG 1.4.11 needs 3:1). */
+  /* Theme toggle boundary: default 1.6:1 falls below WCAG 1.4.11 3:1 requirement. */
   --vp-input-border-color: var(--vp-c-text-2);
 }
 
-
-/* Keeps a visible boundary on the nav menu button under forced-colors. */
-.VPFlyout > .button {
+/* Preserves a visible boundary on navigation menu buttons and sidebar group controls under forced-colors. */
+.VPFlyout > .button,
+.VPSidebarItem .item[role="button"] {
   border: 1px solid transparent;
 }
 
-/* "On this page" links wrap instead of being cut with an ellipsis, which clipped them at 200% zoom
-   and under WCAG 1.4.12 text spacing. */
+/* Start the desktop sidebar below the fixed navbar so it never overlaps navbar focus targets (WCAG 2.4.11). */
+@media (min-width: 960px) {
+  .Layout > aside.VPSidebar {
+    top: var(--vp-nav-height);
+    padding-top: 16px;
+  }
+
+  .Layout > aside.VPSidebar .curtain {
+    display: none;
+  }
+
+  .VPNavBar.has-sidebar .title {
+    background-color: var(--vp-sidebar-bg-color);
+  }
+}
+
+/* Wrap "On this page" links cleanly instead of clipping with ellipses at 200% zoom or under WCAG 1.4.12 text spacing. */
 .VPDocAsideOutline .VPDocOutlineItem .outline-link {
   padding: 6px 0;
   line-height: 20px;
@@ -58,7 +73,7 @@
   overflow: visible;
 }
 
-/* One visible focus ring for links, buttons and code-group tabs, in both themes. */
+/* Consistent high-contrast focus ring across links, buttons, and code-group tabs in both themes. */
 :focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
@@ -69,7 +84,7 @@
   outline-offset: -2px;
 }
 
-/* Home page: the three steps side by side on wide screens. */
+/* Home page: three-column workflow grid on wide screens. */
 .dsaf-steps {
   display: grid;
   gap: 16px;
@@ -82,19 +97,36 @@
 }
 
 .dsaf-steps > div {
-  padding: 8px 24px 16px;
+  padding: 16px 24px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
   background-color: var(--vp-c-bg-soft);
 }
 
-/* Home page: keep prose lines readable in the wide home container. */
+/* Home page: keep prose measures readable inside the wide home container. */
 .VPHome .vp-doc p,
 .VPHome .vp-doc li {
   max-width: 65ch;
 }
 
-/* Home page: the screenshot that matches the current theme. */
+/* Home page: balanced hero headline wrapping and clean demo action spacing. */
+.VPHero .text {
+  text-wrap: balance;
+}
+
+.dsaf-demo-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.dsaf-demo-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+/* Home page: theme-matched preview shell showcase image. */
 .VPHome .vp-doc .dsaf-showcase {
   max-width: none;
 }

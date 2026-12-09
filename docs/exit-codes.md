@@ -1,152 +1,132 @@
-# Exit codes
+# Exit Codes & Coverage
 
-The exit codes of each `dsaf` command and what a CI job should do with them. This page describes DSAF `2026.12.4` and was checked against `computeCiVerdict` in `skill/scripts/ci-report.mjs`, the `hook check` entry in `skill/scripts/dsaf-hook.mjs` and `bin/dsaf.mjs`, and by running the cases in the table under "Cases that were run" below.
+Every DSAF command distinguishes cleanly between a passing check, a policy gate failure, a configuration or usage error, and an incomplete analysis so Continuous Integration pipelines never misinterpret a broken run as green.
 
-## `dsaf check`, `dsaf audit`, `dsaf hook check`
+## 1. Exit codes for `dsaf check`, `dsaf audit`, and `dsaf hook check`
 
-| Code | Meaning | What to do in CI |
+| Code | Meaning | Recommended pipeline action |
 |---|---|---|
-| `0` | Pass. No finding at the gated level. | Continue. |
-| `1` | The gate failed: findings at the gated level, or one of the opt-in conditions below. | Fail the job. The report says what to fix. |
-| `2` | Usage, configuration or input error: unknown flag, invalid flag value, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, a locked setting overridden, `--fail-on-new` without `--finding-baseline`. Nothing was analysed. | Fail the job. Fix the command or the config. |
-| `3` | The tool could not finish: a file in scope could not be read, crashed the analyser or is nested deeper than 256 levels, a token JSON file could not be parsed, or the worker process died. The files that were analysed are still reported, but the result is not a pass. | Fail the job. The cause is the tool or a file it could not process, and the audited code may be fine. The file and the reason are in `files.failed`. |
-| `130`, `143` | Interrupted by SIGINT or SIGTERM (forwarded to the worker). | The job was cancelled. |
+| `0` | **Pass.** Zero findings active at or above the gated tier. | Continue pipeline. Inspect `coverageStatus` if strict coverage is required. |
+| `1` | **Gate failed.** Active findings at or above the gated tier, or an opt-in failure condition triggered. | Fail the job and inspect the findings report. |
+| `2` | **Usage, configuration, or input error.** Unknown flag, invalid flag value, missing target, malformed `dsaf.config.json` or `.dsaf/waivers.json`, overridden lock, or `--fail-on-new` without `--finding-baseline`. Zero files analyzed. | Fail the job and fix the invocation or policy file. |
+| `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, nested deeper than 256 levels, contained invalid token JSON, or terminated a worker process. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
+| `130`, `143` | **Interrupted** by `SIGINT` or `SIGTERM` (forwarded to worker processes). | Treat as canceled run. |
 
-A gate failure wins over an incomplete run: findings at the gated level plus an unreadable file exits `1`.
+A gate failure takes precedence over an incomplete run: active gated findings alongside an unreadable file exit with `1`.
 
-With `--json`, a run that ends with `2` or `3` before it has a result prints `{ "schema": "dsaf-error/1", "error": { "code", "message", "exitCode" } }` on stdout (`code` is `usage_or_input_error` or `internal_error`). A run that ends with `3` because of a failed file prints its normal document, with the file under `files.failed`.
+With `--json`, runs exiting `2` or `3` prior to producing results print `{ "schema": "dsaf-error/1", "error": { "code", "message", "exitCode" } }` (`code` is `usage_or_input_error` or `internal_error`). Runs exiting `3` because individual files failed emit their normal result document with failing entries listed under `files.failed`.
 
-### What the gate is
+### Gate tier threshold (`--fail-on`)
 
-`--fail-on floor|reflex|finish|none` sets the lowest tier that fails the build. The default is `floor`.
+`--fail-on floor|reflex|finish|none` configures the lowest finding tier that triggers exit code `1` (default `floor`).
 
-| `--fail-on` | Exits `1` when there are |
+| `--fail-on` value | Fails with exit code `1` when active |
 |---|---|
-| `floor` | Floor findings |
-| `reflex` | Floor or Reflex findings |
-| `finish` | Floor, Reflex or Finish findings |
-| `none` | never, because of findings |
+| `floor` | `Floor` findings |
+| `reflex` | `Floor` or `Reflex` findings |
+| `finish` | `Floor`, `Reflex`, or `Finish` findings |
+| `none` | Never fails on findings (opt-in conditions below still apply) |
 
-Which findings are Floor depends on the gate profile (`--profile`, default `wcag22-aa`) and on `rules` in [`dsaf.config.json`](configuration.md). On `dsaf hook check` without `--fail-on`, the gate is the `--tier` selection (default `floor`).
+Which rules count as `Floor` depends on `--profile` (default `wcag22-aa`) and `rules` in [`dsaf.config.json`](configuration.md). On `dsaf hook check` without `--fail-on`, the `--tier` flag determines the gate (`floor` by default).
 
-### Opt-in conditions that also exit `1`
+### Opt-in failure conditions (also exit `1`)
 
-| Flag | Condition |
+| Flag / configuration | Trigger condition |
 |---|---|
-| `--fail-on-unused-ignores` (`check`, `audit`, `hook check`) | A `dsaf-ignore` comment suppresses nothing (stale waiver). Implies `--report-unused-ignores`. |
-| `--fail-on-unanalysed` (`check`, `audit`, `hook check`; or `failOnUnanalysed` in the config) | No file was analysed, or at least one file was skipped (too large, binary, unsupported type). |
-| `--fail-on-new` with `--finding-baseline <file>` (`check`, `audit`) | A finding that is not in the baseline. Without `--finding-baseline` the flag is a usage error (exit `2`). |
-| `--fail-on-soft-skip` (`check`, `audit`) | A check was skipped (verdict `soft_skip`). The only check that can be skipped: browser checks were asked for (`--url`, `--storybook`, `--cdp`) with `--allow-soft-skip`, and Playwright or its browser is missing. |
+| `--fail-on-unused-ignores` (`check`, `audit`, `hook check`) | An inline `dsaf-ignore` comment suppresses zero findings (implies `--report-unused-ignores`). |
+| `--fail-on-unanalysed` (`check`, `audit`, `hook check`; or `failOnUnanalysed: true`) | Zero files were analyzed, or at least one file was skipped (size limit, binary, unsupported type). |
+| `--fail-on-new` with `--finding-baseline <file>` (`check`, `audit`) | One or more active findings are absent from the baseline (`--fail-on-new` alone exits `2`). |
+| `--fail-on-soft-skip` (`check`, `audit`) | Browser checks were requested with `--allow-soft-skip` while Playwright was missing (`soft_skip`). |
 
-These conditions are independent of `--fail-on`: `--fail-on none` turns off the finding gate only.
+Opt-in conditions operate independently of `--fail-on`: passing `--fail-on none` suppresses only finding-tier failures.
 
-A baseline by itself does not change the gate: with `--finding-baseline` and the default `--fail-on floor`, baselined Floor findings still exit `1`. To fail only on new findings, add `--scope-new --fail-on-new` (see [CI recipes](ci-recipes.md)).
+Passing `--finding-baseline` without `--scope-new` still fails on baselined `Floor` findings under `--fail-on floor`. To gate strictly on newly introduced findings, pass `--finding-baseline <file> --scope-new --fail-on-new` ([Continuous Integration Recipes](ci-recipes.md)).
 
-A soft skip also exits `1` without the flag when the run is on a protected branch: `GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` is `main`, `master` or `release/...`.
+A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`).
 
-### When Playwright is missing
+## 2. Behavior when Playwright is absent
 
-A missing browser stops the run unless you allow the skip.
-
-| Command | Result |
+| Command | Result without Playwright |
 |---|---|
-| `dsaf runtime`, `dsaf inspect` | Exit `2`, message `Playwright not found`. |
-| `dsaf check` / `dsaf audit` with `--url`, `--storybook` or `--cdp` | Exit `2`, message `runtime audit failed: … Playwright not found`. With `--allow-soft-skip`: the static checks run, the verdict is `soft_skip`, exit `0` (exit `1` on a protected branch, see above). |
+| `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`. |
+| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` on protected branches). |
 
-### Coverage status
+## 3. Coverage reporting (`files` and `coverageStatus`)
 
-JSON output carries a `files` object with the discovered and analysed counts and the excluded, skipped and failed files (each with a `reason`), and a `coverageStatus`: at the top level in `dsaf hook check --json`, under `ciVerdict` in `dsaf check --json` and `dsaf audit --json`.
+JSON outputs include a `files` object with exact counts and lists (`discovered`, `analysed`, `excluded`, `skipped`, `failed`, each skipped/failed entry carrying `reason`), paired with `coverageStatus` (top-level in `dsaf hook check --json`, under `ciVerdict` in `check --json` and `audit --json`).
 
-| `coverageStatus` | Meaning | Exit code by itself |
+| `coverageStatus` | Meaning | Default exit code |
 |---|---|---|
-| `complete` | Every file in scope was analysed. | `0` |
-| `partial` | Some files were skipped (for example larger than the size limit, 1000000 bytes by default). | `0`, or `1` with `--fail-on-unanalysed` |
-| `no_files` | Nothing was analysed. | `0`, or `1` with `--fail-on-unanalysed` |
-| `incomplete` | A file could not be read, crashed the analyser, or is nested deeper than 256 levels (`too-deeply-nested (> 256 levels)`). The other files are analysed and reported. | `3` |
+| `complete` | Every in-scope file was analyzed. | `0` |
+| `partial` | One or more files were skipped (for example exceeding the 1 MB default limit). | `0` (`1` with `--fail-on-unanalysed`) |
+| `no_files` | Zero files in scope were analyzed. | `0` (`1` with `--fail-on-unanalysed`) |
+| `incomplete` | A file was unreadable, crashed analysis, or exceeded 256 nesting levels (`too-deeply-nested (> 256 levels)`). | `3` |
 
-### Values that only exist at runtime (`unknownValues`)
+## 4. Runtime-only attribute expressions (`unknownValues`)
 
-The static scanner reads nine attributes beyond the literal in the tag: `alt`, `aria-label`, `aria-labelledby`, `role`, `href`, `type`, `autocomplete`, `lang`, `title`. When the value is a name or a dotted member read (`alt={altText}`, `aria-label={labels.close}`, `:title="frameTitle"`) it is resolved if that is certain:
+The static scanner resolves nine markup attributes beyond raw string literals (`alt`, `aria-label`, `aria-labelledby`, `role`, `href`, `type`, `autocomplete`, `lang`, `title`) whenever a variable or dotted member expression (`alt={altText}`, `aria-label={labels.close}`, `:title="frameTitle"`) resolves unambiguously to:
 
-- one `const` in the same file whose initializer is a string, a template without `${}`, a number, a boolean or an object literal of those (at the top level of a `.jsx`/`.tsx`/`.js`/`.ts` file; anywhere in the script of a `.vue`/`.svelte`/`.astro` file), or
-- a named import of such an `export const` from a relative module in the same repository, with at most one `export { x } from "./y"` in between (never `node_modules`, default or namespace imports, `export *`, dynamic imports),
+- a single local `const` initializer holding a literal string, non-interpolated template, number, boolean, or nested object literal of those types, or
+- a named import of such an `export const` from a relative module in the same repository (allowing at most one intermediate `export { x } from "./y"` re-export; never `node_modules`, default/namespace imports, `export *`, or dynamic imports),
 
-and only when the name has no other binding in the file: every other occurrence must be an attribute name or the start of an attribute value. A name that is also a parameter, a destructured prop, a call argument or plain text is not resolved.
+provided the identifier has no conflicting local bindings (parameters, destructured properties, call arguments).
 
-Everything else (props, state, call results, conditional expressions, `{alt}` shorthand, and `{...spread}` on an element a naming rule reads) is unknown. The rule that would have read the value does not report it and does not treat it as a pass; an `<input>` whose `type` is unknown is not checked for a label, and an `<img>` whose `role` is unknown is not checked for `alt`. The count is in the JSON of `dsaf hook check` and `dsaf check` / `dsaf audit`:
+Expressions resolved only at runtime (props, component state, function calls, conditionals, JSX `{...spread}`) are recorded in `unknownValues: { count, byRule }` rather than producing false positives or false passes. For example, an `<input>` with a dynamic `type` is not checked for a missing label statically, and `dsaf hook check` emits a `DSAF_HOOK_UNKNOWN:` notice on `stderr`. Files whose results depend on relative imports bypass `--cache`.
 
-```json
-"unknownValues": { "count": 3, "byRule": { "dsaf/a11y-button-name": 2, "dsaf/a11y-label": 1 } }
-```
+## 5. Verdict resolution (`ciVerdict`)
 
-`dsaf hook check` also prints one `DSAF_HOOK_UNKNOWN:` line on stderr when the count is above zero, and the check summary and `audit-summary.md` carry one "Unknown values" line. The count never changes the exit code. A file whose result depended on another module is not stored by `--cache`.
+`ciVerdict` (`dsaf-ci-verdict/1`) in `dsaf check --json` and `dsaf audit --json` resolves `status` and `exitCode` in priority order (first match wins):
 
-### Verdict
-
-`ciVerdict` in `check` and `audit` JSON (`dsaf-ci-verdict/1`) carries `status` and `exitCode`. The first row that applies wins.
-
-| `status` | When | `exitCode` |
+| `status` | Condition | `exitCode` |
 |---|---|---|
-| `dry_run` | The run was a dry run. | `0` |
-| `hard_fail` | Findings at the gated level, or an opt-in condition above (`gateFailures` names it). | `1` |
-| `incomplete` | A file in scope failed. | `3` |
-| `soft_skip` | A check was skipped. | `0`; `1` (reported as `hard_fail`, `softSkipOnProtected: true`) with `--fail-on-soft-skip` or on a protected branch |
-| `no_files`, `partial` | Nothing was analysed, or some files were skipped. | `0`, or `1` with `--fail-on-unanalysed` |
-| `success` | None of the above. | `0` |
+| `dry_run` | Dry run requested. | `0` |
+| `hard_fail` | Active findings at or above the gated tier, or an opt-in `gateFailures` trigger. | `1` |
+| `incomplete` | One or more in-scope files failed analysis. | `3` |
+| `soft_skip` | Browser verification skipped under `--allow-soft-skip`. | `0` (`1` as `hard_fail` with `--fail-on-soft-skip` or on protected branches) |
+| `no_files`, `partial` | Zero files analyzed, or some files skipped. | `0` (`1` with `--fail-on-unanalysed`) |
+| `success` | Clean, complete pass. | `0` |
 
-`dsaf hook check --json` has no `ciVerdict`; read `passed`, `coverageStatus` and the process exit code.
+`dsaf hook check --json` reports top-level `passed`, `coverageStatus`, and the process exit code instead of `ciVerdict`. If a worker process terminates unexpectedly under `--json`, DSAF prints a valid `dsaf-error/1` JSON envelope (`exitCode: 3`).
 
-When the worker process is killed and `--json` was passed, the wrapper prints `{ "schema": "dsaf-error/1", "error": { "code": "internal_error", "exitCode": 3, ... } }` so a parser never sees empty output.
+## 6. Exit codes for `dsaf runtime`, `dsaf tokens`, and utility commands
 
-## `dsaf runtime` and `dsaf tokens`
-
-Both use the same four codes and accept `--fail-on floor|reflex|finish|none`.
-
-| Command | `0` | `1` | `2` | `3` |
+| Command | Exit `0` | Exit `1` | Exit `2` | Exit `3` |
 |---|---|---|---|---|
-| `dsaf runtime <page>` | Every page passed | A page failed (default `--fail-on floor`) | Usage or input error; Playwright not found | The tool could not finish |
-| `dsaf tokens <dir>` | Default: always, when the token files could be read (`--fail-on none`) | Only with `--fail-on floor\|reflex\|finish`, when a finding at that level is active | Usage or input error | A token file is unreadable or not valid JSON (`invalidTokenFiles`, `coverageStatus: "incomplete"`) |
+| `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) |
+| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json` or usage error | — |
+| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json` or broken lock | — |
+| `dsaf doctor` | All diagnostics passed | Diagnostic check failed | Usage/input error | — |
+| `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input error | — |
+| `dsaf baseline write` | Baseline written | — | Would increase entries without `--allow-increase` | — |
+| `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input error | — |
 
-## Other commands
+## 7. Verified exit code behavior matrix
 
-| Command | `0` | `1` | `2` |
-|---|---|---|---|
-| `dsaf waivers list [dir]` | Waivers listed (or none found); expired entries do not change the code | not used | Malformed `.dsaf/waivers.json`, usage error |
-| `dsaf config [dir]` | Config printed (or `null`) | not used | Invalid config |
-| `dsaf doctor` | Every check passed | A check failed | Usage or input error |
-| `dsaf update --check` | Checked | Only with `--fail-if-outdated`, when something is outdated | Usage or input error |
-| `dsaf baseline write` | Baseline written | not used | Would add entries without `--allow-increase`, or usage error |
-| `dsaf setup`, `dsaf mcp install`, `dsaf hook install` | Files written (or listed with `--dry-run`) | not used | Usage or input error |
-| Unknown command | | | `2` |
-
-## Cases that were run
-
-Each line was run with this version in an empty temporary directory.
-
-| Case | `hook check` | `check` / `audit` |
+| Scenario | `hook check` | `check` / `audit` |
 |---|---|---|
 | Empty directory | `0`, `coverageStatus: "no_files"` | `0`, `status: "no_files"` |
-| Empty directory, `--fail-on-unanalysed` | `1` | `1` |
-| One HTML file with an `<img>` without `alt` (Floor) | `1` | `1`, `status: "hard_fail"` |
-| The same, `--fail-on none` | `0` | `0` |
-| Unknown flag | `2` | `2` (`dsaf-error/1` with `--json`) |
-| Invalid `--fail-on` or `--profile` value, missing target, unknown key in `dsaf.config.json`, malformed `.dsaf/waivers.json` | `2` | `2` |
-| One CSS file of 1.68 MB next to a clean page | `0`, `partial`, file under `files.skipped` with `too-large (1680000 bytes > 1000000)` | `0`, `status: "partial"` |
-| The same, `--fail-on-unanalysed` | `1` | `1` |
-| One file without read permission | `3`, `incomplete`, file under `files.failed` with `unreadable (EACCES)` | `3`, `status: "incomplete"` |
-| A Floor finding and an unreadable file | `1` | `1` |
-| One `.jsx` file with JSX nested 300 levels deep | `3`, one entry in `files.failed`: `too-deeply-nested (> 256 levels)`; the other file is analysed | `3`, `status: "incomplete"` |
-| A `dsaf-ignore` comment that suppresses nothing | `0` | `0` |
-| The same, `--fail-on-unused-ignores` (also with `--fail-on none`) | `1` | `1`, `gateFailures: ["unused-ignores"]` |
-| `--fail-on-new` without `--finding-baseline` | `2` (flag not accepted) | `2` |
-| `--finding-baseline` + `--fail-on none --fail-on-new`, nothing new | not applicable | `0` |
-| The same after adding a file with a new finding | not applicable | `1` |
-| Expired entry in `.dsaf/waivers.json` | | `0` (one Reflex finding `dsaf/waiver-expired`); `1` with `--fail-on reflex` |
-| Token JSON that does not parse | | `3` (`dsaf tokens`: `3`) |
-| `--changed HEAD` with a logic-only diff | | `0`: the diff class is reported, nothing is skipped |
-| `--url index.html` without Playwright installed | | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
+| Empty directory with `--fail-on-unanalysed` | `1` | `1` |
+| HTML `<img>` missing `alt` (`Floor`) | `1` | `1`, `status: "hard_fail"` |
+| Same input with `--fail-on none` | `0` | `0` |
+| Unknown flag | `2` | `2` (`dsaf-error/1` under `--json`) |
+| Invalid `--fail-on` / `--profile`, unknown configuration key, malformed waiver | `2` | `2` |
+| 1.68 MB stylesheet next to a clean page | `0`, `partial`, `too-large (1680000 bytes > 1000000)` | `0`, `status: "partial"` |
+| Same input with `--fail-on-unanalysed` | `1` | `1` |
+| File lacking read permission | `3`, `incomplete`, `unreadable (EACCES)` | `3`, `status: "incomplete"` |
+| Floor finding alongside unreadable file | `1` | `1` |
+| `.jsx` nested > 256 levels | `3`, `too-deeply-nested (> 256 levels)` (other files still analyzed) | `3`, `status: "incomplete"` |
+| Unused `dsaf-ignore` comment | `0` | `0` |
+| Same input with `--fail-on-unused-ignores` (even with `--fail-on none`) | `1` | `1`, `gateFailures: ["unused-ignores"]` |
+| `--fail-on-new` without `--finding-baseline` | `2` (unsupported flag) | `2` |
+| `--finding-baseline` + `--fail-on none --fail-on-new` (no new findings) | Not applicable | `0` |
+| Same setup after introducing a new finding | Not applicable | `1` |
+| Expired entry in `.dsaf/waivers.json` | — | `0` (`dsaf/waiver-expired` Reflex); `1` with `--fail-on reflex` |
+| Unparseable token JSON | — | `3` (`dsaf tokens`: `3`) |
+| `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
+| `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`dsaf runtime`: `2`) |
 
-## Reading the code in a shell
+## 8. Handling exit codes in shell scripts
 
 ```bash
 set +e
@@ -154,12 +134,12 @@ npx -y @cyberskill/dsaf@2026.12.4 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in
-  0) echo "DSAF: pass" ;;
-  1) echo "DSAF: gate failed, see the findings"; exit 1 ;;
+  0) echo "DSAF: gate passed" ;;
+  1) echo "DSAF: gate failed — review findings"; exit 1 ;;
   2) echo "DSAF: usage or configuration error"; exit 2 ;;
-  3) echo "DSAF: analysis did not finish, the result is not a pass"; exit 3 ;;
-  *) echo "DSAF: stopped with code $code"; exit "$code" ;;
+  3) echo "DSAF: analysis incomplete — not a pass"; exit 3 ;;
+  *) echo "DSAF: exited unexpectedly with code $code"; exit "$code" ;;
 esac
 ```
 
-Platform snippets are in [CI recipes](ci-recipes.md).
+Platform workflow snippets are in [Continuous Integration Recipes](ci-recipes.md).

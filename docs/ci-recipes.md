@@ -1,23 +1,25 @@
-# CI recipes
+# Continuous Integration Recipes
 
-DSAF `2026.12.4`. Each recipe pins the version, uploads the reports the platform can show, and fails the job on the [exit codes](exit-codes.md) `1`, `2` and `3`.
+Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.4`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
 
-Flags used below (all on `dsaf check` and `dsaf audit`):
+## Common reporting flags (`dsaf check` and `dsaf audit`)
 
-| Flag | Output |
+| Flag | Generated artifact |
 |---|---|
-| `--sarif <file>` | SARIF 2.1.0 with `partialFingerprints`, rule `helpUri` and tags |
-| `--junit <file>` | JUnit XML, one test case per finding |
-| `--gitlab-codequality <file>` | GitLab Code Quality JSON |
-| `--metrics <file>` | `dsaf-metrics/1` JSON: verdict, file coverage, finding counts |
-| `--wcag-summary <file.json\|file.md>` | Findings per WCAG success criterion, with the criteria DSAF does not test |
-| `--fail-on floor\|reflex\|finish\|none` | The lowest tier that fails the job (default `floor`) |
+| `--sarif <file>` | Static Analysis Results Interchange Format (SARIF 2.1.0) with `partialFingerprints`, rule `helpUri` links, and taxonomy tags. |
+| `--junit <file>` | JUnit XML report with one test case per active finding. |
+| `--gitlab-codequality <file>` | GitLab Code Quality JSON report. |
+| `--metrics <file>` | `dsaf-metrics/1` JSON summary (verdict, file coverage, finding counts without source paths). |
+| `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
+| `--fail-on floor\|reflex\|finish\|none` | Minimum severity tier that fails the pipeline (default `floor`). |
 
-The static check needs Node 20 or later and nothing else. The update lookup is off when `CI=true`; the recipes for platforms that do not set it use `DSAF_OFFLINE=1` (see [network and privacy](network-and-privacy.md)). To install from an internal registry instead of `npx`, add `@cyberskill/dsaf` as a dev dependency and replace `npx -y @cyberskill/dsaf@2026.12.4` with `npx dsaf`.
+Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.4`.
 
 ## GitHub Actions
 
-The action (`action.yml`) writes the job summary, uploads SARIF to code scanning and comments on the pull request.
+### Composite GitHub Action (`action.yml`)
+
+The official GitHub Action writes job summaries, uploads SARIF 2.1.0 results to GitHub Code Scanning, and posts one updated summary comment on pull requests:
 
 ```yaml
 name: DSAF Gate
@@ -27,8 +29,8 @@ on:
     branches: [main]
 permissions:
   contents: read
-  security-events: write   # SARIF upload
-  pull-requests: write     # PR comment
+  security-events: write   # Upload SARIF to Code Scanning
+  pull-requests: write     # Post and update pull request summary
 jobs:
   dsaf:
     runs-on: ubuntu-latest
@@ -43,11 +45,11 @@ jobs:
           comment-pr: "true"
 ```
 
-`dsaf setup --with-ci` writes this workflow with the installed version, without the `profile` and `comment-pr` lines (both are the defaults); `--track-latest` writes `cyberskill-official/dsaf@v2026` instead of the exact version. The action writes `audit-summary.json` and `audit-summary.md` into `out-dir` (default `dsaf-audit-output`) and the SARIF file to `sarif-file` (default `dsaf.sarif`).
+Run `dsaf setup --with-ci` to generate `.github/workflows/dsaf-gate.yml` pinned to the exact installed release (pass `--track-latest` to use the floating `@v2026` tag instead). Outputs `audit-summary.json` and `audit-summary.md` are placed in `out-dir` (default `dsaf-audit-output`), and the SARIF report is written to `sarif-file` (default `dsaf.sarif`).
 
-Other inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` also writes `junit.xml`, `gl-code-quality-report.json`, `metrics.json` and `wcag-summary.md` into `out-dir`), `run-doctor`, `node-version` (default `22`), `dsaf-version` (default `bundled`: the CLI of the action's own tag). Outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. With `fail-on-floor: "true"` the action exits `1` when the audit (or `doctor`, with `run-doctor`) exited non-zero or reported a Floor finding; the audit's own exit code is in the error message.
+Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`.
 
-Use the CLI directly when you want JUnit or your own upload step:
+### Direct command-line workflow (custom report uploads)
 
 ```yaml
 jobs:
@@ -68,7 +70,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: dsaf.sarif
-      - name: Keep reports
+      - name: Archive reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -78,7 +80,7 @@ jobs:
             dsaf-metrics.json
 ```
 
-The `run` step fails on any non-zero exit code; `if: always()` keeps the uploads.
+`if: always()` ensures reports remain downloadable even when the gate fails.
 
 ## GitLab CI
 
@@ -97,10 +99,9 @@ dsaf:
       - dsaf-metrics.json
 ```
 
-- The job fails on exit `1`, `2` and `3`. `artifacts: when: always` keeps the reports.
-- GitLab shows the JUnit report on the pipeline and merge request, and the Code Quality report in the merge request widget. GitLab does not ingest SARIF, so the SARIF file is kept as a plain artifact.
-- To report findings without failing the pipeline, add `--fail-on none`. Exit `2` and `3` still fail the job.
-- To let only tool problems pass as warnings, use `allow_failure: { exit_codes: [3] }`.
+- Fails on exit codes `1`, `2`, and `3`, while `artifacts: when: always` preserves reports on failure.
+- Displays JUnit findings in the pipeline Tests view and Code Quality diffs inside the merge request widget.
+- Pass `--fail-on none` to report findings advisory-only while keeping exit codes `2` and `3` blocking, or configure `allow_failure: { exit_codes: [3] }` if incomplete runs should warn without blocking.
 
 ## Azure DevOps
 
@@ -132,13 +133,12 @@ steps:
       ArtifactName: CodeAnalysisLogs
 ```
 
-- The `script` step fails on any non-zero exit code. `succeededOrFailed()` publishes the reports after a failed check.
-- Findings appear on the Tests tab. The artifact name `CodeAnalysisLogs` is the one the "SARIF SAST Scans Tab" extension reads, if you have it installed.
-- Azure DevOps does not set `CI=true`, hence `DSAF_OFFLINE: "1"`.
+- Findings surface in the **Tests** tab; publishing to `CodeAnalysisLogs` integrates with the Azure DevOps SARIF SAST Scans Tab extension.
+- Azure DevOps does not set `CI=true`, so `DSAF_OFFLINE: "1"` prevents remote registry lookups.
 
 ## Jenkins
 
-This declarative pipeline needs Node 20 or later on the agent and the JUnit plugin.
+Requires Node.js 20 or later on the agent and the JUnit plugin:
 
 ```groovy
 pipeline {
@@ -155,11 +155,11 @@ pipeline {
             script: 'npx -y @cyberskill/dsaf@2026.12.4 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
           )
           if (code == 1) {
-            error('DSAF: gate failed, see the test report')
+            error('DSAF: gate failed — review findings report')
           } else if (code == 2) {
             error('DSAF: usage or configuration error')
           } else if (code != 0) {
-            error("DSAF: analysis did not finish (exit ${code}); the result is not a pass")
+            error("DSAF: analysis did not finish (exit ${code}); not a pass")
           }
         }
       }
@@ -174,27 +174,24 @@ pipeline {
 }
 ```
 
-- `returnStatus: true` gives the pipeline the exit code, so each code gets its own message.
-- With the Warnings Next Generation plugin, add `recordIssues tool: sarif(pattern: 'dsaf.sarif')` to the `post` block to show the SARIF findings.
-- Jenkins does not set `CI=true`, hence `DSAF_OFFLINE = '1'`.
+With the Warnings Next Generation plugin installed, add `recordIssues tool: sarif(pattern: 'dsaf.sarif')` in `post.always` to display SARIF annotations directly on builds.
 
-## Common additions
+## Common pipeline enhancements
 
-| Goal | Add |
+| Goal | Recommended flag or command |
 |---|---|
-| Keep the current rules as the gate after upgrading | `--rule-set 2026.12` keeps rules added later from blocking |
-| Fail only on findings that are new | `--finding-baseline .dsaf/baseline.json --scope-new --fail-on-new` (create the file with `dsaf baseline write . --out .dsaf/baseline.json`). Without `--scope-new`, baselined Floor findings still fail the gate. |
-| Write the baseline under a non-default gate | `dsaf baseline write . --out .dsaf/baseline.json --profile strict` (or `--rule-set 2026.12`). The file records both, and a check under another gate prints a warning. `dsaf baseline prune . --finding-baseline .dsaf/baseline.json` drops resolved entries. |
-| Fail on stale `dsaf-ignore` comments | `--fail-on-unused-ignores` |
-| See waivers that have expired or expire soon | `dsaf waivers list --expiring --days 30` (add `--json` for `dsaf-waivers-list/1`). It exits `0` on a readable file, whatever state the entries are in. |
-| Use more cores on a large repository | `--jobs auto` (cores minus one) or `--jobs <n>`. The findings are the same as without it. |
-| Reuse results of unchanged files between runs | `--cache`, and keep `.dsaf/cache` between jobs with your CI's cache step (`--cache-dir <dir>` puts it elsewhere). Set `DSAF_CACHE_KEY` from a CI secret so jobs on fresh runners can read each other's entries; without it each runner starts cold. Do not commit the directory. |
-| Check only the files a pull request changed | `dsaf hook check . --changed origin/main` (static rules only; needs the base ref in the clone, so fetch with enough depth). On `dsaf check` / `dsaf audit`, `--changed <baseRef>` still analyses every file; it only classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`) in the result. |
-| Fail when files were skipped or nothing was analysed | `--fail-on-unanalysed` |
-| Fail on warnings too | `--fail-on reflex` |
-| Reproducible `generated` timestamp | `SOURCE_DATE_EPOCH=<seconds>` |
-| Browser checks | Install `playwright` (and optionally `axe-core`) in the project, run `npx playwright install chromium`, pass `--url <dir or URL>`. A missing browser stops the job (exit 2) unless you pass `--allow-soft-skip` |
-| Audit dialogs, menus and other states behind an interaction | `dsaf runtime <page or URL> --actions states.json` ([format](configuration.md#action-states-for-dsaf-runtime)). Add `--fail-on-unreachable-action` so a state whose steps cannot be done fails the page instead of being reported as advice. |
-| Audit several pages at once | `dsaf runtime ... --concurrency 4` |
-| Run browser checks in a container that runs as root | Set `DSAF_NO_SANDBOX=1` (or pass `--no-sandbox` to `dsaf runtime`). Chromium cannot start in its sandbox as root; the launch error names both. |
-| Split a Storybook over parallel jobs | `dsaf runtime --storybook <url or index.json> --max-stories 500 --shard 1/4` in job 1, `--shard 2/4` in job 2, and so on. The shards are disjoint and together cover the first `--max-stories` stories (default 8). |
+| Keep existing rules steady across CLI upgrades | Pass `--rule-set 2026.12` (or set `"ruleSet"` in `dsaf.config.json`) so newly added rules never block existing builds. |
+| Fail only on newly introduced findings | Generate a baseline with `dsaf baseline write . --out .dsaf/baseline.json`, then pass `--finding-baseline .dsaf/baseline.json --scope-new --fail-on-new`. |
+| Write a baseline under a non-default gate | Pass `--profile strict` or `--rule-set 2026.12` to `dsaf baseline write`; prune resolved entries with `dsaf baseline prune . --finding-baseline .dsaf/baseline.json`. |
+| Fail on stale `dsaf-ignore` comments | Add `--fail-on-unused-ignores`. |
+| Audit expiring or expired waivers | Run `dsaf waivers list --expiring --days 30` (or add `--json`). |
+| Speed up large monorepos | Pass `--jobs auto` (cores minus one) or `--jobs <n>`. |
+| Cache per-file scan results between runs | Pass `--cache`, persist `.dsaf/cache` in your CI cache step (never commit it), and set a secret `DSAF_CACHE_KEY` across runners. |
+| Scope fast hooks to changed files | Run `dsaf hook check . --changed origin/main` (requires sufficient Git fetch depth). On `check`/`audit`, `--changed <baseRef>` scans all files and reports visual-impact diff classification. |
+| Fail on skipped or zero analyzed files | Add `--fail-on-unanalysed`. |
+| Gate on warnings as well as blockers | Add `--fail-on reflex`. |
+| Reproducible timestamps | Set `SOURCE_DATE_EPOCH=<unix-seconds>`. |
+| Enable browser verification | Install `playwright` (and `axe-core`), run `npx playwright install chromium`, and pass `--url <dir-or-url>` (add `--allow-soft-skip` if Playwright is optional). |
+| Audit interactive UI states | Run `dsaf runtime <target> --actions states.json` ([Action States](configuration.md#action-states-for-dsaf-runtime)); add `--fail-on-unreachable-action` to fail unreachable steps. |
+| Run browser checks inside root containers | Set `DSAF_NO_SANDBOX=1` or pass `--no-sandbox` to `dsaf runtime`. |
+| Shard Storybook across parallel jobs | Pass `dsaf runtime --storybook <url-or-index> --max-stories 500 --shard 1/4`, `--shard 2/4`, etc. across runners. |

@@ -1,11 +1,11 @@
 ---
 name: Bug
-about: A crash, a wrong exit code, or output that does not match the documentation
+about: Report a crash, unexpected exit code, or behavior that diverges from documentation
 labels: bug
 ---
 
-**DSAF version, Node version, operating system:**
+**DSAF version, Node.js version, and operating system:**
 
-**Command:**
+**Command executed:**
 
-**Expected / actual** (include the exit code and, for crashes, the output with `DSAF_DEBUG=1`):
+**Expected versus actual behavior** (include exit code and stack trace via `DSAF_DEBUG=1` if applicable):

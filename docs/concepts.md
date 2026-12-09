@@ -1,0 +1,85 @@
+# Core Concepts & Architecture
+
+DSAF (Design System Audit Framework) combines static source analysis, design token verification, component adoption telemetry, live browser verification, and policy governance into one cohesive system. Rather than enforcing a single checklist on every codebase, DSAF classifies the repository first and applies matching standards.
+
+## 1. Three adaptive audit modes
+
+Run `dsaf recon <directory-or-url>` to inspect what DSAF detects before running an audit.
+
+| Audit Mode | Code | When DSAF selects it | Primary audit focus |
+|---|---|---|---|
+| **Design System Mode** | `Mode S` | The repository exports UI components or design system packages, defines W3C Design Tokens (`tokens/*.json`), includes Storybook stories, or carries a root `DESIGN.md`. | Token graph integrity, light/dark parity, semantic role contrast, stylesheet proliferation, Storybook story coverage, React Server Component barrel safety, `DESIGN.md` completeness, four-way Figma triangulation, and live component verification. |
+| **Conformance Mode** | `Mode C` | An application consumes an internal or external design system package, structured token package, Tailwind `@theme` contract, or Figma Code Connect mappings. | Token compliance percentage, scale-aware drift (`exact`, `near`, `novel`), design system component adoption versus raw HTML elements, property overrides and `deprecatedProps`, inconsistent one-off component variants (`N-of-1` clusters), multi-route consistency, and live `--brand DESIGN.md` checks. |
+| **Product Mode** | `Mode P` | A web application or prototype uses custom stylesheets or utility classes without a formal design system. | Web Content Accessibility Guidelines (WCAG) 2.2 Level AA compliance, Accessible Perceptual Contrast Algorithm (APCA) contrast targets, `44x44` pixel mobile touch targets, overflow clipping, interactive keyboard behaviors, deterministic visual craft, advisory AI-slop detection, and optional starter `DESIGN.md` generation. |
+
+## 2. Four Surface Modes
+
+In addition to architectural topology, `dsaf recon` identifies the product's primary **Surface Mode** so visual and usability criteria reflect what the interface is built to accomplish:
+
+- **`Persuade`:** Marketing, pricing, and launch pages evaluated for focal hierarchy, call-to-action clarity, and visual restraint.
+- **`Operate`:** Dashboards, editors, settings screens, and data tables evaluated for scanability, layout density, keyboard efficiency, and sibling control consistency.
+- **`Read`:** Documentation sites, articles, and release logs evaluated for typographic hierarchy, comfortable line length (`45ch` to `75ch`), and findability.
+- **`Experience`:** Interactive canvases, galleries, and spatial showcases where the primary artifact leads the visual composition.
+
+## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
+
+Every one of DSAF's 141 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+
+| Tier | Default severity | Can it be waived? | Role in quality gates |
+|---|---|---|---|
+| **Floor** | `error` | Inline `dsaf-ignore` comments are rejected (`dsaf/floor-waiver-rejected`). Central waivers require `allowFloorWaivers: true` plus `approvedBy` and `expires` in `.dsaf/waivers.json`. | Non-negotiable accessibility, keyboard focus, contrast, motion safety, broken-image, runtime script error, and policy integrity checks. Blocks the default gate with exit code `1`. |
+| **Reflex** | `warning` | Inline `/* dsaf-ignore <rule-id> -- <concrete reason >= 12 chars> */` or central waiver with SHA-256 `evidence` receipt. | Design system drift, hardcoded colors, `!important` overrides, off-grid spacing, deprecated property usage, disabled cursor hints, and visual craft heuristics. Fails when `--fail-on reflex` is set. |
+| **Finish** | `note` | Advisory (`--report-unused-ignores` flags obsolete `dsaf-ignore` comments). | Story coverage cues, low component adoption cues, orphan semantic variables, stylesheet proliferation census, heading orphan balance, and the advisory `0..100` AI-slop score. |
+
+### Gate profiles
+
+`--profile <name>` (or `DSAF_PROFILE` / `"profile"` in `dsaf.config.json`) determines which Floor rules are enforced as blockers in a given environment. Demoted Floor findings remain visible at `Reflex` with a `demotedBy` metadata tag.
+
+- **`wcag22-aa` (default):** Enforces Web Content Accessibility Guidelines 2.2 Level A and AA Floor rules plus tool-integrity rules (rejected waivers, scorecard regressions).
+- **`wcag21-aa`:** Same baseline as `wcag22-aa`, excluding criteria introduced specifically in WCAG 2.2 (such as Focus Not Obscured `2.4.11`, Pointer Cancellation `2.5.2`, and Label in Name `2.5.3` checks where mapped).
+- **`design-system`:** Enforces everything in `wcag22-aa` plus design system governance, token contrast, React Server Component barrel safety, and engineering hygiene rules.
+- **`strict`:** Enforces every Floor rule across the entire catalog alongside `axe-core` best-practice rules.
+
+## 4. Four-vertex design system triangulation
+
+Design systems break silently when design tools, token packages, documentation, and production stylesheets drift apart. DSAF verifies alignment across up to four vertices using `dsaf figma-diff` and `dsaf design-md`:
+
+1. **Defined:** W3C Design Tokens (`tokens/*.json`) and CSS custom properties (`var(--*)`).
+2. **Designed:** Exported Figma variables and Code Connect mappings (`*.figma.ts`, `*.figma.tsx`).
+3. **Shipped:** Computed CSS custom properties (`computedVars`) and rendered elements captured from live browsers (`dsaf runtime`).
+4. **Documented Intent:** Contrast-verified `DESIGN.md` specifications (`dsaf design-md` and `--brand DESIGN.md`).
+
+When Figma exports are unavailable, DSAF automatically degrades to two-vertex (**Defined vs. Shipped**) or three-vertex (**Defined vs. Shipped vs. Documented Intent**) verification without fabricating design data.
+
+## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
+
+For full design system, usability, and visual audits (`dsaf scorecard`), every criterion (`U01–U18`, `V01–V11`, `DS01–DS12`) uses a discrete `0 / 1 / 2 / N/A` scale:
+
+- **`2` (Pass):** Verified with zero active Blocker, Major, or Moderate findings.
+- **`1` (Partial):** Fundamentally functional with Minor/Moderate findings or incomplete runtime proof; must cite linked Finding identifiers.
+- **`0` (Fail):** Active Blocker, systemic Major finding, or missing required evidence.
+- **`N/A` (Not Applicable):** Excluded from the pillar denominator only when accompanied by explicit ownership metadata (`reason`, `owner`, `verifiedBy`; enforced strictly with `--strict-na`).
+
+In **Design System Mode (`Mode S`)**, `dsaf scorecard` enforces a **three-band anti-prose cap**: documentation claims (`prose`, up to 40%) can never yield a passing score of `2` if shipped code artifacts (`artifacts`, 40%) and automated or CI verification proof (`verification`, 20%) are both zero.
+
+### Design system maturity ladder
+
+| Level | Score range | Operational threshold |
+|---|---|---|
+| **L0 — Ad-Hoc** | `0 – 19.9` | Inline styles and arbitrary values without shared tokens or components. |
+| **L1 — Documented** | `20 – 39.9` | Static style guides only (capped by the 40% anti-prose rule). |
+| **L2 — Defined Baseline** | `40 – 59.9` | Core tokens and base primitives exist with manual governance. |
+| **L3 — Built & Shipped** | `60 – 74.9` | Automated token pipeline, core components, Storybook/previews, and runtime WCAG AA verification. Maximum level permitted for unverified self-audits. |
+| **L4 — Measured & Enforced** | `75 – 89.9` | Zero unresolved regressions, Continuous Integration drift gates, and measured adoption telemetry. |
+| **L5 — Optimizing & Agent-Ready** | `90 – 100` | Multi-platform token parity, automated four-vertex triangulation, external verification, and executable AI guardrails. |
+
+## 6. Dual-Track Preview Shell and Persona Matrix
+
+- **Dual-Track Preview Shell ([live demo](/demo/preview-shell.html)):** Rather than proposing abstract redesigns, DSAF workflows generate single-file HTML comparisons containing `Before`, `Track A` (minimal safe fix within the existing architecture), and `Track B` (structural upgrade). Every preview runs inside CSS `@container` frames (`1440px`, `768px`, `390px`) across light and dark modes, four data states (`default`, `empty`, `stress`, `error`), and interactive finding pins — and is itself verified by `dsaf runtime`.
+- **Signal-Driven Persona Matrix (`dsaf personas`):** Automatically synthesizes user personas from repository signals (such as high-density tables, right-to-left styles, form complexity, or AI agent states) merged with custom team definitions in `.dsaf/personas.custom.json`. Every defect in `dsaf audit --html` maps directly to the affected personas.
+
+## 7. Churn-proof baselines and cryptographic receipts
+
+- **Finding Baselines (`dsaf baseline write`):** Legacy findings are keyed by normalized file path, rule identifier, and normalized source snippet (`relPath::ruleId::normalizedValue`), or by route and story identifier for browser checks — never by raw line numbers. Refactoring or reformatting unrelated code never triggers false regressions when gating with `--finding-baseline <file> --scope new --fail-on-new`. Resolved entries are reported automatically for pruning (`dsaf baseline prune`).
+- **SHA-256 Receipts (`dsaf doctor --refresh-receipts`):** Waivers and `N/A` justifications can attach cryptographic `sha256:<64-hex>` file hashes in `evidence`. `dsaf doctor` and `dsaf check` detect modified or deleted evidence files as `dsaf/waiver-receipt-drift`.
+- **Visual-Impact Diff Classification (`dsaf classify-diff`):** Classifies unified Git diffs into `logic-only`, `appearance-only`, or `interaction-affecting` buckets so Continuous Integration workflows can route full browser and keyboard verification strictly when interaction or layout behavior changes.

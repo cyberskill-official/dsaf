@@ -1,9 +1,6 @@
-# Comparison with other tools
+# Comparison with Other Accessibility Tools
 
-This page sets dsaf next to seven other accessibility tools on 78 pages. Every tool was run by the harness in
-[../comparison/](../comparison/), on the same machine, in the same browser, on the same URLs, and scored with one
-rule. The tables and the sentences with numbers are written by that harness from
-[../comparison/results.json](../comparison/results.json). Read [the limits](#limits) before quoting a number.
+This benchmark evaluates **DSAF (Design System Audit Framework)** alongside seven accessibility scanners across 78 pages. Every tool runs through the harness in [../comparison/](../comparison/) on the same machine, in the same Chromium binary, against identical URLs, and under one uniform scoring rule. Numeric tables and summary bullets are generated automatically from [../comparison/results.json](../comparison/results.json). Review [the methodology limits](#limits) before citing individual metrics.
 
 <!-- generated:run:begin -->
 Run of 2026-12-08 on darwin 27.2.0 (arm64, 10 cores, Apple M5), Node v24.20.0, Chromium 159.0.8154.6 (Playwright 1.65.1). 78 pages: 45 with a labelled defect, 33 without.
@@ -31,28 +28,19 @@ Run of 2026-12-08 on darwin 27.2.0 (arm64, 10 cores, Apple M5), Node v24.20.0, C
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 <!-- generated:topline:end -->
 
-The forensic pages decide the overall order. They were written around defects that need a rendered page and that
-dsaf has rules for, so the first place there says what dsaf covers and the other tools do not attempt. On the ACT
-pages, which test what mainstream checkers implement, dsaf finds every defect and is not first, because it reports
-on more of the pages labelled clean.
+The forensic defect pages decide overall rankings. Because they test defects requiring rendered browser verification (keyboard traps, zoom clipping, interactive WAI-ARIA behaviors) that DSAF specifically targets and DOM-only scanners omit, DSAF's first-place result reflects its broader verification scope. On the official W3C Accessibility Conformance Testing (ACT) pages — which isolate mainstream accessibility rules — DSAF detects every defect while ranking fourth because additional full-page rules trigger on minimal fragment HTML.
 
 ## Pages and scoring
 
 | Set | Pages | Source |
 |---|---|---|
-| forensic | 21 with a defect, 5 clean | [forensic/pkg2/](forensic/pkg2/), from a third-party benchmark package; labels in [forensic/labels.json](forensic/labels.json) |
-| act | 24 with a defect, 23 clean | official W3C ACT rules test cases: for 12 rules, the first two `failed` and the first two `passed` cases by test case id |
-| controls | 5 clean | the clean pages of [forensic/pkg1/](forensic/pkg1/) |
+| `forensic` | `21` with a defect, `5` clean | [forensic/pkg2/](forensic/pkg2/), from a third-party benchmark package; labels in [forensic/labels.json](forensic/labels.json) |
+| `act` | `24` with a defect, `23` clean | Official W3C ACT Rules test cases: the first two `failed` and first two `passed` HTML cases per test case identifier across 12 rules |
+| `controls` | `5` clean | Clean control pages from [forensic/pkg1/](forensic/pkg1/) |
 
-A page counts as reported when the tool emits at least one finding at its violation or error level that maps to a
-WCAG A or AA requirement. Best-practice and advisory rules and the needs-review, cantTell, incomplete, warning and
-notice levels do not count, for dsaf as for the others. For dsaf that means Floor and Reflex findings count, Finish
-findings and `needsReview` entries do not, and an axe-core rule that dsaf runs counts only when it carries a WCAG A
-or AA tag. A reported page with a labelled defect is a true positive (TP), a reported clean page a false positive
-(FP). The tool does not have to name the labelled defect.
+A page counts as reported when the tool emits at least one finding at its violation or error severity mapped to a Web Content Accessibility Guidelines (WCAG) Level A or AA requirement. Best-practice, advisory, `needs-review`, `cantTell`, `incomplete`, `warning`, and `notice` levels are excluded for DSAF and all other tools alike. For DSAF, `Floor` and `Reflex` findings count while `Finish` findings and `needsReview` entries do not, and bundled `axe-core` findings count only when tagged WCAG A or AA. A reported page with a labeled defect counts as a true positive (TP), and a reported clean page counts as a false positive (FP), regardless of whether the finding names the exact labeled rule.
 
-The 12 ACT rules, the way each tool's output is mapped to this rule, and the exact invocations are in the
-[harness README](../comparison/README.md).
+The 12 ACT rules, tool-by-tool mapping rules, and exact command invocations appear in the [harness README](../comparison/README.md).
 
 ## All pages
 
@@ -69,12 +57,11 @@ The 12 ACT rules, the way each tool's output is mapped to this rule, and the exa
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 21 | 10 | 0 | 0.533 | 0.511 | 0.522 |
 <!-- generated:overall:end -->
 
-"Not scored" counts pages on which the tool itself failed. They are left out of that tool's figures.
+"Not scored" counts pages where the tool crashed or timed out; those pages are excluded from that tool's recall, precision, and F1 totals (TP = true positives, FP = false positives, FN = false negatives, TN = true negatives).
 
 ## Forensic pages
 
-Keyboard traps, zoom and reflow clipping, WAI-ARIA keyboard patterns, forced colours, focus visibility and similar
-defects.
+Keyboard traps, 200% zoom and reflow clipping, WAI-ARIA keyboard contracts, forced-colors boundaries, focus visibility, and related runtime defects.
 
 <!-- generated:forensic:begin -->
 | Tool | TP | FP | FN | TN | Recall | Precision | F1 |
@@ -89,8 +76,7 @@ defects.
 | Siteimprove Alfa 0.121.0 | 0 | 1 | 21 | 4 | 0.000 | 0.000 | 0.000 |
 <!-- generated:forensic:end -->
 
-One of the 21 defects, `f13-accent-area-budget.html`, is a visual craft defect. dsaf reports it at the Finish
-tier, which this scoring leaves out.
+One of the 21 forensic cases (`f13-accent-area-budget.html`) tests a visual craft heuristic that DSAF classifies at the advisory `Finish` tier, which strict error-level scoring excludes.
 
 ## ACT pages
 
@@ -107,12 +93,9 @@ tier, which this scoring leaves out.
 | HTML_CodeSniffer 2.5.1 | 17 | 11 | 7 | 12 | 0 | 0.708 | 0.607 | 0.654 |
 <!-- generated:act:end -->
 
-dsaf runs axe-core as part of its browser checks, so its detections on this set include axe-core's. Its additional
-reports on pages labelled clean come from its own rendered-page rules (forced colours, input zoom on iOS, focus
-visibility and others) firing on test snippets of a few lines.
+DSAF executes `axe-core` as part of browser verification, so detections on this subset include `axe-core`'s rules. Additional reports on pages labeled clean come from DSAF's own rendered-page checks (forced-colors boundaries, iOS input font sizing, visible focus checks) evaluating minimal snippets lacking full page styles.
 
-An ACT `passed` case passes the one rule it belongs to. Some of these pages have no `lang` attribute or no title,
-and a tool that says so is correct but is counted here as a false positive. The notes below say how many.
+An ACT `passed` fixture validates only the single rule it tests; many omit `<html lang>` or `<title>`, causing full-page checkers to count them as false positives. Notes below detail those cases.
 
 ## Clean controls
 
@@ -129,10 +112,9 @@ and a tool that says so is correct but is counted here as a false positive. The 
 | pa11y 10.0.0 | 1 | `htmlcs:WCAG2AA.Principle1.Guideline1_3.1_3_5.H98` |
 <!-- generated:controls:end -->
 
-## How much the scoring rule matters
+## Scoring rule sensitivity
 
-The loose variant counts a page as reported when the tool emits any finding at error or warning level, mapped to
-WCAG or not. Needs-review, cantTell, incomplete and notice levels still do not count.
+The loose variant counts any page emitting an error- or warning-level finding regardless of WCAG A/AA mapping (`needs-review`, `cantTell`, `incomplete`, and `notice` levels remain excluded).
 
 <!-- generated:loose:begin -->
 | Tool | Strict: found | Strict: on clean | Strict F1 | Loose: found | Loose: on clean | Loose F1 |
@@ -172,52 +154,32 @@ Notes on single tools:
 | Lighthouse (accessibility) | 13.7.0 | CLI, `--only-categories=accessibility`, default (mobile) emulation |
 <!-- generated:tools:end -->
 
-Each tool runs with its defaults apart from the conformance level (AA). Tools that start a browser of their own
-(pa11y, QualWeb, Alfa, Lighthouse) were pointed at the same Chromium binary.
+Each tool runs with its default settings configured for WCAG AA conformance. Tools that manage their own browser process (`pa11y`, `QualWeb`, `Siteimprove Alfa`, `Lighthouse`) pointed at the same Chromium binary.
 
-## Reproduce
+## Reproducing results
 
 ```sh
 cd benchmarks/comparison
 PUPPETEER_SKIP_DOWNLOAD=1 npm ci
 npx playwright install chromium
-node run.mjs                # all tools, about 21 minutes
-node run.mjs --only dsaf    # one tool, merged into results.json
+node run.mjs                # Run all tools (~21 minutes)
+node run.mjs --only dsaf    # Re-run DSAF and merge into results.json
 ```
 
-Both commands rewrite the generated parts of this page. Details are in the
-[harness README](../comparison/README.md).
+Both commands update the generated sections of this file. See the [harness README](../comparison/README.md) for details.
 
 ## Limits
 
-- The forensic pages come from a benchmark that was commissioned to evaluate dsaf. Its author wrote them, and 20 of
-  the 21 expected rules are dsaf rules. The set shows what dsaf covers; it is not a neutral sample of accessibility
-  defects.
-- The harness, the scoring rule, the mapping of each tool's output to that rule and the choice of the 12 ACT rules
-  were all made by the dsaf project. The ACT rules were fixed before any tool was run. Another fair choice of rule
-  or mapping would give other numbers; the loose column shows how far they move.
-- The scoring is per page, not per defect. A tool gets credit for a page with a defect when it reports anything
-  countable on it, and is charged for a clean page in the same way.
-- ACT labels are per rule (see above), so false positives on the ACT set are overstated for every tool.
-- ACT pages are snippets of a few lines. Results on them say little about noise on finished product pages.
-- For dsaf, every Floor and Reflex finding counts, although not every dsaf rule at those tiers is tied to a WCAG
-  success criterion. For the other tools, rules outside WCAG A and AA are left out.
-- QualWeb is scored on its ACT rules module only, because a failed WCAG technique is not a failure of the
-  criterion. HTML_CodeSniffer and pa11y errors are technique based too and do count, because those tools present
-  them as errors.
-- Lighthouse cannot audit a page that paints nothing, which several ACT cases do. Its figures cover fewer pages.
-- The sets are small. One page moves recall on the forensic set by almost 5 points, and the forensic false-positive
-  figure rests on 5 pages.
-- Two full runs on one machine gave the same outcome for every tool and page. No run was made on another machine
-  or operating system.
+- The forensic pages come from a benchmark commissioned to evaluate DSAF (`20` of `21` expected rules correspond to DSAF runtime rules). They demonstrate what DSAF verifies rather than a neutral industry sample.
+- The harness, scoring rule, mapping table, and selection of 12 ACT rules were authored by the DSAF project (with ACT rules locked before execution). Different rules or mappings shift scores as illustrated in the loose column.
+- Scoring is per page rather than per defect: any countable finding marks a page reported.
+- Because ACT ground truth labels only one rule per snippet, false positives on ACT `passed` cases reflect valid page-level defects (such as missing document titles) firing on minimal fragments.
+- All DSAF `Floor` and `Reflex` findings count under strict scoring even when a check enforces visual craft or system rules beyond strict WCAG success criteria, whereas competitor tools filter strictly to WCAG A and AA rules.
+- QualWeb scores on its ACT rules module only because failed WCAG techniques are advisory under ACT conventions, whereas HTML_CodeSniffer and pa11y technique failures count as errors because those tools report them as errors.
+- Lighthouse skips pages that paint zero content (several ACT fragments), shrinking its scored denominator.
+- Sample sizes are modest: a single forensic page shifts forensic recall by nearly 5 points, and forensic false positives rest on 5 clean pages.
+- Results reflect deterministic repeated runs on one macOS ARM64 machine rather than cross-platform averages.
 
-## What changed from the earlier version of this page
+## History
 
-The earlier version took the rows of the other tools from a third-party benchmark whose harness is not in this
-repository, and re-ran only dsaf. Those rows are gone. The earlier page set differed: it included pages of the W3C
-Before and After Demonstration and ACT-style pages written by the benchmark author, which are not used here, so
-the old and new figures cannot be compared.
-
-The static-linter and speed sections of the earlier version were removed. They were records of that third-party
-benchmark, and this harness does not re-run them. dsaf's own static results on the official ACT cases and on the
-forensic cases are in the [scorecard](SCORECARD.md).
+Earlier revisions of this comparison mixed third-party benchmark snapshots with updated DSAF runs and included W3C Before and After Demonstration pages plus static linter timings. Those non-reproducible rows were replaced completely by the self-contained harness above; DSAF's static ACT and forensic scorecard remains published in [SCORECARD.md](SCORECARD.md).

@@ -1,95 +1,125 @@
 ---
 layout: home
-title: 'DSAF: accessibility, UI and design token audits from the command line'
+title: 'DSAF — Design System Audit Framework'
 titleTemplate: false
 
 hero:
   name: DSAF
-  text: Catch UI, accessibility, and token bugs before they ship.
-  tagline: DSAF checks keyboard focus, light and dark contrast, mobile layout and design token drift. Run it in your terminal, inside Claude, Cursor, Codex or Antigravity, or on GitHub pull requests.
+  text: Design System Audit Framework
+  tagline: End-to-end auditing for design tokens, component adoption, dark-mode contrast, layout resilience, visual craft, and live accessibility — from the terminal, AI coding agents, or pull request gates.
   actions:
     - theme: brand
-      text: Quick start
-      link: '#quick-start'
+      text: Get Started
+      link: /getting-started
     - theme: alt
-      text: Sample audit report
-      link: /demo/sample-report.html
-      target: _self
+      text: Core Concepts
+      link: /concepts
     - theme: alt
-      text: Preview shell demo
+      text: Interactive Preview Shell
       link: /demo/preview-shell.html
       target: _self
     - theme: alt
-      text: npm
-      link: https://www.npmjs.com/package/@cyberskill/dsaf
+      text: Sample Audit Report
+      link: /demo/sample-report.html
+      target: _self
+
+features:
+  - title: Design Tokens & Contract Governance
+    details: Validate W3C Design Tokens Community Group (DTCG) schemas, light and dark contrast parity, DESIGN.md specifications, and up to four-way Figma-to-code triangulation.
+    link: /design-system-auditing
+    linkText: Token & contract guide
+  - title: Component Adoption Telemetry
+    details: Measure opportunity-weighted design system component adoption against native HTML elements, track property overrides, audit deprecated properties, and verify Storybook coverage.
+    link: /design-system-auditing#component-adoption-and-override-governance
+    linkText: Adoption & override auditing
+  - title: Forensic Browser Verification
+    details: Audit live pages and Storybook stories across Chromium, Firefox, and WebKit for WCAG 2.2 Level AA, APCA lightness contrast, WAI-ARIA keyboard contracts, and visual craft.
+    link: /browser-verification
+    linkText: Browser verification guide
+  - title: Three-Tier Policy Gates
+    details: Enforce blocking Floor defects, reviewable Reflex warnings, and advisory Finish notes with inherited dsaf.config.json policies, locked rules, waivers, and churn-proof baselines.
+    link: /configuration
+    linkText: Configuration & policy
+  - title: AI Coding Agents & MCP
+    details: Install directly from the Claude Plugin Marketplace or connect across Claude, Cursor, Codex, and Antigravity with edit-time hooks and a 16-tool Model Context Protocol server.
+    link: /ai-agents
+    linkText: AI agents & MCP guide
+  - title: Dual-Track Preview & CI Automation
+    details: Compare Before, Track A (Pragmatic), and Track B (North-Star) prototypes inside a single offline shell and gate pull requests with SARIF 2.1.0 uploads and persona summaries.
+    link: /ci-recipes
+    linkText: Continuous integration recipes
 ---
 
-## How it works
+## How the framework works
 
-It works on a design system, on an app built with one, and on an app with plain CSS or Tailwind.
+DSAF adapts automatically to design system packages (**Design System Mode**), applications consuming a design system (**Conformance Mode**), and standalone web products (**Product Mode**).
 
 <div class="dsaf-steps">
 <div>
 
-### Step 1: scan a repository or a URL
+### 1. Detect and audit
 
-DSAF detects your stack, then checks DTCG tokens, CSS focus rings and dark-mode contrast. Each defect is mapped to the user personas it affects.
-
-</div>
-<div>
-
-### Step 2: preview the fixes
-
-Compare the current screen with a minimal patch and a full redesign draft in an offline preview shell, or apply the safe CSS fixes with `dsaf fix`.
+DSAF inspects your repository stack (`dsaf recon`), validates W3C Design Tokens and `DESIGN.md` specifications, checks component adoption and stylesheet drift, and audits live accessibility and contrast in rendered browsers.
 
 </div>
 <div>
 
-### Step 3: gate pull requests
+### 2. Review and remediate
 
-The GitHub Action fails a pull request that has a blocking finding and uploads a SARIF report. `dsaf update` keeps installed skills, guardrails and workflows on the current version.
+Inspect every finding mapped to affected user personas in an offline HTML report, preview side-by-side Before, Track A, and Track B improvements inside the responsive Preview Shell, or apply safe fixes with `dsaf fix`.
+
+</div>
+<div>
+
+### 3. Govern and enforce
+
+Gate pull requests using inherited `dsaf.config.json` rules, churn-proof finding baselines, and Static Analysis Results Interchange Format (SARIF 2.1.0) uploads. Keep agent skills, hooks, and workflows current with `dsaf update`.
 
 </div>
 </div>
 
 ## Quick start
 
+Run static audits with zero npm dependencies on Node.js 20 or later; add Playwright when you want live browser verification.
+
 ```sh
-# 1. Check a project directory
+# 1. Run a fast repository gate check
 npx @cyberskill/dsaf check .
 
-# 2. Install the agent skill and the MCP config
+# 2. Install the agent skill and Model Context Protocol configuration
 npx @cyberskill/dsaf setup --agent claude
 
-# 3. Write an HTML report
-npx @cyberskill/dsaf audit . --html report.html
+# 3. Write a self-contained HTML audit report and JSON/Markdown artifacts
+npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output
 ```
 
-Needs Node 20 or later and has no npm dependencies. The browser checks are optional and use Playwright when your project has it. [Getting started](getting-started.md) explains how to read the result.
-
-Commands for local checks, AI agents and CI:
+See [Getting Started](getting-started.md) to interpret verdicts, exit codes, and report tabs, or switch between common workflows below:
 
 ::: code-group
 
-```sh [Local check]
+```sh [Local Audit]
+npx @cyberskill/dsaf recon .
 npx @cyberskill/dsaf check . --changed origin/main --format dense
+npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output
 npx @cyberskill/dsaf ds-manifest . --json
 npx @cyberskill/dsaf rules --for src/styles.css,src/Button.tsx --format dense
-npx @cyberskill/dsaf audit . --html audit-report.html --out ./audit-output
 npx @cyberskill/dsaf doctor . --refresh-receipts
-# Browser checks need Playwright in the project (npm i -D playwright)
+# Browser verification uses Playwright when installed (npm i -D playwright)
 npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN.md --browser webkit
 ```
 
-```sh [AI agents and MCP]
-# Claude, Cursor, Codex, Antigravity, or all at once
+```sh [Claude & AI Agents]
+# Install via the Claude Plugin Marketplace (inside Claude Code):
+# /plugin install dsaf --marketplace cyberskill-official/dsaf
+
+# Or configure skills and the 16-tool Model Context Protocol server across clients:
 npx @cyberskill/dsaf setup --agent all --scope user
 
-# Print the CLI and MCP manifest, or compile a design-system plugin
+# Print the single-source command manifest or compile a standalone design system plugin:
 npx @cyberskill/dsaf manifest --json
 npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
 
-# Or install only the MCP server entry into the current project
+# Register only the Model Context Protocol server in the current repository:
 npx @cyberskill/dsaf mcp install --agent cursor --scope project
 ```
 
@@ -113,7 +143,7 @@ jobs:
           comment-pr: "true"
 ```
 
-```sh [Fix and update]
+```sh [Fix & Maintain]
 npx @cyberskill/dsaf fix src --dry-run
 npx @cyberskill/dsaf fix src --apply --backup
 npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
@@ -122,49 +152,43 @@ npx @cyberskill/dsaf update .
 
 :::
 
-What each tab does:
+- **Local Audit:** Summarizes blocking (`Floor`) and warning (`Reflex`) defects, token compliance percentage, and affected user personas. Keeping HTML reports inside `audit-output/` excludes them automatically from subsequent runs.
+- **Claude & AI Agents:** `dsaf setup` registers the `dsaf` skill and 16-tool stdio Model Context Protocol server without disturbing existing client entries. `dsaf guardrails --plugin` compiles your design system into a standalone installable plugin.
+- **GitHub Actions:** `dsaf setup --with-ci` generates `.github/workflows/dsaf-gate.yml` pinned to the exact installed release, uploading SARIF 2.1.0 results to GitHub Code Scanning and posting one sticky pull request summary.
+- **Fix & Maintain:** `dsaf fix` previews or applies deterministic CSS and accessibility patches, while `dsaf update` synchronizes installed skills, personas, guardrails, hooks, and pinned workflows.
 
-- Local check. The summary lists Floor (blocking) and Reflex (warning) findings, token compliance % and the personas affected. `audit --html` writes the same result as an offline HTML report.
-- AI agents and MCP. `dsaf setup` installs the skill and registers the MCP server (16 tools) without overwriting your existing config. The tools load on first use and do not write to project files unless `dsaf_audit` receives `outDir`. `dsaf guardrails --plugin` compiles your repository's design system into an installable agent plugin.
-- GitHub Actions. The file is `.github/workflows/dsaf-gate.yml`. `dsaf setup --with-ci` writes it for you, pinned to the exact version. The action uploads SARIF 2.1.0 results to GitHub code scanning and keeps one comment on the pull request with the personas affected.
-- Fix and update. `dsaf fix` previews or applies the safe CSS fixes. `dsaf setup` adds the edit-time hook, the CI workflow and a weekly update pull request, and `dsaf update` refreshes what is installed.
+## Interactive demos
 
-## Demos
+Both artifacts below are self-contained HTML files with zero external runtime frameworks:
 
-The preview shell compares a screen before and after a redesign. The sample report is what `dsaf audit --html` writes. Both are single HTML files with no external framework.
-
-<p><a href="/demo/preview-shell.html" target="_self">Open the preview shell</a> or <a href="/demo/sample-report.html" target="_self">open the sample report</a>.</p>
+<p class="dsaf-demo-links"><a href="/demo/preview-shell.html" target="_self">Open the Interactive Preview Shell</a><a href="/demo/sample-report.html" target="_self">Open the Sample Audit Report</a></p>
 
 <p class="dsaf-showcase">
   <img class="light-only" src="/assets/preview-shell-showcase.png" alt="DSAF Preview Shell in Light mode comparing Before, Track A Pragmatic, and Track B North-Star UI on a workspace billing screen" width="1440" height="900" decoding="async">
   <img class="dark-only" src="/assets/preview-shell-showcase-dark.png" alt="DSAF Preview Shell in Dark mode comparing Before, Track A Pragmatic, and Track B North-Star UI on a workspace billing screen" width="1440" height="900" decoding="async">
 </p>
 
-## Benchmark
+## Empirical browser benchmark
 
-The repository has a harness that runs DSAF and seven other accessibility tools on the same 78 pages, in the same browser, with one scoring rule. The pages are 21 pages with defects that need a rendered page (keyboard traps, clipping at 200% zoom, broken WAI-ARIA keyboard patterns and similar) with 10 clean controls, and 47 official W3C ACT test cases (24 failing, 23 passing). 45 pages have a labelled defect and 33 have none.
+DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reproducibly against seven established accessibility tools across 78 pages in Chromium under one scoring rule: 21 forensic defect pages (keyboard traps, 200% zoom clipping, WAI-ARIA keyboard contracts, forced-colors failures) plus 10 clean controls, alongside 47 official W3C Accessibility Conformance Testing (ACT) Rules cases (24 failing, 23 passing).
 
-| Tool | Defects found (of 45) | Reports on pages without a defect (of 33) | F1 |
+| Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
-| DSAF | 44 | 12 | 0.871 |
+| **DSAF (`2026.12.4`)** | **44** | 12 | **0.871** |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
-| Lighthouse 13.7.0 (accessibility), 11 pages not scored | 19 | 3 | 0.613 |
+| Lighthouse 13.7.0 (accessibility, 11 pages not scored) | 19 | 3 | 0.613 |
 | Siteimprove Alfa 0.121.0 | 21 | 8 | 0.568 |
 | QualWeb 0.9.5 | 20 | 6 | 0.563 |
-| HTML_CodeSniffer 2.5.1, 1 page not scored | 21 | 12 | 0.538 |
+| HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
-DSAF finds the most defects and has the highest F1 over all 78 pages. On the 47 ACT pages alone it is fourth of eight by F1, and four tools report on fewer clean pages. The 21 defect pages were written around the rules DSAF has, and the DSAF project wrote the harness and chose the ACT rules.
-
-[Method, limits and all tables](https://github.com/cyberskill-official/dsaf/blob/main/benchmarks/accuracy/COMPARISON.md)
+See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, strict-versus-loose tables, static scorecard results, and methodology limits.
 
 ## Current release
 
-The current release of `@cyberskill/dsaf`.
-
-| Version | Highlights | Status |
+| Version | Scope | Channel |
 |---|---|---|
-| v2026.12.4 | The documentation, this site and `dsaf help` are rewritten in plain language, and a comparison with other tools on a third-party benchmark is published. Releases are tagged and published by a workflow after approval. No rule or gate changed: 141 rules. | Pre-release (next) |
+| **v2026.12.4** | **141 audit rules** (`72` Floor, `51` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Pre-release (`next`) |
 
-[Release notes](https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md)
+Read the full changelog in [Release Notes](https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md).

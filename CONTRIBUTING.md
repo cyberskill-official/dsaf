@@ -1,31 +1,34 @@
-# Contributing
+# Contributing to DSAF — Design System Audit Framework
 
-## Before you start
+Thank you for helping improve DSAF. Please review the guidelines below before submitting bugs, rule updates, or pull requests.
 
-- Bugs and false positives: open an issue with the smallest input that reproduces it. For a false positive, say why the code is correct (a WCAG technique, an ACT example, or the design-system rule it follows).
-- A new gate rule ships as `maturity: experimental` for one release first: it is reported and does not block outside `--profile strict`. [Writing a rule](docs/writing-a-rule.md) describes the steps.
+## Reporting bugs and false positives
 
-## Development
+- Open an issue with the smallest input snippet that reproduces the behavior.
+- For a false positive, state why the flagged code is valid — citing a Web Content Accessibility Guidelines (WCAG) technique, an official W3C Accessibility Conformance Testing (ACT) rule example, or the design system specification it follows.
 
-DSAF has no dependencies. You need Node 20 or newer.
+## Development environment
+
+DSAF has zero npm runtime dependencies in the root package and requires **Node.js 20 or later**.
 
 ```bash
-npm test                                   # every self-test and repo check (about two minutes)
-node skill/scripts/<script>.mjs --self-test # one script
-node benchmarks/accuracy/run-act.mjs --check # accuracy must not get worse
+npm test                                    # Full repository integrity and test suite (~2 minutes)
+node skill/scripts/<script>.mjs --self-test # Run a single script's self-test suite
+node benchmarks/accuracy/run-act.mjs --check # Verify W3C ACT accuracy does not regress
 ```
 
-Runtime checks need a browser: install `playwright` and `axe-core` anywhere and point `NODE_PATH` at that `node_modules`.
+Browser verification tests resolve `playwright` and `axe-core` externally (set `NODE_PATH` to a directory containing both packages).
 
-The website is a VitePress project in `docs/` with its own `package.json`; the root package stays free of dependencies. Run `npm ci` and `npm run dev` in `docs/` to preview it, and `npm run build` to check for dead links. Files under `docs/public/` are served as they are.
+The documentation website is a standalone VitePress application under `docs/` with its own `package.json`, keeping the root package dependency-free. Run `npm ci` and `npm run dev` inside `docs/` to preview locally, and run `npm run build` to verify there are zero dead links or template errors. Static assets under `docs/public/` are copied verbatim during builds.
 
-## What a change needs
+## Pull request requirements
 
-1. One failing case and one clean control for every rule change, added to the script's self-test or to `benchmarks/accuracy/`.
-2. Rule metadata in `skill/scripts/rule-metadata.mjs` (`basis`, success criteria, `since`) for a new rule id, and `node scripts/generate-rule-docs.mjs`.
-3. A line in `RELEASE_NOTES.md`. Changes to what fails the gate go under "Behaviour change".
-4. `npm test` and the accuracy check pass.
+1. **Test coverage:** Include at least one failing fixture and one clean control fixture for any rule change (in `tests/rules/`, the script's `--self-test`, or `benchmarks/accuracy/`).
+2. **New rule maturity:** New gating rules ship with `maturity: "experimental"` for at least one release before blocking outside `--profile strict`. See [Writing a Rule](docs/writing-a-rule.md).
+3. **Rule metadata and reference docs:** Register metadata in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`, then regenerate `docs/rules-reference.md` via `node scripts/generate-rule-docs.mjs`.
+4. **Release notes:** Add an entry in `RELEASE_NOTES.md`; changes affecting what blocks a gate belong under "Behaviour change".
+5. **Checks passing:** Both `npm test` and `node benchmarks/accuracy/run-act.mjs --check` must pass cleanly.
 
 ## Releases
 
-Versions follow the compatibility policy in [docs/releasing.md](docs/releasing.md), which also describes the publish workflow. Versions published before general availability go to the npm dist-tag `next`. The publish workflow re-runs CI on the commit and refuses to publish if it fails, then creates the tag on the released commit.
+Versioning and OpenID Connect (OIDC) publishing follow [Releasing & Compatibility](docs/releasing.md). Pre-release packages publish to the `next` npm dist-tag; `.github/workflows/publish.yml` re-runs Continuous Integration before publishing and creating release tags.

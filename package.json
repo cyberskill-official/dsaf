@@ -1,7 +1,7 @@
 {
   "name": "@cyberskill/dsaf",
   "version": "2026.12.4",
-  "description": "Audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. A zero-dependency CLI, an agent skill with an MCP server, and a GitHub Action.",
+  "description": "Design System Audit Framework (DSAF): audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience, and visual craft. Zero-dependency command-line interface, Model Context Protocol server, agent skill, and GitHub Action.",
   "type": "module",
   "publishConfig": {
     "access": "public",
