@@ -43,6 +43,8 @@ Install via the **Claude plugin marketplace** (standalone or via the unified Cyb
 /plugin install dsaf --marketplace cyberskill-official/plugins
 ```
 
+For Claude.ai, Claude Desktop, or Claude Team without CLI access, download `dsaf-v*.plugin` (or `-plugin.zip`) from [GitHub Releases](https://github.com/cyberskill-official/dsaf/releases) and import it via **Plugins → Add plugins → Upload a file**.
+
 Or configure the CLI skill and 16-tool stdio MCP server across Claude, Cursor, Codex, Antigravity, or generic `.agents` clients:
 
 ```bash
