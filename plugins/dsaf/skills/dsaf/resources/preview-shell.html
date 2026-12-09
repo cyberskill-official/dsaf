@@ -1,0 +1,1381 @@
+<!doctype html>
+<html lang="en" data-uxs-ambition="L3" data-uxs-view="compare" data-uxs-viewport="desktop" data-uxs-theme="auto" data-uxs-pins="off" data-uxs-state="default">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>DSAF Review Shell — Billing &amp; Seats Specimen</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --uxs-canvas-bg: #F3F4F6;
+      --uxs-surface: #FFFFFF;
+      --uxs-surface-subtle: #F8F9FB;
+      --uxs-border: #D5DBE3;
+      --uxs-border-ui: #5D6B7E;
+      --uxs-ink-border: #2B3E5E;
+      --uxs-fg: #111827;
+      --uxs-muted: #465366;
+      --uxs-primary: #14243D;
+      --uxs-primary-hover: #1E3557;
+      --uxs-primary-fg: #FFFFFF;
+      --uxs-ink-card: #122138;
+      --uxs-ink-fg: #F1F5F9;
+      --uxs-ink-muted: #C2CDDC;
+      --uxs-accent: #F4BA17;
+      --uxs-accent-hover: #FFCA36;
+      --uxs-accent-fg: #0D1420;
+      --uxs-pass-bg: #E8F4ED;
+      --uxs-pass-border: #9ECFBA;
+      --uxs-pass-fg: #0B5936;
+      --uxs-warn-bg: #FDECEC;
+      --uxs-warn-border: #E59D9D;
+      --uxs-warn-fg: #8B1C1C;
+      --uxs-pin-bg: #14243D;
+      --uxs-pin-fg: #FFFFFF;
+      --uxs-ring: #14243D;
+      --uxs-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --uxs-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+      &[data-uxs-theme="light"],
+      &[data-theme="light"] {
+        color-scheme: light;
+      }
+      &:not([data-theme="light"])[data-uxs-theme="dark"],
+      &[data-theme="dark"] {
+        color-scheme: dark;
+        --uxs-canvas-bg: #0B1018;
+        --uxs-surface: #121925;
+        --uxs-surface-subtle: #182232;
+        --uxs-border: #273449;
+        --uxs-border-ui: #6E7E96;
+        --uxs-ink-border: #2D405F;
+        --uxs-fg: #ECF1F8;
+        --uxs-muted: #B6C2D4;
+        --uxs-primary: #E8EEF7;
+        --uxs-primary-hover: #D4DFEE;
+        --uxs-primary-fg: #0B1018;
+        --uxs-ink-card: #18273F;
+        --uxs-ink-fg: #F3F6FA;
+        --uxs-ink-muted: #C3D0E0;
+        --uxs-accent: #F4BA17;
+        --uxs-accent-hover: #FFCA36;
+        --uxs-accent-fg: #0B1018;
+        --uxs-pass-bg: #133124;
+        --uxs-pass-border: #2D6F51;
+        --uxs-pass-fg: #82DFB3;
+        --uxs-warn-bg: #3C181B;
+        --uxs-warn-border: #964147;
+        --uxs-warn-fg: #F7A8AC;
+        --uxs-pin-bg: #F4BA17;
+        --uxs-pin-fg: #0B1018;
+        --uxs-ring: #F4BA17;
+      }
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-uxs-theme="light"]):not([data-theme="light"]) {
+        color-scheme: dark;
+        --uxs-canvas-bg: #0B1018;
+        --uxs-surface: #121925;
+        --uxs-surface-subtle: #182232;
+        --uxs-border: #273449;
+        --uxs-border-ui: #6E7E96;
+        --uxs-ink-border: #2D405F;
+        --uxs-fg: #ECF1F8;
+        --uxs-muted: #B6C2D4;
+        --uxs-primary: #E8EEF7;
+        --uxs-primary-hover: #D4DFEE;
+        --uxs-primary-fg: #0B1018;
+        --uxs-ink-card: #18273F;
+        --uxs-ink-fg: #F3F6FA;
+        --uxs-ink-muted: #C3D0E0;
+        --uxs-accent: #F4BA17;
+        --uxs-accent-hover: #FFCA36;
+        --uxs-accent-fg: #0B1018;
+        --uxs-pass-bg: #133124;
+        --uxs-pass-border: #2D6F51;
+        --uxs-pass-fg: #82DFB3;
+        --uxs-warn-bg: #3C181B;
+        --uxs-warn-border: #964147;
+        --uxs-warn-fg: #F7A8AC;
+        --uxs-pin-bg: #F4BA17;
+        --uxs-pin-fg: #0B1018;
+        --uxs-ring: #F4BA17;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: calc(var(--uxs-toolbar-h, 72px) + 12px); }
+    html, body { margin: 0; padding: 0; overflow-x: clip; }
+    [data-pin-card], [data-pin-target], button, a, select, [tabindex] { scroll-margin-top: calc(var(--uxs-toolbar-h, 72px) + 12px); }
+    body {
+      min-height: 100dvh;
+      background: var(--uxs-canvas-bg);
+      color: var(--uxs-fg);
+      font-family: var(--uxs-font);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    button:focus-visible, select:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--uxs-ring);
+      outline-offset: 2px;
+    }
+    .uxs-skip-link {
+      position: absolute;
+      left: 12px;
+      top: -9999px;
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--uxs-surface);
+      color: var(--uxs-fg);
+      border: 1px solid var(--uxs-ring);
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+    }
+    .uxs-skip-link:focus-visible {
+      top: 12px;
+      z-index: 60;
+    }
+
+    /* Quiet Studio Toolbar */
+    .uxs-toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 16px;
+      background: var(--uxs-surface);
+      border-bottom: 1px solid var(--uxs-border);
+    }
+    .uxs-toolbar-left {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .uxs-toolbar-title {
+      margin: 0;
+      font-weight: 700;
+      font-size: 14px;
+      line-height: 1.25;
+      color: var(--uxs-fg);
+      overflow-wrap: anywhere;
+    }
+    .uxs-toolbar-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .uxs-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border: 1px solid var(--uxs-border-ui);
+      border-radius: 8px;
+      background: var(--uxs-surface-subtle);
+    }
+    .uxs-select-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .uxs-select-chevron {
+      position: absolute;
+      right: 8px;
+      pointer-events: none;
+      color: var(--uxs-fg);
+    }
+    .uxs-tbtn, .uxs-select {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--uxs-fg);
+      font-family: var(--uxs-font);
+      font-size: 12.5px;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 0 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .uxs-select {
+      padding-right: 28px;
+    }
+    .uxs-select option {
+      background: var(--uxs-surface);
+      color: var(--uxs-fg);
+    }
+    .uxs-tbtn[aria-pressed="true"] {
+      background: var(--uxs-primary);
+      color: var(--uxs-primary-fg);
+    }
+
+    /* Ambition L1/L2/L3 scoping */
+    :root[data-uxs-ambition="L1"] [data-uxs-group="view"] [data-view="track-b"],
+    :root[data-uxs-ambition="L2"] [data-uxs-group="view"] [data-view="track-b"] {
+      display: none;
+    }
+    :root[data-uxs-ambition="L1"] [data-pin-track="track-b"],
+    :root[data-uxs-ambition="L2"] [data-pin-track="track-b"] {
+      display: none;
+    }
+    :root[data-uxs-ambition="L1"][data-uxs-view="compare"] .uxs-panes,
+    :root[data-uxs-ambition="L2"][data-uxs-view="compare"] .uxs-panes {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    /* Shell Layout */
+    .uxs-shell-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+      padding: 16px;
+      max-width: 1520px;
+      margin: 0 auto;
+    }
+    :root[data-uxs-pins="on"] .uxs-shell-body {
+      grid-template-columns: minmax(0, 1fr) 310px;
+      align-items: start;
+    }
+
+    .uxs-stage {
+      min-width: 0;
+      display: flex;
+      justify-content: center;
+    }
+    .uxs-canvas {
+      width: 100%;
+      min-width: 0;
+      container-type: inline-size;
+      container-name: uxs-stage;
+      display: grid;
+      gap: 16px;
+    }
+    :root[data-uxs-viewport="tablet"] .uxs-canvas { max-width: 768px; }
+    :root[data-uxs-viewport="mobile"] .uxs-canvas { max-width: 390px; }
+
+    .uxs-panes {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+    }
+    :root[data-uxs-view="compare"] .uxs-panes {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    @container uxs-stage (max-width: 1020px) {
+      :root[data-uxs-view="compare"] .uxs-panes,
+      :root[data-uxs-ambition="L1"][data-uxs-view="compare"] .uxs-panes,
+      :root[data-uxs-ambition="L2"][data-uxs-view="compare"] .uxs-panes {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .uxs-pane {
+      display: none;
+      min-width: 0;
+      container-type: inline-size;
+      container-name: uxs-pane;
+      background: var(--uxs-surface);
+      border: 1px solid var(--uxs-border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    :root[data-uxs-view="compare"] .uxs-pane { display: block; }
+    :root[data-uxs-view="before"] [data-pane="before"] { display: block; }
+    :root[data-uxs-view="track-a"] [data-pane="track-a"] { display: block; }
+    :root[data-uxs-view="track-b"] [data-pane="track-b"] { display: block; }
+    :root[data-uxs-ambition="L1"] .uxs-pane[data-pane="track-b"],
+    :root[data-uxs-ambition="L2"] .uxs-pane[data-pane="track-b"] {
+      display: none;
+    }
+
+    .uxs-pane-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 16px;
+      background: var(--uxs-surface-subtle);
+      border-bottom: 1px solid var(--uxs-border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--uxs-muted);
+    }
+    .uxs-pane-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--uxs-border);
+      background: var(--uxs-surface);
+      color: var(--uxs-fg);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .uxs-pane-tag--northstar {
+      background: var(--uxs-ink-card);
+      border-color: var(--uxs-border);
+      color: var(--uxs-ink-fg);
+    }
+
+    /* Specimen Content Shared & Track Styling */
+    .uxs-app {
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+    }
+    .uxs-app-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--uxs-border);
+    }
+    .uxs-app-title-wrap {
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+    .uxs-app h2, .uxs-app h3 {
+      margin: 0;
+      color: var(--uxs-fg);
+      line-height: 1.25;
+      overflow-wrap: anywhere;
+    }
+    .uxs-app-title { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
+    .uxs-app-sub { margin: 4px 0 0; font-size: 13px; color: var(--uxs-muted); }
+
+    .uxs-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: 8px;
+      border: 1px solid var(--uxs-border-ui);
+      background: var(--uxs-surface);
+      color: var(--uxs-fg);
+      font-family: var(--uxs-font);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .uxs-btn:hover { background: var(--uxs-surface-subtle); }
+    .uxs-btn--primary {
+      background: var(--uxs-primary);
+      border-color: var(--uxs-primary);
+      color: var(--uxs-primary-fg);
+    }
+    .uxs-btn--primary:hover {
+      background: var(--uxs-primary-hover);
+      border-color: var(--uxs-primary-hover);
+      color: var(--uxs-primary-fg);
+    }
+    .uxs-btn--accent {
+      background: var(--uxs-accent);
+      border-color: var(--uxs-accent);
+      color: var(--uxs-accent-fg);
+    }
+    .uxs-btn--accent:hover {
+      background: var(--uxs-accent-hover);
+      border-color: var(--uxs-accent-hover);
+      color: var(--uxs-accent-fg);
+    }
+
+    /* Before specimen: flat boxy legacy chrome */
+    .legacy-box {
+      border: 1px solid var(--uxs-border-ui);
+      padding: 12px;
+      border-radius: 4px;
+      background: var(--uxs-surface-subtle);
+      display: grid;
+      gap: 8px;
+    }
+    .legacy-label { font-size: 12px; color: var(--uxs-muted); margin: 0; }
+    .legacy-val { font-size: 15px; font-weight: 700; margin: 0; }
+    .legacy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    /* Track A: crisp structured polish on identical layout */
+    .polish-stats {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .polish-stat {
+      padding: 12px 16px;
+      border: 1px solid var(--uxs-border);
+      border-radius: 8px;
+      background: var(--uxs-surface-subtle);
+    }
+    .polish-stat-k { font-size: 12px; font-weight: 600; color: var(--uxs-muted); margin: 0 0 4px; }
+    .polish-stat-v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 0; }
+
+    /* Track B: asymmetric North-Star 2-column grid */
+    .ns-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(240px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    @container uxs-pane (max-width: 659px) {
+      .ns-grid, .polish-stats {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+    .ns-main { display: grid; gap: 16px; min-width: 0; }
+    .ns-section {
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--uxs-border);
+    }
+    .ns-section:last-child { padding-bottom: 0; border-bottom: 0; }
+    .ns-k { font-size: 12px; font-weight: 600; color: var(--uxs-muted); margin: 0 0 4px; }
+    .ns-price { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 0; letter-spacing: -0.02em; }
+    .meter-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--uxs-surface-subtle);
+      border: 1px solid var(--uxs-border);
+      overflow: hidden;
+      margin: 8px 0 4px;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 80%;
+      background: var(--uxs-primary);
+    }
+    .meter-fill--stress {
+      width: 96%;
+    }
+    .ns-summary-rail {
+      --uxs-ring: var(--uxs-accent);
+      --uxs-pin-bg: var(--uxs-accent);
+      --uxs-pin-fg: var(--uxs-accent-fg);
+      background: var(--uxs-ink-card);
+      color: var(--uxs-ink-fg);
+      border: 1px solid var(--uxs-ink-border);
+      border-radius: 10px;
+      padding: 16px;
+      display: grid;
+      gap: 12px;
+    }
+    .ns-summary-rail h2, .ns-summary-rail h3 { color: var(--uxs-ink-fg); font-size: 15px; }
+    .ns-summary-rail p { margin: 0; color: var(--uxs-ink-muted); font-size: 13px; }
+    .ns-summary-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      padding-top: 8px;
+      border-top: 1px solid var(--uxs-ink-border);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Status & Alert states */
+    .uxs-alert {
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--uxs-warn-border);
+      background: var(--uxs-warn-bg);
+      color: var(--uxs-warn-fg);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .uxs-empty {
+      padding: 16px;
+      border-radius: 8px;
+      border: 1px dashed var(--uxs-border-ui);
+      background: var(--uxs-surface-subtle);
+      font-size: 13px;
+      color: var(--uxs-muted);
+    }
+    .uxs-status-pill {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--uxs-pass-border);
+      background: var(--uxs-pass-bg);
+      color: var(--uxs-pass-fg);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Invoice Table (Container Query stacked responsive) */
+    .uxs-table-wrap {
+      overflow: auto;
+      max-inline-size: 100%;
+      border: 1px solid var(--uxs-border);
+      border-radius: 8px;
+    }
+    .uxs-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .uxs-table th, .uxs-table td {
+      padding: 8px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--uxs-border);
+    }
+    .uxs-table thead th {
+      background: var(--uxs-surface-subtle);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .uxs-table tbody tr:last-child th,
+    .uxs-table tbody tr:last-child td { border-bottom: 0; }
+    @container uxs-pane (max-width: 460px) {
+      .uxs-table, .uxs-table thead, .uxs-table tbody, .uxs-table tr, .uxs-table th, .uxs-table td {
+        display: block;
+      }
+      .uxs-table thead { display: none; }
+      .uxs-table tbody tr {
+        padding: 12px;
+        border-bottom: 1px solid var(--uxs-border);
+      }
+      .uxs-table tbody tr:last-child { border-bottom: 0; }
+      .uxs-table tbody th, .uxs-table tbody td {
+        padding: 4px 0;
+        border-bottom: 0;
+      }
+      .uxs-table tbody td[data-col]::before {
+        content: attr(data-col) ": ";
+        font-weight: 600;
+        color: var(--uxs-muted);
+      }
+    }
+
+    /* State visibility */
+    .uxs-state-block { display: none; }
+    :root[data-uxs-state="default"] .uxs-state-block[data-state-id~="default"] { display: block; }
+    :root[data-uxs-state="empty"] .uxs-state-block[data-state-id~="empty"] { display: block; }
+    :root[data-uxs-state="stress"] .uxs-state-block[data-state-id~="stress"] { display: block; }
+    :root[data-uxs-state="error"] .uxs-state-block[data-state-id~="error"] { display: block; }
+
+    /* Finding Pins & Drawer */
+    .uxs-pin-host {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .uxs-section-head {
+      margin-bottom: 8px;
+    }
+    .uxs-pin {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      height: 44px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      flex: none;
+    }
+    :root[data-uxs-pins="on"] .uxs-pin { display: inline-flex; }
+    .uxs-pin-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 26px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background-color: var(--uxs-pin-bg);
+      color: var(--uxs-pin-fg);
+      font-family: var(--uxs-mono);
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .uxs-drawer {
+      display: none;
+      background: var(--uxs-surface);
+      border: 1px solid var(--uxs-border);
+      border-radius: 10px;
+      padding: 16px;
+      gap: 8px;
+    }
+    :root[data-uxs-pins="on"] .uxs-drawer { display: grid; }
+    .uxs-drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--uxs-border);
+    }
+    .uxs-drawer-head h2 { margin: 0; font-size: 14px; font-weight: 700; }
+    .uxs-note-item {
+      padding: 8px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      border-bottom-color: var(--uxs-border);
+    }
+    .uxs-note-item:last-child { border-bottom-color: transparent; }
+    .uxs-note-item.is-active {
+      border-color: var(--uxs-ring);
+      background: var(--uxs-surface-subtle);
+    }
+    .uxs-note-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      margin: 0 0 4px;
+    }
+    .uxs-note-desc { margin: 0; font-size: 12.5px; color: var(--uxs-muted); }
+
+    @media (max-width: 1024px) {
+      .uxs-toolbar {
+        position: relative;
+        padding: 8px 12px;
+        gap: 8px;
+      }
+      .uxs-toolbar-controls {
+        width: 100%;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        max-width: 100%;
+        padding-bottom: 4px;
+        scrollbar-width: thin;
+        scroll-padding-inline: 16px;
+      }
+      .uxs-group, .uxs-tbtn, .uxs-select {
+        flex: none;
+      }
+    }
+    @media (max-width: 960px) {
+      :root[data-uxs-pins="on"] .uxs-shell-body {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      :root[data-uxs-view="compare"] .uxs-panes,
+      :root[data-uxs-ambition="L1"][data-uxs-view="compare"] .uxs-panes,
+      :root[data-uxs-ambition="L2"][data-uxs-view="compare"] .uxs-panes {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+    @media (max-width: 720px) {
+      /* 16px on phones: iOS Safari zooms the page when a focused form control is smaller. */
+      .uxs-select { font-size: 16px; }
+      [data-uxs-group="viewport"] {
+        display: none;
+      }
+      :root[data-uxs-viewport="tablet"] .uxs-canvas,
+      :root[data-uxs-viewport="mobile"] .uxs-canvas {
+        max-width: 100%;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :root, :root[data-uxs-view] {
+        scroll-behavior: auto;
+      }
+      :root *, :root *::before, :root *::after,
+      :root[data-uxs-view] .uxs-pane *, :root[data-uxs-view] .uxs-pane *::before, :root[data-uxs-view] .uxs-pane *::after {
+        animation-duration: 0.01ms;
+        animation-delay: 0ms;
+        animation-iteration-count: 1;
+        transition-duration: 0.01ms;
+        transition-delay: 0ms;
+        scroll-behavior: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="uxs-skip-link" href="#uxs-main">Skip to preview stage</a>
+  <header class="uxs-toolbar" data-ux-shell-toolbar="v3.0">
+    <div class="uxs-toolbar-left">
+      <!-- SLOT:SCREEN_TITLE -->
+      <h1 class="uxs-toolbar-title">Preview Workbench</h1>
+      <span class="uxs-pane-tag">Billing Specimen</span>
+    </div>
+    <div class="uxs-toolbar-controls">
+      <div class="uxs-group" data-uxs-group="view" role="group" aria-label="Track view">
+        <button type="button" class="uxs-tbtn" data-view="before" aria-pressed="false">Before</button>
+        <button type="button" class="uxs-tbtn" data-view="track-a" aria-pressed="false">Track A</button>
+        <button type="button" class="uxs-tbtn" data-view="track-b" aria-pressed="false">Track B</button>
+        <button type="button" class="uxs-tbtn" data-view="compare" aria-pressed="true">Compare</button>
+      </div>
+      <div class="uxs-group" data-uxs-group="viewport" role="group" aria-label="Canvas width">
+        <button type="button" class="uxs-tbtn" data-vp-btn="desktop" aria-pressed="true">1440px</button>
+        <button type="button" class="uxs-tbtn" data-vp-btn="tablet" aria-pressed="false">768px</button>
+        <button type="button" class="uxs-tbtn" data-vp-btn="mobile" aria-pressed="false">390px</button>
+      </div>
+      <div class="uxs-group" data-uxs-group="state">
+        <div class="uxs-select-wrap">
+          <select class="uxs-select" id="uxs-state-select" aria-label="Specimen UI state">
+            <option value="default" selected>State: Active</option>
+            <option value="empty">State: Trial (Empty)</option>
+            <option value="stress">State: Long Locale</option>
+            <option value="error">State: Card Declined</option>
+          </select>
+          <svg class="uxs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+      </div>
+      <div class="uxs-group" data-uxs-group="theme" role="group" aria-label="Color theme">
+        <button type="button" class="uxs-tbtn" data-theme="light" aria-pressed="true">Light</button>
+        <button type="button" class="uxs-tbtn" data-theme="dark" aria-pressed="false">Dark</button>
+      </div>
+      <div class="uxs-group" data-uxs-group="pins">
+        <button type="button" class="uxs-tbtn" id="uxs-pins-btn" aria-pressed="false">Finding Pins (4)</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="uxs-shell-body">
+    <main class="uxs-stage" id="uxs-main">
+      <div class="uxs-canvas">
+        <div class="uxs-panes">
+          <!-- SLOT:BEFORE_HTML -->
+          <section class="uxs-pane" data-pane="before" aria-label="Before baseline UI">
+            <div class="uxs-pane-bar">
+              <span>Current UI</span>
+              <span class="uxs-pane-tag">Baseline</span>
+            </div>
+            <div class="uxs-app">
+              <div class="uxs-app-head">
+                <div class="uxs-app-title-wrap">
+                  <h2 class="uxs-app-title">Subscription &amp; Billing Administration</h2>
+                  <p class="uxs-app-sub">Manage organization plan subscription tier settings and invoices.</p>
+                </div>
+                <div class="legacy-actions">
+                  <button type="button" class="uxs-btn">Download CSV</button>
+                  <button type="button" class="uxs-btn uxs-btn--primary">Change Plan</button>
+                </div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="error">
+                <div class="uxs-alert" role="alert">Payment failed on card ending in 4242. Update billing card to keep seats active.</div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="empty">
+                <div class="uxs-empty">Your 14-day workspace trial has no billing history or paid invoices yet.</div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="default error">
+                <div class="legacy-box">
+                  <p class="legacy-label">Active Tier: Team Monthly ($49.00/mo billed to Visa ****4242)</p>
+                  <p class="legacy-val">Assigned Workspace Seats: 8 of 10</p>
+                </div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="stress">
+                <div class="legacy-box">
+                  <p class="legacy-label">Tổ Chức Công Nghệ Đường Dài — Gói Doanh Nghiệp Toàn Cầu ($1,240.00/mo)</p>
+                  <p class="legacy-val">240 / 250 Seats Active</p>
+                </div>
+              </div>
+
+              <div class="uxs-table-wrap uxs-state-block" data-state-id="default error">
+                <table class="uxs-table" role="table">
+                  <thead role="rowgroup">
+                    <tr role="row">
+                      <th role="columnheader" scope="col">Invoice Date</th>
+                      <th role="columnheader" scope="col">Amount</th>
+                      <th role="columnheader" scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody role="rowgroup">
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Nov 01, 2026</th>
+                      <td role="cell" data-col="Amount">$49.00</td>
+                      <td role="cell" data-col="Status">Paid</td>
+                    </tr>
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Oct 01, 2026</th>
+                      <td role="cell" data-col="Amount">$49.00</td>
+                      <td role="cell" data-col="Status">Paid</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="uxs-table-wrap uxs-state-block" data-state-id="stress">
+                <table class="uxs-table" role="table">
+                  <thead role="rowgroup">
+                    <tr role="row">
+                      <th role="columnheader" scope="col">Invoice Date</th>
+                      <th role="columnheader" scope="col">Amount</th>
+                      <th role="columnheader" scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody role="rowgroup">
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Nov 01, 2026</th>
+                      <td role="cell" data-col="Amount">$1,240.00</td>
+                      <td role="cell" data-col="Status">Paid</td>
+                    </tr>
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Oct 01, 2026</th>
+                      <td role="cell" data-col="Amount">$1,240.00</td>
+                      <td role="cell" data-col="Status">Paid</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- SLOT:TRACK_A_HTML -->
+          <section class="uxs-pane" data-pane="track-a" aria-label="Track A pragmatic fix">
+            <div class="uxs-pane-bar">
+              <span>Track A · Pragmatic</span>
+              <span class="uxs-pane-tag">Minimal diff</span>
+            </div>
+            <div class="uxs-app">
+              <div class="uxs-app-head">
+                <div class="uxs-app-title-wrap">
+                  <div class="uxs-pin-host">
+                    <h2 class="uxs-app-title">Billing &amp; Seats</h2>
+                    <button type="button" class="uxs-pin" data-pin-target="1" aria-label="Inspect Note 1"><span class="uxs-pin-pill">#1</span></button>
+                  </div>
+                  <p class="uxs-app-sub">Monthly workspace plan and team seat quota.</p>
+                </div>
+                <button type="button" class="uxs-btn uxs-btn--primary" data-primary-cta="track-a">Upgrade Plan</button>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="error">
+                <div class="uxs-alert" role="alert">Card ending in 4242 declined — update payment method within 5 days.</div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="empty">
+                <div class="uxs-empty">Trial active (14 days left). No invoices issued yet — add a card before trial ends.</div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="default error">
+                <div class="polish-stats">
+                  <div class="polish-stat">
+                    <p class="polish-stat-k">Plan Rate</p>
+                    <p class="polish-stat-v">$49.00 / mo</p>
+                  </div>
+                  <div class="polish-stat">
+                    <p class="polish-stat-k">Seat Usage</p>
+                    <p class="polish-stat-v">8 / 10 active</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="stress">
+                <div class="polish-stats">
+                  <div class="polish-stat">
+                    <p class="polish-stat-k">Phòng Kỹ Thuật Nền Tảng — Gói Năm</p>
+                    <p class="polish-stat-v">$1,240.00 / mo</p>
+                  </div>
+                  <div class="polish-stat">
+                    <p class="polish-stat-k">Seat Usage</p>
+                    <p class="polish-stat-v">240 / 250 active</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="uxs-table-wrap uxs-state-block" data-state-id="default error">
+                <table class="uxs-table" role="table">
+                  <thead role="rowgroup">
+                    <tr role="row">
+                      <th role="columnheader" scope="col">Date</th>
+                      <th role="columnheader" scope="col">Amount</th>
+                      <th role="columnheader" scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody role="rowgroup">
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Nov 01, 2026</th>
+                      <td role="cell" data-col="Amount">$49.00</td>
+                      <td role="cell" data-col="Status"><span class="uxs-status-pill">Paid</span></td>
+                    </tr>
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Oct 01, 2026</th>
+                      <td role="cell" data-col="Amount">$49.00</td>
+                      <td role="cell" data-col="Status"><span class="uxs-status-pill">Paid</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="uxs-table-wrap uxs-state-block" data-state-id="stress">
+                <table class="uxs-table" role="table">
+                  <thead role="rowgroup">
+                    <tr role="row">
+                      <th role="columnheader" scope="col">Date</th>
+                      <th role="columnheader" scope="col">Amount</th>
+                      <th role="columnheader" scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody role="rowgroup">
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Nov 01, 2026</th>
+                      <td role="cell" data-col="Amount">$1,240.00</td>
+                      <td role="cell" data-col="Status"><span class="uxs-status-pill">Paid</span></td>
+                    </tr>
+                    <tr role="row">
+                      <th role="rowheader" scope="row">Oct 01, 2026</th>
+                      <td role="cell" data-col="Amount">$1,240.00</td>
+                      <td role="cell" data-col="Status"><span class="uxs-status-pill">Paid</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- SLOT:TRACK_B_HTML -->
+          <section class="uxs-pane" data-pane="track-b" aria-label="Track B north-star redesign">
+            <div class="uxs-pane-bar">
+              <span>Track B · North-Star</span>
+              <span class="uxs-pane-tag uxs-pane-tag--northstar">Target Layout</span>
+            </div>
+            <div class="uxs-app">
+              <div class="uxs-app-head">
+                <div class="uxs-app-title-wrap">
+                  <div class="uxs-pin-host">
+                    <h2 class="uxs-app-title">Northwind Workspace</h2>
+                    <button type="button" class="uxs-pin" data-pin-target="2" aria-label="Inspect Note 2"><span class="uxs-pin-pill">#2</span></button>
+                  </div>
+                  <p class="uxs-app-sub">Clean billing hierarchy with live seat capacity and dedicated summary rail.</p>
+                </div>
+              </div>
+
+              <div class="uxs-state-block" data-state-id="error">
+                <div class="uxs-alert" role="alert">Charge of $49.00 failed on Visa 4242. Update card to prevent seat lock.</div>
+              </div>
+
+              <div class="ns-grid">
+                <div class="ns-main">
+                  <div class="ns-section uxs-state-block" data-state-id="default error">
+                    <p class="ns-k">Seats allocated</p>
+                    <p class="ns-price">8 of 10 seats</p>
+                    <div class="meter-track" aria-hidden="true"><div class="meter-fill"></div></div>
+                    <p class="ns-k">2 seats remaining before auto-billing</p>
+                  </div>
+
+                  <div class="uxs-state-block" data-state-id="empty">
+                    <div class="uxs-empty">Trial Workspace · 14 days remaining. Connect a payment method only when you invite member #4.</div>
+                  </div>
+
+                  <div class="ns-section uxs-state-block" data-state-id="stress">
+                    <p class="ns-k">Nguyễn Hoàng Phương Thảo — Tổ Chức Enterprise</p>
+                    <p class="ns-price">240 of 250 seats</p>
+                    <div class="meter-track" aria-hidden="true"><div class="meter-fill meter-fill--stress"></div></div>
+                    <p class="ns-k">Line-height preserves full Vietnamese diacritics across narrow panes.</p>
+                  </div>
+
+                  <div class="ns-section uxs-state-block" data-state-id="default stress error">
+                    <div class="uxs-pin-host uxs-section-head">
+                      <h3>Recent Invoices</h3>
+                      <button type="button" class="uxs-pin" data-pin-target="4" aria-label="Inspect Note 4"><span class="uxs-pin-pill">#4</span></button>
+                    </div>
+                    <div class="uxs-table-wrap uxs-state-block" data-state-id="default error">
+                      <table class="uxs-table" role="table">
+                        <thead role="rowgroup">
+                          <tr role="row">
+                            <th role="columnheader" scope="col">Period</th>
+                            <th role="columnheader" scope="col">Total</th>
+                            <th role="columnheader" scope="col">State</th>
+                          </tr>
+                        </thead>
+                        <tbody role="rowgroup">
+                          <tr role="row">
+                            <th role="rowheader" scope="row">Nov 2026</th>
+                            <td role="cell" data-col="Total">$49.00</td>
+                            <td role="cell" data-col="State"><span class="uxs-status-pill">Paid</span></td>
+                          </tr>
+                          <tr role="row">
+                            <th role="rowheader" scope="row">Oct 2026</th>
+                            <td role="cell" data-col="Total">$49.00</td>
+                            <td role="cell" data-col="State"><span class="uxs-status-pill">Paid</span></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div class="uxs-table-wrap uxs-state-block" data-state-id="stress">
+                      <table class="uxs-table" role="table">
+                        <thead role="rowgroup">
+                          <tr role="row">
+                            <th role="columnheader" scope="col">Period</th>
+                            <th role="columnheader" scope="col">Total</th>
+                            <th role="columnheader" scope="col">State</th>
+                          </tr>
+                        </thead>
+                        <tbody role="rowgroup">
+                          <tr role="row">
+                            <th role="rowheader" scope="row">Nov 2026</th>
+                            <td role="cell" data-col="Total">$1,240.00</td>
+                            <td role="cell" data-col="State"><span class="uxs-status-pill">Paid</span></td>
+                          </tr>
+                          <tr role="row">
+                            <th role="rowheader" scope="row">Oct 2026</th>
+                            <td role="cell" data-col="Total">$1,240.00</td>
+                            <td role="cell" data-col="State"><span class="uxs-status-pill">Paid</span></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+
+                <section class="ns-summary-rail" aria-label="Next invoice summary">
+                  <div class="uxs-pin-host">
+                    <h3 data-pixel-behind>Next Charge</h3>
+                    <button type="button" class="uxs-pin" data-pin-target="3" aria-label="Inspect Note 3"><span class="uxs-pin-pill">#3</span></button>
+                  </div>
+                  <div class="uxs-state-block" data-state-id="default error">
+                    <p>Dec 01, 2026 · Visa ****4242</p>
+                    <div class="ns-summary-row">
+                      <span>Base Plan</span>
+                      <span>$49.00</span>
+                    </div>
+                    <div class="ns-summary-row">
+                      <span>Extra Seats</span>
+                      <span>$0.00</span>
+                    </div>
+                  </div>
+                  <div class="uxs-state-block" data-state-id="stress">
+                    <p>Dec 01, 2026 · Enterprise PO-8841</p>
+                    <div class="ns-summary-row">
+                      <span>Enterprise Plan</span>
+                      <span>$1,240.00</span>
+                    </div>
+                    <div class="ns-summary-row">
+                      <span>Seats (240 / 250)</span>
+                      <span>Included</span>
+                    </div>
+                  </div>
+                  <div class="uxs-state-block" data-state-id="empty">
+                    <p>No card on file · Trial ends in 14 days</p>
+                    <div class="ns-summary-row">
+                      <span>Trial Plan</span>
+                      <span>$0.00</span>
+                    </div>
+                  </div>
+                  <button type="button" class="uxs-btn uxs-btn--accent" data-primary-cta="track-b">Manage Plan</button>
+                </section>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- SLOT:PINS_HTML -->
+    <aside class="uxs-drawer" id="uxs-drawer" aria-label="Design review annotations" tabindex="-1">
+      <div class="uxs-drawer-head">
+        <h2>Review Notes</h2>
+        <button type="button" class="uxs-tbtn" id="uxs-drawer-close">Close</button>
+      </div>
+      <div class="uxs-note-item" data-pin-card="1" data-pin-track="track-a">
+        <p class="uxs-note-title"><span class="uxs-pin-pill">#1</span> Scannable Hierarchy</p>
+        <p class="uxs-note-desc">Cuts verbose admin filler to concise labels so plan cost and seats scan in under 2 seconds without breaking existing markup.</p>
+      </div>
+      <div class="uxs-note-item" data-pin-card="2" data-pin-track="track-b">
+        <p class="uxs-note-title"><span class="uxs-pin-pill">#2</span> Tabular Quota &amp; Diacritics</p>
+        <p class="uxs-note-desc">Uses tabular figures and generous line-height so long multilingual workspace names wrap cleanly at 390px.</p>
+      </div>
+      <div class="uxs-note-item" data-pin-card="3" data-pin-track="track-b">
+        <p class="uxs-note-title"><span class="uxs-pin-pill">#3</span> Dedicated Summary Rail</p>
+        <p class="uxs-note-desc">Separates payment summary from usage settings on wide containers, stacking gracefully at @container width &lt; 660px.</p>
+      </div>
+      <div class="uxs-note-item" data-pin-card="4" data-pin-track="track-b">
+        <p class="uxs-note-title"><span class="uxs-pin-pill">#4</span> Container-Stacked Table</p>
+        <p class="uxs-note-desc">Invoice tables convert to clean key-value rows based on parent pane width rather than global browser width.</p>
+      </div>
+    </aside>
+  </div>
+
+  <script type="application/json" id="uxs-findings-data">
+    [
+      { "id": "1", "title": "Scannable Hierarchy", "track": "track-a" },
+      { "id": "2", "title": "Tabular Quota & Diacritics", "track": "track-b" },
+      { "id": "3", "title": "Dedicated Summary Rail", "track": "track-b" },
+      { "id": "4", "title": "Container-Stacked Table", "track": "track-b" }
+    ]
+  </script>
+
+  <script>
+    (function() {
+      var root = document.documentElement;
+      var mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+      var lastPinTrigger = null;
+
+      function explicitTheme() {
+        var dt = root.getAttribute("data-theme");
+        if (dt === "light" || dt === "dark") return dt;
+        var ut = root.getAttribute("data-uxs-theme");
+        return (ut === "light" || ut === "dark") ? ut : null;
+      }
+
+      function currentTheme() {
+        var forced = explicitTheme();
+        if (forced) return forced;
+        return mq && mq.matches ? "dark" : "light";
+      }
+
+      function pressGroup(group, attr, value) {
+        var btns = document.querySelectorAll('[data-uxs-group="' + group + '"] [' + attr + ']');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].setAttribute("aria-pressed", String(btns[i].getAttribute(attr) === value));
+        }
+      }
+
+      function emitState() {
+        window.dispatchEvent(
+          new CustomEvent("uxs:change", {
+            detail: {
+              view: root.getAttribute("data-uxs-view") || "compare",
+              viewport: root.getAttribute("data-uxs-viewport") || "desktop",
+              theme: currentTheme(),
+              state: root.getAttribute("data-uxs-state") || "default",
+              pins: root.getAttribute("data-uxs-pins") === "on",
+              ambition: root.getAttribute("data-uxs-ambition") || "L3",
+            },
+          })
+        );
+      }
+
+      function setView(v, silent) {
+        if (!["before", "track-a", "track-b", "compare"].includes(v)) return;
+        var amb = root.getAttribute("data-uxs-ambition");
+        if (v === "track-b" && (amb === "L1" || amb === "L2")) v = "compare";
+        root.setAttribute("data-uxs-view", v);
+        pressGroup("view", "data-view", v);
+        if (!silent) emitState();
+      }
+
+      function setViewport(vp, silent) {
+        if (!["desktop", "tablet", "mobile"].includes(vp)) return;
+        root.setAttribute("data-uxs-viewport", vp);
+        pressGroup("viewport", "data-vp-btn", vp);
+        if (!silent) emitState();
+      }
+
+      function setTheme(theme, silent) {
+        if (theme !== "light" && theme !== "dark") return;
+        root.setAttribute("data-theme", theme);
+        root.setAttribute("data-uxs-theme", theme);
+        document.querySelectorAll('[data-uxs-group="theme"] [data-theme]').forEach(function(b) {
+          b.setAttribute("aria-pressed", String(b.getAttribute("data-theme") === theme));
+        });
+        if (!silent) emitState();
+      }
+
+      var stateSel = document.getElementById("uxs-state-select");
+      function setUiState(st, silent) {
+        if (!["default", "empty", "stress", "error"].includes(st)) return;
+        root.setAttribute("data-uxs-state", st);
+        if (stateSel) stateSel.value = st;
+        if (!silent) emitState();
+      }
+
+      var pinsBtn = document.getElementById("uxs-pins-btn");
+      var closeBtn = document.getElementById("uxs-drawer-close");
+      var drawerEl = document.getElementById("uxs-drawer");
+      var toolbarEl = document.querySelector(".uxs-toolbar");
+      function syncToolbarOffset() {
+        var h = 0;
+        if (toolbarEl && getComputedStyle(toolbarEl).position === "sticky") {
+          h = Math.ceil(toolbarEl.getBoundingClientRect().height);
+        }
+        root.style.setProperty("--uxs-toolbar-h", h + "px");
+        return h;
+      }
+      function isPinCardVisible(card) {
+        var amb = root.getAttribute("data-uxs-ambition");
+        if (amb === "L1" || amb === "L2") {
+          return card.getAttribute("data-pin-track") !== "track-b";
+        }
+        return true;
+      }
+      function syncPinCount() {
+        if (!pinsBtn) return;
+        var count = 0;
+        document.querySelectorAll("[data-pin-card]").forEach(function(card) {
+          if (isPinCardVisible(card)) count++;
+        });
+        pinsBtn.textContent = "Finding Pins (" + count + ")";
+      }
+      function highlightPinCard(pinId, moveFocus) {
+        var tbBottom = syncToolbarOffset();
+        var matchedCard = null;
+        document.querySelectorAll("[data-pin-card]").forEach(function(card) {
+          var active = Boolean(pinId && isPinCardVisible(card) && card.getAttribute("data-pin-card") === String(pinId));
+          card.classList.toggle("is-active", active);
+          if (active) {
+            card.setAttribute("aria-current", "true");
+            matchedCard = card;
+            card.scrollIntoView({ block: "nearest" });
+          } else {
+            card.removeAttribute("aria-current");
+          }
+        });
+        if (moveFocus) {
+          if (matchedCard && typeof matchedCard.focus === "function") {
+            if (!matchedCard.hasAttribute("tabindex")) matchedCard.setAttribute("tabindex", "-1");
+            matchedCard.focus();
+            if (tbBottom > 0) {
+              var cr = matchedCard.getBoundingClientRect();
+              if (cr.top < tbBottom + 8) {
+                window.scrollBy(0, Math.floor(cr.top - (tbBottom + 12)));
+              }
+            }
+          } else if (drawerEl && typeof drawerEl.focus === "function") {
+            drawerEl.focus();
+          }
+        }
+      }
+
+      function togglePins(force, triggerEl, silent, restoreFocus) {
+        var on = typeof force === "boolean" ? force : root.getAttribute("data-uxs-pins") !== "on";
+        root.setAttribute("data-uxs-pins", on ? "on" : "off");
+        if (pinsBtn) pinsBtn.setAttribute("aria-pressed", String(on));
+        if (on && triggerEl) lastPinTrigger = triggerEl;
+        if (!on) {
+          highlightPinCard(null, false);
+          var shouldRestore = Boolean(restoreFocus) || Boolean(triggerEl && triggerEl !== pinsBtn);
+          if (shouldRestore) {
+            if (
+              lastPinTrigger &&
+              typeof lastPinTrigger.focus === "function" &&
+              !(lastPinTrigger.classList && lastPinTrigger.classList.contains("uxs-pin")) &&
+              lastPinTrigger.getClientRects().length > 0
+            ) {
+              lastPinTrigger.focus();
+            } else if (pinsBtn && typeof pinsBtn.focus === "function") {
+              pinsBtn.focus();
+            }
+          }
+          lastPinTrigger = null;
+        }
+        if (!silent) emitState();
+      }
+
+      // Sync initial UI state from <html> attributes with query-param overrides (and OS theme when unset)
+      var params = new URLSearchParams(window.location.search || "");
+      var qAmbition = params.get("ambition");
+      if (qAmbition === "L1" || qAmbition === "L2" || qAmbition === "L3") {
+        root.setAttribute("data-uxs-ambition", qAmbition);
+      }
+      syncPinCount();
+      setView(root.getAttribute("data-uxs-view") || "compare", true);
+      if (params.get("view")) setView(params.get("view"), true);
+      setViewport(root.getAttribute("data-uxs-viewport") || "desktop", true);
+      if (params.get("vp") || params.get("viewport")) setViewport(params.get("vp") || params.get("viewport"), true);
+      setUiState(root.getAttribute("data-uxs-state") || "default", true);
+      if (params.get("state")) setUiState(params.get("state"), true);
+      togglePins(root.getAttribute("data-uxs-pins") === "on", null, true);
+      var qPins = params.get("pins");
+      if (qPins === "on" || qPins === "off") togglePins(qPins === "on", null, true);
+      var qTheme = params.get("theme");
+      if (qTheme === "light" || qTheme === "dark") {
+        setTheme(qTheme, true);
+      } else {
+        var activeTheme = explicitTheme() || (mq && mq.matches ? "dark" : "light");
+        document.querySelectorAll('[data-uxs-group="theme"] [data-theme]').forEach(function(b) {
+          b.setAttribute("aria-pressed", String(b.getAttribute("data-theme") === activeTheme));
+        });
+      }
+
+      if (mq && typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", function() {
+          if (!explicitTheme()) {
+            var next = mq.matches ? "dark" : "light";
+            document.querySelectorAll('[data-uxs-group="theme"] [data-theme]').forEach(function(b) {
+              b.setAttribute("aria-pressed", String(b.getAttribute("data-theme") === next));
+            });
+            emitState();
+          }
+        });
+      }
+
+      document.querySelectorAll('[data-uxs-group="view"] [data-view]').forEach(function(btn) {
+        btn.addEventListener("click", function() { setView(btn.getAttribute("data-view")); });
+      });
+
+      document.querySelectorAll('[data-uxs-group="viewport"] [data-vp-btn]').forEach(function(btn) {
+        btn.addEventListener("click", function() { setViewport(btn.getAttribute("data-vp-btn")); });
+      });
+
+      document.querySelectorAll('[data-uxs-group="theme"] [data-theme]').forEach(function(btn) {
+        btn.addEventListener("click", function() { setTheme(btn.getAttribute("data-theme")); });
+      });
+
+      if (stateSel) {
+        stateSel.addEventListener("change", function() { setUiState(stateSel.value); });
+      }
+
+      if (pinsBtn) {
+        pinsBtn.addEventListener("click", function() {
+          togglePins(root.getAttribute("data-uxs-pins") !== "on", pinsBtn);
+        });
+      }
+      if (closeBtn) {
+        closeBtn.addEventListener("click", function() { togglePins(false, closeBtn, false, true); });
+      }
+
+      document.querySelectorAll("[data-pin-target]").forEach(function(pinBtn) {
+        pinBtn.addEventListener("click", function() {
+          var id = pinBtn.getAttribute("data-pin-target");
+          togglePins(true, pinBtn);
+          highlightPinCard(id, true);
+        });
+      });
+
+      document.addEventListener("keydown", function(ev) {
+        if (ev.key === "Escape" && root.getAttribute("data-uxs-pins") === "on") {
+          togglePins(false, closeBtn || null, false, true);
+        }
+      });
+
+      var ctrlBar = document.querySelector(".uxs-toolbar-controls");
+      if (ctrlBar) {
+        ctrlBar.addEventListener("focusin", function(ev) {
+          var target = ev.target;
+          if (!target || typeof target.getBoundingClientRect !== "function") return;
+          if (ctrlBar.scrollWidth <= ctrlBar.clientWidth) return;
+          var r = target.getBoundingClientRect();
+          var cr = ctrlBar.getBoundingClientRect();
+          var pad = 12;
+          if (r.right > cr.right - pad) ctrlBar.scrollLeft += r.right - (cr.right - pad);
+          else if (r.left < cr.left + pad) ctrlBar.scrollLeft -= (cr.left + pad) - r.left;
+        });
+      }
+
+      syncToolbarOffset();
+      window.addEventListener("resize", syncToolbarOffset);
+      if (typeof ResizeObserver === "function" && toolbarEl) {
+        new ResizeObserver(syncToolbarOffset).observe(toolbarEl);
+      }
+    })();
+  </script>
+</body>
+</html>

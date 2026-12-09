@@ -12,7 +12,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
+const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "plugins", ".claude-plugin", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
 // History and records of past releases keep the version they were written for.
 const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/results.json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache"]);

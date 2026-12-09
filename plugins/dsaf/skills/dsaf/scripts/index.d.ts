@@ -1,0 +1,181 @@
+/**
+ * Types for the DSAF public API (skill/scripts/index.mjs, docs/api.md). Hand-written; semver applies from 0.19.
+ * Fields typed `unknown` exist at runtime but are not part of the promise yet.
+ */
+
+export type Tier = "floor" | "reflex" | "finish";
+export type Severity = "error" | "warning" | "note";
+export type GateProfile = "wcag22-aa" | "wcag21-aa" | "design-system" | "strict";
+export type FailOn = Tier | "none";
+
+export interface Finding {
+  /** Path relative to the audit target, posix separators. */
+  file: string;
+  /** 1-based; absent for findings that have no source position (e.g. runtime). */
+  line?: number;
+  /** 1-based, UTF-16 code units: the offending token, or the line's first non-blank character. Static hook findings only; never part of a finding's identity. */
+  column?: number;
+  ruleId: string;
+  tier: Tier;
+  severity: Severity;
+  message: string;
+  personaIds?: string[];
+  selector?: string;
+  states?: string[];
+  engine?: string;
+  [key: string]: unknown;
+}
+
+export interface SkippedFile {
+  path: string;
+  reason: string;
+}
+
+/** Which files were looked at. Lists are capped at 200 entries; the *Count fields are exact. */
+export interface Coverage {
+  discovered: number;
+  analysed: number;
+  excludedCount: number;
+  excluded: string[];
+  skippedCount: number;
+  skipped: SkippedFile[];
+  failedCount: number;
+  failed: SkippedFile[];
+}
+
+export interface Verdict {
+  schema: "dsaf-ci-verdict/1";
+  version: string;
+  status: "success" | "dry_run" | "hard_fail" | "soft_skip" | "no_files" | "partial" | "incomplete" | (string & {});
+  /** 0 pass, 1 gate failed, 3 analysis could not finish. */
+  exitCode: 0 | 1 | 3;
+  passed: boolean;
+  failOn: FailOn;
+  floorCount: number;
+  reflexCount: number;
+  finishCount: number;
+  skippedCount: number;
+  skippedChecks: unknown[];
+  gateFailures: unknown[];
+  coverageStatus?: string;
+  files?: { discovered: number; analysed: number; excluded: number; skipped: number; failed: number };
+  [key: string]: unknown;
+}
+
+export interface Standard {
+  spec: string;
+  sc?: string;
+  level?: string;
+  [key: string]: unknown;
+}
+
+export interface RuleMetadata {
+  basis: "wcag-failure" | "design-system" | "engineering" | "best-practice" | "meta";
+  standards: Standard[];
+  rationale: string;
+  fixable: boolean;
+  maturity: "stable" | "experimental" | "deprecated";
+  /** DSAF version that introduced the rule. */
+  since: string;
+}
+
+export interface RuleCatalogEntry extends RuleMetadata {
+  id: string;
+  tier: Tier;
+  defaultLevel: Severity;
+  shortDescription: string;
+  help: string;
+  helpUri: string;
+}
+
+export interface Config {
+  /** Absolute path of the config file that was loaded. */
+  path: string;
+  sources: string[];
+  hash: string;
+  profile?: GateProfile;
+  ruleSet?: string;
+  rules: Record<string, "off" | "note" | "warning" | "error" | (string & {})>;
+  ignores: string[];
+  failOnUnanalysed?: boolean;
+  maxFileSize?: number;
+  allowFloorWaivers?: boolean;
+  locked: string[];
+}
+
+export interface AuditOptions {
+  /** Default: config profile, else `DSAF_PROFILE`, else "wcag22-aa". */
+  profile?: GateProfile;
+  /** Lowest tier that fails the gate. Default "floor". */
+  failOn?: FailOn;
+  failOnUnanalysed?: boolean;
+  /** Path to a dsaf.config.json; default is discovery upward from the target. */
+  configPath?: string;
+  /** A loaded config, or null to run without one. */
+  config?: Config | null;
+  /** Loaded waivers, or null to run without the central waiver file. */
+  waivers?: object | null;
+  /** Only rules that existed in this DSAF version gate. */
+  ruleSet?: string;
+  /** Sub-directory of the target to audit. */
+  scope?: string;
+  dsCss?: string | string[];
+  includeDemos?: boolean;
+  reportUnusedIgnores?: boolean;
+  rtl?: boolean;
+  /** Files to write. Nothing is written unless one of these is set. */
+  outDir?: string;
+  sarifPath?: string;
+  junitPath?: string;
+  gitlabCodeQualityPath?: string;
+  metricsPath?: string;
+  wcagSummaryPath?: string;
+  htmlPath?: string;
+  sarifMaxResults?: number;
+  designMdPath?: string;
+  figmaPath?: string;
+  /** Runtime (browser) checks; needs Playwright installed by the caller. */
+  url?: string;
+  routes?: string;
+  /** Other `dsaf audit` flags in camelCase; accepted, not yet part of the promise. */
+  [key: string]: unknown;
+}
+
+export interface AuditResult {
+  schema: "dsaf-audit/1";
+  engine_version: string;
+  generated: string;
+  /** Absolute path of the audited directory. */
+  target: string;
+  passed: boolean;
+  profile: GateProfile;
+  ciVerdict: Verdict;
+  ciGate: { floor: number; reflex: number; finish: number; waived: number; [key: string]: unknown };
+  files: Coverage;
+  /** Attribute values that only exist at runtime: not judged, counted per rule (`count` is 0 when there are none). */
+  unknownValues?: { count: number; byRule: Record<string, number> };
+  /** Active findings, Floor first. */
+  ciFindings: Finding[];
+  [key: string]: unknown;
+}
+
+/** Engine behind `dsaf audit <dir>`, with the CLI defaults. Synchronous. Throws on a bad target, config or option. */
+export function audit(target?: string, options?: AuditOptions): AuditResult;
+/** Same engine and result as `audit` (`dsaf check` is `dsaf audit --compact`). */
+export function check(target?: string, options?: AuditOptions): AuditResult;
+
+export interface SarifOptions {
+  toolVersion?: string;
+  /** The audit target; makes result URIs relative to its git root. */
+  repoRoot?: string | null;
+  /** Default 5000; 0 disables the cap. */
+  maxResults?: number;
+}
+/** SARIF 2.1.0 log for a list of findings. */
+export function formatSarif(findings: Finding[], options?: SarifOptions): { version: "2.1.0"; runs: unknown[]; [key: string]: unknown };
+
+/** Effective config for a target directory (or file), or null when there is none. Throws on an invalid config. */
+export function loadConfig(startDir: string, options?: { configPath?: string | null }): Config | null;
+
+export const RULE_CATALOG: Readonly<Record<string, RuleCatalogEntry>>;
+export const RULE_METADATA: Readonly<Record<string, RuleMetadata>>;

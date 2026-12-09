@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "dsaf",
+  "description": "Audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. A zero-dependency CLI, an agent skill with an MCP server, and a GitHub Action.",
+  "owner": {
+    "name": "CyberSkill",
+    "url": "https://github.com/cyberskill-official"
+  },
+  "plugins": [
+    {
+      "name": "dsaf",
+      "description": "Audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. A zero-dependency CLI, an agent skill with an MCP server, and a GitHub Action.",
+      "version": "2026.12.4",
+      "source": "./plugins/dsaf",
+      "category": "development",
+      "homepage": "https://dsaf.cyberskill.world/"
+    }
+  ]
+}

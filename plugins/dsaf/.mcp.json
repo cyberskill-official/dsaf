@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dsaf": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/skills/dsaf/scripts/mcp-server.mjs"
+      ]
+    }
+  }
+}

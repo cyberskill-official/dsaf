@@ -1,0 +1,22 @@
+{
+  "name": "dsaf",
+  "version": "2026.12.4",
+  "description": "Audits a web front end for accessibility failures, keyboard focus bugs, dark-mode contrast, layout clipping and design token drift. A zero-dependency CLI, an agent skill with an MCP server, and a GitHub Action.",
+  "author": {
+    "name": "CyberSkill",
+    "url": "https://github.com/cyberskill-official"
+  },
+  "homepage": "https://dsaf.cyberskill.world/",
+  "repository": "https://github.com/cyberskill-official/dsaf",
+  "license": "MIT",
+  "keywords": [
+    "design-system",
+    "ux-audit",
+    "ui-audit",
+    "accessibility",
+    "wcag",
+    "apca",
+    "design-tokens",
+    "figma"
+  ]
+}
