@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://cyberskill-official.github.io/dsaf/sitemap.xml
+Sitemap: https://dsaf.cyberskill.world/sitemap.xml

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vitepress'
 
-const SITE = 'https://cyberskill-official.github.io/dsaf/'
+const SITE = 'https://dsaf.cyberskill.world/'
 const REPO = 'https://github.com/cyberskill-official/dsaf'
 const NPM = 'https://www.npmjs.com/package/@cyberskill/dsaf'
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
@@ -20,7 +20,7 @@ export default defineConfig({
   title: 'DSAF',
   titleTemplate: ':title | DSAF',
   description,
-  base: '/dsaf/',
+  base: '/',
   // Only Markdown files are pages; nothing else in docs/ is Markdown today. Listed so a README added later is not published.
   srcExclude: ['**/README.md', 'public/**', 'node_modules/**'],
   // Off: Pages builds from a shallow checkout, where git has no per-file history.
@@ -35,7 +35,7 @@ export default defineConfig({
     ],
   },
   head: [
-    ['link', { rel: 'icon', href: '/dsaf/favicon.svg', type: 'image/svg+xml' }],
+    ['link', { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:title', content: 'DSAF: accessibility, UI and design token audits from the command line' }],
     ['meta', { property: 'og:description', content: 'Run npx @cyberskill/dsaf check . to find accessibility failures, dark-mode contrast problems, layout clipping and design token drift in a project.' }],
