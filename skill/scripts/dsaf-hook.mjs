@@ -4303,10 +4303,7 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
   const s = String(src || "");
   const ctx = markupCtx || scanMarkupContexts(s, { isMarkupSfc: true, braceExprs: true });
   const findInnermostSvelteTag = (idx) => {
-    let best = null;
-    for (const t of ctx.openTags) {
-      if (idx > t.start && idx < t.end && (!best || t.start >= best.start)) best = t;
-    }
+    const best = innermostOpenTagAt(ctx.openTags, idx);
     if (!best) return null;
     if (best.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae)) return null;
     if (best.exprSpans.some((ex) => idx >= ex.innerStart && idx < ex.innerEnd)) return null;
@@ -14717,10 +14714,16 @@ export function projectLitHtmlTemplates(src) {
 
 export function scanUiContent(raw, filePath, options = {}) {
   const tier = String(options.tier || "floor").toLowerCase();
+  const effectiveProfile = options.profile || options.config?.profile || options.defaultProfile || "strict";
+  const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  const effectiveRuleSet = reqRuleSet || parseRuleSet(options.config?.ruleSet) || null;
+  const hasRuleOverrides = Boolean(options.config?.rules && Object.keys(options.config.rules).length > 0);
+  const hasPolicyTransform = hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet);
   const scanAllForUnused =
     Boolean(options.reportUnusedIgnores) && !options.litProjection && tier !== "all" && String(raw || "").includes("dsaf-ignore");
-  const includeFloor = tier !== "reflex" || scanAllForUnused;
-  const includeReflex = tier === "all" || tier === "reflex" || scanAllForUnused;
+  const expandTier = scanAllForUnused || (tier !== "all" && hasPolicyTransform);
+  const includeFloor = tier !== "reflex" || expandTier;
+  const includeReflex = tier === "all" || tier === "reflex" || expandTier;
   const ext = extname(filePath).toLowerCase();
   if (!UI_EXTS.has(ext)) {
     return { file: filePath, active: [], waived: [], unusedIgnores: [], counts: { floor: 0, reflex: 0, finish: 0, waived: 0, unusedIgnores: 0 } };
@@ -20388,7 +20391,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   const litUnused = [];
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
-    const litTier = scanAllForUnused ? "all" : options.tier;
+    const litTier = expandTier ? "all" : options.tier;
     for (const proj of projectLitHtmlTemplates(cleanComments)) {
       const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
@@ -20433,8 +20436,8 @@ export function scanUiContent(raw, filePath, options = {}) {
   const applied = applyIgnores(findings, raw, filePath, {
     reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
     evaluatedRules,
-    profile: options.profile,
-    ruleSet: options.ruleSet,
+    profile: effectiveProfile,
+    ruleSet: effectiveRuleSet,
     config: options.config,
   });
   if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
@@ -20460,20 +20463,30 @@ export function scanUiContent(raw, filePath, options = {}) {
       applied.unusedIgnores.push(u);
     }
   }
-  const hasPolicyTransform = Boolean((options.profile && options.profile !== "strict") || options.ruleSet || options.config);
   if (hasPolicyTransform) {
-    if ((options.profile && options.profile !== "strict") || options.ruleSet) {
-      applied.active = applyGateProfile(applied.active, options.profile || "strict", { ruleSet: options.ruleSet || null });
+    if (effectiveProfile !== "strict" || effectiveRuleSet) {
+      applied.active = applyGateProfile(applied.active, effectiveProfile, { ruleSet: effectiveRuleSet || null });
+      applied.waived = applyGateProfile(applied.waived, effectiveProfile, { ruleSet: effectiveRuleSet || null });
     }
     if (options.config) {
       applied.active = applyConfigRules(applied.active, options.config);
+      applied.waived = applyConfigRules(applied.waived, options.config);
+      const dropUnusedRule = options.config.rules?.["dsaf/unused-ignore"] === "off";
+      const dropMalformedRule = options.config.rules?.["dsaf/waiver-malformed"] === "off";
+      if ((dropUnusedRule || dropMalformedRule) && applied.unusedIgnores.length > 0) {
+        applied.unusedIgnores = applied.unusedIgnores.filter(
+          (u) => !((dropUnusedRule && u?.ruleId === "dsaf/unused-ignore") || (dropMalformedRule && u?.ruleId === "dsaf/waiver-malformed"))
+        );
+      }
     }
   }
-  const applyTierFilter = scanAllForUnused || (tier !== "all" && hasPolicyTransform);
+  const applyTierFilter = expandTier;
   if (applyTierFilter) {
-    applied.active = applied.active.filter(
-      (f) => isUnusedOrUnknownIgnore(f) || (tier === "reflex" ? f.tier === "reflex" : f.tier === "floor")
-    );
+    applied.active = applied.active.filter((f) => {
+      if (f?.ruleId === "dsaf/waiver-malformed") return true;
+      if (options.reportUnusedIgnores && f?.ruleId === "dsaf/unused-ignore") return true;
+      return tier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
+    });
     applied.waived = applied.waived.filter((x) => (tier === "reflex" ? x.tier === "reflex" : x.tier === "floor"));
   }
   if (applyTierFilter || hasPolicyTransform || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
@@ -20720,6 +20733,104 @@ export function collectUiFiles(targetPath, options = {}) {
   return out.sort((a, b) => cmpPath(a.rel, b.rel));
 }
 
+function validatePreEditTargetPath(filePath, payloadCwd) {
+  const ciCwd = process.platform === "darwin" || process.platform === "win32";
+  const normKey = (p) => (ciCwd ? p.toLowerCase() : p);
+  const realOf = (p) => (realpathSync.native || realpathSync)(p);
+  const absTarget = resolve(filePath);
+  let preLst = null;
+  let deepestExistingDir = null;
+
+  if (payloadCwd) {
+    const absCwd = resolve(payloadCwd);
+    let realCwd;
+    try {
+      const cwdLst = lstatSync(absCwd);
+      if (!cwdLst.isDirectory() && !cwdLst.isSymbolicLink()) {
+        return { error: new Error("Workspace cwd is not a directory") };
+      }
+      realCwd = realOf(absCwd);
+      if (!statSync(realCwd).isDirectory()) {
+        return { error: new Error("Workspace cwd does not resolve to a directory") };
+      }
+    } catch (err) {
+      return { error: err?.code === "ENOENT" ? new Error("Workspace cwd does not exist") : err };
+    }
+    const lexCwdRelCheck = relative(normKey(absCwd), normKey(absTarget));
+    const lexInsideCwd =
+      lexCwdRelCheck === "" ||
+      (lexCwdRelCheck !== ".." && !lexCwdRelCheck.startsWith(`..${sep}`) && !isAbsolute(lexCwdRelCheck));
+    if (lexInsideCwd) {
+      const relActual = relative(absCwd, absTarget);
+      const segs = relActual ? relActual.split(sep).filter((s) => s && s !== ".") : [];
+      if (segs.length === 0) {
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+      }
+      let cur = absCwd;
+      deepestExistingDir = absCwd;
+      for (let i = 0; i < segs.length; i++) {
+        cur = join(cur, segs[i]);
+        const isLast = i === segs.length - 1;
+        let st;
+        try {
+          st = lstatSync(cur);
+        } catch (err) {
+          if (err?.code === "ENOENT") break;
+          return { error: err };
+        }
+        if (st.isSymbolicLink() || (isLast && !st.isFile()) || (!isLast && !st.isDirectory())) {
+          return {
+            error: new Error(
+              isLast || st.isSymbolicLink()
+                ? "Refusing pre-edit check on symlink or non-regular file"
+                : "Refusing pre-edit check on non-directory parent path"
+            ),
+          };
+        }
+        if (isLast) preLst = st;
+        else deepestExistingDir = cur;
+      }
+      try {
+        const realCheck = realOf(preLst ? absTarget : deepestExistingDir);
+        const realRel = relative(normKey(realCwd), normKey(realCheck));
+        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
+          return { error: new Error("Refusing pre-edit check on target escaping workspace cwd") };
+        }
+      } catch {
+        return { error: new Error("Could not resolve realpath of pre-edit target") };
+      }
+      return { error: null, preLst, cfgStartDir: deepestExistingDir };
+    }
+  }
+
+  let cur = absTarget;
+  for (let isTarget = true; ; isTarget = false) {
+    const par = dirname(cur);
+    if (!isTarget && (cur === par || (process.platform === "darwin" && (cur === "/var" || cur === "/tmp" || cur === "/etc")))) break;
+    let st = null;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code !== "ENOENT") return { error: err };
+    }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+      }
+      if (isTarget) {
+        if (!st.isFile()) return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+        preLst = st;
+      } else {
+        if (!st.isDirectory()) return { error: new Error("Refusing pre-edit check on non-directory parent path") };
+        if (!deepestExistingDir) deepestExistingDir = cur;
+      }
+    }
+    if (!par || par === cur) break;
+    cur = par;
+  }
+  return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget) };
+}
+
 export function runHookStdin(rawStdin, options = {}) {
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
@@ -20741,13 +20852,14 @@ export function runHookStdin(rawStdin, options = {}) {
       ? resolve(payload.workspace_roots[0].trim())
       : null;
   const filePath =
-    typeof rawFilePath === "string" && rawFilePath
+    typeof rawFilePath === "string" && rawFilePath.trim().length > 0
       ? payloadCwd
         ? resolve(payloadCwd, rawFilePath)
         : resolve(rawFilePath)
       : null;
   const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
-  const isPreEdit = optGate === "pre-edit" || (!optGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
+  const autoGate = !optGate || optGate === "both";
+  const isPreEdit = optGate === "pre-edit" || (autoGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
   const isCursorPayload =
     fmtOpt === "cursor" ||
     (!fmtOpt &&
@@ -20786,6 +20898,19 @@ export function runHookStdin(rawStdin, options = {}) {
     };
   };
 
+  let preTargetCheck = null;
+  if (isPreEdit) {
+    if (parseErr) return emitHookAnalysisError(parseErr, "stdin");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return emitHookAnalysisError(new Error("Empty or non-object JSON hook payload"), "stdin");
+    }
+    if (!filePath) {
+      return emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin");
+    }
+    preTargetCheck = validatePreEditTargetPath(filePath, payloadCwd);
+    if (preTargetCheck.error) return emitHookAnalysisError(preTargetCheck.error);
+  }
+
   let preloadedDsCss = null;
   if (
     (typeof options.dsCss === "string" && options.dsCss.trim().length > 0) ||
@@ -20807,10 +20932,10 @@ export function runHookStdin(rawStdin, options = {}) {
   const reqStdinRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
   const nearestExistingDir = (startD) => {
     let cur = startD;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 64; i++) {
       if (cur && existsSync(cur)) {
         try {
-          if (statSync(cur).isDirectory()) return cur;
+          if (lstatSync(cur).isDirectory()) return cur;
         } catch {}
       }
       const par = dirname(cur);
@@ -20819,7 +20944,11 @@ export function runHookStdin(rawStdin, options = {}) {
     }
     return payloadCwd && existsSync(payloadCwd) ? payloadCwd : ".";
   };
-  const cfgLookupDir = filePath ? nearestExistingDir(dirname(filePath)) : (payloadCwd || process.cwd());
+  const cfgLookupDir = preTargetCheck
+    ? preTargetCheck.cfgStartDir
+    : filePath
+    ? nearestExistingDir(dirname(filePath))
+    : payloadCwd || process.cwd();
   let cfg = options.config !== undefined ? options.config : null;
   let waivers = options.waivers !== undefined ? options.waivers : null;
   if (options.config === undefined) {
@@ -20901,43 +21030,15 @@ export function runHookStdin(rawStdin, options = {}) {
   let proposedContent = null;
   if (isPreEdit) {
     let diskText = null;
-    let preLst = null;
-    try {
-      preLst = lstatSync(filePath);
-    } catch {
-      preLst = null;
-    }
+    const preLst = preTargetCheck?.preLst || null;
     if (preLst) {
-      if (preLst.isSymbolicLink() || !preLst.isFile()) {
-        return emitHookAnalysisError(new Error("Refusing pre-edit check on symlink or non-regular file"));
-      }
-      if (payloadCwd) {
-        const ciCwd = process.platform === "darwin" || process.platform === "win32";
-        const lexCwdRel = relative(
-          ciCwd ? resolve(payloadCwd).toLowerCase() : resolve(payloadCwd),
-          ciCwd ? resolve(filePath).toLowerCase() : resolve(filePath)
-        );
-        const lexInsideCwd = lexCwdRel === "" || (lexCwdRel !== ".." && !lexCwdRel.startsWith(`..${sep}`) && !isAbsolute(lexCwdRel));
-        if (lexInsideCwd) {
-          try {
-            const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
-            const realTarget = (realpathSync.native || realpathSync)(filePath);
-            const realRel = relative(ciCwd ? realCwd.toLowerCase() : realCwd, ciCwd ? realTarget.toLowerCase() : realTarget);
-            if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
-              return emitHookAnalysisError(new Error("Refusing pre-edit check on target escaping workspace cwd"));
-            }
-          } catch {
-            return emitHookAnalysisError(new Error("Could not resolve realpath of pre-edit target"));
-          }
-        }
-      }
       if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) {
         return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
       }
       try {
         diskText = readFileSync(filePath, "utf8");
-      } catch {
-        diskText = null;
+      } catch (readErr) {
+        return emitHookAnalysisError(readErr);
       }
     }
     const ti = payload?.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
@@ -20961,12 +21062,14 @@ export function runHookStdin(rawStdin, options = {}) {
         }
         cur = nxt;
       }
-      proposedContent = ok
-        ? cur
-        : ti.edits
-            .map((ed) => (ed && typeof ed === "object" ? ed.new_string ?? ed.new_content ?? ed.content ?? "" : ""))
-            .filter(Boolean)
-            .join("\n");
+      if (ok) {
+        proposedContent = cur;
+      } else {
+        const fallbackParts = ti.edits
+          .map((ed) => (ed && typeof ed === "object" ? ed.new_string ?? ed.new_content ?? ed.content : undefined))
+          .filter((v) => typeof v === "string");
+        proposedContent = fallbackParts.length === ti.edits.length && fallbackParts.length > 0 ? fallbackParts.join("\n") : null;
+      }
     } else if (typeof payload?.content === "string") {
       proposedContent = payload.content;
     } else if (diskText !== null) {
@@ -30333,6 +30436,122 @@ function runSelfTest() {
           { tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: false, dsCss: false }
         );
         assert.equal(r22DirectWaiv.waived.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', reportUnusedIgnores=false) must filter demoted waived");
+
+        // R23-SEC-H1: non-existent target inside symlinked dir escaping cwd must fail closed BEFORE reading outside config/waivers
+        const r23Out = join(scratch, "r23-outside");
+        const r23Repo = join(scratch, "r23-repo");
+        mkdirSync(r23Out, { recursive: true });
+        mkdirSync(r23Repo, { recursive: true });
+        writeFileSync(join(r23Out, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-outline-none-naked": "off" } }));
+        try {
+          symlinkSync(r23Out, join(r23Repo, "sym_out"));
+        } catch {}
+        if (lstatSync(join(r23Repo, "sym_out")).isSymbolicLink()) {
+          const r23SymNew = runHookStdin(
+            JSON.stringify({
+              hook_event_name: "PreToolUse",
+              tool_input: { file_path: join(r23Repo, "sym_out/new.css"), content: ".x { color: inherit; }\n" },
+              cwd: r23Repo,
+            }),
+            { tier: "floor" }
+          );
+          assert.equal(
+            r23SymNew?.hookSpecificOutput?.permissionDecision,
+            "deny",
+            "R23-SEC-H1: non-existent target inside symlinked parent dir must fail closed"
+          );
+        }
+
+        // R23-SEC-M2 / SEC-L1 / ENG-L2: --gate both, invalid flags under pre-edit, whitespace file_path, empty edits, unreadable disk file, --gate post-edit
+        const r23Both = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate", "both"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "b.css"), content: ".b:focus { outline: none; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23Both.status, 0);
+        assert.equal(JSON.parse(r23Both.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: --gate both must enforce PreToolUse deny");
+        const r23BogusPre = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--bogus-flag"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "b.css"), content: ".b { color: inherit; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23BogusPre.status, 0);
+        assert.equal(JSON.parse(r23BogusPre.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: invalid CLI flag with PreToolUse stdin must exit 0 with deny JSON");
+        const r23FlagPre = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate=pre-edit", "--bogus-flag"],
+          { input: "", encoding: "utf8" }
+        );
+        assert.equal(r23FlagPre.status, 0);
+        assert.equal(JSON.parse(r23FlagPre.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: --gate=pre-edit with invalid flag must exit 0 with deny JSON");
+        const r23WsPath = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: "   \n", content: ".b { color: inherit; }\n" }, cwd: r23Repo }),
+          { tier: "floor" }
+        );
+        assert.equal(r23WsPath?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: whitespace-only file_path under pre-edit must deny");
+        const r23EmptyEdits = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "e.css"), edits: [{}] }, cwd: r23Repo }),
+          { tier: "floor" }
+        );
+        assert.equal(r23EmptyEdits?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: malformed edits: [{}] under pre-edit must fail closed");
+        if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+          const r23Unreadable = join(r23Repo, "unread-pre.css");
+          writeFileSync(r23Unreadable, ".ok { color: inherit; }\n");
+          chmodSync(r23Unreadable, 0o000);
+          try {
+            const r23UnRes = runHookStdin(
+              JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r23Unreadable, old_string: "inherit", new_string: "currentColor" }, cwd: r23Repo }),
+              { tier: "floor" }
+            );
+            assert.equal(r23UnRes?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-L1: unreadable disk file under pre-edit must fail closed");
+          } finally {
+            chmodSync(r23Unreadable, 0o644);
+          }
+        }
+        writeFileSync(join(r23Repo, "p.css"), ".p:focus { outline: none; }\n");
+        const r23PostOverride = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate", "post-edit"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "p.css"), content: ".p:focus { outline: none; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23PostOverride.status, 0);
+        assert.equal(JSON.parse(r23PostOverride.stdout)?.hookSpecificOutput?.hookEventName, "PostToolUse", "R23-ENG-L2: explicit --gate post-edit must override PreToolUse event");
+
+        // R23-ENG-L1 & Svelte directive sweep-line perf
+        const r23Promo = scanUiContent(".a { transition: all 0.2s; }\n", "r23-promo.css", {
+          tier: "floor",
+          config: { rules: { "dsaf/no-transition-all": "error" } },
+          dsCss: false,
+        });
+        assert.equal(r23Promo.counts.floor, 1, "R23-ENG-L1: scanUiContent(tier='floor') must expand to include config-promoted Reflex rules");
+        const r23CfgProfFloor = scanUiContent("button:disabled:hover { color: #123456; }\n", "r23-prof-f.css", {
+          tier: "floor",
+          config: { profile: "wcag22-aa" },
+          dsCss: false,
+        });
+        assert.equal(r23CfgProfFloor.counts.floor, 0, "R23-ENG-L1: scanUiContent(tier='floor') must honor config.profile demotion");
+        assert.equal(r23CfgProfFloor.counts.reflex, 0, "R23-ENG-L1: scanUiContent(tier='floor') must not leak demoted items into reflex count");
+        const r23CfgProfReflex = scanUiContent("button:disabled:hover { color: #123456; }\n", "r23-prof-r.css", {
+          tier: "reflex",
+          config: { profile: "wcag22-aa" },
+          dsCss: false,
+        });
+        assert.equal(r23CfgProfReflex.counts.reflex, 1, "R23-ENG-L1: scanUiContent(tier='reflex') must include Floor rule demoted by config.profile");
+        const r23UnusedOff = scanUiContent("/* dsaf-ignore dsaf/no-transition-all -- stale */\n.a { color: inherit; }\n", "r23-u.css", {
+          tier: "floor",
+          reportUnusedIgnores: true,
+          config: { rules: { "dsaf/unused-ignore": "off" } },
+          dsCss: false,
+        });
+        assert.equal(r23UnusedOff.unusedIgnores.length, 0, "R23-ENG-L1: unusedIgnores must drop rules set to off");
+        assert.equal(r23UnusedOff.counts.unusedIgnores, 0, "R23-ENG-L1: counts.unusedIgnores must align with filtered unusedIgnores");
+        const r23SvelteSrc =
+          "<Wrapper>\n" +
+          Array.from({ length: 8_000 }, (_, i) => `  <button class:bad={cond${i}}>x</button>`).join("\n") +
+          "\n</Wrapper>\n";
+        const tR23Svelte = performance.now();
+        scanUiContent(r23SvelteSrc, "R23Perf.svelte", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR23Svelte < 600, "R23-ENG: 8k Svelte class: directives must finish in <600ms via innermostOpenTagAt");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -30950,11 +31169,71 @@ function readBoundedStdin(maxBytes = 20_000_000) {
 }
 
 function main() {
+  const argv = process.argv.slice(2);
+  let rawGateArg = null;
+  let rawFmtArg = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--gate" && i + 1 < argv.length) rawGateArg = String(argv[++i]).toLowerCase();
+    else if (a.startsWith("--gate=")) rawGateArg = a.slice(7).toLowerCase();
+    else if (a === "--format" && i + 1 < argv.length) rawFmtArg = String(argv[++i]).toLowerCase();
+    else if (a.startsWith("--format=")) rawFmtArg = a.slice(9).toLowerCase();
+  }
+  const emitPreEditCliDeny = (err, rawText = "", forcedFmt = null) => {
+    const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(err))}`;
+    const fmtCandidate = forcedFmt || rawFmtArg;
+    const validFmt = ["claude", "cursor", "codex"].includes(fmtCandidate) ? fmtCandidate : null;
+    const isCursor =
+      validFmt === "cursor" ||
+      (!validFmt &&
+        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|beforeFileEdit|postToolUse|afterFileEdit)"|"workspace_roots"\s*:/.test(
+          rawText
+        ));
+    return isCursor
+      ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
+      : {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: msg,
+            additionalContext: msg,
+          },
+        };
+  };
+  const isStdinCmd =
+    argv[0] === "stdin" ||
+    (!["check", "install"].includes(argv[0]) && argv.some((a, i) => a === "stdin" && i > 0 && !argv[i - 1].startsWith("--")));
+  const tryEmitPreEditArgError = (err, forceStdin = false) => {
+    if (!forceStdin && !isStdinCmd) return false;
+    const validFmt = ["claude", "cursor", "codex"].includes(rawFmtArg) ? rawFmtArg : null;
+    if (rawGateArg === "pre-edit") {
+      let rawPeek = "";
+      if (!validFmt && !process.stdin.isTTY) {
+        try {
+          rawPeek = readBoundedStdin();
+        } catch {}
+      }
+      process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
+      return exitAfterStdoutFlush(0), true;
+    }
+    if (rawGateArg !== "post-edit" && !process.stdin.isTTY) {
+      let rawPeek = "";
+      try {
+        rawPeek = readBoundedStdin();
+      } catch {}
+      if (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(rawPeek)) {
+        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
+        return exitAfterStdoutFlush(0), true;
+      }
+    }
+    return false;
+  };
   let positionals;
   let flags;
   try {
-    ({ positionals, flags } = parseFlagArgs(process.argv.slice(2)));
+    ({ positionals, flags } = parseFlagArgs(argv));
   } catch (err) {
+    if (tryEmitPreEditArgError(err)) return;
     console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
@@ -30977,38 +31256,23 @@ function main() {
   const [sub, ...rest] = positionals;
   if (sub === "stdin") {
     if (flags.format && !["claude", "cursor", "codex"].includes(flags.format)) {
-      console.error(`ERROR: Unsupported --format '${flags.format}' for 'stdin'. Expected claude, cursor, or codex.`);
+      const msg = `Unsupported --format '${flags.format}' for 'stdin'. Expected claude, cursor, or codex.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
       process.exit(2);
     }
     if (rest.length > 0) {
-      console.error(`ERROR: Unexpected extra argument '${rest[0]}' for 'stdin'.`);
+      const msg = `Unexpected extra argument '${rest[0]}' for 'stdin'.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
       process.exit(2);
     }
-    const emitPreEditCliDeny = (err, rawText = "") => {
-      const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(err))}`;
-      const isCursor =
-        flags.format === "cursor" ||
-        (!flags.format &&
-          /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|beforeFileEdit|postToolUse|afterFileEdit)"|"workspace_roots"\s*:/.test(
-            rawText
-          ));
-      return isCursor
-        ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
-        : {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "deny",
-              permissionDecisionReason: msg,
-              additionalContext: msg,
-            },
-          };
-    };
     let raw = "";
     let isPreEditCli = flags.gate === "pre-edit";
     try {
       raw = readBoundedStdin();
       if (
-        !flags.gateExplicit &&
+        (!flags.gateExplicit || flags.gate === "both") &&
         /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(raw)
       ) {
         isPreEditCli = true;
@@ -31018,7 +31282,7 @@ function main() {
         reportUnusedIgnores: flags.reportUnusedIgnores,
         dsCss: flags.dsCss,
         rtl: flags.rtl,
-        gate: flags.gate === "post-edit" ? undefined : flags.gate,
+        gate: flags.gateExplicit ? flags.gate : undefined,
         format: flags.format,
         profile: flags.profile,
         ruleSet: flags.ruleSet,

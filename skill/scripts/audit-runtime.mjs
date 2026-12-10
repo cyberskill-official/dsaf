@@ -14907,11 +14907,21 @@ async function main() {
     validateWiringTarget(args.wiringAfter, "Wiring after");
     if (args.actions) {
       const absActions = resolve(args.actions);
-      if (!existsSync(absActions)) throw new Error(`--actions file not found: ${absActions}`);
-      const actionsSt = statSync(absActions);
-      if (!actionsSt.isFile()) throw new Error(`--actions path is not a regular file: ${absActions}`);
-      if (actionsSt.size > 10_000_000) {
-        throw new Error(`--actions file exceeds 10 MB limit (${actionsSt.size} bytes): ${absActions}`);
+      let actionsLstat;
+      try {
+        actionsLstat = lstatSync(absActions);
+      } catch (e) {
+        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+          throw new Error(`--actions file not found: ${absActions}`);
+        }
+        throw new Error(`--actions path could not be accessed (${e?.code || e?.message || "error"}): ${absActions}`);
+      }
+      if (actionsLstat.isSymbolicLink()) {
+        throw new Error(`Refusing symlink for --actions: ${absActions}`);
+      }
+      if (!actionsLstat.isFile()) throw new Error(`--actions path is not a regular file: ${absActions}`);
+      if (actionsLstat.size > 10_000_000) {
+        throw new Error(`--actions file exceeds 10 MB limit (${actionsLstat.size} bytes): ${absActions}`);
       }
       let rawActions;
       try {

@@ -13801,16 +13801,27 @@ export function parseInlineIgnores(raw, options = {}) {
   const multiContainerLineSet = new Set();
   const singleContainerLineSet = new Set();
 
-  if (allowJsxBraces) {
+  if (allowJsxBraces && allTokens.length > 0) {
+    const nClean = cleanStr.length;
+    const prevNonWs = new Int32Array(nClean);
+    const nextNonWs = new Int32Array(nClean);
+    let lastNw = -1;
+    for (let i = 0; i < nClean; i++) {
+      if (!/\s/.test(cleanStr[i])) lastNw = i;
+      prevNonWs[i] = lastNw;
+    }
+    let nextNw = nClean;
+    for (let i = nClean - 1; i >= 0; i--) {
+      if (!/\s/.test(cleanStr[i])) nextNw = i;
+      nextNonWs[i] = nextNw;
+    }
     const seenPairs = new Set();
     for (const tok of allTokens) {
       if ((tok.kind !== "block" && tok.kind !== "line") || tok.scopeStart !== undefined) continue;
-      let oPos = tok.start - 1;
-      while (oPos >= 0 && /\s/.test(cleanStr[oPos])) oPos--;
+      const oPos = tok.start > 0 ? prevNonWs[tok.start - 1] : -1;
       const endOffsetTok = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
-      let cPos = endOffsetTok;
-      while (cPos < cleanStr.length && /\s/.test(cleanStr[cPos])) cPos++;
-      if (oPos < 0 || cPos >= cleanStr.length || cleanStr[oPos] !== "{" || cleanStr[cPos] !== "}") continue;
+      const cPos = endOffsetTok < nClean ? nextNonWs[endOffsetTok] : nClean;
+      if (oPos < 0 || cPos >= nClean || cleanStr[oPos] !== "{" || cleanStr[cPos] !== "}") continue;
       const pairKey = `${oPos}:${cPos}`;
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
@@ -13883,6 +13894,16 @@ export function parseInlineIgnores(raw, options = {}) {
   }
   const standaloneLineIndices = new Set();
   const isBareConnectorLine = (ln) => String(ln || "").replace(/&&|\|\||[{?:(]/g, "").trim().length === 0;
+  const preBareCache = new Uint8Array(preJsxCleanLines.length);
+  const isPreBare = (li) => {
+    if (li < 0 || li >= preBareCache.length) return true;
+    let v = preBareCache[li];
+    if (v === 0) {
+      v = isBareConnectorLine(preJsxCleanLines[li]) ? 1 : 2;
+      preBareCache[li] = v;
+    }
+    return v === 1;
+  };
   const parsedToks = [];
   const malformed = [];
   Object.defineProperty(directives, "malformed", { value: malformed }); // non-enumerable: callers compare the array itself
@@ -13900,8 +13921,8 @@ export function parseInlineIgnores(raw, options = {}) {
     const endLineIdx = offsetToLine(s, Math.max(tok.start, endOffset - 1)) - 1;
     parsedToks.push({ tok, m, startLineIdx, endLineIdx });
     if (tok.scopeStart === undefined) {
-      const prelimStartHasCode = !isBareConnectorLine(preJsxCleanLines[startLineIdx]);
-      const prelimEndHasCode = endLineIdx !== startLineIdx && !isBareConnectorLine(preJsxCleanLines[endLineIdx]);
+      const prelimStartHasCode = !isPreBare(startLineIdx);
+      const prelimEndHasCode = endLineIdx !== startLineIdx && !isPreBare(endLineIdx);
       if (!prelimStartHasCode && !prelimEndHasCode) {
         for (let li = startLineIdx; li <= endLineIdx; li++) standaloneLineIndices.add(li);
       }
@@ -13913,56 +13934,131 @@ export function parseInlineIgnores(raw, options = {}) {
     const jsxChildBraceStarts =
       parsedMarkupCtx?.jsxChildBraceStarts ||
       (allContainers.length > 0 ? scanMarkupContexts(cleaned, sfcScanOpts).jsxChildBraceStarts : new Set());
-    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && liveLine(idx).trim() === "";
-    const beforeOkContainers = [];
+    const firstNonWsInSpan = (a, b) => {
+      for (let p = a; p < b; p++) {
+        if (!/\s/.test(jsxCleanChars[p])) return p;
+      }
+      return -1;
+    };
+    const isBlankLineLive = (idx) =>
+      idx < 0 || idx >= lineRanges.length || firstNonWsInSpan(lineRanges[idx].start, lineRanges[idx].end) === -1;
+    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && isBlankLineLive(idx);
+    const mergedBeforeOk = [];
+    const pushBeforeOk = (c) => {
+      const sPos = c.openPos;
+      const ePos = c.closePos;
+      if (mergedBeforeOk.length === 0) {
+        let lead = sPos;
+        while (lead > 0 && /\s/.test(jsxCleanChars[lead - 1])) lead--;
+        mergedBeforeOk.push([lead, ePos]);
+        return;
+      }
+      const last = mergedBeforeOk[mergedBeforeOk.length - 1];
+      if (sPos <= last[1] + 1) {
+        if (ePos > last[1]) last[1] = ePos;
+        return;
+      }
+      let lead = sPos;
+      const stopAt = last[1] + 1;
+      while (lead > stopAt && /\s/.test(jsxCleanChars[lead - 1])) lead--;
+      if (lead === stopAt) {
+        if (ePos > last[1]) last[1] = ePos;
+      } else {
+        mergedBeforeOk.push([lead, ePos]);
+      }
+    };
+    const findBeforeOk = (pos) => {
+      let lo = 0;
+      let hi = mergedBeforeOk.length - 1;
+      let hit = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (mergedBeforeOk[mid][0] <= pos) {
+          hit = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return hit >= 0 && pos <= mergedBeforeOk[hit][1] ? mergedBeforeOk[hit] : null;
+    };
     allContainers.sort((a, b) => a.openPos - b.openPos);
     for (const c of allContainers) {
       if (jsxChildBraceStarts.has(c.openPos)) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
         continue;
       }
       let bPos = c.openPos - 1;
       while (bPos >= 0) {
         while (bPos >= 0 && /\s/.test(jsxCleanChars[bPos])) bPos--;
         if (bPos < 0) break;
-        let loC = 0;
-        let hiC = beforeOkContainers.length - 1;
-        let candC = -1;
-        while (loC <= hiC) {
-          const midC = (loC + hiC) >>> 1;
-          if (beforeOkContainers[midC].openPos <= bPos) {
-            candC = midC;
-            loC = midC + 1;
-          } else {
-            hiC = midC - 1;
-          }
-        }
-        if (candC !== -1 && bPos <= beforeOkContainers[candC].closePos) {
-          bPos = beforeOkContainers[candC].openPos - 1;
+        const pc = findBeforeOk(bPos);
+        if (pc) {
+          bPos = pc[0] - 1;
           continue;
         }
         break;
       }
       if (bPos < 0) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
         continue;
       }
       const prevLineBegin = s.lastIndexOf("\n", bPos) + 1;
-      const beforeTokTrim = jsxCleanChars.slice(prevLineBegin, bPos + 1).join("").trim();
-      if (!beforeTokTrim || beforeTokTrim === "---" || /(?:&&|\|\||[>({[?:,;]|=>|\breturn)$/.test(beforeTokTrim)) {
+      const firstTokIdx = firstNonWsInSpan(prevLineBegin, bPos + 1);
+      if (firstTokIdx === -1) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
+        continue;
+      }
+      const isFrontmatterSep =
+        bPos - firstTokIdx === 2 &&
+        jsxCleanChars[firstTokIdx] === "-" &&
+        jsxCleanChars[firstTokIdx + 1] === "-" &&
+        jsxCleanChars[firstTokIdx + 2] === "-";
+      const tailSlice = jsxCleanChars.slice(Math.max(firstTokIdx, bPos - 10), bPos + 1).join("");
+      if (isFrontmatterSep || /(?:&&|\|\||[>({[?:,;]|=>|\breturn)$/.test(tailSlice)) {
+        c.beforeOk = true;
+        pushBeforeOk(c);
       }
     }
+    const nPreLines = preJsxCleanLines.length;
+    const nextAfterJump = new Int32Array(nPreLines);
+    for (let i = 0; i < nPreLines; i++) nextAfterJump[i] = i;
+    const findNextAfter = (startIdx) => {
+      let cur = startIdx;
+      const path = [];
+      while (cur < nPreLines) {
+        const j = nextAfterJump[cur];
+        if (j !== cur) {
+          path.push(cur);
+          cur = j;
+          continue;
+        }
+        if (
+          standaloneLineIndices.has(cur) ||
+          multiContainerLineSet.has(cur) ||
+          isCommentOnlySingleLine(cur) ||
+          isBlankLineLive(cur)
+        ) {
+          path.push(cur);
+          cur++;
+          continue;
+        }
+        break;
+      }
+      for (let p = 0; p < path.length; p++) nextAfterJump[path[p]] = cur;
+      return cur;
+    };
     allContainers.sort((a, b) => b.openPos - a.openPos);
     for (const c of allContainers) {
       if (!c.beforeOk) continue;
       const closeLineEnd = c.closeLineIdx < lineRanges.length ? lineRanges[c.closeLineIdx].end : s.length;
-      const afterSameLine = jsxCleanChars.slice(c.closePos + 1, closeLineEnd).join("").trim();
-      if (afterSameLine !== "") {
-        if (/^[<{]/.test(afterSameLine) || jsxChildBraceStarts.has(c.openPos)) {
+      const afterPos = firstNonWsInSpan(c.closePos + 1, closeLineEnd);
+      if (afterPos !== -1) {
+        const firstAfterCh = jsxCleanChars[afterPos];
+        if (firstAfterCh === "<" || firstAfterCh === "{" || jsxChildBraceStarts.has(c.openPos)) {
           jsxCleanChars[c.openPos] = " ";
           jsxCleanChars[c.closePos] = " ";
           if (c.isSingle) {
@@ -13971,25 +14067,16 @@ export function parseInlineIgnores(raw, options = {}) {
             c.validJsx = true;
             c.targetIdx = c.closeLineIdx;
             for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-              if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+              if (!multiContainerLineSet.has(li) && isBlankLineLive(li)) multiContainerLineSet.add(li);
             }
             for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
           }
         }
         continue;
       }
-      let afterCloseIdx = c.closeLineIdx + 1;
-      while (
-        afterCloseIdx < preJsxCleanLines.length &&
-        (standaloneLineIndices.has(afterCloseIdx) ||
-          multiContainerLineSet.has(afterCloseIdx) ||
-          isCommentOnlySingleLine(afterCloseIdx) ||
-          /^\s*$/.test(liveLine(afterCloseIdx)))
-      ) {
-        afterCloseIdx++;
-      }
-      const afterCloseTrim = afterCloseIdx < lineRanges.length ? liveLine(afterCloseIdx).trim() : "";
-      if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
+      const afterCloseIdx = findNextAfter(c.closeLineIdx + 1);
+      const afterClosePos = afterCloseIdx < lineRanges.length ? firstNonWsInSpan(lineRanges[afterCloseIdx].start, lineRanges[afterCloseIdx].end) : -1;
+      if (afterClosePos !== -1 && (jsxCleanChars[afterClosePos] === "<" || jsxCleanChars[afterClosePos] === "{" || jsxChildBraceStarts.has(c.openPos))) {
         jsxCleanChars[c.openPos] = " ";
         jsxCleanChars[c.closePos] = " ";
         c.validJsx = true;
@@ -13998,7 +14085,7 @@ export function parseInlineIgnores(raw, options = {}) {
           singleContainerLineSet.add(c.openLineIdx);
         } else {
           for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+            if (!multiContainerLineSet.has(li) && isBlankLineLive(li)) multiContainerLineSet.add(li);
           }
         }
         for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
@@ -14015,17 +14102,27 @@ export function parseInlineIgnores(raw, options = {}) {
     }
   }
 
+  const finalBareCache = new Uint8Array(finalCleanLines.length);
+  const isFinalBare = (li) => {
+    if (li < 0 || li >= finalBareCache.length) return true;
+    let v = finalBareCache[li];
+    if (v === 0) {
+      v = isBareConnectorLine(finalCleanLines[li]) ? 1 : 2;
+      finalBareCache[li] = v;
+    }
+    return v === 1;
+  };
   for (const pt of parsedToks) {
     const { tok, m, startLineIdx, endLineIdx } = pt;
     const hasScope = tok.scopeStart !== undefined;
     const startHasCode = hasScope
       ? !isBareConnectorLine(sliceInScope(tok.scopeStart, tok.scopeEnd, startLineIdx))
-      : !isBareConnectorLine(finalCleanLines[startLineIdx]);
+      : !isFinalBare(startLineIdx);
     const endHasCode =
       endLineIdx !== startLineIdx &&
       (hasScope
         ? !isBareConnectorLine(sliceInScope(tok.scopeStart, tok.scopeEnd, endLineIdx))
-        : !isBareConnectorLine(finalCleanLines[endLineIdx]));
+        : !isFinalBare(endLineIdx));
     const lineIsInline = startHasCode || endHasCode;
     if (!lineIsInline && !hasScope) {
       for (let li = startLineIdx; li <= endLineIdx; li++) standaloneLineIndices.add(li);
@@ -14062,17 +14159,41 @@ export function parseInlineIgnores(raw, options = {}) {
       return la < lb ? tok.start < lb && tEnd > la : tok.start < la && tEnd > la;
     });
   };
+  const nFinalLines = finalCleanLines.length;
+  const nextTargetLineIdx = new Int32Array(nFinalLines + 1);
+  nextTargetLineIdx[nFinalLines] = nFinalLines;
+  for (let li = nFinalLines - 1; li >= 0; li--) {
+    nextTargetLineIdx[li] = standaloneLineIndices.has(li) || commentOnlyLines.has(li) ? nextTargetLineIdx[li + 1] : li;
+  }
+  const scopeNextCache = new Map();
   for (const d of directives) {
     if (d.isInline) continue;
     if (d.scopeStart !== undefined) {
-      let nextIdx = d.endLine;
-      while (
-        nextIdx <= d.scopeEndLineIdx &&
-        hasCommentInScopeOnLine(d.scopeStart, d.scopeEnd, nextIdx) &&
-        sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() === ""
-      ) {
-        nextIdx++;
+      const sKey = `${d.scopeStart}:${d.scopeEnd}`;
+      let memo = scopeNextCache.get(sKey);
+      if (!memo) {
+        memo = new Map();
+        scopeNextCache.set(sKey, memo);
       }
+      let nextIdx = d.endLine;
+      const walk = [];
+      while (nextIdx <= d.scopeEndLineIdx) {
+        const cached = memo.get(nextIdx);
+        if (cached !== undefined) {
+          nextIdx = cached;
+          break;
+        }
+        if (
+          hasCommentInScopeOnLine(d.scopeStart, d.scopeEnd, nextIdx) &&
+          sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() === ""
+        ) {
+          walk.push(nextIdx);
+          nextIdx++;
+        } else {
+          break;
+        }
+      }
+      for (let w = 0; w < walk.length; w++) memo.set(walk[w], nextIdx);
       d.targetLine =
         nextIdx <= d.scopeEndLineIdx && sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() !== ""
           ? nextIdx + 1
@@ -14080,10 +14201,7 @@ export function parseInlineIgnores(raw, options = {}) {
     } else if (d.multiContainer?.validJsx && d.multiContainer.targetIdx >= 0) {
       d.targetLine = d.multiContainer.targetIdx + 1;
     } else {
-      let nextIdx = d.endLine;
-      while (nextIdx < finalCleanLines.length && (standaloneLineIndices.has(nextIdx) || commentOnlyLines.has(nextIdx))) {
-        nextIdx++;
-      }
+      const nextIdx = d.endLine < nFinalLines ? nextTargetLineIdx[d.endLine] : d.endLine;
       d.targetLine = nextIdx + 1;
     }
   }
@@ -23168,6 +23286,33 @@ function runSelfTest() {
         { profile: "wcag22-aa", config: { rules: { "dsaf/no-transition-all": "warn" } } }
       );
       assert.equal(r22WaivedWcag.waived[0]?.demotedBy, "profile:wcag22-aa", "R22-ENG-L2: warn override on wcag22-aa-demoted rule must preserve profile:wcag22-aa");
+
+      // R23-SEC-M1: 8k stacked JSX/CSS ignore containers + single-line JSX containers stay O(N) linear time (<400ms)
+      const r23JsxStacked =
+        "export function Stack() {\n  return (\n    <div>\n" +
+        Array.from({ length: 8000 }, (_, i) => `      {/* dsaf-ignore dsaf/important-override -- item ${i} */}`).join("\n") +
+        '\n      <span className="p-2" />\n    </div>\n  );\n}\n';
+      const r23JsStacked =
+        Array.from({ length: 8000 }, (_, i) => `// dsaf-ignore dsaf/important-override -- item ${i}`).join("\n") +
+        "\nconst x = 1;\n";
+      const r23SingleLine =
+        "<Wrapper>" +
+        Array.from({ length: 8000 }, (_, i) => `{/* dsaf-ignore dsaf/important-override -- n ${i} */}<span />`).join(" ") +
+        "</Wrapper>\n";
+      const r23CssStacked =
+        "<template>\n" +
+        Array.from({ length: 8000 }, (_, i) => `<!-- dsaf-ignore dsaf/important-override -- v ${i} -->`).join("\n") +
+        "\n<div>ok</div>\n</template>\n";
+      const tR23Parse = performance.now();
+      const r23JsxDirs = parseInlineIgnores(r23JsxStacked, { filePath: "R23Stack.tsx" });
+      const r23JsDirs = parseInlineIgnores(r23JsStacked, { filePath: "R23JsStack.tsx" });
+      const r23SingleDirs = parseInlineIgnores(r23SingleLine, { filePath: "R23Line.tsx" });
+      const r23VueDirs = parseInlineIgnores(r23CssStacked, { filePath: "R23Scope.vue" });
+      assert.ok(performance.now() - tR23Parse < 500, "R23-SEC-M1: 4x 8k container parseInlineIgnores must finish in <500ms");
+      assert.equal(r23JsxDirs[0]?.targetLine, 8004, "R23-SEC-M1: stacked JSX ignores must point to <span /> line");
+      assert.equal(r23JsDirs[0]?.targetLine, 8001, "R23-SEC-M1: stacked JS comments must point to const line");
+      assert.equal(r23SingleDirs.length, 8000, "R23-SEC-M1: single-line 8k JSX containers must all parse");
+      assert.equal(r23VueDirs[0]?.targetLine, 8002, "R23-SEC-M1: scoped <template> stacked ignores must point to <div> line");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

@@ -10167,15 +10167,26 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
   const multiContainerLineSet = new Set();
   const singleContainerLineSet = new Set();
 
-  if (allowJsxBrace) {
+  if (allowJsxBrace && sortedTokens.length > 0) {
+    const nClean = cleanStr.length;
+    const prevNonWs = new Int32Array(nClean);
+    const nextNonWs = new Int32Array(nClean);
+    let lastNw = -1;
+    for (let i = 0; i < nClean; i++) {
+      if (!/\\s/.test(cleanStr[i])) lastNw = i;
+      prevNonWs[i] = lastNw;
+    }
+    let nextNw = nClean;
+    for (let i = nClean - 1; i >= 0; i--) {
+      if (!/\\s/.test(cleanStr[i])) nextNw = i;
+      nextNonWs[i] = nextNw;
+    }
     const seenPairs = new Set();
     for (const tok of sortedTokens) {
       if (tok.kind !== "block" && tok.kind !== "line") continue;
-      let oPos = tok.start - 1;
-      while (oPos >= 0 && /\\s/.test(cleanStr[oPos])) oPos--;
-      let cPos = tok.end;
-      while (cPos < cleanStr.length && /\\s/.test(cleanStr[cPos])) cPos++;
-      if (oPos < 0 || cPos >= cleanStr.length || cleanStr[oPos] !== "{" || cleanStr[cPos] !== "}") continue;
+      const oPos = tok.start > 0 ? prevNonWs[tok.start - 1] : -1;
+      const cPos = tok.end < nClean ? nextNonWs[tok.end] : nClean;
+      if (oPos < 0 || cPos >= nClean || cleanStr[oPos] !== "{" || cleanStr[cPos] !== "}") continue;
       const pairKey = oPos + ":" + cPos;
       const openLineIdx = lineAtOff(rawSrc, oPos) - 1;
       const closeLineIdx = lineAtOff(rawSrc, cPos) - 1;
@@ -10214,6 +10225,16 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
   }
   const standaloneLines = new Set();
   const isBareConnectorLine = (ln) => String(ln || "").replace(/&&|\\|\\||[{?:(]/g, "").trim().length === 0;
+  const preBareCache = new Uint8Array(preJsxCleanLines.length);
+  const isPreBare = (li) => {
+    if (li < 0 || li >= preBareCache.length) return true;
+    let v = preBareCache[li];
+    if (v === 0) {
+      v = isBareConnectorLine(preJsxCleanLines[li]) ? 1 : 2;
+      preBareCache[li] = v;
+    }
+    return v === 1;
+  };
   const parsedToks = [];
 
   for (const tok of sortedTokens) {
@@ -10226,8 +10247,8 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
     const startIdx = lineAtOff(rawSrc, tok.start) - 1;
     const endIdx = lineAtOff(rawSrc, Math.max(tok.start, tok.end - 1)) - 1;
     parsedToks.push({ tok, ruleId, reason, startIdx, endIdx });
-    const prelimStartHasCode = !isBareConnectorLine(preJsxCleanLines[startIdx]);
-    const prelimEndHasCode = endIdx !== startIdx && !isBareConnectorLine(preJsxCleanLines[endIdx]);
+    const prelimStartHasCode = !isPreBare(startIdx);
+    const prelimEndHasCode = endIdx !== startIdx && !isPreBare(endIdx);
     if (!prelimStartHasCode && !prelimEndHasCode) {
       for (let li = startIdx; li <= endIdx; li++) standaloneLines.add(li);
     }
@@ -10296,22 +10317,37 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       }
     }
     lineRanges.push({ start: lrStart, end: rawSrc.length });
-    const liveLine = (idx) =>
-      idx >= 0 && idx < lineRanges.length ? jsxCleanChars.slice(lineRanges[idx].start, lineRanges[idx].end).join("") : "";
-    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && liveLine(idx).trim() === "";
+    const firstNonWsInSpan = (a, b) => {
+      for (let p = a; p < b; p++) {
+        if (!/\\s/.test(jsxCleanChars[p])) return p;
+      }
+      return -1;
+    };
+    const isBlankLineLive = (idx) =>
+      idx < 0 || idx >= lineRanges.length || firstNonWsInSpan(lineRanges[idx].start, lineRanges[idx].end) === -1;
+    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && isBlankLineLive(idx);
     const mergedBeforeOk = [];
     const pushBeforeOk = (c) => {
       const s = c.openPos;
       const e = c.closePos;
       if (mergedBeforeOk.length === 0) {
-        mergedBeforeOk.push([s, e]);
+        let lead = s;
+        while (lead > 0 && /\\s/.test(jsxCleanChars[lead - 1])) lead--;
+        mergedBeforeOk.push([lead, e]);
         return;
       }
       const last = mergedBeforeOk[mergedBeforeOk.length - 1];
-      if (s <= last[1]) {
+      if (s <= last[1] + 1) {
+        if (e > last[1]) last[1] = e;
+        return;
+      }
+      let lead = s;
+      const stopAt = last[1] + 1;
+      while (lead > stopAt && /\\s/.test(jsxCleanChars[lead - 1])) lead--;
+      if (lead === stopAt) {
         if (e > last[1]) last[1] = e;
       } else {
-        mergedBeforeOk.push([s, e]);
+        mergedBeforeOk.push([lead, e]);
       }
     };
     const findBeforeOk = (pos) => {
@@ -10353,19 +10389,60 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
         continue;
       }
       const prevLineBegin = rawSrc.lastIndexOf("\\n", bPos) + 1;
-      const beforeTokTrim = jsxCleanChars.slice(prevLineBegin, bPos + 1).join("").trim();
-      if (!beforeTokTrim || beforeTokTrim === "---" || /(?:&&|\\|\\||[>({[?:,;]|=>|\\breturn)$/.test(beforeTokTrim)) {
+      const firstTokIdx = firstNonWsInSpan(prevLineBegin, bPos + 1);
+      if (firstTokIdx === -1) {
+        c.beforeOk = true;
+        pushBeforeOk(c);
+        continue;
+      }
+      const isFrontmatterSep =
+        bPos - firstTokIdx === 2 &&
+        jsxCleanChars[firstTokIdx] === "-" &&
+        jsxCleanChars[firstTokIdx + 1] === "-" &&
+        jsxCleanChars[firstTokIdx + 2] === "-";
+      const tailSlice = jsxCleanChars.slice(Math.max(firstTokIdx, bPos - 10), bPos + 1).join("");
+      if (isFrontmatterSep || /(?:&&|\\|\\||[>({[?:,;]|=>|\\breturn)$/.test(tailSlice)) {
         c.beforeOk = true;
         pushBeforeOk(c);
       }
     }
+    const nPreLines = preJsxCleanLines.length;
+    const nextAfterJump = new Int32Array(nPreLines);
+    for (let i = 0; i < nPreLines; i++) nextAfterJump[i] = i;
+    const findNextAfter = (startIdx) => {
+      let cur = startIdx;
+      const path = [];
+      while (cur < nPreLines) {
+        const j = nextAfterJump[cur];
+        if (j !== cur) {
+          path.push(cur);
+          cur = j;
+          continue;
+        }
+        if (
+          standaloneLines.has(cur) ||
+          singleContainerLineSet.has(cur) ||
+          multiContainerLineSet.has(cur) ||
+          isCommentOnlySingleLine(cur) ||
+          isBlankLineLive(cur)
+        ) {
+          path.push(cur);
+          cur++;
+          continue;
+        }
+        break;
+      }
+      for (let p = 0; p < path.length; p++) nextAfterJump[path[p]] = cur;
+      return cur;
+    };
     allContainers.sort((a, b) => b.openPos - a.openPos);
     for (const c of allContainers) {
       if (!c.beforeOk) continue;
       const closeLineEnd = c.closeLineIdx < lineRanges.length ? lineRanges[c.closeLineIdx].end : rawSrc.length;
-      const afterSameLine = jsxCleanChars.slice(c.closePos + 1, closeLineEnd).join("").trim();
-      if (afterSameLine !== "") {
-        if (/^[<{]/.test(afterSameLine) || jsxChildBraceStarts.has(c.openPos)) {
+      const afterPos = firstNonWsInSpan(c.closePos + 1, closeLineEnd);
+      if (afterPos !== -1) {
+        const firstAfterCh = jsxCleanChars[afterPos];
+        if (firstAfterCh === "<" || firstAfterCh === "{" || jsxChildBraceStarts.has(c.openPos)) {
           jsxCleanChars[c.openPos] = " ";
           jsxCleanChars[c.closePos] = " ";
           if (c.isSingle) {
@@ -10374,26 +10451,16 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
             c.validJsx = true;
             c.targetIdx = c.closeLineIdx;
             for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-              if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+              if (!multiContainerLineSet.has(li) && isBlankLineLive(li)) multiContainerLineSet.add(li);
             }
             for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
           }
         }
         continue;
       }
-      let afterIdx = c.closeLineIdx + 1;
-      while (
-        afterIdx < preJsxCleanLines.length &&
-        (standaloneLines.has(afterIdx) ||
-          singleContainerLineSet.has(afterIdx) ||
-          multiContainerLineSet.has(afterIdx) ||
-          isCommentOnlySingleLine(afterIdx) ||
-          /^\\s*$/.test(liveLine(afterIdx)))
-      ) {
-        afterIdx++;
-      }
-      const afterCloseTrim = afterIdx < lineRanges.length ? liveLine(afterIdx).trim() : "";
-      if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
+      const afterIdx = findNextAfter(c.closeLineIdx + 1);
+      const afterClosePos = afterIdx < lineRanges.length ? firstNonWsInSpan(lineRanges[afterIdx].start, lineRanges[afterIdx].end) : -1;
+      if (afterClosePos !== -1 && (jsxCleanChars[afterClosePos] === "<" || jsxCleanChars[afterClosePos] === "{" || jsxChildBraceStarts.has(c.openPos))) {
         jsxCleanChars[c.openPos] = " ";
         jsxCleanChars[c.closePos] = " ";
         c.validJsx = true;
@@ -10402,7 +10469,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
           singleContainerLineSet.add(c.openLineIdx);
         } else {
           for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+            if (!multiContainerLineSet.has(li) && isBlankLineLive(li)) multiContainerLineSet.add(li);
           }
         }
         for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
@@ -10419,12 +10486,22 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
     }
   }
 
+  const finalBareCache = new Uint8Array(finalCleanLines.length);
+  const isFinalBare = (li) => {
+    if (li < 0 || li >= finalBareCache.length) return true;
+    let v = finalBareCache[li];
+    if (v === 0) {
+      v = isBareConnectorLine(finalCleanLines[li]) ? 1 : 2;
+      finalBareCache[li] = v;
+    }
+    return v === 1;
+  };
   const dirs = [];
   for (const pt of parsedToks) {
     const { tok, ruleId, reason, startIdx, endIdx } = pt;
     const multiC = tokenToMultiContainer.get(tok) || null;
-    const startHasCode = !isBareConnectorLine(finalCleanLines[startIdx]);
-    const endHasCode = endIdx !== startIdx && !isBareConnectorLine(finalCleanLines[endIdx]);
+    const startHasCode = !isFinalBare(startIdx);
+    const endHasCode = endIdx !== startIdx && !isFinalBare(endIdx);
     const isInline = startHasCode || endHasCode;
     if (!isInline) {
       for (let li = startIdx; li <= endIdx; li++) standaloneLines.add(li);
@@ -10445,18 +10522,18 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       targetLine: isInline ? (!startHasCode && endHasCode ? endIdx + 1 : startIdx + 1) : endIdx + 2,
     });
   }
+  const nFinalLines = finalCleanLines.length;
+  const nextTargetLineIdx = new Int32Array(nFinalLines + 1);
+  nextTargetLineIdx[nFinalLines] = nFinalLines;
+  for (let li = nFinalLines - 1; li >= 0; li--) {
+    nextTargetLineIdx[li] = standaloneLines.has(li) || commentOnlyLines.has(li) ? nextTargetLineIdx[li + 1] : li;
+  }
   for (const d of dirs) {
     if (!d.isInline) {
       if (d.multiContainer?.validJsx && d.multiContainer.targetIdx >= 0) {
         d.targetLine = d.multiContainer.targetIdx + 1;
       } else {
-        let nextIdx = d.endLine;
-        while (
-          nextIdx < finalCleanLines.length &&
-          (standaloneLines.has(nextIdx) || commentOnlyLines.has(nextIdx))
-        ) {
-          nextIdx++;
-        }
+        const nextIdx = d.endLine < nFinalLines ? nextTargetLineIdx[d.endLine] : d.endLine;
         d.targetLine = nextIdx + 1;
       }
     }
@@ -17430,6 +17507,30 @@ export const Logo = () => (
       const r22GenOut = spawnSync(process.execPath, [checkerPath, r22GenDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR22Gen < 800, `R22-SEC-M2: generated checker must finish in <800ms, got ${Math.round(performance.now() - tR22Gen)}ms`);
       assert.equal(r22GenOut.status, 0, `R22-SEC-M2: expected clean pass, got ${r22GenOut.status}: ${r22GenOut.stdout}`);
+
+      // R23-SEC-M1: 8k stacked JSX + JS comment waiver containers stay O(N) linear time (<600ms)
+      const r23GenDir = join(scratch, "r23-gen-perf");
+      mkdirSync(r23GenDir, { recursive: true });
+      writeFileSync(
+        join(r23GenDir, "StackedWaivers8k.tsx"),
+        "export function Stack() {\n  return (\n    <div>\n" +
+          Array.from({ length: 8000 }, (_, i) => `      {/* dsaf-ignore dsaf/important-override -- item ${i} */}`).join("\n") +
+          '\n      <span className="p-2" />\n    </div>\n  );\n}\n'
+      );
+      writeFileSync(
+        join(r23GenDir, "StackedJsWaivers8k.tsx"),
+        Array.from({ length: 8000 }, (_, i) => `// dsaf-ignore dsaf/important-override -- note ${i}`).join("\n") + "\nexport const x = 1;\n"
+      );
+      writeFileSync(
+        join(r23GenDir, "SingleLineWaivers8k.tsx"),
+        "<Wrapper>" +
+          Array.from({ length: 8000 }, (_, i) => `{/* dsaf-ignore dsaf/important-override -- n ${i} */}<span />`).join(" ") +
+          "</Wrapper>\n"
+      );
+      const tR23Gen = performance.now();
+      const r23GenOut = spawnSync(process.execPath, [checkerPath, r23GenDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR23Gen < 700, `R23-SEC-M1: 8k stacked + single-line waiver containers in generated checker must finish in <700ms, got ${Math.round(performance.now() - tR23Gen)}ms`);
+      assert.equal(r23GenOut.status, 0, `R23-SEC-M1: expected clean pass on R23 stacked containers, got ${r23GenOut.status}: ${r23GenOut.stdout}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

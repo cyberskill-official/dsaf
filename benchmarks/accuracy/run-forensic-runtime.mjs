@@ -217,9 +217,11 @@ if (!check) {
     !Number.isFinite(old.totals?.cleanPassingStrict) ||
     !Number.isFinite(old.totals?.cleanPassingDefault) ||
     !Number.isFinite(old.totals?.defectCases) ||
+    old.totals.defectCases <= 0 ||
     !Number.isFinite(old.totals?.otherRule) ||
     !Number.isFinite(old.totals?.missed) ||
     !Number.isFinite(old.totals?.clean) ||
+    old.totals.clean <= 0 ||
     !Array.isArray(old.cases)
   ) {
     console.error("--check: scorecard.json is missing valid numeric 'forensicRuntime.totals' fields or 'cases' array. Run without --check first.");

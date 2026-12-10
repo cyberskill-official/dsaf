@@ -1545,13 +1545,14 @@ function printHelp() {
 
 Usage:
   node skill/scripts/ds-manifest.mjs [target] [--json] [--format dense|json|markdown] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --mode rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense] [--out <file>]
   node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense] [--out <file>]
   node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense] [--out <file>]
   node skill/scripts/ds-manifest.mjs --self-test | --help
 
 Options:
-  --for <paths>      Comma-separated (or repeated) file paths to route rules for
-  --diff <baseRef>   Git base ref (e.g. HEAD~1, main) to extract changed files
+  --for <paths>      Comma-separated (or repeated) file paths to route rules for (combinable with --diff)
+  --diff <baseRef>   Git base ref (e.g. HEAD~1, main) to extract changed files (defaults to HEAD in rules mode; combinable with --for)
   --target <dir>     Target workspace directory (defaults to positional target or '.')
   --mode <mode>      Explicit mode: 'manifest' or 'rules'
   --format <fmt>     Output format: markdown | json | dense
