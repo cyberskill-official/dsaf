@@ -9,11 +9,12 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RULE_CATALOG, escMdCell, findGitRoot, formatSarif } from "./ci-report.mjs";
+import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif } from "./ci-report.mjs";
+import { compileLinearGlob } from "./config.mjs";
 
 export const REPORT_FORMATS_VERSION = "2026.12.4";
 
@@ -44,27 +45,13 @@ const safeDecode = (s) => {
 
 // ---------------------------------------------------------------- CODEOWNERS
 
-function codeownersRegex(pattern) {
-  let p = pattern;
+function codeownersMatcher(pattern) {
+  let p = String(pattern || "");
   const dirOnly = p.endsWith("/");
   if (dirOnly) p = p.slice(0, -1);
   const anchored = p.includes("/"); // a pattern with a slash (other than a trailing one) is relative to the root
   if (p.startsWith("/")) p = p.slice(1);
-  let re = "";
-  for (let i = 0; i < p.length; i++) {
-    if (p.startsWith("**/", i)) {
-      re += "(?:.*/)?";
-      i += 2;
-    } else if (p.startsWith("**", i)) {
-      re += ".*";
-      i += 1;
-    } else if (p[i] === "*") re += "[^/]*";
-    else if (p[i] === "?") re += "[^/]";
-    else re += p[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  // `docs/*` owns the files directly in docs only; `docs` and `docs/` own everything below.
-  const tail = dirOnly ? "/.*" : p.endsWith("*") ? "" : "(?:/.*)?";
-  return new RegExp(`${anchored ? "^" : "^(?:.*/)?"}${re}${tail}$`);
+  return compileLinearGlob(p, { dirOnly, unanchored: !anchored, dirPrefix: true, noTailOnStar: true });
 }
 
 /**
@@ -84,7 +71,7 @@ export function ownersFor(path, codeownersText) {
     const line = rawLine.replace(/(^|\s)#.*$/, "").trim();
     if (!line || line.startsWith("[") || line.startsWith("^[")) continue; // GitLab section headers
     const [pattern, ...rest] = line.split(/\s+/);
-    if (codeownersRegex(pattern).test(p)) owners = rest;
+    if (codeownersMatcher(pattern)(p)) owners = rest;
   }
   return owners;
 }
@@ -95,10 +82,32 @@ export function ownersFor(path, codeownersText) {
  */
 export function loadCodeowners(startDir) {
   const root = findGitRoot(startDir) || resolve(startDir);
+  let rootReal;
+  try {
+    rootReal = (realpathSync.native || realpathSync)(root);
+  } catch {
+    rootReal = root;
+  }
+  const ci = process.platform === "darwin" || process.platform === "win32";
   for (const rel of [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]) {
     try {
-      const st = lstatSync(join(root, rel));
-      if (st.isFile() && st.size <= 1_000_000) return readFileSync(join(root, rel), "utf8");
+      const segs = rel.split("/");
+      let cur = root;
+      let bad = false;
+      for (const s of segs) {
+        cur = join(cur, s);
+        if (lstatSync(cur).isSymbolicLink()) {
+          bad = true;
+          break;
+        }
+      }
+      if (bad) continue;
+      const candidate = join(root, rel);
+      const st = lstatSync(candidate);
+      const candReal = (realpathSync.native || realpathSync)(candidate);
+      const r = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
+      if (!r || r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)) continue;
+      if (st.isFile() && st.size <= 1_000_000) return readFileSync(candidate, "utf8");
     } catch {
       // not there: try the next location
     }
@@ -122,7 +131,8 @@ function wcagCriteria(ruleId, finding, catalog) {
  * opts: { repoRoot (audit target), codeowners (CODEOWNERS text), catalog }.
  * As in SARIF, `path` is relative to the git root holding `repoRoot` (to `repoRoot` itself outside a checkout).
  */
-function toRows(findings, { repoRoot = null, codeowners = null, catalog = RULE_CATALOG } = {}) {
+function toRows(findings, opts = {}) {
+  const { repoRoot = null, codeowners = null, catalog = RULE_CATALOG } = opts ?? {};
   const list = Array.isArray(findings) ? findings : [];
   // maxResults 0: no SARIF result cap, so results stay 1:1 and in order with `list`
   return formatSarif(list, { repoRoot, maxResults: 0 }).runs[0].results.map((r, i) => {
@@ -163,9 +173,17 @@ export function escXml(v) {
  * testcase is emitted so CI servers that reject empty result files accept it.
  */
 export function formatJUnit(findings, opts = {}) {
-  const rows = toRows(findings, opts);
+  const safeOpts = opts ?? {};
+  const rows = toRows(findings, safeOpts);
   const byFile = new Map();
-  for (const r of rows) byFile.set(r.path, [...(byFile.get(r.path) || []), r]);
+  for (const r of rows) {
+    let arr = byFile.get(r.path);
+    if (!arr) {
+      arr = [];
+      byFile.set(r.path, arr);
+    }
+    arr.push(r);
+  }
   const out = ['<?xml version="1.0" encoding="UTF-8"?>'];
   const failures = rows.filter((r) => r.tier === "floor").length;
   out.push(`<testsuites name="DSAF" tests="${rows.length || 1}" failures="${failures}">`);
@@ -194,7 +212,7 @@ const GITLAB_SEVERITY = { floor: "critical", reflex: "minor", finish: "info" };
 
 /** GitLab Code Quality report: a JSON array. `fingerprint` is the SARIF `dsafFinding/v1` fingerprint. */
 export function formatGitLabCodeQuality(findings, opts = {}) {
-  return toRows(findings, opts).map((r) => ({
+  return toRows(findings, opts ?? {}).map((r) => ({
     description: r.message,
     check_name: r.ruleId,
     fingerprint: r.fingerprint,
@@ -208,7 +226,7 @@ export function formatGitLabCodeQuality(findings, opts = {}) {
 
 /** Dashboard metrics. Counts only: no file paths. Keys are in a fixed order, maps sorted by key. */
 export function formatMetrics(summary, findings, opts = {}) {
-  const rows = toRows(findings, opts);
+  const rows = toRows(findings, opts ?? {});
   const byRule = new Map();
   const byBasis = new Map();
   const bySc = new Map();
@@ -259,7 +277,8 @@ export function formatMetrics(summary, findings, opts = {}) {
  * and runtime rules are recognised by their id prefix.
  */
 export function formatWcagSummary(findings, opts = {}) {
-  const catalog = opts.catalog || RULE_CATALOG;
+  const safeOpts = opts ?? {};
+  const catalog = safeOpts.catalog || RULE_CATALOG;
   const list = Array.isArray(findings) ? findings : [];
   const bySc = new Map([...WCAG22_LEVEL].map(([sc, level]) => [sc, { sc, level, rules: new Set(), findings: 0 }]));
   const entry = ({ sc, level }) => {
@@ -267,10 +286,10 @@ export function formatWcagSummary(findings, opts = {}) {
     return bySc.get(sc);
   };
   for (const id of Object.keys(catalog)) {
-    if (opts.runtime === false && id.startsWith("dsaf/runtime-")) continue;
+    if (safeOpts.runtime === false && id.startsWith("dsaf/runtime-")) continue;
     for (const c of wcagCriteria(id, null, catalog)) entry(c).rules.add(id);
   }
-  for (const r of toRows(list, opts)) {
+  for (const r of toRows(list, safeOpts)) {
     for (const c of r.criteria) {
       const e = entry(c);
       e.rules.add(r.ruleId);
@@ -312,7 +331,7 @@ export function formatWcagSummaryMarkdown(wcag) {
     "",
     "| SC | Level | Status | Findings | Rules |",
     "|---|---|---|---|---|",
-    ...tested.map((c) => `| ${c.sc} | ${c.level} | ${c.status} | ${c.findings} | ${c.rules.map((r) => `\`${escMdCell(r)}\``).join(", ")} |`),
+    ...tested.map((c) => `| ${c.sc} | ${c.level} | ${c.status} | ${c.findings} | ${c.rules.map((r) => formatMdCodeSpan(r, true)).join(", ")} |`),
     "",
     `## Not tested by DSAF (${untested.length})`,
     "",
@@ -501,6 +520,11 @@ async function runSelfTest() {
     assert.ok(readFileSync(paths.wcagSummaryPath, "utf8").includes(WCAG_DISCLAIMER));
     assert.throws(() => runAuditPipeline({ target, junitPath: out("same"), metricsPath: out("same") }), /Output path collision between --metrics/);
     assert.throws(() => runAuditPipeline({ target, wcagSummaryPath: " " }), /Parameter '--wcag-summary' must be a non-empty path/);
+    // Null opts & many same-file JUnit findings stay linear & clean
+    const many = Array.from({ length: 2000 }, (_, i) => ({ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "packages/web/a.css", line: i + 1, message: "hex" }));
+    assert.ok(formatJUnit(many, null).includes('tests="2000"'));
+    assert.equal(formatMetrics(null, [], null).schema, "dsaf-metrics/1");
+    assert.equal(formatWcagSummary([], null).schema, "dsaf-wcag-summary/1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -18,6 +18,7 @@
   --vp-button-brand-hover-bg: var(--dsaf-ink-hover);
   --vp-button-brand-active-bg: var(--dsaf-ink-hover);
   --vp-local-search-highlight-bg: var(--dsaf-ink);
+  --vp-local-search-highlight-text: #ffffff;
 }
 
 .dark {
@@ -43,7 +44,7 @@
   --vp-input-border-color: var(--vp-c-text-2);
 }
 
-/* Preserves a visible boundary on navigation menu buttons and sidebar group controls under forced-colors. */
+/* Preserves a visible boundary on navigation menu buttons and sidebar disclosure items under forced-colors. */
 .VPFlyout > .button,
 .VPSidebarItem .item[role="button"] {
   border: 1px solid transparent;
@@ -65,21 +66,177 @@
   }
 }
 
-/* Wrap "On this page" links cleanly instead of clipping with ellipses at 200% zoom or under WCAG 1.4.12 text spacing. */
-.VPDocAsideOutline .VPDocOutlineItem .outline-link {
+/* Wrap "On this page" links cleanly instead of clipping with ellipses at 200% zoom or under WCAG 1.4.12 text spacing,
+   and keep >= 44px hit height. */
+.VPDocAsideOutline .VPDocOutlineItem .outline-link,
+.VPLocalNavOutlineDropdown .VPDocOutlineItem .outline-link {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   padding: 6px 0;
+  margin-right: 4px;
   line-height: 20px;
   white-space: normal;
+  overflow-wrap: anywhere;
   overflow: visible;
 }
 
+/* Keep default-theme interactive controls at >= 44x44px hit boxes across mobile and desktop
+   (tag + attribute/class qualifiers beat VitePress's [data-v-*] scoped styles while staying depth <= 3). */
+button.VPSwitch[role="switch"] {
+  width: 48px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background-color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+button.VPSwitch[role="switch"]:hover {
+  border-color: transparent;
+}
+
+button.VPSwitch[role="switch"]::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: 1px;
+  width: 44px;
+  height: 24px;
+  border-radius: 12px;
+  border: 1px solid var(--vp-input-border-color);
+  background-color: var(--vp-input-switch-bg-color);
+  transition: border-color 0.25s;
+}
+
+button.VPSwitch[role="switch"]:hover::before {
+  border-color: var(--vp-c-brand-1);
+}
+
+button.VPSwitch[role="switch"] > .check {
+  top: 11px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+}
+
+button.VPSwitch[role="switch"] .icon {
+  width: 20px;
+  height: 20px;
+}
+
+button.VPSwitch[role="switch"] .icon > span {
+  top: 4px;
+  left: 4px;
+}
+
+.dark button.VPSwitch.VPSwitchAppearance > .check,
+button.VPSwitch[role="switch"][aria-checked="true"] > .check {
+  transform: translateX(20px);
+}
+
+.VPLocalNav .VPLocalNavOutlineDropdown > button,
+.VPLocalNav .container > button.menu {
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+}
+
+button.DocSearch-Button,
+button.VPNavBarHamburger,
+.VPNavScreenMenuGroup > button.button,
+.VPLocalSearchBox .search-bar button[title],
+.VPLocalSearchBox .search-actions button[title] {
+  border: 1px solid transparent;
+}
+
+.VPNavScreenMenuGroup > button.button {
+  min-height: 44px;
+  padding: 8px 4px;
+}
+
+a.VPNavScreenMenuGroupLink[href] {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+@media (min-width: 768px) {
+  .VPLocalNav .container > button.menu {
+    min-height: 44px;
+    padding: 10px 32px;
+  }
+}
+
+.VPLocalSearchBox .search-bar button[title],
+.VPLocalSearchBox .search-actions button[title],
+a.VPSocialLink[href],
+.vp-doc [class*="language-"] > button.copy {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+a.VPButton.medium[href],
+button.VPButton.medium.VPButton {
+  min-height: 44px;
+  line-height: 42px;
+}
+
+.VPDocFooter a.edit-link-button[href],
+.VPDocFooter button.edit-link-button {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.dsaf-link-row > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+.VPNavBarTitle a.title[href] {
+  min-width: 44px;
+}
+
+@media (min-width: 768px) {
+  button.DocSearch.DocSearch-Button {
+    min-height: 44px;
+    height: 44px;
+  }
+}
+
+.VPLocalSearchBox input.search-input {
+  min-height: 44px;
+}
+
+.VPSidebarItem .item[role="button"],
+.VPSidebarItem a.link[href] {
+  min-height: 44px;
+  align-items: center;
+}
+
 /* Consistent high-contrast focus ring across links, buttons, and code-group tabs in both themes. */
+button.DocSearch-Button:focus-visible,
+button:focus-visible,
+input:focus-visible,
 :focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
 }
 
-.vp-code-group .tabs input:focus-visible + label {
+.VPLocalSearchBox .result:focus-visible,
+.VPNavScreenMenuGroup > button.button:focus-visible,
+a.VPNavScreenMenuGroupLink[href]:focus-visible,
+.vp-code-group input:focus-visible + label {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: -2px;
 }
@@ -92,7 +249,7 @@
 
 @media (min-width: 960px) {
   .dsaf-steps {
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
@@ -103,9 +260,12 @@
   background-color: var(--vp-c-bg-soft);
 }
 
-/* Home page: keep prose measures readable inside the wide home container. */
+/* Home and documentation pages: keep prose measures readable (<= 65ch). */
 .VPHome .vp-doc p,
-.VPHome .vp-doc li {
+.VPHome .vp-doc li,
+.VPDoc .vp-doc p,
+.VPDoc .vp-doc li:not(:has(div[class*="language-"], .vp-code-group, pre, table)),
+.vp-doc li > p {
   max-width: 65ch;
 }
 
@@ -141,4 +301,9 @@
 .dark .dsaf-showcase .light-only,
 html:not(.dark) .dsaf-showcase .dark-only {
   display: none;
+}
+
+/* Keep standalone <a id="..."> rule anchors clear of the fixed top navbar on hash navigation. */
+.VPDoc .vp-doc a[id] {
+  scroll-margin-top: calc(var(--vp-nav-height, 64px) + 24px);
 }

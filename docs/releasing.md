@@ -26,7 +26,7 @@ Every push to `main` or `release/**` and every pull request targeting `main` run
 | Job | Parallel matrix | Scope |
 |---|---|---|
 | `verify` | `9` (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`) | Full `npm test` isolation suite, VitePress theme dogfooding, and packed tarball install test |
-| `runtime-playwright` | `1` | Live browser verification across sample demos and fixtures, VitePress build and home page browser audit, runtime rule coverage, forensic runtime ratchet, and TypeScript public API type check |
+| `runtime-playwright` | `1` | Live browser verification across sample demos and fixtures, VitePress build and home, getting-started, and rules-reference browser audits, runtime rule coverage, Ajv + Playwright JSON Schema suite (`tests/schemas/run.mjs`), forensic runtime ratchet, and TypeScript public API type check |
 | `action-smoke` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution |
 | `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT) accuracy ratchet (`benchmarks/accuracy/run-act.mjs --check`) |
 
@@ -39,7 +39,7 @@ Publishing runs via `.github/workflows/publish.yml` whenever a commit merged to 
 1. **`plan`:** Confirms `v<version>` does not yet exist; skips cleanly if already tagged.
 2. **`ci`:** Re-runs the complete 12-job `ci.yml` matrix on the target commit.
 3. **`publish`:** Waits for manual reviewer approval on the `npm-release` GitHub environment, then:
-   - Executes `npm test` and verifies `package.json#files` excludes repository-only folders (`docs/`, `fixtures/`, `scripts/`, `examples/`, `benchmarks/`, `.github/`, `.claude-plugin/`, `plugins/`, `action.yml`).
+   - Executes `npm test` and verifies `package.json#files` excludes repository-only folders (`docs/`, `fixtures/`, `scripts/`, `examples/`, `benchmarks/`, `tests/`, `.github/`, `.claude-plugin/`, `plugins/`, `action.yml`).
    - Resolves the target npm dist-tag (`next`, `maintenance-v<major>`, or `latest`) and checks whether the floating major tag should advance.
    - Publishes via npm `11.5.1+` trusted publishing (`npm publish --provenance --access public --tag <dist-tag>`) using OpenID Connect (OIDC) without stored npm tokens.
    - During the pre-release period, aligns the `latest` dist-tag to the newly published version.

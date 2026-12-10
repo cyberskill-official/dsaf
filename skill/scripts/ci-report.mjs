@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,6 +19,74 @@ import { escCtl } from "./term-safe.mjs";
 
 /** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
 const escLogLine = (line) => String(line).split("\t").map(escCtl).join("\t");
+
+const GIT_NULL_DEV = process.platform === "win32" ? "NUL" : "/dev/null";
+const GIT_SCRUB_ENV_KEYS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+];
+
+/**
+ * Hardened git invocation for untrusted targets: isolates config, disables fsmonitor/hooks/textconv/ext-diff/sshCommand,
+ * rejects embedded bare repos (`safe.bareRepository=explicit`), and scrubs inherited git repo env vars.
+ */
+export function runSafeGit(dir, subArgs = [], opts = {}) {
+  const absDir = resolve(String(dir || "."));
+  const args = Array.isArray(subArgs) ? [...subArgs] : [];
+  const subCmd = String(args[0] || "");
+  if (subCmd === "diff" || subCmd === "diff-tree") {
+    const inject = [];
+    if (!args.includes("--no-ext-diff")) inject.push("--no-ext-diff");
+    if (!args.includes("--no-textconv")) inject.push("--no-textconv");
+    if (inject.length > 0) args.splice(1, 0, ...inject);
+  }
+  const childEnv = { ...(opts.env || process.env) };
+  for (const k of GIT_SCRUB_ENV_KEYS) delete childEnv[k];
+  childEnv.GIT_CONFIG_NOSYSTEM = "1";
+  childEnv.GIT_CONFIG_GLOBAL = GIT_NULL_DEV;
+  childEnv.GIT_TERMINAL_PROMPT = "0";
+  return spawnSync(
+    "git",
+    [
+      "-C",
+      absDir,
+      "--no-pager",
+      "-c",
+      "safe.bareRepository=explicit",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      `core.hooksPath=${GIT_NULL_DEV}`,
+      "-c",
+      "core.sshCommand=false",
+      "-c",
+      "core.pager=cat",
+      "-c",
+      "diff.external=",
+      "-c",
+      "protocol.ext.allow=never",
+      "-c",
+      "protocol.file.allow=user",
+      ...args,
+    ],
+    {
+      encoding: "utf8",
+      maxBuffer: opts.maxBuffer ?? 50 * 1024 * 1024,
+      env: childEnv,
+    }
+  );
+}
 
 export const CI_REPORT_VERSION = "2026.12.4";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
@@ -109,7 +177,7 @@ export function quotedEscLen(str, idx, limit = str.length) {
 }
 
 export const RULE_CATALOG = {
-  // Floor tier — never waivable, severity: error
+  // Floor tier — blocking (no inline dsaf-ignore; central waivers require allowFloorWaivers: true), severity: error
   "dsaf/dtcg-circular-ref": {
     id: "dsaf/dtcg-circular-ref",
     tier: "floor",
@@ -177,8 +245,8 @@ export const RULE_CATALOG = {
     id: "dsaf/floor-waiver-rejected",
     tier: "floor",
     defaultLevel: "error",
-    shortDescription: "Attempted inline waiver on a non-waivable Floor rule.",
-    help: "Fix the Floor defect directly; Floor rules cannot be suppressed via dsaf-ignore.",
+    shortDescription: "Attempted inline waiver on a Floor rule (inline dsaf-ignore cannot waive Floor rules).",
+    help: "Fix the Floor defect directly; inline dsaf-ignore cannot waive Floor rules. Central waivers in .dsaf/waivers.json require allowFloorWaivers: true in dsaf.config.json, owner, approvedBy, and a non-expired expires date.",
   },
   "dsaf/waiver-expired": {
     id: "dsaf/waiver-expired",
@@ -348,7 +416,7 @@ export const RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "dsaf-ignore comment is malformed or names an unknown rule, so it waives nothing.",
-    help: "Write `dsaf-ignore dsaf/<rule-id> -- <reason>` with exactly one rule id from the catalog (`dsaf rules`).",
+    help: "Write `dsaf-ignore dsaf/<rule-id> -- <reason>` with exactly one rule id from the catalog (`dsaf rules --for <paths>` or `docs/rules-reference.md`).",
   },
   "dsaf/token-skeleton-contrast": {
     id: "dsaf/token-skeleton-contrast",
@@ -651,7 +719,7 @@ export const RULE_CATALOG = {
     tier: "finish",
     defaultLevel: "note",
     shortDescription: "DESIGN.md top-level sections appear out of canonical specification order.",
-    help: "Run `dsaf fix --rule design-md-section-order` or `audit-design-md --fix-order` to reorder deterministically.",
+    help: "Run `dsaf fix <target> --rule design-md-section-order --apply` or `dsaf design-md <target> --fix-order` to reorder deterministically.",
   },
   "dsaf/token-grade-contrast": {
     id: "dsaf/token-grade-contrast",
@@ -1208,7 +1276,7 @@ export function computeCiVerdict({
 }
 
 /**
- * D2 (0.19) gate profiles. A profile decides which Floor findings may block the gate; the rest are reported at Reflex.
+ * D2 (2026.12.1) gate profiles. A profile decides which Floor findings may block the gate; the rest are reported at Reflex.
  *  - "wcag22-aa" (CLI default): WCAG 2.2 Level A/AA failures + meta rules (tool integrity: waivers, regressions).
  *  - "wcag21-aa": the same without the success criteria that are new in WCAG 2.2.
  *  - "design-system": wcag22-aa + design-system and engineering rules.
@@ -1251,6 +1319,12 @@ export function ruleGatesInProfile(ruleId, profile, finding = null) {
  */
 export function parseRuleSet(value) {
   if (value === undefined || value === null || value === "") return null;
+  if (Array.isArray(value)) {
+    if ((value.length === 2 || value.length === 3) && value.every((n) => Number.isInteger(n) && n >= 0)) {
+      return value.slice();
+    }
+    throw new Error(`Invalid --rule-set '${value}'. Expected a version such as 2026.12.`);
+  }
   const m = /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(String(value).trim());
   if (!m) throw new Error(`Invalid --rule-set '${value}'. Expected a version such as 2026.12.`);
   return m.slice(1).filter((p) => p !== undefined).map(Number);
@@ -1275,10 +1349,11 @@ function ruleIsNewerThan(ruleId, ruleSet) {
  */
 export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
   if (!Array.isArray(findings)) return findings;
-  if (ruleSet) {
+  const parsedRuleSet = parseRuleSet(ruleSet);
+  if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, ruleSet)
-        ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${ruleSet.join(".")}` }
+      f && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+        ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
   }
@@ -1314,7 +1389,7 @@ export function formatGithubStepSummary(verdict, opts = {}) {
       ? v.skippedChecks.map((s) => (typeof s === "string" ? s : `${s.check || "check"}: ${s.reason || "skipped"}`)).join("; ")
       : "none";
   return [
-    `## ${title}`,
+    `## ${escMdProseInline(title)}`,
     "",
     "| Field | Value |",
     "|---|---|",
@@ -1322,7 +1397,7 @@ export function formatGithubStepSummary(verdict, opts = {}) {
     `| Floor Findings | ${v.floorCount} |`,
     `| Reflex Warnings | ${v.reflexCount} |`,
     `| Finish Notes | ${v.finishCount} |`,
-    `| Skipped Checks | ${escMdCell(skippedText)} |`,
+    `| Skipped Checks | ${escMdProseCell(skippedText)} |`,
     `| Protected Branch Policy | ${v.isProtectedBranch || v.failOnSoftSkip ? "fail-closed" : "advisory"} |`,
     "",
   ].join("\n");
@@ -3432,7 +3507,8 @@ function canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr) {
   let d = 0;
   let q = null;
   let k = nonExpr.length - 1;
-  while (k >= 0) {
+  const minK = Math.max(0, nonExpr.length - 256);
+  while (k >= minK) {
     const ch = nonExpr[k];
     if (q) {
       if (ch === q && !(k > 0 && nonExpr[k - 1] === "\\")) q = null;
@@ -3461,8 +3537,207 @@ function canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr) {
     }
     k--;
   }
-  if (d !== 0 || q !== null || k < 0) return false;
+  if (d !== 0 || q !== null || k < 0 || (k < minK && minK > 0 && !/\s/.test(nonExpr[k + 1] || ""))) return false;
   return /^(?:[:@]|[A-Za-z][A-Za-z0-9_.-]*:)/.test(nonExpr.slice(k + 1));
+}
+
+function inspectIncompleteOpenTagRange(s, ltIdx = 0, allowGenerics = true, allowUnquotedAttr = !allowGenerics) {
+  const om = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/<]|$)/.exec(s.slice(ltIdx, ltIdx + 64));
+  if (!om) return null;
+  const rawTag = om[1];
+  let j = ltIdx + 1 + rawTag.length;
+  const exprSpans = [];
+  if (s[j] === "<") {
+    if (!allowGenerics || (!/^[A-Z]/.test(rawTag) && !rawTag.includes("."))) return null;
+    let gq = null;
+    let gAngle = 1;
+    let gParen = 0;
+    let gBrack = 0;
+    let gBrace = 0;
+    let gk = j + 1;
+    const gLimit = Math.min(s.length, gk + 1200);
+    while (gk < gLimit && gAngle > 0) {
+      const gc = s[gk];
+      if (gq) {
+        if (gc === "\\" && gk + 1 < gLimit) {
+          gk += quotedEscLen(s, gk, gLimit);
+          continue;
+        }
+        if (gc === gq || (gq !== "`" && gc === "\n")) gq = null;
+        gk++;
+        continue;
+      }
+      if (gc === "/" && s[gk + 1] === "*") {
+        const ce = s.indexOf("*/", gk + 2);
+        if (ce === -1) return { failPos: s.length, exprSpans };
+        gk = ce + 2;
+        continue;
+      }
+      if (gc === "/" && s[gk + 1] === "/") {
+        const nl = s.indexOf("\n", gk + 2);
+        if (nl === -1) return { failPos: s.length, exprSpans };
+        gk = nl + 1;
+        continue;
+      }
+      if (gc === '"' || gc === "'" || gc === "`") gq = gc;
+      else if (gc === "(") gParen++;
+      else if (gc === ")") gParen = Math.max(0, gParen - 1);
+      else if (gc === "[") gBrack++;
+      else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
+      else if (gc === "{") gBrace++;
+      else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
+      else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+        if (gc === "<") gAngle++;
+        else if (gc === ">" && s[gk - 1] !== "=") gAngle--;
+        else if (gc === ";") return { failPos: gk, exprSpans };
+      }
+      gk++;
+    }
+    if (gAngle > 0) return { failPos: gk >= gLimit ? gLimit : s.length, exprSpans };
+    if (gk < s.length && !/[\s/>]/.test(s[gk])) return { failPos: gk, exprSpans };
+    j = gk;
+  }
+  let afterTagNameIdx = j;
+  if (!allowUnquotedAttr) {
+    afterTagNameIdx = skipJsWsAndComments(s, j);
+  } else {
+    while (afterTagNameIdx < s.length && /\s/.test(s[afterTagNameIdx])) afterTagNameIdx++;
+  }
+  if (s[afterTagNameIdx] === "=") return { failPos: afterTagNameIdx, exprSpans };
+  let q = null;
+  let qInBracket = false;
+  let nonExpr = "";
+  let lastNonWsChar = "";
+  let brack = 0;
+  let awaitingAttrVal = false;
+  let inUnquotedAttrVal = false;
+  const pushNonExpr = (str) => {
+    nonExpr += str;
+    if (str !== " " && str !== "\n" && str !== "\r" && str !== "\t" && !/\s/.test(str)) {
+      lastNonWsChar = str[str.length - 1];
+    }
+  };
+  while (j < s.length) {
+    const c = s[j];
+    if (q) {
+      if (qInBracket && c === "\\" && j + 1 < s.length) {
+        j += 2;
+        continue;
+      }
+      if (c === q) {
+        q = null;
+        qInBracket = false;
+        awaitingAttrVal = false;
+        inUnquotedAttrVal = false;
+      }
+      j++;
+      continue;
+    }
+    const inSfcBracket = brack > 0;
+    if (c === "\n" && inSfcBracket) return { failPos: j, exprSpans };
+    if (allowGenerics && !allowUnquotedAttr && !inSfcBracket && !inUnquotedAttrVal && !awaitingAttrVal) {
+      if (c === "/" && s[j + 1] === "*") {
+        const ce = s.indexOf("*/", j + 2);
+        if (ce === -1) return { failPos: s.length, exprSpans };
+        pushNonExpr(" ");
+        j = ce + 2;
+        continue;
+      }
+      if (c === "/" && s[j + 1] === "/") {
+        const nl = s.indexOf("\n", j + 2);
+        if (nl === -1) return { failPos: s.length, exprSpans };
+        pushNonExpr("\n");
+        j = nl + 1;
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      if (inUnquotedAttrVal || (!inSfcBracket && lastNonWsChar !== "=")) return { failPos: j, exprSpans };
+      awaitingAttrVal = false;
+      q = c;
+      qInBracket = inSfcBracket;
+      pushNonExpr(" ");
+      j++;
+      continue;
+    }
+    if (c === "{") {
+      awaitingAttrVal = false;
+      inUnquotedAttrVal = false;
+      const be = findBalancedDelimEndSimple(s, j, "{", "}", allowGenerics);
+      if (be === -1) {
+        exprSpans.push({ start: j, end: s.length + 1, innerStart: j + 1, innerEnd: s.length, inSfcBracket });
+        return { failPos: s.length, exprSpans };
+      }
+      exprSpans.push({ start: j, end: be + 1, innerStart: j + 1, innerEnd: be, inSfcBracket });
+      pushNonExpr(" ");
+      j = be + 1;
+      continue;
+    }
+    if (!inSfcBracket && inUnquotedAttrVal) {
+      if (/\s/.test(c)) {
+        inUnquotedAttrVal = false;
+        pushNonExpr(c);
+        j++;
+        continue;
+      }
+      if (c === "<" || c === ">" || c === "`") return { failPos: j, exprSpans };
+      pushNonExpr(c);
+      j++;
+      continue;
+    }
+    if (!inSfcBracket && awaitingAttrVal) {
+      if (/\s/.test(c)) {
+        pushNonExpr(c);
+        j++;
+        continue;
+      }
+      if (c === "<" || c === ">" || c === ";" || c === "`") return { failPos: j, exprSpans };
+      awaitingAttrVal = false;
+      inUnquotedAttrVal = true;
+      pushNonExpr(c);
+      j++;
+      continue;
+    }
+    if (c === "[" && canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr)) {
+      brack++;
+      pushNonExpr(c);
+      j++;
+      continue;
+    }
+    if (c === "]" && brack > 0) {
+      brack--;
+      pushNonExpr(c);
+      j++;
+      continue;
+    }
+    if (c === "<" || c === ";") {
+      return { failPos: j, exprSpans };
+    }
+    if (!inSfcBracket && (c === ">" || c === "," || c === "&" || c === "?" || c === "(" || c === ")" || c === "[" || c === "`")) {
+      return { failPos: j, exprSpans };
+    }
+    if (!inSfcBracket && c === "=" && s[j + 1] === ">") return { failPos: j, exprSpans };
+    const isSvelteModifierPipe =
+      c === "|" &&
+      s[j + 1] !== "|" &&
+      /(?:^|\s)[A-Za-z][A-Za-z0-9_-]*:(?:--)?[A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)*$/.test(nonExpr.slice(-96)) &&
+      /^(?:[A-Za-z0-9_-]*(?:\s*(?:=|\/?>|\s)|\|)|[A-Za-z0-9_-]*$)/.test(s.slice(j + 1, j + 48));
+    if (c === "|" && !inSfcBracket && !isSvelteModifierPipe) return { failPos: j, exprSpans };
+    if (
+      !inSfcBracket &&
+      allowUnquotedAttr &&
+      c === "=" &&
+      lastNonWsChar !== "" &&
+      /[A-Za-z0-9_:-]/.test(lastNonWsChar) &&
+      s[j + 1] !== "=" &&
+      s[j + 1] !== ">"
+    ) {
+      awaitingAttrVal = true;
+    }
+    pushNonExpr(c);
+    j++;
+  }
+  return { failPos: s.length, exprSpans };
 }
 
 function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allowUnquotedAttr = !allowGenerics) {
@@ -3529,9 +3804,16 @@ function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allo
   let q = null;
   let qInBracket = false;
   let nonExpr = "";
+  let lastNonWsChar = "";
   let brack = 0;
   let awaitingAttrVal = false;
   let inUnquotedAttrVal = false;
+  const pushNonExpr = (str) => {
+    nonExpr += str;
+    if (str !== " " && str !== "\n" && str !== "\r" && str !== "\t" && !/\s/.test(str)) {
+      lastNonWsChar = str[str.length - 1];
+    }
+  };
   while (j < s.length) {
     const c = s[j];
     if (q) {
@@ -3554,24 +3836,24 @@ function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allo
       if (c === "/" && s[j + 1] === "*") {
         const ce = s.indexOf("*/", j + 2);
         if (ce === -1) return { incomplete: true, exprStart: -1 };
-        nonExpr += " ";
+        pushNonExpr(" ");
         j = ce + 2;
         continue;
       }
       if (c === "/" && s[j + 1] === "/") {
         const nl = s.indexOf("\n", j + 2);
         if (nl === -1) return { incomplete: true, exprStart: -1 };
-        nonExpr += "\n";
+        pushNonExpr("\n");
         j = nl + 1;
         continue;
       }
     }
     if (c === '"' || c === "'") {
-      if (inUnquotedAttrVal || (!inSfcBracket && !/=\s*$/.test(nonExpr))) return null;
+      if (inUnquotedAttrVal || (!inSfcBracket && lastNonWsChar !== "=")) return null;
       awaitingAttrVal = false;
       q = c;
       qInBracket = inSfcBracket;
-      nonExpr += " ";
+      pushNonExpr(" ");
       j++;
       continue;
     }
@@ -3582,44 +3864,44 @@ function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allo
       if (be === -1) {
         return { incomplete: true, exprStart: inSfcBracket ? -1 : j + 1 };
       }
-      nonExpr += " ";
+      pushNonExpr(" ");
       j = be + 1;
       continue;
     }
     if (!inSfcBracket && inUnquotedAttrVal) {
       if (/\s/.test(c)) {
         inUnquotedAttrVal = false;
-        nonExpr += c;
+        pushNonExpr(c);
         j++;
         continue;
       }
       if (c === "<" || c === ">" || c === "`") return null;
-      nonExpr += c;
+      pushNonExpr(c);
       j++;
       continue;
     }
     if (!inSfcBracket && awaitingAttrVal) {
       if (/\s/.test(c)) {
-        nonExpr += c;
+        pushNonExpr(c);
         j++;
         continue;
       }
       if (c === "<" || c === ">" || c === ";" || c === "`") return null;
       awaitingAttrVal = false;
       inUnquotedAttrVal = true;
-      nonExpr += c;
+      pushNonExpr(c);
       j++;
       continue;
     }
     if (c === "[" && canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr)) {
       brack++;
-      nonExpr += c;
+      pushNonExpr(c);
       j++;
       continue;
     }
     if (c === "]" && brack > 0) {
       brack--;
-      nonExpr += c;
+      pushNonExpr(c);
       j++;
       continue;
     }
@@ -3640,13 +3922,14 @@ function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allo
       !inSfcBracket &&
       allowUnquotedAttr &&
       c === "=" &&
-      /[A-Za-z0-9_:-]\s*$/.test(nonExpr) &&
+      lastNonWsChar !== "" &&
+      /[A-Za-z0-9_:-]/.test(lastNonWsChar) &&
       s[j + 1] !== "=" &&
       s[j + 1] !== ">"
     ) {
       awaitingAttrVal = true;
     }
-    nonExpr += c;
+    pushNonExpr(c);
     j++;
   }
   return { incomplete: true, exprStart: -1 };
@@ -4354,6 +4637,20 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
   let rawTagCloseStart = -1;
   let rawTagCloseEnd = -1;
   let i = 0;
+  let cachedOpenTag = null;
+  const findEnclosingExprSpan = (exprSpans, pos) => {
+    if (!exprSpans || exprSpans.length === 0) return null;
+    let lo = 0;
+    let hi = exprSpans.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const sp = exprSpans[mid];
+      if (pos < sp.innerStart) hi = mid - 1;
+      else if (pos > sp.innerEnd) lo = mid + 1;
+      else return sp;
+    }
+    return null;
+  };
   let fmFenceEnd = -1;
   const allowFrontmatter = isAstroPath || !hasExplicitNonAstroFile;
   if (allowFrontmatter) {
@@ -4558,37 +4855,59 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
           if (rawSrc[i + 1] === "/" && /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.test(rawSrc.slice(i, i + 80))) {
             return { inOpenTag: true, exprStart: -1 };
           }
-          // C2: both tag parsers reject at once unless `<` is followed by a letter or `>`; skip the O(pos - i) copy then.
-          const win = canOpenTagAt(i, pos) ? strAt(i, pos) : "";
-          const tagRes = win === "" ? null : parseMarkupOpenTagCore(win, 0, effBraceExprs, effIsMarkupSfc, {
-            fullSrc: rawSrc,
-            fullOffset: i,
-            preChars: chars,
-            preCtx: strAt(Math.max(0, i - 32), i),
-          });
-          if (tagRes && i + tagRes.end <= pos) {
-            let enteredScriptJsx = false;
-            if (!tagRes.selfClosing) {
-              const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
-              if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
-                enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end, !effIsMarkupSfc);
-              } else if (effIsMarkupSfc && isRcdataHtmlTag(tagRes, rawHtmlCaseSens)) {
-                enterRcdataTag(tagRes, i + tagRes.end);
-              } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+          // C2+R15-SEC-H1: cache the single-pass tag parse at ltIdx across sequential queries while pos advances inside the same tag.
+          if (canOpenTagAt(i, pos)) {
+            const tagMode = `m:${effBraceExprs ? 1 : 0}:${effIsMarkupSfc ? 1 : 0}`;
+            if (!cachedOpenTag || cachedOpenTag.ltIdx !== i || cachedOpenTag.mode !== tagMode) {
+              const tagRes = parseMarkupOpenTagCore(rawSrc, i, effBraceExprs, effIsMarkupSfc, {
+                fullSrc: rawSrc,
+                fullOffset: 0,
+                preChars: chars,
+                preCtx: strAt(Math.max(0, i - 32), i),
+              });
+              const incRange = tagRes ? null : inspectIncompleteOpenTagRange(rawSrc, i, effBraceExprs, effIsMarkupSfc);
+              cachedOpenTag = { ltIdx: i, mode: tagMode, tagRes, incRange };
             }
-            i += tagRes.end;
-            lastSig = enteredScriptJsx ? "" : ">";
-            continue;
-          }
-          const inc = win === "" ? null : inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
-          if (inc) {
-            partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
-            return {
-              inOpenTag: true,
-              isAttrTag: true,
-              exprStart: partialOpenExprStart,
-              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
-            };
+            const tagRes = cachedOpenTag.tagRes;
+            if (tagRes) {
+              if (tagRes.end <= pos) {
+                let enteredScriptJsx = false;
+                if (!tagRes.selfClosing) {
+                  const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
+                  if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
+                    enteredScriptJsx = enterScriptOrStyleTag(tagRes, rawSrc.slice(i, tagRes.end), tagRes.end, !effIsMarkupSfc);
+                  } else if (effIsMarkupSfc && isRcdataHtmlTag(tagRes, rawHtmlCaseSens)) {
+                    enterRcdataTag(tagRes, tagRes.end);
+                  } else if (!(/^[a-z]/.test(rawSrc[i + 1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+                }
+                i = tagRes.end;
+                cachedOpenTag = null;
+                lastSig = enteredScriptJsx ? "" : ">";
+                continue;
+              }
+              const esp = findEnclosingExprSpan(tagRes.exprSpans, pos);
+              partialOpenExprStart = esp ? esp.innerStart : -1;
+              return {
+                inOpenTag: true,
+                isAttrTag: true,
+                exprStart: partialOpenExprStart,
+                isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
+              };
+            }
+            const incRange = cachedOpenTag.incRange;
+            if (incRange && pos <= incRange.failPos) {
+              const esp = findEnclosingExprSpan(incRange.exprSpans, pos);
+              partialOpenExprStart = esp && !esp.inSfcBracket ? esp.innerStart : -1;
+              return {
+                inOpenTag: true,
+                isAttrTag: true,
+                exprStart: partialOpenExprStart,
+                isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
+              };
+            }
+            cachedOpenTag = null;
+          } else {
+            cachedOpenTag = null;
           }
         }
         i++;
@@ -4655,35 +4974,57 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}, strAt = (a, b) => c
           if (i + 1 === pos && i + 1 < rawSrc.length && (rawSrc[i + 1] === ">" || /[A-Za-z]/.test(rawSrc[i + 1]))) {
             return { inOpenTag: true, isAttrTag: false, exprStart: -1 };
           }
-          const win = canOpenTagAt(i, pos) ? strAt(i, pos) : "";
-          const tagRes = win === "" ? null : parseMarkupOpenTagCore(win, 0, effBraceExprs, false, {
-            fullSrc: rawSrc,
-            fullOffset: i,
-            minOffset: effMinStart,
-            preChars: chars,
-            preCtx: strAt(Math.max(effMinStart, i - 32), i),
-          });
-          if (tagRes && i + tagRes.end <= pos) {
-            let enteredScriptJsx = false;
-            if (!tagRes.selfClosing) {
-              const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
-              if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
-                enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end, !effIsMarkupSfc);
-              } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+          if (canOpenTagAt(i, pos)) {
+            const tagMode = `j:${effBraceExprs ? 1 : 0}:${effIsMarkupSfc ? 1 : 0}:${effMinStart}`;
+            if (!cachedOpenTag || cachedOpenTag.ltIdx !== i || cachedOpenTag.mode !== tagMode) {
+              const tagRes = parseMarkupOpenTagCore(rawSrc, i, effBraceExprs, false, {
+                fullSrc: rawSrc,
+                fullOffset: 0,
+                minOffset: effMinStart,
+                preChars: chars,
+                preCtx: strAt(Math.max(effMinStart, i - 32), i),
+              });
+              const incRange = tagRes ? null : inspectIncompleteOpenTagRange(rawSrc, i, effBraceExprs, effIsMarkupSfc);
+              cachedOpenTag = { ltIdx: i, mode: tagMode, tagRes, incRange };
             }
-            i += tagRes.end;
-            lastSig = enteredScriptJsx ? "" : ">";
-            continue;
-          }
-          const inc = win === "" ? null : inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
-          if (inc) {
-            partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
-            return {
-              inOpenTag: true,
-              isAttrTag: true,
-              exprStart: partialOpenExprStart,
-              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
-            };
+            const tagRes = cachedOpenTag.tagRes;
+            if (tagRes) {
+              if (tagRes.end <= pos) {
+                let enteredScriptJsx = false;
+                if (!tagRes.selfClosing) {
+                  const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
+                  if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
+                    enteredScriptJsx = enterScriptOrStyleTag(tagRes, rawSrc.slice(i, tagRes.end), tagRes.end, !effIsMarkupSfc);
+                  } else if (!(/^[a-z]/.test(rawSrc[i + 1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+                }
+                i = tagRes.end;
+                cachedOpenTag = null;
+                lastSig = enteredScriptJsx ? "" : ">";
+                continue;
+              }
+              const esp = findEnclosingExprSpan(tagRes.exprSpans, pos);
+              partialOpenExprStart = esp ? esp.innerStart : -1;
+              return {
+                inOpenTag: true,
+                isAttrTag: true,
+                exprStart: partialOpenExprStart,
+                isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
+              };
+            }
+            const incRange = cachedOpenTag.incRange;
+            if (incRange && pos <= incRange.failPos) {
+              const esp = findEnclosingExprSpan(incRange.exprSpans, pos);
+              partialOpenExprStart = esp && !esp.inSfcBracket ? esp.innerStart : -1;
+              return {
+                inOpenTag: true,
+                isAttrTag: true,
+                exprStart: partialOpenExprStart,
+                isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
+              };
+            }
+            cachedOpenTag = null;
+          } else {
+            cachedOpenTag = null;
           }
         }
         lastSig = "<";
@@ -5542,14 +5883,71 @@ export function computeJsOuterStringSpans(raw, options = {}) {
 }
 
 export function isRealOpenTagAttrPos(markupCtx, idx) {
-  if (!markupCtx || !Array.isArray(markupCtx.openTags)) return false;
+  if (!markupCtx || !Array.isArray(markupCtx.openTags) || markupCtx.openTags.length === 0) return false;
+  let cache = markupCtx.__openTagLookup;
+  if (!cache || cache.len !== markupCtx.openTags.length) {
+    const sorted = [...markupCtx.openTags].sort((a, b) => a.start - b.start || b.end - a.end);
+    const parent = new Int32Array(sorted.length);
+    const stk = [];
+    let partialOverlap = false;
+    for (let k = 0; k < sorted.length; k++) {
+      const t = sorted[k];
+      while (stk.length > 0 && sorted[stk[stk.length - 1]].end <= t.start) stk.pop();
+      const pIdx = stk.length > 0 ? stk[stk.length - 1] : -1;
+      if (pIdx !== -1 && t.end > sorted[pIdx].end) partialOverlap = true;
+      parent[k] = pIdx;
+      stk.push(k);
+    }
+    cache = { len: markupCtx.openTags.length, sorted, parent, partialOverlap };
+    markupCtx.__openTagLookup = cache;
+  }
   let tag = null;
-  for (const t of markupCtx.openTags) {
-    if (t.start < idx && idx < t.end && (!tag || t.end - t.start < tag.end - tag.start)) tag = t;
+  if (cache.partialOverlap) {
+    for (const t of cache.sorted) {
+      if (t.start < idx && idx < t.end && (!tag || t.end - t.start < tag.end - tag.start)) tag = t;
+    }
+  } else {
+    const { sorted, parent } = cache;
+    let lo = 0;
+    let hi = sorted.length - 1;
+    let k = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (sorted[mid].start < idx) {
+        k = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    while (k !== -1 && idx >= sorted[k].end) k = parent[k];
+    if (k !== -1) tag = sorted[k];
   }
   if (!tag) return false;
-  if (tag.attrValueSpans?.some(([ss, se]) => idx >= ss && idx < se)) return false;
-  if (tag.exprSpans?.some((ex) => idx >= ex.start && idx < ex.end)) return false;
+  const attrs = tag.attrValueSpans;
+  if (attrs && attrs.length > 0) {
+    let lo = 0;
+    let hi = attrs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [ss, se] = attrs[mid];
+      if (idx < ss) hi = mid - 1;
+      else if (idx >= se) lo = mid + 1;
+      else return false;
+    }
+  }
+  const exprs = tag.exprSpans;
+  if (exprs && exprs.length > 0) {
+    let lo = 0;
+    let hi = exprs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const ex = exprs[mid];
+      if (idx < ex.start) hi = mid - 1;
+      else if (idx >= ex.end) lo = mid + 1;
+      else return false;
+    }
+  }
   return true;
 }
 
@@ -10369,26 +10767,27 @@ export function resolvePathFollowingSymlinks(startBase, rawSpec, label = String(
   let queue;
   let hops = 0;
 
+  const pathSepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
   const baseInput = startBase ? String(startBase) : process.cwd();
   if (isAbsolute(spec)) {
     root = parse(spec).root;
     curSegs = [];
-    queue = spec.slice(root.length).split(/[\\/]+/).filter(Boolean);
+    queue = spec.slice(root.length).split(pathSepRe).filter(Boolean);
   } else if (isAbsolute(baseInput)) {
     root = parse(baseInput).root;
     curSegs = [];
     queue = [
-      ...baseInput.slice(root.length).split(/[\\/]+/).filter(Boolean),
-      ...spec.split(/[\\/]+/).filter(Boolean),
+      ...baseInput.slice(root.length).split(pathSepRe).filter(Boolean),
+      ...spec.split(pathSepRe).filter(Boolean),
     ];
   } else {
     const cwd = process.cwd();
     root = parse(cwd).root;
     curSegs = [];
     queue = [
-      ...cwd.slice(root.length).split(/[\\/]+/).filter(Boolean),
-      ...baseInput.split(/[\\/]+/).filter(Boolean),
-      ...spec.split(/[\\/]+/).filter(Boolean),
+      ...cwd.slice(root.length).split(pathSepRe).filter(Boolean),
+      ...baseInput.split(pathSepRe).filter(Boolean),
+      ...spec.split(pathSepRe).filter(Boolean),
     ];
   }
 
@@ -10415,16 +10814,16 @@ export function resolvePathFollowingSymlinks(startBase, rawSpec, label = String(
       if (isAbsolute(linkTarget)) {
         root = parse(linkTarget).root;
         curSegs = [];
-        queue = [...linkTarget.slice(root.length).split(/[\\/]+/).filter(Boolean), ...queue];
+        queue = [...linkTarget.slice(root.length).split(pathSepRe).filter(Boolean), ...queue];
       } else {
-        queue = [...linkTarget.split(/[\\/]+/).filter(Boolean), ...queue];
+        queue = [...linkTarget.split(pathSepRe).filter(Boolean), ...queue];
       }
       continue;
     }
     if (lst) {
       const cp = canonPathSimple(probe);
       root = parse(cp).root;
-      curSegs = cp.slice(root.length).split(/[\\/]+/).filter(Boolean);
+      curSegs = cp.slice(root.length).split(pathSepRe).filter(Boolean);
     } else {
       curSegs.push(seg);
     }
@@ -10453,7 +10852,34 @@ export function assertPathWithinRoot(rootDir, targetPath, label = String(targetP
  */
 /** Exit code for a caught fatal error: programming errors are "tool broke" (3); everything else is bad input or usage (2). */
 export function errorExitCode(err) {
+  if (typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS_")) return 2;
   return err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError ? 3 : 2;
+}
+
+/** Linear O(|P|*|S|) `*`-wildcard string match without regex backtracking; non-`*` characters match literally. */
+export function matchStarWildcard(pattern, text) {
+  const p = String(pattern ?? "");
+  const s = String(text ?? "");
+  let pi = 0;
+  let si = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === s[si]) {
+      pi++;
+      si++;
+    } else if (pi < p.length && p[pi] === "*") {
+      starIdx = pi++;
+      matchIdx = si;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      si = ++matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
 }
 
 /** A5: what a failed `--json` run prints on stdout (the human text stays on stderr). */
@@ -10495,11 +10921,12 @@ function installCliErrorContract() {
     if (code === "EPIPE") process.exit(0);
     const ioCodes = ["EACCES", "EPERM", "ENOENT", "ENOTDIR", "EISDIR", "EROFS", "ENOSPC", "EEXIST", "EMFILE"];
     const io = ioCodes.includes(code);
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = escCtl(rawMsg);
     fatalMsg = io ? msg : `internal error: ${msg}`;
     try {
       process.stderr.write(`ERROR: ${io ? "" : "internal error: "}${msg}\n`);
-      if (!io && err instanceof Error && process.env.DSAF_DEBUG) process.stderr.write(`${err.stack}\n`);
+      if (!io && err instanceof Error && process.env.DSAF_DEBUG) process.stderr.write(`${escCtl(err.stack)}\n`);
       else if (!io) process.stderr.write("(set DSAF_DEBUG=1 for the stack trace)\n");
     } catch {}
     process.exit(io ? 2 : 3);
@@ -10591,31 +11018,41 @@ function assertWritableOutputTarget(targetPath, kind, label = "--out", opts = {}
       anc = p;
     }
   }
-  if (opts.rootDir) {
-    const absRoot = resolve(opts.rootDir);
-    const realRoot = canonPathSimple(absRoot);
+  if (opts.rootDir || (Array.isArray(opts.rootDirs) && opts.rootDirs.length > 0)) {
     const ci = process.platform === "darwin" || process.platform === "win32";
     const normCmp = (p) => (ci ? p.toLowerCase() : p);
     const isLexWithin = (baseDir, candPath) => {
       const rel = relative(normCmp(baseDir), normCmp(candPath));
       return !rel || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
     };
-    let touchesRoot = isLexWithin(absRoot, absOut) || isLexWithin(realRoot, absOut);
-    if (!touchesRoot) {
-      let cur = absOut;
-      while (true) {
-        const cp = canonPathSimple(cur);
-        if (isLexWithin(realRoot, cp) || isLexWithin(absRoot, cp)) {
-          touchesRoot = true;
-          break;
-        }
-        const par = dirname(cur);
-        if (par === cur) break;
-        cur = par;
+    const roots = [];
+    const pushRoot = (r) => {
+      if (!r) return;
+      const absR = resolve(r);
+      if (!roots.some((x) => normCmp(x.abs) === normCmp(absR))) {
+        roots.push({ abs: absR, real: canonPathSimple(absR) });
       }
+    };
+    pushRoot(opts.rootDir);
+    for (const r of Array.isArray(opts.rootDirs) ? opts.rootDirs : []) pushRoot(r);
+    if (opts.rootDir) pushRoot(findGitRoot(opts.rootDir));
+
+    const canonChain = [];
+    let cur = absOut;
+    while (true) {
+      canonChain.push(canonPathSimple(cur));
+      const par = dirname(cur);
+      if (par === cur) break;
+      cur = par;
     }
-    if (touchesRoot) {
-      assertPathWithinRoot(opts.rootDir, absOut, label, { allowEqual: kind === "dir" && Boolean(opts.allowEqualRoot) });
+    for (const r of roots) {
+      const touchesRoot =
+        isLexWithin(r.abs, absOut) ||
+        isLexWithin(r.real, absOut) ||
+        canonChain.some((cp) => isLexWithin(r.real, cp) || isLexWithin(r.abs, cp));
+      if (touchesRoot) {
+        assertPathWithinRoot(r.abs, absOut, label, { allowEqual: kind === "dir" && Boolean(opts.allowEqualRoot) });
+      }
     }
   }
   return absOut;
@@ -10627,6 +11064,37 @@ export function assertWritableOutputFile(targetPath, label = "--out", opts = {})
 
 export function assertWritableOutputDir(targetPath, label = "--out", opts = {}) {
   return assertWritableOutputTarget(targetPath, "dir", label, opts);
+}
+
+export function writeValidatedOutputFile(targetPath, content, opts = {}) {
+  const label = opts.label || "--out";
+  const abs = assertWritableOutputFile(targetPath, label, opts);
+  mkdirSync(dirname(abs), { recursive: true });
+  assertWritableOutputFile(abs, label, opts);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(abs, flags, opts.mode ?? 0o666);
+  } catch (err) {
+    if (err?.code === "ELOOP") {
+      throw new Error(`Refusing symlinked output path '${label}': ${abs}`);
+    }
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Output path '${label}' is not a regular file: ${abs}`);
+    }
+    const buf = typeof content === "string" ? Buffer.from(content, opts.encoding || "utf8") : Buffer.isBuffer(content) ? content : Buffer.from(content);
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return abs;
 }
 
 export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
@@ -11122,11 +11590,20 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
   let inUnquotedAttrVal = false;
   let unquotedStart = -1;
   let nonExpr = "";
+  let lastNonWsChar = "";
+  let lastNonWsEnd = 0;
   let lastSigTagChar = "";
   let hasExtendsTypeArg = false;
   const attrValueSpans = [];
   const exprSpans = [];
   let brack = 0;
+  const pushNonExpr = (str) => {
+    nonExpr += str;
+    if (str !== " " && str !== "\n" && str !== "\r" && str !== "\t" && !/\s/.test(str)) {
+      lastNonWsChar = str[str.length - 1];
+      lastNonWsEnd = nonExpr.length;
+    }
+  };
   while (j < s.length) {
     const c = s[j];
     if (q) {
@@ -11152,25 +11629,25 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       if (c === "/" && s[j + 1] === "*") {
         const ce = s.indexOf("*/", j + 2);
         if (ce === -1) return null;
-        nonExpr += " ";
+        pushNonExpr(" ");
         j = ce + 2;
         continue;
       }
       if (c === "/" && s[j + 1] === "/") {
         const nl = s.indexOf("\n", j + 2);
         if (nl === -1) return null;
-        nonExpr += "\n";
+        pushNonExpr("\n");
         j = nl + 1;
         continue;
       }
     }
     if (c === '"' || c === "'") {
-      if (inUnquotedAttrVal || (!inSfcBracket && !/=\s*$/.test(nonExpr))) return null;
+      if (inUnquotedAttrVal || (!inSfcBracket && lastNonWsChar !== "=")) return null;
       awaitingAttrVal = false;
       q = c;
       qInBracket = inSfcBracket;
       qStart = inSfcBracket ? -1 : j;
-      nonExpr += " ";
+      pushNonExpr(" ");
       j++;
       continue;
     }
@@ -11182,10 +11659,17 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       const be = findBalancedDelimEndSimple(s, j, "{", "}", allowGenerics, false, false, nestDepth);
       if (be === -1) return null;
       if (!inSfcBracket) {
-        if (/(?:^|\s)extends\s+$/.test(nonExpr)) hasExtendsTypeArg = true;
+        if (
+          lastNonWsEnd < nonExpr.length &&
+          lastNonWsEnd >= 7 &&
+          nonExpr.slice(lastNonWsEnd - 7, lastNonWsEnd) === "extends" &&
+          (lastNonWsEnd === 7 || /\s/.test(nonExpr[lastNonWsEnd - 8]))
+        ) {
+          hasExtendsTypeArg = true;
+        }
         exprSpans.push({ start: j, end: be + 1, innerStart: j + 1, innerEnd: be });
       }
-      nonExpr += " ";
+      pushNonExpr(" ");
       lastSigTagChar = "}";
       j = be + 1;
       continue;
@@ -11195,13 +11679,13 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         if (unquotedStart !== -1) attrValueSpans.push([unquotedStart, j]);
         inUnquotedAttrVal = false;
         unquotedStart = -1;
-        nonExpr += c;
+        pushNonExpr(c);
         j++;
         continue;
       }
       if (c === "<" || c === "`") return null;
       if (c !== ">") {
-        nonExpr += c;
+        pushNonExpr(c);
         lastSigTagChar = c;
         j++;
         continue;
@@ -11212,7 +11696,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
     }
     if (!inSfcBracket && awaitingAttrVal) {
       if (/\s/.test(c)) {
-        nonExpr += c;
+        pushNonExpr(c);
         j++;
         continue;
       }
@@ -11223,7 +11707,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         awaitingAttrVal = false;
         inUnquotedAttrVal = true;
         unquotedStart = j;
-        nonExpr += c;
+        pushNonExpr(c);
         lastSigTagChar = c;
         j++;
         continue;
@@ -11231,14 +11715,14 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
     }
     if (c === "[" && canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr)) {
       brack++;
-      nonExpr += c;
+      pushNonExpr(c);
       lastSigTagChar = c;
       j++;
       continue;
     }
     if (c === "]" && brack > 0) {
       brack--;
-      nonExpr += c;
+      pushNonExpr(c);
       lastSigTagChar = c;
       j++;
       continue;
@@ -11257,7 +11741,8 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       !inSfcBracket &&
       allowUnquotedAttr &&
       c === "=" &&
-      /[A-Za-z0-9_:-]\s*$/.test(nonExpr) &&
+      lastNonWsChar !== "" &&
+      /[A-Za-z0-9_:-]/.test(lastNonWsChar) &&
       s[j + 1] !== "=" &&
       s[j + 1] !== ">"
     ) {
@@ -11604,7 +12089,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         exprSpans,
       };
     }
-    nonExpr += c;
+    pushNonExpr(c);
     if (!/\s/.test(c)) lastSigTagChar = c;
     j++;
   }
@@ -12184,14 +12669,38 @@ export function stripTokenBlocksPreservingLines(cssText) {
 }
 
 export function escMdInline(v) {
-  return String(v ?? "").replace(/[\r\n]+/g, " ");
+  return escCtl(String(v ?? "").replace(/[\r\n]+/g, " "));
 }
 
 export function escMdCell(v) {
-  return String(v ?? "")
-    .replace(/[\r\n]+/g, " ")
-    .replace(/\\/g, "\\\\")
-    .replace(/\|/g, "\\|");
+  return escCtl(
+    String(v ?? "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\\/g, "\\\\")
+      .replace(/\|/g, "\\|")
+  );
+}
+
+/** Escape untrusted prose inside Markdown table cells (GitHub PR comments) to neutralize HTML, links/images, backticks, and @mentions. */
+export function escMdProseCell(v) {
+  return escMdCell(v)
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\[/g, "&#91;")
+    .replace(/\]/g, "&#93;")
+    .replace(/`/g, "&#96;")
+    .replace(/@/g, "&#64;");
+}
+
+/** Escape untrusted prose outside Markdown tables to neutralize HTML, links/images, backticks, and @mentions. */
+export function escMdProseInline(v) {
+  return escMdInline(v)
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\[/g, "&#91;")
+    .replace(/\]/g, "&#93;")
+    .replace(/`/g, "&#96;")
+    .replace(/@/g, "&#64;");
 }
 
 export function formatMdCodeSpan(raw, inTableCell = false) {
@@ -13011,6 +13520,18 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const evaluatedRules = options.evaluatedRules
     ? new Set([...options.evaluatedRules].map((r) => normalizeRuleId(r)))
     : null;
+  const effectiveConfig = options.config || null;
+  const effectiveProfile = options.profile || effectiveConfig?.profile || "strict";
+  const effectiveRuleSet =
+    options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
+  const resolveEffectiveTier = (finding) => {
+    const lvl = effectiveConfig?.rules?.[finding.ruleId];
+    if (lvl === "off") return "finish";
+    const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
+    if (lvl === "warn") return "reflex";
+    if (lvl === "error") return "floor";
+    return profiled.tier;
+  };
   const active = [];
   const waived = [];
   const extraFindings = [];
@@ -13018,6 +13539,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
 
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
+    if (effectiveConfig?.rules?.[ruleId] === "off") continue;
     const meta = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
@@ -13025,6 +13547,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const parsedLine = typeof f.line === "string" && /^\s*\d+\s*$/.test(f.line) ? Number(f.line.trim()) : f.line;
     const normLine = Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : f.line;
     const norm = { ...f, ruleId, file: f.file || filePath, line: normLine, tier, severity };
+    const effectiveTier = resolveEffectiveTier(norm);
 
     const matchingDir = directives.find(
       (d) => d.ruleId === norm.ruleId && ((norm.line >= d.line && norm.line <= d.endLine) || d.targetLine === norm.line)
@@ -13035,7 +13558,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       continue;
     }
 
-    if (tier === "floor") {
+    if (effectiveTier === "floor") {
       active.push(norm);
       if (!rejectedDirs.has(matchingDir)) {
         rejectedDirs.add(matchingDir);
@@ -13089,7 +13612,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const unusedIgnores = [];
   for (const d of directives) {
     if (!d.used && !d.rejected) {
-      if (evaluatedRules && Object.prototype.hasOwnProperty.call(RULE_CATALOG, d.ruleId) && !evaluatedRules.has(d.ruleId)) {
+      if (
+        effectiveConfig?.rules?.[d.ruleId] === "off" ||
+        (evaluatedRules && Object.prototype.hasOwnProperty.call(RULE_CATALOG, d.ruleId) && !evaluatedRules.has(d.ruleId))
+      ) {
         continue;
       }
       if (!Object.prototype.hasOwnProperty.call(RULE_CATALOG, d.ruleId)) {
@@ -13100,12 +13626,13 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
           tier: "reflex",
           severity: "warning",
           targetRuleId: d.ruleId,
-          message: `dsaf-ignore names unknown rule '${d.ruleId}' and waives nothing; check the id against \`dsaf rules\`.`,
+          message: `dsaf-ignore names unknown rule '${d.ruleId}' and waives nothing; check the id against \`dsaf rules --for <paths>\` or \`docs/rules-reference.md\`.`,
         };
         unusedIgnores.push(unknown);
         extraFindings.push(unknown);
         continue;
       }
+      if (effectiveConfig?.rules?.["dsaf/unused-ignore"] === "off") continue;
       const rangeStr =
         d.isInline && d.line === d.endLine
           ? String(d.line)
@@ -13164,7 +13691,7 @@ const isIsoDay = (v) => {
 
 /** Validate the `waivers` array of .dsaf/waivers.json. Throws an Error naming the entry on any problem (CLI: exit 2). */
 export function parseWaivers(json, label = WAIVERS_FILE) {
-  const list = Array.isArray(json) ? json : json && typeof json === "object" ? json.waivers ?? [] : null;
+  const list = Array.isArray(json) ? json : json && typeof json === "object" ? (json.waivers === undefined ? [] : json.waivers) : null;
   if (!Array.isArray(list)) throw new Error(`${label}: must be { "waivers": [ ... ] }`);
   const entries = [];
   list.forEach((e, index) => {
@@ -13226,17 +13753,45 @@ export function loadWaivers(startDir) {
   }
   for (const cur of chain) {
     const file = join(cur, ".dsaf", "waivers.json");
-    if (existsSync(file)) {
+    let hasWaiverEntry = false;
+    try {
+      lstatSync(file);
+      hasWaiverEntry = true;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        if (err && typeof err === "object") err.waiverFile = file;
+        throw err;
+      }
+    }
+    if (hasWaiverEntry) {
+      const failWaiver = (msg) => {
+        const e = new Error(msg);
+        e.waiverFile = file;
+        return e;
+      };
       // The waiver file is policy: a link that leaves the tree is refused instead of followed.
-      const real = realpathSync(file);
-      if (real !== join(realpathSync(cur), ".dsaf", "waivers.json")) throw new Error(`${file}: must be a regular file inside the project, not a link`);
+      let real;
+      try {
+        real = realpathSync(file);
+        if (real !== join(realpathSync(cur), ".dsaf", "waivers.json")) throw failWaiver(`${file}: must be a regular file inside the project, not a link`);
+      } catch (err) {
+        if (err && typeof err === "object") err.waiverFile = file;
+        throw err;
+      }
+      const st = statSync(real);
+      if (!st.isFile() || st.size > 5_000_000) throw failWaiver(`${file}: must be a regular JSON file <= 5 MB`);
       let json;
       try {
         json = JSON.parse(readFileSync(real, "utf8"));
       } catch (err) {
-        throw new Error(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
+        throw failWaiver(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }
-      return { path: file, dir: cur, entries: parseWaivers(json, file) };
+      try {
+        return { path: file, dir: cur, entries: parseWaivers(json, file) };
+      } catch (err) {
+        if (err && typeof err === "object") err.waiverFile = file;
+        throw err;
+      }
     }
   }
   return null;
@@ -13247,9 +13802,26 @@ export function loadWaivers(startDir) {
  * dsaf/waiver-expired; a Floor finding is waived only with policy `allowFloorWaivers` plus `approvedBy` and `expires`.
  * `absPath(finding)` resolves a finding's file; paths are matched relative to the directory that holds `.dsaf/`.
  */
+function canonPathLossless(p) {
+  let cur = resolve(p);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const par = dirname(cur);
+    if (par === cur) return resolve(p);
+    tail.unshift(cur.slice(par.length + (par.endsWith(sep) ? 0 : 1)));
+    cur = par;
+  }
+  try {
+    const real = (realpathSync.native || realpathSync)(cur);
+    return tail.length ? join(real, ...tail) : real;
+  } catch {
+    return resolve(p);
+  }
+}
+
 export function applyCentralWaivers(findings, waivers, opts = {}) {
   const summary = { waived: 0, expired: 0, expiringSoon: 0 };
-  if (!waivers || waivers.entries.length === 0) return { active: findings, waived: [], summary };
+  if (!waivers || !Array.isArray(waivers.entries) || waivers.entries.length === 0) return { active: findings, waived: [], summary };
   const today = opts.today || waiverToday();
   const soon = new Date(Date.parse(`${today}T00:00:00Z`) + 30 * 86_400_000).toISOString().slice(0, 10);
   const absPath = opts.absPath || ((f) => resolve(waivers.dir, String(f.file || "")));
@@ -13261,9 +13833,15 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     ...(e.approvedBy ? { approvedBy: e.approvedBy } : {}),
   });
   const scope = (e) => (e.files ? e.files.join(", ") : e.file);
+  const waiversDirReal = canonPathLossless(waivers.dir);
+  const waiverFile =
+    opts.waiverFile ||
+    (opts.reportRoot && waivers.dir
+      ? relative(canonPathLossless(opts.reportRoot), resolve(waiversDirReal, WAIVERS_FILE)).replace(/\\/g, "/") || WAIVERS_FILE
+      : WAIVERS_FILE);
   const extra = [];
   const report = (e, ruleId, message, tier = "floor") =>
-    extra.push({ file: WAIVERS_FILE, line: 1, ruleId, tier, severity: tier === "floor" ? "error" : "warning", targetRuleId: e.rule, message, ...trail(e) });
+    extra.push({ file: waiverFile, line: 1, ruleId, tier, severity: tier === "floor" ? "error" : "warning", targetRuleId: e.rule, message, ...trail(e) });
   const live = [];
   const expired = [];
   for (const e of waivers.entries) {
@@ -13280,7 +13858,9 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     if (!linesByFile.has(abs)) {
       let lines = [];
       try {
-        lines = readFileSync(abs, "utf8").split(/\r?\n/);
+        const provided = typeof opts.readText === "function" ? opts.readText(abs) : undefined;
+        const raw = typeof provided === "string" ? provided : readFileSync(abs, "utf8");
+        lines = raw.split(/\r?\n/);
       } catch {
         // unreadable file: nothing to hash, so the waiver does not match
       }
@@ -13292,7 +13872,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && lineHash(abs, f.line) === e.snippetHash);
   const located = findings.map((f) => {
     const abs = absPath(f);
-    return { f, abs, rel: relative(waivers.dir, abs).replace(/\\/g, "/") };
+    return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };
   });
   // An expired entry is a warning, never a gate failure of its own: the findings it used to waive are active again at
   // their own tier, and an entry that matches nothing is only stale configuration.
@@ -13492,19 +14072,54 @@ export function parseSarifMaxResults(value) {
   return Number(value);
 }
 
-export function formatSarif(findings, { toolVersion = CI_REPORT_VERSION, repoRoot = null, maxResults = SARIF_MAX_RESULTS_DEFAULT } = {}) {
+export function formatSarif(findings, opts = {}) {
+  const { toolVersion = CI_REPORT_VERSION, repoRoot = null, maxResults = SARIF_MAX_RESULTS_DEFAULT } = opts ?? {};
+  const findingList = Array.isArray(findings) ? findings.filter((f) => f && typeof f === "object") : [];
   // A7: finding paths are relative to the audit target; code scanning wants them from the repository root.
   const gitRoot = repoRoot ? findGitRoot(repoRoot) : null;
+  const gitRootReal = gitRoot ? canonPathLossless(gitRoot) : null;
+  const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
   const rootPrefix = gitRoot ? relative(gitRoot, resolve(repoRoot)).split(sep).map((seg) => encodeURIComponent(seg)).join("/") : "";
+  const isCentralWaiverRaw = (p) => {
+    const n = String(p || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
+  const isForeignOrUri = (p) =>
+    p === "unknown" ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(p) ||
+    (process.platform !== "win32" && (/^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\"))) ||
+    p.startsWith("//");
+  const isInside = (r, c) => {
+    const rel = relative(r, c);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  };
   const sarifLocation = (file) => {
+    const raw = String(file || "");
+    if (gitRoot && repoRoot && raw && !isForeignOrUri(raw)) {
+      if (!isAbsolute(raw) && repoRootCanon && gitRootReal && (raw === ".." || raw.startsWith("../") || raw.startsWith("..\\") || isCentralWaiverRaw(raw))) {
+        const absFromCanon = resolve(repoRootCanon, raw);
+        if (isInside(gitRootReal, absFromCanon)) {
+          return { uri: toPosixUri(absFromCanon, gitRootReal), uriBaseId: "%SRCROOT%" };
+        }
+      }
+      const absFile = isAbsolute(raw) ? resolve(raw) : resolve(repoRoot, raw);
+      if (isInside(gitRoot, absFile)) {
+        return { uri: toPosixUri(absFile, gitRoot), uriBaseId: "%SRCROOT%" };
+      }
+      const absFileReal = canonPathLossless(absFile);
+      if (gitRootReal && isInside(gitRootReal, absFileReal)) {
+        return { uri: toPosixUri(absFileReal, gitRootReal), uriBaseId: "%SRCROOT%" };
+      }
+      return { uri: toPosixUri(absFile, null) };
+    }
     const uri = toPosixUri(file, repoRoot);
-    const isRelative = uri !== "unknown" && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri) && !uri.startsWith("/");
+    const isRelative = uri !== "unknown" && !/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(uri) && !uri.startsWith("/") && uri !== ".." && !uri.startsWith("../");
     if (!isRelative) return { uri };
-    const fromRoot = !rootPrefix || uri.startsWith("..") ? uri : uri === "." ? rootPrefix : `${rootPrefix}/${uri}`;
+    const fromRoot = !rootPrefix ? uri : uri === "." ? rootPrefix : `${rootPrefix}/${uri}`;
     return { uri: fromRoot, uriBaseId: "%SRCROOT%" };
   };
   const seenRules = new Map();
-  for (const f of findings) {
+  for (const f of findingList) {
     const { ruleId, cat } = resolveCatalogRule(f.ruleId);
     if (!seenRules.has(ruleId)) {
       const msgHelp = String(f.message ?? "").trim() || "Resolve DSAF finding.";
@@ -13540,7 +14155,7 @@ export function formatSarif(findings, { toolVersion = CI_REPORT_VERSION, repoRoo
   // leaves the line out (inserting a line above must not create a "new" alert) and numbers repeats instead.
   // ponytail: identity includes the message text; D6 (baseline v2) replaces it with a normalised snippet hash.
   const seenIdentity = new Map();
-  const results = findings.map((f) => {
+  const results = findingList.map((f) => {
     const rawLine = Number(f.line);
     const line = Number.isFinite(rawLine) && rawLine >= 1 ? Math.floor(rawLine) : 1;
     const { ruleId, cat } = resolveCatalogRule(f.ruleId);
@@ -13629,9 +14244,46 @@ function escapeGithubProp(str) {
 }
 
 export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
+  const gitRoot = repoRoot ? findGitRoot(repoRoot) : null;
+  const gitRootReal = gitRoot ? canonPathLossless(gitRoot) : null;
+  const repoRootCanon = repoRoot ? canonPathLossless(repoRoot) : null;
+  const isCentralWaiverRaw = (p) => {
+    const n = String(p || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
+  const isForeignOrUri = (p) =>
+    p === "unknown" ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(p) ||
+    (process.platform !== "win32" && (/^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\"))) ||
+    p.startsWith("//");
+  const isInside = (r, c) => {
+    const rel = relative(r, c);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  };
   return findings
     .map((f) => {
-      const file = escapeGithubProp(toPosixPath(f.file, repoRoot));
+      const rawFile = String(f.file || "");
+      let ghPath;
+      if (gitRoot && repoRoot && rawFile && !isForeignOrUri(rawFile)) {
+        if (!isAbsolute(rawFile) && repoRootCanon && gitRootReal && (rawFile === ".." || rawFile.startsWith("../") || rawFile.startsWith("..\\") || isCentralWaiverRaw(rawFile))) {
+          const absFromCanon = resolve(repoRootCanon, rawFile);
+          if (isInside(gitRootReal, absFromCanon)) {
+            ghPath = toPosixPath(absFromCanon, gitRootReal);
+          }
+        }
+        if (ghPath === undefined) {
+          const absFile = isAbsolute(rawFile) ? resolve(rawFile) : resolve(repoRoot, rawFile);
+          if (isInside(gitRoot, absFile)) {
+            ghPath = toPosixPath(absFile, gitRoot);
+          } else {
+            const absFileReal = canonPathLossless(absFile);
+            ghPath = gitRootReal && isInside(gitRootReal, absFileReal) ? toPosixPath(absFileReal, gitRootReal) : toPosixPath(f.file, repoRoot);
+          }
+        }
+      } else {
+        ghPath = toPosixPath(f.file, repoRoot);
+      }
+      const file = escapeGithubProp(ghPath);
       const rawLine = Number(f.line);
       const line = Number.isFinite(rawLine) && rawLine >= 1 ? Math.floor(rawLine) : 1;
       const { ruleId, cat } = resolveCatalogRule(f.ruleId);
@@ -13648,6 +14300,108 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
       return `::${cmd} file=${file},line=${line}${col},title=${title}::${msg}`;
     })
     .join("\n");
+}
+
+export function scanStaticImportsLinear(code, { allowSideEffect = false } = {}) {
+  const s = String(code || "");
+  const out = [];
+  const impRe = /\bimport\b/g;
+  let scanUntil = 0;
+  for (const m of s.matchAll(impRe)) {
+    if (m.index < scanUntil) continue;
+    let bi = m.index - 1;
+    while (bi >= 0 && (s[bi] === " " || s[bi] === "\t")) bi--;
+    if (bi >= 0 && s[bi] !== ";" && s[bi] !== "\n" && s[bi] !== "\r" && s[bi] !== "}") continue;
+    let p = m.index + 6;
+    if (p < s.length && !/\s/.test(s[p])) continue;
+    while (p < s.length && /\s/.test(s[p])) p++;
+    if (p >= s.length) break;
+    if (allowSideEffect && (s[p] === '"' || s[p] === "'")) {
+      const q = s[p];
+      let endQ = p + 1;
+      while (endQ < s.length && s[endQ] !== q && s[endQ] !== "\n" && s[endQ] !== "\r") {
+        if (s[endQ] === "\\" && endQ + 1 < s.length) endQ += 2;
+        else endQ++;
+      }
+      if (endQ < s.length && s[endQ] === q && endQ > p + 1) {
+        out.push({ index: m.index, clause: "", source: s.slice(p + 1, endQ).trim() });
+        scanUntil = endQ + 1;
+      } else {
+        scanUntil = endQ;
+      }
+      continue;
+    }
+    if (/^type(?:\s*\{|\s+[A-Za-z_$])/.test(s.slice(p, p + 40))) {
+      scanUntil = p + 4;
+      continue;
+    }
+    const clauseStart = p;
+    let braceDepth = 0;
+    let q = null;
+    while (p < s.length) {
+      const ch = s[p];
+      if (q) {
+        if (ch === "\\" && p + 1 < s.length) {
+          p += 2;
+          continue;
+        }
+        if (ch === q || ch === "\n" || ch === "\r") q = null;
+        p++;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        q = ch;
+        p++;
+        continue;
+      }
+      if (ch === "{") {
+        braceDepth++;
+        p++;
+        continue;
+      }
+      if (ch === "}") {
+        if (braceDepth > 0) braceDepth--;
+        else {
+          scanUntil = p;
+          break;
+        }
+        p++;
+        continue;
+      }
+      if (ch === ";") {
+        scanUntil = p + 1;
+        break;
+      }
+      if (braceDepth === 0 && s.startsWith("from", p) && (p === 0 || /\s|\}/.test(s[p - 1]))) {
+        let qPos = p + 4;
+        if (qPos < s.length && /\s/.test(s[qPos])) {
+          while (qPos < s.length && /\s/.test(s[qPos])) qPos++;
+          if (s[qPos] === '"' || s[qPos] === "'") {
+            const qt = s[qPos];
+            const endQ = s.indexOf(qt, qPos + 1);
+            const nlIdx = s.indexOf("\n", qPos + 1);
+            if (endQ !== -1 && (nlIdx === -1 || endQ < nlIdx)) {
+              const source = s.slice(qPos + 1, endQ).trim();
+              if (source) out.push({ index: m.index, clause: s.slice(clauseStart, p).trim(), source });
+              scanUntil = endQ + 1;
+              break;
+            }
+          }
+        }
+      }
+      if (braceDepth === 0 && ch === "\n") {
+        let np = p + 1;
+        while (np < s.length && (s[np] === " " || s[np] === "\t")) np++;
+        if (/^(?:import|export|const|let|var|function|class|type|interface)\b/.test(s.slice(np, np + 16))) {
+          scanUntil = p;
+          break;
+        }
+      }
+      p++;
+    }
+    if (p >= s.length) scanUntil = s.length;
+  }
+  return out;
 }
 
 function denseOneLine(value) {
@@ -13736,6 +14490,8 @@ function resolveDenseFindingsLists(payload) {
     ? payload.waived
     : Array.isArray(payload.waivedFindings)
     ? payload.waivedFindings
+    : Array.isArray(payload.waivers?.findings)
+    ? payload.waivers.findings
     : [];
   const unused = Array.isArray(payload.ciFindings?.unusedIgnores)
     ? payload.ciFindings.unusedIgnores
@@ -13763,8 +14519,9 @@ function appendDensePayloadSections(lines, payload) {
     );
     if (d.scaleClassification) {
       const sc = d.scaleClassification;
+      const scCount = (v) => (typeof v === "number" ? v : Array.isArray(v) ? v.length : 0);
       lines.push(
-        `SCALE|exact=${sc.exact?.length ?? 0}|near=${sc.near?.length ?? 0}|novel=${sc.novel?.length ?? 0}|unresolved=${sc.unresolved?.length ?? 0}`
+        `SCALE|exact=${scCount(sc.exact)}|near=${scCount(sc.near)}|novel=${scCount(sc.novel)}|unresolved=${scCount(sc.unresolved)}`
       );
     }
     if (d.cssCensus) {
@@ -13857,10 +14614,18 @@ function appendDensePayloadSections(lines, payload) {
       `COMPONENTS|count=${comps.count ?? 0}|zones=${(comps.zones || []).slice(0, 8).join(",") || "-"}|names=${(comps.names || []).slice(0, 15).join(",") || "-"}`
     );
     lines.push(`GUARDRAILS|present=${Boolean(grd.present)}|hook=${Boolean(grd.hookConfigured)}|ci=${Boolean(grd.ciGateConfigured)}`);
+    if (payload.activeRulesSummary?.byTier) {
+      const bt = payload.activeRulesSummary.byTier;
+      lines.push(`CATALOG_RULES|floor=${bt.floor ?? 0}|reflex=${bt.reflex ?? 0}|finish=${bt.finish ?? 0}`);
+    }
   }
   if (payload.schema === "dsaf-rules-for/1") {
     lines.push(`DOMAINS|${(payload.domains || []).join(",") || "-"}`);
     lines.push(`PATHS|${(payload.paths || []).join(",") || "-"}`);
+    if (payload.summary?.byTier) {
+      const bt = payload.summary.byTier;
+      lines.push(`CATALOG_RULES|floor=${bt.floor ?? 0}|reflex=${bt.reflex ?? 0}|finish=${bt.finish ?? 0}`);
+    }
     if (payload.tokenGuidance) {
       lines.push(
         `TOKEN_GUIDANCE|sem=${Boolean(payload.tokenGuidance.hasSemanticTokens)}|prefixes=${(payload.tokenGuidance.cssPrefixes || []).join(",") || "-"}|vars=${(payload.tokenGuidance.sampleVariables || []).slice(0, 10).join(",") || "-"}`
@@ -13893,6 +14658,43 @@ function appendDensePayloadSections(lines, payload) {
       `VERDICT|status=${cv.status}|skipped=${cv.skippedCount ?? 0}|protected=${Boolean(cv.isProtectedBranch || cv.failOnSoftSkip)}|softSkipBlocked=${Boolean(cv.softSkipOnProtected)}`
     );
   }
+  if (payload.schema === "dsaf-design-md-export/1") {
+    const content = String(payload.content || "");
+    lines.push(`DESIGN_MD_EXPORT|format=${denseOneLine(payload.exportFormat || "-")}|bytes=${Buffer.byteLength(content, "utf8")}`);
+    for (const rawLine of content.split(/\r?\n/)) {
+      if (rawLine) lines.push(`EXPORT|${denseOneLine(rawLine)}`);
+    }
+  }
+  if (payload.schema === "dsaf-design-md-diff/1") {
+    const t = payload.tokens || {};
+    const fd = payload.findingsDelta || {};
+    lines.push(
+      `DESIGN_MD_DIFF|base=${denseOneLine(payload.baseFile || "-")}|head=${denseOneLine(payload.headFile || "-")}|added=${t.addedCount ?? 0}|removed=${t.removedCount ?? 0}|modified=${t.modifiedCount ?? 0}|floorDelta=${fd.floorDelta ?? 0}|contrastDelta=${fd.contrastFailureDelta ?? 0}|regression=${Boolean(payload.regression)}`
+    );
+    for (const a of (t.added || []).slice(0, 30)) lines.push(`TOK_ADD|${denseOneLine(a.token)}|${denseOneLine(a.value)}`);
+    for (const r of (t.removed || []).slice(0, 30)) lines.push(`TOK_REM|${denseOneLine(r.token)}|${denseOneLine(r.value)}`);
+    for (const m of (t.modified || []).slice(0, 30)) lines.push(`TOK_MOD|${denseOneLine(m.token)}|${denseOneLine(m.before)}->${denseOneLine(m.after)}`);
+  }
+  if (payload.schema === "dsaf-inspect/1") {
+    lines.push(`INSPECT|selector=${denseOneLine(payload.selector || "-")}|found=${Boolean(payload.found)}|url=${denseOneLine(payload.url || "-")}`);
+    if (payload.element && typeof payload.element === "object") {
+      const el = payload.element;
+      const bb = el.bbox || {};
+      const ty = el.typography || {};
+      const co = el.colors || {};
+      lines.push(
+        `EL|tag=${denseOneLine(el.tag || "-")}|role=${denseOneLine(el.role || "-")}|name=${denseOneLine(el.accessibleName || "")}|focusable=${Boolean(el.focusable)}|bbox=${bb.width ?? 0}x${bb.height ?? 0}`
+      );
+      lines.push(
+        `STYLE|font=${denseOneLine(ty.fontFamily || "-")}|size=${ty.fontSizePx ?? "-"}|wcag=${co.wcagContrast ?? "-"}|apca=${co.apcaLc ?? "-"}|fg=${denseOneLine(co.color || "-")}|bg=${denseOneLine(co.backgroundColor || "-")}`
+      );
+      const varEntries = Object.entries(el.cssCustomProperties || {}).slice(0, 20);
+      if (varEntries.length > 0) {
+        lines.push(`CSS_VARS|${varEntries.map(([k, v]) => `${denseOneLine(k)}=${denseOneLine(v)}`).join(";")}`);
+      }
+    }
+    for (const h of (payload.hints || []).slice(0, 10)) lines.push(`HINT|${denseOneLine(h)}`);
+  }
 }
 
 export function formatDenseOutput(payload, opts = {}) {
@@ -13902,9 +14704,12 @@ export function formatDenseOutput(payload, opts = {}) {
   }
 
   const { active, waived, unused } = resolveDenseFindingsLists(payload);
-  const rawCounts = Array.isArray(payload)
-    ? null
-    : payload.ciGate || payload.ciFindings?.counts || payload.counts || payload.summary?.byTier || payload.summary || payload.activeRulesSummary?.byTier || null;
+  const isCatalogOnly =
+    !Array.isArray(payload) && (payload.schema === "dsaf-ds-manifest/1" || payload.schema === "dsaf-rules-for/1");
+  const rawCounts =
+    Array.isArray(payload) || isCatalogOnly
+      ? null
+      : payload.ciGate || payload.ciFindings?.counts || payload.counts || payload.summary?.byTier || payload.summary || null;
   const floorCount =
     rawCounts?.floor ?? rawCounts?.floorFindings ?? active.filter((f) => resolveFindingTier(f, resolveCatalogRule(f?.ruleId).cat) === "floor").length;
   const reflexCount =
@@ -13917,10 +14722,17 @@ export function formatDenseOutput(payload, opts = {}) {
   const passedVal = Array.isArray(payload) ? floorCount === 0 : payload.passed ?? payload.allPassed ?? payload.summary?.passed;
   const verdict = passedVal === true ? "PASS" : passedVal === false ? "FAIL" : "INFO";
   const schema = Array.isArray(payload) ? "dsaf-findings/1" : payload.schema || "dsaf-report/1";
-  const targetStr =
-    !Array.isArray(payload) && payload.target
-      ? `|target=${denseOneLine(repoRoot && resolve(String(payload.target)) === resolve(String(repoRoot)) ? basename(resolve(String(payload.target))) || "." : payload.target)}`
-      : "";
+  const formatDenseTarget = (rawTarget) => {
+    const s = String(rawTarget);
+    if (!repoRoot || !isAbsolute(s)) return s;
+    const absRoot = resolve(String(repoRoot));
+    const absTarget = resolve(s);
+    if (absTarget === absRoot) return basename(absRoot) || ".";
+    const rel = toPosixPath(absTarget, absRoot);
+    if (rel && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) return rel;
+    return basename(absTarget) || ".";
+  };
+  const targetStr = !Array.isArray(payload) && payload.target ? `|target=${denseOneLine(formatDenseTarget(payload.target))}` : "";
 
   const lines = [
     `DSAF v${CI_REPORT_VERSION}|${schema}|${verdict}|floor=${floorCount}|reflex=${reflexCount}|finish=${finishCount}|waived=${waivedCount}|unused=${unusedCount}${targetStr}`,
@@ -13930,6 +14742,7 @@ export function formatDenseOutput(payload, opts = {}) {
     appendDensePayloadSections(lines, payload);
   }
 
+  const activeSet = new Set(active);
   for (const f of active) {
     lines.push(formatDenseFindingLine(f, repoRoot, opts));
   }
@@ -13939,8 +14752,22 @@ export function formatDenseOutput(payload, opts = {}) {
     lines.push(`W|${ruleId}|${loc}|${denseOneLine(w?.waiverReason || w?.reason || w?.message || "waived")}`);
   }
   for (const u of unused) {
+    if (activeSet.has(u)) continue;
     const { ruleId } = resolveCatalogRule(u?.ruleId);
     const loc = u?.file ? `${toPosixPath(u.file, repoRoot)}:${Math.max(1, Math.floor(Number(u.line) || 1))}` : "global";
+    if (
+      active.some(
+        (f) =>
+          f &&
+          (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed") &&
+          f.ruleId === ruleId &&
+          f.file === u?.file &&
+          Number(f.line || 1) === Number(u?.line || 1) &&
+          f.message === u?.message
+      )
+    ) {
+      continue;
+    }
     lines.push(`U|${ruleId}|${loc}|${denseOneLine(u?.message || "unused-ignore")}`);
   }
 
@@ -20935,6 +21762,7 @@ function runSelfTest() {
             { ruleId: "custom/c", tier: "floor", severity: "error", file: join(pkgDir, "src", "b c.css"), line: 3, column: 7, message: "c" },
           ];
           const capRun = formatSarif(capFindings, { repoRoot: pkgDir, maxResults: 2 }).runs[0];
+      assert.equal(formatSarif(null, null).runs[0].results.length, 0, "formatSarif(null) must return empty SARIF cleanly");
           assert.deepEqual(capRun.results.map((r) => r.ruleId), ["custom/c", "custom/a"], "cap keeps the most severe results");
           assert.match(capRun.invocations[0].toolExecutionNotifications[0].message.text, /^1 of 3 results were dropped/);
           assert.deepEqual(capRun.results[0].locations[0].physicalLocation.artifactLocation, { uri: "packages/web/src/b%20c.css", uriBaseId: "%SRCROOT%" });
@@ -20976,8 +21804,10 @@ function runSelfTest() {
         assert.throws(() => assertGateProfile("nope"));
         assert.deepEqual(parseRuleSet("2026.12"), [2026, 12]);
         assert.deepEqual(parseRuleSet("2026.12.1"), [2026, 12, 1]);
+        assert.deepEqual(parseRuleSet([2026, 11]), [2026, 11]);
         assert.throws(() => parseRuleSet("latest"));
         assert.throws(() => parseRuleSet("2026"));
+        assert.throws(() => parseRuleSet([2026]));
         // Every rule is "since 2026.12.1" (the first release): a pin before it demotes every catalogued rule, a pin on it none.
         const pinTiers = (pin) => applyGateProfile(pf, "strict", { ruleSet: parseRuleSet(pin) }).map((f) => f.tier);
         assert.deepEqual(pinTiers("2026.11"), ["finish", "finish", "finish", "finish", "floor", "floor"], "a pin before the first release demotes every catalogued rule; axe and unknown ids are untouched");
@@ -21130,6 +21960,305 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].defaultLevel, "error", `Level mismatch for ${id}`);
       }
       assert.equal(Object.keys(RULE_CATALOG).length, 141, "Expected 141 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7)");
+    }
+
+    // Audit round 1 regressions: applyIgnores honours profile/config rules, applyGateProfile accepts string ruleSet,
+    // escMdInline/escMdCell/escMdProseCell escape control chars & Markdown injection, formatDenseOutput deduplicates & reads waivers.findings.
+    {
+      const demo = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error", message: "all" }],
+        "/* dsaf-ignore dsaf/no-transition-all -- intentional hover wipe */\n.a { transition: all 1s; }\n",
+        "a.css",
+        { profile: "wcag22-aa" }
+      );
+      assert.equal(demo.waived.length, 1, "demoted Floor rule can be waived inline under wcag22-aa");
+      assert.equal(demo.active.length, 0);
+
+      const raised = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "hex" }],
+        "/* dsaf-ignore dsaf/hardcoded-color -- should reject raised error */\n.a { color: #ff00aa; }\n",
+        "a.css",
+        { config: { rules: { "dsaf/hardcoded-color": "error" } } }
+      );
+      assert.ok(raised.active.some((x) => x.ruleId === "dsaf/floor-waiver-rejected"), "config-raised error rule rejects inline waiver");
+
+      const gs = applyGateProfile([{ ruleId: "dsaf/a11y-image-alt", tier: "floor" }], "strict", { ruleSet: "2026.12" });
+      assert.equal(gs[0].tier, "floor");
+
+      assert.equal(escMdInline("a\x1b[31m\x9b"), "a\\x1b[31m\\x9b");
+      assert.equal(escMdProseCell("<img src=x>@team`x`[a](b)"), "&lt;img src=x&gt;&#64;team&#96;x&#96;&#91;a&#93;(b)");
+
+      const staleScan = applyIgnores([], "/* dsaf-ignore dsaf/hardcoded-color -- stale */\n.a { color: red; }\n", "a.css", { reportUnusedIgnores: true });
+      const denseNoDup = formatDenseOutput(staleScan);
+      assert.equal(denseNoDup.split("\n").filter((l) => l.includes("dsaf/unused-ignore")).length, 1, "unused-ignore not duplicated in dense output");
+
+      const pipeDense = formatDenseOutput({
+        ciFindings: [],
+        waivers: { findings: [{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 3, reason: "frozen" }] },
+      });
+      assert.match(pipeDense, /^W\|dsaf\/hardcoded-color\|a\.css:3\|frozen$/m);
+
+      // Round 2 security regressions: monorepo subdir git-root confinement, POSIX backslash symlink dirs, O_NOFOLLOW helper
+      const secDir = join(scratch, "sec-r2");
+      const outEscape = join(scratch, "sec-escape");
+      mkdirSync(join(secDir, ".git"), { recursive: true });
+      mkdirSync(join(secDir, "apps", "web"), { recursive: true });
+      mkdirSync(outEscape, { recursive: true });
+      symlinkSync(outEscape, join(secDir, "evil-rel"));
+      assert.throws(
+        () => assertWritableOutputFile(join(secDir, "apps", "web", "..", "..", "evil-rel", "leak.sarif"), "--sarif", { rootDir: join(secDir, "apps", "web") }),
+        /escapes repository root/,
+        "subdirectory audit must enforce enclosing git root against ../symlink escape"
+      );
+      if (process.platform !== "win32") {
+        symlinkSync(outEscape, join(secDir, "out\\dir"));
+        assert.throws(
+          () => assertWritableOutputFile(join(secDir, "out\\dir", "leak.sarif"), "--sarif", { rootDir: secDir }),
+          /escapes repository root/,
+          "POSIX literal backslash in symlink dirname must not bypass containment"
+        );
+      }
+      const regTarget = join(secDir, "apps", "web", "ok.txt");
+      writeValidatedOutputFile(regTarget, "hello\n", { rootDir: join(secDir, "apps", "web") });
+      assert.equal(readFileSync(regTarget, "utf8"), "hello\n");
+      const symTarget = join(secDir, "apps", "web", "sym.txt");
+      symlinkSync(regTarget, symTarget);
+      assert.throws(() => writeValidatedOutputFile(symTarget, "nope", { rootDir: join(secDir, "apps", "web") }), /Refusing symlinked/);
+
+      // Round 5 dense format checks: catalog-only schemas keep floor=0 and expose CATALOG_RULES; export/diff/inspect preserve payloads
+      const manDense = formatDenseOutput({
+        schema: "dsaf-ds-manifest/1",
+        topology: { mode: "S", surfaceMode: "operate" },
+        activeRulesSummary: { byTier: { floor: 72, reflex: 51, finish: 18 } },
+      });
+      assert.match(manDense, /\|floor=0\|reflex=0\|finish=0/);
+      assert.match(manDense, /^CATALOG_RULES\|floor=72\|reflex=51\|finish=18$/m);
+      const expDense = formatDenseOutput({ schema: "dsaf-design-md-export/1", exportFormat: "css", content: ":root {\n  --primary: #1d4ed8;\n}" });
+      assert.match(expDense, /^DESIGN_MD_EXPORT\|format=css\|bytes=/m);
+      assert.match(expDense, /^EXPORT\|--primary: #1d4ed8;$/m);
+      const diffDense = formatDenseOutput({
+        schema: "dsaf-design-md-diff/1",
+        baseFile: "a.md",
+        headFile: "b.md",
+        tokens: { addedCount: 1, removedCount: 0, modifiedCount: 0, added: [{ token: "colors.brand", value: "#1d4ed8" }], removed: [], modified: [] },
+        findingsDelta: { floorDelta: 0, contrastFailureDelta: 0 },
+        regression: false,
+      });
+      assert.match(diffDense, /^DESIGN_MD_DIFF\|base=a\.md\|head=b\.md\|added=1/m);
+      assert.match(diffDense, /^TOK_ADD\|colors\.brand\|#1d4ed8$/m);
+      const inspDense = formatDenseOutput({
+        schema: "dsaf-inspect/1",
+        selector: "button",
+        found: true,
+        url: "http://127.0.0.1/",
+        element: { tag: "button", role: "button", accessibleName: "Save", focusable: true, bbox: { width: 80, height: 36 }, typography: { fontFamily: "Inter", fontSizePx: 14 }, colors: { wcagContrast: 7.1, apcaLc: 82, color: "#fff", backgroundColor: "#1d4ed8" }, cssCustomProperties: { "--bg": "#1d4ed8" } },
+        hints: ["OK"],
+      });
+      assert.match(inspDense, /^INSPECT\|selector=button\|found=true/m);
+      assert.match(inspDense, /^EL\|tag=button\|role=button\|name=Save/m);
+      assert.match(inspDense, /^STYLE\|font=Inter\|size=14\|wcag=7\.1/m);
+      assert.match(inspDense, /^CSS_VARS\|--bg=#1d4ed8$/m);
+      const tokDense = formatDenseOutput({
+        schema: "dsaf-tokens/2",
+        target: "repo",
+        filesScanned: { uiAndStyle: 2 },
+        dtcgTokenCount: 4,
+        drift: {
+          tokenCompliancePct: 75,
+          colorTokenRefs: 3,
+          hardcodedColorHits: 1,
+          importantOverrides: 0,
+          offGridSpacingHits: 0,
+          orphanCssVariableCount: 0,
+          scaleClassification: { exact: 2, near: 1, novel: 3, unresolved: 0 },
+        },
+        ciGate: { floor: 0, reflex: 1, finish: 0, waived: 0 },
+        passed: true,
+      });
+      assert.match(tokDense, /^SCALE\|exact=2\|near=1\|novel=3\|unresolved=0$/m, "numeric scaleClassification must not emit zeros");
+
+      // R9-ENG-M3: applyIgnores skips rules set to "off" without inflating waived or emitting waiver-reason-weak / floor-waiver-rejected
+      const offRes = applyIgnores(
+        [
+          { file: "off.css", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "hex" },
+          { file: "off.css", line: 3, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error", message: "all" },
+        ],
+        "/* dsaf-ignore dsaf/hardcoded-color -- x */\n.a { color: #ff00aa; }\n/* dsaf-ignore dsaf/no-transition-all -- y */ .b { transition: all 1s; }\n",
+        "off.css",
+        { config: { rules: { "dsaf/hardcoded-color": "off", "dsaf/no-transition-all": "off" } } }
+      );
+      assert.equal(offRes.active.length, 0);
+      assert.equal(offRes.waived.length, 0);
+
+      // R9-ENG-M6: applyCentralWaivers honors opts.readText for in-memory pre-edit content
+      const memDir = join(scratch, "r9-central-readtext");
+      mkdirSync(join(memDir, ".dsaf"), { recursive: true });
+      const memCss = join(memDir, "mem.css");
+      writeFileSync(memCss, ".a { color: #112233; }\n");
+      const proposedLine = ".a { color: #abcdef; }";
+      writeFileSync(
+        join(memDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              file: "mem.css",
+              snippetHash: `sha256:${waiverSnippetHash(proposedLine)}`,
+              owner: "team-ui",
+              reason: "In-memory proposed edit pre-edit waiver test",
+            },
+          ],
+        })
+      );
+      const memWaived = applyCentralWaivers(
+        [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "mem.css", line: 1, message: "hex" }],
+        loadWaivers(memDir),
+        { absPath: () => memCss, readText: (abs) => (abs === memCss ? `${proposedLine}\n` : undefined) }
+      );
+      assert.equal(memWaived.waived.length, 1, "R9-ENG-M6: opts.readText must drive snippetHash matching");
+
+      // R10-ENG-H5 & R10-ENG-H6: "off" rule suppresses unused-ignore & formatSarif preserves rootPrefix on ..bad.css
+      const offUnusedRes = applyIgnores(
+        [],
+        "/* dsaf-ignore dsaf/hardcoded-color -- disabled via config */\n.a { color: #ff00aa; }\n",
+        "off.css",
+        { reportUnusedIgnores: true, config: { rules: { "dsaf/hardcoded-color": "off" } } }
+      );
+      assert.equal(offUnusedRes.unusedIgnores.length, 0, "R10-ENG-H5: reportUnusedIgnores must skip rules turned off in config");
+      const sarifGitRoot = join(scratch, "r10-sarif-git");
+      const sarifSub = join(sarifGitRoot, "packages/web");
+      mkdirSync(join(sarifGitRoot, ".git"), { recursive: true });
+      mkdirSync(sarifSub, { recursive: true });
+      const ddSarif = formatSarif([{ file: "..bad.css", ruleId: "dsaf/hardcoded-color", line: 1 }], { repoRoot: sarifSub });
+      assert.equal(
+        ddSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+        "packages/web/..bad.css",
+        "R10-ENG-H6: formatSarif must prepend rootPrefix for ..bad.css inside subdir repoRoot"
+      );
+
+      // R12-ENG-H1: parent/ancestor .dsaf/waivers.json stays inside %SRCROOT% without ../ escape
+      mkdirSync(join(sarifGitRoot, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(sarifGitRoot, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["packages/web/**"], owner: "ui", reason: "Root waiver tested from sub package" }] })
+      );
+      const subWaivers = loadWaivers(sarifSub);
+      const subApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], subWaivers, {
+        reportRoot: sarifSub,
+        absPath: (f) => resolve(sarifSub, f.file),
+      });
+      const waiverFinding = subApplied.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected");
+      const subSarif = formatSarif(subApplied.active, { repoRoot: sarifSub });
+      const subWaiverResult = subSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected");
+      assert.deepEqual(
+        subWaiverResult?.locations?.[0]?.physicalLocation?.artifactLocation,
+        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+        "R12-ENG-H1: subdir formatSarif must map ancestor .dsaf/waivers.json relative to git root without ../"
+      );
+      assert.match(formatGithubAnnotations([waiverFinding], { repoRoot: sarifSub }), /^::error file=\.dsaf\/waivers\.json,/);
+
+      // R14-ENG-M5: symlinked dir whose depth differs from realpath still resolves ancestor .dsaf/waivers.json inside %SRCROOT%
+      const symWaivers = {
+        dir: sarifGitRoot,
+        entries: [{ rule: "dsaf/hardcoded-color", files: ["packages/**", "ui/**"], owner: "ui", reason: "Symlink dir depth waiver test" }],
+      };
+      const shallowRealDir = join(sarifGitRoot, "packages/real-ui");
+      mkdirSync(shallowRealDir, { recursive: true });
+      const shallowLink = join(sarifGitRoot, "alias-ui");
+      symlinkSync(shallowRealDir, shallowLink);
+      const shallowApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+        reportRoot: shallowLink,
+        absPath: (f) => resolve(shallowLink, f.file),
+      });
+      const shallowSarif = formatSarif(shallowApplied.active, { repoRoot: shallowLink });
+      assert.deepEqual(
+        shallowSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+        "R14-ENG-M5: shallow symlink to deeper real dir must map central waiver into %SRCROOT%"
+      );
+      assert.match(formatGithubAnnotations(shallowApplied.active, { repoRoot: shallowLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+
+      const deepRealUi = join(sarifGitRoot, "ui");
+      mkdirSync(deepRealUi, { recursive: true });
+      mkdirSync(join(sarifGitRoot, "deep/alias"), { recursive: true });
+      const deepLink = join(sarifGitRoot, "deep/alias/ui");
+      symlinkSync(deepRealUi, deepLink);
+      const deepApplied = applyCentralWaivers([{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "floor", message: "hex" }], symWaivers, {
+        reportRoot: deepLink,
+        absPath: (f) => resolve(deepLink, f.file),
+      });
+      const deepSarif = formatSarif(deepApplied.active, { repoRoot: deepLink });
+      assert.deepEqual(
+        deepSarif.runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation,
+        { uri: ".dsaf/waivers.json", uriBaseId: "%SRCROOT%" },
+        "R14-ENG-M5: deep symlink to shallower real dir must map central waiver into %SRCROOT%"
+      );
+      assert.match(formatGithubAnnotations(deepApplied.active, { repoRoot: deepLink }), /^::error file=\.dsaf\/waivers\.json,/m);
+
+      // R15-ENG-L2: waivers: null and broken .dsaf/waivers.json symlink reject instead of falling back
+      assert.throws(() => parseWaivers({ waivers: null }), /must be \{ "waivers":/);
+      const brokenWSub = join(sarifSub, "broken-waiver-pkg");
+      mkdirSync(join(brokenWSub, ".dsaf"), { recursive: true });
+      symlinkSync(join(scratch, "nonexistent-waivers.json"), join(brokenWSub, ".dsaf", "waivers.json"));
+      assert.throws(
+        () => loadWaivers(brokenWSub),
+        (err) => Boolean(err && String(err.waiverFile || "").includes(".dsaf")),
+        "R15-ENG-L2: broken .dsaf/waivers.json symlink must throw rather than fall back to ancestor waiver"
+      );
+
+      // R15-ENG-M2: applyIgnores honors dsaf/unused-ignore: "off" while keeping dsaf/waiver-malformed
+      const offUnusedBoth = applyIgnores(
+        [],
+        "/* dsaf-ignore dsaf/hardcoded-color -- stale */\n/* dsaf-ignore dsaf/does-not-exist -- bogus rule */\n.a { color: red; }\n",
+        "a.css",
+        { reportUnusedIgnores: true, config: { rules: { "dsaf/unused-ignore": "off" } } }
+      );
+      assert.equal(offUnusedBoth.unusedIgnores.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M2: applyIgnores must suppress unusedIgnores for dsaf/unused-ignore when off");
+      assert.equal(offUnusedBoth.active.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M2: applyIgnores must not emit dsaf/unused-ignore into active");
+      assert.equal(offUnusedBoth.counts.finish, 0, "R15-ENG-M2: counts.finish must be 0 when dsaf/unused-ignore is off");
+      assert.equal(offUnusedBoth.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R15-ENG-M2: dsaf/waiver-malformed must still be reported");
+
+      // R15-ENG-M3: single-file and scoped absolute target collapse in formatDenseOutput without machine path leak
+      const secretDir = join(scratch, "r15-secret-machine");
+      const denseSingle = formatDenseOutput({ schema: "dsaf-adoption/1", target: join(secretDir, "a.css"), active: [] }, { repoRoot: secretDir });
+      assert.match(denseSingle, /\|target=a\.css/);
+      assert.equal(denseSingle.includes(secretDir), false, "R15-ENG-M3: single-file dense output must not leak repoRoot path");
+      const denseScoped = formatDenseOutput({ schema: "dsaf-adoption/1", target: secretDir, active: [] }, { repoRoot: join(secretDir, "packages/web") });
+      assert.match(denseScoped, /\|target=r15-secret-machine/);
+      assert.equal(denseScoped.includes(secretDir), false, "R15-ENG-M3: scoped parent target must not leak machine path");
+
+      // R15-ENG-M1: formatSarif / formatGithubAnnotations keep URI schemes & non-win32 Windows paths foreign while mapping repo files
+      const sarifForeign = formatSarif(
+        [
+          { file: "https://example.com/app.css", ruleId: "dsaf/hardcoded-color", line: 1 },
+          ...(process.platform !== "win32" ? [{ file: "C:\\foreign\\a.css", ruleId: "dsaf/hardcoded-color", line: 2 }] : []),
+          { file: join(sarifSub, "ok.css"), ruleId: "dsaf/hardcoded-color", line: 3 },
+        ],
+        { repoRoot: sarifSub }
+      );
+      assert.equal(sarifForeign.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "https://example.com/app.css");
+      if (process.platform !== "win32") {
+        assert.equal(sarifForeign.runs[0].results[1].locations[0].physicalLocation.artifactLocation.uri, "file:" + "///C:/foreign/a.css");
+        assert.equal(sarifForeign.runs[0].results[2].locations[0].physicalLocation.artifactLocation.uri, "packages/web/ok.css");
+      }
+
+      // R15-SEC-H1: 2,000-attr open tag (closed & unclosed) and 16,000-attr scanMarkupContexts stay strictly O(N)
+      const attr2k = 'a="1" '.repeat(2000);
+      for (const [ext, srcTxt] of [
+        ["Test.vue", `<template><div ${attr2k}/></template>`],
+        ["Test.html", `<div ${attr2k}/>`],
+        ["Test.tsx", `export function C() { return <div ${attr2k}/>; }`],
+        ["Unclosed.vue", `<template><div ${attr2k}`],
+      ]) {
+        const t0 = performance.now();
+        stripCommentsPreservingLines(srcTxt, { filePath: ext });
+        assert.ok(performance.now() - t0 < 250, `R15-SEC-H1: 2k-attr ${ext} stripCommentsPreservingLines must finish in <250ms`);
+      }
+      const attr16k = `<div ${'a="1" '.repeat(16000)}/>`;
+      const tCtx0 = performance.now();
+      const ctx16k = scanMarkupContexts(attr16k, { filePath: "Test.html" });
+      assert.ok(performance.now() - tCtx0 < 300, "R15-SEC-H1: 16k-attr scanMarkupContexts must finish in <300ms");
+      assert.equal(ctx16k.openTags.length, 1);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

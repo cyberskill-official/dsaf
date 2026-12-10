@@ -7,14 +7,15 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { auditDesignMd, generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
+import { escCtl, escCtlKeepNewlines } from "./term-safe.mjs";
 
 export const GENERATOR_VERSION = "2026.12.4";
 
@@ -10406,7 +10407,7 @@ function buildAgentsRules(stack, mode) {
 - Define design tokens solely inside \`:root\`, \`[data-theme]\`, or \`@theme\` (or W3C DTCG \`.tokens.json\`).
 - Never introduce hardcoded hex/rgb colors or off-grid spacing (use 4px/8px grid tokens) in feature CSS, \`<style>\`, or inline \`style\` props.
 - Declarative SVG presentation \`fill\`/\`stroke\` brand marks and data-visualization swatch constants are reported separately (\`info: svgColors, swatchColors\`) while CSS/inline-style hex literals and Tailwind arbitrary brackets are blocked.${twNote}
-- **Three-tier gates (\`Floor\` / \`Reflex\` / \`Finish\`):** Floor rules (\`transition: all\`, layout transitions, \`100vw\`, naked \`outline: none\`, unmuted \`<video autoplay>\`, hidden \`.reveal\` at rest, invalid DTCG) are **unwaivable**. Waive Reflex rules only with \`/* dsaf-ignore <rule-id> -- <concrete reason >= 12 chars> */\` and verify with \`dsaf doctor\`.
+- **Three-tier gates (\`Floor\` / \`Reflex\` / \`Finish\`):** Floor rules (\`transition: all\`, layout transitions, \`100vw\`, naked \`outline: none\`, unmuted \`<video autoplay>\`, hidden \`.reveal\` at rest, invalid DTCG) can never be waived via inline comments; non-\`meta\` Floor findings require \`"allowFloorWaivers": true\` in \`dsaf.config.json\` plus a central \`.dsaf/waivers.json\` entry with \`owner\`, \`approvedBy\`, non-expired \`expires\`, concrete \`reason >= 12\` chars, and \`files\` or \`file\` + \`snippetHash\`. Waive Reflex rules with \`/* dsaf-ignore <rule-id> -- <concrete reason >= 12 chars> */\` (or centrally with \`owner\` + \`reason >= 12\` chars) and verify with \`dsaf doctor\`.
 - Never add \`!important\` overrides in component CSS (keep spec-level \`[hidden]\` and \`prefers-reduced-motion\` overrides budgeted via \`DSAF_MAX_IMPORTANT\`).
 - Maintain >= 44x44px hit targets on mobile controls, WCAG 2.2 AA (>= 4.5:1 text, >= 3:1 UI borders/icons), and APCA-W3 Lc >= 60 for body copy.
 - Enable edit-time agent enforcement via \`npx @cyberskill/dsaf@${GENERATOR_VERSION} hook install\` and verify before merging with \`node .dsaf-guardrails/check-design-discipline.mjs\` + \`dsaf audit\`.
@@ -10428,9 +10429,18 @@ function sanitizePluginSlug(rawName) {
 
 function sanitizeInlineText(raw) {
   return String(raw || "")
-    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+function safeCodeToken(raw) {
+  return sanitizeInlineText(raw).replace(/`/g, "");
+}
+
+function guardRootsFor(absTarget) {
+  const gitRoot = findGitRoot(absTarget);
+  return gitRoot ? [absTarget, gitRoot] : [absTarget];
 }
 
 function parseHexToRgbForContrast(rawHex) {
@@ -10559,7 +10569,7 @@ function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = 
 
   const pushVar = (bucket, cssName, val) => {
     const safeVal = sanitizeInlineText(val);
-    if (!safeVal || /[{}/*<>]/.test(safeVal)) return;
+    if (!safeVal || /[;{}/*<>\\]/.test(safeVal)) return;
     if (bucket === lightEntries) {
       if (seenNames.has(cssName)) return;
       seenNames.add(cssName);
@@ -10613,14 +10623,21 @@ function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = 
 
   const repoExtraEntries = [];
   for (const item of extractedCssVars) {
+    if (typeof item?.name !== "string" || !/^--[a-zA-Z0-9_-]+$/.test(item.name)) continue;
+    const safeExtraVal = sanitizeInlineText(item.value);
+    if (!safeExtraVal || escCtl(safeExtraVal) !== safeExtraVal || /[;{}<>\\]|\*\/|\/\*/.test(safeExtraVal)) continue;
     if (!seenNames.has(item.name)) {
       seenNames.add(item.name);
-      repoExtraEntries.push(`  ${item.name}: ${sanitizeInlineText(item.value)};`);
+      repoExtraEntries.push(`  ${item.name}: ${safeExtraVal};`);
     }
   }
 
+  let safeCommentDisplay = sanitizeInlineText(displayName);
+  while (/\/\*|\*\//.test(safeCommentDisplay)) {
+    safeCommentDisplay = safeCommentDisplay.replace(/\/\*|\*\//g, "");
+  }
   const sections = [
-    `/* Generated by DSAF v${GENERATOR_VERSION} — Semantic Design Tokens for ${sanitizeInlineText(displayName)} */`,
+    `/* Generated by DSAF v${GENERATOR_VERSION} — Semantic Design Tokens for ${safeCommentDisplay} */`,
     `:root {`,
     ...lightEntries,
     ...(repoExtraEntries.length > 0 ? ["", "  /* Repository Extracted Tokens */", ...repoExtraEntries] : []),
@@ -10647,16 +10664,21 @@ function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = 
 
 function buildPluginSkillMd({ skillName, displayName, stack, mode, surfaceMode, componentNames = [], cssPrefixes = [] }) {
   const safeDisplay = sanitizeInlineText(displayName);
-  const compLine = componentNames.length > 0
-    ? `- **Discovered Components:** ${componentNames.slice(0, 15).map((n) => `\`${n}\``).join(", ")}`
+  const compList = componentNames.slice(0, 15).map((n) => safeCodeToken(n)).filter(Boolean);
+  const prefixList = cssPrefixes.slice(0, 10).map((p) => safeCodeToken(p)).filter(Boolean);
+  const compLine = compList.length > 0
+    ? `- **Discovered Components:** ${compList.map((n) => `\`${n}\``).join(", ")}`
     : "- **Signature Primitives:** `button-primary`, `text-input`, `card`";
-  const prefixLine = cssPrefixes.length > 0
-    ? `- **Token Prefixes:** ${cssPrefixes.slice(0, 10).map((p) => `\`${p}\``).join(", ")}`
+  const prefixLine = prefixList.length > 0
+    ? `- **Token Prefixes:** ${prefixList.map((p) => `\`${p}\``).join(", ")}`
     : "- **Token Prefixes:** `--color-`, `--space-`, `--radius-`";
 
+  const skillDescription = JSON.stringify(
+    `${safeDisplay} design system contract (DSAF v${GENERATOR_VERSION}): semantic CSS tokens, contrast-verified DESIGN.md invariants, interactive states, accessibility rules, and zero-dep discipline check.`
+  );
   return `---
 name: ${skillName}
-description: "${safeDisplay} design system contract (DSAF v${GENERATOR_VERSION}): semantic CSS tokens, contrast-verified DESIGN.md invariants, interactive states, accessibility rules, and zero-dep discipline check."
+description: ${skillDescription}
 ---
 
 # ${safeDisplay} — Design System Agent Skill
@@ -10674,7 +10696,7 @@ Standalone design system guide compiled by DSAF v${GENERATOR_VERSION} (Mode \`${
 ${compLine}
 ${prefixLine}
 - **Zero Hardcoded Drift:** Bind UI surfaces, ink, borders, spacing, and radii to semantic CSS variables in \`references/tokens.css\` (\`var(--color-*)\`, \`var(--space-*)\`, \`var(--radius-*)\`); never introduce ad-hoc hex/rgb literals or arbitrary Tailwind brackets in feature code.
-- **Unwaivable Floor Guards:** Ban \`transition: all\`, layout-geometry transitions (\`width\`, \`height\`, \`top\`, \`left\`), \`100vw\` overflow, naked \`outline: none\`, unmuted \`<video autoplay>\`, hidden \`.reveal\` (\`opacity: 0\`) at rest, and hover effects on disabled controls.
+- **Floor Guards (No Inline Waivers):** Ban \`transition: all\`, layout-geometry transitions (\`width\`, \`height\`, \`top\`, \`left\`), \`100vw\` overflow, naked \`outline: none\`, unmuted \`<video autoplay>\`, hidden \`.reveal\` (\`opacity: 0\`) at rest, and hover effects on disabled controls.
 - **Verify Before Finishing:** Run \`node scripts/check-design-discipline.mjs .\` from the plugin root (or pass your target repository path) to confirm \`DSAF_DISCIPLINE_GATE_PASSED\`.
 `;
 }
@@ -10739,7 +10761,8 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
   const skillName = `${slug}-design`;
 
   const rawOutDir = outDir || join(absTarget, ".dsaf-plugin");
-  const absOut = assertWritableOutputDir(rawOutDir, "--out");
+  const roots = guardRootsFor(absTarget);
+  const absOut = assertWritableOutputDir(rawOutDir, "--out", { rootDirs: roots });
 
   // Prepare contrast-verified DESIGN.md options
   const safeTargetLight = selectContrastSafePalette(targetDesignMd?.colors, false);
@@ -10795,19 +10818,19 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
     { name: "scripts/check-design-discipline.mjs", content: buildDisciplineChecker(effStack) },
   ];
 
-  // Ensure intermediate dirs and output files stay strictly within absOut and are never symlinks
+  // Ensure intermediate dirs and output files stay strictly within absOut (and target root if inside it) and are never symlinks
   for (const subDir of ["skills", `skills/${skillName}`, `skills/${skillName}/references`, "scripts"]) {
-    assertWritableOutputDir(join(absOut, subDir), subDir, { rootDir: absOut });
+    assertWritableOutputDir(join(absOut, subDir), subDir, { rootDirs: [absOut, ...roots] });
   }
   for (const f of files) {
-    assertWritableOutputFile(join(absOut, f.name), f.name, { rootDir: absOut });
+    assertWritableOutputFile(join(absOut, f.name), f.name, { rootDirs: [absOut, ...roots] });
   }
   mkdirSync(join(absOut, `skills/${skillName}/references`), { recursive: true });
   mkdirSync(join(absOut, "scripts"), { recursive: true });
   for (const f of files) {
     const dest = join(absOut, f.name);
     assertPathWithinRoot(absOut, dest, f.name, { allowEqual: false });
-    writeFileSync(dest, f.content, "utf8");
+    writeValidatedOutputFile(dest, f.content, { label: f.name, rootDirs: [absOut, ...roots] });
   }
   return files.map((f) => join(absOut, f.name));
 }
@@ -10815,26 +10838,30 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
 export function compileLlmsTxt(opts = {}) {
   const targetDir = resolve(opts.targetDir || ".");
   const manifest = buildDsManifest(targetDir);
-  const name = manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System";
+  const name = safeCodeToken(manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System") || "Design System";
+  const frameworksList = (manifest.topology?.frameworks || []).map((f) => sanitizeInlineText(f)).filter(Boolean);
+  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 10).map((f) => sanitizeInlineText(f)).filter(Boolean);
+  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 10).map((p) => sanitizeInlineText(p)).filter(Boolean);
+  const compNamesList = (manifest.components?.names || []).slice(0, 30).map((c) => sanitizeInlineText(c)).filter(Boolean);
   const lines = [
     `# ${name}`,
     "",
     `> Generated by DSAF v${GENERATOR_VERSION} — Agent Index for Design Tokens, Components & Guardrails`,
     "",
     "## Architecture & Topology",
-    `- Mode: ${manifest.topology?.mode || "C"} (${manifest.topology?.label || "Design System"})`,
-    `- Surface Mode: ${manifest.topology?.surfaceMode || "persuade"}`,
-    `- Frameworks: ${manifest.topology?.frameworks?.join(", ") || "none detected"}`,
+    `- Mode: ${manifest.topology?.mode || "C"} (${sanitizeInlineText(manifest.topology?.label || "Design System")})`,
+    `- Surface Mode: ${sanitizeInlineText(manifest.topology?.surfaceMode || "persuade")}`,
+    `- Frameworks: ${frameworksList.join(", ") || "none detected"}`,
     "",
     "## Tokens & DESIGN.md",
-    `- Token files (${manifest.tokens?.count || 0}): ${manifest.tokens?.files?.slice(0, 10).join(", ") || "none"}`,
-    `- CSS custom property prefixes: ${manifest.tokens?.cssPrefixes?.slice(0, 10).join(", ") || "none"}`,
+    `- Token files (${manifest.tokens?.count || 0}): ${tokenFilesList.join(", ") || "none"}`,
+    `- CSS custom property prefixes: ${prefixList.join(", ") || "none"}`,
     manifest.designMd?.present
-      ? `- DESIGN.md: ${manifest.designMd.file} (${manifest.designMd.colors?.count || 0} color tokens, darkParity=${Boolean(manifest.designMd.colors?.hasDarkParity)})`
+      ? `- DESIGN.md: ${sanitizeInlineText(manifest.designMd.file)} (${manifest.designMd.colors?.count || 0} color tokens, darkParity=${Boolean(manifest.designMd.colors?.hasDarkParity)})`
       : "- DESIGN.md: not yet generated (run `dsaf guardrails --design-md`)",
     "",
     "## Components",
-    `- Discovered components (${manifest.components?.count || 0}): ${manifest.components?.names?.slice(0, 30).join(", ") || "none"}`,
+    `- Discovered components (${manifest.components?.count || 0}): ${compNamesList.join(", ") || "none"}`,
     "",
     "## Verification & Live-Inspect Commands",
     "- `dsaf rules --for <changed-files> --format dense` — route applicable Floor/Reflex/Finish rules before editing",
@@ -10845,10 +10872,10 @@ export function compileLlmsTxt(opts = {}) {
   const content = lines.join("\n");
   if (opts.outFile || opts.write) {
     const outPath = opts.outFile ? resolve(opts.outFile) : join(targetDir, "llms.txt");
-    const check = opts.outFile ? assertWritableOutputFile(outPath, "--out") : assertWritableOutputFile(outPath, "llms.txt", { rootDir: targetDir });
-    mkdirSync(dirname(check), { recursive: true });
-    writeFileSync(check, content, "utf8");
-    return { path: check, content };
+    const roots = guardRootsFor(targetDir);
+    const writeOpts = opts.outFile ? { label: "--out", rootDirs: roots } : { label: "llms.txt", rootDir: targetDir, rootDirs: roots };
+    const written = writeValidatedOutputFile(outPath, content, writeOpts);
+    return { path: written, content };
   }
   return { path: null, content };
 }
@@ -10856,14 +10883,20 @@ export function compileLlmsTxt(opts = {}) {
 export function compileLlmsFullTxt(opts = {}) {
   const targetDir = resolve(opts.targetDir || ".");
   const manifest = buildDsManifest(targetDir);
-  const name = manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System";
-  const allComponents = manifest.components?.names || [];
+  const name = safeCodeToken(manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System") || "Design System";
+  const allComponents = (manifest.components?.names || []).map((c) => sanitizeInlineText(c)).filter(Boolean);
   let inlineDesignMd = "";
   if (manifest.designMd?.present && manifest.designMd.file) {
     try {
       const dmAbs = resolve(targetDir, manifest.designMd.file);
-      if (existsSync(dmAbs) && statSync(dmAbs).isFile()) {
-        inlineDesignMd = readFileSync(dmAbs, "utf8").slice(0, 24_000).trim();
+      const dmLst = lstatSync(dmAbs);
+      if (!dmLst.isSymbolicLink() && dmLst.isFile()) {
+        const realRoot = (realpathSync.native || realpathSync)(targetDir);
+        const realDm = (realpathSync.native || realpathSync)(dmAbs);
+        const relDm = relative(realRoot, realDm);
+        if (relDm && relDm !== ".." && !relDm.startsWith(`..${sep}`) && !isAbsolute(relDm)) {
+          inlineDesignMd = escCtlKeepNewlines(readFileSync(realDm, "utf8").slice(0, 24_000).trim());
+        }
       }
     } catch {}
   }
@@ -10874,24 +10907,29 @@ export function compileLlmsFullTxt(opts = {}) {
     if (byTier[t]) byTier[t].push(r);
   }
 
+  const frameworksList = (manifest.topology?.frameworks || []).map((f) => sanitizeInlineText(f)).filter(Boolean);
+  const dsPackagesList = (manifest.topology?.designSystemPackages || []).map((p) => sanitizeInlineText(p)).filter(Boolean);
+  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 30).map((f) => sanitizeInlineText(f)).filter(Boolean);
+  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 20).map((p) => sanitizeInlineText(p)).filter(Boolean);
+
   const lines = [
     `# ${name} — Full Design System & Agent Reference (llms-full.txt)`,
     "",
     `> Generated by DSAF v${GENERATOR_VERSION} — Complete Architecture, DESIGN.md, Component Inventory & Rule Catalog`,
     "",
     "## 1. Architecture & Topology",
-    `- Mode: ${manifest.topology?.mode || "C"} (${manifest.topology?.label || "Design System"})`,
-    `- Surface Mode: ${manifest.topology?.surfaceMode || "persuade"}`,
-    `- Maturity: ${manifest.topology?.estimatedMaturity || "unknown"}`,
-    `- Frameworks: ${manifest.topology?.frameworks?.join(", ") || "none detected"}`,
-    `- DS Packages: ${manifest.topology?.designSystemPackages?.join(", ") || "none detected"}`,
+    `- Mode: ${manifest.topology?.mode || "C"} (${sanitizeInlineText(manifest.topology?.label || "Design System")})`,
+    `- Surface Mode: ${sanitizeInlineText(manifest.topology?.surfaceMode || "persuade")}`,
+    `- Maturity: ${sanitizeInlineText(manifest.topology?.estimatedMaturity || "unknown")}`,
+    `- Frameworks: ${frameworksList.join(", ") || "none detected"}`,
+    `- DS Packages: ${dsPackagesList.join(", ") || "none detected"}`,
     "",
     "## 2. Tokens & Design Contract",
-    `- Token files (${manifest.tokens?.count || 0}): ${manifest.tokens?.files?.slice(0, 30).join(", ") || "none"}`,
-    `- CSS custom property prefixes: ${manifest.tokens?.cssPrefixes?.slice(0, 20).join(", ") || "none"}`,
+    `- Token files (${manifest.tokens?.count || 0}): ${tokenFilesList.join(", ") || "none"}`,
+    `- CSS custom property prefixes: ${prefixList.join(", ") || "none"}`,
     "",
     inlineDesignMd
-      ? `### Embedded DESIGN.md (${manifest.designMd.file})\n\n${inlineDesignMd}\n`
+      ? `### Embedded DESIGN.md (${sanitizeInlineText(manifest.designMd.file)})\n\n${inlineDesignMd}\n`
       : "- DESIGN.md: not yet generated (run `dsaf guardrails --design-md`)",
     "## 3. Components",
     `- Total discovered: ${manifest.components?.count || 0}`,
@@ -10912,17 +10950,17 @@ export function compileLlmsFullTxt(opts = {}) {
     "- `dsaf rules --for <changed-files> --format dense` — route applicable Floor/Reflex/Finish rules before editing",
     "- `dsaf hook check <file> --tier all --format dense` — pre/post-edit Floor/Reflex + Shadow `::part()` + motion-token check",
     "- `dsaf inspect <url> --selector <sel> --patch \"color: #0f172a\"` — live DOM contrast/box inspect & non-destructive patch preview",
-    "- `dsaf inspect <url> --cdp 9222 --interactive` — click-to-inspect + live CSS-patch HUD overlay",
-    "- `dsaf check <target> --reflow-400 --inline-screenshots` — full 3-tier audit with WCAG 1.4.10 reflow & standalone inline gallery",
+    "- `dsaf inspect --cdp 9222 [--target <match>] --interactive` — click-to-inspect + live CSS-patch HUD overlay on an open browser tab",
+    "- `dsaf check <target> --url <url> --reflow-400 --annotate-failures --html report.html --inline-screenshots` — full 3-tier audit with WCAG 1.4.10 reflow & standalone inline failure gallery",
     "",
   ];
   const content = lines.join("\n");
   if (opts.outFile || opts.write) {
     const outPath = opts.outFile ? resolve(opts.outFile) : join(targetDir, "llms-full.txt");
-    const check = opts.outFile ? assertWritableOutputFile(outPath, "--out") : assertWritableOutputFile(outPath, "llms-full.txt", { rootDir: targetDir });
-    mkdirSync(dirname(check), { recursive: true });
-    writeFileSync(check, content, "utf8");
-    return { path: check, content };
+    const roots = guardRootsFor(targetDir);
+    const writeOpts = opts.outFile ? { label: "--out", rootDirs: roots } : { label: "llms-full.txt", rootDir: targetDir, rootDirs: roots };
+    const written = writeValidatedOutputFile(outPath, content, writeOpts);
+    return { path: written, content };
   }
   return { path: null, content };
 }
@@ -10982,7 +11020,9 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
 
   const effStack = stack || "tailwind";
   const effMode = mode || "C";
-  const absOut = assertWritableOutputDir(outDir, "--out");
+  const absTarget = resolve(targetDir || ".");
+  const roots = guardRootsFor(absTarget);
+  const absOut = assertWritableOutputDir(outDir, "--out", { rootDirs: roots });
   const files = [
     { name: "check-design-discipline.mjs", content: buildDisciplineChecker(effStack) },
     { name: "dsaf-regression-gate.yml", content: buildWorkflowYml(effMode) },
@@ -10999,11 +11039,7 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
     });
   }
   for (const f of files) {
-    assertWritableOutputFile(join(absOut, f.name), f.name, { rootDir: absOut });
-  }
-  mkdirSync(absOut, { recursive: true });
-  for (const f of files) {
-    writeFileSync(join(absOut, f.name), f.content, "utf8");
+    writeValidatedOutputFile(join(absOut, f.name), f.content, { label: f.name, rootDirs: [absOut, ...roots] });
   }
   return files.map((f) => join(absOut, f.name));
 }
@@ -16547,6 +16583,8 @@ export const Logo = () => (
       assert.match(llmsFullContent, /Active Rule Catalog/);
       assert.match(llmsFullContent, /dsaf\/runtime-reflow-400-overflow/);
       assert.match(llmsFullContent, /dsaf\/shadow-part-drift/);
+      assert.match(llmsFullContent, /dsaf inspect --cdp 9222 \[--target <match>\] --interactive/);
+      assert.match(llmsFullContent, /dsaf check <target> --url <url> --reflow-400 --annotate-failures --html report\.html --inline-screenshots/);
     }
 
     // E3 symmetry / drift check: the emitted checker is a hand-maintained program inside the template literal above, not
@@ -16607,6 +16645,50 @@ export const Logo = () => (
           "generated checker and dsaf hook check disagree on the repository fixtures (update the copy in buildDisciplineChecker, or the ledger)"
         );
       }
+    }
+
+    // Round 3 security regressions: repo symlink --out escape and CSS comment/backslash injection in tokens.css
+    {
+      const secRepo = join(scratch, "sec-guard-repo");
+      const secOutOutside = join(scratch, "sec-guard-outside");
+      mkdirSync(secRepo, { recursive: true });
+      mkdirSync(secOutOutside, { recursive: true });
+      writeFileSync(
+        join(secRepo, "package.json"),
+        JSON.stringify({ name: "acme */ @import url('https://evil.example/x.css'); /*" })
+      );
+      const pluginCleanOut = join(scratch, "sec-plugin-out");
+      const pluginFiles = generateGuardrails({ targetDir: secRepo, outDir: pluginCleanOut, plugin: true });
+      const tokensCssFile = pluginFiles.find((p) => p.endsWith("tokens.css"));
+      assert.ok(tokensCssFile, "plugin must emit tokens.css");
+      const emittedTokensCss = readFileSync(tokensCssFile, "utf8");
+      const headerLine = emittedTokensCss.split("\n")[0];
+      assert.equal(headerLine.indexOf("*/"), headerLine.length - 2, "CSS comment breakout in package name must not close comment header early");
+      assert.equal(headerLine.slice(2, -2).includes("/*"), false);
+      let symCreated = true;
+      try {
+        symlinkSync(secOutOutside, join(secRepo, "sym"));
+      } catch {
+        symCreated = false;
+      }
+      if (symCreated) {
+        assert.throws(() => generateGuardrails({ targetDir: secRepo, outDir: join(secRepo, "sym/guardrails") }), /escapes|symlink/i);
+        assert.throws(() => generateGuardrails({ targetDir: secRepo, outDir: join(secRepo, "sym/plugin"), plugin: true }), /escapes|symlink/i);
+        assert.throws(() => generateGuardrails({ targetDir: secRepo, outFile: join(secRepo, "sym/llms.txt"), llmsTxt: true }), /escapes|symlink/i);
+        assert.equal(existsSync(join(secOutOutside, "llms.txt")), false);
+      }
+
+      // Round 4: multi-pass comment breakout strip (e.g. **// ... //**)
+      const multiPassRepo = join(scratch, "sec-multipass-repo");
+      mkdirSync(multiPassRepo, { recursive: true });
+      writeFileSync(
+        join(multiPassRepo, "package.json"),
+        JSON.stringify({ name: "acme **// @import url('https://evil.example/x.css'); //**" })
+      );
+      const mpFiles = generateGuardrails({ targetDir: multiPassRepo, outDir: join(scratch, "sec-multipass-out"), plugin: true });
+      const mpHeader = readFileSync(mpFiles.find((p) => p.endsWith("tokens.css")), "utf8").split("\n")[0];
+      assert.equal(mpHeader.indexOf("*/"), mpHeader.length - 2);
+      assert.equal(mpHeader.slice(2, -2).includes("/*"), false);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

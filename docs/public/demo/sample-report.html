@@ -211,6 +211,10 @@
       color: var(--muted);
       font-size: 14px;
       overflow-wrap: anywhere;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
     }
 
     .summary-strip {
@@ -280,7 +284,7 @@
       font-size: 14px;
       font-weight: 600;
       min-height: 44px;
-      padding: 9px 13px;
+      padding: 8px 12px;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -388,7 +392,7 @@
     .gallery-section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 10px; }
     .gallery-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .gallery-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; overflow-wrap: anywhere; }
-    .gallery-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .gallery-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
     .gallery-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); margin-top: 8px; display: block; }
 
     .report-foot {
@@ -404,6 +408,7 @@
     @media (max-width: 720px) {
       .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .metrics-grid { grid-template-columns: minmax(0, 1fr); }
+      .gallery-grid { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -426,7 +431,7 @@
     <section class="report-head">
       <div>
         <h1>billing-web-specimen</h1>
-        <p class="meta-line">Topology: <strong>Mode C</strong> (Mode C — Product Conformance &amp; Drift) · Surface: <strong>operate</strong> · DSAF v2026.12.4</p>
+        <p class="meta-line"><span class="meta-text">Topology: <strong>Mode C</strong> — Product-on-DS Conformance &amp; Drift · Surface: <strong>operate</strong> · DSAF v2026.12.4</span></p>
       </div>
       <span class="pill">2026-12-06</span>
     </section>

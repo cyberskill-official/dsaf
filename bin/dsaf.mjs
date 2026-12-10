@@ -11,8 +11,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CHECK_VALUE_FLAGS,
   CLI_COMMANDS,
+  emitErrorJsonAndExit,
   isDirectCliEntry,
   renderCliHelp,
+  wantsJsonError,
 } from "../skill/scripts/command-manifest.mjs";
 
 const BIN_DIR = dirname(fileURLToPath(import.meta.url));
@@ -121,16 +123,14 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
   if (process.argv.length < 3 || cmd === "help" || cmd === "-h" || cmd === "--help") {
     if (cmd && rest.length > 0) {
-      console.error(`Error: unexpected argument '${rest[0]}' for '${cmd}'. Run 'dsaf help' for usage.`);
-      process.exit(2);
+      emitErrorJsonAndExit(2, `unexpected argument '${rest[0]}' for '${cmd}'. Run 'dsaf help' for usage.`, rest);
     }
     console.log(renderCliHelp(getPkg().version));
     process.exit(0);
   }
   if (cmd === "version" || cmd === "-v" || cmd === "--version") {
     if (rest.length > 0 && !rest.every((a) => a === "--help" || a === "-h")) {
-      console.error(`Error: unexpected argument '${rest[0]}' for '${cmd}'. Run 'dsaf help' for usage.`);
-      process.exit(2);
+      emitErrorJsonAndExit(2, `unexpected argument '${rest[0]}' for '${cmd}'. Run 'dsaf help' for usage.`, rest);
     }
     console.log(`dsaf v${getPkg().version}`);
     process.exit(0);
@@ -141,31 +141,28 @@ async function main() {
   let passArgs = [...rest];
 
   if (!entry) {
+    const rawArgv = [cmd, ...rest];
     if (!cmd || cmd.trim().length === 0) {
-      console.error(`Unknown DSAF command: '${cmd}'\n`);
-      console.log(renderCliHelp(getPkg().version));
-      process.exit(2);
+      if (!wantsJsonError(rawArgv)) console.log(renderCliHelp(getPkg().version));
+      emitErrorJsonAndExit(2, `Unknown DSAF command: '${cmd}'`, rawArgv);
     }
     const candidate = resolve(cmd);
     if (!cmd.startsWith("-") && existsSync(candidate)) {
       if (!statSync(candidate).isDirectory()) {
-        console.error(`Target shorthand '${cmd}' is a file, not a directory. Pass a project directory (or use 'dsaf tokens ${cmd}' / 'dsaf runtime ${cmd}').`);
-        process.exit(2);
+        emitErrorJsonAndExit(2, `Target shorthand '${cmd}' is a file, not a directory. Pass a project directory (or use 'dsaf tokens ${cmd}' / 'dsaf runtime ${cmd}').`, rawArgv);
       }
       effectiveCmd = "check";
       entry = CLI_COMMANDS.check;
       passArgs = [cmd, ...rest];
     } else {
-      console.error(`Unknown DSAF command: '${cmd}'\n`);
-      console.log(renderCliHelp(getPkg().version));
-      process.exit(2);
+      if (!wantsJsonError(rawArgv)) console.log(renderCliHelp(getPkg().version));
+      emitErrorJsonAndExit(2, `Unknown DSAF command: '${cmd}'`, rawArgv);
     }
   }
 
   const scriptPath = join(REPO_ROOT, entry.script);
   if (!existsSync(scriptPath)) {
-    console.error(`Command '${effectiveCmd}' (${entry.script}) is only available in the full DSAF source repository (repository verification scripts are excluded from npm installs).`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, `Command '${effectiveCmd}' (${entry.script}) is only available in the full DSAF source repository (repository verification scripts are excluded from npm installs).`, passArgs);
   }
 
   if (entry === CLI_COMMANDS.check) {
@@ -177,9 +174,8 @@ async function main() {
   } else if (Array.isArray(entry.defaultArgs) && entry.defaultArgs.length > 0) {
     const asksHelpOrSelfTest = passArgs.some((a) => a === "-h" || a === "--help" || a === "--self-test");
     const hasExplicitMode = passArgs.some((a) => a === "--mode" || a.startsWith("--mode="));
-    const missingDefaultArgs = entry.defaultArgs.filter((d) => !passArgs.includes(d));
-    if (!asksHelpOrSelfTest && !hasExplicitMode && missingDefaultArgs.length > 0) {
-      passArgs.unshift(...missingDefaultArgs);
+    if (!asksHelpOrSelfTest && !hasExplicitMode) {
+      passArgs.unshift(...entry.defaultArgs);
     }
   }
 
@@ -194,19 +190,28 @@ async function main() {
   // Async spawn so SIGINT/SIGTERM/SIGHUP are forwarded to the worker instead of orphaning it.
   const res = await new Promise((done) => {
     const child = spawn(process.execPath, [scriptPath, ...passArgs], { stdio: "inherit" });
+    const sigs = ["SIGINT", "SIGTERM", "SIGHUP"];
     const forward = (sig) => child.kill(sig);
-    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, forward);
-    child.on("error", (error) => done({ error }));
-    child.on("close", (status, signal) => done({ status, signal }));
+    const cleanup = () => {
+      for (const sig of sigs) process.off(sig, forward);
+    };
+    for (const sig of sigs) process.on(sig, forward);
+    child.on("error", (error) => {
+      cleanup();
+      done({ error });
+    });
+    child.on("close", (status, signal) => {
+      cleanup();
+      done({ status, signal });
+    });
   });
   if (res.error) {
-    console.error("ERROR:", res.error.message);
-    process.exit(1);
+    emitErrorJsonAndExit(3, res.error.message, passArgs);
   }
   if (res.signal) {
     // Forwarded cancel keeps the shell convention; a worker that died on its own (OOM abort, kill) is "tool broke" = 3.
     const code = res.signal === "SIGINT" ? 130 : res.signal === "SIGTERM" ? 143 : 3;
-    if (code === 3 && passArgs.includes("--json")) {
+    if (code === 3 && wantsJsonError(passArgs)) {
       console.log(JSON.stringify({ schema: "dsaf-error/1", error: { code: "internal_error", message: `worker terminated by ${res.signal}`, exitCode: 3 } }, null, 2));
     }
     process.exit(code);
@@ -220,7 +225,6 @@ async function main() {
 
 if (isDirectCliEntry(import.meta.url)) {
   main().catch((err) => {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    emitErrorJsonAndExit(3, err instanceof Error ? err.message : String(err), process.argv.slice(2));
   });
 }

@@ -170,7 +170,7 @@ Both artifacts below are self-contained HTML files with zero external runtime fr
 
 ## Empirical browser benchmark
 
-DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reproducibly against seven established accessibility tools across 78 pages in Chromium under one scoring rule: 21 forensic defect pages (keyboard traps, 200% zoom clipping, WAI-ARIA keyboard contracts, forced-colors failures) plus 10 clean controls, alongside 47 official W3C Accessibility Conformance Testing (ACT) Rules cases (24 failing, 23 passing).
+DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reproducibly against seven established accessibility tools across 78 pages in Chromium (for the other tools and for `axe/*` findings in DSAF, strict scoring counts Web Content Accessibility Guidelines Level A/AA errors, while all DSAF `Floor` and `Reflex` findings count): 21 forensic defect pages (keyboard traps, 200% zoom clipping, WAI-ARIA keyboard contracts, forced-colors failures) plus 10 clean controls, alongside 47 official W3C Accessibility Conformance Testing (ACT) Rules cases (24 failing, 23 passing).
 
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
@@ -191,4 +191,6 @@ See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, stric
 |---|---|---|
 | **v2026.12.4** | **141 audit rules** (`72` Floor, `51` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Pre-release (`next`) |
 
-Read the full changelog in [Release Notes](https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md).
+On `main` / upcoming release (`Unreleased`), DSAF adds this VitePress documentation site and standalone Claude plugin bundle, replaces the third-party benchmark rows with the repeatable 78-page comparison harness above, moves `dsaf/runtime-contrast` labeled-control borders from `Reflex` to `Finish`, and hardens path containment, config/rule-set propagation, and Continuous Integration workflows.
+
+<p class="dsaf-link-row"><a href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Read the full changelog in Release Notes</a></p>

@@ -19,7 +19,17 @@ export const ACT_ASSETS = "content-assets/wcag-act-rules";
 export function fetchCorpus() {
   const dir = join(HERE, ".cache", "wcag-act-rules");
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio: ["ignore", "ignore", "inherit"] });
-  if (!existsSync(join(dir, ACT_ASSETS, "testcases.json")) || !existsSync(join(dir, ACT_ASSETS, "test-assets", "shared"))) {
+  const needClone = !existsSync(join(dir, ACT_ASSETS, "testcases.json")) || !existsSync(join(dir, ACT_ASSETS, "test-assets", "shared"));
+  const headMatches = (() => {
+    if (needClone || !existsSync(join(dir, ".git"))) return false;
+    try {
+      return execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim() === ACT_COMMIT;
+    } catch {
+      return false;
+    }
+  })();
+  if (needClone || !headMatches) {
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     console.error(`Fetching ${ACT_REPO}@${ACT_COMMIT.slice(0, 7)} into benchmarks/accuracy/.cache/ ...`);
     mkdirSync(dir, { recursive: true });
     git("init", "-q");
@@ -48,9 +58,13 @@ export function staticCheck(docs) {
     names.forEach((n, i) => writeFileSync(join(dir, n), docs[i].text));
     const r = spawnSync(process.execPath, [join(REPO, "bin", "dsaf.mjs"), "hook", "check", dir, "--tier", "all", "--json"], {
       encoding: "utf8",
+      env: { ...process.env, DSAF_PROFILE: "" },
       maxBuffer: 1 << 30,
     });
-    if (r.status !== 0 && r.status !== 1) throw new Error(`dsaf hook check exited ${r.status}: ${r.stderr.slice(0, 2000)}`);
+    if (r.status !== 0 && r.status !== 1) {
+      const errDetail = (r.stderr || r.error?.message || "").slice(0, 2000);
+      throw new Error(`dsaf hook check exited ${r.status ?? "null"}: ${errDetail}`);
+    }
     const out = names.map(() => ({ rules: new Set(), gating: new Set(), passed: true }));
     const index = new Map(names.map((n, i) => [n, i]));
     for (const f of JSON.parse(r.stdout).findings) {

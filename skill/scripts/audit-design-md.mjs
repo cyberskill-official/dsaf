@@ -16,8 +16,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, escMdCell, escMdInline, isDirectCliEntry } from "./ci-report.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const DESIGN_MD_VERSION = "2026.12.4";
 
@@ -172,9 +172,12 @@ function findYamlColonIndex(line) {
   return -1;
 }
 
-function parseYamlScalar(rawVal) {
+const MAX_YAML_DEPTH = 64;
+
+function parseYamlScalar(rawVal, depth = 0) {
   const s = stripYamlTrailingComment(String(rawVal || "")).trim();
   if (!s) return "";
+  if (depth > MAX_YAML_DEPTH) return s;
   if (ALIAS_EXACT_RE.test(s)) return s;
   if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
     try {
@@ -200,14 +203,14 @@ function parseYamlScalar(rawVal) {
       if (cIdx === -1) continue;
       const k = unquoteYamlKey(item.slice(0, cIdx));
       if (!k || DANGEROUS_KEYS.has(k)) continue;
-      out[k] = parseYamlScalar(item.slice(cIdx + 1));
+      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1);
     }
     return out;
   }
   if (s.startsWith("[") && s.endsWith("]")) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
-    return splitYamlTopLevel(inner, ",").map((item) => parseYamlScalar(item));
+    return splitYamlTopLevel(inner, ",").map((item) => parseYamlScalar(item, depth + 1));
   }
   if (s === "true") return true;
   if (s === "false") return false;
@@ -266,17 +269,27 @@ function parseYamlLines(lines, startLineOffset = 2) {
     return { value: fold ? joined.trim() : joined.replace(/\n$/, ""), nextIdx, startRawLine };
   }
 
-  function parseNode(idx, minIndent, pathPrefix = "") {
+  function parseNode(idx, minIndent, pathPrefix = "", depth = 0) {
     if (idx >= entries.length) return { value: {}, nextIdx: idx };
+    if (depth > MAX_YAML_DEPTH) {
+      let skipIdx = idx;
+      while (skipIdx < entries.length && entries[skipIdx].indent >= minIndent) skipIdx++;
+      return { value: {}, nextIdx: skipIdx };
+    }
     const first = entries[idx];
     if (first.indent < minIndent) return { value: {}, nextIdx: idx };
     if (first.text.startsWith("- ") || first.text === "-") {
-      return parseSequence(idx, first.indent, pathPrefix);
+      return parseSequence(idx, first.indent, pathPrefix, depth);
     }
-    return parseMapping(idx, first.indent, pathPrefix);
+    return parseMapping(idx, first.indent, pathPrefix, depth);
   }
 
-  function parseSequence(idx, seqIndent, pathPrefix) {
+  function parseSequence(idx, seqIndent, pathPrefix, depth = 0) {
+    if (depth > MAX_YAML_DEPTH) {
+      let skipIdx = idx;
+      while (skipIdx < entries.length && entries[skipIdx].indent >= seqIndent) skipIdx++;
+      return { value: [], nextIdx: skipIdx };
+    }
     const arr = [];
     let i = idx;
     while (i < entries.length) {
@@ -290,7 +303,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
       const afterDash = ent.text === "-" ? "" : ent.text.slice(2).trim();
       if (!afterDash) {
         if (i + 1 < entries.length && entries[i + 1].indent > seqIndent) {
-          const child = parseNode(i + 1, seqIndent + 1, `${pathPrefix}[${arr.length}]`);
+          const child = parseNode(i + 1, seqIndent + 1, `${pathPrefix}[${arr.length}]`, depth + 1);
           arr.push(child.value);
           i = child.nextIdx;
         } else {
@@ -310,7 +323,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
         }
         if (!valRaw) {
           if (i + 1 < entries.length && entries[i + 1].indent > seqIndent + 1) {
-            const child = parseNode(i + 1, seqIndent + 2, `${itemPath}.${k}`);
+            const child = parseNode(i + 1, seqIndent + 2, `${itemPath}.${k}`, depth + 1);
             if (k && !DANGEROUS_KEYS.has(k)) obj[k] = child.value;
             i = child.nextIdx;
           } else {
@@ -322,7 +335,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
           i++;
         }
         if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
-          const restMap = parseMapping(i, entries[i].indent, itemPath);
+          const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1);
           if (restMap.value && typeof restMap.value === "object" && !Array.isArray(restMap.value)) {
             for (const [rk, rv] of Object.entries(restMap.value)) {
               if (!DANGEROUS_KEYS.has(rk)) obj[rk] = rv;
@@ -339,7 +352,12 @@ function parseYamlLines(lines, startLineOffset = 2) {
     return { value: arr, nextIdx: i };
   }
 
-  function parseMapping(idx, mapIndent, pathPrefix) {
+  function parseMapping(idx, mapIndent, pathPrefix, depth = 0) {
+    if (depth > MAX_YAML_DEPTH) {
+      let skipIdx = idx;
+      while (skipIdx < entries.length && entries[skipIdx].indent >= mapIndent) skipIdx++;
+      return { value: {}, nextIdx: skipIdx };
+    }
     const obj = {};
     let i = idx;
     while (i < entries.length) {
@@ -367,7 +385,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
         i = bs.nextIdx;
       } else if (!valRaw) {
         if (i + 1 < entries.length && entries[i + 1].indent > ent.indent) {
-          const child = parseNode(i + 1, ent.indent + 1, childPath);
+          const child = parseNode(i + 1, ent.indent + 1, childPath, depth + 1);
           if (key && !DANGEROUS_KEYS.has(key)) obj[key] = child.value;
           i = child.nextIdx;
         } else {
@@ -451,13 +469,54 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
   const circularAliases = [];
   const seenUnresolved = new Set();
   const seenCircular = new Set();
+  const memo = new Map();
+  let totalSteps = 0;
+  let cycleOrCapHit = false;
+  const MAX_ALIAS_STEPS = 2_000;
+  const MAX_EXPANDED_STR_LEN = 8_192;
+  const MAX_RESOLVED_ALIASES = 2_000;
+
+  const pushResolvedAlias = (entry) => {
+    if (resolvedAliases.length < MAX_RESOLVED_ALIASES) resolvedAliases.push(entry);
+  };
+
+  const resolveMemoized = (refPath, hitValue, stack) => {
+    if (memo.has(refPath)) {
+      const cached = memo.get(refPath);
+      for (const entry of cached.deltaAliases) {
+        if (resolvedAliases.length >= MAX_RESOLVED_ALIASES) break;
+        resolvedAliases.push(entry);
+      }
+      return cached.value;
+    }
+    const prevTaint = cycleOrCapHit;
+    const startIdx = resolvedAliases.length;
+    cycleOrCapHit = false;
+    const out = resolveValue(hitValue, refPath, [...stack, refPath]);
+    const ownTaint = cycleOrCapHit;
+    cycleOrCapHit = prevTaint || ownTaint;
+    if (!ownTaint && (typeof out !== "string" || out.length <= MAX_EXPANDED_STR_LEN)) {
+      const endIdx = Math.min(resolvedAliases.length, startIdx + MAX_RESOLVED_ALIASES);
+      memo.set(refPath, { value: out, deltaAliases: startIdx < endIdx ? resolvedAliases.slice(startIdx, endIdx) : [] });
+    }
+    return out;
+  };
 
   const resolveValue = (val, currentPath, stack) => {
+    if (++totalSteps > MAX_ALIAS_STEPS) {
+      cycleOrCapHit = true;
+      return val;
+    }
     if (typeof val === "string") {
+      if (val.length > MAX_EXPANDED_STR_LEN) {
+        cycleOrCapHit = true;
+        return val;
+      }
       const exactM = ALIAS_EXACT_RE.exec(val.trim());
       if (exactM) {
         const refPath = exactM[1];
         if (stack.includes(refPath) || stack.length >= MAX_REFERENCE_DEPTH) {
+          cycleOrCapHit = true;
           const sig = `${currentPath}->${refPath}`;
           if (!seenCircular.has(sig)) {
             seenCircular.add(sig);
@@ -483,14 +542,22 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
           }
           return val;
         }
-        const resolved = resolveValue(hit.value, refPath, [...stack, refPath]);
-        resolvedAliases.push({ path: currentPath, ref: refPath, value: resolved });
+        const resolved = resolveMemoized(refPath, hit.value, stack);
+        pushResolvedAlias({ path: currentPath, ref: refPath, value: resolved });
         return resolved;
       }
       if (ALIAS_INLINE_RE.test(val)) {
         ALIAS_INLINE_RE.lastIndex = 0;
-        return val.replace(ALIAS_INLINE_RE, (full, refPath) => {
+        let outLen = val.length;
+        let aborted = false;
+        const nextStr = val.replace(ALIAS_INLINE_RE, (full, refPath) => {
+          if (aborted || totalSteps > MAX_ALIAS_STEPS) {
+            aborted = true;
+            cycleOrCapHit = true;
+            return full;
+          }
           if (stack.includes(refPath) || stack.length >= MAX_REFERENCE_DEPTH) {
+            cycleOrCapHit = true;
             const sig = `${currentPath}->${refPath}`;
             if (!seenCircular.has(sig)) {
               seenCircular.add(sig);
@@ -516,11 +583,19 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
             }
             return full;
           }
-          const resolved = resolveValue(hit.value, refPath, [...stack, refPath]);
+          const resolved = resolveMemoized(refPath, hit.value, stack);
           if (typeof resolved === "object" && resolved !== null) return full;
-          resolvedAliases.push({ path: currentPath, ref: refPath, value: resolved });
-          return String(resolved);
+          const strVal = String(resolved);
+          outLen += strVal.length - full.length;
+          if (outLen > MAX_EXPANDED_STR_LEN) {
+            aborted = true;
+            cycleOrCapHit = true;
+            return full;
+          }
+          pushResolvedAlias({ path: currentPath, ref: refPath, value: resolved });
+          return strVal;
         });
+        return aborted || nextStr.length > MAX_EXPANDED_STR_LEN ? val : nextStr;
       }
       return val;
     }
@@ -561,35 +636,45 @@ function flattenCategory(obj, prefix = "", out = {}, depth = 0) {
   return out;
 }
 
-function levenshteinDistance(a, b) {
+function levenshteinDistance(a, b, maxDist = Infinity, budget = null) {
   const s = String(a || "");
   const t = String(b || "");
   if (s === t) return 0;
+  if (Math.abs(s.length - t.length) > maxDist) return maxDist + 1;
   if (!s.length) return t.length;
   if (!t.length) return s.length;
   const prev = Array.from({ length: t.length + 1 }, (_, j) => j);
   const curr = new Array(t.length + 1);
   for (let i = 1; i <= s.length; i++) {
+    if (budget) {
+      budget.ops += t.length;
+      if (budget.ops > budget.limit) return maxDist + 1;
+    }
     curr[0] = i;
+    let rowMin = curr[0];
     for (let j = 1; j <= t.length; j++) {
       const cost = s[i - 1] === t[j - 1] ? 0 : 1;
-      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      const val = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
     }
+    if (rowMin > maxDist) return maxDist + 1;
     for (let j = 0; j <= t.length; j++) prev[j] = curr[j];
   }
   return prev[t.length];
 }
 
-function findClosestTokenPath(refPath, allKeys, maxDist = 3) {
+function findClosestTokenPath(refPath, allKeys, maxDist = 3, budget = { ops: 0, limit: 2_000_000 }) {
   const normRef = String(refPath || "").toLowerCase();
-  if (!normRef || !Array.isArray(allKeys) || allKeys.length === 0) return null;
+  if (!normRef || normRef.length > 128 || !Array.isArray(allKeys) || allKeys.length === 0) return null;
   let best = null;
   let bestDist = Infinity;
   for (const cand of allKeys) {
+    if (budget && budget.ops >= budget.limit) break;
     const low = String(cand || "").toLowerCase();
-    if (!low) continue;
+    if (!low || low.length > 128) continue;
     if (Math.abs(low.length - normRef.length) > maxDist) continue;
-    const dist = levenshteinDistance(normRef, low);
+    const dist = levenshteinDistance(normRef, low, Math.min(maxDist, bestDist === Infinity ? maxDist : bestDist - 1), budget);
     if (dist > 0 && dist <= maxDist && dist < bestDist) {
       bestDist = dist;
       best = cand;
@@ -711,6 +796,14 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
   return { mergedData, mergedLines, blockCount };
 }
 
+function stripTrailingHeadingHashes(s) {
+  let end = s.length;
+  while (end > 0 && (s[end - 1] === " " || s[end - 1] === "\t")) end--;
+  while (end > 0 && s[end - 1] === "#") end--;
+  while (end > 0 && (s[end - 1] === " " || s[end - 1] === "\t")) end--;
+  return end === 0 ? s.trim()[0] || "" : s.slice(0, end).trim();
+}
+
 function parseMarkdownSections(bodyText, bodyStartLine = 1) {
   const lines = String(bodyText || "").split("\n");
   const headings = [];
@@ -733,10 +826,10 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
       continue;
     }
     if (inFence) continue;
-    const hm = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
+    const hm = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (hm) {
       const level = hm[1].length;
-      const rawTitle = hm[2].trim();
+      const rawTitle = stripTrailingHeadingHashes(hm[2]);
       const lineNo = bodyStartLine + i;
       const entry = { level, title: rawTitle, line: lineNo, startIdx: i, endIdx: lines.length };
       if (headings.length > 0) headings[headings.length - 1].endIdx = i;
@@ -862,15 +955,18 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     const inSection = inApg || inColorOrGuideSection(i);
 
     // Dimension tokens inside Markdown bullets/code (e.g. - `spacing-md`: `16px` or - `rounded-md`: `8px`)
-    const dimBulletM = /^\s*[-*]\s+[`*_]*([a-zA-Z0-9_.-]+)[`*_]*\s*:\s*`?(\d+(?:\.\d+)?(?:px|rem))`?/i.exec(rawLine);
-    if (dimBulletM) {
-      const slug = normalizeTokenSlug(dimBulletM[1]);
-      if (/^(?:spacing|space)[._-]/.test(slug)) {
-        const key = slug.replace(/^(?:spacing|space)[._-]/, "");
-        if (key && !DANGEROUS_KEYS.has(key) && !hasOwn(inferredSpacingObj, key)) inferredSpacingObj[key] = dimBulletM[2];
-      } else if (/^(?:rounded|radius|radii)[._-]/.test(slug)) {
-        const key = slug.replace(/^(?:rounded|radius|radii)[._-]/, "");
-        if (key && !DANGEROUS_KEYS.has(key) && !hasOwn(inferredRoundedObj, key)) inferredRoundedObj[key] = dimBulletM[2];
+    if (rawLine.length <= 4096 && rawLine.includes(":")) {
+      const dimBulletM = /^\s*[-*][ \t]+([^:\n]{1,120}):[ \t]*`?(\d+(?:\.\d+)?(?:px|rem))`?/i.exec(rawLine);
+      const rawKey = dimBulletM ? dimBulletM[1].trim().replace(/^[`*_]+|[`*_]+$/g, "") : "";
+      if (dimBulletM && /^[a-zA-Z0-9_.-]+$/.test(rawKey)) {
+        const slug = normalizeTokenSlug(rawKey);
+        if (/^(?:spacing|space)[._-]/.test(slug)) {
+          const key = slug.replace(/^(?:spacing|space)[._-]/, "");
+          if (key && !DANGEROUS_KEYS.has(key) && !hasOwn(inferredSpacingObj, key)) inferredSpacingObj[key] = dimBulletM[2];
+        } else if (/^(?:rounded|radius|radii)[._-]/.test(slug)) {
+          const key = slug.replace(/^(?:rounded|radius|radii)[._-]/, "");
+          if (key && !DANGEROUS_KEYS.has(key) && !hasOwn(inferredRoundedObj, key)) inferredRoundedObj[key] = dimBulletM[2];
+        }
       }
     }
 
@@ -896,7 +992,10 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     INLINE_HEX_RE.lastIndex = 0;
 
     // 2. CSS var declaration: --color-primary: #1d4ed8;
-    const cssVarM = /--([a-zA-Z0-9_-]+)\s*:\s*(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))/.exec(rawLine);
+    const cssVarM =
+      rawLine.includes("--") && rawLine.includes(":")
+        ? /(?<![a-zA-Z0-9_-])--([a-zA-Z0-9_-]{1,128})[ \t]*:[ \t]*(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))/.exec(rawLine)
+        : null;
     if (cssVarM) {
       const label = cssVarM[1];
       const hex = cssVarM[2];
@@ -909,7 +1008,8 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     }
 
     // 3. Bullet/colon key-value: - **Canvas**: #FFFFFF (optional trailing note)
-    const kvM = /^\s*(?:[-*]\s+)?(?:\*{1,2}|`)?([^:*#\n|`]+?)(?:\*{1,2}|`)?\s*[:—–-]\s*`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?/.exec(rawLine);
+    const trimmedLine = rawLine.trimStart();
+    const kvM = /^(?:[-*][ \t]+)?(?:\*{1,2}|`)?([^:*#\n|`\s][^:*#\n|`]{0,80}?)(?:\*{1,2}|`)?[ \t]*[:—–-][ \t]*`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?/.exec(trimmedLine);
     if (kvM && kvM[1].trim().length <= 60) {
       const label = kvM[1].replace(/[`*_]/g, "").trim();
       const hex = kvM[2];
@@ -919,10 +1019,10 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
       if (inApg) agentPromptGuideColors.push(item);
       if (inSection && role) recordInferredColor(role, hex, lineNo);
       // Also check if line has a secondary pair like "with #FFFFFF label (on-primary)"
-      const rest = rawLine.slice(kvM[0].length);
+      const rest = trimmedLine.slice(kvM[0].length);
       if (INLINE_HEX_RE.test(rest)) {
         INLINE_HEX_RE.lastIndex = 0;
-        for (const rm of rest.matchAll(/(?:([A-Za-z][A-Za-z0-9 _/-]{1,35})\s+)?`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?(?:\s*\(([^)]+)\)|\s+(?:for|on)\s+([A-Za-z0-9 _/-]{2,35}))?/g)) {
+        for (const rm of rest.matchAll(/(?:([A-Za-z][A-Za-z0-9 _/-]{1,35})\s+)?`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?(?:\s*\(([^)\n(]{1,80})\)|\s+(?:for|on)\s+([A-Za-z0-9 _/-]{2,35}))?/g)) {
           const subLabel = (rm[3] || rm[4] || rm[1] || "").trim();
           const subRole = classifySemanticColorRole(subLabel);
           const subItem = { label: subLabel || "inline", role: subRole, hex: rm[2], line: lineNo, section: inApg ? "Agent Prompt Guide" : "markdown" };
@@ -937,7 +1037,7 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
 
     // 4. General inline matches: "Primary CTA (#1d4ed8)" or "#111827 for ink" or "#FFFFFF canvas"
     let matchedStructured = false;
-    for (const im of rawLine.matchAll(/([A-Za-z][A-Za-z0-9 _/-]{1,36}?)\s*\(\s*`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?\s*\)|`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?(?:\s*\(([^)]+)\)|\s+(?:for|as)\s+([A-Za-z][A-Za-z0-9 _/-]{1,30}))/g)) {
+    for (const im of rawLine.matchAll(/([A-Za-z][A-Za-z0-9 _/-]{1,36}?)\s*\(\s*`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?\s*\)|`?(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))`?(?:\s*\(([^)\n(]{1,80})\)|\s+(?:for|as)\s+([A-Za-z][A-Za-z0-9 _/-]{1,30}))/g)) {
       matchedStructured = true;
       const hex = im[2] || im[3];
       const label = (im[1] || im[4] || im[5] || "").trim();
@@ -998,12 +1098,13 @@ export function parseDesignMd(markdownText) {
     inferredRoundedObj,
   } = extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings);
 
-  const hasFmColors = Boolean(fm.colors && typeof fm.colors === "object" && Object.keys(fm.colors).length > 0);
+  const isPlainMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const hasFmColors = isPlainMap(fm.colors) && Object.keys(fm.colors).length > 0;
   const colors = hasFmColors ? fm.colors : inferredColorsObj;
-  const typography = fm.typography && typeof fm.typography === "object" ? fm.typography : {};
-  const rounded = fm.rounded && typeof fm.rounded === "object" && Object.keys(fm.rounded).length > 0 ? fm.rounded : inferredRoundedObj;
-  const spacing = fm.spacing && typeof fm.spacing === "object" && Object.keys(fm.spacing).length > 0 ? fm.spacing : inferredSpacingObj;
-  const components = fm.components && typeof fm.components === "object" ? fm.components : {};
+  const typography = isPlainMap(fm.typography) ? fm.typography : {};
+  const rounded = isPlainMap(fm.rounded) && Object.keys(fm.rounded).length > 0 ? fm.rounded : inferredRoundedObj;
+  const spacing = isPlainMap(fm.spacing) && Object.keys(fm.spacing).length > 0 ? fm.spacing : inferredSpacingObj;
+  const components = isPlainMap(fm.components) ? fm.components : {};
   const omitted = Array.isArray(fm.omitted)
     ? fm.omitted.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
     : [];
@@ -1015,8 +1116,9 @@ export function parseDesignMd(markdownText) {
     ...flattenCategory(spacing, "spacing"),
   };
   const allCandidatePaths = Object.keys(flattenCategory(fm, ""));
+  const aliasSuggestBudget = { ops: 0, limit: 2_000_000 };
   for (const ua of unresolvedAliases) {
-    const suggestion = findClosestTokenPath(ua.ref, allCandidatePaths, 3);
+    const suggestion = findClosestTokenPath(ua.ref, allCandidatePaths, 3, aliasSuggestBudget);
     if (suggestion) ua.suggestion = suggestion;
   }
 
@@ -1384,10 +1486,13 @@ function evaluateCompleteness(parsed, rawText) {
   pushItem("rtl-support", "RTL / logical-property support", checks.rtlSupport.passed, checks.rtlSupport.detail);
   pushItem("focus-ring", "Focus ring (:focus-visible) contract", checks.focusRing.passed, checks.focusRing.detail);
 
+  const headingLikeLines = String(parsed.bodyText || "")
+    .split(/\r?\n/)
+    .filter((ln) => /^[ \t]*(?:#{1,6}[ \t]+|\*{2}|\d+[.)][ \t]+)/.test(ln));
   for (const sec of DESIGN_INTENT_SECTIONS) {
     const hit =
       headingTitles.some((t) => sec.pattern.test(t)) ||
-      new RegExp(`(?:^|\\n)\\s*(?:#{1,6}\\s+|\\*{2}|\\d+[.)]\\s+).*?${sec.pattern.source}`, "i").test(parsed.bodyText);
+      headingLikeLines.some((ln) => sec.pattern.test(ln));
     checks.sections[sec.id] = hit;
     pushItem(
       sec.id,
@@ -1442,8 +1547,8 @@ function collectAnchorsFromText(fileText, isHtml = false) {
         continue;
       }
       if (inFence) continue;
-      const hm = /^#{1,6}\s+(.+?)\s*#*$/.exec(tr);
-      if (hm) anchors.add(slugifyGithubHeading(hm[1]));
+      const hm = /^#{1,6}\s+(.+)$/.exec(tr);
+      if (hm) anchors.add(slugifyGithubHeading(stripTrailingHeadingHashes(hm[1])));
     }
   }
   for (const m of String(fileText || "").matchAll(/\b(?:id|name)\s*=\s*["']([^"'\s>]+)["']/gi)) {
@@ -1454,7 +1559,7 @@ function collectAnchorsFromText(fileText, isHtml = false) {
 
 function validateExternalRefs(fileAbs, rawText, opts = {}) {
   const errors = [];
-  const rootAbs = resolve(opts.rootDir || dirname(fileAbs));
+  const rootAbs = resolve(opts.rootDir || opts.containmentRoot || dirname(fileAbs));
   const rootReal = (realpathSync.native || realpathSync)(rootAbs);
   const ci = process.platform === "darwin" || process.platform === "win32";
   const isContained = (candReal) => {
@@ -1492,8 +1597,52 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
       }
       if (inFence) continue;
       const cleanLine = line.replace(/`[^`]*`/g, " ");
-      for (const m of cleanLine.matchAll(/\[[^\]]+\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g)) {
-        links.push({ href: m[1].trim(), line: li + 1 });
+      if (cleanLine.includes("](") && cleanLine.includes(")")) {
+        let lastOpen = -1;
+        let lastClose = -1;
+        let nextStop = -1;
+        let cachedTitleP = -1;
+        let cachedTitleClose = -1;
+        for (let ci = 0; ci < cleanLine.length; ci++) {
+          const ch = cleanLine[ci];
+          if (ch === "[") {
+            lastOpen = ci;
+          } else if (ch === "]") {
+            if (cleanLine[ci + 1] === "(" && lastOpen !== -1 && lastOpen > lastClose && ci - lastOpen > 1) {
+              if (ci + 2 > nextStop) {
+                nextStop = ci + 2;
+                while (nextStop < cleanLine.length && !/[\s)]/.test(cleanLine[nextStop])) nextStop++;
+              }
+              const p = nextStop;
+              if (p >= cleanLine.length) break;
+              const href = cleanLine.slice(ci + 2, p);
+              let closeParen = -1;
+              if (cleanLine[p] === ")") {
+                closeParen = p;
+              } else if (p === cachedTitleP) {
+                closeParen = cachedTitleClose;
+              } else {
+                let q = p;
+                while (q < cleanLine.length && /\s/.test(cleanLine[q])) q++;
+                if (q > p && (cleanLine[q] === '"' || cleanLine[q] === "'")) {
+                  const quote = cleanLine[q++];
+                  const endQuote = cleanLine.indexOf(quote, q);
+                  q = endQuote === -1 ? cleanLine.length : endQuote + 1;
+                }
+                closeParen = q < cleanLine.length && cleanLine[q] === ")" ? q : -1;
+                cachedTitleP = p;
+                cachedTitleClose = closeParen;
+              }
+              if (href && closeParen !== -1) {
+                links.push({ href: href.trim(), line: li + 1 });
+                lastClose = closeParen;
+                ci = closeParen;
+                continue;
+              }
+            }
+            lastClose = ci;
+          }
+        }
       }
     }
     return links;
@@ -1515,7 +1664,14 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         continue;
       }
       const [rawTarget, rawFrag] = href.split("#");
-      const targetCand = resolve(dirname(cur.abs), decodeURIComponent(rawTarget));
+      let decodedTarget;
+      try {
+        decodedTarget = decodeURIComponent(rawTarget);
+      } catch {
+        errors.push({ file: curRel, line: lnk.line, href, reason: `Malformed URL escape in reference '${rawTarget}'.` });
+        continue;
+      }
+      const targetCand = resolve(dirname(cur.abs), decodedTarget);
       if (!existsSync(targetCand)) {
         errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' does not exist.` });
         continue;
@@ -1531,7 +1687,12 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' escapes workspace root.` });
         continue;
       }
-      if (statSync(targetReal).isFile() && /\.(?:md|mdx|markdown|html?)$/i.test(targetReal)) {
+      const targetStat = statSync(targetReal);
+      if (targetStat.isFile() && /\.(?:md|mdx|markdown|html?)$/i.test(targetReal)) {
+        if (targetStat.size > 5_000_000) {
+          errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' exceeds 5 MB limit.` });
+          continue;
+        }
         const targetText = readFileSync(targetReal, "utf8");
         if (rawFrag) {
           const anchor = rawFrag.trim().toLowerCase();
@@ -1723,11 +1884,12 @@ export function fixSectionOrder(markdownText) {
         inFence = false;
       }
     }
-    const hm = !inFence ? /^##\s+(.+?)\s*#*$/.exec(tr) : null;
+    const hm = !inFence ? /^##\s+(.+)$/.exec(tr) : null;
     if (hm) {
       if (current) sections.push(current);
-      const rank = classifySectionRank(hm[1]);
-      current = { title: hm[1], rank: rank === null ? 999 : rank, idx: sections.length, lines: [line] };
+      const headingTitle = stripTrailingHeadingHashes(hm[1]);
+      const rank = classifySectionRank(headingTitle);
+      current = { title: headingTitle, rank: rank === null ? 999 : rank, idx: sections.length, lines: [line] };
     } else if (current) {
       current.lines.push(line);
     } else {
@@ -1743,7 +1905,7 @@ export function fixSectionOrder(markdownText) {
   return rebuilt.endsWith("\n") ? rebuilt : rebuilt + "\n";
 }
 
-function resolveDesignMdTarget(targetPath, opts = {}) {
+export function resolveDesignMdTarget(targetPath, opts = {}) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new Error("Target path to DESIGN.md or workspace directory is required.");
   }
@@ -1767,8 +1929,9 @@ function resolveDesignMdTarget(targetPath, opts = {}) {
     throw new Error(`Target is not a file or directory: ${abs}`);
   }
 
-  if (opts.rootDir) {
-    const rootReal = (realpathSync.native || realpathSync)(resolve(opts.rootDir));
+  const containmentRoot = opts.containmentRoot || opts.rootDir || (st.isDirectory() ? abs : null);
+  if (containmentRoot) {
+    const rootReal = (realpathSync.native || realpathSync)(resolve(containmentRoot));
     const fileReal = (realpathSync.native || realpathSync)(resolvedFile);
     const ci = process.platform === "darwin" || process.platform === "win32";
     const rel = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? fileReal.toLowerCase() : fileReal);
@@ -1783,9 +1946,17 @@ function resolveDesignMdTarget(targetPath, opts = {}) {
   return resolvedFile;
 }
 
+export function readDesignMdBounded(fileAbs, maxBytes = 5_000_000) {
+  const fileStat = statSync(fileAbs);
+  if (fileStat.size > maxBytes) {
+    throw new Error(`DESIGN.md exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${fileStat.size} bytes): ${fileAbs}`);
+  }
+  return readFileSync(fileAbs, "utf8");
+}
+
 export function auditDesignMd(targetPath, opts = {}) {
   const fileAbs = resolveDesignMdTarget(targetPath, opts);
-  const rawText = readFileSync(fileAbs, "utf8");
+  const rawText = readDesignMdBounded(fileAbs);
   const parsed = parseDesignMd(rawText);
   const contrastChecks = evaluateContrastPairs(parsed);
   const completeness = evaluateCompleteness(parsed, rawText);
@@ -1988,10 +2159,10 @@ export function renderDesignMdMarkdown(report) {
   const lines = [
     `# DSAF DESIGN.md Audit Report (v${report.version || DESIGN_MD_VERSION})`,
     "",
-    `- **File:** \`${escMdInline(report.file)}\``,
-    `- **Detected Schema:** \`${escMdInline(report.designMdFormat)}\``,
+    `- **File:** ${formatMdCodeSpan(report.file)}`,
+    `- **Detected Schema:** ${formatMdCodeSpan(report.designMdFormat)}`,
     `- **Status:** ${report.passed ? "PASS" : "FAIL"} (Floor findings: ${s.floorFindings}, Finish advisories: ${s.finishFindings})`,
-    ...(report.metadata?.name ? [`- **Design System:** ${escMdInline(report.metadata.name)}${report.metadata.version ? ` (v${escMdInline(report.metadata.version)})` : ""}`] : []),
+    ...(report.metadata?.name ? [`- **Design System:** ${escMdProseInline(report.metadata.name)}${report.metadata.version ? ` (v${escMdProseInline(report.metadata.version)})` : ""}`] : []),
     `- **Aliases:** ${report.aliases.resolvedCount} resolved, ${report.aliases.unresolvedCount} unresolved, ${report.aliases.circularCount} circular`,
     `- **Completeness:** ${report.completeness.presentCount}/${report.completeness.totalChecks} checks (${report.completeness.scorePct}%)`,
     "",
@@ -2008,7 +2179,7 @@ export function renderDesignMdMarkdown(report) {
     for (const c of report.contrast.checks) {
       const status = c.passed ? "PASS" : `FAIL (< ${c.requiredWcag}:1)`;
       lines.push(
-        `| ${escMdCell(c.label)} | ${escMdCell(c.mode)} | \`${escMdCell(c.fgKey)}\` (\`${escMdCell(c.fgHex)}\`) | \`${escMdCell(c.bgKey)}\` (\`${escMdCell(c.bgHex)}\`) | ${c.wcagRatio.toFixed(2)}:1 | ${c.apcaLc} | ${status} |`
+        `| ${escMdProseCell(c.label)} | ${escMdProseCell(c.mode)} | ${formatMdCodeSpan(c.fgKey, true)} (${formatMdCodeSpan(c.fgHex, true)}) | ${formatMdCodeSpan(c.bgKey, true)} (${formatMdCodeSpan(c.bgHex, true)}) | ${c.wcagRatio.toFixed(2)}:1 | ${c.apcaLc} | ${status} |`
       );
     }
     lines.push("");
@@ -2016,17 +2187,17 @@ export function renderDesignMdMarkdown(report) {
 
   lines.push("## Governance & Design-Intent Completeness", "");
   for (const item of report.completeness.present) {
-    lines.push(`- [x] ${escMdInline(item.label)}`);
+    lines.push(`- [x] ${escMdProseInline(item.label)}`);
   }
   for (const item of report.completeness.missing) {
-    lines.push(`- [ ] ${escMdInline(item.label)} — ${escMdInline(item.detail)}`);
+    lines.push(`- [ ] ${escMdProseInline(item.label)} — ${escMdProseInline(item.detail)}`);
   }
   lines.push("");
 
   if (report.findings.length > 0) {
     lines.push("## Findings", "");
     for (const f of report.findings) {
-      lines.push(`- **[${f.tier.toUpperCase()}]** \`${escMdInline(f.ruleId)}\` (line ${f.line}): ${escMdInline(f.message)}`);
+      lines.push(`- **[${f.tier.toUpperCase()}]** ${formatMdCodeSpan(f.ruleId)} (line ${f.line}): ${escMdProseInline(f.message)}`);
     }
     lines.push("");
   }
@@ -2343,7 +2514,7 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
   }
   const rawText = opts.markdown
     ? String(targetPathOrMarkdown || "")
-    : readFileSync(resolveDesignMdTarget(targetPathOrMarkdown, opts), "utf8");
+    : readDesignMdBounded(resolveDesignMdTarget(targetPathOrMarkdown, opts));
   const parsed = parseDesignMd(rawText);
 
   if (cleanFmt === "dtcg") {
@@ -2360,9 +2531,14 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
       .replace(/^-+|-+$/g, "")
       .toLowerCase();
 
-  // DESIGN.md values are repo-controlled and may decode to newlines / ESC: emit them as CSS escapes so a value never starts a line.
-  const cssVal = (v) =>
-    String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
+  // DESIGN.md values are repo-controlled and may decode to newlines / ESC: reject unsafe CSS delimiters and emit control chars as CSS escapes.
+  const cssVal = (v) => {
+    const rawStr = String(v ?? "");
+    if (/[;{}\\]|\/\*|\*\//.test(rawStr)) {
+      throw new Error(`Cannot export DESIGN.md CSS value containing unsafe CSS delimiters (${rawStr.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 60)}).`);
+    }
+    return rawStr.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
+  };
   const lightColorLines = lightBucket
     ? [...lightBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${cssVal(e.raw)};`)
     : [];
@@ -2418,8 +2594,10 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
  * and Floor/contrast findings delta between baseline and head `DESIGN.md` files.
  */
 export function diffDesignMd(baseTarget, headTarget, opts = {}) {
-  const baseAudit = auditDesignMd(baseTarget, opts);
-  const headAudit = auditDesignMd(headTarget, opts);
+  const baseOpts = opts.baseContainmentRoot ? { ...opts, containmentRoot: opts.baseContainmentRoot } : opts;
+  const headOpts = opts.headContainmentRoot ? { ...opts, containmentRoot: opts.headContainmentRoot } : opts;
+  const baseAudit = auditDesignMd(baseTarget, baseOpts);
+  const headAudit = auditDesignMd(headTarget, headOpts);
   const baseFlat = baseAudit.tokens?.flat || {};
   const headFlat = headAudit.tokens?.flat || {};
 
@@ -2818,6 +2996,152 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
     assert.equal(cliDiff.status, 1, "diff --fail-on-regression must exit 1 when regression=true");
     assert.equal(JSON.parse(cliDiff.stdout).regression, true);
 
+    // Round 3 security: exportDesignMd rejects CSS delimiters (;{}/*\) and directory export refuses parent-escape symlinks
+    const cssInjMd = "---\ncolors:\n  primary: \"#1d4ed8; } @import url('https://evil.example/x.css');\"\n---\n# Inj\n";
+    assert.throws(() => exportDesignMd(cssInjMd, "css", { markdown: true }), /unsafe CSS delimiters/i);
+    assert.throws(() => exportDesignMd("---\ncolors:\n  primary: \"red /*\"\n---\n", "tailwind-v4", { markdown: true }), /unsafe CSS delimiters/i);
+    if (linkMade) {
+      const dirSymRepo = join(scratch, "dir-export-repo");
+      const dirSymOutside = join(scratch, "dir-export-outside");
+      mkdirSync(dirSymRepo, { recursive: true });
+      mkdirSync(dirSymOutside, { recursive: true });
+      writeFileSync(join(dirSymRepo, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Ok\n");
+      symlinkSync(dirSymOutside, join(dirSymRepo, "sym"));
+      const escExport = spawnSync(process.execPath, [selfScript, "export", dirSymRepo, "--format", "css", "--out", join(dirSymRepo, "sym/theme.css")], { encoding: "utf8" });
+      assert.equal(escExport.status, 2, `export directory symlink escape must exit 2: ${escExport.stderr}`);
+      assert.equal(existsSync(join(dirSymOutside, "theme.css")), false);
+
+      // Round 5: --fix-order on internal symlinked DESIGN.md exits 2 with dsaf-error/1 (not exit 3), and `diff` refuses escaping file symlinks
+      const r5FixDir = join(scratch, "r5-fix-order-sym");
+      mkdirSync(r5FixDir, { recursive: true });
+      writeFileSync(join(r5FixDir, "ACTUAL.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Actual\n");
+      symlinkSync(join(r5FixDir, "ACTUAL.md"), join(r5FixDir, "DESIGN.md"));
+      const r5FixSym = spawnSync(process.execPath, [selfScript, r5FixDir, "--fix-order", "--json"], { encoding: "utf8" });
+      assert.equal(r5FixSym.status, 2, `--fix-order on symlinked DESIGN.md must exit 2: ${r5FixSym.stderr}`);
+      assert.equal(JSON.parse(r5FixSym.stdout).error?.code, "usage_or_input_error");
+
+      const r5DiffBase = join(scratch, "r5-diff-base");
+      const r5DiffHead = join(scratch, "r5-diff-head");
+      const r5DiffOut = join(scratch, "r5-diff-outside.md");
+      mkdirSync(r5DiffBase, { recursive: true });
+      mkdirSync(r5DiffHead, { recursive: true });
+      writeFileSync(join(r5DiffBase, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Base\n");
+      writeFileSync(r5DiffOut, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Outside\n");
+      symlinkSync(r5DiffOut, join(r5DiffHead, "DESIGN.md"));
+      const r5DiffEsc = spawnSync(
+        process.execPath,
+        [selfScript, "diff", join(r5DiffBase, "DESIGN.md"), join(r5DiffHead, "DESIGN.md"), "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(r5DiffEsc.status, 2, "diff CLI must refuse escaping symlinked explicit file target");
+    }
+
+    // Security R7-SEC-H2 & R7-SEC-M1: Billion Laughs frontmatter alias bomb & quadratic Markdown ReDoS run in bounded time
+    {
+      const bombYaml = ["---", "colors:", '  c0: "#1d4ed8"'];
+      for (let i = 1; i <= 10; i++) {
+        bombYaml.push(`  c${i}: "${Array.from({ length: 12 }, () => `{colors.c${i - 1}}`).join(" ")}"`);
+      }
+      bombYaml.push("---", "# Alias Bomb", "", " ".repeat(50000) + "#ffffff", "\n".repeat(10000));
+      const bombMdPath = join(scratch, "r7-bomb.md");
+      writeFileSync(bombMdPath, bombYaml.join("\n"));
+      const tBomb = performance.now();
+      const bombAudit = auditDesignMd(bombMdPath);
+      assert.equal(bombAudit.schema, "dsaf-design-md/1");
+      assert.ok(performance.now() - tBomb < 300, "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <300ms");
+
+      const xssMd = renderDesignMdMarkdown({
+        file: "DESIGN`evil.md",
+        designMdFormat: "schema-a",
+        passed: true,
+        metadata: { name: "Sys <img onerror=1> @team [lnk](u)" },
+        summary: { floorFindings: 0, finishFindings: 0 },
+        aliases: { resolvedCount: 0, unresolvedCount: 0, circularCount: 0 },
+        completeness: { presentCount: 0, totalChecks: 0, scorePct: 100, present: [{ label: "@admin [x](y)" }], missing: [] },
+        contrast: { checks: [] },
+        findings: [],
+      });
+      assert.doesNotMatch(xssMd, /<img|@team|@admin/, "R7-SEC-M4: renderDesignMdMarkdown must escape HTML/links/@mentions");
+
+      // R8-SEC-H3: Quadratic/cubic ReDoS patterns in bullet/css-var/link extractors must complete linearly
+      const redosMdPath = join(scratch, "r8-redos.md");
+      writeFileSync(
+        redosMdPath,
+        [
+          "---",
+          "name: ReDoS Test",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          "---",
+          "# ReDoS",
+          `- ${"_".repeat(3000)}!`,
+          `${"-".repeat(100_000)} #ffffff`,
+          `${"[".repeat(100_000)}`,
+          `${"](".repeat(50_000)}`,
+        ].join("\n")
+      );
+      const tRedos0 = performance.now();
+      const redosAudit = auditDesignMd(redosMdPath);
+      assert.equal(redosAudit.schema, "dsaf-design-md/1");
+      assert.ok(performance.now() - tRedos0 < 200, "R8-SEC-H3: adversarial Markdown lines must parse in <200ms");
+
+      // R9-SEC-H2: Repeated unclosed Markdown links `[a](` must stay O(N) during default validation
+      const unclosedLinksPath = join(scratch, "r9-links.md");
+      writeFileSync(
+        unclosedLinksPath,
+        `---\nname: Links\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# Links\n${"[a](".repeat(40_000)}\n${"[a](".repeat(20_000)} )\n`
+      );
+      const tLnk0 = performance.now();
+      const lnkAudit = auditDesignMd(unclosedLinksPath);
+      assert.equal(lnkAudit.schema, "dsaf-design-md/1");
+      assert.ok(performance.now() - tLnk0 < 200, "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <200ms");
+
+      // R9-SEC-H5: Deep YAML flow arrays & deep indented block mappings must not overflow the call stack
+      const deepFlowParsed = parseDesignMd(`---\ntokens: ${"[".repeat(5000)}1${"]".repeat(5000)}\n---\n# Flow\n`);
+      assert.ok(deepFlowParsed && typeof deepFlowParsed === "object");
+      const deepIndentLines = ["---", "name: Deep"];
+      for (let idx = 0; idx < 4000; idx++) deepIndentLines.push(`${" ".repeat(Math.min(idx * 2, 8000))}- a:`);
+      deepIndentLines.push("---", "# Indented");
+      const deepBlockParsed = parseDesignMd(deepIndentLines.join("\n"));
+      assert.ok(deepBlockParsed && typeof deepBlockParsed === "object");
+
+      // R12-SEC-M6: Quadratic ReDoS on repeated `foo (#fff` lines must complete linearly (<250ms)
+      const hexParensMd = join(scratch, "r12-hex-parens.md");
+      writeFileSync(hexParensMd, `---\nname: ReDoS2\n---\n# Colors\n${"foo ( ".repeat(15_000)}#ffffff\n`);
+      const tHex0 = performance.now();
+      auditDesignMd(hexParensMd);
+      assert.ok(performance.now() - tHex0 < 250, "R12-SEC-M6: repeated `foo (` + #hex must scan in <250ms");
+
+      // R12-SEC-M7: Unbounded Levenshtein CPU DoS on many long unresolved alias refs must stay bounded (<250ms)
+      const levLines = ["---", "colors:"];
+      for (let idx = 0; idx < 400; idx++) levLines.push(`  k${idx}: "${"a".repeat(60)}${idx}"`);
+      levLines.push("aliases:");
+      for (let idx = 0; idx < 400; idx++) levLines.push(`  m${idx}: "{missing_${"x".repeat(55)}_${idx}}"`);
+      levLines.push("---", "# Lev\n");
+      const levMd = join(scratch, "r12-lev-dos.md");
+      writeFileSync(levMd, levLines.join("\n"));
+      const tLev0 = performance.now();
+      auditDesignMd(levMd);
+      assert.ok(performance.now() - tLev0 < 250, "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<250ms)");
+
+      // R12-SEC-M9: exportDesignMd & diffDesignMd must refuse > 5 MB files
+      const bigDm = join(scratch, "r12-big-DESIGN.md");
+      writeFileSync(bigDm, `# Big\n${" ".repeat(5_050_000)}\n`);
+      assert.throws(() => exportDesignMd(bigDm, "dtcg"), /5 MB limit/i, "R12-SEC-M9: exportDesignMd must reject > 5 MB DESIGN.md");
+      assert.throws(() => diffDesignMd(bigDm, bigDm), /5 MB limit/i, "R12-SEC-M9: diffDesignMd must reject > 5 MB DESIGN.md");
+
+      // R14-SEC-H3: Quadratic ReDoS on pathological ATX heading lines must complete linearly (<200ms)
+      const redosHead = `# a${" ".repeat(40_000)}#${" ".repeat(40_000)}x`;
+      const redosHeadMd = join(scratch, "r14-redos-heading-DESIGN.md");
+      writeFileSync(redosHeadMd, `${redosHead}\n## ${redosHead.slice(2)}\n`);
+      const tHead0 = performance.now();
+      parseDesignMd(readDesignMdBounded(redosHeadMd));
+      fixSectionOrder(readDesignMdBounded(redosHeadMd));
+      auditDesignMd(redosHeadMd);
+      assert.ok(performance.now() - tHead0 < 200, "R14-SEC-H3: pathological ATX heading line must parse/fix in <200ms");
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {
@@ -2845,7 +3169,7 @@ function main() {
         },
       }));
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
     if (values.help) {
@@ -2859,36 +3183,51 @@ function main() {
         console.error("Error: `export` requires exactly 1 <file-or-dir> argument.");
         process.exit(2);
       }
-      const rootDir = dirname(resolve(positionals[0]));
-      if (values.out !== undefined) {
-        assertWritableOutputFile(values.out, "--out", { rootDir });
+      const absExportTarget = resolve(positionals[0]);
+      const rootDir = existsSync(absExportTarget) && statSync(absExportTarget).isDirectory() ? absExportTarget : dirname(absExportTarget);
+      try {
+        if (values.out !== undefined) {
+          assertWritableOutputFile(values.out, "--out", { rootDir });
+        }
+        const outText = exportDesignMd(positionals[0], values.format, { containmentRoot: rootDir });
+        if (values.out) {
+          writeValidatedOutputFile(values.out, outText, { label: "--out", rootDir });
+        } else {
+          process.stdout.write(outText);
+        }
+        process.exit(0);
+      } catch (err) {
+        console.error(`ERROR: ${safeErr(err)}`);
+        process.exit(errorExitCode(err));
       }
-      const outText = exportDesignMd(positionals[0], values.format);
-      if (values.out) {
-        mkdirSync(dirname(resolve(values.out)), { recursive: true });
-        writeFileSync(resolve(values.out), outText, "utf8");
-      } else {
-        process.stdout.write(outText);
-      }
-      process.exit(0);
     }
     if (positionals.length !== 2) {
       console.error("Error: `diff` requires <base.md> <head.md> arguments.");
       process.exit(2);
     }
-    if (values.out !== undefined) {
-      assertWritableOutputFile(values.out, "--out", { rootDir: dirname(resolve(positionals[1])) });
+    const absBaseTarget = resolve(positionals[0]);
+    const absHeadTarget = resolve(positionals[1]);
+    const baseRootDir = existsSync(absBaseTarget) && statSync(absBaseTarget).isDirectory() ? absBaseTarget : dirname(absBaseTarget);
+    const headRootDir = existsSync(absHeadTarget) && statSync(absHeadTarget).isDirectory() ? absHeadTarget : dirname(absHeadTarget);
+    try {
+      if (values.out !== undefined) {
+        assertWritableOutputFile(values.out, "--out", { rootDir: headRootDir });
+      }
+      resolveDesignMdTarget(absBaseTarget, { rootDir: baseRootDir });
+      resolveDesignMdTarget(absHeadTarget, { rootDir: headRootDir });
+      const dRes = diffDesignMd(positionals[0], positionals[1], { baseContainmentRoot: baseRootDir, headContainmentRoot: headRootDir });
+      const outText = values.json
+        ? JSON.stringify(dRes, null, 2) + "\n"
+        : `# DESIGN.md Diff (${escCtl(dRes.baseFile)} -> ${escCtl(dRes.headFile)})\n- Added: ${dRes.tokens.addedCount}, Removed: ${dRes.tokens.removedCount}, Modified: ${dRes.tokens.modifiedCount}\n- Floor delta: ${dRes.findingsDelta.floorDelta}, Contrast delta: ${dRes.findingsDelta.contrastFailureDelta}, Regression: ${dRes.regression}\n`;
+      if (values.out) {
+        writeValidatedOutputFile(values.out, outText, { label: "--out", rootDir: headRootDir });
+      }
+      process.stdout.write(outText);
+      process.exit(values["fail-on-regression"] && dRes.regression ? 1 : 0);
+    } catch (err) {
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
     }
-    const dRes = diffDesignMd(positionals[0], positionals[1]);
-    const outText = values.json
-      ? JSON.stringify(dRes, null, 2) + "\n"
-      : `# DESIGN.md Diff (${dRes.baseFile} -> ${dRes.headFile})\n- Added: ${dRes.tokens.addedCount}, Removed: ${dRes.tokens.removedCount}, Modified: ${dRes.tokens.modifiedCount}\n- Floor delta: ${dRes.findingsDelta.floorDelta}, Contrast delta: ${dRes.findingsDelta.contrastFailureDelta}, Regression: ${dRes.regression}\n`;
-    if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), outText, "utf8");
-    }
-    process.stdout.write(outText);
-    process.exit(values["fail-on-regression"] && dRes.regression ? 1 : 0);
   }
 
   let values;
@@ -2905,7 +3244,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -2949,43 +3288,46 @@ function main() {
     try {
       assertWritableOutputFile(values.out, "--out", { rootDir });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
 
   if (values["fix-order"]) {
-    let dmFile;
     try {
       // A DESIGN.md symlink that resolves outside the workspace must never be rewritten.
-      dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
+      const dmFile = resolveDesignMdTarget(positionals[0], { rootDir });
+      const fixedText = fixSectionOrder(readDesignMdBounded(dmFile));
+      const writeDest = values.out
+        ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
+        : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
+      const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir });
+      const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
+      process.stdout.write(out);
+      process.exit(post.passed ? 0 : 1);
     } catch (err) {
       console.error(`Error: ${safeErr(err)}`);
-      process.exit(2);
+      process.exit(errorExitCode(err));
     }
-    const fixedText = fixSectionOrder(readFileSync(dmFile, "utf8"));
-    const writeDest = values.out ? resolve(values.out) : dmFile;
-    mkdirSync(dirname(writeDest), { recursive: true });
-    writeFileSync(writeDest, fixedText, "utf8");
-    const post = auditDesignMd(writeDest);
-    const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
-    process.stdout.write(out);
-    process.exit(post.passed ? 0 : 1);
   }
 
   let report;
   try {
     resolveDesignMdTarget(positionals[0], { rootDir }); // refuse a DESIGN.md symlink that leaves the workspace
-    report = auditDesignMd(positionals[0]);
+    report = auditDesignMd(positionals[0], { containmentRoot: rootDir });
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
-    process.exit(2);
+    process.exit(errorExitCode(err));
   }
 
   const output = values.json ? JSON.stringify(report, null, 2) + "\n" : renderDesignMdMarkdown(report);
   if (values.out) {
-    mkdirSync(dirname(resolve(values.out)), { recursive: true });
-    writeFileSync(resolve(values.out), output, "utf8");
+    try {
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(output);
   process.exit(report.passed ? 0 : 1);

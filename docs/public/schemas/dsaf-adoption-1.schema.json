@@ -389,10 +389,6 @@
           "ruleId",
           "tier",
           "severity",
-          "storyCoveragePct",
-          "exportedComponentsCount",
-          "coveredComponentsCount",
-          "missingStories",
           "message"
         ],
         "properties": {

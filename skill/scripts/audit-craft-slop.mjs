@@ -14,7 +14,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { parseDesignMd } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const CRAFT_SLOP_VERSION = "2026.12.4";
 
@@ -2128,6 +2129,15 @@ rounded:
         cards: [sharedCard, { ...sharedCard }],
       });
       assert.equal(dedupRes.counts.crampedPadding, 1, "Duplicate container/card entries must emit crampedPadding only once");
+
+      // Round 5: non-object snapshots (null, array, primitive) exit 2 with dsaf-error/1 instead of TypeError exit 3 or silent exit 0
+      for (const badBody of ["null", "[]", "123", '"hello"']) {
+        const badSnap = join(scratch, `bad-snap-${badBody.length}.json`);
+        writeFileSync(badSnap, badBody);
+        const badRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), badSnap, "--json"], { encoding: "utf8" });
+        assert.equal(badRes.status, 2, `snapshot ${badBody} must exit 2`);
+        assert.equal(JSON.parse(badRes.stdout).error?.code, "usage_or_input_error");
+      }
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);
@@ -2192,11 +2202,12 @@ function main() {
     console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
     process.exit(2);
   }
+  const snapRootDir = findGitRoot(dirname(snapPath)) || dirname(snapPath);
   if (values.out) {
     try {
-      assertWritableOutputFile(values.out, "--out");
+      assertWritableOutputFile(values.out, "--out", { rootDir: snapRootDir });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2205,7 +2216,11 @@ function main() {
   try {
     snap = JSON.parse(readFileSync(snapPath, "utf8"));
   } catch (err) {
-    console.error(`Error: Invalid JSON in ${snapPath}: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: Invalid JSON in ${snapPath}: ${safeErr(err)}`);
+    process.exit(2);
+  }
+  if (!snap || typeof snap !== "object" || Array.isArray(snap)) {
+    console.error(`Error: Invalid snapshot JSON in ${snapPath}: expected a JSON object.`);
     process.exit(2);
   }
 
@@ -2220,7 +2235,7 @@ function main() {
     try {
       brandDrift = evaluateBrandAgainstDesignMd(snap, values.brand);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2254,9 +2269,12 @@ function main() {
     : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${typographyCraft.counts.total} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
 
   if (values.out) {
-    const outAbs = resolve(values.out);
-    mkdirSync(dirname(outAbs), { recursive: true });
-    writeFileSync(outAbs, outStr, "utf8");
+    try {
+      writeValidatedOutputFile(values.out, outStr, { label: "--out", rootDir: snapRootDir });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(outStr);
   process.exit(report.passed ? 0 : 1);

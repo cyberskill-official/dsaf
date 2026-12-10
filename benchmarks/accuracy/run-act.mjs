@@ -7,11 +7,27 @@ import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCor
 
 
 const args = process.argv.slice(2);
-const check = args.includes("--check");
-const actDirArg = args.includes("--act-dir") ? args[args.indexOf("--act-dir") + 1] : null;
-if (args.includes("--act-dir") && !actDirArg) {
-  console.error("--act-dir needs a path");
-  process.exit(2);
+let check = false;
+let actDirArg = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "--check") {
+    check = true;
+  } else if (a === "--act-dir") {
+    if (actDirArg !== null) {
+      console.error("Duplicate --act-dir flag");
+      process.exit(2);
+    }
+    const next = args[++i];
+    if (!next || next.startsWith("-")) {
+      console.error("--act-dir needs a directory path");
+      process.exit(2);
+    }
+    actDirArg = next;
+  } else {
+    console.error(`Unknown argument: ${a}`);
+    process.exit(2);
+  }
 }
 
 const actDir = actDirArg || fetchCorpus();

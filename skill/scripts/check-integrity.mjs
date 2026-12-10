@@ -47,6 +47,7 @@ const REQUIRED_FILES = [
   "scripts/generate-personas.mjs",
   "scripts/fix-floor.mjs",
   "scripts/mcp-server.mjs",
+  "scripts/mcp-server-selftest.mjs",
   "scripts/recon.mjs",
   "scripts/audit-tokens.mjs",
   "scripts/audit-adoption.mjs",

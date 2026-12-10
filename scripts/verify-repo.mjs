@@ -9,10 +9,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, extname, join, posix, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CLI_COMMANDS, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "../skill/scripts/command-manifest.mjs";
 import { renderHtmlReport } from "../skill/scripts/generate-html-report.mjs";
@@ -43,7 +43,7 @@ function runNode(scriptPath, args = [], opts = {}) {
 
 function scanRepoTexts(dir, out = []) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (["node_modules", ".git", ".DS_Store", "audit-output", "dsaf-audit-output", "draft", "coverage", ".tmp", ".tmp-action-smoke"].includes(e.name)) {
+    if (["node_modules", ".git", ".DS_Store", ".cache", "audit-output", "dsaf-audit-output", "draft", "coverage", ".tmp", ".tmp-action-smoke"].includes(e.name)) {
       continue;
     }
     // Git-ignored VitePress build output and cache (docs/.vitepress/dist, docs/.vitepress/cache).
@@ -273,6 +273,8 @@ export function collectForbiddenPackProbes(repoRoot = REPO_ROOT) {
     "scripts",
     "examples",
     "benchmarks",
+    "tests",
+    "tests/api/run.mjs",
     ".github",
     ".claude-plugin",
     "plugins",
@@ -291,7 +293,7 @@ export function collectForbiddenPackProbes(repoRoot = REPO_ROOT) {
       if (e.isDirectory()) walk(full);
     }
   };
-  for (const top of ["docs", "fixtures", "scripts", "examples", "benchmarks", ".github", ".claude-plugin", "plugins"]) {
+  for (const top of ["docs", "fixtures", "scripts", "examples", "benchmarks", "tests", ".github", ".claude-plugin", "plugins"]) {
     walk(join(repoRoot, top));
   }
   if (existsSync(join(repoRoot, "action.yml"))) probes.add("action.yml");
@@ -315,7 +317,7 @@ export function isPackageFilesSafe(entries, forbiddenProbes = collectForbiddenPa
     if (!entry) return false;
     hasPositive = true;
     if (/(?:^|\/)\.\.(?:\/|$)/.test(entry)) return false;
-    if (/(?:^|[/,{])(?:\.?evolve|docs|fixtures|scripts|examples|benchmarks|\.github|\.claude-plugin|plugins|action\.yml)(?:[/,}]|$)/i.test(entry)) return false;
+    if (/(?:^|[/,{])(?:\.?evolve|docs|fixtures|scripts|examples|benchmarks|tests|\.github|\.claude-plugin|plugins|action\.yml)(?:[/,}]|$)/i.test(entry)) return false;
     if (forbiddenProbes.some((p) => globEntryMatchesPath(entry, p))) return false;
   }
   return hasPositive;
@@ -488,6 +490,7 @@ function main() {
     "plugins/**",
     "benchmarks/**",
     "!!benchmarks/**",
+    "tests/**",
     "action.yml",
   ];
   if (
@@ -507,7 +510,7 @@ function main() {
   const packRes =
     npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath)
       ? spawnSync(process.execPath, [npmExecPath, "pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8" })
-      : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8" });
+      : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"], { cwd: REPO_ROOT, encoding: "utf8", shell: process.platform === "win32" });
   if (packRes.error || packRes.status !== 0) {
     console.error(`ERROR: npm pack --dry-run --json failed: ${packRes.error?.message || packRes.stderr || packRes.stdout}`);
     process.exit(1);
@@ -526,7 +529,7 @@ function main() {
     console.error("ERROR: npm pack --dry-run --json produced an empty file list");
     process.exit(1);
   }
-  const packForbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
+  const packForbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|tests|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
   const leakedPackPaths = packedFiles.filter((p) => packForbiddenRe.test(p));
   if (leakedPackPaths.length > 0) {
     console.error(`ERROR: non-publishable repo path(s) leaked into npm tarball: ${leakedPackPaths.join(", ")}`);
@@ -602,57 +605,593 @@ function main() {
     assert.equal(costs.version, pkg.version, `scripts/command-costs.json version (${costs.version}) !== ${pkg.version}`);
     assert.equal(MANIFEST_VERSION, pkg.version, `command-manifest.mjs MANIFEST_VERSION !== ${pkg.version}`);
 
+    const REGEX_PREFIX_KW = new Set(["return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "await", "yield", "new", "else", "do", "default", "debugger", "break", "continue"]);
+    const PAREN_CTRL_KW = new Set(["if", "while", "for", "with"]);
+    const extractLocalImports = (src) => {
+      const specs = [];
+      const n = src.length;
+      let i = 0;
+      if (src.startsWith("#!")) {
+        while (i < n && src[i] !== "\n") i++;
+      }
+      const skipWsComments = () => {
+        let sawNl = false;
+        while (i < n) {
+          const c = src[i];
+          if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+            if (c === "\r" || c === "\n") sawNl = true;
+            i++;
+            continue;
+          }
+          if (c === "/" && src[i + 1] === "/") {
+            i += 2;
+            while (i < n && src[i] !== "\n") {
+              if (src[i] === "\r") sawNl = true;
+              i++;
+            }
+            continue;
+          }
+          if (c === "/" && src[i + 1] === "*") {
+            i += 2;
+            while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
+              if (src[i] === "\n" || src[i] === "\r") sawNl = true;
+              i++;
+            }
+            if (i + 1 < n && src[i] === "*" && src[i + 1] === "/") i += 2;
+            else i = n;
+            continue;
+          }
+          break;
+        }
+        return sawNl;
+      };
+      const skipRegexLiteral = () => {
+        i++; // consume '/'
+        let inClass = false;
+        while (i < n) {
+          const rc = src[i];
+          if (rc === "\\" && i + 1 < n) {
+            if (src[i + 1] === "\n" || src[i + 1] === "\r") break;
+            i += 2;
+            continue;
+          }
+          if (rc === "\n" || rc === "\r") break;
+          if (rc === "[") { inClass = true; i++; continue; }
+          if (rc === "]" && inClass) { inClass = false; i++; continue; }
+          if (rc === "/" && !inClass) {
+            i++;
+            while (i < n && src[i] >= "a" && src[i] <= "z") i++;
+            return;
+          }
+          i++;
+        }
+      };
+      const readQuoted = () => {
+        const q = src[i];
+        if (q !== '"' && q !== "'") return null;
+        let out = "";
+        i++;
+        while (i < n && src[i] !== q) {
+          if (src[i] === "\\" && i + 1 < n) {
+            out += src[i + 1];
+            i += 2;
+            continue;
+          }
+          if (src[i] === "\n") return null;
+          out += src[i];
+          i++;
+        }
+        if (src[i] !== q) return null;
+        i++;
+        return out;
+      };
+      const skipStringOrTpl = () => {
+        const q = src[i];
+        if (q === '"' || q === "'") {
+          i++;
+          while (i < n && src[i] !== q) {
+            if (src[i] === "\\" && i + 1 < n) i += 2;
+            else i++;
+          }
+          if (src[i] === q) i++;
+          return true;
+        }
+        if (q === "`") {
+          const stack = [{ braces: 0, canRegex: false, lastCtrlKw: false, parenCtrl: [], prevDot: false, prevInt: false, afterDecDot: false }];
+          i++;
+          while (i < n && stack.length > 0) {
+            const top = stack[stack.length - 1];
+            const c = src[i];
+            if (top.braces === 0) {
+              if (c === "\\" && i + 1 < n) { i += 2; continue; }
+              if (c === "`") { stack.pop(); i++; continue; }
+              if (c === "$" && src[i + 1] === "{") { stack.push({ braces: 1, canRegex: true, lastCtrlKw: false, parenCtrl: [], prevDot: false, prevInt: false, afterDecDot: false }); i += 2; continue; }
+              i++;
+            } else {
+              if (c === " " || c === "\t" || c === "\r" || c === "\n" || (c === "/" && (src[i + 1] === "/" || src[i + 1] === "*"))) {
+                skipWsComments();
+                top.prevInt = false;
+                top.afterDecDot = false;
+                continue;
+              }
+              if (c === '"' || c === "'" || c === "`") {
+                skipStringOrTpl();
+                top.canRegex = false;
+                top.lastCtrlKw = false;
+                top.prevDot = false;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                continue;
+              }
+              if (c === "/" && src[i + 1] !== "/" && src[i + 1] !== "*") {
+                if (top.canRegex) {
+                  skipRegexLiteral();
+                  top.canRegex = false;
+                } else {
+                  i++;
+                  top.canRegex = true;
+                }
+                top.lastCtrlKw = false;
+                top.prevDot = false;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                continue;
+              }
+              if (c === "{") { top.braces++; top.canRegex = true; top.lastCtrlKw = false; top.prevDot = false; top.prevInt = false; top.afterDecDot = false; i++; continue; }
+              if (c === "}") {
+                top.braces--;
+                if (top.braces === 0) stack.pop();
+                else { top.canRegex = true; top.lastCtrlKw = false; top.prevDot = false; top.prevInt = false; top.afterDecDot = false; }
+                i++;
+                continue;
+              }
+              if (c === "(") { top.parenCtrl.push(top.lastCtrlKw); top.canRegex = true; top.lastCtrlKw = false; top.prevDot = false; top.prevInt = false; top.afterDecDot = false; i++; continue; }
+              if (c === ")") { top.canRegex = Boolean(top.parenCtrl.pop()); top.lastCtrlKw = false; top.prevDot = false; top.prevInt = false; top.afterDecDot = false; i++; continue; }
+              if ((c === "+" && src[i + 1] === "+") || (c === "-" && src[i + 1] === "-")) {
+                top.lastCtrlKw = false;
+                top.prevDot = false;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                i += 2;
+                continue;
+              }
+              if (c === "." && src[i + 1] === "." && src[i + 2] === ".") {
+                top.lastCtrlKw = false;
+                top.prevDot = false;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                top.canRegex = true;
+                i += 3;
+                continue;
+              }
+              if (isIdChar(c)) {
+                const start = i;
+                while (i < n && isIdChar(src[i])) i++;
+                const word = src.slice(start, i);
+                top.canRegex = !top.prevDot && REGEX_PREFIX_KW.has(word);
+                top.lastCtrlKw = top.prevDot ? false : word === "await" ? top.lastCtrlKw : PAREN_CTRL_KW.has(word);
+                top.prevInt = !top.afterDecDot && !top.prevDot && /^(?:0|[1-9][0-9_]*)$/.test(word);
+                top.afterDecDot = false;
+                top.prevDot = false;
+                continue;
+              }
+              top.lastCtrlKw = false;
+              if (c === ".") {
+                if (top.prevInt) {
+                  top.prevDot = false;
+                  top.afterDecDot = true;
+                } else {
+                  top.prevDot = true;
+                  top.afterDecDot = false;
+                }
+                top.prevInt = false;
+                top.canRegex = false;
+              } else if (c === "#") {
+                top.prevDot = true;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                top.canRegex = false;
+              } else {
+                top.prevDot = false;
+                top.prevInt = false;
+                top.afterDecDot = false;
+                if (c === "]") top.canRegex = false;
+                else if (";,=:?!&|*^~<>+-%".includes(c)) top.canRegex = true;
+              }
+              i++;
+            }
+          }
+          return true;
+        }
+        return false;
+      };
+      const isIdChar = (ch) => ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+      let atStmtBoundary = true;
+      let canStartRegex = true;
+      let sawAfterImportSpec = false;
+      let prevWasDot = false;
+      let prevWasInt = false;
+      let afterDecDot = false;
+      let lastCtrlKw = false;
+      const parenCtrlStack = [];
+      let braceDepth = 0;
+      let parenDepth = 0;
+      while (i < n) {
+        const beforeWs = i;
+        const sawNl = skipWsComments();
+        if (i !== beforeWs) {
+          prevWasInt = false;
+          afterDecDot = false;
+          if (sawNl && braceDepth === 0 && parenDepth === 0) {
+            if (!prevWasDot) atStmtBoundary = true;
+            if (sawAfterImportSpec) {
+              canStartRegex = true;
+              sawAfterImportSpec = false;
+            }
+          }
+        }
+        if (i >= n) break;
+        const c = src[i];
+        if (c === '"' || c === "'" || c === "`") {
+          skipStringOrTpl();
+          atStmtBoundary = false;
+          canStartRegex = false;
+          sawAfterImportSpec = false;
+          prevWasDot = false;
+          prevWasInt = false;
+          afterDecDot = false;
+          lastCtrlKw = false;
+          continue;
+        }
+        if (c === "/" && src[i + 1] !== "/" && src[i + 1] !== "*") {
+          if (canStartRegex) {
+            skipRegexLiteral();
+            canStartRegex = false;
+          } else {
+            i++;
+            canStartRegex = true;
+          }
+          atStmtBoundary = false;
+          sawAfterImportSpec = false;
+          prevWasDot = false;
+          prevWasInt = false;
+          afterDecDot = false;
+          lastCtrlKw = false;
+          continue;
+        }
+        if (c === ";") { i++; atStmtBoundary = true; canStartRegex = true; sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; continue; }
+        if (c === "{") { braceDepth++; i++; atStmtBoundary = false; canStartRegex = true; sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; continue; }
+        if (c === "}") { if (braceDepth > 0) braceDepth--; i++; atStmtBoundary = braceDepth === 0; canStartRegex = true; sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; continue; }
+        if (c === "(") { parenDepth++; parenCtrlStack.push(lastCtrlKw); i++; atStmtBoundary = false; canStartRegex = true; sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; continue; }
+        if (c === ")") { if (parenDepth > 0) parenDepth--; i++; atStmtBoundary = false; canStartRegex = Boolean(parenCtrlStack.pop()); sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; continue; }
+        if ((c === "+" && src[i + 1] === "+") || (c === "-" && src[i + 1] === "-")) {
+          i += 2;
+          atStmtBoundary = false;
+          sawAfterImportSpec = false;
+          prevWasDot = false;
+          prevWasInt = false;
+          afterDecDot = false;
+          lastCtrlKw = false;
+          continue;
+        }
+        if (c === "." && src[i + 1] === "." && src[i + 2] === ".") {
+          i += 3;
+          atStmtBoundary = false;
+          sawAfterImportSpec = false;
+          prevWasDot = false;
+          prevWasInt = false;
+          afterDecDot = false;
+          lastCtrlKw = false;
+          canStartRegex = true;
+          continue;
+        }
+        if (atStmtBoundary && braceDepth === 0 && parenDepth === 0 && (src.startsWith("import", i) || src.startsWith("export", i))) {
+          const kw = src.startsWith("import", i) ? "import" : "export";
+          if (!isIdChar(src[i + 6])) {
+            i += 6;
+            skipWsComments();
+            if (kw === "import" && (src[i] === '"' || src[i] === "'")) {
+              const s = readQuoted();
+              if (s) specs.push(s);
+              atStmtBoundary = false;
+              canStartRegex = false;
+              sawAfterImportSpec = true;
+              prevWasDot = false;
+              prevWasInt = false;
+              afterDecDot = false;
+              lastCtrlKw = false;
+              continue;
+            }
+            if (kw === "export" && src[i] !== "*" && src[i] !== "{") {
+              if (src.startsWith("type", i) && !isIdChar(src[i + 4])) {
+                i += 4;
+                skipWsComments();
+              }
+              if (src[i] !== "*" && src[i] !== "{") {
+                atStmtBoundary = false;
+                canStartRegex = true;
+                sawAfterImportSpec = false;
+                prevWasDot = false;
+                prevWasInt = false;
+                afterDecDot = false;
+                lastCtrlKw = false;
+                continue;
+              }
+            }
+            if (kw === "import" && (src[i] === "(" || src[i] === ".")) {
+              atStmtBoundary = false;
+              canStartRegex = src[i] === "(";
+              sawAfterImportSpec = false;
+              prevWasDot = src[i] === ".";
+              prevWasInt = false;
+              afterDecDot = false;
+              lastCtrlKw = false;
+              continue;
+            }
+            let innerBrace = 0;
+            let sawOpenBrace = false;
+            while (i < n) {
+              skipWsComments();
+              if (i >= n) break;
+              const sc = src[i];
+              if (sc === '"' || sc === "'" || sc === "`") { skipStringOrTpl(); continue; }
+              if (sc === ";") { i++; atStmtBoundary = true; canStartRegex = true; sawAfterImportSpec = false; prevWasDot = false; prevWasInt = false; afterDecDot = false; lastCtrlKw = false; break; }
+              if (sc === "{") { innerBrace++; sawOpenBrace = true; i++; continue; }
+              if (sc === "}") {
+                if (innerBrace > 0) {
+                  innerBrace--;
+                  i++;
+                  if (kw === "export" && sawOpenBrace && innerBrace === 0) {
+                    skipWsComments();
+                    if (src.startsWith("from", i) && !isIdChar(src[i + 4])) {
+                      i += 4;
+                      skipWsComments();
+                      const s = readQuoted();
+                      if (s) specs.push(s);
+                      atStmtBoundary = false;
+                      canStartRegex = false;
+                      sawAfterImportSpec = true;
+                    } else {
+                      atStmtBoundary = true;
+                      canStartRegex = true;
+                      sawAfterImportSpec = false;
+                    }
+                    prevWasDot = false;
+                    prevWasInt = false;
+                    afterDecDot = false;
+                    lastCtrlKw = false;
+                    break;
+                  }
+                } else {
+                  braceDepth = Math.max(0, braceDepth - 1);
+                  i++;
+                  atStmtBoundary = braceDepth === 0;
+                  canStartRegex = true;
+                  sawAfterImportSpec = false;
+                  prevWasDot = false;
+                  prevWasInt = false;
+                  afterDecDot = false;
+                  lastCtrlKw = false;
+                  break;
+                }
+                continue;
+              }
+              if (innerBrace === 0 && src.startsWith("from", i) && !isIdChar(src[i - 1]) && !isIdChar(src[i + 4])) {
+                const savedI = i;
+                i += 4;
+                skipWsComments();
+                const s = readQuoted();
+                if (s) {
+                  specs.push(s);
+                  atStmtBoundary = false;
+                  canStartRegex = false;
+                  sawAfterImportSpec = true;
+                  prevWasDot = false;
+                  prevWasInt = false;
+                  afterDecDot = false;
+                  lastCtrlKw = false;
+                  break;
+                }
+                i = savedI + 4;
+                continue;
+              }
+              if (isIdChar(sc)) {
+                while (i < n && isIdChar(src[i])) i++;
+              } else {
+                i++;
+              }
+            }
+            continue;
+          }
+        }
+        if (isIdChar(c)) {
+          const start = i;
+          while (i < n && isIdChar(src[i])) i++;
+          const word = src.slice(start, i);
+          atStmtBoundary = false;
+          canStartRegex = !prevWasDot && REGEX_PREFIX_KW.has(word);
+          lastCtrlKw = prevWasDot ? false : word === "await" ? lastCtrlKw : PAREN_CTRL_KW.has(word);
+          sawAfterImportSpec = false;
+          prevWasInt = !afterDecDot && !prevWasDot && /^(?:0|[1-9][0-9_]*)$/.test(word);
+          afterDecDot = false;
+          prevWasDot = false;
+        } else {
+          i++;
+          atStmtBoundary = false;
+          sawAfterImportSpec = false;
+          lastCtrlKw = false;
+          if (c === ".") {
+            if (prevWasInt) {
+              prevWasDot = false;
+              afterDecDot = true;
+            } else {
+              prevWasDot = true;
+              afterDecDot = false;
+            }
+            prevWasInt = false;
+            canStartRegex = false;
+          } else if (c === "#") {
+            prevWasDot = true;
+            prevWasInt = false;
+            afterDecDot = false;
+            canStartRegex = false;
+          } else {
+            prevWasDot = false;
+            prevWasInt = false;
+            afterDecDot = false;
+            if (c === "]") canStartRegex = false;
+            else if ("[,=:?!&|*^~<>+-%".includes(c)) canStartRegex = true;
+          }
+        }
+      }
+      return specs;
+    };
+
+    // Sanity check for extractLocalImports lexer edge cases
+    assert.deepEqual(extractLocalImports("#!/usr/bin/env node\nconst x = 1\nimport './a.mjs'\n"), ["./a.mjs"]);
+    assert.deepEqual(extractLocalImports("import './a.mjs'\n/'/.test('x')\nimport './b.mjs'\n"), ["./a.mjs", "./b.mjs"]);
+    assert.deepEqual(extractLocalImports("const x = obj.default / 2; const y = \"'\"; import './c.mjs'\n"), ["./c.mjs"]);
+    assert.deepEqual(extractLocalImports("const re = /['\"`]/g\nimport './b.mjs'\n"), ["./b.mjs"]);
+    assert.deepEqual(extractLocalImports("export { foo }\nimport './c.mjs'\n"), ["./c.mjs"]);
+    assert.deepEqual(extractLocalImports("export * from './d.mjs'\nexport { x } from './e.mjs'\n"), ["./d.mjs", "./e.mjs"]);
+    assert.deepEqual(
+      extractLocalImports('const s = "import \'./bad1.mjs\'";\n/* import \'./bad2.mjs\' */\n// import \'./bad3.mjs\'\nconst t = `hello ${1 + 2} import \'./bad4.mjs\'`;\nimport \'./f.mjs\'\n'),
+      ["./f.mjs"]
+    );
+    assert.deepEqual(extractLocalImports("import.meta.url\nimport './g.mjs'\n"), ["./g.mjs"]);
+    assert.deepEqual(extractLocalImports("const t = `${/'/.test(a)} ${/{/.test(b)}`;\nimport './h.mjs'\n"), ["./h.mjs"]);
+    assert.deepEqual(extractLocalImports("if (cond) /'/.test(x);\nimport './i.mjs'\n"), ["./i.mjs"]);
+    assert.deepEqual(extractLocalImports("import from from './j.mjs'\nimport * as from from './k.mjs'\nexport * as from from './l.mjs'\n"), ["./j.mjs", "./k.mjs", "./l.mjs"]);
+    assert.deepEqual(extractLocalImports("export default /'/.test('x');\nimport './m.mjs';\n"), ["./m.mjs"]);
+    assert.deepEqual(extractLocalImports("async function f(y){ for await (const x of y) /'/.test(x); }\nimport './n.mjs';\n"), ["./n.mjs"]);
+    assert.deepEqual(extractLocalImports("debugger\n/'/.test('x');\nimport './o.mjs';\n"), ["./o.mjs"]);
+    assert.deepEqual(extractLocalImports("const x = obj.\n  export * 2;\nimport './p.mjs';\n"), ["./p.mjs"]);
+    assert.deepEqual(extractLocalImports("const a = [...await /'/.exec(s)];\nimport './q.mjs';\n"), ["./q.mjs"]);
+    assert.deepEqual(extractLocalImports("1.\nif (a) /'/.test(b);\nimport './r.mjs';\n"), ["./r.mjs"]);
+    assert.deepEqual(extractLocalImports("const t = `${[...await /'/.exec(s)]}`;\nimport './s.mjs';\n"), ["./s.mjs"]);
+    assert.deepEqual(extractLocalImports("const x = 1.5.default / 2; const y = \"'\";\nimport './t.mjs';\n"), ["./t.mjs"]);
+    assert.deepEqual(extractLocalImports("class C { #default = 1; f() { return this.#default / 2; } }\nimport './u.mjs' // /\n"), ["./u.mjs"]);
+    assert.deepEqual(extractLocalImports("class C { #in = 1; f() { return `${this.#in / 2} '`; } }\nimport './v.mjs'\n"), ["./v.mjs"]);
+    assert.deepEqual(extractLocalImports("while (a) {\n  if (b) break\n  /'/.test(c)\n}\nimport './w.mjs'\n"), ["./w.mjs"]);
+    assert.deepEqual(extractLocalImports("while (a) {\n  if (b) continue\n  /'/.test(c)\n}\nimport './x.mjs'\n"), ["./x.mjs"]);
+
     const collectStaticClosure = (entryRel, seen = new Set()) => {
       if (seen.has(entryRel)) return seen;
       seen.add(entryRel);
       const abs = join(REPO_ROOT, entryRel);
       const src = readFileSync(abs, "utf8");
-      for (const m of src.matchAll(/^\s*(?:import|export)\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)) {
-        const spec = m[1];
-        if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
-        const childRel = relative(REPO_ROOT, resolve(dirname(abs), spec)).replace(/\\/g, "/");
+      for (const spec of extractLocalImports(src)) {
+        let childRel = null;
+        if (spec.startsWith("./") || spec.startsWith("../")) {
+          childRel = relative(REPO_ROOT, resolve(dirname(abs), spec)).replace(/\\/g, "/");
+        } else if (spec === "@cyberskill/dsaf") {
+          childRel = "skill/scripts/index.mjs";
+        } else if (spec.startsWith("@cyberskill/dsaf/")) {
+          childRel = spec.slice("@cyberskill/dsaf/".length);
+        }
+        if (!childRel || !existsSync(join(REPO_ROOT, childRel))) continue;
         collectStaticClosure(childRel, seen);
       }
       return seen;
     };
 
     const budgetEnv = { ...process.env, DSAF_NO_UPDATE_CHECK: "1" };
-    for (const [entryRel, cfg] of Object.entries(costs.entrypoints || {})) {
-      const closure = [...collectStaticClosure(entryRel)];
-      const totalBytes = closure.reduce((sum, rel) => sum + statSync(join(REPO_ROOT, rel)).size, 0);
-      if (closure.length > cfg.maxStaticModules) {
-        console.error(`ERROR: ${entryRel} staticModules (${closure.length}) exceeded budget (${cfg.maxStaticModules}): ${closure.join(", ")}`);
-        process.exit(1);
-      }
-      if (totalBytes > cfg.maxStaticBytes) {
-        console.error(`ERROR: ${entryRel} staticBytes (${totalBytes}) exceeded budget (${cfg.maxStaticBytes})`);
-        process.exit(1);
-      }
-      for (const forbidden of cfg.forbiddenStaticImports || []) {
-        if (closure.includes(forbidden)) {
-          console.error(`ERROR: ${entryRel} statically imports forbidden heavy module '${forbidden}'`);
-          process.exit(1);
+    const repoReal = realpathSync(REPO_ROOT);
+    let rtProbeDir = "";
+    let budgetError = null;
+    try {
+      rtProbeDir = mkdtempSync(join(tmpdir(), "dsaf-rtmods-"));
+      const rtHookCode = [
+        'import { appendFileSync, realpathSync } from "node:fs";',
+        'import { isAbsolute, relative, sep } from "node:path";',
+        'import { fileURLToPath } from "node:url";',
+        'let outFile = "", repoRoot = "";',
+        'export async function initialize(data) { outFile = data?.outFile || ""; repoRoot = data?.repoRoot || ""; }',
+        'export async function resolve(specifier, context, nextResolve) {',
+        '  const res = await nextResolve(specifier, context);',
+        '  if (outFile && repoRoot && res?.url?.startsWith("file://")) {',
+        '    let fp = fileURLToPath(res.url);',
+        '    try { fp = realpathSync(fp); } catch {}',
+        '    const rel = relative(repoRoot, fp);',
+        '    if (rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel) && !rel.split(sep).includes("node_modules")) {',
+        '      appendFileSync(outFile, rel.replace(/\\\\/g, "/") + "\\n");',
+        '    }',
+        '  }',
+        '  return res;',
+        '}',
+      ].join("\n");
+      const rtRegisterFile = join(rtProbeDir, "register.mjs");
+      writeFileSync(
+        rtRegisterFile,
+        `import { register } from "node:module";\nconst hookUrl = ${JSON.stringify(pathToFileURL(join(rtProbeDir, "hook.mjs")).href)};\nregister(hookUrl, { data: { outFile: process.env.DSAF_RT_MOD_OUT, repoRoot: process.env.DSAF_RT_MOD_REPO } });\n`
+      );
+      writeFileSync(join(rtProbeDir, "hook.mjs"), rtHookCode);
+      for (const [entryRel, cfg] of Object.entries(costs.entrypoints || {})) {
+        const closure = [...collectStaticClosure(entryRel)];
+        const totalBytes = closure.reduce((sum, rel) => sum + statSync(join(REPO_ROOT, rel)).size, 0);
+        if (closure.length > cfg.maxStaticModules) {
+          throw new Error(`ERROR: ${entryRel} staticModules (${closure.length}) exceeded budget (${cfg.maxStaticModules}): ${closure.join(", ")}`);
+        }
+        if (totalBytes > cfg.maxStaticBytes) {
+          throw new Error(`ERROR: ${entryRel} staticBytes (${totalBytes}) exceeded budget (${cfg.maxStaticBytes})`);
+        }
+        for (const forbidden of cfg.forbiddenStaticImports || []) {
+          if (closure.includes(forbidden)) {
+            throw new Error(`ERROR: ${entryRel} statically imports forbidden heavy module '${forbidden}'`);
+          }
+        }
+        for (const [cmdName, cmdCfg] of Object.entries(cfg.commands || {})) {
+          const stdinInput = Array.isArray(cmdCfg.stdinNdjson) ? cmdCfg.stdinNdjson.join("\n") + "\n" : undefined;
+          const t0 = performance.now();
+          const res = spawnSync(process.execPath, [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])], {
+            cwd: REPO_ROOT,
+            input: stdinInput,
+            encoding: "utf8",
+            env: budgetEnv,
+          });
+          const elapsedMs = Math.round(performance.now() - t0);
+          if (res.status !== 0) {
+            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' failed (status=${res.status}): ${res.stderr}`);
+          }
+          if (elapsedMs > cmdCfg.maxColdStartMs) {
+            throw new Error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${cmdCfg.maxColdStartMs}ms`);
+          }
+          if (typeof cmdCfg.maxRuntimeModules === "number") {
+            const modLog = join(rtProbeDir, `${cmdName.replace(/[^A-Za-z0-9_-]/g, "_")}.log`);
+            writeFileSync(modLog, "");
+            const importFlag = `--import=${pathToFileURL(rtRegisterFile).href}`;
+            const nextNodeOpts = [budgetEnv.NODE_OPTIONS, importFlag].filter(Boolean).join(" ");
+            const probeRes = spawnSync(
+              process.execPath,
+              [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])],
+              {
+                cwd: REPO_ROOT,
+                input: stdinInput,
+                encoding: "utf8",
+                env: { ...budgetEnv, NODE_OPTIONS: nextNodeOpts, DSAF_RT_MOD_OUT: modLog, DSAF_RT_MOD_REPO: repoReal },
+              }
+            );
+            if (probeRes.status !== 0) {
+              throw new Error(`ERROR: runtime-module probe '${entryRel} ${cmdName}' failed: ${probeRes.stderr}`);
+            }
+            const loadedMods = [...new Set(readFileSync(modLog, "utf8").split(/\r?\n/).filter(Boolean))];
+            if (loadedMods.length === 0) {
+              throw new Error(`ERROR: '${entryRel} ${cmdName}' recorded 0 local modules (runtime probe hook malfunctioned)`);
+            }
+            if (loadedMods.length > cmdCfg.maxRuntimeModules) {
+              throw new Error(`ERROR: '${entryRel} ${cmdName}' loaded ${loadedMods.length} local modules > maxRuntimeModules=${cmdCfg.maxRuntimeModules}: ${loadedMods.join(", ")}`);
+            }
+          }
         }
       }
-      for (const [cmdName, cmdCfg] of Object.entries(cfg.commands || {})) {
-        const stdinInput = Array.isArray(cmdCfg.stdinNdjson) ? cmdCfg.stdinNdjson.join("\n") + "\n" : undefined;
-        const t0 = performance.now();
-        const res = spawnSync(process.execPath, [join(REPO_ROOT, entryRel), ...(cmdCfg.args || [])], {
-          cwd: REPO_ROOT,
-          input: stdinInput,
-          encoding: "utf8",
-          env: budgetEnv,
-        });
-        const elapsedMs = Math.round(performance.now() - t0);
-        if (res.status !== 0) {
-          console.error(`ERROR: cost-budget command '${entryRel} ${cmdName}' failed (status=${res.status}): ${res.stderr}`);
-          process.exit(1);
-        }
-        if (elapsedMs > cmdCfg.maxColdStartMs) {
-          console.error(`ERROR: cost-budget command '${entryRel} ${cmdName}' cold start ${elapsedMs}ms > ${cmdCfg.maxColdStartMs}ms`);
-          process.exit(1);
-        }
-      }
+    } catch (err) {
+      budgetError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (rtProbeDir) rmSync(rtProbeDir, { recursive: true, force: true });
+    }
+    if (budgetError) {
+      console.error(budgetError);
+      process.exit(1);
     }
 
     const manifestCliRes = spawnSync(process.execPath, [cliPath, "manifest", "--json"], {

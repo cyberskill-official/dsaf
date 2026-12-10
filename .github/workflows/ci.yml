@@ -10,11 +10,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same ref replaces the run in progress: macOS runners are scarce, and queued jobs of stale commits
-# were being cancelled by the 15-minute pickup limit, which failed the run without a single step having started.
+# Pull requests cancel superseded runs in progress to protect scarce macOS runners; main/release pushes run every commit to completion.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -29,6 +28,8 @@ jobs:
         node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ matrix.node-version }}
@@ -64,13 +65,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
-      - name: Install Playwright & axe-core into isolated temp dir
+      - name: Install Playwright, axe-core & Ajv into isolated temp dir
         run: |
           mkdir -p /tmp/dsaf-pw
-          npm install --prefix /tmp/dsaf-pw --no-save playwright@1.65.1 axe-core@4.14.1
+          npm install --prefix /tmp/dsaf-pw --no-save playwright@1.65.1 axe-core@4.14.1 ajv@8.17.1
           /tmp/dsaf-pw/node_modules/.bin/playwright install chromium --with-deps
       - name: Verify Canonical Preview Shell, Live Report, Storybook Static, Product App & Defect Detection
         env:
@@ -81,8 +84,12 @@ jobs:
           node bin/dsaf.mjs runtime docs/public/demo/sample-report.html --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
           node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-app/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
           node bin/dsaf.mjs runtime --storybook fixtures/synthetic/storybook-static/index.json --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
-          if node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-defects/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js; then
-            echo "ERROR: defect fixture unexpectedly passed!"
+          set +e
+          node bin/dsaf.mjs runtime fixtures/synthetic/mode-p-defects/index.html --live --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          DEFECT_RC=$?
+          set -e
+          if [ "$DEFECT_RC" -ne 1 ]; then
+            echo "ERROR: defect fixture exited $DEFECT_RC (expected 1)!"
             exit 1
           fi
           echo "DEFECT_FIXTURE_FAILED_AS_EXPECTED"
@@ -91,21 +98,53 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Dogfood DSAF on the built home page
+      - name: Dogfood DSAF on the built docs site
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
+          NO_PROXY: localhost,127.0.0.1,::1
+          no_proxy: localhost,127.0.0.1,::1
         # Audited over HTTP, not as a file: the build references root-relative /assets/... paths,
         # so docs/.vitepress/dist/index.html opened from disk is an unstyled page.
         run: |
-          (cd docs && npm run preview -- --port 4173 > /tmp/dsaf-site-preview.log 2>&1 &)
-          for i in $(seq 1 30); do curl -sf http://localhost:4173/ > /dev/null && break; sleep 1; done
-          node bin/dsaf.mjs runtime http://localhost:4173/ --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          PORT=$(node -e 'const net=require("node:net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')
+          (cd docs && exec ./node_modules/.bin/vitepress preview --host 127.0.0.1 --port "$PORT" --strictPort > /tmp/dsaf-site-preview.log 2>&1) &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
+          READY=0
+          for i in $(seq 1 30); do
+            if ! kill -0 "$SRV_PID" 2>/dev/null; then
+              break
+            fi
+            if curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/" > /dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            cat /tmp/dsaf-site-preview.log || true
+            exit 1
+          fi
+          node bin/dsaf.mjs runtime "http://127.0.0.1:${PORT}/" --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime "http://127.0.0.1:${PORT}/getting-started.html" --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+          node bin/dsaf.mjs runtime "http://127.0.0.1:${PORT}/rules-reference.html" --live --skip-shell-check --extended-viewports --axe /tmp/dsaf-pw/node_modules/axe-core/axe.min.js
+      - name: Validate JSON Schemas with Playwright & Ajv (Draft 2020-12)
+        env:
+          NODE_PATH: /tmp/dsaf-pw/node_modules
+          DSAF_REQUIRE_AJV: "1"
+          DSAF_REQUIRE_PLAYWRIGHT: "1"
+        run: |
+          node --test tests/schemas/run.mjs
       - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
           DSAF_PROFILE: strict
         run: |
-          node skill/scripts/audit-runtime.mjs --self-test > /tmp/dsaf-runtime-self-test.log
+          if ! node skill/scripts/audit-runtime.mjs --self-test > /tmp/dsaf-runtime-self-test.log 2>&1; then
+            tail -n 60 /tmp/dsaf-runtime-self-test.log || true
+            exit 1
+          fi
+          cat /tmp/dsaf-runtime-self-test.log
           grep -E '^RUNTIME_RULE_COVERAGE: [0-9]+/[0-9]+ rule ids asserted' /tmp/dsaf-runtime-self-test.log
           node benchmarks/accuracy/run-forensic-runtime.mjs --check
       - name: Type-check the public API (index.d.ts) with a pinned TypeScript installed outside the repo
@@ -120,6 +159,8 @@ jobs:
     needs: verify
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
@@ -149,6 +190,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22

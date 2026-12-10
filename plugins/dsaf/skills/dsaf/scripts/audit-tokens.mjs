@@ -24,9 +24,15 @@ import {
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines } from "./dsaf-hook.mjs";
 import { errorExitCode,
   assertFailOn,
+  assertGateProfile,
+  applyCentralWaivers,
+  applyGateProfile,
+  DEFAULT_GATE_PROFILE,
   EXIT_CODES_HELP,
   exitAfterStdoutFlush,
   failOnBlockingCount,
+  loadWaivers,
+  parseRuleSet,
   parseSarifMaxResults,
   portableTargetPath,
   applyIgnores,
@@ -72,8 +78,10 @@ import { errorExitCode,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
+  writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { startWorkers } from "./worker-pool.mjs";
 
 const SKIP_DIRS = new Set([
@@ -120,13 +128,32 @@ const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/gi;
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
-export function cloneSafeDtcgValue(val) {
+const MAX_EXTENDS_NODES = 100_000;
+const MAX_EXTENDS_DEPTH = 64;
+
+export function cloneSafeDtcgValue(val, budget = null, depth = 0) {
+  if (budget && (budget.exceeded || ++budget.nodes > budget.limit)) {
+    budget.exceeded = true;
+    return !val || typeof val !== "object" ? null : Array.isArray(val) ? [] : {};
+  }
   if (!val || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(cloneSafeDtcgValue);
+  if (depth > MAX_EXTENDS_DEPTH) {
+    if (budget) budget.exceeded = true;
+    return Array.isArray(val) ? [] : {};
+  }
+  if (Array.isArray(val)) {
+    const outArr = [];
+    for (const item of val) {
+      if (budget && budget.exceeded) break;
+      outArr.push(cloneSafeDtcgValue(item, budget, depth + 1));
+    }
+    return outArr;
+  }
   const out = {};
   for (const [k, v] of Object.entries(val)) {
     if (DANGEROUS_OBJ_KEYS.has(k)) continue;
-    out[k] = cloneSafeDtcgValue(v);
+    if (budget && budget.exceeded) break;
+    out[k] = cloneSafeDtcgValue(v, budget, depth + 1);
   }
   return out;
 }
@@ -171,8 +198,8 @@ function isW3cDimensionObj(obj) {
   return Object.keys(obj).every((k) => k.startsWith("$") || allowedKeys.has(k));
 }
 
-function hasNestedTokenDescendant(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+function hasNestedTokenDescendant(obj, depth = 0) {
+  if (depth > MAX_EXTENDS_DEPTH || !obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
     if (DANGEROUS_OBJ_KEYS.has(k) || (k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -181,7 +208,7 @@ function hasNestedTokenDescendant(obj) {
         (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
         (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
-        hasNestedTokenDescendant(v)
+        hasNestedTokenDescendant(v, depth + 1)
       ) {
         return true;
       }
@@ -235,9 +262,10 @@ function isMetaOnlyTokenOverride(obj) {
   return keys.every((k) => (k.startsWith("$") && k !== "$root") || legacyMeta.has(k));
 }
 
-function mergeExtensionObjects(baseExt, localExt) {
-  const safeBase = cloneSafeDtcgValue(baseExt);
-  const safeLocal = cloneSafeDtcgValue(localExt);
+function mergeExtensionObjects(baseExt, localExt, budget = null) {
+  const safeBase = cloneSafeDtcgValue(baseExt, budget);
+  const safeLocal = cloneSafeDtcgValue(localExt, budget);
+  if (budget && budget.exceeded) return {};
   const outExt = { ...safeBase, ...safeLocal };
   for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
     const bv = hasOwn(safeBase, mk) ? safeBase[mk] : null;
@@ -249,14 +277,26 @@ function mergeExtensionObjects(baseExt, localExt) {
   return outExt;
 }
 
-function mergeResolvedDtcgGroups(baseNode, localNode) {
+function mergeResolvedDtcgGroups(baseNode, localNode, budget = null, depth = 0) {
+  if (depth > MAX_EXTENDS_DEPTH || (budget && budget.exceeded)) {
+    if (budget) budget.exceeded = true;
+    return {};
+  }
   const out = {};
   for (const [k, v] of Object.entries(baseNode)) {
     if (DANGEROUS_OBJ_KEYS.has(k)) continue;
-    out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
+    if (budget && (budget.exceeded || ++budget.nodes > budget.limit)) {
+      budget.exceeded = true;
+      return out;
+    }
+    out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v, budget) : v;
   }
   for (const [k, v] of Object.entries(localNode)) {
     if (DANGEROUS_OBJ_KEYS.has(k) || k === "$extends") continue;
+    if (budget && (budget.exceeded || ++budget.nodes > budget.limit)) {
+      budget.exceeded = true;
+      return out;
+    }
     const baseVal = hasOwn(out, k) ? out[k] : undefined;
     if (
       baseVal &&
@@ -267,7 +307,7 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
       !Array.isArray(v)
     ) {
       if (isTokenLeafObject(baseVal) && (isTokenLeafObject(v) || isMetaOnlyTokenOverride(v))) {
-        const mergedLeaf = { ...cloneSafeDtcgValue(baseVal), ...cloneSafeDtcgValue(v) };
+        const mergedLeaf = { ...cloneSafeDtcgValue(baseVal, budget), ...cloneSafeDtcgValue(v, budget) };
         if (
           hasOwn(baseVal, "$extensions") &&
           baseVal.$extensions &&
@@ -278,7 +318,7 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
           typeof v.$extensions === "object" &&
           !Array.isArray(v.$extensions)
         ) {
-          mergedLeaf.$extensions = mergeExtensionObjects(baseVal.$extensions, v.$extensions);
+          mergedLeaf.$extensions = mergeExtensionObjects(baseVal.$extensions, v.$extensions, budget);
         }
         if (
           hasOwn(baseVal, "extensions") &&
@@ -290,7 +330,7 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
           typeof v.extensions === "object" &&
           !Array.isArray(v.extensions)
         ) {
-          mergedLeaf.extensions = mergeExtensionObjects(baseVal.extensions, v.extensions);
+          mergedLeaf.extensions = mergeExtensionObjects(baseVal.extensions, v.extensions, budget);
         }
         if (hasOwn(v, "$value")) {
           delete mergedLeaf.$ref;
@@ -305,12 +345,12 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
         }
         out[k] = mergedLeaf;
       } else if (!isTokenLeafObject(v) && !isTokenLeafObject(baseVal)) {
-        out[k] = mergeResolvedDtcgGroups(baseVal, v);
+        out[k] = mergeResolvedDtcgGroups(baseVal, v, budget, depth + 1);
       } else {
-        out[k] = cloneSafeDtcgValue(v);
+        out[k] = cloneSafeDtcgValue(v, budget);
       }
     } else {
-      out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
+      out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v, budget) : v;
     }
   }
   return out;
@@ -324,6 +364,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
   const partialInherited = new WeakMap();
   const resolvedExtendsTypes = new WeakMap();
   const seenIssueKeys = new Set();
+  const budget = { nodes: 0, limit: MAX_EXTENDS_NODES, exceeded: false };
   const recordExtendsIssue = (type, path, target) => {
     if (!Array.isArray(issuesOut)) return;
     const key = `${type}\0${path}\0${target}`;
@@ -345,13 +386,18 @@ export function resolveDtcgExtends(root, issuesOut = null) {
       ? obj.$__dsafExtendsType
       : null) ??
     (obj && typeof obj === "object" ? resolvedExtendsTypes.get(obj) ?? null : null);
-  const resolveGroupPath = (segs, stack, callerPathSegs = []) => {
+  const resolveGroupPath = (segs, stack, callerPathSegs = [], depth = 0) => {
     const resolveRawPath = (candSegs) => {
+      if (budget.exceeded || depth > MAX_EXTENDS_DEPTH) {
+        budget.exceeded = true;
+        return null;
+      }
       let cur = root;
       let curResolved = false;
       let inheritedCur = null;
       let inheritedType = getOwnGroupType(cur);
       for (let sIdx = 0; sIdx < candSegs.length; sIdx++) {
+        if (budget.exceeded) return null;
         const seg = candSegs[sIdx];
         if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
         const localCurType = getEffectiveOwnGroupType(cur);
@@ -361,7 +407,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
           const ownInherited = partialInherited.get(cur) || null;
           const effectiveInheritedParent =
             inheritedCur && ownInherited && typeof inheritedCur === "object" && typeof ownInherited === "object"
-              ? mergeResolvedDtcgGroups(inheritedCur, ownInherited)
+              ? mergeResolvedDtcgGroups(inheritedCur, ownInherited, budget)
               : ownInherited || inheritedCur;
           inheritedType = localCurType ?? getEffectiveOwnGroupType(effectiveInheritedParent) ?? inheritedType;
           const inheritedChild = effectiveInheritedParent ? lookupGroupSegTarget(effectiveInheritedParent, seg) : null;
@@ -382,11 +428,11 @@ export function resolveDtcgExtends(root, issuesOut = null) {
             !Array.isArray(localChild) &&
             !Array.isArray(inheritedChild)
           ) {
-            const resLocal = resolveGroup(localChild, stack, candSegs.slice(0, sIdx + 1));
+            const resLocal = resolveGroup(localChild, stack, candSegs.slice(0, sIdx + 1), depth + 1);
             if (!isTokenLeafObject(inheritedChild) && !isTokenLeafObject(resLocal)) {
-              cur = mergeResolvedDtcgGroups(inheritedChild, resLocal);
+              cur = mergeResolvedDtcgGroups(inheritedChild, resLocal, budget);
             } else if (isTokenLeafObject(inheritedChild) && (isTokenLeafObject(resLocal) || isMetaOnlyTokenOverride(resLocal))) {
-              cur = mergeResolvedDtcgGroups({ _: inheritedChild }, { _: resLocal })._;
+              cur = mergeResolvedDtcgGroups({ _: inheritedChild }, { _: resLocal }, budget)._;
             } else {
               cur = resLocal;
             }
@@ -407,7 +453,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
           }
           continue;
         }
-        const resolvedCur = curResolved ? cur : resolveGroup(cur, stack, candSegs.slice(0, sIdx));
+        const resolvedCur = curResolved ? cur : resolveGroup(cur, stack, candSegs.slice(0, sIdx), depth + 1);
         inheritedType = getEffectiveOwnGroupType(resolvedCur) ?? inheritedType;
         inheritedCur = null;
         cur = lookupGroupSegTarget(resolvedCur, seg);
@@ -415,7 +461,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         if (cur === null) return null;
       }
       if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
-      return { node: curResolved || stack.has(cur) ? cur : resolveGroup(cur, stack, candSegs), segs: candSegs, inheritedType };
+      return { node: curResolved || stack.has(cur) ? cur : resolveGroup(cur, stack, candSegs, depth + 1), segs: candSegs, inheritedType };
     };
     const callerMode =
       callerPathSegs.length > 0 && /^(?:light|dark)$/i.test(callerPathSegs[0]) ? callerPathSegs[0] : null;
@@ -431,9 +477,12 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     return resolveRawPath(segs);
   };
   const applyFallbackTypeToResolvedGroup = (n, fbType) => {
-    const outClone = cloneSafeDtcgValue(n);
-    const applyRec = (cur, activeType) => {
-      if (!cur || typeof cur !== "object" || Array.isArray(cur)) return;
+    const outClone = cloneSafeDtcgValue(n, budget);
+    const applyRec = (cur, activeType, recDepth = 0) => {
+      if (budget.exceeded || recDepth > MAX_EXTENDS_DEPTH || !cur || typeof cur !== "object" || Array.isArray(cur)) {
+        if (recDepth > MAX_EXTENDS_DEPTH) budget.exceeded = true;
+        return;
+      }
       const ownT = getOwnGroupType(cur);
       const effT = ownT ?? activeType;
       if (isTokenLeafObject(cur)) {
@@ -442,21 +491,28 @@ export function resolveDtcgExtends(root, issuesOut = null) {
       }
       for (const [k, v] of Object.entries(cur)) {
         if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+        if (budget.exceeded) return;
         if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-          applyRec(v, effT);
+          applyRec(v, effT, recDepth + 1);
           continue;
         }
         if (k.startsWith("$") || k === "extensions") continue;
         if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
-        if (v && typeof v === "object" && !Array.isArray(v)) applyRec(v, effT);
+        if (v && typeof v === "object" && !Array.isArray(v)) applyRec(v, effT, recDepth + 1);
       }
     };
-    applyRec(outClone, fbType);
+    applyRec(outClone, fbType, 0);
     return outClone;
   };
-  const resolveGroup = (node, stack = new Set(), pathSegs = []) => {
+  const resolveGroup = (node, stack = new Set(), pathSegs = [], depth = 0) => {
     if (!node || typeof node !== "object" || Array.isArray(node)) return node;
     if (memo.has(node)) return memo.get(node);
+    if (budget.exceeded || depth > MAX_EXTENDS_DEPTH || ++budget.nodes > budget.limit) {
+      budget.exceeded = true;
+      const groupPath = pathSegs.length > 0 ? pathSegs.join(".") : "(root)";
+      recordExtendsIssue("extends_budget_exceeded", groupPath, typeof node.$extends === "string" ? node.$extends : "(budget)");
+      return {};
+    }
     if (stack.has(node)) return node;
     stack.add(node);
     let hitCycle = false;
@@ -476,21 +532,32 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         if (!segs) {
           recordExtendsIssue("unresolved_extends", groupPath, node.$extends);
         } else {
-          const hit = resolveGroupPath(segs, stack, pathSegs);
-          if (!hit) {
+          const hit = resolveGroupPath(segs, stack, pathSegs, depth + 1);
+          if (budget.exceeded) {
+            recordExtendsIssue("extends_budget_exceeded", groupPath, node.$extends);
+          } else if (!hit) {
             recordExtendsIssue("unresolved_extends", groupPath, node.$extends);
           } else if (stack.has(hit.node)) {
             hitCycle = true;
             recordExtendsIssue("circular_extends", groupPath, node.$extends);
           } else {
-            resolvedBase = resolveGroup(hit.node, stack, hit.segs);
-            if (hit.inheritedType && resolvedBase && typeof resolvedBase === "object" && !Array.isArray(resolvedBase) && !getEffectiveOwnGroupType(resolvedBase) && !isTokenLeafObject(resolvedBase)) {
+            resolvedBase = resolveGroup(hit.node, stack, hit.segs, depth + 1);
+            if (budget.exceeded) {
+              recordExtendsIssue("extends_budget_exceeded", groupPath, node.$extends);
+            } else if (hit.inheritedType && resolvedBase && typeof resolvedBase === "object" && !Array.isArray(resolvedBase) && !getEffectiveOwnGroupType(resolvedBase) && !isTokenLeafObject(resolvedBase)) {
               resolvedBase = { $type: hit.inheritedType, ...resolvedBase };
             }
             partialInherited.set(node, resolvedBase);
           }
         }
       }
+    }
+    if (budget.exceeded) {
+      const groupPath = pathSegs.length > 0 ? pathSegs.join(".") : "(root)";
+      recordExtendsIssue("extends_budget_exceeded", groupPath, typeof node.$extends === "string" ? node.$extends : "(budget)");
+      partialInherited.delete(node);
+      stack.delete(node);
+      return {};
     }
     const fallbackType =
       hasOwn(node, "$__dsafFallbackType") && typeof node.$__dsafFallbackType === "string" && node.$__dsafFallbackType
@@ -503,37 +570,52 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     let localCopy = {};
     for (const [k, v] of Object.entries(node)) {
       if (DANGEROUS_OBJ_KEYS.has(k) || k === "$extends" || k === "$__dsafFallbackType" || k === "$__dsafExtendsType") continue;
+      if (budget.exceeded || ++budget.nodes > budget.limit) {
+        budget.exceeded = true;
+        break;
+      }
       localCopy[k] =
         v && typeof v === "object" && !Array.isArray(v) && !k.startsWith("$")
-          ? resolveGroup(v, stack, [...pathSegs, k])
-          : cloneSafeDtcgValue(v);
+          ? resolveGroup(v, stack, [...pathSegs, k], depth + 1)
+          : cloneSafeDtcgValue(v, budget);
     }
-    if (resolvedBase) {
+    if (!budget.exceeded && resolvedBase) {
       const baseEffectiveType = getEffectiveOwnGroupType(resolvedBase);
       const localOwnType = getOwnGroupType(localCopy);
       const overrideType = extendsType || localOwnType;
       if (baseEffectiveType && overrideType && baseEffectiveType !== overrideType) {
         resolvedBase = applyFallbackTypeToResolvedGroup(resolvedBase, baseEffectiveType);
       }
-      if (extendsType) {
+      if (!budget.exceeded && extendsType) {
         resolvedBase = applyFallbackTypeToResolvedGroup(resolvedBase, extendsType);
         if (resolvedBase && typeof resolvedBase === "object" && !Array.isArray(resolvedBase) && !isTokenLeafObject(resolvedBase)) {
           delete resolvedBase.$type;
           if (typeof resolvedBase.type === "string") delete resolvedBase.type;
         }
       }
-      if (hasOwn(node, "$extensions") && typeof node.$extensions === "object" && node.$extensions) {
-        localCopy.$extensions = cloneSafeDtcgValue(node.$extensions);
+      if (!budget.exceeded && hasOwn(node, "$extensions") && typeof node.$extensions === "object" && node.$extensions) {
+        localCopy.$extensions = cloneSafeDtcgValue(node.$extensions, budget);
       }
-      if (hasOwn(node, "extensions") && typeof node.extensions === "object" && node.extensions) {
-        localCopy.extensions = cloneSafeDtcgValue(node.extensions);
+      if (!budget.exceeded && hasOwn(node, "extensions") && typeof node.extensions === "object" && node.extensions) {
+        localCopy.extensions = cloneSafeDtcgValue(node.extensions, budget);
       }
-      localCopy = mergeResolvedDtcgGroups(resolvedBase, localCopy);
-      if (extendsType && !isTokenLeafObject(localCopy)) {
-        resolvedExtendsTypes.set(localCopy, extendsType);
-      } else if (!overrideType && baseEffectiveType && !getOwnGroupType(localCopy) && !isTokenLeafObject(localCopy)) {
-        localCopy.$type = baseEffectiveType;
+      if (!budget.exceeded) {
+        localCopy = mergeResolvedDtcgGroups(resolvedBase, localCopy, budget);
       }
+      if (!budget.exceeded) {
+        if (extendsType && !isTokenLeafObject(localCopy)) {
+          resolvedExtendsTypes.set(localCopy, extendsType);
+        } else if (!overrideType && baseEffectiveType && !getOwnGroupType(localCopy) && !isTokenLeafObject(localCopy)) {
+          localCopy.$type = baseEffectiveType;
+        }
+      }
+    }
+    if (budget.exceeded) {
+      const groupPath = pathSegs.length > 0 ? pathSegs.join(".") : "(root)";
+      recordExtendsIssue("extends_budget_exceeded", groupPath, typeof node.$extends === "string" ? node.$extends : "(budget)");
+      partialInherited.delete(node);
+      stack.delete(node);
+      return {};
     }
     if (!getOwnGroupType(localCopy) && !resolvedExtendsTypes.has(localCopy) && fallbackType && !isTokenLeafObject(localCopy)) {
       localCopy.$type = fallbackType;
@@ -546,7 +628,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     }
     return localCopy;
   };
-  return resolveGroup(root, new Set(), []);
+  return resolveGroup(root, new Set(), [], 0);
 }
 
 function prepareFileTreeForMerge(json) {
@@ -648,8 +730,8 @@ function mergeRawDtcgTrees(target, incoming) {
 
 function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
   const tokens = [];
-  function walk(node, path = [], inheritedType = null) {
-    if (!node || typeof node !== "object" || Array.isArray(node)) return;
+  function walk(node, path = [], inheritedType = null, depth = 0) {
+    if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return;
     const hasDollarVal = hasOwn(node, "$value");
     const rawLegacyVal = hasOwn(node, "value") ? node.value : undefined;
     const siblingHasToken = Object.entries(node).some(
@@ -715,15 +797,15 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
                     : cloneSafeDtcgValue(parentExt),
               }
             : v;
-        walk(mergedRoot, [...path], nextType);
+        walk(mergedRoot, [...path], nextType, depth + 1);
         continue;
       }
       if (k.startsWith("$") || k === "extensions") continue;
       if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
-      walk(v, [...path, k], nextType);
+      walk(v, [...path, k], nextType, depth + 1);
     }
   }
-  walk(expandedSource);
+  walk(expandedSource, [], null, 0);
   Object.defineProperty(tokens, DTCG_EXTENDS_ISSUES, { value: extendsIssues, enumerable: false, configurable: true });
   return tokens;
 }
@@ -804,7 +886,8 @@ function pointerTarget(ref, byPath) {
   return cleanSegs.join(".");
 }
 
-function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
+function collectRefsWithModeHints(val, byPath, inheritedMode = null, depth = 0) {
+  if (depth > MAX_EXTENDS_DEPTH) return [];
   const directRawRef =
     val && typeof val === "object" && typeof val.$ref === "string" && val.$ref.trim().startsWith("#/")
       ? val.$ref.trim()
@@ -819,8 +902,8 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
         const args = splitCssTopLevel(outer.body, ",");
         if (args.length === 2) {
           return [
-            ...collectRefsWithModeHints(args[0], byPath, "light"),
-            ...collectRefsWithModeHints(args[1], byPath, "dark"),
+            ...collectRefsWithModeHints(args[0], byPath, "light", depth + 1),
+            ...collectRefsWithModeHints(args[1], byPath, "dark", depth + 1),
           ];
         }
       }
@@ -837,18 +920,17 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
         }
         const openP = masked.indexOf("(", absStart);
         const closeP = findBalancedCssParenEnd(masked, openP);
-        if (closeP !== -1) {
-          const innerBody = masked.slice(openP + 1, closeP);
-          const args = splitCssTopLevel(innerBody, ",");
-          if (args.length === 2) {
-            out.push(
-              ...collectRefsWithModeHints(args[0], byPath, "light"),
-              ...collectRefsWithModeHints(args[1], byPath, "dark")
-            );
-            masked = masked.slice(0, absStart) + " ".repeat(closeP + 1 - absStart) + masked.slice(closeP + 1);
-            cursor = closeP + 1;
-            continue;
-          }
+        if (closeP === -1) break;
+        const innerBody = masked.slice(openP + 1, closeP);
+        const args = splitCssTopLevel(innerBody, ",");
+        if (args.length === 2) {
+          out.push(
+            ...collectRefsWithModeHints(args[0], byPath, "light", depth + 1),
+            ...collectRefsWithModeHints(args[1], byPath, "dark", depth + 1)
+          );
+          masked = masked.slice(0, absStart) + " ".repeat(closeP + 1 - absStart) + masked.slice(closeP + 1);
+          cursor = closeP + 1;
+          continue;
         }
         cursor = absStart + lm[0].length;
       }
@@ -860,13 +942,13 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
     }
     return [];
   }
-  if (Array.isArray(val)) return val.flatMap((item) => collectRefsWithModeHints(item, byPath, inheritedMode));
+  if (Array.isArray(val)) return val.flatMap((item) => collectRefsWithModeHints(item, byPath, inheritedMode, depth + 1));
   if (val && typeof val === "object") {
     const rawRefStr = typeof val.$ref === "string" && val.$ref.trim().startsWith("#/") ? val.$ref.trim() : null;
     const refT = val.$ref ? pointerTarget(val.$ref, byPath) : null;
     const nested = Object.entries(val)
       .filter(([k]) => k !== "$ref")
-      .flatMap(([, item]) => collectRefsWithModeHints(item, byPath, inheritedMode));
+      .flatMap(([, item]) => collectRefsWithModeHints(item, byPath, inheritedMode, depth + 1));
     return refT ? [{ target: refT, modeKey: inheritedMode, rawRef: rawRefStr }, ...nested] : nested;
   }
   return [];
@@ -1102,58 +1184,82 @@ export function validateDtcgTokens(source) {
       ? resolvePointerRefTargets(entry.rawRef, callerPath, explicitMode, requireFullModeParity)
       : resolveRefTargets(entry.target, callerPath, explicitMode, requireFullModeParity);
 
-  function resolveType(tok, stack = []) {
+  function resolveType(tok, externalSeen = new Set(), depth = 0) {
+    if (!tok) return null;
     if (typeByPath.has(tok.path)) return typeByPath.get(tok.path);
-    if (stack.includes(tok.path)) return tok.type ?? null;
-    const rawValRef =
-      tok.value && typeof tok.value === "object" && typeof tok.value.$ref === "string" ? tok.value.$ref.trim() : null;
-    const rawTokRef = rawValRef || (typeof tok.ref === "string" ? tok.ref.trim() : null);
-    const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
-    const target = aliasTarget(tok.value) ?? valRefTarget ?? (tok.ref ? pointerTarget(tok.ref, byPath) : null);
-    const targets =
-      rawTokRef && rawTokRef.startsWith("#/")
-        ? resolvePointerRefTargets(rawTokRef, tok.path)
-        : target
-        ? resolveRefTargets(target, tok.path)
-        : [];
-    const nextTarget = targets.find((rt) => !stack.includes(rt));
+    if (externalSeen.has(tok.path)) return tok.type ?? null;
+    const chain = [];
+    const seen = new Set(externalSeen);
+    let cur = tok;
     let resolved = null;
-    if (nextTarget) {
-      resolved = resolveType(byPath.get(nextTarget), [...stack, tok.path]);
-    } else if (tok.type == null && tok.value === null && !tok.ref) {
-      for (const entry of extModeRefsByPath.get(tok.path) ?? []) {
-        const modeTargets = resolveEntryTargets(entry, tok.path, entry.modeKey);
-        const mt = modeTargets.find((rt) => rt !== tok.path && !stack.includes(rt));
-        if (!mt) continue;
-        const candType = resolveType(byPath.get(mt), [...stack, tok.path]);
-        if (candType) {
-          resolved = candType;
-          break;
+    while (cur) {
+      if (typeByPath.has(cur.path)) {
+        resolved = typeByPath.get(cur.path);
+        break;
+      }
+      if (seen.has(cur.path)) {
+        resolved = cur.type ?? null;
+        break;
+      }
+      chain.push(cur);
+      seen.add(cur.path);
+      const rawValRef =
+        cur.value && typeof cur.value === "object" && typeof cur.value.$ref === "string" ? cur.value.$ref.trim() : null;
+      const rawTokRef = rawValRef || (typeof cur.ref === "string" ? cur.ref.trim() : null);
+      const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
+      const target = aliasTarget(cur.value) ?? valRefTarget ?? (cur.ref ? pointerTarget(cur.ref, byPath) : null);
+      const targets =
+        rawTokRef && rawTokRef.startsWith("#/")
+          ? resolvePointerRefTargets(rawTokRef, cur.path)
+          : target
+          ? resolveRefTargets(target, cur.path)
+          : [];
+      const nextTarget = targets.find((rt) => !seen.has(rt));
+      if (nextTarget && byPath.has(nextTarget)) {
+        cur = byPath.get(nextTarget);
+        continue;
+      }
+      if (!nextTarget && cur.type == null && cur.value === null && !cur.ref && depth < MAX_EXTENDS_DEPTH) {
+        for (const entry of extModeRefsByPath.get(cur.path) ?? []) {
+          const modeTargets = resolveEntryTargets(entry, cur.path, entry.modeKey);
+          const mt = modeTargets.find((rt) => rt !== cur.path && !seen.has(rt));
+          if (!mt || !byPath.has(mt)) continue;
+          const candType = resolveType(byPath.get(mt), seen, depth + 1);
+          if (candType) {
+            resolved = candType;
+            break;
+          }
+        }
+      } else if (
+        !nextTarget &&
+        cur.type == null &&
+        typeof cur.value === "string" &&
+        /^(?:light-dark|color-mix)\s*\(/i.test(cur.value.trim()) &&
+        depth < MAX_EXTENDS_DEPTH
+      ) {
+        let hasColorRef = false;
+        let hasNonColorRef = false;
+        for (const entry of baseRefsByPath.get(cur.path) ?? []) {
+          const modeTargets = resolveEntryTargets(entry, cur.path, entry.modeKey);
+          for (const mt of modeTargets) {
+            if (mt === cur.path || seen.has(mt) || !byPath.has(mt)) continue;
+            const candType = resolveType(byPath.get(mt), seen, depth + 1);
+            if (candType === "color") hasColorRef = true;
+            else if (candType) hasNonColorRef = true;
+          }
+        }
+        if (hasColorRef && !hasNonColorRef) {
+          resolved = "color";
         }
       }
-    } else if (
-      tok.type == null &&
-      typeof tok.value === "string" &&
-      /^(?:light-dark|color-mix)\s*\(/i.test(tok.value.trim())
-    ) {
-      let hasColorRef = false;
-      let hasNonColorRef = false;
-      for (const entry of baseRefsByPath.get(tok.path) ?? []) {
-        const modeTargets = resolveEntryTargets(entry, tok.path, entry.modeKey);
-        for (const mt of modeTargets) {
-          if (mt === tok.path || stack.includes(mt)) continue;
-          const candType = resolveType(byPath.get(mt), [...stack, tok.path]);
-          if (candType === "color") hasColorRef = true;
-          else if (candType) hasNonColorRef = true;
-        }
-      }
-      if (hasColorRef && !hasNonColorRef) {
-        resolved = "color";
-      }
+      break;
     }
-    const finalType = tok.type ?? resolved ?? null;
-    typeByPath.set(tok.path, finalType);
-    return finalType;
+    let carry = resolved ?? null;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      carry = chain[i].type ?? carry ?? null;
+      typeByPath.set(chain[i].path, carry);
+    }
+    return chain.length > 0 ? typeByPath.get(chain[0].path) : resolved;
   }
 
   for (const t of tokens) resolveType(t);
@@ -1199,33 +1305,59 @@ export function validateDtcgTokens(source) {
 
   function runCycleCheck(graphRefs, activeMode = null, extModeOverridePaths = null) {
     const fullyExplored = new Set();
-    function detectCycles(path, branchMode = null, stack = []) {
+    const inStack = new Set();
+    const stackOrder = [];
+    const buildFrame = (path, branchMode) => {
       const stateKey = `${branchMode || ""}\0${path}`;
-      if (stack.includes(stateKey)) {
-        const cycle = [...stack.slice(stack.indexOf(stateKey)).map((sk) => sk.slice(sk.indexOf("\0") + 1)), path];
-        const key = [...cycle.slice(0, -1)].sort().join(">");
-        if (!circularSeen.has(key)) {
-          circularSeen.add(key);
-          issues.push({ type: "circular_reference", path: cycle[cycle.length - 2] ?? path, target: path, cycle });
-        }
-        return;
-      }
-      if (fullyExplored.has(stateKey)) return;
       const fromExtMode = Boolean(extModeOverridePaths && extModeOverridePaths.has(path));
       const callerOwnModeRaw = getCallerMode(path);
       const callerOwnMode = callerOwnModeRaw ? callerOwnModeRaw.toLowerCase() : null;
       const curMode = fromExtMode ? activeMode : callerOwnMode || branchMode || activeMode;
+      const neighbors = [];
       for (const entry of graphRefs.get(path) ?? []) {
         if (entry.modeKey && curMode && entry.modeKey !== curMode) continue;
         const effMode = entry.modeKey || (callerOwnMode ? null : curMode);
         const nextBranchMode = entry.modeKey || callerOwnMode || curMode;
         for (const rt of resolveEntryTargets(entry, path, effMode)) {
-          detectCycles(rt, nextBranchMode, [...stack, stateKey]);
+          neighbors.push([rt, nextBranchMode]);
         }
       }
-      fullyExplored.add(stateKey);
+      return { path, stateKey, neighbors, idx: 0 };
+    };
+    function detectCycles(startPath, startBranchMode = null) {
+      const frames = [];
+      const pushNode = (path, branchMode) => {
+        const stateKey = `${branchMode || ""}\0${path}`;
+        if (inStack.has(stateKey)) {
+          const cycIdx = stackOrder.indexOf(stateKey);
+          const cycle = [...stackOrder.slice(cycIdx).map((sk) => sk.slice(sk.indexOf("\0") + 1)), path];
+          const key = [...cycle.slice(0, -1)].sort().join(">");
+          if (!circularSeen.has(key)) {
+            circularSeen.add(key);
+            issues.push({ type: "circular_reference", path: cycle[cycle.length - 2] ?? path, target: path, cycle });
+          }
+          return;
+        }
+        if (fullyExplored.has(stateKey)) return;
+        inStack.add(stateKey);
+        stackOrder.push(stateKey);
+        frames.push(buildFrame(path, branchMode));
+      };
+      pushNode(startPath, startBranchMode);
+      while (frames.length > 0) {
+        const top = frames[frames.length - 1];
+        if (top.idx < top.neighbors.length) {
+          const [rt, nextBranch] = top.neighbors[top.idx++];
+          pushNode(rt, nextBranch);
+        } else {
+          frames.pop();
+          inStack.delete(top.stateKey);
+          stackOrder.pop();
+          fullyExplored.add(top.stateKey);
+        }
+      }
     }
-    for (const t of tokens) detectCycles(t.path, activeMode, []);
+    for (const t of tokens) detectCycles(t.path, activeMode);
   }
 
   runCycleCheck(baseRefsByPath, null);
@@ -1770,7 +1902,8 @@ export function splitCssTopLevelSpaces(str) {
 
 export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
   const s = String(rawExpr || "").trim();
-  if (!s) return null;
+  if (!s || s.length > 4096) return null;
+  const MAX_EXPR_DEPTH = 64;
   const angleMul = { deg: 1, rad: 180 / Math.PI, grad: 0.9, turn: 360 };
   if (kind === "scalar" && !/[()+\-*/]|^(?:calc|min|max|clamp)\b/i.test(s)) {
     const pm = /^([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(%?)$/.exec(s);
@@ -1826,24 +1959,26 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
   let pos = 0;
   const peek = () => tokens[pos] || null;
   const consume = () => tokens[pos++];
-  const parseExpr = () => {
-    let left = parseTerm();
+  const parseExpr = (depth = 0) => {
+    if (depth > MAX_EXPR_DEPTH) return null;
+    let left = parseTerm(depth);
     if (left === null) return null;
     while (peek()?.type === "sym" && (peek().val === "+" || peek().val === "-")) {
       const op = consume().val;
-      const right = parseTerm();
+      const right = parseTerm(depth);
       if (right === null) return null;
       left = op === "+" ? left + right : left - right;
       if (!Number.isFinite(left)) return null;
     }
     return left;
   };
-  const parseTerm = () => {
-    let left = parseFactor();
+  const parseTerm = (depth = 0) => {
+    if (depth > MAX_EXPR_DEPTH) return null;
+    let left = parseFactor(depth);
     if (left === null) return null;
     while (peek()?.type === "sym" && (peek().val === "*" || peek().val === "/")) {
       const op = consume().val;
-      const right = parseFactor();
+      const right = parseFactor(depth);
       if (right === null) return null;
       if (op === "/") {
         if (right === 0) return null;
@@ -1855,12 +1990,13 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
     }
     return left;
   };
-  const parseFactor = () => {
+  const parseFactor = (depth = 0) => {
+    if (depth > MAX_EXPR_DEPTH) return null;
     const tk = peek();
     if (!tk) return null;
     if (tk.type === "sym" && (tk.val === "+" || tk.val === "-")) {
       consume();
-      const sub = parseFactor();
+      const sub = parseFactor(depth + 1);
       return sub === null ? null : tk.val === "-" ? -sub : sub;
     }
     if (tk.type === "num") {
@@ -1869,7 +2005,7 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
     }
     if (tk.type === "sym" && tk.val === "(") {
       consume();
-      const val = parseExpr();
+      const val = parseExpr(depth + 1);
       if (val === null || peek()?.type !== "sym" || peek().val !== ")") return null;
       consume();
       return val;
@@ -1882,7 +2018,8 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
       consume();
       const args = [];
       while (true) {
-        const aVal = parseExpr();
+        if (args.length >= 64) return null;
+        const aVal = parseExpr(depth + 1);
         if (aVal === null) return null;
         args.push(aVal);
         if (peek()?.type === "sym" && peek().val === ",") {
@@ -1903,7 +2040,7 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
     }
     return null;
   };
-  const out = parseExpr();
+  const out = parseExpr(0);
   return pos === tokens.length && out !== null && Number.isFinite(out) ? out : null;
 }
 
@@ -2122,9 +2259,16 @@ function interpolateHue(h1, h2, w1, w2, method = "shorter") {
   return (((a * w1 + b * w2) % 360) + 360) % 360;
 }
 
-export function parseCssColorToSpaceColor(trimmed, mode = null) {
+const MAX_COLOR_EXPR_LEN = 16_384;
+const MAX_COLOR_RESOLVE_DEPTH = 32;
+const MAX_COLOR_RESOLVE_STEPS = 2_000;
+const COLOR_EXPR_MEMO = new WeakMap();
+const COLOR_RGBA_MEMO = new WeakMap();
+
+export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
+  if (depth > MAX_COLOR_RESOLVE_DEPTH) return null;
   const s = String(trimmed || "").trim();
-  if (!s) return null;
+  if (!s || s.length > MAX_COLOR_EXPR_LEN) return null;
   const normMode = typeof mode === "string" && mode.trim() ? mode.trim().toLowerCase() : null;
   const low = s.toLowerCase();
   if (low === "transparent") return { cs: "srgb", comps: [0, 0, 0], alpha: 0 };
@@ -2143,7 +2287,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null) {
   if (fn === "light-dark") {
     const args = splitCssTopLevel(body, ",");
     if (args.length !== 2) return null;
-    return parseCssColorToSpaceColor(normMode === "dark" ? args[1] : args[0], normMode);
+    return parseCssColorToSpaceColor(normMode === "dark" ? args[1] : args[0], normMode, depth + 1);
   }
 
   if (fn === "color-mix") {
@@ -2179,7 +2323,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null) {
           colStr = sp.slice(1).join(" ");
         }
       }
-      const col = parseCssColorToSpaceColor(colStr, normMode);
+      const col = parseCssColorToSpaceColor(colStr, normMode, depth + 1);
       return col ? { col, pct } : null;
     };
     const s1 = parseMixStop(args[1]);
@@ -2447,28 +2591,77 @@ function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null, hitR
   return resolveTokenModeValue(tTok, mode, hitRef);
 }
 
-function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = null) {
+function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = null, budget = null) {
+  const b = budget || { steps: 0, limit: MAX_COLOR_RESOLVE_STEPS, hitLimit: false, blocked: false };
+  if (stack.length > MAX_COLOR_RESOLVE_DEPTH || ++b.steps > b.limit) {
+    b.hitLimit = true;
+    return null;
+  }
+  if (typeof val === "string" && val.length > MAX_COLOR_EXPR_LEN) return null;
   const normMode = typeof mode === "string" && mode.trim() ? mode.trim().toLowerCase() : null;
+  const resolveTokenCached = (tokenPath) => {
+    let cache = COLOR_EXPR_MEMO.get(byPath);
+    if (!cache) {
+      cache = new Map();
+      COLOR_EXPR_MEMO.set(byPath, cache);
+    }
+    const mKey = `${normMode || ""}\0${tokenPath}`;
+    if (cache.has(mKey)) {
+      const entry = cache.get(mKey);
+      if (entry.modeHit && hitRef) hitRef.modeHit = true;
+      return entry.value;
+    }
+    const tTok = byPath.get(tokenPath);
+    const subHit = { modeHit: false };
+    const prevBlocked = b.blocked;
+    const prevLimit = b.hitLimit;
+    b.blocked = false;
+    const v = resolveColorToCssExpr(resolveTokenModeValue(tTok, normMode, subHit), byPath, [...stack, tokenPath], normMode, subHit, b);
+    const subBlocked = b.blocked;
+    b.blocked = prevBlocked || subBlocked;
+    if (subHit.modeHit && hitRef) hitRef.modeHit = true;
+    if (!subBlocked && !b.hitLimit && !prevLimit) {
+      cache.set(mKey, { value: v, modeHit: subHit.modeHit });
+    }
+    return v;
+  };
   const pickModeTarget = (t) => {
     if (!t) return null;
     if ((normMode === "light" || normMode === "dark") && !/^(?:light|dark)\./i.test(t)) {
       const prefixes = getModePrefixes(byPath).filter((mp) => mp.toLowerCase() === normMode);
       for (const mp of prefixes) {
         const pref = `${mp}.${t}`;
-        if (byPath.has(pref) && !stack.includes(pref)) return pref;
+        if (byPath.has(pref)) {
+          if (!stack.includes(pref)) return pref;
+          b.blocked = true;
+        }
         for (let dotIdx = t.indexOf("."); dotIdx !== -1; dotIdx = t.indexOf(".", dotIdx + 1)) {
           const mid = `${t.slice(0, dotIdx)}.${mp}.${t.slice(dotIdx + 1)}`;
-          if (byPath.has(mid) && !stack.includes(mid)) return mid;
+          if (byPath.has(mid)) {
+            if (!stack.includes(mid)) return mid;
+            b.blocked = true;
+          }
         }
         const suf = `${t}.${mp}`;
-        if (byPath.has(suf) && !stack.includes(suf)) return suf;
+        if (byPath.has(suf)) {
+          if (!stack.includes(suf)) return suf;
+          b.blocked = true;
+        }
       }
     }
-    return byPath.has(t) && !stack.includes(t) ? t : null;
+    if (byPath.has(t)) {
+      if (!stack.includes(t)) return t;
+      b.blocked = true;
+    }
+    return null;
   };
   const resolveInlineRefScalarOrCssExpr = (refTok, refStack) => {
+    if (refStack.length > MAX_COLOR_RESOLVE_DEPTH || b.steps >= b.limit) {
+      b.hitLimit = true;
+      return null;
+    }
     const rawVal = resolveTokenModeValue(refTok, normMode, hitRef);
-    const colorExpr = resolveColorToCssExpr(rawVal, byPath, refStack, normMode, hitRef);
+    const colorExpr = resolveColorToCssExpr(rawVal, byPath, refStack, normMode, hitRef, b);
     if (colorExpr) return colorExpr;
     if (typeof rawVal === "number" && Number.isFinite(rawVal)) return String(rawVal);
     if (typeof rawVal === "string") {
@@ -2488,15 +2681,14 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
     const target = aliasTarget(val);
     const picked = pickModeTarget(target);
     if (picked) {
-      const tTok = byPath.get(picked);
-      return resolveColorToCssExpr(resolveTokenModeValue(tTok, normMode, hitRef), byPath, [...stack, picked], normMode, hitRef);
+      return resolveTokenCached(picked);
     }
     const trimmed = val.trim();
     const ldCall = /^light-dark\s*\(/i.test(trimmed) ? parseOuterCssCall(trimmed) : null;
     if (ldCall?.fn === "light-dark") {
       const ldArgs = splitCssTopLevel(ldCall.body, ",");
       if (ldArgs.length === 2) {
-        return resolveColorToCssExpr(normMode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, normMode, hitRef);
+        return resolveColorToCssExpr(normMode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, normMode, hitRef, b);
       }
       return null;
     }
@@ -2508,20 +2700,33 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
     }
     if (/\{[^}]+\}/.test(expanded)) {
       let failedRef = false;
+      let outLen = expanded.length;
       expanded = expanded.replace(/\{([^}]+)\}/g, (full, inner) => {
+        if (failedRef || b.steps >= b.limit) {
+          failedRef = true;
+          return full;
+        }
         const pt = pickModeTarget(inner.trim().replace(/\.\$root$/i, ""));
         if (!pt) {
           failedRef = true;
           return full;
         }
-        const expr = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+        let expr = resolveTokenCached(pt);
         if (!expr) {
+          expr = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+        }
+        if (!expr) {
+          failedRef = true;
+          return full;
+        }
+        outLen += expr.length - full.length;
+        if (outLen > MAX_COLOR_EXPR_LEN) {
           failedRef = true;
           return full;
         }
         return expr;
       });
-      if (failedRef) return null;
+      if (failedRef || expanded.length > MAX_COLOR_EXPR_LEN) return null;
     }
     return parseCssColorToSpaceColor(expanded, normMode) ? expanded : null;
   }
@@ -2531,12 +2736,11 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
           const subVal = extractPointerValue(val.$ref, byPath, normMode, ptrInfo, hitRef);
-          return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], normMode, hitRef) : null;
+          return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], normMode, hitRef, b) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
         if (pt) {
-          const tTok = byPath.get(pt);
-          return resolveColorToCssExpr(resolveTokenModeValue(tTok, normMode, hitRef), byPath, [...stack, pt], normMode, hitRef);
+          return resolveTokenCached(pt);
         }
       }
       return null;
@@ -2593,28 +2797,91 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
   return null;
 }
 
-function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
+function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, budget = null) {
+  const b = budget || { steps: 0, limit: MAX_COLOR_RESOLVE_STEPS, hitLimit: false, blocked: false };
+  if (stack.length > MAX_COLOR_RESOLVE_DEPTH || ++b.steps > b.limit) {
+    b.hitLimit = true;
+    return null;
+  }
+  if (typeof val === "string" && val.length > MAX_COLOR_EXPR_LEN) return null;
   const normMode = typeof mode === "string" && mode.trim() ? mode.trim().toLowerCase() : null;
+  const resolveTokenRgbaCached = (tokenPath) => {
+    let cache = COLOR_RGBA_MEMO.get(byPath);
+    if (!cache) {
+      cache = new Map();
+      COLOR_RGBA_MEMO.set(byPath, cache);
+    }
+    const mKey = `${normMode || ""}\0${tokenPath}`;
+    if (cache.has(mKey)) {
+      const entry = cache.get(mKey);
+      if (entry.modeHit && hitRef) hitRef.modeHit = true;
+      return entry.value;
+    }
+    const tTok = byPath.get(tokenPath);
+    const subHit = { modeHit: false };
+    const prevBlocked = b.blocked;
+    const prevLimit = b.hitLimit;
+    b.blocked = false;
+    const v = resolveColorRgba(resolveTokenModeValue(tTok, normMode, subHit), byPath, [...stack, tokenPath], normMode, subHit, b);
+    const subBlocked = b.blocked;
+    b.blocked = prevBlocked || subBlocked;
+    if (subHit.modeHit && hitRef) hitRef.modeHit = true;
+    if (!subBlocked && !b.hitLimit && !prevLimit) {
+      cache.set(mKey, { value: v, modeHit: subHit.modeHit });
+    }
+    return v;
+  };
+  const resolveTokenExprCachedForRgba = (tokenPath) => {
+    let cache = COLOR_EXPR_MEMO.get(byPath);
+    if (!cache) {
+      cache = new Map();
+      COLOR_EXPR_MEMO.set(byPath, cache);
+    }
+    const mKey = `${normMode || ""}\0${tokenPath}`;
+    if (cache.has(mKey)) {
+      const entry = cache.get(mKey);
+      if (entry.modeHit && hitRef) hitRef.modeHit = true;
+      return entry.value;
+    }
+    return null;
+  };
   const pickModeTarget = (t) => {
     if (!t) return null;
     if ((normMode === "light" || normMode === "dark") && !/^(?:light|dark)\./i.test(t)) {
       const prefixes = getModePrefixes(byPath).filter((mp) => mp.toLowerCase() === normMode);
       for (const mp of prefixes) {
         const pref = `${mp}.${t}`;
-        if (byPath.has(pref) && !stack.includes(pref)) return pref;
+        if (byPath.has(pref)) {
+          if (!stack.includes(pref)) return pref;
+          b.blocked = true;
+        }
         for (let dotIdx = t.indexOf("."); dotIdx !== -1; dotIdx = t.indexOf(".", dotIdx + 1)) {
           const mid = `${t.slice(0, dotIdx)}.${mp}.${t.slice(dotIdx + 1)}`;
-          if (byPath.has(mid) && !stack.includes(mid)) return mid;
+          if (byPath.has(mid)) {
+            if (!stack.includes(mid)) return mid;
+            b.blocked = true;
+          }
         }
         const suf = `${t}.${mp}`;
-        if (byPath.has(suf) && !stack.includes(suf)) return suf;
+        if (byPath.has(suf)) {
+          if (!stack.includes(suf)) return suf;
+          b.blocked = true;
+        }
       }
     }
-    return byPath.has(t) && !stack.includes(t) ? t : null;
+    if (byPath.has(t)) {
+      if (!stack.includes(t)) return t;
+      b.blocked = true;
+    }
+    return null;
   };
   const resolveInlineRefScalarOrCssExpr = (refTok, refStack) => {
+    if (refStack.length > MAX_COLOR_RESOLVE_DEPTH || b.steps >= b.limit) {
+      b.hitLimit = true;
+      return null;
+    }
     const rawVal = resolveTokenModeValue(refTok, normMode, hitRef);
-    const colorExpr = resolveColorToCssExpr(rawVal, byPath, refStack, normMode, hitRef);
+    const colorExpr = resolveColorToCssExpr(rawVal, byPath, refStack, normMode, hitRef, b);
     if (colorExpr) return colorExpr;
     if (typeof rawVal === "number" && Number.isFinite(rawVal)) return String(rawVal);
     if (typeof rawVal === "string") {
@@ -2634,8 +2901,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
     const target = aliasTarget(val);
     const picked = pickModeTarget(target);
     if (picked) {
-      const tTok = byPath.get(picked);
-      return resolveColorRgba(resolveTokenModeValue(tTok, normMode, hitRef), byPath, [...stack, picked], normMode, hitRef);
+      return resolveTokenRgbaCached(picked);
     }
     const trimmed = val.trim();
     if (/^#[0-9a-f]+$/i.test(trimmed)) {
@@ -2646,7 +2912,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
     if (ldCall?.fn === "light-dark") {
       const ldArgs = splitCssTopLevel(ldCall.body, ",");
       if (ldArgs.length === 2) {
-        return resolveColorRgba(normMode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, normMode, hitRef);
+        return resolveColorRgba(normMode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, normMode, hitRef, b);
       }
       return null;
     }
@@ -2658,20 +2924,33 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
     }
     if (/\{[^}]+\}/.test(expanded)) {
       let failedRef = false;
+      let outLen = expanded.length;
       expanded = expanded.replace(/\{([^}]+)\}/g, (full, inner) => {
+        if (failedRef || b.steps >= b.limit) {
+          failedRef = true;
+          return full;
+        }
         const pt = pickModeTarget(inner.trim().replace(/\.\$root$/i, ""));
         if (!pt) {
           failedRef = true;
           return full;
         }
-        const expr = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+        let expr = resolveTokenExprCachedForRgba(pt);
         if (!expr) {
+          expr = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+        }
+        if (!expr) {
+          failedRef = true;
+          return full;
+        }
+        outLen += expr.length - full.length;
+        if (outLen > MAX_COLOR_EXPR_LEN) {
           failedRef = true;
           return full;
         }
         return expr;
       });
-      if (failedRef) return null;
+      if (failedRef || expanded.length > MAX_COLOR_EXPR_LEN) return null;
     }
     return parseCssColorToRgba(expanded, normMode);
   }
@@ -2681,12 +2960,11 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
           const subVal = extractPointerValue(val.$ref, byPath, normMode, ptrInfo, hitRef);
-          return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], normMode, hitRef) : null;
+          return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], normMode, hitRef, b) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
         if (pt) {
-          const tTok = byPath.get(pt);
-          return resolveColorRgba(resolveTokenModeValue(tTok, normMode, hitRef), byPath, [...stack, pt], normMode, hitRef);
+          return resolveTokenRgbaCached(pt);
         }
       }
       return null;
@@ -3006,7 +3284,9 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
 
-  const sortedCustomColorModes = [...customColorModeKeys.keys()].sort();
+  const MAX_CUSTOM_MODES = 32;
+  const MAX_CONTRAST_PAIRS = 50_000;
+  const sortedCustomColorModes = [...customColorModeKeys.keys()].sort().slice(0, MAX_CUSTOM_MODES);
   for (const cm of sortedCustomColorModes) {
     const explicitSet = customExplicitResolved.get(cm) || new Set();
     const cmKeySet = customColorModeKeys.get(cm);
@@ -3147,10 +3427,16 @@ export function analyzeDtcgModesAndContrast(source) {
     /(?:^|[._-])skeleton(?:$|[._-])/.test(np) &&
     !/(?:^|[._-])(?:border|stroke|outline|ring|divider|shadow|icon)(?:\d+)?(?:$|[._-])/.test(np);
   const isSyntaxPunctuationPath = (np) =>
-    /(?:^|[._-])(?:syntax|code)(?:[._-][a-z0-9-]+)*[._-]punctuation(?:$|[._-])/.test(np);
+    /(?:^|[._-])(?:syntax|code)(?:[._-]+[a-z0-9]+)*[._-]punctuation(?:$|[._-])/.test(np);
+  const resolvedByMode = new Map();
+  for (const c of resolvedColors) {
+    if (!resolvedByMode.has(c.mode)) resolvedByMode.set(c.mode, []);
+    resolvedByMode.get(c.mode).push(c);
+  }
   const pairs = [];
   const modeCounts = new Map();
-  for (const fg of resolvedColors) {
+  let contrastPairEvals = 0;
+  outerFgLoop: for (const fg of resolvedColors) {
     if (!isFgPath(fg.path)) continue;
     if (primitiveNamespaceRe.test(fg.path)) continue;
     if ((fg.alpha ?? 1) <= 0) continue;
@@ -3181,8 +3467,9 @@ export function analyzeDtcgModesAndContrast(source) {
       dedicatedOnSpecs: [],
       roleHasNonSurfaceBg: new Set(),
     };
-    for (const bg of resolvedColors) {
-      if (fg.path === bg.path || isFgPath(bg.path) || fg.mode !== bg.mode) continue;
+    for (const bg of resolvedByMode.get(fg.mode) || []) {
+      if (++contrastPairEvals > MAX_CONTRAST_PAIRS) break outerFgLoop;
+      if (fg.path === bg.path || isFgPath(bg.path)) continue;
       if ((bg.alpha ?? 1) < 1) continue;
       if (primitiveNamespaceRe.test(bg.path)) continue;
       const bgNormPath = splitCamel(bg.path);
@@ -3290,7 +3577,7 @@ export function analyzeDtcgModesAndContrast(source) {
   };
   const isBodySurfaceCardPath = (np) => /(?:^|[._-])(?:body|surface|card)(?:\d+)?(?:$|[._-])/.test(np);
   const isCodeSurfacePath = (np) =>
-    /(?:^|[._-])(?:code|syntax|editor|pre|terminal)(?:[._-][a-z0-9-]+)*[._-](?:bg|background|surface|canvas|card|panel|fill)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:bg|background|surface|canvas)(?:[._-][a-z0-9-]+)*[._-](?:code|syntax|editor)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:code|syntax|editor)[._-]?(?:surface|bg|background)(?:\d+)?(?:$|[._-])/.test(
+    /(?:^|[._-])(?:code|syntax|editor|pre|terminal)(?:[._-]+[a-z0-9]+)*[._-](?:bg|background|surface|canvas|card|panel|fill)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:bg|background|surface|canvas)(?:[._-]+[a-z0-9]+)*[._-](?:code|syntax|editor)(?:\d+)?(?:$|[._-])|(?:^|[._-])(?:code|syntax|editor)[._-]?(?:surface|bg|background)(?:\d+)?(?:$|[._-])/.test(
       np
     );
   const isWidgetOnlySurfacePath = (np) =>
@@ -3350,11 +3637,6 @@ export function analyzeDtcgModesAndContrast(source) {
     roleFindings.push(f);
   };
 
-  const resolvedByMode = new Map();
-  for (const c of resolvedColors) {
-    if (!resolvedByMode.has(c.mode)) resolvedByMode.set(c.mode, []);
-    resolvedByMode.get(c.mode).push(c);
-  }
   for (const [modeName, modeList] of resolvedByMode.entries()) {
     const mFlags = modeFlags.get(modeName) || {
       hasExplicitDark: false,
@@ -6909,16 +7191,16 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   return out;
 }
 
-export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead }) {
+export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes }) {
   const readText = (absPath, maxBytes) => {
     try {
       const fst = statSync(absPath);
-      return fst.isFile() && fst.size <= maxBytes ? readFileSync(absPath, "utf8") : null;
+      return fst.isFile() && (maxBytes <= 0 || fst.size <= maxBytes) ? readFileSync(absPath, "utf8") : null;
     } catch {
       return null;
     }
   };
-  return scanTarget(targetPath, { scope: scope || undefined, __c5Part: { files, next }, ...(boundedRead ? { readText } : {}) });
+  return scanTarget(targetPath, { scope: scope || undefined, __c5Part: { files, next }, ...(maxFileBytes !== undefined ? { maxFileBytes } : {}), ...(boundedRead ? { readText } : {}) });
 }
 
 export function scanTarget(targetPath, options = {}) {
@@ -6928,11 +7210,39 @@ export function scanTarget(targetPath, options = {}) {
   // C5: set only inside a `--jobs` worker (scanTargetFilesWorker): run the per-file drift loop on files pulled from
   // the shared cursor and return one delta per file; discovery, DTCG and every whole-repo step stay with the caller.
   const c5Part = options.__c5Part || null;
+  const rawEnvMaxBytes = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
+  const envMaxCodeBytes = rawEnvMaxBytes !== "" ? Number(rawEnvMaxBytes) : NaN;
+  const rawMaxCodeBytes =
+    options.maxFileBytes !== undefined && options.maxFileBytes !== null
+      ? options.maxFileBytes
+      : options.config?.maxFileSize !== undefined && options.config?.maxFileSize !== null
+      ? options.config.maxFileSize
+      : Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes >= 0
+      ? envMaxCodeBytes
+      : 0;
+  const effectiveMaxCodeBytes =
+    typeof rawMaxCodeBytes === "number" && Number.isFinite(rawMaxCodeBytes) && rawMaxCodeBytes >= 0 ? rawMaxCodeBytes : 0;
   const readText = (absPath, maxBytes = 10_000_000) => {
     if (typeof options.readText === "function") {
       return options.readText(absPath, maxBytes);
     }
+    if (maxBytes > 0) {
+      let fst = null;
+      try {
+        fst = statSync(absPath);
+      } catch {
+        fst = null;
+      }
+      if (fst && fst.size > maxBytes) return null;
+    }
     return readFileSync(absPath, "utf8");
+  };
+  const readCodeText = (absPath) => {
+    const limit = effectiveMaxCodeBytes > 0 ? effectiveMaxCodeBytes : typeof options.readText === "function" ? Number.MAX_SAFE_INTEGER : 0;
+    const raw = readText(absPath, limit);
+    if (typeof raw !== "string") return null;
+    if (effectiveMaxCodeBytes > 0 && Buffer.byteLength(raw, "utf8") > effectiveMaxCodeBytes) return null;
+    return raw;
   };
   let resolved = targetRoot;
   if (cleanScope) {
@@ -6964,6 +7274,13 @@ export function scanTarget(targetPath, options = {}) {
     } catch {
       return null;
     }
+  };
+  const cfgIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
+  const cfgBaseDir = options.config?.path ? dirname(options.config.path) : st.isFile() ? dirname(targetRoot) : targetRoot;
+  const isConfigIgnoredAbs = (absPath) => {
+    if (!cfgIgnorePred || !absPath) return false;
+    const relCfg = relative(cfgBaseDir, absPath).replace(/\\/g, "/");
+    return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
   };
   const normKey = (p) => (ciFsGlobal ? p.toLowerCase() : p);
 
@@ -7090,6 +7407,7 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         if (!isInsideRoot(realFile)) continue;
+        if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
         const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
         if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
           continue;
@@ -7166,6 +7484,7 @@ export function scanTarget(targetPath, options = {}) {
         const rel = relative(scanBase, full).replace(/\\/g, "/");
         const realFile = isSym ? resolvedEntry : join(realDir, entry.name);
         if (isSym && !isInsideRoot(realFile)) continue;
+        if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
         const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
         if (!options.includeDemos && inDemoCtx && isSym && !demoSkipRe.test(realRel)) {
           continue;
@@ -7193,11 +7512,13 @@ export function scanTarget(targetPath, options = {}) {
   if (c5Part) {
     // the caller discovered the files; a worker has no token JSON and no --ds-css to read
   } else if (st.isFile()) {
-    if (resolved.toLowerCase().endsWith(".json")) {
-      tokenJsonFiles.push(resolved);
-      tokenJsonEntries.push({ path: resolved, relForMode: basename(resolved) });
-    } else if (CODE_EXTS.has(extname(resolved).toLowerCase())) {
-      codeFiles.push(resolved);
+    if (!isConfigIgnoredAbs(resolved)) {
+      if (resolved.toLowerCase().endsWith(".json")) {
+        tokenJsonFiles.push(resolved);
+        tokenJsonEntries.push({ path: resolved, relForMode: basename(resolved) });
+      } else if (CODE_EXTS.has(extname(resolved).toLowerCase())) {
+        codeFiles.push(resolved);
+      }
     }
   } else {
     const primaryRes = collectFromDir(resolved, { jsonOnly: false });
@@ -7228,11 +7549,10 @@ export function scanTarget(targetPath, options = {}) {
   }
 
   // 1. Validate W3C DTCG files (preserving mode from split light.json / dark.json filenames and resolving cross-file $extends)
-  const hasExtendsDirective = (node) => {
-    if (!node || typeof node !== "object") return false;
-    if (Array.isArray(node)) return false;
+  const hasExtendsDirective = (node, depth = 0) => {
+    if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return false;
     if (hasOwn(node, "$extends")) return true;
-    return Object.entries(node).some(([k, v]) => !k.startsWith("$") && v && typeof v === "object" && !Array.isArray(v) && hasExtendsDirective(v));
+    return Object.entries(node).some(([k, v]) => !k.startsWith("$") && v && typeof v === "object" && !Array.isArray(v) && hasExtendsDirective(v, depth + 1));
   };
   const parsedTokenFiles = [];
   const modeLocalPaths = { light: new Set(), dark: new Set() };
@@ -7255,7 +7575,7 @@ export function scanTarget(targetPath, options = {}) {
       if (!json || typeof json !== "object" || Array.isArray(json)) continue;
       const flat = flattenTokensFromExpanded(json, []);
       if (flat.length === 0 && !hasExtendsDirective(json)) continue;
-      const relTf = (st.isDirectory() ? relative(resolved, tf) : tf).replace(/\\/g, "/");
+      const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
       const modeTarget = (tfEntry.relForMode || relTf).replace(/\\/g, "/");
       const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
       const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
@@ -7265,8 +7585,8 @@ export function scanTarget(targetPath, options = {}) {
         flat.some((tok) => /^(light|dark)$/i.test(tok.path.split(".")[0] || ""));
       const fileMode = hasLightSeg && hasDarkSeg ? null : hasInternalModes ? null : hasLightSeg ? "light" : hasDarkSeg ? "dark" : null;
       const preparedJson = prepareFileTreeForMerge(json);
-      const collectFilePaths = (node, segs = []) => {
-        if (!node || typeof node !== "object" || Array.isArray(node)) return;
+      const collectFilePaths = (node, segs = [], depth = 0) => {
+        if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return;
         const pStr = segs.join(".");
         const isLeaf = Boolean(pStr && isTokenLeafObject(node));
         if (isLeaf && fileMode && hasThemeExtModeLeaf(node)) return;
@@ -7277,12 +7597,12 @@ export function scanTarget(targetPath, options = {}) {
         if (isLeaf) return;
         for (const [k, v] of Object.entries(node)) {
           if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-            collectFilePaths(v, segs);
+            collectFilePaths(v, segs, depth + 1);
             continue;
           }
           if (k.startsWith("$") || k === "extensions") continue;
           if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
-          if (v && typeof v === "object" && !Array.isArray(v)) collectFilePaths(v, [...segs, k]);
+          if (v && typeof v === "object" && !Array.isArray(v)) collectFilePaths(v, [...segs, k], depth + 1);
         }
       };
       collectFilePaths(preparedJson, []);
@@ -7650,7 +7970,7 @@ export function scanTarget(targetPath, options = {}) {
   if (combinedDtcg) {
     for (const issue of combinedDtcg.blockingIssues) {
       const ruleId =
-        issue.type === "circular_reference" || issue.type === "circular_extends"
+        issue.type === "circular_reference" || issue.type === "circular_extends" || issue.type === "extends_budget_exceeded"
           ? "dsaf/dtcg-circular-ref"
           : "dsaf/dtcg-unresolved-ref";
       const fileForIssue =
@@ -7760,30 +8080,46 @@ export function scanTarget(targetPath, options = {}) {
   let c5Merged = false;
   const c5Jobs = c5Part ? 1 : Math.min(Number(options.jobs) || 1, c5Files.length);
   if (c5Jobs > 1) {
+    const c5Pool = startWorkers({
+      moduleUrl: import.meta.url,
+      exportName: "scanTargetFilesWorker",
+      jobs: c5Jobs,
+      // Workers read from disk: a caller's readText is a function and cannot cross threads (see the worker entry).
+      payload: {
+        targetPath: targetRoot,
+        scope: cleanScope,
+        files: c5Files,
+        next: new SharedArrayBuffer(4),
+        boundedRead: typeof options.readText === "function",
+        maxFileBytes: effectiveMaxCodeBytes,
+      },
+    });
+    if (typeof options.whileWorkersRun === "function") {
+      try {
+        options.whileWorkersRun();
+      } catch (cbErr) {
+        try {
+          c5Pool.collect();
+        } catch {}
+        throw cbErr;
+      }
+    }
     try {
-      const c5Pool = startWorkers({
-        moduleUrl: import.meta.url,
-        exportName: "scanTargetFilesWorker",
-        jobs: c5Jobs,
-        // Workers read from disk: a caller's readText is a function and cannot cross threads (see the worker entry).
-        payload: { targetPath: targetRoot, scope: cleanScope, files: c5Files, next: new SharedArrayBuffer(4), boundedRead: typeof options.readText === "function" },
-      });
-      // The caller's own work for the time the workers need (the pipeline runs the adoption scan here); must not throw.
-      if (typeof options.whileWorkersRun === "function") options.whileWorkersRun();
       const parts = c5Pool.collect();
       const byIndex = new Array(c5Files.length);
       for (const part of parts) for (const [i, d] of part) byIndex[i] = d;
       for (const d of byIndex) c5ApplyDelta(d);
       c5Merged = true;
-    } catch {
+    } catch (err) {
+      if (err?.code === "DSAF_WORKER_LOST") throw err;
       // A file that makes a worker throw makes the loop below throw too: run it here so the caller sees that error.
     }
   }
   for (const cf of c5Part ? c5PartFiles() : c5Merged ? [] : c5Files) {
     try {
-    const raw = readText(cf, 5_000_000);
+    const raw = readCodeText(cf);
     if (typeof raw !== "string") continue;
-    const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : cf;
+    const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
     // Skip server-side raster OG/icon generators (e.g. next/og ImageResponse) that cannot read CSS var()
@@ -9525,8 +9861,19 @@ export function scanTarget(targetPath, options = {}) {
   }
 
   if (themeVars.size > 0) {
-    const relOf = (cf) => (st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : cf);
-    for (const g of findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUtilityClasses, cssVarDefs, varDefLocations, files: c5Files, readText, relOf, colorPrefixes: TW_COLOR_UTILITY_PREFIXES })) {
+    const relOf = (cf) => (st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf));
+    for (const g of findTailwindThemeContractGaps({
+      themeVars,
+      themeFacts,
+      usedVars,
+      seenUtilityClasses,
+      cssVarDefs,
+      varDefLocations,
+      files: c5Files,
+      readText: readCodeText,
+      relOf,
+      colorPrefixes: TW_COLOR_UTILITY_PREFIXES,
+    })) {
       const finding = { file: g.file, line: g.line, ruleId: "dsaf/tailwind-theme-contract", tier: "reflex", severity: "warning", message: g.message };
       const rec = fileRecordByRel.get(g.file);
       if (rec) rec.ciFindings.push(finding);
@@ -9548,16 +9895,49 @@ export function scanTarget(targetPath, options = {}) {
     const ignored = applyIgnores(rec.ciFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
+      profile: options.profile,
+      ruleSet: options.ruleSet,
+      config: options.config,
     });
     ciActive.push(...ignored.active);
     ciWaived.push(...ignored.waived);
     ciUnusedIgnores.push(...ignored.unusedIgnores);
   }
+  if (options.config?.rules?.["dsaf/unused-ignore"] === "off") {
+    for (let i = ciUnusedIgnores.length - 1; i >= 0; i--) {
+      if (ciUnusedIgnores[i]?.ruleId === "dsaf/unused-ignore") ciUnusedIgnores.splice(i, 1);
+    }
+  }
+
+  let finalCiActive = ciActive;
+  if (options.applyGatePolicy) {
+    const policyProfile = options.profile || options.config?.profile || DEFAULT_GATE_PROFILE;
+    const policyRuleSet =
+      options.ruleSet !== undefined && options.ruleSet !== null
+        ? parseRuleSet(options.ruleSet)
+        : parseRuleSet(options.config?.ruleSet);
+    if (policyProfile !== "strict" || policyRuleSet) {
+      finalCiActive = applyGateProfile(finalCiActive, policyProfile, { ruleSet: policyRuleSet });
+    }
+    if (options.config) {
+      finalCiActive = applyConfigRules(finalCiActive, options.config);
+    }
+    if (options.waivers) {
+      const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
+      const tokCentral = applyCentralWaivers(finalCiActive, options.waivers, {
+        allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+        reportRoot: baseForRel,
+        absPath: (f) => resolve(baseForRel, String(f.file || "")),
+      });
+      finalCiActive = tokCentral.active;
+      if (tokCentral.waived?.length) ciWaived.push(...tokCentral.waived);
+    }
+  }
 
   const ciCounts = {
-    floor: ciActive.filter((x) => x.tier === "floor").length,
-    reflex: ciActive.filter((x) => x.tier === "reflex").length,
-    finish: ciActive.filter((x) => x.tier === "finish").length,
+    floor: finalCiActive.filter((x) => x.tier === "floor").length,
+    reflex: finalCiActive.filter((x) => x.tier === "reflex").length,
+    finish: finalCiActive.filter((x) => x.tier === "finish").length,
     waived: ciWaived.length,
     unusedIgnores: ciUnusedIgnores.length,
   };
@@ -9610,7 +9990,7 @@ export function scanTarget(targetPath, options = {}) {
       sampleViolations,
     },
     ciFindings: {
-      active: ciActive,
+      active: finalCiActive,
       waived: ciWaived,
       unusedIgnores: ciUnusedIgnores,
       counts: ciCounts,
@@ -9790,6 +10170,9 @@ function rgbaToAndroidHex(rgba) {
 function collectDtcgEntriesForExport(absRoot, opts = {}) {
   const st = statSync(absRoot);
   if (st.isFile()) {
+    if (st.size > 5_000_000) {
+      throw new Error(`Token file ${absRoot} exceeds 5 MB export size limit (${st.size} bytes).`);
+    }
     let json;
     try {
       json = JSON.parse(readFileSync(absRoot, "utf8"));
@@ -9861,6 +10244,8 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
       !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(lower)
     ) {
       try {
+        const fst = statSync(full);
+        if (!fst.isFile() || fst.size > 5_000_000) return;
         const rawText = readFileSync(full, "utf8");
         const ev = hasDesignTokenEvidence(rawText);
         if (isSoftAuthWordJson ? ev.dtcg : ev.valid) {
@@ -10244,25 +10629,56 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
     }
     return str;
   };
+  const cssSafeVal = (ent, mode) => {
+    const str = lineSafeVal(ent, mode);
+    if (/[;{}\\]|\/\*|\*\//.test(str)) {
+      throw new Error(`Cannot export CSS token '${escCtl(ent.basePath)}': its value contains unsafe CSS delimiters (${escCtl(str).slice(0, 80)}). Remove them from the token file.`);
+    }
+    return str;
+  };
 
-  const resolveValue = (rawVal, mode = null, stack = [], callerPath = "") => {
+  const exportMemo = new Map();
+  let exportSteps = 0;
+  const MAX_EXPORT_DEPTH = 32;
+  const MAX_EXPORT_STEPS = 10_000;
+  const MAX_EXPORT_STR_LEN = 32_768;
+
+  const resolveValue = (rawVal, mode = null, stack = [], callerPath = "", exprDepth = 0) => {
     if (rawVal == null) return null;
+    if (stack.length > MAX_EXPORT_DEPTH || exprDepth > MAX_EXPORT_DEPTH * 2) {
+      throw new Error(`Token alias nesting depth exceeded (${MAX_EXPORT_DEPTH}) near '${callerPath}'`);
+    }
+    if (++exportSteps > MAX_EXPORT_STEPS) {
+      throw new Error(`Token alias expansion budget exceeded (${MAX_EXPORT_STEPS}) near '${callerPath}'`);
+    }
+    const resolveMemoToken = (pt) => {
+      const mKey = `${mode || ""}\0${pt}`;
+      if (exportMemo.has(mKey)) return exportMemo.get(mKey);
+      const tVal = resolveTokenModeValue(byPath.get(pt), mode);
+      const val = resolveValue(tVal, mode, [...stack, pt], pt, exprDepth + 1);
+      if (typeof val === "string" && val.length > MAX_EXPORT_STR_LEN) {
+        throw new Error(`Expanded token value exceeded ${MAX_EXPORT_STR_LEN} bytes at '${pt}'`);
+      }
+      exportMemo.set(mKey, val);
+      return val;
+    };
     if (typeof rawVal === "string") {
       const target = aliasTarget(rawVal);
       if (target) {
         const pt = pickTarget(target, mode, stack);
         if (!pt) throw new Error(`Unresolved token reference '{${target}}' in '${callerPath}'`);
         if (stack.includes(pt)) throw new Error(`Circular token reference: ${[...stack, pt].join(" -> ")}`);
-        const tTok = byPath.get(pt);
-        const tVal = resolveTokenModeValue(tTok, mode);
-        return resolveValue(tVal, mode, [...stack, pt], pt);
+        return resolveMemoToken(pt);
       }
       const trimmed = rawVal.trim();
+      if (trimmed.length > MAX_EXPORT_STR_LEN) {
+        throw new Error(`Token expression exceeded ${MAX_EXPORT_STR_LEN} bytes near '${callerPath}'`);
+      }
       const ldCall = /^light-dark\s*\(/i.test(trimmed) ? parseOuterCssCall(trimmed) : null;
       if (ldCall?.fn === "light-dark") {
         const ldArgs = splitCssTopLevel(ldCall.body, ",");
         if (ldArgs.length !== 2) throw new Error(`Invalid light-dark() expression in '${callerPath}': ${trimmed}`);
-        return resolveValue(mode === "dark" ? ldArgs[1] : ldArgs[0], mode, stack, callerPath);
+        return resolveValue(mode === "dark" ? ldArgs[1] : ldArgs[0], mode, stack, callerPath, exprDepth + 1);
       }
       let expanded = trimmed;
       if (/\blight-dark\s*\(/i.test(expanded)) {
@@ -10271,20 +10687,26 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
         expanded = sel;
       }
       if (/\{[^}]+\}/.test(expanded)) {
+        let outLen = expanded.length;
         expanded = expanded.replace(/\{([^}]+)\}/g, (_full, inner) => {
           const refKey = inner.trim().replace(/\.\$root$/i, "");
           const pt = pickTarget(refKey, mode, stack);
           if (!pt) throw new Error(`Unresolved inline reference '{${refKey}}' in '${callerPath}'`);
           if (stack.includes(pt)) throw new Error(`Circular inline reference: ${[...stack, pt].join(" -> ")}`);
-          const resolvedSub = resolveValue(resolveTokenModeValue(byPath.get(pt), mode), mode, [...stack, pt], pt);
-          return formatCssVal(resolvedSub, null, mode);
+          const resolvedSub = resolveMemoToken(pt);
+          const formatted = formatCssVal(resolvedSub, null, mode);
+          outLen += String(formatted).length - _full.length;
+          if (outLen > MAX_EXPORT_STR_LEN) {
+            throw new Error(`Expanded token value exceeded ${MAX_EXPORT_STR_LEN} bytes in '${callerPath}'`);
+          }
+          return formatted;
         });
       }
       return expanded;
     }
     if (typeof rawVal === "number" || typeof rawVal === "boolean") return rawVal;
     if (Array.isArray(rawVal)) {
-      return rawVal.map((item) => resolveValue(item, mode, stack, callerPath));
+      return rawVal.map((item) => resolveValue(item, mode, stack, callerPath, exprDepth + 1));
     }
     if (rawVal && typeof rawVal === "object") {
       if (typeof rawVal.$ref === "string") {
@@ -10299,20 +10721,20 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
           ptrInfo.subPath.length > 0 || ptrInfo.extSubPath
             ? extractPointerValue(rawVal.$ref, byPath, mode, ptrInfo)
             : resolveTokenModeValue(byPath.get(ptrInfo.path), mode);
-        return resolveValue(extracted, mode, [...stack, ptrInfo.path], ptrInfo.path);
+        return resolveValue(extracted, mode, [...stack, ptrInfo.path], ptrInfo.path, exprDepth + 1);
       }
       if (isW3cDimensionObj(rawVal)) {
         return { value: Number(rawVal.value), unit: rawVal.unit.trim() };
       }
       if (Array.isArray(rawVal.components)) {
         const outCol = cloneSafeDtcgValue(rawVal);
-        outCol.components = outCol.components.map((c) => (typeof c === "string" && /^\{.+\}$/.test(c.trim()) ? resolveValue(c, mode, stack, callerPath) : c));
+        outCol.components = outCol.components.map((c) => (typeof c === "string" && /^\{.+\}$/.test(c.trim()) ? resolveValue(c, mode, stack, callerPath, exprDepth + 1) : c));
         return outCol;
       }
       const outObj = {};
       for (const [k, v] of Object.entries(rawVal)) {
         if (DANGEROUS_OBJ_KEYS.has(k)) continue;
-        outObj[k] = resolveValue(v, mode, stack, callerPath);
+        outObj[k] = resolveValue(v, mode, stack, callerPath, exprDepth + 1);
       }
       return outObj;
     }
@@ -10320,54 +10742,76 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
   };
 
   const resolvedTypes = new Map();
-  const resolveTokenType = (tok, stack = []) => {
+  const resolveTokenType = (tok, externalSeen = new Set(), depth = 0) => {
     if (!tok) return null;
     if (resolvedTypes.has(tok.path)) return resolvedTypes.get(tok.path);
-    if (stack.includes(tok.path)) return tok.type ?? null;
-    let t = tok.type ?? null;
-    if (!t) {
-      const rawValRef = tok.value && typeof tok.value === "object" && typeof tok.value.$ref === "string" ? tok.value.$ref.trim() : null;
-      const rawTokRef = rawValRef || (typeof tok.ref === "string" ? tok.ref.trim() : null);
-      const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
-      const target = aliasTarget(tok.value) ?? valRefTarget ?? (tok.ref ? pointerTarget(tok.ref, byPath) : null);
-      if (target) {
-        const pt = pickTarget(target, null, stack);
-        if (pt && !stack.includes(pt)) t = resolveTokenType(byPath.get(pt), [...stack, tok.path]);
+    if (externalSeen.has(tok.path)) return tok.type ?? null;
+    const chain = [];
+    const seen = new Set(externalSeen);
+    let cur = tok;
+    let t = null;
+    while (cur) {
+      if (resolvedTypes.has(cur.path)) {
+        t = resolvedTypes.get(cur.path);
+        break;
       }
-    }
-    if (!t) {
-      const em = getTokenExtModes(tok);
-      if (em) {
-        for (const mk of Object.keys(em)) {
-          const mv = unwrapModeEntry(em[mk]);
-          const target = aliasTarget(mv);
-          if (target) {
-            const pt = pickTarget(target, mk.toLowerCase(), stack);
-            if (pt && !stack.includes(pt)) {
-              t = resolveTokenType(byPath.get(pt), [...stack, tok.path]);
-              if (t) break;
+      if (seen.has(cur.path)) {
+        t = cur.type ?? null;
+        break;
+      }
+      chain.push(cur);
+      seen.add(cur.path);
+      if (cur.type != null) {
+        t = cur.type;
+        break;
+      }
+      const rawValRef = cur.value && typeof cur.value === "object" && typeof cur.value.$ref === "string" ? cur.value.$ref.trim() : null;
+      const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
+      const target = aliasTarget(cur.value) ?? valRefTarget ?? (cur.ref ? pointerTarget(cur.ref, byPath) : null);
+      const pt = target ? pickTarget(target, null, [...seen]) : null;
+      if (pt && !seen.has(pt) && byPath.has(pt)) {
+        cur = byPath.get(pt);
+        continue;
+      }
+      if (depth < MAX_EXPORT_DEPTH) {
+        const em = getTokenExtModes(cur);
+        if (em) {
+          for (const mk of Object.keys(em)) {
+            const mv = unwrapModeEntry(em[mk]);
+            const mTarget = aliasTarget(mv);
+            if (mTarget) {
+              const mPt = pickTarget(mTarget, mk.toLowerCase(), [...seen]);
+              if (mPt && !seen.has(mPt) && byPath.has(mPt)) {
+                t = resolveTokenType(byPath.get(mPt), seen, depth + 1);
+                if (t) break;
+              }
             }
           }
         }
       }
-    }
-    if (!t) {
-      const sampleVal = resolveValue(tok.value ?? (tok.ref ? { $ref: tok.ref } : null), "light", [tok.path], tok.path);
-      if (isW3cDimensionObj(sampleVal)) {
-        t = /^(?:ms|s)$/i.test(sampleVal.unit) ? "duration" : "dimension";
-      } else if (sampleVal && typeof sampleVal === "object" && Array.isArray(sampleVal.components)) {
-        t = "color";
-      } else if (typeof sampleVal === "string") {
-        const s = sampleVal.trim();
-        if (parseCssColorToSpaceColor(s) !== null) t = "color";
-        else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|dp|sp|pt)$/i.test(s)) t = "dimension";
-        else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(s)) t = "duration";
-      } else if (typeof sampleVal === "number") {
-        t = "number";
+      if (!t && depth === 0) {
+        const sampleVal = resolveValue(cur.value ?? (cur.ref ? { $ref: cur.ref } : null), "light", [cur.path], cur.path);
+        if (isW3cDimensionObj(sampleVal)) {
+          t = /^(?:ms|s)$/i.test(sampleVal.unit) ? "duration" : "dimension";
+        } else if (sampleVal && typeof sampleVal === "object" && Array.isArray(sampleVal.components)) {
+          t = "color";
+        } else if (typeof sampleVal === "string") {
+          const s = sampleVal.trim();
+          if (parseCssColorToSpaceColor(s) !== null) t = "color";
+          else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|dp|sp|pt)$/i.test(s)) t = "dimension";
+          else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(s)) t = "duration";
+        } else if (typeof sampleVal === "number") {
+          t = "number";
+        }
       }
+      break;
     }
-    resolvedTypes.set(tok.path, t);
-    return t;
+    let carry = t ?? null;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      carry = chain[i].type ?? carry ?? null;
+      resolvedTypes.set(chain[i].path, carry);
+    }
+    return chain.length > 0 ? resolvedTypes.get(chain[0].path) : t;
   };
   for (const tok of tokens) resolveTokenType(tok);
 
@@ -10497,7 +10941,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       const rawVar = cleanFmt === "tailwind-v4" ? toTailwindV4VarName(ent.basePath, ent.type) : `--${toKebabSlug(ent.basePath) || "token"}`;
       const varName = allocCssVarName(rawVar, usedBaseVars);
       baseVarByPath.set(ent.basePath, varName);
-      baseLines.push(`  ${varName}: ${lineSafeVal(ent, "light")};`);
+      baseLines.push(`  ${varName}: ${cssSafeVal(ent, "light")};`);
     }
     const usedDarkVars = new Set();
     const darkLines = [];
@@ -10506,7 +10950,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
         baseVarByPath.get(ent.basePath) ||
         (cleanFmt === "tailwind-v4" ? toTailwindV4VarName(ent.basePath, ent.type) : `--${toKebabSlug(ent.basePath) || "token"}`);
       const varName = allocCssVarName(rawVar, usedDarkVars);
-      darkLines.push(`  ${varName}: ${lineSafeVal(ent, "dark")};`);
+      darkLines.push(`  ${varName}: ${cssSafeVal(ent, "dark")};`);
     }
     const lines = [
       cleanFmt === "tailwind-v4"
@@ -16622,6 +17066,18 @@ function runSelfTest() {
       // a file that makes the workers throw surfaces the sequential loop's own error
       const c5Ghost = { precollectedFiles: [join(c5Dir, "a00.css"), join(c5Dir, "a01.css"), join(c5Dir, "ghost.css")] };
       assert.throws(() => scanTarget(c5Dir, { ...c5Ghost, jobs: 2 }), (err) => err.code === "ENOENT");
+      assert.throws(
+        () =>
+          scanTarget(c5Dir, {
+            jobs: 2,
+            whileWorkersRun: () => {
+              throw new Error("whileWorkersRun boom");
+            },
+          }),
+        /whileWorkersRun boom/,
+        "scanTarget must rethrow whileWorkersRun errors without leaking the worker pool"
+      );
+      assert.deepEqual(strip(scanTarget(c5Dir, { jobs: 2 })), c5Seq, "Worker pool remains healthy after whileWorkersRun error");
     }
 
     // B7(c): Tailwind v4 theme-namespace contract (dsaf/tailwind-theme-contract), same result in workers.
@@ -16640,6 +17096,251 @@ function runSelfTest() {
       assert.deepEqual(twcOf({ jobs: 2 }), twcSeq, "B7(c): jobs=2 must equal jobs=1");
       writeFileSync(join(twcDir, "plugin.css"), '@plugin "./p.js";\n');
       assert.deepEqual(twcOf(), [], "B7(c): a Tailwind plugin may define any utility, so nothing is reported");
+
+      // Round 4 ReDoS regression: hyphenated token names must validate without exponential backtracking
+      const redosTokDir = mkdtempSync(join(scratch, "r4-redos-tok-"));
+      writeFileSync(
+        join(redosTokDir, "tokens.tokens.json"),
+        JSON.stringify({
+          color: {
+            [`code${"-a".repeat(30)}x`]: { $type: "color", $value: "#1d4ed8" },
+            [`syntax${"-a".repeat(30)}x`]: { $type: "color", $value: "#ffffff" },
+          },
+        })
+      );
+      const t0 = Date.now();
+      scanTarget(redosTokDir);
+      assert.ok(Date.now() - t0 < 500, "token path classifiers must run without ReDoS");
+
+      // R7-SEC-H1: Billion Laughs diamond/exponential color-mix & export alias DAGs must complete linearly
+      const expandDosDir = mkdtempSync(join(scratch, "r7-expand-dos-"));
+      const dag = { c0: { $type: "color", $value: "#1d4ed8" } };
+      for (let i = 1; i <= 26; i++) {
+        dag[`c${i}`] = { $type: "color", $value: `color-mix(in srgb, {c${i - 1}} 50%, {c${i - 1}} 50%)` };
+      }
+      writeFileSync(join(expandDosDir, "tokens.tokens.json"), JSON.stringify(dag));
+      const tDag0 = performance.now();
+      const dagScan = scanTarget(expandDosDir);
+      assert.ok(dagScan.dtcg.tokenCount === 27);
+      assert.ok(performance.now() - tDag0 < 500, "R7-SEC-H1: 26-level color-mix DAG must resolve in bounded time");
+
+      const expBombs = { e0: { $type: "color", $value: "#0f172a" } };
+      for (let i = 1; i <= 10; i++) {
+        expBombs[`e${i}`] = { $type: "dimension", $value: Array.from({ length: 10 }, () => `{e${i - 1}}`).join(" ") };
+      }
+      const expBombsPath = join(expandDosDir, "bomb.tokens.json");
+      writeFileSync(expBombsPath, JSON.stringify(expBombs));
+      const tExp0 = performance.now();
+      assert.throws(() => exportDtcgTokens(expBombsPath, "css"), /exceeded/i, "R7-SEC-H1: exportDtcgTokens must bound string expansion bombs");
+      assert.ok(performance.now() - tExp0 < 200, "R7-SEC-H1: export expansion bomb must abort immediately");
+
+      // R8-SEC-H1: Exponential $extends (Billion Laughs) cloning DoS must abort linearly within budget
+      const extBombDoc = {
+        l0: { leaf: { $type: "color", $value: "#1d4ed8" } },
+      };
+      for (let lvl = 1; lvl <= 8; lvl++) {
+        const grp = {};
+        for (let k = 0; k < 10; k++) {
+          grp[`k${k}`] = { $extends: `{l${lvl - 1}}` };
+        }
+        extBombDoc[`l${lvl}`] = grp;
+      }
+      const extIssues = [];
+      const tExt0 = performance.now();
+      resolveDtcgExtends(extBombDoc, extIssues);
+      assert.ok(performance.now() - tExt0 < 500, "R8-SEC-H1: exponential $extends DAG must abort in <500ms");
+      assert.ok(extIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R8-SEC-H1: must report extends_budget_exceeded");
+      assert.throws(() => exportDtcgTokens(extBombDoc, "css"), /extends_budget_exceeded/, "R8-SEC-H1: exportDtcgTokens must reject $extends bombs");
+
+      // R8-SEC-H2: Deeply nested CSS expressions must return null cleanly without throwing stack overflow
+      assert.equal(evalCssNumericExpr("(".repeat(4000) + "1" + ")".repeat(4000)), null, "R8-SEC-H2: deep parens must return null");
+      assert.equal(evalCssNumericExpr("-".repeat(4000) + "1"), null, "R8-SEC-H2: deep unary operators must return null");
+      assert.equal(parseCssColorToSpaceColor(`rgb(${"(".repeat(4000)}1${")".repeat(4000)} 0 0)`), null, "R8-SEC-H2: deep nested rgb() expression must return null without throwing");
+
+      // R9-SEC-H1: Primitive array fan-out in $extends must be bounded by clone budget
+      const primBomb = { base: { a: { $type: "number", $value: Array.from({ length: 50000 }, (_, i) => i) } }, l1: {}, l2: {}, l3: {} };
+      for (let i = 0; i < 10; i++) {
+        primBomb.l1[`a${i}`] = { $extends: "{base}" };
+        primBomb.l2[`b${i}`] = { $extends: "{l1}" };
+        primBomb.l3[`c${i}`] = { $extends: "{l2}" };
+      }
+      const primIssues = [];
+      const tPrim0 = performance.now();
+      resolveDtcgExtends(primBomb, primIssues);
+      assert.ok(performance.now() - tPrim0 < 500, "R9-SEC-H1: primitive array $extends bomb must abort in <500ms");
+      assert.ok(primIssues.some((iss) => iss.type === "extends_budget_exceeded"), "R9-SEC-H1: must report extends_budget_exceeded on primitive fan-out");
+
+      // R9-SEC-H4: Deep light-dark() & 15,000-node alias chains must not trigger RangeError
+      const deepLdVal = { a: { $type: "color", $value: "#ffffff" }, b: { $type: "color", $value: "light-dark(".repeat(4000) + "{a}" + ", #000000)".repeat(4000) } };
+      const deepLdRes = validateDtcgTokens(flattenTokens(deepLdVal));
+      assert.equal(typeof deepLdRes.tokenCount, "number");
+      const chainDoc = {};
+      for (let i = 0; i < 14999; i++) chainDoc[`c${i}`] = { $value: `{c${i + 1}}` };
+      chainDoc.c14999 = { $type: "color", $value: "#1d4ed8" };
+      const chainVal = validateDtcgTokens(flattenTokens(chainDoc));
+      assert.equal(chainVal.blockingIssues.length, 0, "R9-SEC-H4: 15,000-token linear chain must validate iteratively without RangeError");
+      assert.throws(() => exportDtcgTokens(chainDoc, "dtcg"), /depth exceeded/i, "R9-SEC-H4: exportDtcgTokens on deep chain throws depth Error cleanly instead of RangeError");
+
+      // R9-ENG-M4 & R9-ENG-M7: tokens CLI honors --config / --profile / --rule-set / --max-file-size / locked policy & ..bad.css safety
+      const polTokDir = join(scratch, "r9-tok-policy");
+      mkdirSync(join(polTokDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(polTokDir, "..bad.css"), ".bad { color: #ff00aa; }\n");
+      writeFileSync(join(polTokDir, "dsaf.config.json"), JSON.stringify({
+        profile: "strict",
+        rules: { "dsaf/hardcoded-color": "error" },
+        ignores: ["ignored/**"],
+        locked: ["profile"],
+      }));
+      const cliBase = spawnSync(process.execPath, [fileURLToPath(import.meta.url), polTokDir, "--json", "--fail-on", "floor"], { encoding: "utf8" });
+      assert.equal(cliBase.status, 1, "R9-ENG-M4: ..bad.css color raised to floor via config.rules must trigger floor gate on CLI");
+      const cliBaseJson = JSON.parse(cliBase.stdout);
+      assert.equal(cliBaseJson.ciFindings.counts.floor, 1);
+      const cliLocked = spawnSync(process.execPath, [fileURLToPath(import.meta.url), polTokDir, "--profile", "wcag22-aa", "--json"], { encoding: "utf8" });
+      assert.equal(cliLocked.status, 2, "R9-ENG-M4: --profile overriding locked config.profile must exit 2");
+      const cliCap = spawnSync(process.execPath, [fileURLToPath(import.meta.url), polTokDir, "--max-file-size", "8", "--json"], { encoding: "utf8" });
+      assert.equal(cliCap.status, 0);
+      assert.equal(JSON.parse(cliCap.stdout).ciFindings.counts.floor, 0, "R9-ENG-M7: --max-file-size 8 must skip oversized ..bad.css");
+      writeFileSync(
+        join(polTokDir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["..bad.css"], owner: "team-ui", reason: "Scheduled token migration" }] })
+      );
+      writeFileSync(join(polTokDir, "dsaf.config.json"), JSON.stringify({ profile: "wcag22-aa", ignores: ["ignored/**"] }));
+      const cliWaived = spawnSync(process.execPath, [fileURLToPath(import.meta.url), polTokDir, "--json"], { encoding: "utf8" });
+      assert.equal(cliWaived.status, 0);
+      assert.equal(JSON.parse(cliWaived.stdout).ciFindings.counts.waived, 1, "R9-ENG-M4: tokens CLI must apply central waivers & config profile");
+
+      // R10-SEC-H2/H3/M10 & R10-ENG-H2/M2: custom-mode contrast bucket/cap, unbalanced light-dark(, deep JSON, maxFileBytes: 0, single-file ignores, --scope waivers
+      const r10Dir = join(scratch, "r10-tok");
+      mkdirSync(join(r10Dir, "sub/.dsaf"), { recursive: true });
+      const bigModesObj = {};
+      for (let m = 0; m < 40; m++) {
+        bigModesObj[`m${m}`] = {
+          text: { $type: "color", $value: "#111111" },
+          surface: { $type: "color", $value: "#ffffff" },
+          card: { $type: "color", $value: "#f8fafc" },
+        };
+      }
+      const modeBomb = {
+        fg: { $type: "color", $value: "#111111" },
+        bg: { $type: "color", $value: "#ffffff" },
+        onPrimary: { $type: "color", $value: "#111111", $extensions: { "com.figma.modes": Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`m${i}`, "#111111"])) } },
+        surface: { $type: "color", $value: "#ffffff", $extensions: { "com.figma.modes": Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`m${i}`, "#ffffff"])) } },
+        ...bigModesObj,
+      };
+      const tModes0 = performance.now();
+      const modeRes = validateDtcgTokens(flattenTokens(modeBomb));
+      assert.ok(performance.now() - tModes0 < 500, "R10-SEC-H2: many-mode contrast check must stay <500ms");
+      assert.ok(modeRes.tokenCount > 0);
+
+      const unbalLd = {
+        a: { $type: "color", $value: "#ffffff" },
+        b: { $type: "color", $value: "light-dark(".repeat(20_000) + "{a}" },
+      };
+      const tUnbal0 = performance.now();
+      validateDtcgTokens(flattenTokens(unbalLd));
+      assert.ok(performance.now() - tUnbal0 < 200, "R10-SEC-H3: unbalanced light-dark( calls must finish in <200ms");
+
+      let deepJson = { $type: "color", $value: "#111111" };
+      for (let i = 0; i < 6000; i++) deepJson = { n: deepJson };
+      mkdirSync(join(r10Dir, "deep-only"), { recursive: true });
+      writeFileSync(join(r10Dir, "deep-only/deep.tokens.json"), JSON.stringify(deepJson));
+      assert.doesNotThrow(() => scanTarget(join(r10Dir, "deep-only")), "R10-SEC-H3: deeply nested JSON must not throw RangeError in scanTarget");
+      assert.throws(
+        () => exportDtcgTokens(deepJson, "dtcg"),
+        /extends_budget_exceeded/i,
+        "R10-SEC-H3: deeply nested JSON must reject cleanly via extends_budget_exceeded, not RangeError"
+      );
+
+      const css6m = join(r10Dir, "sub/large.css");
+      writeFileSync(css6m, `.a { color: #123456; }\n${"/* pad */\n".repeat(600_000)}`);
+      const prevEnvMax = process.env.DSAF_MAX_FILE_BYTES;
+      process.env.DSAF_MAX_FILE_BYTES = "10";
+      try {
+        const resJ1 = scanTarget(join(r10Dir, "sub/large.css"), { maxFileBytes: 0, jobs: 1 });
+        const resJ2 = scanTarget(join(r10Dir, "sub"), { maxFileBytes: 0, jobs: 2 });
+        assert.equal(resJ1.drift.hardcodedColorHits, 1, "R10-ENG-H2: explicit maxFileBytes: 0 must allow >5MB file");
+        assert.equal(resJ2.drift.hardcodedColorHits, 1, "R10-ENG-H2: worker --jobs 2 with maxFileBytes: 0 must match single-threaded result under DSAF_MAX_FILE_BYTES=10");
+        assert.ok(!isAbsolute(resJ1.ciFindings.active[0].file), "R10-ENG-M2: single-file finding must not leak raw absolute path");
+      } finally {
+        if (prevEnvMax === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+        else process.env.DSAF_MAX_FILE_BYTES = prevEnvMax;
+      }
+
+      const ignoredSingle = join(r10Dir, "sub/ignored.css");
+      writeFileSync(ignoredSingle, ".ign { color: #ff0099; }\n");
+      writeFileSync(join(r10Dir, "dsaf.config.json"), JSON.stringify({ ignores: ["sub/ignored.css"] }));
+      const ignSingleRes = scanTarget(ignoredSingle, { config: { path: join(r10Dir, "dsaf.config.json"), ignores: ["sub/ignored.css"] } });
+      assert.equal(ignSingleRes.filesScanned.uiAndStyle, 0, "R10-ENG-M2: single-file target matching config.ignores must be skipped");
+
+      writeFileSync(join(r10Dir, "sub/scoped.css"), ".s { color: #ab12cd; }\n");
+      writeFileSync(
+        join(r10Dir, "sub/.dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["scoped.css"], owner: "team-ui", reason: "Scoped waiver check" }] })
+      );
+      const cliScopedWaived = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r10Dir, "--scope", "sub", "--max-file-size", "200000", "--json"], { encoding: "utf8" });
+      assert.equal(cliScopedWaived.status, 0, `R10-ENG-M2: --scope waivers check failed: ${cliScopedWaived.stderr}`);
+      assert.ok(JSON.parse(cliScopedWaived.stdout).ciFindings.counts.waived >= 1, "R10-ENG-M2: CLI --scope must load sub/.dsaf/waivers.json");
+
+      // R11-ENG-H1 & R11-ENG-M7: explicit --config respects locks & --scope SARIF preserves root .dsaf/waivers.json
+      const r11TokRepo = join(scratch, "r11-tok-sarif");
+      mkdirSync(join(r11TokRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(r11TokRepo, "sub"), { recursive: true });
+      writeFileSync(join(r11TokRepo, "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: ["profile"], rules: { "dsaf/hardcoded-color": "error" } }));
+      writeFileSync(join(r11TokRepo, "lax.json"), JSON.stringify({ profile: "wcag22-aa" }));
+      writeFileSync(join(r11TokRepo, "sub/a.css"), ".a { color: #112233; }\n");
+      writeFileSync(
+        join(r11TokRepo, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["sub/a.css"], owner: "team-ui", reason: "Rejected floor waiver in root" }] })
+      );
+      const tokLockCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11TokRepo, "--config", join(r11TokRepo, "lax.json"), "--json"], { encoding: "utf8" });
+      assert.equal(tokLockCli.status, 2, "R11-ENG-H1: dsaf tokens --config must not weaken locked workspace config");
+      const tokScopedSarif = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11TokRepo, "--scope", "sub", "--format", "sarif"], { encoding: "utf8" });
+      const tokSarifJson = JSON.parse(tokScopedSarif.stdout);
+      const wUri = tokSarifJson.runs[0].results.map((r) => r.locations?.[0]?.physicalLocation?.artifactLocation?.uri).find((u) => u && u.includes("waivers.json"));
+      assert.equal(wUri, ".dsaf/waivers.json", "R11-ENG-M7: --scope SARIF must keep root .dsaf/waivers.json path");
+
+      // R12-ENG-H1 & R12-ENG-L11: git subdir check keeps root waiver in %SRCROOT% & symlinked --scope uses realpath for config extends
+      const r12TokGit = join(scratch, "r12-tok-git");
+      mkdirSync(join(r12TokGit, ".git"), { recursive: true });
+      mkdirSync(join(r12TokGit, ".dsaf"), { recursive: true });
+      mkdirSync(join(r12TokGit, "apps/web"), { recursive: true });
+      writeFileSync(join(r12TokGit, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/hardcoded-color": "error" } }));
+      writeFileSync(join(r12TokGit, "apps/web/a.css"), ".a { color: #112233; }\n");
+      writeFileSync(
+        join(r12TokGit, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["apps/web/**"], owner: "team-ui", reason: "Rejected waiver in git root" }] })
+      );
+      const subTokSarif = spawnSync(process.execPath, [fileURLToPath(import.meta.url), join(r12TokGit, "apps/web"), "--format", "sarif"], { encoding: "utf8" });
+      const subTokUri = JSON.parse(subTokSarif.stdout).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+      assert.equal(subTokUri, ".dsaf/waivers.json", "R12-ENG-H1: subdir dsaf tokens must keep root .dsaf/waivers.json inside %SRCROOT%");
+      const symTargetDir = join(r12TokGit, "packages/real-ui");
+      mkdirSync(symTargetDir, { recursive: true });
+      writeFileSync(join(r12TokGit, "packages/base.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/hardcoded-color": "off" } }));
+      writeFileSync(join(symTargetDir, "dsaf.config.json"), JSON.stringify({ extends: "../base.json" }));
+      writeFileSync(join(symTargetDir, "b.css"), ".b { color: #112233; }\n");
+      symlinkSync(symTargetDir, join(r12TokGit, "alias-ui"));
+      const symTokCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r12TokGit, "--scope", "alias-ui", "--json"], { encoding: "utf8" });
+      assert.equal(symTokCli.status, 0, `R12-ENG-L11: symlinked --scope must resolve relative extends cleanly: ${symTokCli.stderr}`);
+
+      // R14-ENG-H1 & R14-ENG-M4: inline dsaf/floor-waiver-rejected keeps source path; dsaf/unused-ignore: off clears ciFindings.unusedIgnores
+      const r14TokSub = join(r12TokGit, "r14-inline");
+      mkdirSync(r14TokSub, { recursive: true });
+      const r14InlineTokCss = join(r14TokSub, "inline.css");
+      writeFileSync(r14InlineTokCss, "/* dsaf-ignore dsaf/hardcoded-color -- attempt inline floor */\n.a { color: #112233; }\n");
+      const r14InlineTokSarif = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), r12TokGit, "--scope", "r14-inline", "--format", "sarif"],
+        { encoding: "utf8" }
+      );
+      const r14TokUri = JSON.parse(r14InlineTokSarif.stdout).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+      assert.equal(r14TokUri, "r14-inline/inline.css", "R14-ENG-H1: inline dsaf/floor-waiver-rejected must keep CSS file path in SARIF");
+      const r14UnusedScan = scanTarget(r14TokSub, {
+        reportUnusedIgnores: true,
+        config: { rules: { "dsaf/unused-ignore": "off" } },
+      });
+      assert.equal(r14UnusedScan.ciFindings.unusedIgnores.length, 0, "R14-ENG-M4: dsaf/unused-ignore: off must clear ciFindings.unusedIgnores");
+      assert.equal(r14UnusedScan.ciFindings.active.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M2: dsaf/unused-ignore: off must clear active findings even without applyGatePolicy");
+      assert.equal(r14UnusedScan.ciFindings.counts.finish, 0, "R15-ENG-M2: counts.finish must be 0 when dsaf/unused-ignore is off");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
@@ -16752,8 +17453,7 @@ function main() {
     try {
       const exported = exportDtcgTokens(target, exportFmt);
       if (values.out) {
-        mkdirSync(dirname(resolve(values.out)), { recursive: true });
-        writeFileSync(resolve(values.out), exported, "utf8");
+        writeValidatedOutputFile(values.out, exported, { label: "--out", rootDir: targetRoot });
       } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
       process.exit(0);
     } catch (err) {
@@ -16781,12 +17481,15 @@ function main() {
         scope: { type: "string" },
         "fail-on": { type: "string" },
         "sarif-max-results": { type: "string" },
+        profile: { type: "string" },
+        "rule-set": { type: "string" },
+        config: { type: "string" },
+        "max-file-size": { type: "string" },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     }));
-    // ponytail: `tokens` has never gated and its Floor counts are not profile-filtered, so its default stays "none";
-    // switch the default to "floor" once the gate profile is applied here too.
+    // ponytail: `tokens` defaults --fail-on none for standalone informational drift runs unless the caller sets --fail-on.
     failOn = values["fail-on"] === undefined ? "none" : assertFailOn(values["fail-on"]);
     sarifMaxResults = parseSarifMaxResults(values["sarif-max-results"]);
   } catch (err) {
@@ -16796,7 +17499,7 @@ function main() {
 
   if (values.help) {
     console.log(
-      "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
+      "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--max-file-size <bytes>] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
         EXIT_CODES_HELP + " (tokens: default --fail-on none; 3 also when a token file is unreadable or invalid JSON)"
     );
     process.exit(0);
@@ -16814,6 +17517,10 @@ function main() {
     if (values.scope !== undefined) incompatible.push("--scope");
     if (values["include-demos"]) incompatible.push("--include-demos");
     if (values["report-unused-ignores"]) incompatible.push("--report-unused-ignores");
+    if (values.profile !== undefined) incompatible.push("--profile");
+    if (values["rule-set"] !== undefined) incompatible.push("--rule-set");
+    if (values.config !== undefined) incompatible.push("--config");
+    if (values["max-file-size"] !== undefined) incompatible.push("--max-file-size");
     if (incompatible.length > 0) {
       console.error(`Error: cannot combine --export with ${incompatible.join(", ")}.`);
       process.exit(2);
@@ -16851,8 +17558,7 @@ function main() {
     try {
       const exported = exportDtcgTokens(target, exportFmt);
       if (values.out) {
-        mkdirSync(dirname(resolve(values.out)), { recursive: true });
-        writeFileSync(resolve(values.out), exported, "utf8");
+        writeValidatedOutputFile(values.out, exported, { label: "--out", rootDir: targetRoot });
       } else process.stdout.write(exported); // with --out the file is the output: nothing from the token files reaches the log
       process.exit(0);
     } catch (err) {
@@ -16887,8 +17593,16 @@ function main() {
     ["sarif", "--sarif"],
     ["scope", "--scope"],
     ["format", "--format"],
+    ["profile", "--profile"],
+    ["rule-set", "--rule-set"],
+    ["config", "--config"],
+    ["max-file-size", "--max-file-size"],
   ]) {
     if (values[k] !== undefined) assertNotFlagValue(values[k], flag);
+  }
+  if (values["max-file-size"] !== undefined && !/^\d+$/.test(String(values["max-file-size"]))) {
+    console.error("Error: Option '--max-file-size' requires a whole number of bytes (0 disables the limit).");
+    process.exit(2);
   }
   assertNotFlagValue(target, "<target>");
   const absCliTarget = resolve(target);
@@ -16913,6 +17627,7 @@ function main() {
     console.error("Error: --out and --sarif cannot resolve to the same file.");
     process.exit(2);
   }
+  let resolvedScopeReal = null;
   if (values.scope !== undefined) {
     if (!values.scope.trim()) {
       console.error("Error: --scope <subdir> cannot be empty or whitespace-only.");
@@ -16935,39 +17650,76 @@ function main() {
       console.error(`Error: Audit --scope escapes target root: ${values.scope}`);
       process.exit(2);
     }
+    resolvedScopeReal = realScope;
   }
 
   try {
     const cleanCliScope = values.scope !== undefined ? values.scope.trim() : undefined;
+    const configTarget = resolvedScopeReal || targetRoot;
+    const cfg = loadEffectiveConfig(configTarget, {
+      configPath: values.config !== undefined ? resolve(values.config) : null,
+      fallbackDir: targetRoot,
+    });
+    const waivers = loadWaivers(configTarget) || (configTarget !== targetRoot ? loadWaivers(targetRoot) : null);
+    const reqProfile = values.profile !== undefined ? assertGateProfile(String(values.profile)) : undefined;
+    const reqRuleSet = values["rule-set"] !== undefined ? parseRuleSet(String(values["rule-set"])) : null;
+    const reqMaxBytes = values["max-file-size"] !== undefined ? Number(values["max-file-size"]) : undefined;
+    if (cfg?.locked?.includes("profile") && reqProfile !== undefined && reqProfile !== cfg.profile) {
+      throw new Error(`--profile ${reqProfile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+    if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
+      const reqRs = reqRuleSet.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+      }
+    }
+    if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
+      throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
+    const effProfile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
+    const effRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
     const scanned = scanTarget(target, {
       includeDemos: values["include-demos"],
       scope: cleanCliScope,
       reportUnusedIgnores: values["report-unused-ignores"],
+      applyGatePolicy: true,
+      config: cfg,
+      waivers,
+      profile: effProfile,
+      ruleSet: effRuleSet,
+      ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
     });
     // A6: no machine path in the document — the target is given from the git root ("." outside a checkout).
     const result = { ...scanned, target: portableTargetPath(scanned.target) };
     const outJson = JSON.stringify(result, null, 2) + "\n";
     if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), outJson, "utf8");
+      writeValidatedOutputFile(values.out, outJson, { label: "--out", rootDir: targetRoot });
     }
 
     const repoRoot = statSync(resolve(target)).isDirectory() ? resolve(target) : dirname(resolve(target));
     const baseTarget = cleanCliScope ? resolve(repoRoot, cleanCliScope) : repoRoot;
+    const isCentralWaiverPath = (p) => {
+      const n = String(p || "").replace(/\\/g, "/");
+      return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+    };
     const sarifFindings = (result.ciFindings.active || []).map((f) => ({
       ...f,
-      file: f.file ? (isAbsolute(f.file) ? f.file : join(baseTarget, f.file)) : f.file,
+      file: isCentralWaiverPath(f.file)
+        ? resolve(waivers?.dir || repoRoot, ".dsaf/waivers.json")
+        : f.file
+        ? (isAbsolute(f.file) ? f.file : join(baseTarget, f.file))
+        : f.file,
     }));
     const sarifObj = formatSarif(sarifFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: sarifMaxResults });
     if (values.sarif) {
-      mkdirSync(dirname(resolve(values.sarif)), { recursive: true });
-      writeFileSync(resolve(values.sarif), JSON.stringify(sarifObj, null, 2) + "\n", "utf8");
+      writeValidatedOutputFile(values.sarif, JSON.stringify(sarifObj, null, 2) + "\n", { label: "--sarif", rootDir: targetRoot });
     }
 
     if (cleanFmt === "sarif") {
       process.stdout.write(JSON.stringify(sarifObj, null, 2) + "\n");
     } else if (cleanFmt === "dense") {
-      process.stdout.write(formatDenseOutput(result, { repoRoot }));
+      process.stdout.write(formatDenseOutput(result, { repoRoot: baseTarget }));
     } else if (values.github) {
       const ann = formatGithubAnnotations(sarifFindings, { repoRoot });
       if (ann) process.stdout.write(ann + "\n");
@@ -16976,7 +17728,7 @@ function main() {
     } else {
       const d = result.drift;
       const cf = result.ciFindings.counts;
-      console.log(`Target: ${result.target}`);
+      console.log(`Target: ${escCtl(result.target)}`);
       console.log(`Files scanned: tokenJson=${result.filesScanned.tokenJson}, ui/style=${result.filesScanned.uiAndStyle}`);
       if (result.dtcg) {
         const m = result.dtcgModes;

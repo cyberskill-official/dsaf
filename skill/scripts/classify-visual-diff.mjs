@@ -14,7 +14,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, escMdCell, escMdInline, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, runSafeGit, writeValidatedOutputFile } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const CLASSIFIER_VERSION = "2026.12.4";
 
@@ -564,14 +565,12 @@ export function runGitDiff(repoRoot = ".", baseRef = "HEAD") {
     throw new Error(`Target repository directory not found: ${rootAbs}`);
   }
   const ref = String(baseRef || "HEAD").trim();
-  if (!ref || ref.startsWith("-") || ref.includes("\0")) {
+  if (!ref || ref.startsWith("-") || ref.includes("\0") || /\s/.test(ref)) {
     throw new Error(`Invalid git base ref: ${JSON.stringify(baseRef)}`);
   }
-  const res = spawnSync(
-    "git",
-    ["-C", rootAbs, "diff", "--no-color", "--no-ext-diff", "--unified=3", ref, "--"],
-    { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 }
-  );
+  const res = runSafeGit(rootAbs, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", ref, "--"], {
+    maxBuffer: 50 * 1024 * 1024,
+  });
   if (res.error) {
     throw new Error(`Failed to execute git diff: ${res.error.message}`);
   }
@@ -587,37 +586,101 @@ function compileUserPattern(pat) {
   if (pat instanceof RegExp) return pat;
   const raw = normalizePosixPath(String(pat || ""));
   if (!raw) return null;
-  if (!/[*?[\]{}]/.test(raw)) {
-    const esc = raw.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(?:^|/)${esc}(?:/|$)`, "i");
+  const dirOnly = raw.endsWith("/");
+  const trimmed = raw.replace(/\/+$/, "");
+  if (!trimmed) return null;
+  if (!/[*?]/.test(trimmed)) {
+    const esc = trimmed.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(dirOnly ? `(?:^|/)${esc}/` : `(?:^|/)${esc}(?:/|$)`, "i");
   }
-  let re = "^(?:.*/)?";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
+  const lowerPat = (dirOnly ? `${trimmed}/` : trimmed).toLowerCase();
+  const ops = [];
+  for (let i = 0; i < lowerPat.length; i++) {
+    const ch = lowerPat[i];
     if (ch === "*") {
-      if (raw[i + 1] === "*") {
-        while (raw[i + 1] === "*") i++;
-        if (raw[i + 1] === "/") {
-          re += "(?:.*/)?";
+      if (lowerPat[i + 1] === "*") {
+        while (lowerPat[i + 1] === "*") i++;
+        if (lowerPat[i + 1] === "/") {
+          if (i + 2 === lowerPat.length) {
+            ops.push({ kind: "starAny" });
+          } else {
+            ops.push({ kind: "dirEntry" }, { kind: "dirLoop" });
+          }
           i++;
         } else {
-          re += ".*";
+          ops.push({ kind: "starAny" });
         }
       } else {
-        re += "[^/]*";
+        ops.push({ kind: "starSeg" });
       }
     } else if (ch === "?") {
-      re += "[^/]";
+      ops.push({ kind: "anySeg" });
     } else {
-      re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      ops.push({ kind: "lit", ch });
     }
   }
-  return new RegExp(`${re}$`, "i");
+  if (ops.length > 0 && ops[ops.length - 1].kind === "lit" && ops[ops.length - 1].ch === "/") {
+    ops.push({ kind: "starAny" });
+  }
+  const m = ops.length;
+  const close = (arr) => {
+    for (let s = 0; s < m; s++) {
+      if (!arr[s]) continue;
+      const k = ops[s].kind;
+      if (k === "starSeg" || k === "starAny") arr[s + 1] = 1;
+      else if (k === "dirEntry") {
+        arr[s + 1] = 1;
+        arr[s + 2] = 1;
+      }
+    }
+  };
+  return {
+    test(input) {
+      const text = normalizePosixPath(String(input || "")).toLowerCase();
+      let states = new Uint8Array(m + 1);
+      let next = new Uint8Array(m + 1);
+      states[0] = 1;
+      close(states);
+      for (let i = 0; i < text.length; i++) {
+        if (i > 0 && text[i - 1] === "/") {
+          states[0] = 1;
+          close(states);
+        }
+        next.fill(0);
+        const ch = text[i];
+        for (let s = 0; s < m; s++) {
+          if (!states[s]) continue;
+          const op = ops[s];
+          if (op.kind === "lit") {
+            if (ch === op.ch) next[s + 1] = 1;
+          } else if (op.kind === "anySeg") {
+            if (ch !== "/") next[s + 1] = 1;
+          } else if (op.kind === "starSeg") {
+            if (ch !== "/") next[s] = 1;
+          } else if (op.kind === "starAny") {
+            next[s] = 1;
+          } else if (op.kind === "dirLoop") {
+            next[s] = 1;
+            if (ch === "/") next[s + 1] = 1;
+          }
+        }
+        close(next);
+        const tmp = states;
+        states = next;
+        next = tmp;
+      }
+      if (text.length === 0 || text[text.length - 1] === "/") {
+        states[0] = 1;
+        close(states);
+      }
+      return states[m] === 1;
+    },
+  };
 }
 
 function matchesAnyPattern(relPath, patterns) {
   return patterns.some((rx) => {
-    rx.lastIndex = 0;
+    if (rx instanceof RegExp) rx.lastIndex = 0;
     return rx.test(relPath);
   });
 }
@@ -955,20 +1018,60 @@ function extractCssDeclsFromCssText(rawCssText, allowMissingSemicolon = false) {
   return out;
 }
 
+function stripStyleFactoryPrefix(text) {
+  const callRe = /(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+|\([^(){}\n]{0,120}\)))[ \t]*\(/g;
+  const calls = [];
+  for (const m of text.matchAll(callRe)) {
+    calls.push(m.index + m[0].length);
+  }
+  if (calls.length === 0) return text;
+  let ci = 0;
+  let prevSegHasCall = false;
+  let curSegHasCall = false;
+  let wsSinceComma = false;
+  for (let i = 0; i < text.length; i++) {
+    while (ci < calls.length && calls[ci] <= i) {
+      curSegHasCall = true;
+      wsSinceComma = false;
+      ci++;
+    }
+    const ch = text[i];
+    if (ch === "{") {
+      if (curSegHasCall || (prevSegHasCall && wsSinceComma)) {
+        return text.slice(i + 1);
+      }
+    } else if (ch === ",") {
+      prevSegHasCall = curSegHasCall;
+      curSegHasCall = false;
+      wsSinceComma = true;
+    } else if (wsSinceComma && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+      wsSinceComma = false;
+    }
+  }
+  return text;
+}
+
 function extractCssDeclsFromJsStyleObjText(rawObjLine) {
   const out = [];
   let text = String(rawObjLine || "").trim();
   if (!text) return out;
 
-  // Strip surrounding inline wrappers if present on the same line
-  text = text
-    .replace(/^.*?style\s*=\s*\{\s*\{/i, "")
-    .replace(/^.*?sx\s*=\s*\{\s*\{/i, "")
-    .replace(/^.*?:style\s*=\s*["']\s*\{/i, "")
-    .replace(/^.*?(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+|\([^)]*\)))\s*\(\s*(?:[^,]*,\s*)?\{/, "")
-    .replace(/\}\s*\}\s*(?:\/?>.*)?$/, "")
-    .replace(/\}\s*\)\s*;?\s*$/, "")
-    .trim();
+  // Strip surrounding inline wrappers if present on the same line (strictly O(N))
+  if (text.includes("{")) {
+    const styleM = /style[ \t]*=[ \t]*\{[ \t]*\{/i.exec(text);
+    if (styleM) text = text.slice(styleM.index + styleM[0].length);
+    const sxM = /sx[ \t]*=[ \t]*\{[ \t]*\{/i.exec(text);
+    if (sxM) text = text.slice(sxM.index + sxM[0].length);
+    const vueM = /:style[ \t]*=[ \t]*["'][ \t]*\{/i.exec(text);
+    if (vueM) text = text.slice(vueM.index + vueM[0].length);
+    text = stripStyleFactoryPrefix(text);
+  }
+  if (text.includes("}")) {
+    text = text
+      .replace(/\}[ \t]*\}[ \t]*(?:\/?>[^\n]*)?$/, "")
+      .replace(/\}[ \t]*\)[ \t]*;?[ \t]*$/, "");
+  }
+  text = text.trim();
 
   if (!text) return out;
   const entries = splitTopLevelByChar(text, ",");
@@ -1118,10 +1221,12 @@ function extractTailwindClassTokens(line, inClassAttr) {
       const endQ = line.indexOf(ch, valStart + 1);
       const raw = endQ !== -1 ? line.slice(valStart + 1, endQ) : line.slice(valStart + 1);
       for (const tok of raw.split(/\s+/)) if (tok) tokens.push(tok);
+      if (endQ === -1) break;
     } else if (ch === "{") {
       const closeIdx = extractBalancedDelim(line, valStart, "{", "}");
       const innerExpr = closeIdx !== -1 ? line.slice(valStart + 1, closeIdx) : line.slice(valStart + 1);
       pushFromStringExpr(innerExpr);
+      if (closeIdx === -1) break;
     }
   }
 
@@ -1131,6 +1236,7 @@ function extractTailwindClassTokens(line, inClassAttr) {
     const closeParen = extractBalancedDelim(line, openParen, "(", ")");
     const innerArgs = closeParen !== -1 ? line.slice(openParen + 1, closeParen) : line.slice(openParen + 1);
     pushFromStringExpr(innerArgs);
+    if (closeParen === -1) break;
   }
 
   const applyRe = /@apply\s+([^;{}]+)/g;
@@ -1311,6 +1417,76 @@ function countTemplateBacktickToggle(line, currentlyInTpl) {
   return inTpl;
 }
 
+const STYLE_CALL_HEAD_RE = /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+)?)\s*(?=\()/g;
+
+function skipStyledBaseParenEnd(str, startIdx) {
+  let i = startIdx;
+  while (i < str.length && (str[i] === " " || str[i] === "\t")) i++;
+  if (str[i] !== "(") return -1;
+  return extractBalancedDelim(str, i, "(", ")");
+}
+
+function hasStyleCallHeader(text, isVanillaExtract) {
+  if (!text) return false;
+  if (isVanillaExtract && /\bstyle\s*\(/.test(text)) return true;
+  for (const m of text.matchAll(STYLE_CALL_HEAD_RE)) {
+    const head = m[0];
+    let pos = m.index + head.length;
+    if (/^styled\s*$/.test(head)) {
+      const afterStyled = skipStyledBaseParenEnd(text, pos);
+      if (afterStyled === -1) break;
+      pos = afterStyled + 1;
+    }
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    if (text[pos] === "(") return true;
+  }
+  return false;
+}
+
+function hasStyleCallObject(code, isVanillaExtract) {
+  if (!code) return false;
+  if (isVanillaExtract && /\bstyle\s*\(\s*\{/.test(code)) return true;
+  for (const m of code.matchAll(STYLE_CALL_HEAD_RE)) {
+    const head = m[0];
+    let pos = m.index + head.length;
+    if (/^styled\s*$/.test(head)) {
+      const afterStyled = skipStyledBaseParenEnd(code, pos);
+      if (afterStyled === -1) break;
+      pos = afterStyled + 1;
+    }
+    while (pos < code.length && /\s/.test(code[pos])) pos++;
+    if (code[pos] !== "(") continue;
+    pos++;
+    while (pos < code.length && /\s/.test(code[pos])) pos++;
+    if (code[pos] === "{") return true;
+    const commaIdx = code.indexOf(",", pos);
+    if (commaIdx === -1) break;
+    let q = commaIdx + 1;
+    while (q < code.length && /\s/.test(code[q])) q++;
+    if (code[q] === "{") return true;
+  }
+  return false;
+}
+
+function hasStyledTemplateLiteral(code) {
+  if (!code) return false;
+  if (/<style\s+jsx(?:\s+global)?\s*>\s*\{\s*`/.test(code)) return true;
+  for (const m of code.matchAll(/\b(?:styled(?:\.[A-Za-z0-9_$]+)?|css|createGlobalStyle|keyframes|injectGlobal)\b/g)) {
+    let pos = m.index + m[0].length;
+    if (m[0] === "styled") {
+      while (pos < code.length && /\s/.test(code[pos])) pos++;
+      if (code[pos] === "(") {
+        const endStyled = extractBalancedDelim(code, pos, "(", ")");
+        if (endStyled === -1) break;
+        pos = endStyled + 1;
+      }
+    }
+    while (pos < code.length && /\s/.test(code[pos])) pos++;
+    if (code[pos] === "`") return true;
+  }
+  return false;
+}
+
 function analyzeStream(streamLines, fileMeta, hunkContext) {
   const commentState = { inBlockComment: false, inMarkupComment: false, markupCommentKind: null };
   let inStyleTag = fileMeta.isStylesheet || (fileMeta.isMarkupFile && /<style\b/i.test(hunkContext));
@@ -1322,10 +1498,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
   let inJsxOpenTag = false;
   let inClassAttrBraceDepth = 0;
 
-  const hunkHeaderStyleCall =
-    /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+|\([^)]*\)))\s*\(/.test(
-      hunkContext
-    ) || (fileMeta.isVanillaExtractFile && /\bstyle\s*\(/.test(hunkContext));
+  const hunkHeaderStyleCall = hasStyleCallHeader(hunkContext, fileMeta.isVanillaExtractFile);
 
   const lineEvents = [];
 
@@ -1397,14 +1570,8 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
 
     // Track explicit JS style contexts on current line
     const opensInlineStyleObj = /\b(?:style|sx)\s*=\s*\{\s*\{/.test(code) || /:style\s*=\s*["']\s*\{/.test(code);
-    const opensStyleCallObj =
-      /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+|\([^)]*\)))\s*\(\s*(?:[^,]*,\s*)?\{/.test(
-        code
-      ) ||
-      (fileMeta.isVanillaExtractFile && /\bstyle\s*\(\s*\{/.test(code));
-    const opensStyledTpl =
-      /(?:styled(?:\.[A-Za-z0-9_$]+|\([^)]*\))|css|createGlobalStyle|keyframes|injectGlobal)\s*`/.test(code) ||
-      /<style\s+jsx(?:\s+global)?\s*>\s*\{\s*`/.test(code);
+    const opensStyleCallObj = hasStyleCallObject(code, fileMeta.isVanillaExtractFile);
+    const opensStyledTpl = hasStyledTemplateLiteral(code);
 
     const opensClassAttr = !inStyleTag && !fileMeta.isStylesheet && /\b(?:className|class|:class)\s*=\s*\{/.test(code);
     const isLineOpeningTag = !inStyleTag && !fileMeta.isStylesheet && hasStructuralMarkupTagDiff(code);
@@ -1811,10 +1978,10 @@ export function renderClassifierMarkdown(report) {
   const lines = [
     `# DSAF Visual-Impact Diff Classification (v${report.version})`,
     "",
-    `- **Bucket:** \`${escMdInline(report.bucket)}\``,
+    `- **Bucket:** ${formatMdCodeSpan(report.bucket)}`,
     `- **Score:** ${report.score}`,
     `- **Appearance Only:** ${report.appearanceOnly ? "yes" : "no"}`,
-    `- **Recommended Checks:** ${report.recommendedChecks.map((c) => `\`${escMdInline(c)}\``).join(", ")}`,
+    `- **Recommended Checks:** ${report.recommendedChecks.map((c) => formatMdCodeSpan(c)).join(", ")}`,
     `- **Changed Files:** ${report.changedFiles.length} (${report.evidence.scannedFiles.length} UI scanned, ${report.evidence.ignoredFiles.length} ignored)`,
     "",
     "| Signal | Count | Weight | Score |",
@@ -1828,13 +1995,13 @@ export function renderClassifierMarkdown(report) {
   if (report.interactionAffectingReasons.length > 0) {
     lines.push("", "## Interaction-Affecting Reasons", "");
     for (const reason of report.interactionAffectingReasons) {
-      lines.push(`- ${escMdInline(reason)}`);
+      lines.push(`- ${escMdProseInline(reason)}`);
     }
   }
   if (report.evidence.ignoredFiles.length > 0) {
     lines.push("", "## Ignored Non-UI Files", "", "| File | Reason |", "| --- | --- |");
     for (const ig of report.evidence.ignoredFiles) {
-      lines.push(`| \`${escMdCell(ig.path)}\` | ${escMdCell(ig.reason)} |`);
+      lines.push(`| ${formatMdCodeSpan(ig.path, true)} | ${escMdProseCell(ig.reason)} |`);
     }
   }
   return lines.join("\n") + "\n";
@@ -2135,8 +2302,32 @@ function runSelfTest() {
     assert.equal(gitCls.bucket, "interaction-affecting");
     assert.deepEqual(extractChangedFiles(rawGitDiff), ["src/theme.css"]);
 
-    // Reject flag injection in runGitDiff
+    // Reject flag injection and isolate untrusted .git/config + .gitattributes hooks/textconv
     assert.throws(() => runGitDiff(repoDir, "--upload-pack=bad"), /Invalid git base ref/);
+    assert.throws(() => runGitDiff(repoDir, "HEAD -p"), /Invalid git base ref/);
+
+    {
+      const evilSentinel = join(scratch, "evil-git-diff.sentinel");
+      const evilSh = join(scratch, "evil-git-diff.sh");
+      writeFileSync(evilSh, `#!/bin/sh\necho PWNED > "${evilSentinel}"\ncat "$1"\n`, { mode: 0o755 });
+      writeFileSync(
+        join(repoDir, ".git/config"),
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = "${evilSh}"\n[diff "x"]\n\ttextconv = "${evilSh}"\n`,
+        "utf8"
+      );
+      writeFileSync(join(repoDir, ".gitattributes"), "*.css diff=x\n", "utf8");
+      const safeOut = runGitDiff(repoDir, "HEAD");
+      assert.match(safeOut, /src\/theme\.css/);
+      assert.equal(existsSync(evilSentinel), false, "runGitDiff must not execute core.fsmonitor or diff.x.textconv");
+
+      const bareTrap = join(scratch, "bare-trap");
+      mkdirSync(join(bareTrap, "objects"), { recursive: true });
+      mkdirSync(join(bareTrap, "refs"), { recursive: true });
+      writeFileSync(join(bareTrap, "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(join(bareTrap, "config"), `[core]\n\tbare = true\n\tfsmonitor = "${evilSh}"\n`);
+      assert.throws(() => runGitDiff(bareTrap, "HEAD"), /git diff failed/);
+      assert.equal(existsSync(evilSentinel), false, "runGitDiff must not run inside implicit bare repo");
+    }
 
     const selfScript = fileURLToPath(import.meta.url);
     assert.equal(spawnSync(process.execPath, [selfScript, "--help"], { encoding: "utf8" }).status, 0);
@@ -2155,6 +2346,55 @@ function runSelfTest() {
     const parsedOut = JSON.parse(readFileSync(outPath, "utf8"));
     assert.equal(parsedOut.schema, "dsaf-diff-classifier/1");
     assert.equal(parsedOut.bucket, "appearance-only");
+
+    // Round 8 R7-ENG-M3: literal bracket paths match as directory prefixes & trailing **/ matches files in linear time
+    const routeAndTrailDiff = [
+      "diff --git a/app/[id]/page.tsx b/app/[id]/page.tsx",
+      "+++ b/app/[id]/page.tsx",
+      "+export default function Page() { return <div className='p-4' />; }",
+      "diff --git a/legacy/a.css b/legacy/a.css",
+      "+++ b/legacy/a.css",
+      "+.a { color: #fff; }",
+    ].join("\n");
+    const r8Ig = classifyVisualDiff(routeAndTrailDiff, { ignore: ["app/[id]", "legacy/**/"] });
+    assert.equal(r8Ig.evidence.ignoredFiles.length, 2, "R7-ENG-M3: app/[id] and legacy/**/ must both ignore files");
+    const r8TrailingDiff = [
+      "diff --git a/src/app/[id]/page.tsx b/src/app/[id]/page.tsx",
+      "+++ b/src/app/[id]/page.tsx",
+      "+export const p = 1;",
+      "diff --git a/app/[id]-x/page.tsx b/app/[id]-x/page.tsx",
+      "+++ b/app/[id]-x/page.tsx",
+      "+export const q = 1;",
+      "diff --git a/a/x/y/b/c.tsx b/a/x/y/b/c.tsx",
+      "+++ b/a/x/y/b/c.tsx",
+      "+export const r = 1;",
+      "diff --git a/a/x/bx/c.tsx b/a/x/bx/c.tsx",
+      "+++ b/a/x/bx/c.tsx",
+      "+export const s = 1;",
+    ].join("\n");
+    const r8TrailRes = classifyVisualDiff(r8TrailingDiff, { ignore: ["app/[id]/", "a/**/b/"] });
+    assert.deepEqual(
+      r8TrailRes.evidence.ignoredFiles.map((e) => e.path).sort(),
+      ["a/x/y/b/c.tsx", "src/app/[id]/page.tsx"],
+      "R8-ENG-M3: trailing-slash patterns app/[id]/ and a/**/b/ must match directory contents without matching sibling prefixes"
+    );
+    const tNfa = performance.now();
+    classifyVisualDiff(routeAndTrailDiff, { ignore: [`${"a/**/".repeat(25)}z`] });
+    assert.ok(performance.now() - tNfa < 100, "R7-ENG-M3: NFA glob matching must remain strictly linear");
+
+    // R9-SEC-H3 & R10-SEC-M7: Repeated `css( `, `styled( `, and `cn("a" ` calls stay strictly linear
+    const cssCallBombDiff = [
+      "diff --git a/src/a.css.ts b/src/a.css.ts",
+      "+++ b/src/a.css.ts",
+      `+export const y = ${"css(".repeat(40_000)}`,
+      `+export const z = ${"css(".repeat(20_000)}a, b, {`,
+      `+export const s1 = ${"css( ".repeat(40_000)}`,
+      `+export const s2 = ${"styled( ".repeat(20_000)}`,
+      `+export const s3 = <div className={${'cn("a" '.repeat(2_000)}} />`,
+    ].join("\n");
+    const tCss0 = performance.now();
+    classifyVisualDiff(cssCallBombDiff);
+    assert.ok(performance.now() - tCss0 < 200, "R10-SEC-M7: repeated css( / styled( / cn( calls must parse in <200ms");
 
     const cliBaseMdRes = spawnSync(
       process.execPath,
@@ -2212,7 +2452,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -2233,7 +2473,7 @@ function main() {
     if (values.target !== undefined) assertNonFlagValue(values.target, "--target");
     if (values.out !== undefined) assertNonFlagValue(values.out, "--out");
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -2247,7 +2487,7 @@ function main() {
     try {
       assertWritableOutputFile(values.out, "--out", { rootDir: targetDir });
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2268,16 +2508,19 @@ function main() {
       diffText = runGitDiff(targetDir, values.base || "HEAD");
     }
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
   const report = classifyVisualDiff(diffText);
   const output = values.json ? JSON.stringify(report, null, 2) + "\n" : renderClassifierMarkdown(report);
   if (values.out !== undefined) {
-    const outAbs = resolve(values.out);
-    mkdirSync(dirname(outAbs), { recursive: true });
-    writeFileSync(outAbs, output, "utf8");
+    try {
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: targetDir });
+    } catch (err) {
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(output);
   process.exit(0);

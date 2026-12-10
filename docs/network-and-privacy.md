@@ -85,7 +85,7 @@ Generated repository configurations pin exact installed versions so updates occu
 - `dsaf update` updates pinned repository configurations to match the running CLI version while leaving unpinned references untouched and validating path-based user-scope Model Context Protocol entries.
 - **Air-gapped environments:** Install `@cyberskill/dsaf` as a dev dependency from your internal npm mirror, run `dsaf hook install --local`, and point your Model Context Protocol configuration directly to the local package binary.
 
-The GitHub Action defaults to `dsaf-version: bundled` (executing the action checkout's CLI). Passing `upload-sarif: "true"` or `comment-pr: "true"` interacts with GitHub APIs; set both to `"false"` to keep artifacts strictly inside the runner.
+The GitHub Action defaults to `dsaf-version: bundled` (executing the action checkout's CLI). Setting `dsaf-version` to a version or dist-tag installs `@cyberskill/dsaf@<that>` into an isolated temporary directory under `$RUNNER_TEMP` using `npm install --ignore-scripts` and executes its binary directly via `node`. Passing `upload-sarif: "true"` or `comment-pr: "true"` (both enabled by default) interacts with GitHub APIs; set both to `"false"` to keep artifacts strictly inside the runner.
 
 ## 4. Files written outside the target repository
 
@@ -105,7 +105,7 @@ Pass `--scope project` to contain skill and Model Context Protocol files within 
 
 Reports write exclusively to stdout or explicit output paths (`--sarif`, `--junit`, `--gitlab-codequality`, `--metrics`, `--wcag-summary`, `--html`, `--out`, `--findings-ndjson`).
 
-- File paths inside Git repositories are normalized relative to the repository root.
+- Finding `.file` paths in JSON outputs are relative to the audited target directory, while Continuous Integration interchange formats (`--sarif`, `--github`, `--junit`, `--gitlab-codequality`) normalize finding paths relative to the Git root inside a repository. Stdout `--json` from `check`, `audit`, `hook check`, and `tokens` (plus `tokens --out <file>` and Model Context Protocol `dsaf_audit`, `dsaf_tokens`, `dsaf_hook_check`) normalizes `target` relative to the Git root inside a repository or `.` outside one (`waivers list` emits `file: ".dsaf/waivers.json"` with no `target` field, and `runtime` normalizes `files[].sourcePath` relative to the working directory), whereas `dsaf audit --out <dir>` (`audit-summary.json`, `tokens.json`, and `recon.json`), secondary commands (`config`, `recon`, `personas`, `ds-manifest`, `adoption`, `doctor`, `design-md`, `fix`, `rules --for`, `setup`, `update`, `install-skill`, `mcp install`, `guardrails`), and auxiliary path fields (`config.path`, `sources[]`, `regressionDiff.reportFile`, `findingBaselineDiff.baselineFile`, `runtime.annotatedScreenshots[].path`, `runtime.files[].annotatedScreenshot`, `codeConnect.directory`, and external `designMd.file`) emit resolved paths even inside a Git repository ([JSON Schemas](schemas.md)).
 - When `CODEOWNERS` is present, JUnit, GitLab Code Quality, and metrics outputs attach `owners`. Email addresses are redacted to their initial character plus domain (for example `jane.doe` at `corp.example` becomes `j***` at `corp.example`), while `@handle` and `@org/team` entries are preserved.
 - `--metrics` emits aggregate counts only, with zero file paths.
 

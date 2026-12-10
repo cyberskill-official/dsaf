@@ -11,10 +11,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { escMdCell, escMdInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
+import { errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const ENGINE_VERSION = "2026.12.4";
 
@@ -185,7 +186,7 @@ function evaluateNaOwnership(mergedScores, validIds, naMap, strictNa) {
     if (missing.length > 0) {
       const msg = `${firstPhase}.${cid} is 'N/A' without non-boilerplate FR5 ownership metadata in na_justifications.${cid} { reason, owner, verifiedBy } (missing/boilerplate: ${missing.join(", ")}).`;
       if (strictNa) {
-        throw new ScorecardError(msg);
+        throw Object.assign(new ScorecardError(msg), { code: "STRICT_NA_UNOWNED" });
       }
       warnings.push({
         criterion: cid,
@@ -592,7 +593,7 @@ function validateWaivers(rawWaivers) {
       ? RULE_CATALOG[catalogKey]
       : null;
     if (tier === "floor" || catalogEntry?.tier === "floor") {
-      throw new ScorecardError(`Waiver '${id}' rejected: Floor rules are never waivable.`);
+      throw new ScorecardError(`Waiver '${id}' rejected: Floor rules are never waivable in scorecard waivers.`);
     }
     if (isBoilerplateReason(reason)) {
       throw new ScorecardError(`Waiver '${id}' rejected: Reflex waiver requires a concrete reason (>= 12 chars, non-boilerplate).`);
@@ -843,16 +844,16 @@ export function renderMarkdown(res) {
   const hasA = Boolean(res.phases.after_track_a);
   const hasB = Boolean(res.phases.after_track_b);
   const lines = [
-    `### Deterministic Weighted Scorecard (${escMdInline(res.type.toUpperCase())} · Profile: ${formatMdCodeSpan(res.profile, false)})`,
+    `### Deterministic Weighted Scorecard (${escMdProseInline(res.type.toUpperCase())} · Profile: ${formatMdCodeSpan(res.profile, false)})`,
     "",
   ];
   if (res.review_provenance) {
     const p = res.review_provenance;
     if (p.method === "single-context") {
-      lines.push(`> ⚠️ DEGRADED: single-context (${escMdInline(p.reason)})`, "");
+      lines.push(`> ⚠️ DEGRADED: single-context (${escMdProseInline(p.reason)})`, "");
     } else {
       lines.push(
-        `> Method: dual-agent${p.agent_a || p.agent_b ? ` (A: ${escMdInline(p.agent_a || "visual")} · B: ${escMdInline(p.agent_b || "probes")})` : ""}`,
+        `> Method: dual-agent${p.agent_a || p.agent_b ? ` (A: ${escMdProseInline(p.agent_a || "visual")} · B: ${escMdProseInline(p.agent_b || "probes")})` : ""}`,
         ""
       );
     }
@@ -905,13 +906,13 @@ export function renderMarkdown(res) {
   }
   lines.push(`| ${totRow.join(" | ")} |`);
 
-  const gradeRow = ["**Grade / Maturity**", "—", "—", escMdCell(res.phases.before.grade)];
-  if (hasA) gradeRow.push(escMdCell(res.phases.after_track_a.grade));
-  if (hasB) gradeRow.push(escMdCell(res.phases.after_track_b.grade));
+  const gradeRow = ["**Grade / Maturity**", "—", "—", escMdProseCell(res.phases.before.grade)];
+  if (hasA) gradeRow.push(escMdProseCell(res.phases.after_track_a.grade));
+  if (hasB) gradeRow.push(escMdProseCell(res.phases.after_track_b.grade));
   lines.push(`| ${gradeRow.join(" | ")} |`, "");
   if (Array.isArray(res.naWarnings) && res.naWarnings.length > 0) {
     lines.push(
-      `> ⚠️ N/A Ownership Warnings (${res.naWarnings.length}): ${res.naWarnings.map((w) => escMdInline(w.criterion)).join(", ")} lack full FR5 { reason, owner, verifiedBy } metadata (pass --strict-na to enforce).`,
+      `> ⚠️ N/A Ownership Warnings (${res.naWarnings.length}): ${res.naWarnings.map((w) => escMdProseInline(w.criterion)).join(", ")} lack full FR5 { reason, owner, verifiedBy } metadata (pass --strict-na to enforce).`,
       ""
     );
   }
@@ -1412,6 +1413,24 @@ function runSelfTest() {
   );
 
   // Round 40 (R39-A4-M1 Markdown backslash/CR/code-span, R39-A4-L1 strict coercions, R39-A4-L2 -0 normalization):
+  // R8-SEC-M2: renderMarkdown must escape HTML/links/@mentions/backticks in provenance, grade, and warnings
+  const r8InjMd = renderMarkdown({
+    ...r40ProfMdInput(),
+  });
+  function r40ProfMdInput() {
+    return {
+      ...waivedRes,
+      profile: "wcag22-aa",
+      review_provenance: { method: "single-context", reason: "<img src=x> [bad](https://evil) @team `sh`" },
+      naWarnings: [{ criterion: "U17 @owner <b/>" }],
+      phases: {
+        ...waivedRes.phases,
+        before: { ...waivedRes.phases.before, grade: "Fail @sec [u](https://evil) <svg>" },
+      },
+    };
+  }
+  assert.doesNotMatch(r8InjMd, /<img|<svg|<b\/>|\[bad\]|\[u\]|@team|@owner|@sec|`sh`/, "R8-SEC-M2: renderMarkdown must prose-escape provenance, grades, and warnings");
+
   const r40ProfMd = renderMarkdown({
     ...waivedRes,
     profile: "dev``test\rname",
@@ -1843,6 +1862,14 @@ function runSelfTest() {
     const ownedJson = JSON.parse(ownedRun.stdout);
     assert.deepEqual(ownedJson.naWarnings, []);
     assert.equal(ownedJson.na_justifications.U17.coversRemainderOnly, true);
+
+    assert.equal(spawnSync(process.execPath, [scSelfPath, "--input", ownedPath, "--format", "xml", "--json"], { encoding: "utf8" }).status, 2, "Invalid --format must exit 2 even with --json");
+    const badJsonIn = join(fr5CliTmp, "bad-syntax.json");
+    writeFileSync(badJsonIn, "{bad-json");
+    assert.equal(spawnSync(process.execPath, [scSelfPath, "--input", badJsonIn], { encoding: "utf8" }).status, 2, "SyntaxError in scorecard input must exit 2");
+    const badSchemaIn = join(fr5CliTmp, "bad-schema.json");
+    writeFileSync(badSchemaIn, JSON.stringify({ type: "bogus", before: {} }));
+    assert.equal(spawnSync(process.execPath, [scSelfPath, "--input", badSchemaIn], { encoding: "utf8" }).status, 2, "ScorecardError must exit 2");
   } finally {
     rmSync(fr5CliTmp, { recursive: true, force: true });
   }
@@ -1877,11 +1904,12 @@ function main() {
     console.error("Error: non-empty --input <scorecard-input.json> is required unless --self-test is passed.");
     process.exit(2);
   }
-  const cleanFmt = values.json ? "json" : String(values.format || "").toLowerCase();
-  if (cleanFmt !== "markdown" && cleanFmt !== "json") {
+  const rawFmt = String(values.format || "").toLowerCase();
+  if (rawFmt !== "markdown" && rawFmt !== "json") {
     console.error(`Error: invalid --format '${values.format}'. Expected markdown|json.`);
     process.exit(2);
   }
+  const cleanFmt = values.json ? "json" : rawFmt;
   const absInput = resolve(values.input);
   if (!existsSync(absInput) || !statSync(absInput).isFile()) {
     console.error(`Error: --input file not found: ${absInput}`);
@@ -1892,8 +1920,10 @@ function main() {
     const result = compute(payload, { strictNa: Boolean(values["strict-na"]) });
     process.stdout.write(cleanFmt === "json" ? JSON.stringify(result, null, 2) + "\n" : renderMarkdown(result));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
-    process.exit(1);
+    console.error(`ERROR: ${safeErr(err)}`);
+    if (err?.code === "STRICT_NA_UNOWNED") process.exit(1);
+    if (err instanceof SyntaxError || err instanceof ScorecardError) process.exit(2);
+    process.exit(errorExitCode(err));
   }
 }
 

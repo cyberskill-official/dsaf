@@ -165,19 +165,34 @@
           "type": "boolean"
         },
         "file": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "format": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "name": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "version": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "description": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "colors": {
           "type": "object",

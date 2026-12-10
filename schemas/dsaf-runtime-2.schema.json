@@ -86,7 +86,10 @@
             "type": "string"
           },
           "sourcePath": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pageErrors": {
             "type": "array"
@@ -141,7 +144,10 @@
           },
           "zeroJsResilience": {},
           "accentArea": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "annotatedScreenshot": {},
           "craftQuality": {

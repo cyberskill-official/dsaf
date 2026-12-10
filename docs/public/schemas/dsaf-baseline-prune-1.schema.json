@@ -59,12 +59,16 @@
           "type": "string"
         },
         "profile": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "enum": [
             "wcag22-aa",
             "wcag21-aa",
             "design-system",
-            "strict"
+            "strict",
+            null
           ]
         },
         "generated": {

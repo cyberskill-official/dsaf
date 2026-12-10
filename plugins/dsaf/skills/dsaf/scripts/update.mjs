@@ -22,7 +22,7 @@ import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { installMcpConfig, resolveMcpTargets } from "./mcp-server.mjs";
-import { assertPathWithinRoot, exitAfterStdoutFlush } from "./ci-report.mjs";
+import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
@@ -219,6 +219,100 @@ function splitYamlCodeAndComment(line, state = null) {
   return { code: line, comment: "" };
 }
 
+function parseYamlBlockScalarHeader(code) {
+  let end = code.length;
+  while (end > 0 && (code[end - 1] === " " || code[end - 1] === "\t" || code[end - 1] === "\r")) end--;
+  if (end === 0) return null;
+
+  let indPos = -1;
+  let expIndentStr = "";
+  for (let offset = 1; offset <= 3 && end - offset >= 0; offset++) {
+    const pos = end - offset;
+    if (code[pos] === "|" || code[pos] === ">") {
+      const m = /^(?:([+-])([1-9])?|([1-9])([+-])?)?$/.exec(code.slice(pos + 1, end));
+      if (m) {
+        indPos = pos;
+        expIndentStr = m[2] || m[3] || "";
+        break;
+      }
+    }
+  }
+  if (indPos === -1) return null;
+
+  const isWs = (ch) => ch === " " || ch === "\t" || ch === "\r";
+  const prefix = code.slice(0, indPos);
+  let i = 0;
+  while (i < indPos && isWs(prefix[i])) i++;
+
+  // Advance across `- \s+` sequence prefixes in O(N) without regex backtracking.
+  const seqEnds = [];
+  while (i < indPos && prefix[i] === "-" && i + 1 < indPos && isWs(prefix[i + 1])) {
+    let j = i + 1;
+    while (j < indPos && isWs(prefix[j])) j++;
+    seqEnds.push(j);
+    i = j;
+  }
+
+  if (i === indPos) {
+    return seqEnds.length > 0 ? { expIndentStr, seqMapLen: null } : null;
+  }
+  if (prefix[i] === ":") {
+    if (seqEnds.length === 0 || prefix.slice(i + 1).trim() !== "") return null;
+    return { expIndentStr, seqMapLen: i };
+  }
+
+  if (prefix[i] === '"') {
+    let k = i + 1;
+    let closed = false;
+    while (k < indPos) {
+      if (prefix[k] === "\\" && k + 1 < indPos) {
+        k += 2;
+        continue;
+      }
+      if (prefix[k] === '"') {
+        k++;
+        closed = true;
+        break;
+      }
+      k++;
+    }
+    if (!closed) return null;
+    while (k < indPos && isWs(prefix[k])) k++;
+    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
+  }
+
+  if (prefix[i] === "'") {
+    let k = i + 1;
+    let closed = false;
+    while (k < indPos) {
+      if (prefix[k] === "'") {
+        if (k + 1 < indPos && prefix[k + 1] === "'") {
+          k += 2;
+          continue;
+        }
+        k++;
+        closed = true;
+        break;
+      }
+      k++;
+    }
+    if (!closed) return null;
+    while (k < indPos && isWs(prefix[k])) k++;
+    if (k >= indPos || prefix[k] !== ":" || prefix.slice(k + 1).trim() !== "") return null;
+    return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
+  }
+
+  if (prefix[i] === "#" || prefix[i] === "|" || prefix[i] === ">") return null;
+  let pEnd = indPos;
+  while (pEnd > i && isWs(prefix[pEnd - 1])) pEnd--;
+  if (pEnd === indPos || pEnd <= i || prefix[pEnd - 1] !== ":") return null;
+  for (let k = i; k < pEnd - 1; k++) {
+    if (prefix[k] === ":" && isWs(prefix[k + 1])) return null;
+  }
+  return { expIndentStr, seqMapLen: seqEnds.length > 0 ? i : null };
+}
+
 export function splitYamlDocumentLines(raw) {
   const parts = String(raw || "").split(/(\r?\n)/);
   const out = [];
@@ -253,15 +347,10 @@ export function splitYamlDocumentLines(raw) {
     const { code, comment } = splitYamlCodeAndComment(line, null);
     out.push({ code, comment, eol, inBlockScalar: false });
 
-    const blockHdrM =
-      /^(\s*(?:-\s+)*)(?:(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#"'\s|>][^:]*?)\s*:\s*|-\s+)[|>](?:([+-])([1-9])?|([1-9])([+-])?)?\s*$/.exec(
-        code
-      );
-    if (blockHdrM) {
-      const seqMapM = /^(\s*(?:-\s+)+)(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#"'\s|>][^:]*?)\s*:/.exec(code);
-      const expIndentStr = blockHdrM[3] || blockHdrM[4] || "";
-      blockParentIndent = seqMapM ? seqMapM[1].length : leadingIndent;
-      blockContentIndent = expIndentStr ? blockParentIndent + Number.parseInt(expIndentStr, 10) : null;
+    const blockHdr = parseYamlBlockScalarHeader(code);
+    if (blockHdr) {
+      blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
+      blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
       blockState.inBlockScalar = true;
     }
   }
@@ -521,7 +610,13 @@ function inspectGuardrails(absTarget) {
   let detectedMode = null;
   for (const p of existing) {
     const raw = readFileSync(p, "utf8");
-    const m = raw.match(/DSAF[^\n]*?\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i);
+    let m = null;
+    for (const ln of raw.split(/\r?\n/)) {
+      const idx = ln.search(/DSAF/i);
+      if (idx === -1) continue;
+      m = /\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i.exec(ln.slice(idx + 4));
+      if (m) break;
+    }
     if (m) versions.add(m[1]);
     if (!detectedStack) {
       const sm = raw.match(/Stack:\s*(tailwind|react|css)/i);
@@ -797,7 +892,8 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     if (personaUpdatePlan) {
       const { dsafDir, personaReport } = personaUpdatePlan;
       if (!dryRun) {
-        writeFileSync(join(dsafDir, "personas.json"), JSON.stringify(personaReport, null, 2) + "\n", "utf8");
+        assertWritableTargetType(dsafDir, true, ".dsaf", absTarget);
+        writeValidatedOutputFile(join(dsafDir, "personas.json"), JSON.stringify(personaReport, null, 2) + "\n", { label: ".dsaf/personas.json", rootDir: absTarget });
       }
       updated.push(`.dsaf/personas.json (${before.personas.version || "old"} -> v${UPDATE_VERSION})`);
       if (existsSync(join(dsafDir, "personas.custom.json"))) {
@@ -809,8 +905,10 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     if (guardrailUpdatePlan) {
       const { stack, mode } = guardrailUpdatePlan;
       if (!dryRun) {
+        const guardDir = join(absTarget, ".dsaf-guardrails");
+        assertWritableTargetType(guardDir, true, ".dsaf-guardrails", absTarget);
         generateGuardrails({
-          outDir: join(absTarget, ".dsaf-guardrails"),
+          outDir: guardDir,
           stack,
           mode,
         });
@@ -827,7 +925,10 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       const raw = readFileSync(wf.fullPath, "utf8");
       const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
       if (nextRaw !== raw) {
-        if (!dryRun) writeFileSync(wf.fullPath, nextRaw, "utf8");
+        if (!dryRun) {
+          assertWritableTargetType(wf.fullPath, false, wf.file, absTarget);
+          writeValidatedOutputFile(wf.fullPath, nextRaw, { label: wf.file, rootDir: absTarget });
+        }
         updated.push(`${wf.file} (${wf.pinnedOlder.join(",")} -> v${UPDATE_VERSION})`);
       }
     }
@@ -854,7 +955,10 @@ export async function runUpdate(targetDir = ".", opts = {}) {
       if (hk.status !== "outdated") continue;
       const raw = readFileSync(hk.fullPath, "utf8");
       const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver, UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
-      if (!dryRun) writeFileSync(hk.fullPath, nextRaw, "utf8");
+      if (!dryRun) {
+        assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
+        writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });
+      }
       updated.push(`${hk.file} (${hk.pinnedOlder.join(",")} -> ${UPDATE_VERSION})`);
     }
   }
@@ -1538,6 +1642,60 @@ async function runSelfTest() {
       assert.doesNotMatch(ctlFatal.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f]/, "update fatal printer must print one line without control characters");
     }
 
+    // Security R6-SEC-M1: splitYamlDocumentLines must run in strict linear time without quadratic ReDoS on `- ` prefixes.
+    {
+      const redosLine = "- ".repeat(30000) + "x\n";
+      const t0 = performance.now();
+      stripYamlComments(redosLine);
+      const elapsedMs = performance.now() - t0;
+      assert.ok(elapsedMs < 200, `R6-SEC-M1: stripYamlComments ReDoS guard took ${elapsedMs.toFixed(1)}ms on 30k dash prefixes`);
+
+      const redosBlock = "- ".repeat(30000) + "|\n  value\n";
+      const t1 = performance.now();
+      stripYamlComments(redosBlock);
+      const elapsedBlockMs = performance.now() - t1;
+      assert.ok(elapsedBlockMs < 200, `R6-SEC-M1: stripYamlComments block scalar ReDoS guard took ${elapsedBlockMs.toFixed(1)}ms`);
+
+      const hdrSample = [
+        "- run: |2",
+        "    # inside block",
+        "- - >-",
+        "    # inside seq block",
+        '- "a:b": |-',
+        "    # inside quoted key block",
+        "- : |",
+        "  uses: cyberskill-official/dsaf@v0.9.1",
+        "- - : |",
+        "    uses: cyberskill-official/dsaf@v0.9.1",
+        "a:b: |",
+        "  # inside unquoted colon-in-key block",
+        "https://x.y: |",
+        "  # inside url key block",
+        "a:|",
+        "  # not a YAML block scalar header",
+        "",
+      ].join("\n");
+      const parsed = splitYamlDocumentLines(hdrSample);
+      assert.equal(parsed[1].inBlockScalar, true, "explicit indent block scalar stays active");
+      assert.equal(parsed[3].inBlockScalar, true, "nested sequence block scalar stays active");
+      assert.equal(parsed[5].inBlockScalar, true, "quoted mapping block scalar stays active");
+      assert.equal(parsed[7].inBlockScalar, false, "R7-ENG-M4: - : | sets parent indent at ':', sibling key exits");
+      assert.equal(parsed[9].inBlockScalar, false, "R7-ENG-M4: - - : | sets parent indent at ':', sibling key exits");
+      assert.equal(parsed[11].inBlockScalar, true, "R7-ENG-M4: unquoted colon-in-key stays active");
+      assert.equal(parsed[13].inBlockScalar, true, "R7-ENG-M4: URL unquoted key stays active");
+      assert.equal(parsed[15].inBlockScalar, false, "R7-ENG-M4: a:| without whitespace is plain scalar");
+
+      // Security R7-SEC-M2: inspectProjectUpdates on `.dsaf-guardrails/` with repeated `DSAF ` lines has zero ReDoS
+      const grDosRepo = join(scratch, "gr-redos-repo");
+      mkdirSync(join(grDosRepo, ".dsaf-guardrails"), { recursive: true });
+      writeFileSync(join(grDosRepo, ".dsaf-guardrails/check-design-discipline.mjs"), `// DSAF v${UPDATE_VERSION}\n`);
+      writeFileSync(join(grDosRepo, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), `${"DSAF ".repeat(40000)}\n`);
+      writeFileSync(join(grDosRepo, ".dsaf-guardrails/dsaf-regression-gate.yml"), `name: gate\n# DSAF v${UPDATE_VERSION}\n`);
+      const tGr0 = performance.now();
+      await inspectProjectUpdates(grDosRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.ok(performance.now() - tGr0 < 200, "R7-SEC-M2: inspectGuardrails must run in linear time");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {
@@ -1619,6 +1777,6 @@ if (isEntry) {
     }
   } catch (err) {
     console.error("ERROR:", safeErr(err));
-    process.exit(2);
+    process.exit(errorExitCode(err));
   }
 }

@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { errorExitCode, assertWritableOutputFile, isDirectCliEntry, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { errorExitCode, assertWritableOutputFile, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { compileLinearGlob } from "./config.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -387,7 +389,6 @@ export const WELL_KNOWN_DS_PACKAGE_RE =
 const DS_DEPENDENCY_RE =
   /(design-system|\/design$|radix|reka-ui|bits-ui|base-ui|headlessui|ark-ui|chakra|mantine|antd|@mui\/material|primereact|shoelace|ariakit|react-aria|tamagui|nativewind)/;
 
-const DS_IMPORT_FROM_RE = /\bimport\s+([^"';]+?)\s+from\s*["']([^"'\n]+)["']/g;
 const DS_IMPORT_ALIAS_RE = /^(?:[@~#]|\$lib|src)\/components\/ui(?:\/|$)/;
 
 /**
@@ -754,6 +755,7 @@ export function analyzeDirectory(inputDir, options = {}) {
             }
             j++;
           }
+          if (depth > 0) break;
           if (depth === 0 && hasTopComma) {
             const prefix = str.slice(0, i);
             const suffix = str.slice(j + 1);
@@ -780,15 +782,9 @@ export function analyzeDirectory(inputDir, options = {}) {
       .replace(/\/package\.json$/, "")
       .replace(/\/+$/, "");
     if (!clean) return null;
-    if (clean === "**") return /^(?:.*\/)?package\.json$/;
-    const esc = clean
-      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      .replace(/^\\\*\\\*\/(?:\\\*\\\*\/)*/g, "(?:[^/]+/)*")
-      .replace(/(?:\/\\\*\\\*)+$/g, "(?:/[^/]+)*")
-      .replace(/(?:\/\\\*\\\*)+\//g, "/(?:[^/]+/)*")
-      .replace(/\\\*\\\*/g, ".*")
-      .replace(/\\\*/g, "[^/]*");
-    return new RegExp(`^${esc}/package\\.json$`);
+    if (clean === "**") return { test: (rel) => rel === "package.json" || rel.endsWith("/package.json") };
+    const pred = compileLinearGlob(`${clean}/package.json`, { exact: true });
+    return { test: (rel) => pred(rel) };
   };
   const positiveWs = wsGlobs.filter((g) => g && !String(g).trim().startsWith("!"));
   const negativeWs = wsGlobs.filter((g) => g && String(g).trim().startsWith("!"));
@@ -1000,12 +996,12 @@ export function analyzeDirectory(inputDir, options = {}) {
       const txt = readText(join(root, r), 180_000);
       if (!txt || !txt.includes("from")) continue;
       const isDsSpec = (spec) => DS_IMPORT_ALIAS_RE.test(spec) || (!/^[./]/.test(spec) && isDesignSystemPackageName(spec));
-      if (![...txt.matchAll(DS_IMPORT_FROM_RE)].some((m) => isDsSpec(m[2]))) continue;
+      if (!scanStaticImportsLinear(txt, { allowSideEffect: false }).some((hit) => isDsSpec(hit.source))) continue;
       const clean = stripCommentsPreservingLines(txt, { filePath: r });
-      for (const m of clean.matchAll(DS_IMPORT_FROM_RE)) {
-        if (!isDsSpec(m[2])) continue;
+      for (const hit of scanStaticImportsLinear(clean, { allowSideEffect: false })) {
+        if (!isDsSpec(hit.source)) continue;
         // local names of the clause: `Default`, `{ A, B as C }`, `* as NS`; rendered as <Name>, <NS.Part> or <kebab-name>
-        const names = m[1]
+        const names = hit.clause
           .replace(/[{}*]/g, " ")
           .split(",")
           .map((part) => part.trim().split(/\s+as\s+/).pop().replace(/^type\s+/, "").trim())
@@ -2469,6 +2465,30 @@ function runSelfTest() {
       assert.equal(classifyDesignSystemMode({ dsDepCount: 1, hasLibraryEntry: true, hasTokens: true, componentCount: 1 }).mode, "S");
       assert.equal(isDesignSystemPackageName("@acme/design-system/button"), true);
       assert.equal(isDesignSystemPackageName("react"), false);
+
+      // Round 4 ReDoS regression: pathological workspace globs complete linearly
+      const redosWs = join(scratch, "r4-redos-ws");
+      mkdirSync(join(redosWs, "a".repeat(30)), { recursive: true });
+      writeFileSync(join(redosWs, "package.json"), JSON.stringify({ name: "ws-root", workspaces: [`a${"**".repeat(12)}b`] }));
+      writeFileSync(join(redosWs, "a".repeat(30), "index.js"), "export const x = 1;\n");
+      const t0 = Date.now();
+      analyzeDirectory(redosWs);
+      assert.ok(Date.now() - t0 < 500, "recon workspace globs must complete in linear time without ReDoS");
+      const unbWs = join(scratch, "r10-unb-braces");
+      mkdirSync(unbWs, { recursive: true });
+      writeFileSync(join(unbWs, "package.json"), JSON.stringify({ name: "ws-unb", workspaces: ["{".repeat(40_000)] }));
+      const tBr0 = performance.now();
+      analyzeDirectory(unbWs);
+      assert.ok(performance.now() - tBr0 < 100, "R10-SEC-M8: 40k unclosed workspace braces must expand in <100ms");
+
+      // R12-SEC-M8: pathological repeated `import` without ReDoS completes linearly (<250ms)
+      const redosImp = join(scratch, "r12-redos-imp");
+      mkdirSync(join(redosImp, "src"), { recursive: true });
+      writeFileSync(join(redosImp, "package.json"), JSON.stringify({ name: "imp-redos", dependencies: { react: "^19.0.0" } }));
+      writeFileSync(join(redosImp, "src/App.tsx"), `${"import a b ".repeat(8000)}from "x"\nexport const App = () => null;\n`);
+      const tImp0 = performance.now();
+      analyzeDirectory(redosImp);
+      assert.ok(performance.now() - tImp0 < 250, "R12-SEC-M8: adversarial import clause must finish in <250ms");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
@@ -2554,12 +2574,13 @@ function main() {
       process.exit(2);
     }
   }
+  let outOpts = {};
   if (values.out !== undefined) {
     try {
-      const outOpts = isUrlTarget ? {} : { rootDir: resolve(target) };
+      outOpts = isUrlTarget ? {} : { rootDir: resolve(target) };
       assertWritableOutputFile(values.out, "--out", outOpts);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2568,12 +2589,11 @@ function main() {
     const result = isUrlTarget ? analyzeUrlTarget(target) : analyzeDirectory(target);
     const json = JSON.stringify(result, null, 2) + "\n";
     if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), json, "utf8");
+      writeValidatedOutputFile(values.out, json, { label: "--out", ...outOpts });
     }
     process.stdout.write(json);
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));
   }
 }

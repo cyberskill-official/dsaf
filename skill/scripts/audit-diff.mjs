@@ -15,7 +15,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertWritableOutputFile, escMdCell, exitAfterStdoutFlush, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
 export const DIFF_VERSION = "2026.12.4";
@@ -272,8 +272,8 @@ export function renderDiffMarkdown(diff) {
     `| Metric | Baseline | Current |`,
     `|---|---|---|`,
     `| Audit Type | ${formatMdCodeSpan(diff.type, true)} | ${formatMdCodeSpan(diff.type, true)} |`,
-    `| Total Score | ${escMdCell(diff.baselineTotal ?? "N/A")} | ${escMdCell(diff.currentTotal ?? "N/A")} |`,
-    `| Grade / Maturity | ${escMdCell(diff.baselineGrade)} | ${escMdCell(diff.currentGrade)} |`,
+    `| Total Score | ${escMdProseCell(diff.baselineTotal ?? "N/A")} | ${escMdProseCell(diff.currentTotal ?? "N/A")} |`,
+    `| Grade / Maturity | ${escMdProseCell(diff.baselineGrade)} | ${escMdProseCell(diff.currentGrade)} |`,
     "",
     `- Improvements: ${diff.improvements.length}`,
     `- Regressions: ${diff.regressions.length}`,
@@ -281,7 +281,7 @@ export function renderDiffMarkdown(diff) {
   );
   if (diff.improvements.length > 0) {
     lines.push("## Improvements", "", "| Criterion | Pre | Post | Delta |", "|---|---:|---:|---:|");
-    for (const r of diff.improvements) lines.push(`| ${formatMdCodeSpan(r.id, true)} | ${escMdCell(r.pre)} | ${escMdCell(r.post)} | +${r.delta} |`);
+    for (const r of diff.improvements) lines.push(`| ${formatMdCodeSpan(r.id, true)} | ${escMdProseCell(r.pre)} | ${escMdProseCell(r.post)} | +${r.delta} |`);
     lines.push("");
   }
   if (diff.regressions.length > 0) {
@@ -289,11 +289,12 @@ export function renderDiffMarkdown(diff) {
     lines.push("## Regressions (Human Sign-Off Required)", "", "| Criterion | Pre | Post | Delta | Cause | Approver | Date | Tag | Notes |", "|---|---:|---:|---:|---|---|---|---|---|");
     for (const r of diff.regressions) {
       const note =
-        r.reason ||
-        (String(r.volatility || "").trim().toUpperCase() === "DYNAMIC"
+        r.reason
+          ? escMdProseCell(r.reason)
+          : String(r.volatility || "").trim().toUpperCase() === "DYNAMIC"
           ? "DYNAMIC: `rubric-tightened` (`D-RT`) valid only if external standard shifted."
-          : "FIXED: requires explicit override (`OVRD-*`) or rollback.");
-      lines.push(`| ${formatMdCodeSpan(r.id, true)} | ${escMdCell(r.pre)} | ${escMdCell(r.post)} | ${r.delta} | unresolved | null | ${date} | UNRESOLVED | ${escMdCell(note)} |`);
+          : "FIXED: requires explicit override (`OVRD-*`) or rollback.";
+      lines.push(`| ${formatMdCodeSpan(r.id, true)} | ${escMdProseCell(r.pre)} | ${escMdProseCell(r.post)} | ${r.delta} | unresolved | null | ${date} | UNRESOLVED | ${note} |`);
     }
     lines.push("");
   }
@@ -632,14 +633,20 @@ function cmpCodePoint(a, b) {
 
 /** Build v2 identity records (`{ ruleId, tier, file, snippetHash, occurrence, preciseHash? }` + the source `finding`). */
 function buildV2Records(list, repoRoot) {
+  const rootReal = repoRoot ? safeResolveReal(repoRoot) : null;
   const sources = new Map();
   const loadSource = (rel) => {
     if (sources.has(rel)) return sources.get(rel);
+    if (!rootReal) {
+      sources.set(rel, null);
+      return null;
+    }
     let src = null;
-    const abs = isAbsolute(rel) ? rel : repoRoot ? resolve(repoRoot, rel) : null;
+    const abs = isAbsolute(rel) ? rel : resolve(repoRoot, rel);
     try {
-      if (abs && statSync(abs).isFile() && statSync(abs).size <= 5 * 1024 * 1024) {
-        const text = readFileSync(abs, "utf8").replace(/\r\n?/g, "\n");
+      const absReal = safeResolveReal(abs);
+      if (absReal && isWithinDir(rootReal, absReal) && !lstatSync(abs).isSymbolicLink() && statSync(absReal).isFile() && statSync(absReal).size <= 5 * 1024 * 1024) {
+        const text = readFileSync(absReal, "utf8").replace(/\r\n?/g, "\n");
         const lineStarts = [0];
         for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
         src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
@@ -753,10 +760,11 @@ export function baselineMismatchOf(baselineDoc, currentProfile, currentRuleSetPi
  * Ratchet: overwriting an existing baseline with findings it does not already cover throws unless `opts.allowIncrease`.
  */
 export function writeFindingBaseline(findings, outPath, opts = {}) {
+  const guardRoot = opts.rootDir || opts.repoRoot || null;
   const absOut = assertWritableOutputFile(
     outPath,
     opts.outLabel || "--write-baseline",
-    opts.rootDir ? { rootDir: opts.rootDir } : {}
+    guardRoot ? { rootDir: guardRoot } : {}
   );
   const list = extractFindingsList(findings);
   if (!opts.allowIncrease && existsSync(absOut)) {
@@ -804,8 +812,10 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     summary: countByTier(entries),
     entries,
   };
-  mkdirSync(dirname(absOut), { recursive: true });
-  writeFileSync(absOut, JSON.stringify(doc, null, 2) + "\n", "utf8");
+  writeValidatedOutputFile(absOut, JSON.stringify(doc, null, 2) + "\n", {
+    label: opts.outLabel || "--write-baseline",
+    rootDir: opts.rootDir || opts.repoRoot,
+  });
   return doc;
 }
 
@@ -968,12 +978,12 @@ export function renderBaselineDiffMarkdown(diff) {
     `| Resolved Baseline Entries | ${diff.resolvedCount} |`,
     "",
   ];
-  if (diff.notice) lines.push(`> **Note:** ${diff.notice}`, "");
+  if (diff.notice) lines.push(`> **Note:** ${escMdProseInline(diff.notice)}`, "");
   if (diff.newFindings.length > 0) {
     lines.push("## New Findings", "", "| Tier | Rule | File | Message |", "|---|---|---|---|");
     for (const f of diff.newFindings) {
       lines.push(
-        `| ${escMdCell(f.tier || "reflex")} | ${formatMdCodeSpan(f.ruleId || f.rule || "unknown", true)} | ${formatMdCodeSpan(f.file || "unknown", true)} | ${escMdCell(f.message || f.snippet || f.value || "")} |`
+        `| ${escMdProseCell(f.tier || "reflex")} | ${formatMdCodeSpan(f.ruleId || f.rule || "unknown", true)} | ${formatMdCodeSpan(f.file || "unknown", true)} | ${escMdProseCell(f.message || f.snippet || f.value || "")} |`
       );
     }
     lines.push("");
@@ -982,7 +992,7 @@ export function renderBaselineDiffMarkdown(diff) {
     lines.push("## Resolved Baseline Entries", "", "| Tier | Rule | File | Key |", "|---|---|---|---|");
     for (const e of diff.resolvedBaselineEntries) {
       lines.push(
-        `| ${escMdCell(e.tier || "reflex")} | ${formatMdCodeSpan(e.ruleId || "unknown", true)} | ${formatMdCodeSpan(e.file || "unknown", true)} | ${formatMdCodeSpan(e.key ?? `${e.snippetHash}#${e.occurrence ?? 0}`, true)} |`
+        `| ${escMdProseCell(e.tier || "reflex")} | ${formatMdCodeSpan(e.ruleId || "unknown", true)} | ${formatMdCodeSpan(e.file || "unknown", true)} | ${formatMdCodeSpan(e.key ?? `${e.snippetHash}#${e.occurrence ?? 0}`, true)} |`
       );
     }
     lines.push("");
@@ -1686,7 +1696,7 @@ function runSelfTest() {
     const cliBaselineOut = join(repoDir, ".dsaf/cli-baseline.json");
     const writeCliRes = spawnSync(
       process.execPath,
-      [scriptPath, "--write-baseline", cliBaselineOut, "--findings", summaryJsonPath, "--json"],
+      [scriptPath, "--write-baseline", cliBaselineOut, "--findings", summaryJsonPath, "--repo-root", repoDir, "--json"],
       { encoding: "utf8" }
     );
     assert.equal(writeCliRes.status, 0, `--write-baseline CLI failed: ${writeCliRes.stderr}`);
@@ -1954,13 +1964,13 @@ function runSelfTest() {
       (err) => /Refusing to grow finding baseline/.test(err.message) && err.message.includes("n\\x0a::error::F\\x1b[2J.css") && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message),
       "a finding's file name is escaped in the ratchet error"
     );
-    const d6GrowCli = spawnSync(process.execPath, [d6Script, "--write-baseline", d6Base, "--findings", d6Grow], { encoding: "utf8" });
+    const d6GrowCli = spawnSync(process.execPath, [d6Script, "--write-baseline", d6Base, "--findings", d6Grow, "--repo-root", repoA], { encoding: "utf8" });
     assert.equal(d6GrowCli.status, 2, "growing a baseline must exit 2");
     assert.match(d6GrowCli.stderr, /--allow-increase/);
     assert.equal(readFileSync(d6Base, "utf8"), d6Before, "refused write must leave the baseline untouched");
     const d6Scratch = join(d6Tmp, "grow-base.json");
     writeFileSync(d6Scratch, d6Before);
-    assert.equal(spawnSync(process.execPath, [d6Script, "--write-baseline", d6Scratch, "--findings", d6Grow, "--allow-increase"], { encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync(process.execPath, [d6Script, "--write-baseline", d6Scratch, "--findings", d6Grow, "--repo-root", repoA, "--allow-increase"], { encoding: "utf8" }).status, 0);
     assert.equal(JSON.parse(readFileSync(d6Scratch, "utf8")).entries.length, 4);
     assert.equal(writeFindingBaseline([fT, fB], d6Scratch, { repoRoot: repoA }).entries.length, 2, "shrinking never needs --allow-increase");
 
@@ -2053,6 +2063,127 @@ function runSelfTest() {
     colCss("#f00");
     for (const doc of [colDoc, colLegacyDoc]) {
       for (const cur of [colCur, colCur.map(({ column, ...f }) => f)]) assert.deepEqual(counts(diffFindingsAgainstBaseline(cur, doc, { repoRoot: repoC })), [3, 0, 1, 0]);
+    }
+
+    // Round 1 audit regressions: profile/ruleSet forwarded on CLI --write-baseline/--finding-baseline & --ratchet-tolerance rejected outside scorecard diff
+    const r1BaseIn = join(d6Tmp, "r1-findings.json");
+    const r1BaseOut = join(d6Tmp, "r1-base.json");
+    writeFileSync(r1BaseIn, JSON.stringify({ schema: "dsaf-audit/1", profile: "wcag22-aa", ruleSet: "2026.12", ciFindings: colCur }));
+    const r1DiffSelf = fileURLToPath(import.meta.url);
+    assert.equal(
+      spawnSync(process.execPath, [r1DiffSelf, "--write-baseline", r1BaseOut, "--findings", r1BaseIn, "--profile", "strict", "--rule-set", "2026.12", "--json"], { encoding: "utf8" }).status,
+      0
+    );
+    const r1Written = JSON.parse(readFileSync(r1BaseOut, "utf8"));
+    assert.equal(r1Written.profile, "strict");
+    assert.equal(r1Written.ruleSet, "2026.12");
+    assert.equal(
+      spawnSync(process.execPath, [r1DiffSelf, "--finding-baseline", r1BaseOut, "--findings", r1BaseIn, "--ratchet-tolerance", "1"], { encoding: "utf8" }).status,
+      2,
+      "--ratchet-tolerance in finding-baseline mode must exit 2"
+    );
+    assert.equal(
+      spawnSync(process.execPath, [r1DiffSelf, "--write-baseline", join(d6Tmp, "badp.json"), "--findings", r1BaseIn, "--profile", "BOGUS_PROF"], { encoding: "utf8" }).status,
+      2,
+      "--profile BOGUS_PROF with --findings must exit 2"
+    );
+    assert.equal(
+      spawnSync(process.execPath, [r1DiffSelf, "write", d6Tmp, "--findings", r1BaseIn, "--rule-set", "BAD_VER", "--out", join(d6Tmp, "badrs.json")], { encoding: "utf8" }).status,
+      2,
+      "--rule-set BAD_VER with --findings must exit 2"
+    );
+
+    // Round 4 security regressions: --write-baseline enforces repo containment before reading existing baseline and fallback root on array inputs
+    const r4SecRepo = join(d6Tmp, "r4-sec-repo");
+    const r4SecOut = join(d6Tmp, "r4-sec-outside");
+    mkdirSync(r4SecRepo, { recursive: true });
+    mkdirSync(r4SecOut, { recursive: true });
+    const r4ExtBase = join(r4SecOut, "secret-base.json");
+    writeFileSync(r4ExtBase, JSON.stringify({ schema: BASELINE_SCHEMA_V2, version: 2, entries: [{ ruleId: "dsaf/secret-leak", file: "secret.css", tier: "floor", snippetHash: "abcd", occurrence: 1 }] }));
+    writeFileSync(join(r4SecRepo, "arr-findings.json"), JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
+    let r4SymMade = true;
+    try {
+      symlinkSync(r4SecOut, join(r4SecRepo, "sym"));
+    } catch {
+      r4SymMade = false;
+    }
+    if (r4SymMade) {
+      assert.throws(
+        () => writeFindingBaseline([{ ruleId: "dsaf/new-secret", file: "a.css", line: 1 }], join(r4SecRepo, "sym/secret-base.json"), { repoRoot: r4SecRepo }),
+        (err) => !String(err.message || "").includes("dsaf/new-secret") && /escapes|symlink/i.test(String(err.message || ""))
+      );
+      const r4CliRej = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--write-baseline", join(r4SecRepo, "sym/pwn.json"), "--findings", join(r4SecRepo, "arr-findings.json")],
+        { encoding: "utf8" }
+      );
+      assert.equal(r4CliRej.status, 2, "--write-baseline via symlink on array findings without --repo-root must exit 2");
+      assert.equal(existsSync(join(r4SecOut, "pwn.json")), false);
+    }
+
+    // R8-SEC-M1: loadSource must NEVER read host files when repoRoot is omitted (line-hash oracle defense)
+    {
+      const hostSecret = join(d6Tmp, "host-secret.css");
+      writeFileSync(hostSecret, ".secret-class { color: #123456; }\n");
+      const noRootBase = writeFindingBaseline(
+        [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: hostSecret, line: 1, value: "fallback-val" }],
+        join(r4SecRepo, "no-root-base.json")
+      );
+      const expectedFallbackHash = createHash("sha256").update("fallback-val").digest("hex").slice(0, 16);
+      assert.equal(noRootBase.entries[0].snippetHash, expectedFallbackHash, "R8-SEC-M1: buildV2Records without repoRoot must not read host files");
+
+      // R9-SEC-M1: Untrusted parsedFindings.target must not supply repoRoot or outGuardRoot on CLI when --repo-root/--target omitted
+      const victimDir = join(d6Tmp, "r9-victim");
+      const attackerDir = join(d6Tmp, "r9-attacker");
+      mkdirSync(victimDir, { recursive: true });
+      mkdirSync(attackerDir, { recursive: true });
+      writeFileSync(join(victimDir, "secret.css"), ".victim-token { color: #abcdef; }\n");
+      const poisonFindings = join(attackerDir, "findings.json");
+      writeFileSync(
+        poisonFindings,
+        JSON.stringify({
+          target: victimDir,
+          findings: [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "secret.css", line: 1, value: "fallback-nonmatching" }],
+        })
+      );
+      const cliNoRootRes = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--write-baseline", join(attackerDir, "b1.json"), "--findings", poisonFindings, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(cliNoRootRes.status, 0, `R9-SEC-M1: ${cliNoRootRes.stderr}`);
+      const cliNoRootDoc = JSON.parse(cliNoRootRes.stdout);
+      const expectedNonMatching = createHash("sha256").update("fallback-nonmatching").digest("hex").slice(0, 16);
+      assert.equal(cliNoRootDoc.entries[0].snippetHash, expectedNonMatching, "R9-SEC-M1: untrusted findings.target must not be used as repoRoot");
+    }
+
+    // R8-SEC-M2: Markdown renderers must escape HTML/links/@mentions/backticks in prose/notes/reasons
+    {
+      const injScoreDiffMd = renderDiffMarkdown({
+        type: "system",
+        baselineTotal: "10 <img src=x>",
+        currentTotal: "9 [pwn](https://evil)",
+        baselineGrade: "L1 @team",
+        currentGrade: "L1 `code`",
+        majorMismatch: false,
+        improvements: [],
+        regressions: [{ id: "DS01", pre: "2", post: "1", delta: -1, volatility: "FIXED", reason: "<script> [x](u) @ops `cmd`" }],
+      });
+      assert.doesNotMatch(injScoreDiffMd, /<img|<script>|\[pwn\]|\[x\]|@team|@ops|`cmd`/, "R8-SEC-M2: renderDiffMarkdown must prose-escape untrusted cells and reasons");
+
+      const injBaseDiffMd = renderBaselineDiffMarkdown({
+        passed: false,
+        totalCurrent: 1,
+        baselinedCount: 0,
+        baselinedByTier: { floor: 0, reflex: 0, finish: 0 },
+        movedCount: 0,
+        newCount: 1,
+        resolvedCount: 0,
+        notice: "notice <svg/onload=1> [lnk](https://evil) @admin `code`",
+        newFindings: [{ tier: "reflex", ruleId: "dsaf/hardcoded-color", file: "a.css", message: "bad <img src=x> [e](https://evil) @sec `hex`" }],
+        resolvedBaselineEntries: [],
+      });
+      assert.doesNotMatch(injBaseDiffMd, /<svg|<img|\[lnk\]|\[e\]|@admin|@sec|`code`|`hex`/, "R8-SEC-M2: renderBaselineDiffMarkdown must prose-escape notice and message");
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });
@@ -2148,6 +2279,14 @@ function main() {
     }
     if (values["self-test"]) process.exit(runSelfTest());
 
+    if (values.profile !== undefined) assertGateProfile(values.profile);
+    if (values["rule-set"] !== undefined) {
+      const trimmedRs = String(values["rule-set"] ?? "").trim();
+      if (!trimmedRs || !parseRuleSet(trimmedRs)) {
+        throw new Error(`Invalid --rule-set '${values["rule-set"]}'. Expected a version such as 2026.12.`);
+      }
+    }
+
     if (positionals.length > 0) {
       const isPrune = positionals[0] === "prune";
       if (positionals[0] !== "write" && !isPrune) {
@@ -2164,6 +2303,10 @@ function main() {
       }
       if (isPrune && (!String(values["finding-baseline"] || "").trim() || values["write-baseline"] !== undefined)) {
         console.error("Error: 'prune' requires --finding-baseline <baseline.json> (optionally --out <pruned.json>) and cannot be combined with --write-baseline.");
+        process.exit(2);
+      }
+      if (values["ratchet-tolerance"] !== undefined) {
+        console.error(`Error: --ratchet-tolerance is only supported for scorecard diffs (--baseline/--current), not '${positionals[0]}'.`);
         process.exit(2);
       }
       const pruneDoc = isPrune
@@ -2218,29 +2361,38 @@ function main() {
         for (const k of ["profile", "rule-set"]) if (values[k] !== undefined) pipeArgs.push(`--${k}`, String(values[k]));
         const pipeRes = spawnSync(process.execPath, pipeArgs, { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
         if (pipeRes.error) {
-          throw new Error(`audit-pipeline failed: ${pipeRes.error.message}`);
+          throw Object.assign(new Error(`audit-pipeline failed: ${pipeRes.error.message}`), { exitCode: 3 });
         }
         if (pipeRes.status !== 0 && pipeRes.status !== 1) {
-          throw new Error(`audit-pipeline failed: ${(pipeRes.stderr || pipeRes.stdout || `exit ${pipeRes.status}`).trim()}`);
+          throw Object.assign(new Error(`audit-pipeline failed: ${(pipeRes.stderr || pipeRes.stdout || `exit ${pipeRes.status}`).trim()}`), {
+            exitCode: pipeRes.status === 3 ? 3 : 2,
+          });
         }
         try {
           findingsInput = JSON.parse(pipeRes.stdout || "");
         } catch (err) {
-          throw new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+          throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
         }
       }
 
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, absTarget) || absTarget;
+      const resolvedProfile = values.profile !== undefined ? values.profile : findingsInput?.profile;
+      const resolvedRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : findingsInput?.ruleSet;
       if (isPrune) {
         // Keep only entries that still match a current finding (moved ones get their new path); always rewritten as v2.
-        const pDiff = diffFindingsAgainstBaseline(findingsInput, pruneDoc, { repoRoot, warnMismatch: false }); // prune rewrites it
+        const pDiff = diffFindingsAgainstBaseline(findingsInput, pruneDoc, {
+          repoRoot,
+          warnMismatch: false,
+          profile: resolvedProfile,
+          ruleSet: resolvedRuleSet,
+        }); // prune rewrites it
         const prunedDoc = writeFindingBaseline(pDiff.baselinedFindings, outRaw, {
           repoRoot,
           rootDir: absTarget,
           outLabel: outFlag,
           allowIncrease: true, // kept findings are a subset of the old baseline by construction
-          profile: findingsInput?.profile,
-          ruleSet: findingsInput?.ruleSet,
+          profile: resolvedProfile,
+          ruleSet: resolvedRuleSet,
         });
         const result = {
           schema: "dsaf-baseline-prune/1",
@@ -2266,6 +2418,8 @@ function main() {
         rootDir: absTarget,
         outLabel: outFlag,
         allowIncrease: Boolean(values["allow-increase"]),
+        profile: resolvedProfile,
+        ruleSet: resolvedRuleSet,
       });
       if (values.json) {
         process.stdout.write(JSON.stringify(baselineDoc, null, 2) + "\n");
@@ -2285,6 +2439,10 @@ function main() {
     }
 
     if (hasWriteBaseline) {
+      if (values["ratchet-tolerance"] !== undefined) {
+        console.error("Error: --ratchet-tolerance is only supported for scorecard diffs (--baseline/--current), not --write-baseline.");
+        process.exit(2);
+      }
       if (!values["write-baseline"] || !values["write-baseline"].trim()) {
         console.error("Error: non-empty --write-baseline path is required.");
         process.exit(2);
@@ -2299,11 +2457,15 @@ function main() {
       }
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
-      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, parsedFindings?.target);
+      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
+      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
       const baselineDoc = writeFindingBaseline(parsedFindings, values["write-baseline"], {
         repoRoot,
+        rootDir: outGuardRoot,
         outLabel: "--write-baseline",
         allowIncrease: Boolean(values["allow-increase"]),
+        profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
+        ruleSet: values["rule-set"] !== undefined ? values["rule-set"] : parsedFindings?.ruleSet,
       });
       if (values.json) {
         process.stdout.write(JSON.stringify(baselineDoc, null, 2) + "\n");
@@ -2316,6 +2478,10 @@ function main() {
     }
 
     if (hasFindingBaseline) {
+      if (values["ratchet-tolerance"] !== undefined) {
+        console.error("Error: --ratchet-tolerance is only supported for scorecard diffs (--baseline/--current), not --finding-baseline.");
+        process.exit(2);
+      }
       if (!values["finding-baseline"] || !values["finding-baseline"].trim()) {
         console.error("Error: non-empty --finding-baseline path is required.");
         process.exit(2);
@@ -2326,20 +2492,22 @@ function main() {
       }
       const absBaseline = assertReadableRegularFile(values["finding-baseline"], "--finding-baseline");
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
-      if (values.out !== undefined) {
-        assertWritableOutputFile(values.out, "--out");
-      }
       const parsedBaseline = readJsonFileStrict(absBaseline, "--finding-baseline");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
-      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, parsedFindings?.target);
+      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
+      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
+      if (values.out !== undefined) {
+        assertWritableOutputFile(values.out, "--out", { rootDir: outGuardRoot });
+      }
       const bDiff = diffFindingsAgainstBaseline(parsedFindings, parsedBaseline, {
         repoRoot,
         crossOsRatchet: Boolean(values["cross-os-ratchet"]),
+        profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
+        ruleSet: values["rule-set"] !== undefined ? values["rule-set"] : parsedFindings?.ruleSet,
       });
       const rendered = values.json ? JSON.stringify(bDiff, null, 2) + "\n" : renderBaselineDiffMarkdown(bDiff);
       if (values.out) {
-        mkdirSync(dirname(resolve(values.out)), { recursive: true });
-        writeFileSync(resolve(values.out), rendered, "utf8");
+        writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDir: outGuardRoot });
       }
       process.stdout.write(rendered);
       if (values["fail-on-new"] && !bDiff.passed) {
@@ -2378,9 +2546,10 @@ function main() {
     };
     const absBaseline = assertReadableScoreFile(values.baseline, "--baseline");
     const absCurrent = assertReadableScoreFile(values.current, "--current");
+    const scGuardRoot = findGitRoot(dirname(absCurrent)) || findGitRoot(dirname(absBaseline)) || dirname(absCurrent);
     if (values.out !== undefined) {
       try {
-        assertWritableOutputFile(values.out, "--out");
+        assertWritableOutputFile(values.out, "--out", { rootDir: scGuardRoot });
       } catch (err) {
         console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
@@ -2401,8 +2570,7 @@ function main() {
     });
     const output = values.json ? JSON.stringify(diff, null, 2) + "\n" : renderDiffMarkdown(diff);
     if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), output, "utf8");
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: scGuardRoot });
     }
     process.stdout.write(output);
 
@@ -2415,7 +2583,7 @@ function main() {
     }
   } catch (err) {
     console.error(`ERROR: ${safeErr(err)}`);
-    process.exit(2);
+    process.exit(err?.exitCode ?? errorExitCode(err));
   }
 }
 

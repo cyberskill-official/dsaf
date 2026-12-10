@@ -107,7 +107,7 @@ export const RULE_METADATA = {
   "dsaf/floor-waiver-rejected": {
     basis: "meta",
     standards: [],
-    rationale: "An inline waiver on a non-waivable rule would hide a blocking defect from reviewers, so the attempt itself is reported.",
+    rationale: "An inline dsaf-ignore comment cannot waive a Floor rule because it would bypass reviewer-tracked approval (central waivers require allowFloorWaivers: true in dsaf.config.json, owner, approvedBy, and a non-expired expires date), so the attempt itself is reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",

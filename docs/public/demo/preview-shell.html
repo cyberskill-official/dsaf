@@ -125,11 +125,18 @@
     .uxs-skip-link {
       position: absolute;
       left: 12px;
-      top: -9999px;
+      top: 12px;
+      width: 1px;
+      height: 1px;
+      min-height: 0;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      z-index: 60;
       display: inline-flex;
       align-items: center;
-      min-height: 44px;
-      padding: 8px 12px;
       border-radius: 8px;
       background: var(--uxs-surface);
       color: var(--uxs-fg);
@@ -138,9 +145,15 @@
       font-size: 13px;
       text-decoration: none;
     }
+    .uxs-skip-link:focus,
     .uxs-skip-link:focus-visible {
-      top: 12px;
-      z-index: 60;
+      width: auto;
+      height: auto;
+      min-height: 44px;
+      padding: 8px 12px;
+      margin: 0;
+      overflow: visible;
+      clip-path: none;
     }
 
     /* Quiet Studio Toolbar */
@@ -547,8 +560,8 @@
       font-size: 12px;
       font-weight: 700;
     }
-    .uxs-table tbody tr:last-child th,
-    .uxs-table tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:last-child th,
+    tbody tr:last-child td { border-bottom: 0; }
     @container uxs-pane (max-width: 460px) {
       .uxs-table, .uxs-table thead, .uxs-table tbody, .uxs-table tr, .uxs-table th, .uxs-table td {
         display: block;
@@ -563,7 +576,7 @@
         padding: 4px 0;
         border-bottom: 0;
       }
-      .uxs-table tbody td[data-col]::before {
+      .uxs-table td[data-col]::before {
         content: attr(data-col) ": ";
         font-weight: 600;
         color: var(--uxs-muted);
@@ -1351,6 +1364,7 @@
       });
 
       document.addEventListener("keydown", function(ev) {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === "Escape" && root.getAttribute("data-uxs-pins") === "on") {
           togglePins(false, closeBtn || null, false, true);
         }

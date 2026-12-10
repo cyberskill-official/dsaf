@@ -26,22 +26,24 @@ process.exitCode = result.ciVerdict.exitCode; // 0 pass, 1 gate failed, 3 incomp
 | `RULE_CATALOG` | Lookup object keyed by rule identifier: `tier`, `defaultLevel`, `shortDescription`, `help`, `helpUri`, and rule metadata. |
 | `RULE_METADATA` | Metadata lookup keyed by rule identifier: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`. |
 
-TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `AuditOptions`, `AuditResult`, `Finding`, `Verdict`, `Coverage`, `Config`, `RuleCatalogEntry`, and `RuleMetadata`.
+TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `AuditOptions`, `AuditResult`, `Finding`, `Severity` (`"error" | "warning" | "note" | "info"`), `Verdict`, `Coverage`, `Config`, `InlineConfig`, `Waivers`, `RuleCatalogEntry`, and `RuleMetadata`.
 
 ## Defaults and options of `audit` and `check`
 
 Behavior matches the command-line tool ([Configuration & Policy](configuration.md), [Exit Codes & Coverage](exit-codes.md)):
 
-- `dsaf.config.json` and `.dsaf/waivers.json` are discovered upward from `target`. Pass `config: null` or `waivers: null` to bypass discovery, or `configPath` to supply an explicit configuration file.
-- **Gate profile precedence:** `options.profile`, then `dsaf.config.json`, then `DSAF_PROFILE`, then `"wcag22-aa"`.
+- `dsaf.config.json` and `.dsaf/waivers.json` are discovered upward from `target`. Pass `config: null` or `waivers: null` to bypass discovery, or `configPath` to supply an explicit configuration file (passing a non-null `waivers` object without a non-empty `dir` string and an `entries` array, or negative/non-integer `maxFileSize`/`maxFileBytes`, throws an `Error`).
+- **Gate profile precedence:** `options.profile`, then `dsaf.config.json`, then `DSAF_PROFILE` (read at module import time when `DEFAULT_GATE_PROFILE` initializes), then `"wcag22-aa"`.
 - **Gate tier:** `failOn` defaults to `"floor"`.
-- **Side effects:** Zero files are written to disk unless an explicit output path option is passed (`outDir`, `sarifPath`, `junitPath`, `gitlabCodeQualityPath`, `metricsPath`, `wcagSummaryPath`, `htmlPath`).
+- **Side effects:** Zero files are written to disk unless an explicit output path option is passed (`outDir`, `sarifPath`, `junitPath`, `gitlabCodeQualityPath`, `metricsPath`, `wcagSummaryPath`, `htmlPath`, `findingsNdjsonPath`, or `cacheDir`, which writes cache entries and initializes `~/.dsaf/cache-key` when `DSAF_CACHE_KEY` is unset).
 - **Error handling:** Missing targets, invalid configurations, and invalid options throw standard `Error` instances rather than calling `process.exit`.
 - **Coverage & unknown values:** `result.target` holds the resolved absolute path (finding paths are relative to it). `result.files` contains `discovered`, `analysed`, `excluded`, `skipped`, and `failed` lists with exact `*Count` totals. `result.unknownValues` (`{ count, byRule }`) counts dynamic runtime attribute expressions (`aria-label={props.label}`) that static analysis intentionally skips.
 
 ### Typed `AuditOptions`
 
-`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, and the output paths listed above.
+`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, `jobs`, `maxFileSize`, `maxFileBytes`, `allowSoftSkip`, `failOnNew`, `failOnSoftSkip`, `failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `changed`, `ratchetTolerance`, `crossOsRatchet`, `findingsNdjsonPath`, `cacheDir`, and the output paths listed above.
+
+Other `dsaf audit` flags are accepted in camelCase through the index signature and are outside the stability promise below (for example `scopeNew`). Runtime checks (`url`) launch a browser and require Playwright to be installed by the caller.
 
 Additional `dsaf audit` command-line flags are accepted in camelCase (`jobs`, `cacheDir`, `failOnUnusedIgnores`, `findingBaselinePath`, `scopeNew`, `failOnNew`, `findingsNdjsonPath`) outside the typed stability contract. Passing `url` triggers Playwright browser checks and requires Playwright to be installed by the caller.
 

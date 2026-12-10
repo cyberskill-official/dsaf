@@ -30,7 +30,10 @@
       "type": "boolean"
     },
     "element": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "required": [
         "tag",
         "id",
@@ -85,16 +88,28 @@
           ],
           "properties": {
             "fontFamily": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "fontSizePx": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "lineHeightPx": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "fontWeight": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         },
@@ -108,16 +123,28 @@
           ],
           "properties": {
             "color": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "backgroundColor": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "wcagContrast": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "apcaLc": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             }
           }
         },

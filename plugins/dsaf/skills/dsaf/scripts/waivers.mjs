@@ -65,9 +65,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       allowPositionals: true,
       options: { expiring: { type: "boolean", default: false }, days: { type: "string" }, json: { type: "boolean", default: false }, help: { type: "boolean", short: "h", default: false } },
     });
-    if (values.help || positionals[0] !== "list" || positionals.length > 2) {
+    if (values.help) {
       console.log("Usage: dsaf waivers list [target] [--expiring] [--days <n>] [--json]\nExit codes: 0 listed, 2 usage error or malformed .dsaf/waivers.json");
-      process.exit(values.help ? 0 : 2);
+      process.exit(0);
+    }
+    if (positionals[0] !== "list" || positionals.length > 2) {
+      console.error("Error: Usage: dsaf waivers list [target] [--expiring] [--days <n>] [--json]");
+      process.exit(2);
     }
     const days = values.days === undefined ? 30 : Number(values.days);
     if (!Number.isInteger(days) || days < 0) throw new Error(`Invalid --days '${values.days}'. Expected a whole number of days.`);

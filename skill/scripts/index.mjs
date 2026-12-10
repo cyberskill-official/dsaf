@@ -1,10 +1,13 @@
 /**
- * DSAF public programmatic API (docs/api.md). Semver applies to exactly what this file exports, from 0.19.
+ * DSAF public programmatic API (docs/api.md). Semver applies to exactly what this file exports, from 2026.12.1.
  * Everything else under skill/scripts is internal. Importing this file runs nothing and prints nothing.
  */
-import { runAuditPipeline } from "./audit-pipeline.mjs";
-import { DEFAULT_GATE_PROFILE, loadWaivers } from "./ci-report.mjs";
-import { loadConfig } from "./config.mjs";
+import { existsSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
+import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { resolveJobs } from "./worker-pool.mjs";
 
 export { formatSarif, RULE_CATALOG } from "./ci-report.mjs";
 export { RULE_METADATA } from "./rule-metadata.mjs";
@@ -16,9 +19,142 @@ export { loadConfig };
  * Pass `config: null` / `waivers: null` to skip discovery. Throws on a bad target, config or option.
  */
 export function audit(target = ".", options = {}) {
-  const config = options.config === undefined ? loadConfig(target, { configPath: options.configPath }) : options.config;
-  const waivers = options.waivers === undefined ? loadWaivers(target) : options.waivers;
-  return runAuditPipeline({ ...options, target, config, waivers, profile: options.profile || config?.profile || DEFAULT_GATE_PROFILE });
+  if (typeof target !== "string" || !target.trim()) {
+    throw new Error("Audit target directory must be a non-empty string.");
+  }
+  const absTarget = resolve(target);
+  if (!existsSync(absTarget)) {
+    throw new Error(`Audit target not found: ${absTarget}`);
+  }
+  if (!statSync(absTarget).isDirectory()) {
+    throw new Error(`Audit target is not a directory: ${absTarget}`);
+  }
+  if (options !== undefined && options !== null && (typeof options !== "object" || Array.isArray(options))) {
+    throw new Error("Audit options must be an object or null.");
+  }
+  const opts = options ?? {};
+  if (opts.profile !== undefined && opts.profile !== null) assertGateProfile(String(opts.profile));
+  if (opts.failOn !== undefined && opts.failOn !== null) assertFailOn(String(opts.failOn));
+  if (opts.ruleSet !== undefined && opts.ruleSet !== null) {
+    if (typeof opts.ruleSet === "string" && !opts.ruleSet.trim()) {
+      throw new Error("Option 'ruleSet' cannot be an empty string. Omit it or pass a version such as 2026.12.");
+    }
+    parseRuleSet(opts.ruleSet);
+  }
+  if (opts.jobs !== undefined && opts.jobs !== null) resolveJobs(opts.jobs);
+  if (opts.sarifMaxResults !== undefined && opts.sarifMaxResults !== null) parseSarifMaxResults(opts.sarifMaxResults);
+
+  if (opts.config !== undefined && opts.config !== null) {
+    if (typeof opts.config !== "object" || Array.isArray(opts.config)) {
+      throw new Error("Audit option 'config' must be null or a loaded config object.");
+    }
+    if (opts.config.path !== undefined && (typeof opts.config.path !== "string" || !opts.config.path.trim())) {
+      throw new Error("Audit option 'config.path' must be a non-empty string when provided.");
+    }
+    if (opts.config.profile !== undefined && opts.config.profile !== null) {
+      assertGateProfile(String(opts.config.profile));
+    }
+    if (opts.config.ruleSet !== undefined && opts.config.ruleSet !== null) {
+      if (typeof opts.config.ruleSet === "string" && !opts.config.ruleSet.trim()) {
+        throw new Error("Audit option 'config.ruleSet' cannot be an empty string.");
+      }
+      parseRuleSet(opts.config.ruleSet);
+    }
+    if (opts.config.ignores !== undefined && (!Array.isArray(opts.config.ignores) || opts.config.ignores.some((x) => typeof x !== "string" || !x))) {
+      throw new Error("Audit option 'config.ignores' must be an array of non-empty strings when provided.");
+    }
+    if (opts.config.rules !== undefined) {
+      if (opts.config.rules === null || typeof opts.config.rules !== "object" || Array.isArray(opts.config.rules)) {
+        throw new Error("Audit option 'config.rules' must be a plain object when provided.");
+      }
+      for (const [rid, lvl] of Object.entries(opts.config.rules)) {
+        if (lvl !== "off" && lvl !== "warn" && lvl !== "error") {
+          throw new Error(`Audit option 'config.rules["${rid}"]' must be 'off', 'warn', or 'error'.`);
+        }
+      }
+    }
+    if (opts.config.locked !== undefined && (!Array.isArray(opts.config.locked) || opts.config.locked.some((x) => typeof x !== "string" || !x))) {
+      throw new Error("Audit option 'config.locked' must be an array of non-empty strings when provided.");
+    }
+    if (opts.config.failOnUnanalysed !== undefined && typeof opts.config.failOnUnanalysed !== "boolean") {
+      throw new Error("Audit option 'config.failOnUnanalysed' must be a boolean when provided.");
+    }
+    if (opts.config.allowFloorWaivers !== undefined && typeof opts.config.allowFloorWaivers !== "boolean") {
+      throw new Error("Audit option 'config.allowFloorWaivers' must be a boolean when provided.");
+    }
+    if (opts.config.maxFileSize !== undefined && (!Number.isInteger(opts.config.maxFileSize) || opts.config.maxFileSize < 0)) {
+      throw new Error("Audit option 'config.maxFileSize' must be a non-negative integer when provided.");
+    }
+  }
+  const cfgLookupDir =
+    typeof opts.scope === "string" && opts.scope.trim() && opts.scope.trim().toLowerCase() !== "new"
+      ? resolveScopedDir(absTarget, opts.scope).scopedDir
+      : absTarget;
+  let config;
+  if (opts.config === undefined) {
+    config = loadEffectiveConfig(cfgLookupDir, { configPath: opts.configPath, fallbackDir: absTarget });
+  } else {
+    const wsCfg = loadConfig(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadConfig(absTarget) : null);
+    if (wsCfg?.locked?.length) {
+      if (opts.config === null) {
+        throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
+      }
+      assertConfigRespectsLocks(opts.config, wsCfg);
+      config = {
+        ...opts.config,
+        locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
+        ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
+      };
+    } else {
+      config = opts.config;
+    }
+  }
+  if (config?.locked?.includes("profile") && opts.profile && opts.profile !== config.profile) {
+    throw new Error(`profile '${opts.profile}' conflicts with "profile": "${config.profile ?? "unset"}", locked by ${config.path || config.lockedBy || "config"}`);
+  }
+  if (config?.locked?.includes("ruleSet") && opts.ruleSet !== undefined && opts.ruleSet !== null) {
+    const reqRs = parseRuleSet(opts.ruleSet)?.join(".");
+    const cfgRs = config.ruleSet !== undefined && config.ruleSet !== null ? parseRuleSet(config.ruleSet)?.join(".") : null;
+    if (reqRs && reqRs !== cfgRs) {
+      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${config.path || config.lockedBy || "config"}`);
+    }
+  }
+  const reqMaxBytes = opts.maxFileBytes ?? opts.maxFileSize;
+  if (reqMaxBytes !== undefined && reqMaxBytes !== null) {
+    if (!Number.isInteger(reqMaxBytes) || reqMaxBytes < 0) {
+      throw new Error("Audit option 'maxFileSize' / 'maxFileBytes' must be a non-negative integer when provided.");
+    }
+  }
+  if (config?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== null && reqMaxBytes !== config.maxFileSize) {
+    throw new Error(`maxFileSize '${reqMaxBytes}' conflicts with "maxFileSize": ${config.maxFileSize ?? "unset"}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
+  if (opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && typeof opts.failOnUnanalysed !== "boolean") {
+    throw new Error("Audit option 'failOnUnanalysed' must be a boolean when provided.");
+  }
+  if (config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && opts.failOnUnanalysed !== Boolean(config.failOnUnanalysed)) {
+    throw new Error(`failOnUnanalysed '${opts.failOnUnanalysed}' conflicts with "failOnUnanalysed": ${Boolean(config.failOnUnanalysed)}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
+  if (opts.waivers !== undefined && opts.waivers !== null) {
+    if (
+      typeof opts.waivers !== "object" ||
+      Array.isArray(opts.waivers) ||
+      typeof opts.waivers.dir !== "string" ||
+      !opts.waivers.dir.trim() ||
+      !Array.isArray(opts.waivers.entries)
+    ) {
+      throw new Error("Audit option 'waivers' must be null or a loaded waivers object with a non-empty 'dir' string and 'entries' array.");
+    }
+  }
+  const waivers = opts.waivers === undefined ? loadWaivers(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget) : null) : opts.waivers;
+  return runAuditPipeline({
+    ...opts,
+    target: absTarget,
+    config,
+    waivers,
+    profile: opts.profile,
+    defaultProfile: DEFAULT_GATE_PROFILE,
+    ...(opts.ruleSet === undefined ? { ruleSet: config?.ruleSet } : {}),
+  });
 }
 
 /** Same engine and result as `audit`: on the CLI `dsaf check` is `dsaf audit --compact`, a rendering difference only. */

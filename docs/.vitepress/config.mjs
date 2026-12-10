@@ -50,17 +50,17 @@ export default defineConfig({
       {
         text: 'Guide',
         link: '/getting-started',
-        activeMatch: '^/(getting-started|concepts|design-system-auditing|browser-verification|ai-agents)',
+        activeMatch: '^/(?:getting-started|concepts|design-system-auditing|browser-verification|ai-agents)(?:\\.html)?$',
       },
       {
         text: 'Governance',
         link: '/configuration',
-        activeMatch: '^/(configuration|exit-codes|ci-recipes|network-and-privacy)',
+        activeMatch: '^/(?:configuration|exit-codes|ci-recipes|network-and-privacy)(?:\\.html)?$',
       },
       {
         text: 'Reference',
         link: '/cli-reference',
-        activeMatch: '^/(cli-reference|rules-reference|api|schemas|benchmarks)',
+        activeMatch: '^/(?:cli-reference|rules-reference|api|schemas|benchmarks)(?:\\.html)?$',
       },
       { text: 'Demos', items: demos },
       { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },

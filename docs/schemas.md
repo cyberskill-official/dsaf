@@ -9,17 +9,17 @@ Each schema's `$id` resolves to `https://cyberskill-official.github.io/dsaf/sche
 - **Additive evolution:** Within a schema major version (`/<N>`), properties are only added, never removed or renamed. Top-level and nested objects stay open (`additionalProperties: true`) so consumers ignore unknown future fields safely.
 - **Breaking bumps:** Removing, renaming, or changing the type of a field or removing an allowed enum value increments the version suffix (for example `dsaf-tokens/2` -> `dsaf-tokens/3`) in a new schema file while preserving prior schema files.
 - **Closed enumerations:** Enum fields (`tier`, `severity`, `status`, `coverageStatus`, `failOn`, `profile`, and error `code`) are closed; new enum members are treated as schema updates and documented in release notes.
-- **Timestamps and paths:** `generated` timestamps honor `SOURCE_DATE_EPOCH` when set. Inside a Git repository, finding paths normalize relative to the repository root; outside a repository, `check`, `audit`, `hook check`, `tokens`, and `waivers list` report `.`, while utility commands report the absolute target path.
+- **Timestamps and paths:** `generated` timestamps honor `SOURCE_DATE_EPOCH` when set. Finding `.file` paths in JSON outputs are relative to the audited target directory (`--sarif`, `--github`, `--junit`, and `--gitlab-codequality` normalize finding paths relative to the Git root when inside a repository). Stdout `--json` from `check`, `audit`, `hook check`, and `tokens` (plus `tokens --out <file>` and Model Context Protocol `dsaf_audit`, `dsaf_tokens`, `dsaf_hook_check`) normalizes `target` relative to the Git root inside a repository or `.` outside one (`waivers list` emits `file: ".dsaf/waivers.json"` with no `target` field, and `runtime` normalizes `files[].sourcePath` relative to the working directory); `dsaf audit --out <dir>` (`audit-summary.json`, `tokens.json`, and `recon.json`), secondary commands (`config`, `recon`, `personas`, `ds-manifest`, `adoption`, `doctor`, `design-md`, `fix`, `rules --for`, `setup`, `update`, `install-skill`, `mcp install`, `guardrails`), and auxiliary fields (`config.path`, `sources[]`, `regressionDiff.reportFile`, `findingBaselineDiff.baselineFile`, `runtime.annotatedScreenshots[].path`, `runtime.files[].annotatedScreenshot`, `codeConnect.directory`, and external `designMd.file`) emit resolved paths even inside a Git repository.
 
 ## Validation depth
 
 Output schemas validate the top three structural levels (required properties, types, and closed enums) across real command outputs tested by `npm run test:schemas`, leaving user-keyed maps (token names, rule identifiers, phase labels) open.
 
-Because output schemas use only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, and `minimum` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `$ref`, and `$defs`), any standard JSON Schema Draft 2020-12 validator can verify them:
+Because output schemas use `$schema`, `$id`, `title`, and `description` metadata plus only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `anyOf`, `$ref`, and `$defs` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `minItems`, and `maximum`), any standard JSON Schema Draft 2020-12 validator can verify them. Because Ajv v8 enables strict union-type checks by default while union fields use `"type": [...]`, pass `--strict=false` (or `--allow-union-types`) with `ajv-cli`:
 
 ```sh
 npx @cyberskill/dsaf audit . --json > dsaf.json
-npx ajv-cli validate --spec=draft2020 \
+npx ajv-cli validate --spec=draft2020 --strict=false \
   -s node_modules/@cyberskill/dsaf/schemas/dsaf-audit-1.schema.json \
   -d dsaf.json
 ```
@@ -72,6 +72,6 @@ When a `--json` invocation fails with exit code `2` or `3` prior to producing re
 - **`.dsaf/waivers.json` (`dsaf-waivers/1`) and `dsaf.config.json`** are user-authored policy inputs documented in [Configuration & Policy](configuration.md).
 - **`--findings-ndjson <file>`** emits newline-delimited finding objects without a wrapper `schema` property.
 - **`dsaf-baseline/1`** is a legacy baseline format accepted for backward compatibility; new baselines always write `dsaf-finding-baseline/2`.
-- **Model Context Protocol tool wrappers** return the same core payloads; `dsaf-design-md-export/1` and `dsaf-pw/1` appear inside Model Context Protocol responses only.
+- **Model Context Protocol tool results** return these JSON documents in `content[0].text` (`dsaf_audit`, `dsaf_tokens`, and `dsaf_hook_check` normalize `target` the same way as the command-line tool); `dsaf-design-md-export/1` appears inside Model Context Protocol responses only (`dsaf-pw/1` is a legacy runtime snapshot format accepted as input by `dsaf figma-diff`).
 - **Internal caches** (`dsaf-update-cache/1`, `dsaf-receipts-refresh/1`) are internal implementation details rather than public contracts.
 - **`dsaf config`** currently emits raw resolved JSON without a versioned schema identifier.

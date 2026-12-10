@@ -10,23 +10,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, loadConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { resolveJobs, startWorkers } from "./worker-pool.mjs";
-import { escCtl } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { elementVisitor } from "./rule-api.mjs";
 import "./rules/index.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
+  errorExitCode,
   loadWaivers,
+  matchStarWildcard,
   assertWritableOutputFile,
+  writeValidatedOutputFile,
+  findGitRoot,
+  runSafeGit,
   blankCssCustomPropDeclsPreservingLines,
   blankStyledTemplateCustomPropsPreservingLines,
   canStartJsTemplateLiteral,
@@ -81,10 +86,11 @@ import {
   failOnBlockingCount,
   parseSarifMaxResults,
   portableTargetPath,
+  scanStaticImportsLinear,
   EXIT_CODES_HELP,
 } from "./ci-report.mjs";
 
-export { maskCssQuotedStringsPreservingLines };
+export { maskCssQuotedStringsPreservingLines, scanStaticImportsLinear };
 
 // A7: finding columns (1-based, UTF-16 code units), derived in one place instead of in every emitter.
 // Emitters resolve `line` through offsetToLine() right before they push, so this wrapper remembers the last
@@ -672,8 +678,29 @@ function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null
 function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes = 512 * 1024) {
   const found = [];
   const seen = new Set();
-  const scanDistCssDir = (distDir) => {
-    if (!existsSync(distDir)) return;
+  const isTrustedDir = (dir) => {
+    try {
+      const lst = lstatSync(dir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+      if (process.platform === "win32") return true;
+      return !(lst.mode & 0o002) && (lst.uid === process.getuid() || lst.uid === 0);
+    } catch {
+      return false;
+    }
+  };
+  const isRealWithin = (parentDir, childPath) => {
+    try {
+      const pReal = (realpathSync.native || realpathSync)(parentDir);
+      const cReal = (realpathSync.native || realpathSync)(childPath);
+      const ci = process.platform === "darwin" || process.platform === "win32";
+      const rel = relative(ci ? pReal.toLowerCase() : pReal, ci ? cReal.toLowerCase() : cReal);
+      return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  };
+  const scanDistCssDir = (distDir, nmDir) => {
+    if (!isTrustedDir(distDir) || !isRealWithin(nmDir, distDir)) return;
     let files;
     try {
       files = readdirSync(distDir, { withFileTypes: true });
@@ -686,8 +713,8 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
       const full = join(distDir, f.name);
       if (seen.has(full)) continue;
       try {
-        const st = statSync(full);
-        if (st.isFile() && st.size <= maxBytes) {
+        const lst = lstatSync(full);
+        if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= maxBytes && isRealWithin(nmDir, full)) {
           seen.add(full);
           found.push(full);
         }
@@ -699,7 +726,7 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
   let cur = resolve(startDir || ".");
   for (let lvl = 0; lvl <= maxLevels && found.length < maxFiles; lvl++) {
     const nm = join(cur, "node_modules");
-    if (existsSync(nm)) {
+    if (isTrustedDir(cur) && isTrustedDir(nm)) {
       let entries = [];
       try {
         entries = readdirSync(nm, { withFileTypes: true });
@@ -708,9 +735,10 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
       }
       for (const entry of entries) {
         if (found.length >= maxFiles) break;
-        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         if (entry.name.startsWith("@")) {
           const scopeDir = join(nm, entry.name);
+          if (!isTrustedDir(scopeDir) || !isRealWithin(nm, scopeDir)) continue;
           let pkgs = [];
           try {
             pkgs = readdirSync(scopeDir, { withFileTypes: true });
@@ -719,14 +747,20 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
           }
           for (const pkg of pkgs) {
             if (found.length >= maxFiles) break;
+            if (!pkg.isDirectory() || pkg.isSymbolicLink()) continue;
             if (!/^(?:design|ui)/i.test(pkg.name)) continue;
-            scanDistCssDir(join(scopeDir, pkg.name, "dist"));
+            const pkgDir = join(scopeDir, pkg.name);
+            if (!isTrustedDir(pkgDir) || !isRealWithin(nm, pkgDir)) continue;
+            scanDistCssDir(join(pkgDir, "dist"), nm);
           }
         } else if (/design-system/i.test(entry.name)) {
-          scanDistCssDir(join(nm, entry.name, "dist"));
+          const pkgDir = join(nm, entry.name);
+          if (!isTrustedDir(pkgDir) || !isRealWithin(nm, pkgDir)) continue;
+          scanDistCssDir(join(pkgDir, "dist"), nm);
         }
       }
     }
+    if (existsSync(join(cur, ".git"))) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -1075,10 +1109,12 @@ const HAS_ZERO_CSS_LEN_OR_NONE_TOK_RE = new RegExp(`(?:^|\\s)(?:${ZERO_CSS_LEN_S
 const STATIC_ZERO_CSS_LEN_SIGNED_RE = new RegExp(`^[-+]?${ZERO_CSS_LEN_SRC}$`, "i");
 const STATIC_NUM_CSS_LEN_SIGNED_RE = new RegExp(`^[-+]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)${CSS_LEN_UNIT_SRC}?$`, "i");
 
-function evalConstCssLengthExpr(expr) {
+function evalConstCssLengthExpr(expr, depth = 0) {
+  if (depth > 256) return null;
   const s = String(expr || "").trim();
   if (!s) return null;
   let i = 0;
+  let localDepth = 0;
   const skipWs = () => {
     while (i < s.length && /\s/.test(s[i])) i++;
   };
@@ -1123,9 +1159,12 @@ function evalConstCssLengthExpr(expr) {
   const parseUnary = () => {
     skipWs();
     if (s[i] === "+" || s[i] === "-") {
+      if (depth + localDepth >= 256) return null;
+      localDepth++;
       const sign = s[i] === "-" ? -1 : 1;
       i++;
       const inner = parseUnary();
+      localDepth--;
       return inner ? { v: sign * inner.v, u: inner.u } : null;
     }
     return parsePrimary();
@@ -1133,8 +1172,11 @@ function evalConstCssLengthExpr(expr) {
   const parsePrimary = () => {
     skipWs();
     if (s[i] === "(") {
+      if (depth + localDepth >= 256) return null;
+      localDepth++;
       i++;
       const inner = parseExpr();
+      localDepth--;
       skipWs();
       if (!inner || s[i] !== ")") return null;
       i++;
@@ -1160,10 +1202,10 @@ function evalConstCssLengthExpr(expr) {
       const body = s.slice(openIdx + 1, k - 1);
       i = k;
       const fn = fnM[1].toLowerCase();
-      if (fn === "calc") return evalConstCssLengthExpr(body);
+      if (fn === "calc") return evalConstCssLengthExpr(body, depth + localDepth + 1);
       const rawArgs = splitCssMathTopLevelArgs(body);
       if (rawArgs.length === 0) return null;
-      const vals = rawArgs.map(evalConstCssLengthExpr);
+      const vals = rawArgs.map((arg) => evalConstCssLengthExpr(arg, depth + localDepth + 1));
       if (vals.some((v) => !v)) return null;
       const units = new Set(vals.filter((v) => v.v !== 0).map((v) => v.u).filter(Boolean));
       if (units.size > 1) return null;
@@ -2516,6 +2558,7 @@ const REFLEX_EVALUATED_RULES_BASE = [
   "dsaf/no-useless-hover",
   "dsaf/no-component-color-override",
   "dsaf/shadow-part-drift",
+  "dsaf/a11y-landmark-main",
 ];
 const REFLEX_EVALUATED_RULES_MOTION = [...REFLEX_EVALUATED_RULES_BASE, "dsaf/motion-raw-timing"];
 const ALL_EVALUATED_RULES_BASE = [...FLOOR_EVALUATED_RULES, ...REFLEX_EVALUATED_RULES_BASE];
@@ -3188,8 +3231,9 @@ function expandTopLevelIsWhereBranches(sel, maxBranches) {
     ? memoSelectorCall(expandTopLevelIsWhereBranchesUncached, sel)
     : expandTopLevelIsWhereBranchesUncached(sel, maxBranches);
 }
-function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
+function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24, depth = 0) {
   const s = String(sel || "");
+  if (depth >= 24) return [s];
   if (!/:(?:is|where)\(/i.test(s)) return [s];
   let q = null;
   let brack = 0;
@@ -3244,7 +3288,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
             if (candidates.every((c) => c !== null)) {
               const expanded = [];
               for (const candidate of candidates) {
-                const sub = expandTopLevelIsWhereBranches(candidate, maxBranches - expanded.length);
+                const sub = expandTopLevelIsWhereBranchesUncached(candidate, maxBranches - expanded.length, depth + 1);
                 for (const item of sub) {
                   expanded.push(item);
                   if (expanded.length > maxBranches) return [s];
@@ -3256,6 +3300,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
           i = closeIdx + 1;
           continue;
         }
+        return [s];
       } else {
         const mFn = /^:[a-z-]+\(/i.exec(s.slice(i));
         if (mFn) {
@@ -3287,6 +3332,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
             i = k;
             continue;
           }
+          return [s];
         }
       }
     }
@@ -8281,11 +8327,11 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
       throw new Error(`External DS CSS list contains an empty path: ${rawP}`);
     }
     for (const p of parts) {
-      const candidates = [resolve(p)];
+      const candidates = [];
       for (const baseD of Array.isArray(extraBaseDirs) ? extraBaseDirs : []) {
         if (typeof baseD === "string" && baseD.trim()) candidates.push(resolve(baseD, p));
       }
-      candidates.push(resolve(startDir || ".", p));
+      candidates.push(resolve(startDir || ".", p), resolve(p));
       const chosen =
         candidates.find((c) => {
           try {
@@ -8294,8 +8340,20 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
             return false;
           }
         }) || candidates[0];
+      let chosenLst;
+      try {
+        chosenLst = lstatSync(chosen);
+      } catch {
+        throw new Error(`External DS CSS file not found: ${p}`);
+      }
       if (!existsSync(chosen) || !statSync(chosen).isFile()) {
         throw new Error(`External DS CSS file not found: ${p}`);
+      }
+      if (chosenLst.isSymbolicLink()) {
+        const chosenSt = statSync(chosen);
+        if (chosenSt.size > 5_000_000) throw new Error(`External DS CSS file exceeds 5 MB limit: ${chosen}`);
+      } else if (chosenLst.size > 5_000_000) {
+        throw new Error(`External DS CSS file exceeds 5 MB limit: ${chosen}`);
       }
       if (!seen.has(chosen)) {
         seen.add(chosen);
@@ -8315,6 +8373,8 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
   for (const p of paths) {
     let raw = "";
     try {
+      const st = statSync(p);
+      if (st.size > 5_000_000) continue;
       raw = readFileSync(p, "utf8");
     } catch {
       continue;
@@ -8805,30 +8865,37 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     if (bSegs.length === 0 || nSegs.length < bSegs.length) return false;
     if (!branchSubjectsCoversTarget(bSegs[bSegs.length - 1], nSegs[nSegs.length - 1])) return false;
     if (bSegs.length === 1) return true;
-    const matchAt = (bi, ni) => {
+    const stack = [[bSegs.length - 1, nSegs.length - 1]];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const [bi, ni] = stack.pop();
       if (bi === 0) return true;
+      const stateKey = `${bi}:${ni}`;
+      if (seen.has(stateKey)) continue;
+      seen.add(stateKey);
       const bc = bCombs[bi - 1];
       const bTarget = bSegs[bi - 1];
       if (bc === ">" || bc === "+") {
-        if (ni - 1 < 0 || nCombs[ni - 1] !== bc) return false;
-        return branchSubjectsCoversTarget(bTarget, nSegs[ni - 1]) && matchAt(bi - 1, ni - 1);
+        if (ni - 1 >= 0 && nCombs[ni - 1] === bc && branchSubjectsCoversTarget(bTarget, nSegs[ni - 1])) {
+          stack.push([bi - 1, ni - 1]);
+        }
+        continue;
       }
       if (bc === "~") {
         for (let k = ni - 1; k >= 0; k--) {
           if (nCombs[k] !== "+" && nCombs[k] !== "~") break;
-          if (branchSubjectsCoversTarget(bTarget, nSegs[k]) && matchAt(bi - 1, k)) return true;
+          if (branchSubjectsCoversTarget(bTarget, nSegs[k])) stack.push([bi - 1, k]);
         }
-        return false;
+        continue;
       }
       for (let k = ni - 1; k >= 0; k--) {
         const nc = nCombs[k];
-        if (nc === " " || nc === ">") {
-          if (branchSubjectsCoversTarget(bTarget, nSegs[k]) && matchAt(bi - 1, k)) return true;
+        if ((nc === " " || nc === ">") && branchSubjectsCoversTarget(bTarget, nSegs[k])) {
+          stack.push([bi - 1, k]);
         }
       }
-      return false;
-    };
-    return matchAt(bSegs.length - 1, nSegs.length - 1);
+    }
+    return false;
   };
   const extractNonFocusNotClauses = (sel) => {
     const clauses = new Set();
@@ -10249,7 +10316,7 @@ const NON_UI_INTERACTIVE_TAGS = new Set(["div", "span", "p", "section", "article
 const DISABLED_CSS_SELECTOR_RE =
   /(?<!\\):disabled(?![a-zA-Z0-9_-])|\[\s*(?:aria-disabled(?:\s*=\s*(?:["']?true["']?))?|disabled(?:\s*=\s*(?:["']?(?:true|disabled|)?["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-])/i;
 const CONTROL_CSS_SELECTOR_RE =
-  /(?:^|[\s>+~,.#[:])(?:button|input|select|textarea|summary)(?=$|[\s>+~,.#:[\]])|\.(?:[a-z0-9_-]*[-_])?(?:btn|button|cta|control|toggle|switch|checkbox|radio|input|select|textarea|tab|trigger)(?:[-_][a-z0-9_-]+)*(?=$|[\s>+~,.#:[\]])|\[\s*role\s*=\s*["']?(?:button|switch|checkbox|radio|menuitem|tab)["']?\s*\]/i;
+  /(?:^|[\s>+~,.#[:])(?:button|input|select|textarea|summary)(?=$|[\s>+~,.#:[\]])|\.(?:[a-z0-9_-]*[-_])?(?:btn|button|cta|control|toggle|switch|checkbox|radio|input|select|textarea|tab|trigger)(?:[-_][a-z0-9_-]+)?(?=$|[\s>+~,.#:[\]])|\[\s*role\s*=\s*["']?(?:button|switch|checkbox|radio|menuitem|tab)["']?\s*\]/i;
 const HOVER_DISABLED_GUARD_RE =
   /(?<!\\)(?::not\([^)]*(?::disabled\b|\[\s*(?:disabled|aria-disabled(?:\s*=\s*(?:["']?true["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-]))[^)]*\)|:enabled(?![a-zA-Z0-9_-]))/i;
 const TW_SPECTRAL_COLOR_RE =
@@ -10408,13 +10475,13 @@ function hasExternalSemanticCssFromPaths(startDir, dsCssPaths = [], extraBaseDir
   for (const rawP of explicitList) {
     if (typeof rawP !== "string" || !rawP.trim()) continue;
     for (const part of rawP.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const tries = [resolve(part)];
+      const tries = [];
       for (const bd of Array.isArray(extraBaseDirs) ? extraBaseDirs : []) {
         if (typeof bd === "string" && bd.trim()) tries.push(resolve(bd, part));
       }
-      tries.push(resolve(startDir || ".", part));
+      tries.push(resolve(startDir || ".", part), resolve(part));
       const hit = tries.find((c) => {
-        try { return existsSync(c) && statSync(c).isFile(); } catch { return false; }
+        try { return existsSync(c) && statSync(c).isFile() && statSync(c).size <= 5_000_000; } catch { return false; }
       });
       if (hit) candidates.push(hit);
     }
@@ -10425,6 +10492,7 @@ function hasExternalSemanticCssFromPaths(startDir, dsCssPaths = [], extraBaseDir
   let res = false;
   for (const p of candidates) {
     try {
+      if (statSync(p).size > 5_000_000) continue;
       const txt = readFileSync(p, "utf8");
       const clean = stripCommentsPreservingLines(txt, { filePath: p, allowJsx: false });
       if (/@theme\b|--[a-zA-Z0-9_-]+\s*:/i.test(clean)) {
@@ -10453,21 +10521,43 @@ export function discoverRepoHookContext(startDir, options = {}) {
   const safeRealDir = (d) => {
     try { return (realpathSync.native || realpathSync)(d); } catch { return resolve(d); }
   };
+  const isWithinReal = (parentReal, candidate) => {
+    try {
+      const cReal = (realpathSync.native || realpathSync)(candidate);
+      const ci = process.platform === "darwin" || process.platform === "win32";
+      const rel = relative(ci ? parentReal.toLowerCase() : parentReal, ci ? cReal.toLowerCase() : cReal);
+      return !rel || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+    } catch {
+      return false;
+    }
+  };
+
+  let insideGitRepo = false;
+  for (let probe = baseDir, l = 0; l < 14; l++, probe = dirname(probe)) {
+    if (existsSync(join(probe, ".git"))) {
+      insideGitRepo = true;
+      break;
+    }
+    if (dirname(probe) === probe) break;
+  }
 
   for (let lvl = 0; lvl < 14; lvl++) {
     const realCur = safeRealDir(cur);
     if (seenDirs.has(realCur)) break;
     seenDirs.add(realCur);
 
-    const rulesPath = join(cur, ".dsaf", "rules.json");
+    const dsafDir = join(cur, ".dsaf");
+    const rulesPath = join(dsafDir, "rules.json");
     if (existsSync(rulesPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          if (parsed.rtl === true) rtlFromRepo = true;
-          if (Array.isArray(parsed.componentSources)) {
-            for (const s of parsed.componentSources) {
-              if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+        if (!lstatSync(dsafDir).isSymbolicLink() && !lstatSync(rulesPath).isSymbolicLink() && isWithinReal(realCur, rulesPath)) {
+          const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            if (parsed.rtl === true) rtlFromRepo = true;
+            if (Array.isArray(parsed.componentSources)) {
+              for (const s of parsed.componentSources) {
+                if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+              }
             }
           }
         }
@@ -10475,10 +10565,11 @@ export function discoverRepoHookContext(startDir, options = {}) {
     }
 
     for (const i18nCandidate of ["i18n", "locales", "src/i18n", "src/locales", "i18n.config.ts", "i18n.config.js", "i18n.config.mjs", "next-i18next.config.js", "next-i18next.config.mjs"]) {
-      if (existsSync(join(cur, i18nCandidate))) rtlFromRepo = true;
+      const i18nPath = join(cur, i18nCandidate);
+      if (existsSync(i18nPath) && isWithinReal(realCur, i18nPath)) rtlFromRepo = true;
     }
     const pkgPath = join(cur, "package.json");
-    if (existsSync(pkgPath)) {
+    if (existsSync(pkgPath) && isWithinReal(realCur, pkgPath)) {
       try {
         const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
         const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
@@ -10491,7 +10582,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
     if (!hasSemanticTokensFromRepo) {
       for (const tokJson of ["tokens.tokens.json", "tokens.json", "design-tokens.json"]) {
         const tp = join(cur, tokJson);
-        if (existsSync(tp)) {
+        if (existsSync(tp) && isWithinReal(realCur, tp)) {
           try {
             const st = statSync(tp);
             if (st.isFile() && st.size <= 512 * 1024) {
@@ -10510,11 +10601,12 @@ export function discoverRepoHookContext(startDir, options = {}) {
       if (!hasSemanticTokensFromRepo && existsSync(join(cur, "tokens"))) {
         try {
           const tokDir = join(cur, "tokens");
-          if (statSync(tokDir).isDirectory()) {
+          if (!lstatSync(tokDir).isSymbolicLink() && statSync(tokDir).isDirectory() && isWithinReal(realCur, tokDir)) {
             for (const f of readdirSync(tokDir)) {
               if (!f.endsWith(".json")) continue;
               const fp = join(tokDir, f);
-              if (statSync(fp).isFile()) {
+              const fst = lstatSync(fp);
+              if (!fst.isSymbolicLink() && fst.isFile() && fst.size <= 512 * 1024 && isWithinReal(realCur, fp)) {
                 const fText = readFileSync(fp, "utf8");
                 if (/"\$value"\s*:/.test(fText)) hasSemanticTokensFromRepo = true;
                 if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(fText)) hasMotionTokensFromRepo = true;
@@ -10540,7 +10632,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
           "styles/theme.css",
         ]) {
           const cp = join(cur, cssRel);
-          if (existsSync(cp)) {
+          if (existsSync(cp) && isWithinReal(realCur, cp)) {
             try {
               const st = statSync(cp);
               if (st.isFile() && st.size <= 512 * 1024) {
@@ -10554,13 +10646,14 @@ export function discoverRepoHookContext(startDir, options = {}) {
       }
     }
 
-    if (existsSync(join(cur, ".git"))) break;
+    if (!insideGitRepo || existsSync(join(cur, ".git"))) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
 
   if (!hasSemanticTokensFromRepo && existsSync(baseDir)) {
+    const baseReal = safeRealDir(baseDir);
     for (const cssRel of [
       "tokens.css",
       "design-tokens.css",
@@ -10576,6 +10669,8 @@ export function discoverRepoHookContext(startDir, options = {}) {
       const cp = join(baseDir, cssRel);
       if (existsSync(cp)) {
         try {
+          const lst = lstatSync(cp);
+          if (lst.isSymbolicLink() || !isWithinReal(baseReal, cp)) continue;
           const st = statSync(cp);
           if (st.isFile() && st.size <= 512 * 1024) {
             const cTxt = readFileSync(cp, "utf8");
@@ -10705,10 +10800,40 @@ function maskJsQuotedLiteralsPreservingLines(src) {
 function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJsxForFile, filePath, findings) {
   const findBal = (srcStr, openIdx, oCh, cCh) =>
     findBalancedDelimEndSimple(srcStr, openIdx, oCh, cCh, allowJsxForFile, false, false);
-  const isBlockedCodePos = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+  let blockedIntervals = null;
+  const getBlockedIntervals = () => {
+    if (!blockedIntervals) {
+      const raw = [...markupCtx.proseSpans, ...markupCtx.jsStringSpans];
+      for (const t of markupCtx.openTags) {
+        if (t.attrValueSpans) for (const sp of t.attrValueSpans) raw.push(sp);
+      }
+      raw.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged = [];
+      for (const sp of raw) {
+        if (sp[0] >= sp[1]) continue;
+        if (merged.length > 0 && sp[0] <= merged[merged.length - 1][1]) {
+          if (sp[1] > merged[merged.length - 1][1]) merged[merged.length - 1][1] = sp[1];
+        } else {
+          merged.push([sp[0], sp[1]]);
+        }
+      }
+      blockedIntervals = merged;
+    }
+    return blockedIntervals;
+  };
+  const isBlockedCodePos = (idx) => {
+    const spans = getBlockedIntervals();
+    let lo = 0;
+    let hi = spans.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [a, b] = spans[mid];
+      if (idx < a) hi = mid - 1;
+      else if (idx >= b) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
 
   const extractFnBodyFromOpenParen = (src, openParenIdx) => {
     const closeParen = findBal(src, openParenIdx, "(", ")");
@@ -10746,35 +10871,30 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       if (endB === -1) return null;
       return src.slice(p + 1, endB);
     }
-    const rest = src.slice(p);
-    const semi = rest.search(/[;\n]/);
-    return semi === -1 ? rest : rest.slice(0, semi);
+    let semi = p;
+    while (semi < src.length && src[semi] !== ";" && src[semi] !== "\n") semi++;
+    return src.slice(p, semi);
   };
 
-  const resolveNamedHandlerBody = (identName) => {
-    const cleanId = String(identName || "").replace(/^this\./, "").trim();
-    if (!/^[A-Za-z_$][\w$]*$/.test(cleanId)) return null;
-    const esc = cleanId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const fnRe = new RegExp(
-      `(?:^|[;\\n{}])\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${esc}\\s*(?:<[^>]*>)?\\s*\\(`,
-      "g"
-    );
-    for (const fm of nonStyleClean.matchAll(fnRe)) {
-      if (isBlockedCodePos(fm.index)) continue;
+  let namedHandlerIndex = null;
+  const buildNamedHandlerIndex = () => {
+    const map = new Map();
+    const fnDeclRe = /(?:^|[;\n{}])\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/g;
+    for (const fm of nonStyleClean.matchAll(fnDeclRe)) {
+      const name = fm[1];
+      if (map.has(name) || isBlockedCodePos(fm.index)) continue;
       const openP = nonStyleClean.indexOf("(", fm.index);
       const body = extractFnBodyFromOpenParen(nonStyleClean, openP);
-      if (body !== null) return body;
+      if (body !== null) map.set(name, body);
     }
-    const varRe = new RegExp(
-      `(?:^|[;\\n{}])\\s*(?:export\\s+)?(?:const|let|var)\\s+${esc}\\s*(?::[^=\\n]+)?=\\s*(?:async\\s+)?`,
-      "g"
-    );
-    for (const vm of nonStyleClean.matchAll(varRe)) {
-      if (isBlockedCodePos(vm.index)) continue;
+    const varDeclRe = /(?:^|[;\n{}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(?:async\s+)?/g;
+    for (const vm of nonStyleClean.matchAll(varDeclRe)) {
+      const name = vm[1];
+      if (map.has(name) || isBlockedCodePos(vm.index)) continue;
       let p = vm.index + vm[0].length;
       if (nonStyleClean[p] === "(") {
         const body = extractFnBodyFromOpenParen(nonStyleClean, p);
-        if (body !== null) return body;
+        if (body !== null) map.set(name, body);
       } else {
         const idArrow = /^[A-Za-z_$][\w$]*\s*=>/.exec(nonStyleClean.slice(p, p + 128));
         if (idArrow) {
@@ -10782,22 +10902,41 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
           while (p < nonStyleClean.length && /\s/.test(nonStyleClean[p])) p++;
           if (nonStyleClean[p] === "{") {
             const endB = findBal(nonStyleClean, p, "{", "}");
-            if (endB !== -1) return nonStyleClean.slice(p + 1, endB);
+            if (endB !== -1) map.set(name, nonStyleClean.slice(p + 1, endB));
           } else {
-            const rest = nonStyleClean.slice(p);
-            const semi = rest.search(/[;\n]/);
-            return semi === -1 ? rest : rest.slice(0, semi);
+            let semi = p;
+            while (semi < nonStyleClean.length && nonStyleClean[semi] !== ";" && nonStyleClean[semi] !== "\n") semi++;
+            map.set(name, nonStyleClean.slice(p, semi));
           }
         }
       }
     }
-    return null;
+    return map;
+  };
+  const resolveNamedHandlerBody = (identName) => {
+    const cleanId = String(identName || "").replace(/^this\./, "").trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(cleanId)) return null;
+    if (!namedHandlerIndex) namedHandlerIndex = buildNamedHandlerIndex();
+    return namedHandlerIndex.get(cleanId) ?? null;
+  };
+  const bodyVerdictCache = new Map();
+  const isBodyUnguarded = (bodyToCheck, cacheKey = null) => {
+    if (!bodyToCheck) return false;
+    if (cacheKey && bodyVerdictCache.has(cacheKey)) return bodyVerdictCache.get(cacheKey);
+    let result = false;
+    if (IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) {
+      const guardScanSurface = maskJsQuotedLiteralsPreservingLines(bodyToCheck);
+      result = !IME_GUARD_RE.test(guardScanSurface);
+    }
+    if (cacheKey) bodyVerdictCache.set(cacheKey, result);
+    return result;
   };
 
   const inspectHandlerExpr = (rawExpr, reportOffset) => {
     const expr = String(rawExpr || "").trim();
     if (!expr) return;
     let bodyToCheck = null;
+    let verdictKey = null;
     if (/^(?:async\s+)?(?:\(|[A-Za-z_$][\w$]*\s*=>|function\b)/.test(expr)) {
       if (/^(?:async\s+)?(?:function\b|\()/.test(expr)) {
         const openP = expr.indexOf("(");
@@ -10810,18 +10949,22 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       if (bodyToCheck !== null && !IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) {
         const fwdM = /^(?:\{\s*(?:return\s+)?)?(?:this\.)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*;?\s*\}?$/.exec(bodyToCheck.trim());
         if (fwdM) {
-          const resolved = resolveNamedHandlerBody(fwdM[1]);
-          if (resolved !== null) bodyToCheck = resolved;
+          const fwdId = fwdM[1].trim();
+          const resolved = resolveNamedHandlerBody(fwdId);
+          if (resolved !== null) {
+            bodyToCheck = resolved;
+            verdictKey = `id:${fwdId}`;
+          }
         }
       }
     } else if (/^(?:this\.)?[A-Za-z_$][\w$]*$/.test(expr)) {
-      bodyToCheck = resolveNamedHandlerBody(expr);
+      const cleanId = expr.replace(/^this\./, "").trim();
+      bodyToCheck = resolveNamedHandlerBody(cleanId);
+      if (bodyToCheck !== null) verdictKey = `id:${cleanId}`;
     } else {
       bodyToCheck = expr;
     }
-    if (!bodyToCheck || !IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) return;
-    const guardScanSurface = maskJsQuotedLiteralsPreservingLines(bodyToCheck);
-    if (IME_GUARD_RE.test(guardScanSurface)) return;
+    if (!isBodyUnguarded(bodyToCheck, verdictKey)) return;
     const ln = offsetToLine(cleanComments, reportOffset);
     if (seenLines.has(ln)) return;
     seenLines.add(ln);
@@ -11051,7 +11194,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     }
   };
 
-  for (const fm of nonStyleClean.matchAll(/(?:^|[;\n}])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*|)\s*(?:<[^>{]*>)?\s*\(/g)) {
+  for (const fm of nonStyleClean.matchAll(/(?:^|[;\r\n}])[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*|)\s*(?:<[^>{]*>)?\s*\(/g)) {
     if (isBlockedCodePos(fm.index)) continue;
     const fnName = fm[1];
     if (!fnName && !/\bexport\s+default\s+function\b/.test(fm[0])) continue;
@@ -11083,7 +11226,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     }
   }
 
-  for (const am of nonStyleClean.matchAll(/(?:^|[;\n}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*(?:(?:React\.)?(?:forwardRef|memo)\s*)?/g)) {
+  for (const am of nonStyleClean.matchAll(/(?:^|[;\r\n}])[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*(?:(?:React\.)?(?:forwardRef|memo)\s*)?/g)) {
     if (isBlockedCodePos(am.index)) continue;
     let openP = am.index + am[0].length;
     if (/\b(?:forwardRef|memo)\b/.test(am[0])) {
@@ -11178,8 +11321,7 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
         const base = p.slice(0, -2);
         if (src === base || src.startsWith(`${base}/`)) return true;
       } else if (p.includes("*")) {
-        const re = new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-        if (re.test(src)) return true;
+        if (matchStarWildcard(p, src)) return true;
       } else if (src === p || src.startsWith(p.endsWith("/") ? p : `${p}/`)) {
         return true;
       }
@@ -11192,10 +11334,11 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
   const isBlockedPos = (idx) =>
     markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
     markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
-  for (const im of cleanComments.matchAll(/(?:^|[;\n])\s*import\s+(?!type\b)([\s\S]*?)\s+from\s+["']([^"'\n]+)["']/g)) {
-    if (isBlockedPos(im.index)) continue;
-    const spec = im[1].trim();
-    const src = im[2].trim();
+  for (const hit of scanStaticImportsLinear(cleanComments, { allowSideEffect: false })) {
+    if (isBlockedPos(hit.index)) continue;
+    const spec = hit.clause.trim();
+    if (!spec) continue;
+    const src = hit.source.trim();
     if (!matchImportSource(src)) continue;
     const nsM = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(spec);
     if (nsM) importedNs.add(nsM[1]);
@@ -12873,6 +13016,9 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
     }
   };
   let repoRoot = null;
+  let repoReal = null;
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const nativeReal = (p) => (realpathSync.native || realpathSync)(p);
   const insideRepo = (abs) => {
     if (repoRoot === null) {
       repoRoot = fileDir;
@@ -12883,9 +13029,21 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
         }
         if (dirname(cur) === cur) break;
       }
+      try {
+        repoReal = nativeReal(repoRoot);
+      } catch {
+        repoReal = repoRoot;
+      }
     }
     const rel = relative(repoRoot, abs);
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+    try {
+      const candReal = nativeReal(abs);
+      const realRel = relative(ciFs ? repoReal.toLowerCase() : repoReal, ciFs ? candReal.toLowerCase() : candReal);
+      return Boolean(realRel && realRel !== ".." && !realRel.startsWith(`..${sep}`) && !isAbsolute(realRel));
+    } catch {
+      return false;
+    }
   };
   const resolveModulePath = (fromDir, spec) => {
     if (!/^\.\.?\//.test(spec)) return null;
@@ -12894,8 +13052,10 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
     for (const stem of stems) {
       for (const suffix of ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs"]) {
         const cand = stem + suffix;
-        if (!/\.(?:m?[jt]s|[jt]sx)$/i.test(cand) || !insideRepo(cand)) continue;
-        if (existsSync(cand) && lstatSync(cand).isFile()) return cand;
+        if (!/\.(?:m?[jt]s|[jt]sx)$/i.test(cand) || !existsSync(cand)) continue;
+        try {
+          if (lstatSync(cand).isFile() && insideRepo(cand)) return cand;
+        } catch {}
       }
     }
     return null;
@@ -13198,23 +13358,28 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       const b = Math.min(chars.length, eAbs - base);
       for (let i = a; i < b; i++) chars[i] = " ";
     };
-    const walkDesc = (node) => {
-      for (const ch of node.children) {
+    const walkStack = [nd];
+    while (walkStack.length > 0) {
+      const node = walkStack.pop();
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        const ch = node.children[i];
         maskLocal(ch.start, ch.end);
         if (!ch.isVoid && ch.closeEnd > ch.closeStart) maskLocal(ch.closeStart, ch.closeEnd);
         if (ch.isNative && isAttrAriaTrue(ch.byBase.get("aria-hidden"))) {
           maskLocal(ch.start, ch.closeEnd);
           continue;
         }
-        walkDesc(ch);
+        walkStack.push(ch);
       }
-    };
-    walkDesc(nd);
+    }
     return checkStrippedTextOrExpr(chars.join(""));
   };
 
   const hasAccessibleChildName = (nd) => {
-    for (const ch of nd.children) {
+    const stack = [];
+    for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
+    while (stack.length > 0) {
+      const ch = stack.pop();
       if (isAttrAriaTrue(ch.byBase.get("aria-hidden"))) continue;
       if (ch.hasSpread) return true;
       if (ch.isNative && ch.tag === "img") {
@@ -13232,14 +13397,18 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         const hasTitleChild = ch.children.some((g) => g.isNative && g.tag === "title" && hasNonEmptyTextOrExpr(g));
         if (hasTitleChild) return true;
       }
-      if (hasAccessibleChildName(ch)) return true;
+      for (let i = ch.children.length - 1; i >= 0; i--) stack.push(ch.children[i]);
     }
     return false;
   };
 
   const hasDescendant = (nd, pred) => {
-    for (const ch of nd.children) {
-      if (pred(ch) || hasDescendant(ch, pred)) return true;
+    const stack = [];
+    for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
+    while (stack.length > 0) {
+      const ch = stack.pop();
+      if (pred(ch)) return true;
+      for (let i = ch.children.length - 1; i >= 0; i--) stack.push(ch.children[i]);
     }
     return false;
   };
@@ -13769,8 +13938,11 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       let tdCount = 0;
       let thCount = 0;
       let hasDynamicTablePart = false;
-      const walkTable = (cur) => {
-        for (const ch of cur.children) {
+      const walkTableStack = [nd];
+      while (walkTableStack.length > 0) {
+        const cur = walkTableStack.pop();
+        for (let i = cur.children.length - 1; i >= 0; i--) {
+          const ch = cur.children[i];
           if (ch.isCustomComponent) {
             hasDynamicTablePart = true;
             continue;
@@ -13787,10 +13959,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
               hasDynamicTablePart = true;
             }
           }
-          walkTable(ch);
+          walkTableStack.push(ch);
         }
-      };
-      walkTable(nd);
+      }
       if (tdCount >= 2 && thCount === 0 && !hasDynamicTablePart) {
         pushA11y(
           nd,
@@ -17895,7 +18066,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       };
       const findDeclaredVarNameBefore = (outerStart) => {
         const prefix = nonStyleClean.slice(Math.max(0, outerStart - 160), outerStart);
-        const vm = /(?:^|[;\n}])\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*$/.exec(prefix);
+        const vm = /(?:^|[;\r\n}])[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*$/.exec(prefix);
         return vm ? vm[1] : null;
       };
       const isDeclInScopeBefore = (endPos, beforePos) => {
@@ -19346,6 +19517,9 @@ export function scanUiContent(raw, filePath, options = {}) {
   const applied = applyIgnores(findings, raw, filePath, {
     reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
     evaluatedRules,
+    profile: options.profile,
+    ruleSet: options.ruleSet,
+    config: options.config,
   });
   fillFindingColumns(raw, [applied.active, applied.waived, applied.unusedIgnores]);
   return { file: filePath, ...applied, ...unknownExtra };
@@ -19397,7 +19571,7 @@ export function collectUiFiles(targetPath, options = {}) {
   const noteSkipped = (p, reason) => Array.isArray(options.skipped) && options.skipped.push({ path: p, reason });
   const noteFailed = (p, reason) => Array.isArray(options.failed) && options.failed.push({ path: p, reason });
   if (st.isFile()) {
-    const relFile = targetPath.replace(/\\/g, "/");
+    const relFile = basename(abs);
     if (!UI_EXTS.has(extname(abs).toLowerCase()) && Array.isArray(options.skipped)) {
       noteSkipped(relFile, "unsupported-extension");
       return [];
@@ -19614,8 +19788,74 @@ export function runHookStdin(rawStdin, options = {}) {
       baseDirs
     );
   }
+  const hasExplicitConfigPath = options.config === undefined && options.configPath !== undefined && options.configPath !== null;
+  if (typeof options.ruleSet === "string" && !options.ruleSet.trim()) {
+    throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+  }
+  const reqStdinRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  const nearestExistingDir = (startD) => {
+    let cur = startD;
+    for (let i = 0; i < 16; i++) {
+      if (cur && existsSync(cur)) {
+        try {
+          if (statSync(cur).isDirectory()) return cur;
+        } catch {}
+      }
+      const par = dirname(cur);
+      if (!par || par === cur) break;
+      cur = par;
+    }
+    return payloadCwd && existsSync(payloadCwd) ? payloadCwd : ".";
+  };
+  const cfgLookupDir = filePath ? nearestExistingDir(dirname(filePath)) : (payloadCwd || process.cwd());
+  let cfg = options.config !== undefined ? options.config : null;
+  let waivers = options.waivers !== undefined ? options.waivers : null;
+  if (options.config === undefined) {
+    cfg = hasExplicitConfigPath
+      ? loadEffectiveConfig(cfgLookupDir, {
+          configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
+          fallbackDir: payloadCwd || null,
+        })
+      : (filePath || payloadCwd)
+      ? (loadConfig(cfgLookupDir) || (payloadCwd ? loadConfig(payloadCwd) : null))
+      : null;
+  }
+  if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
+    throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
+  }
+  if (cfg?.locked?.includes("ruleSet") && reqStdinRuleSet) {
+    const reqRs = reqStdinRuleSet.join(".");
+    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+  }
+  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
+    throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+  }
   if (!payload || !filePath) return {};
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
+  if (options.waivers === undefined) {
+    waivers = loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+  }
+  if (cfg && cfg.ignores && cfg.ignores.length > 0) {
+    const cfgDir = cfg.path ? dirname(cfg.path) : (payloadCwd || cfgLookupDir);
+    const relFromCfg = relative(cfgDir, filePath).replace(/\\/g, "/");
+    if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && ignoreMatcher(cfg)(relFromCfg)) {
+      return {};
+    }
+  }
+  const envNum = (name, dflt) => {
+    const raw = String(process.env[name] ?? "").trim();
+    const num = Number(raw);
+    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
+  };
+  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
+  const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
+  const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
+  const stdinHasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  const stdinHasTierTransform = stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet);
+  const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
@@ -19632,16 +19872,36 @@ export function runHookStdin(rawStdin, options = {}) {
   };
 
   let res;
+  let proposedContent = null;
   if (isPreEdit) {
     let diskText = null;
-    if (existsSync(filePath)) {
-      let isRegular = false;
-      try {
-        isRegular = statSync(filePath).isFile();
-      } catch {
-        return {};
+    let preLst = null;
+    try {
+      preLst = lstatSync(filePath);
+    } catch {
+      preLst = null;
+    }
+    if (preLst) {
+      if (preLst.isSymbolicLink() || !preLst.isFile()) return {};
+      if (payloadCwd) {
+        const ciCwd = process.platform === "darwin" || process.platform === "win32";
+        const lexCwdRel = relative(
+          ciCwd ? resolve(payloadCwd).toLowerCase() : resolve(payloadCwd),
+          ciCwd ? resolve(filePath).toLowerCase() : resolve(filePath)
+        );
+        const lexInsideCwd = lexCwdRel === "" || (lexCwdRel !== ".." && !lexCwdRel.startsWith(`..${sep}`) && !isAbsolute(lexCwdRel));
+        if (lexInsideCwd) {
+          try {
+            const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
+            const realTarget = (realpathSync.native || realpathSync)(filePath);
+            const realRel = relative(ciCwd ? realCwd.toLowerCase() : realCwd, ciCwd ? realTarget.toLowerCase() : realTarget);
+            if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+          } catch {
+            return {};
+          }
+        }
       }
-      if (!isRegular) return {};
+      if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) return {};
       try {
         diskText = readFileSync(filePath, "utf8");
       } catch {
@@ -19649,7 +19909,6 @@ export function runHookStdin(rawStdin, options = {}) {
       }
     }
     const ti = payload?.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
-    let proposedContent = null;
     if (typeof ti.content === "string") {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
@@ -19682,6 +19941,7 @@ export function runHookStdin(rawStdin, options = {}) {
       proposedContent = diskText;
     }
     if (typeof proposedContent !== "string") return {};
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && Buffer.byteLength(proposedContent, "utf8") > maxFileBytes) return {};
     try {
       const dsDirs = [];
       if (payloadCwd) dsDirs.push(payloadCwd);
@@ -19696,7 +19956,7 @@ export function runHookStdin(rawStdin, options = {}) {
         dsCssBaseDirs: dsDirs,
       });
       res = scanUiContent(proposedContent, basename(filePath), {
-        tier: options.tier || "floor",
+        tier: stdinScanTier,
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
         rtl: Boolean(options.rtl),
         externalCssBlocks,
@@ -19704,26 +19964,50 @@ export function runHookStdin(rawStdin, options = {}) {
         dsCssBaseDirs: dsDirs,
         repoContext,
         fileDir: dirname(filePath),
+        config: cfg,
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
       });
     } catch {
       return {};
     }
   } else {
-    if (!existsSync(filePath)) return {};
-    let isRegular = false;
+    let postLst = null;
     try {
-      isRegular = statSync(filePath).isFile();
+      postLst = lstatSync(filePath);
     } catch {
       return {};
     }
-    if (!isRegular) return {};
+    if (postLst.isSymbolicLink() || !postLst.isFile()) return {};
+    if (payloadCwd) {
+      const ciCwd = process.platform === "darwin" || process.platform === "win32";
+      const lexCwdRel = relative(
+        ciCwd ? resolve(payloadCwd).toLowerCase() : resolve(payloadCwd),
+        ciCwd ? resolve(filePath).toLowerCase() : resolve(filePath)
+      );
+      const lexInsideCwd = lexCwdRel === "" || (lexCwdRel !== ".." && !lexCwdRel.startsWith(`..${sep}`) && !isAbsolute(lexCwdRel));
+      if (lexInsideCwd) {
+        try {
+          const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
+          const realTarget = (realpathSync.native || realpathSync)(filePath);
+          const realRel = relative(ciCwd ? realCwd.toLowerCase() : realCwd, ciCwd ? realTarget.toLowerCase() : realTarget);
+          if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+        } catch {
+          return {};
+        }
+      }
+    }
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) return {};
 
     try {
       res = checkFile(filePath, {
-        tier: options.tier || "floor",
+        tier: stdinScanTier,
         displayPath: basename(filePath),
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
         rtl: Boolean(options.rtl),
+        config: cfg,
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
         ...(preloadedDsCss
           ? { externalCssBlocks: preloadedDsCss }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
@@ -19732,9 +20016,21 @@ export function runHookStdin(rawStdin, options = {}) {
       return {};
     }
   }
+  let gatedActive = res.active;
+  if (stdinProfile !== "strict" || stdinRuleSet) {
+    gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
+  }
+  if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+  if (waivers) {
+    gatedActive = applyCentralWaivers(gatedActive, waivers, {
+      allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+      absPath: () => filePath,
+      readText: (abs) => (proposedContent !== null && abs === filePath ? proposedContent : undefined),
+    }).active;
+  }
   const optTier = String(options.tier || "floor").toLowerCase();
   const includeUnusedIgnores = Boolean(options.reportUnusedIgnores);
-  const blocking = res.active.filter((f) => {
+  const blocking = gatedActive.filter((f) => {
     if (includeUnusedIgnores && f.ruleId === "dsaf/unused-ignore") return true;
     return optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
   });
@@ -19745,7 +20041,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const hasFloor = blocking.some((f) => f.tier === "floor");
   const hasReflex = blocking.some((f) => f.tier === "reflex");
   const advice = hasFloor
-    ? "Fix Floor violations before finishing (Floor rules cannot be waived)."
+    ? "Fix Floor violations before finishing (inline dsaf-ignore cannot waive Floor rules)."
     : hasReflex
     ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
     : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
@@ -19965,7 +20261,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     else removeDsafSlot("PreToolUse");
   }
 
-  writeFileSync(targetFile, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  writeValidatedOutputFile(targetFile, JSON.stringify(cfg, null, 2) + "\n", { label: relTarget, rootDir: projectDir });
   return {
     agent,
     file: targetFile,
@@ -28161,6 +28457,20 @@ function runSelfTest() {
           assert.ok(c6Changed.active.some((f) => f.file === "pkg1/c1.css") && c6Changed.active.some((f) => f.file === "pkg2/new.css"));
           assert.equal(c5Cli("--changed", "no-such-ref").status, 2);
           assert.equal(c5Cli("--changed", "--output=x").status, 2);
+          assert.equal(c5Cli("--changed", "HEAD -p").status, 2);
+
+          const c6Sentinel = join(c5Dir, "evil-hook-git.sentinel");
+          const c6Sh = join(c5Dir, "evil-hook-git.sh");
+          writeFileSync(c6Sh, `#!/bin/sh\necho PWNED > "${c6Sentinel}"\ncat "$1"\n`, { mode: 0o755 });
+          writeFileSync(
+            join(c5Dir, ".git/config"),
+            `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = "${c6Sh}"\n[diff "x"]\n\ttextconv = "${c6Sh}"\n`,
+            "utf8"
+          );
+          writeFileSync(join(c5Dir, ".gitattributes"), "*.css diff=x\n", "utf8");
+          const c6Iso = JSON.parse(c5Cli("--changed", "HEAD").stdout);
+          assert.deepEqual(c6Iso.changed, { ref: "HEAD", files: 2 });
+          assert.equal(existsSync(c6Sentinel), false, "gitChangedFiles must not execute core.fsmonitor or diff.x.textconv");
         } finally {
           rmSync(c6Cache, { recursive: true, force: true });
         }
@@ -28244,6 +28554,352 @@ function runSelfTest() {
         rmSync(b7Dir, { recursive: true, force: true });
       }
     }
+
+      // Round 1 audit regressions: deep CSS calc/selector chains & profile/config tier ignore in checkTarget
+      {
+        const deepCalc = `${"calc(".repeat(400)}0px${")".repeat(400)}`;
+        assert.equal(evalConstCssLengthExpr(deepCalc), null, "Deep CSS calc() recursion must cap cleanly at depth limit");
+        const deepParens = `${"(".repeat(400)}2px${")".repeat(400)}`;
+        assert.equal(evalConstCssLengthExpr(deepParens), null, "Deep CSS parens recursion must cap cleanly at depth limit");
+        const deepChainCss = Array.from({ length: 120 }, (_, i) => `.c${i}`).join(" ") + " button:focus { outline: none; }\n.b:focus-visible { outline: 2px solid #000; }\n";
+        assert.doesNotThrow(() => scanUiContent(deepChainCss, "deep-chain.css", { tier: "all" }));
+
+        const profDir = join(scratch, "r1-hook-profile");
+        mkdirSync(profDir, { recursive: true });
+        writeFileSync(
+          join(profDir, "App.tsx"),
+          `// dsaf-ignore dsaf/a11y-image-alt -- lowered by team config to warning\nexport const App = () => <main><img src="a.png" /></main>;\n`
+        );
+        const profCfg = { hash: "r1prof", rules: { "dsaf/a11y-image-alt": "warn" }, ignores: [], locked: [] };
+        const loweredRes = checkTarget(profDir, { tier: "all", config: profCfg, profile: "wcag22-aa" });
+        assert.equal(loweredRes.counts.floor, 0, "Inline ignore on rule lowered to warn via config must be accepted");
+        assert.equal(loweredRes.waived.length, 1);
+
+        // Round 2 regressions: checkTarget honors config.profile/ruleSet, --fail-on exits 3 on incomplete coverage with passed=false,
+        // runHookStdin honors dsaf.config.json ignores/profile
+        const r2CfgRepo = join(scratch, "r2-hook-cfg");
+        mkdirSync(join(r2CfgRepo, "src"), { recursive: true });
+        mkdirSync(join(r2CfgRepo, "ignored"), { recursive: true });
+        writeFileSync(
+          join(r2CfgRepo, "dsaf.config.json"),
+          JSON.stringify({ profile: "wcag22-aa", ruleSet: "2026.11", ignores: ["ignored/**"] })
+        );
+        writeFileSync(join(r2CfgRepo, "src/app.css"), ".a { transition: all 0.2s ease; }\n");
+        writeFileSync(join(r2CfgRepo, "ignored/skip.css"), ".b:focus { outline: none; }\n");
+        const cfgObj = loadConfig(r2CfgRepo);
+        assert.equal(checkTarget(r2CfgRepo, { config: cfgObj }).passed, true, "checkTarget must inherit config.profile and config.ruleSet");
+        const stdinIgnored = runHookStdin(JSON.stringify({ tool_input: { file_path: join(r2CfgRepo, "ignored/skip.css") }, cwd: r2CfgRepo }));
+        assert.deepEqual(stdinIgnored, {}, "runHookStdin must respect dsaf.config.json ignores");
+        const stdinDemoted = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r2CfgRepo, "src/app.css"), content: ".a { transition: all 0.2s ease; }\n" }, cwd: r2CfgRepo }),
+          { tier: "floor" }
+        );
+        assert.deepEqual(stdinDemoted, {}, "runHookStdin must apply config.profile & config.ruleSet before Floor blocking");
+
+        if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+          const unreadHookDir = join(scratch, "r2-hook-unread");
+          mkdirSync(unreadHookDir, { recursive: true });
+          const unreadCss = join(unreadHookDir, "bad.css");
+          writeFileSync(unreadCss, ".a { color: var(--ink); }\n");
+          chmodSync(unreadCss, 0o000);
+          try {
+            const failOnExit3 = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", unreadHookDir, "--fail-on", "floor", "--json"], { encoding: "utf8" });
+            assert.equal(failOnExit3.status, 3);
+            assert.equal(JSON.parse(failOnExit3.stdout).passed, false, "--fail-on exiting 3 on incomplete coverage must report passed=false");
+
+            // Round 3: --fail-on-unused-ignores gate failure must win over exit 3 (incomplete coverage)
+            const unusedHookCss = join(unreadHookDir, "unused.css");
+            writeFileSync(unusedHookCss, "/* dsaf-ignore dsaf/transition-all -- stale ignore in hook dir */\n.ok { color: var(--ink); }\n");
+            const unusedAndUnread = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", unreadHookDir, "--fail-on-unused-ignores", "--json"], { encoding: "utf8" });
+            assert.equal(unusedAndUnread.status, 1, "gate failure (--fail-on-unused-ignores) must take precedence over exit 3");
+            assert.equal(JSON.parse(unusedAndUnread.stdout).passed, false);
+          } finally {
+            chmodSync(unreadCss, 0o644);
+          }
+        }
+
+        // Round 3: Reflex rule promoted to Floor via config.rules catches both checkTarget and runHookStdin (PostToolUse/PreToolUse)
+        const promoDir = join(scratch, "r3-promo-dir");
+        mkdirSync(promoDir, { recursive: true });
+        writeFileSync(join(promoDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/disabled-cursor": "error" } }));
+        writeFileSync(join(promoDir, "btn.css"), "button:disabled { cursor: pointer; }\n");
+        const promoCfg = loadConfig(promoDir);
+        const promoRes = checkTarget(promoDir, { config: promoCfg, tier: "floor" });
+        assert.equal(promoRes.passed, false, "checkTarget(tier=floor) must catch Reflex rule promoted to error");
+        assert.equal(promoRes.counts.floor, 1);
+        const stdinPromo = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(promoDir, "btn.css"), content: "button:disabled { cursor: pointer; }\n" }, cwd: promoDir }),
+          { tier: "floor" }
+        );
+        assert.equal(stdinPromo.hookSpecificOutput?.permissionDecision, "deny", "runHookStdin must deny PreToolUse for Reflex rule promoted to Floor");
+        assert.match(stdinPromo.hookSpecificOutput?.permissionDecisionReason || "", /dsaf\/disabled-cursor/);
+
+        // Round 3: CLI hook stdin forwards --profile / --config and honors locked profile
+        writeFileSync(join(promoDir, "locked.config.json"), JSON.stringify({ profile: "wcag22-aa", locked: ["profile"] }));
+        const stdinLockedCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--profile", "strict", "--config", join(promoDir, "locked.config.json")],
+          { input: JSON.stringify({ tool_input: { file_path: join(promoDir, "btn.css") }, cwd: promoDir }), encoding: "utf8" }
+        );
+        assert.equal(stdinLockedCli.status, 2, "hook stdin --profile conflicting with locked config must exit 2");
+
+        // Round 4: profile-demoted Floor->Reflex rules surface under --tier reflex and stay excluded from --tier floor; ReDoS inputs stay fast
+        const r4Dir = join(scratch, "r4-profile-tier");
+        mkdirSync(r4Dir, { recursive: true });
+        writeFileSync(join(r4Dir, "a.css"), ".btn { transition: all 0.2s ease; }\n");
+        const cleanEnv = { ...process.env, DSAF_PROFILE: "" };
+        const r4ReflexRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r4Dir, "--tier", "reflex", "--json"], { encoding: "utf8", env: cleanEnv });
+        assert.equal(r4ReflexRes.status, 1, "wcag22-aa --tier reflex must fail on demoted Floor->Reflex rule");
+        const r4ReflexJson = JSON.parse(r4ReflexRes.stdout);
+        assert.equal(r4ReflexJson.counts.reflex, 1);
+        assert.equal(r4ReflexJson.active[0].ruleId, "dsaf/no-transition-all");
+        const r4FloorRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r4Dir, "--tier", "floor", "--json"], { encoding: "utf8", env: cleanEnv });
+        assert.equal(r4FloorRes.status, 0, "wcag22-aa --tier floor must pass when only Reflex findings remain");
+        const r4FloorJson = JSON.parse(r4FloorRes.stdout);
+        assert.equal(r4FloorJson.counts.floor, 0);
+        assert.equal(r4FloorJson.counts.reflex, 0);
+        assert.deepEqual(r4FloorJson.active, []);
+        const r4StdinReflex = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }),
+          { tier: "reflex", profile: "wcag22-aa" }
+        );
+        assert.match(r4StdinReflex.hookSpecificOutput?.additionalContext || "", /dsaf\/no-transition-all/, "stdin --tier reflex must report demoted rule");
+        const r4StdinCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--tier", "reflex"],
+          {
+            input: JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }),
+            encoding: "utf8",
+            env: cleanEnv,
+          }
+        );
+        assert.equal(r4StdinCli.status, 0);
+        assert.match(JSON.parse(r4StdinCli.stdout || "{}").hookSpecificOutput?.additionalContext || "", /dsaf\/no-transition-all/);
+        const t0 = Date.now();
+        scanUiContent(`import { Button } from "${"a".repeat(28)}";\nexport const X = () => <Button />;\n`, "App.tsx", {
+          tier: "all",
+          componentSources: ["************x"],
+        });
+        scanUiContent(`.x:disabled { opacity: 0.5; }\n.btn${"_a".repeat(30)}!:hover { color: var(--c); }\n`, "redos.css", { tier: "all" });
+        assert.ok(Date.now() - t0 < 500, "componentSources and CONTROL_CSS_SELECTOR_RE must run without ReDoS");
+
+        // Round 5: hook stdin --config "" must fail exit 2 (consistent with hook check --config "")
+        const emptyCfgStdin = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--config", "", "--json"],
+          { input: JSON.stringify({ tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }), encoding: "utf8" }
+        );
+        assert.equal(emptyCfgStdin.status, 2, "hook stdin --config '' must exit 2");
+        assert.equal(JSON.parse(emptyCfgStdin.stdout).schema, "dsaf-error/1");
+
+        // Round 8 R7-ENG-M2 & R7-ENG-M1: runHookStdin honors maxFileSize: 0 (no cap), explicit config:null/waivers:null, and locked ruleSet
+        const r8StdinDir = join(scratch, "r8-stdin");
+        mkdirSync(join(r8StdinDir, "ignored"), { recursive: true });
+        writeFileSync(join(r8StdinDir, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"], maxFileSize: 0, ruleSet: "2026.12", locked: ["ruleSet", "maxFileSize"] }));
+        writeFileSync(join(r8StdinDir, "ignored/bad.css"), ".bad { outline: none; }\n");
+        writeFileSync(join(r8StdinDir, "zero-cap.css"), ".bad { outline: none; }\n");
+        const r8Payload = JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "ignored/bad.css") }, cwd: r8StdinDir });
+        const r8NullCfg = runHookStdin(r8Payload, { config: null, waivers: null, profile: "strict" });
+        assert.match(r8NullCfg.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R7-ENG-M2: explicit config:null must skip dsaf.config.json discovery");
+        const r8ZeroCap = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "zero-cap.css") }, cwd: r8StdinDir }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.match(r8ZeroCap.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R7-ENG-M2: maxFileSize: 0 must disable byte cap cleanly");
+        assert.throws(() => runHookStdin(r8Payload, { ruleSet: "2026.11" }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked ruleSet");
+        assert.throws(() => runHookStdin(r8Payload, { maxFileBytes: 100 }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked maxFileSize");
+
+        // R9-ENG-M6 & R9-ENG-M7: early configPath validation on non-UI payload, pre-edit central snippetHash matching proposedContent, and ..bad.css safety
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "README.md"), content: "ok" }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
+          /Config not found/,
+          "R9-ENG-M6: explicit invalid configPath must throw even for non-UI payloads"
+        );
+        const r9HookDir = join(scratch, "r9-hook-preedit");
+        mkdirSync(join(r9HookDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r9HookDir, "dsaf.config.json"), JSON.stringify({ allowFloorWaivers: true, ignores: ["ignored/**"] }));
+        const preEditCss = join(r9HookDir, "..bad.css");
+        writeFileSync(preEditCss, ".ok { color: inherit; }\n");
+        const newCssLine = ".pre { transition: all 0.2s; }";
+        writeFileSync(
+          join(r9HookDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/no-transition-all",
+                file: "..bad.css",
+                snippetHash: `sha256:${createHash("sha256").update(newCssLine).digest("hex")}`,
+                owner: "team-ui",
+                approvedBy: "lead-reviewer",
+                expires: "2099-01-01",
+                reason: "Pre-edit approved transition migration step",
+              },
+            ],
+          })
+        );
+        const preEditOut = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: preEditCss, content: `${newCssLine}\n` },
+            cwd: r9HookDir,
+          }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.equal(preEditOut.hookSpecificOutput, undefined, "R9-ENG-M6: pre-edit central snippetHash must waive matching proposedContent");
+        const unwaivedDotDot = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: preEditCss, content: ".pre { outline: none; }\n" },
+            cwd: r9HookDir,
+          }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.match(unwaivedDotDot.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R9-ENG-M7: ..bad.css must not be ignored");
+
+        // R10-SEC-H4/M9 & R10-ENG-H6/M3: :is(a) DoS, non-UI locked policy enforcement, oversized pre-edit disk read skip, single-file SARIF .dsaf/waivers.json
+        const tIs0 = performance.now();
+        const isBranches = expandTopLevelIsWhereBranches(`${":is(a)".repeat(4000)}.btn`);
+        assert.ok(Array.isArray(isBranches) && performance.now() - tIs0 < 200, "R10-SEC-H4: unclosed :is(a) must stay <200ms");
+
+        const r10HookDir = join(scratch, "r10-hook-sec");
+        mkdirSync(join(r10HookDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict", maxFileSize: 50000, locked: ["profile", "maxFileSize"] }));
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { profile: "wcag22-aa" }),
+          /locked/,
+          "R10-ENG-M3: non-UI hook stdin must still enforce locked profile"
+        );
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { maxFileBytes: 123 }),
+          /locked/,
+          "R10-ENG-M3: non-UI hook stdin must still enforce locked maxFileSize"
+        );
+        writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict" }));
+        const hugeDiskCss = join(r10HookDir, "huge.css");
+        writeFileSync(hugeDiskCss, `.a { outline: none; }\n${"/* p */\n".repeat(10_000)}`);
+        const preHugeRes = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: hugeDiskCss, old_string: "none", new_string: "auto" }, cwd: r10HookDir }),
+          { tier: "floor", maxFileBytes: 100 }
+        );
+        assert.equal(preHugeRes.hookSpecificOutput, undefined, "R10-SEC-M9: oversized pre-edit disk file must be skipped before reading");
+
+        const wSingleCss = join(r10HookDir, "single.css");
+        writeFileSync(wSingleCss, ".bad { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r10HookDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/no-transition-all",
+                files: ["single.css"],
+                owner: "team-ui",
+                reason: "Floor waiver rejected without allowFloorWaivers",
+              },
+            ],
+          })
+        );
+        const singleSarifOut = join(r10HookDir, "single.sarif");
+        const cliSingleSarif = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", wSingleCss, "--sarif", singleSarifOut],
+          { encoding: "utf8" }
+        );
+        assert.ok(cliSingleSarif.status === 0 || cliSingleSarif.status === 1, `R10-ENG-H6 failed: ${cliSingleSarif.stderr}`);
+        const singleSarifJson = JSON.parse(readFileSync(singleSarifOut, "utf8"));
+        const waiverUri = singleSarifJson.runs[0].results.map((r) => r.locations?.[0]?.physicalLocation?.artifactLocation?.uri).find((u) => u && u.includes("waivers.json"));
+        assert.equal(waiverUri, ".dsaf/waivers.json", "R10-ENG-H6: single-file SARIF must preserve .dsaf/waivers.json path instead of overwriting with css target");
+
+        const tHookLin0 = Date.now();
+        const linTsx = `${"// pad\n".repeat(40_000)}${"import x\n".repeat(10_000)}export function App(){ return <button>ok</button>; }\n`;
+        const linHookRes = scanUiContent(linTsx, join(r10HookDir, "linear-redos.tsx"), { tier: "all" });
+        assert.ok(Date.now() - tHookLin0 < 1500, "R12-SEC: comment-stripped blank lines + incomplete imports must scan linearly in <1500ms");
+        assert.ok(linHookRes && linHookRes.counts, "linear ReDoS regression scan should return counts");
+
+        // R12-ENG-H1/M7/L9 & R12-SEC-L10: subdir/single-file git-root SARIF waivers, unused-ignore off config, negative envNum guard, post-edit symlink rejection
+        const r12HookGit = join(scratch, "r12-hook-git");
+        mkdirSync(join(r12HookGit, ".git"), { recursive: true });
+        mkdirSync(join(r12HookGit, ".dsaf"), { recursive: true });
+        mkdirSync(join(r12HookGit, "sub"), { recursive: true });
+        const r12Css = join(r12HookGit, "sub/a.css");
+        writeFileSync(r12Css, "/* dsaf-ignore dsaf/hardcoded-color -- unused ignore */\n.bad { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r12HookGit, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["sub/**"], owner: "ui", reason: "Rejected floor waiver in git root" }] })
+        );
+        const r12SingleSarif = join(r12HookGit, "single-sub.sarif");
+        spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r12Css, "--sarif", r12SingleSarif], { encoding: "utf8" });
+        const r12SingleUri = JSON.parse(readFileSync(r12SingleSarif, "utf8")).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+        assert.equal(r12SingleUri, ".dsaf/waivers.json", "R12-ENG-H1: single-file check in subdir must emit .dsaf/waivers.json in %SRCROOT%");
+        const r14InlineCss = join(r12HookGit, "sub/inline-reject.css");
+        writeFileSync(r14InlineCss, "/* dsaf-ignore dsaf/no-transition-all -- attempted inline waiver */\n.bad { transition: all 0.2s; }\n");
+        const r14InlineSarif = join(r12HookGit, "inline-reject.sarif");
+        spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r14InlineCss, "--sarif", r14InlineSarif], { encoding: "utf8" });
+        const r14InlineUri = JSON.parse(readFileSync(r14InlineSarif, "utf8")).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+        assert.equal(r14InlineUri, "sub/inline-reject.css", "R14-ENG-H1: inline dsaf/floor-waiver-rejected must keep source file path in SARIF");
+        rmSync(r14InlineCss, { force: true });
+        const offUnusedCfg = { rules: { "dsaf/unused-ignore": "off" } };
+        const offUnusedChk = checkTarget(r12Css, { reportUnusedIgnores: true, config: offUnusedCfg });
+        assert.equal(offUnusedChk.counts.unusedIgnores, 0, "R12-ENG-M7: dsaf/unused-ignore: off must clear counts.unusedIgnores");
+
+        // R15-ENG-M1: dsaf/unused-ignore: "off" suppresses unused-ignore while preserving dsaf/waiver-malformed
+        const r15MixedCss = join(scratch, "r15-mixed-ignore.css");
+        writeFileSync(
+          r15MixedCss,
+          "/* dsaf-ignore dsaf/hardcoded-color -- stale */\n/* dsaf-ignore dsaf/no-such-rule -- bogus */\n.a { color: red; }\n"
+        );
+        const r15MixedChk = checkTarget(r15MixedCss, { tier: "all", reportUnusedIgnores: true, config: offUnusedCfg });
+        assert.equal(r15MixedChk.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R15-ENG-M1: waiver-malformed must remain in active");
+        assert.equal(r15MixedChk.unusedIgnores.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R15-ENG-M1: waiver-malformed must remain in unusedIgnores");
+        assert.equal(r15MixedChk.counts.unusedIgnores, 1, "R15-ENG-M1: counts.unusedIgnores must still count waiver-malformed");
+        assert.equal(r15MixedChk.unusedIgnores.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M1: unused-ignore must be filtered out");
+
+        // R15-SEC-M1: 8,000 <a onKeyDown={fn} /> elements sharing a 10 KB guarded handler scan in <500ms; unguarded named handler still flags
+        const imePad = "const x = 1; ".repeat(800);
+        const imeBombTsx =
+          `function guardedKey(e: any) { ${imePad} if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") submit(); }\n` +
+          `export function List() { return <div>${"<a onKeyDown={guardedKey} />".repeat(8000)}</div>; }\n`;
+        const tIme0 = performance.now();
+        const imeBombRes = scanUiContent(imeBombTsx, "List.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tIme0 < 500, "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<500ms)");
+        assert.equal(imeBombRes.active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"), false, "R15-SEC-M1: guarded handler should pass");
+        const imeUnguardedTsx =
+          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <a onKeyDown={badKey} />; }\n`;
+        assert.equal(
+          scanUiContent(imeUnguardedTsx, "One.tsx", { tier: "all", dsCss: false }).active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
+          true,
+          "R15-SEC-M1: unguarded named handler must still trigger dsaf/no-unguarded-ime-keydown"
+        );
+
+        // R15-ENG-M2: locking "profile" with profile unset allows CLI default runs while rejecting explicit --profile
+        const r15LockProfDir = join(scratch, "r15-lock-prof-unset");
+        mkdirSync(r15LockProfDir, { recursive: true });
+        writeFileSync(join(r15LockProfDir, "dsaf.config.json"), JSON.stringify({ locked: ["profile"] }));
+        writeFileSync(join(r15LockProfDir, "ok.css"), ".a { color: inherit; }\n");
+        const r15HookDefCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r15LockProfDir, "--json"], { encoding: "utf8" });
+        assert.equal(r15HookDefCli.status, 0, `R15-ENG-M2: default hook check must succeed with locked unset profile: ${r15HookDefCli.stderr}`);
+        const r15HookExpCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r15LockProfDir, "--profile", "wcag22-aa", "--json"], { encoding: "utf8" });
+        assert.equal(r15HookExpCli.status, 2, "R15-ENG-M2: explicit --profile must still reject when profile is locked unset");
+        const prevMaxEnv = process.env.DSAF_MAX_FILE_BYTES;
+        process.env.DSAF_MAX_FILE_BYTES = "-5";
+        try {
+          const bigIgnored = join(r12HookGit, "sub/over1m.css");
+          writeFileSync(bigIgnored, `.x { transition: all 1s; }\n${" ".repeat(1_050_000)}`);
+          const negEnvChk = checkTarget(bigIgnored);
+          assert.equal(negEnvChk.files.skippedCount, 1, "R12-ENG-L9: negative DSAF_MAX_FILE_BYTES must fall back to default 1MB limit");
+        } finally {
+          if (prevMaxEnv === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+          else process.env.DSAF_MAX_FILE_BYTES = prevMaxEnv;
+        }
+        const postOutTarget = join(scratch, "r12-out-post.css");
+        writeFileSync(postOutTarget, ".a { outline: none; }\n");
+        const postSymInRepo = join(r12HookGit, "sub/link.css");
+        symlinkSync(postOutTarget, postSymInRepo);
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: postSymInRepo }, cwd: r12HookGit })),
+          {},
+          "R12-SEC-L10: PostToolUse must ignore symlinked target inside cwd"
+        );
+      }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
@@ -28349,6 +29005,12 @@ function parseFlagArgs(argv) {
     }
     dsCss.push(...parts);
   }
+  if (values["rule-set"] !== undefined && !String(values["rule-set"]).trim()) {
+    throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+  }
+  if (values.config !== undefined && !String(values.config).trim()) {
+    throw new Error("Config path must be a non-empty string.");
+  }
   return {
     positionals,
     flags: {
@@ -28445,18 +29107,29 @@ function scanOneTargetFile(f, ctx, state) {
           repoContext,
           readText,
           extSemCache: state.extSemCache,
+          profile: ctx.profile,
+          ruleSet: ctx.ruleSet,
+          config: ctx.config,
         }),
       size > 32_768 ? ctx.fileTimeoutMs : 0
     );
     const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}) };
     // B7(b): a result that read another module is not a function of this file's bytes, so it is not cached.
     if (cacheFile && !r.followedImports) {
+      let tmp = null;
       try {
         mkdirSync(dirname(cacheFile), { recursive: true });
-        const tmp = `${cacheFile}.${process.pid}.${threadId}.tmp`;
-        writeFileSync(tmp, JSON.stringify(out));
+        tmp = `${cacheFile}.${process.pid}.${threadId}.${randomBytes(8).toString("hex")}.tmp`;
+        const cFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+        const fd = openSync(tmp, cFlags, 0o600);
+        try {
+          writeSync(fd, JSON.stringify(out), undefined, "utf8");
+        } finally {
+          closeSync(fd);
+        }
         renameSync(tmp, cacheFile);
       } catch {
+        if (tmp) try { rmSync(tmp, { force: true }); } catch {}
         // a cache that cannot be written is only a slower next run
       }
     }
@@ -28524,8 +29197,18 @@ function cacheSecret() {
 
 /** A cache directory inside the working directory or the target must not be reached through a symlink: a committed link would send cache writes elsewhere. */
 function assertCacheDirNotLinked(cacheDir, roots) {
+  const absCache = resolve(cacheDir);
+  if (isSymlink(absCache)) throw new Error(`Refusing cache directory reached through a symlink: ${absCache}`);
+  let curUp = dirname(absCache);
+  while (true) {
+    if (process.platform === "darwin" && (curUp === "/var" || curUp === "/tmp" || curUp === "/etc")) break;
+    if (isSymlink(curUp)) throw new Error(`Refusing cache directory reached through a symlink: ${curUp}`);
+    const parent = dirname(curUp);
+    if (parent === curUp) break;
+    curUp = parent;
+  }
   for (const root of roots) {
-    const rel = relative(root, cacheDir);
+    const rel = relative(root, absCache);
     if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
     let cur = root;
     for (const seg of rel.split(sep)) {
@@ -28555,13 +29238,18 @@ function toolBuildStamp() {
 
 /** C6: UI files changed since `ref` (committed, staged or not) plus untracked ones, as absolute paths under `dir`. */
 export function gitChangedFiles(dir, ref) {
-  if (!String(ref || "").trim() || String(ref).startsWith("-")) throw new Error(`Invalid --changed ref '${ref}'.`);
+  const cleanRef = String(ref ?? "").trim();
+  if (!cleanRef || cleanRef.startsWith("-") || cleanRef.includes("\0") || /\s/.test(cleanRef)) {
+    throw new Error(`Invalid --changed ref '${escCtl(String(ref ?? ""))}'.`);
+  }
   const git = (args) => {
-    const res = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-    if (res.error || res.status !== 0) throw new Error(`--changed ${ref}: git ${args[0]} failed (${String(res.error?.message || res.stderr || "").trim().split("\n")[0] || `exit ${res.status}`})`);
-    return res.stdout.split("\0").filter(Boolean);
+    const res = runSafeGit(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+    if (res.error || res.status !== 0) {
+      throw new Error(`--changed ${cleanRef}: git ${args[0]} failed (${safeErr(res.error || res.stderr || `exit ${res.status}`)})`);
+    }
+    return String(res.stdout || "").split("\0").filter(Boolean);
   };
-  const names = [...git(["diff", "--name-only", "--relative", "-z", ref, "--", "."]), ...git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])];
+  const names = [...git(["diff", "--name-only", "--relative", "-z", cleanRef, "--", "."]), ...git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])];
   return new Set(names.map((n) => resolve(dir, n)));
 }
 
@@ -28606,23 +29294,59 @@ export function startCheckTarget(target, options = {}) {
   const cfg = options.config || null;
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnored = ignoreMatcher(cfg);
-    const cfgDir = dirname(cfg.path);
+    const cfgDir = cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir;
     for (let i = files.length - 1; i >= 0; i--) {
-      if (isIgnored(relative(cfgDir, files[i].full).replace(/\\/g, "/"))) {
+      const relFromCfg = relative(cfgDir, files[i].full).replace(/\\/g, "/");
+      if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg)) {
         excluded.push(files[i].rel);
         files.splice(i, 1);
       }
     }
   }
   // C1 per-file guards: one oversized, undecodable or pathological file must not stall or kill the whole run.
-  const envNum = (name, dflt) => (process.env[name] !== undefined && Number.isFinite(Number(process.env[name])) ? Number(process.env[name]) : dflt);
+  const envNum = (name, dflt) => {
+    const raw = String(process.env[name] ?? "").trim();
+    const num = Number(raw);
+    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
+  };
+  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
+    throw new Error(`maxFileSize '${options.maxFileBytes}' conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+  }
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
   // C6 --changed: the per-file phase runs on these files only; discovery and repo context above still saw the whole target.
   if (options.onlyFiles) {
     for (let i = files.length - 1; i >= 0; i--) if (!options.onlyFiles.has(files[i].full)) files.splice(i, 1);
   }
-  const ctx = { tier, reportUnusedIgnores, externalCssBlocks, rtl: Boolean(options.rtl), dsCss: options.dsCss, dsBaseDirs, maxFileBytes, fileTimeoutMs };
+  if (cfg?.locked?.includes("profile") && options.profile !== undefined && options.profile !== null && options.profile !== cfg.profile) {
+    throw new Error(`profile '${options.profile}' conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || cfg.lockedBy || "config"}`);
+  }
+  const effectiveProfile = options.profile || cfg?.profile || options.defaultProfile || "strict";
+  const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
+    const reqRs = reqRuleSet.join(".");
+    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+  }
+  const effectiveRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
+  const hasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  const hasTierTransform = hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet);
+  const scanTier = hasTierTransform ? "all" : tier;
+  const ctx = {
+    tier: scanTier,
+    reportUnusedIgnores,
+    externalCssBlocks,
+    rtl: Boolean(options.rtl),
+    dsCss: options.dsCss,
+    dsBaseDirs,
+    maxFileBytes,
+    fileTimeoutMs,
+    profile: effectiveProfile,
+    ruleSet: effectiveRuleSet,
+    config: cfg,
+  };
   if (options.endWorkerForTest) ctx.endWorkerForTest = true;
   if (options.cacheDir) {
     const cacheDir = resolve(options.cacheDir); // relative to the working directory, like every other path flag
@@ -28630,7 +29354,7 @@ export function startCheckTarget(target, options = {}) {
     const secret = cacheSecret();
     if (secret) ctx.cacheDir = cacheDir;
     ctx.cacheBase = createHmac("sha256", secret || "").update(
-      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, options.profile || "strict", options.ruleSet || null, cfg?.hash || null, externalCssBlocks])
+      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks])
     ).digest("hex");
   }
   const jobs = Math.min(Number(options.jobs) || 1, files.length);
@@ -28639,10 +29363,10 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skipped, failed, ctx, pool });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skipped, failed, ctx, pool }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform }) {
   let analysed = 0;
   let allActive = [];
   const allWaived = [];
@@ -28680,18 +29404,32 @@ function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skip
     for (const f of files) merge(scanOneTargetFile(f, seqCtx, state));
   }
   // ponytail: library default stays "strict" (every Floor rule plus axe best-practice rules) so programmatic callers are unchanged; every CLI passes its --profile.
-  const profile = options.profile || "strict";
+  const profile = effectiveProfile || "strict";
   // Reassigned, not splice(...spread): a spread of > ~125k findings overflows the call stack (20k-file repos).
-  if (profile !== "strict" || options.ruleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: options.ruleSet || null });
-  if (cfg) allActive = applyConfigRules(allActive, cfg);
+  if (profile !== "strict" || effectiveRuleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
+  if (cfg) {
+    allActive = applyConfigRules(allActive, cfg);
+    if (cfg.rules?.["dsaf/unused-ignore"] === "off") {
+      for (let i = allUnused.length - 1; i >= 0; i--) {
+        if (allUnused[i]?.ruleId === "dsaf/unused-ignore") allUnused.splice(i, 1);
+      }
+    }
+  }
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
     allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+    reportRoot: startDir,
     absPath: (f) => fullByRel.get(f.file) || resolve(startDir, String(f.file || "")),
   });
   allActive = central.active;
   for (const w of central.waived) allWaived.push(w);
+  if (hasTierTransform && tier !== "all") {
+    allActive = allActive.filter((x) => {
+      if (ctx.reportUnusedIgnores && x.ruleId === "dsaf/unused-ignore") return true;
+      return tier === "floor" ? x.tier === "floor" : x.tier === "reflex";
+    });
+  }
   const counts = {
     floor: allActive.filter((x) => x.tier === "floor").length,
     reflex: allActive.filter((x) => x.tier === "reflex").length,
@@ -28735,7 +29473,7 @@ function main() {
   try {
     ({ positionals, flags } = parseFlagArgs(process.argv.slice(2)));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   if (flags.help || (!flags.selfTest && positionals.length === 0)) {
@@ -28744,7 +29482,7 @@ function main() {
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
         "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
-        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit] [--format claude|cursor|codex]",
+        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>]",
         "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest]",
         "  dsaf hook --self-test",
         `${EXIT_CODES_HELP} (hook check; without --fail-on the gate is the --tier selection, default floor; with it --tier only filters the listing)`,
@@ -28778,12 +29516,16 @@ function main() {
         rtl: flags.rtl,
         gate: flags.gate === "post-edit" ? undefined : flags.gate,
         format: flags.format,
+        profile: flags.profile,
+        ruleSet: flags.ruleSet,
+        configPath: flags.configPath,
+        ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
       });
       process.stdout.write(JSON.stringify(out));
       return exitAfterStdoutFlush(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(2);
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
     }
   }
 
@@ -28801,7 +29543,7 @@ function main() {
       console.log(`DSAF_HOOK_INSTALLED: agent=${res.agent} gate=${res.gate || flags.gate} file=${res.file} command=${res.command}`);
       return exitAfterStdoutFlush(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -28852,32 +29594,49 @@ function main() {
       const targetRoot = statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
       assertWritableOutputFile(flags.sarif, "--sarif", { rootDir: targetRoot });
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
   }
   let checkRes;
   let cfg = null;
+  let loadedWaivers = null;
   // --fail-on reflex|finish has to see every tier; --tier then says which findings are listed (default: the gated ones).
   const gateNeedsAll = flags.failOn === "reflex" || flags.failOn === "finish";
   const listTier = flags.failOn === undefined || flags.tierExplicit ? flags.tier : gateNeedsAll ? "all" : "floor";
   const analysisTier = flags.failOn === undefined ? flags.tier : gateNeedsAll || listTier !== "floor" ? "all" : "floor";
   try {
-    cfg = loadConfig(absTarget, { configPath: flags.configPath });
+    cfg = loadEffectiveConfig(absTarget, { configPath: flags.configPath });
     if (cfg?.locked.includes("profile") && flags.profile && flags.profile !== cfg.profile) {
-      throw new Error(`--profile ${flags.profile} conflicts with "profile": "${cfg.profile}", locked by ${cfg.path}`);
+      throw new Error(`--profile ${flags.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path}`);
     }
-    flags.profile = flags.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
+    if (cfg?.locked.includes("ruleSet") && flags.ruleSet) {
+      const reqRs = flags.ruleSet.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path}`);
+      }
+    }
+    if (cfg?.locked.includes("maxFileSize") && flags.maxFileSize !== undefined && flags.maxFileSize !== cfg.maxFileSize) {
+      throw new Error(`--max-file-size ${flags.maxFileSize} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path}`);
+    }
+    if (cfg?.locked.includes("failOnUnanalysed") && flags.failOnUnanalysed && !cfg.failOnUnanalysed) {
+      throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cfg.path}`);
+    }
+    const explicitProfile = flags.profile;
+    flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
     flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
+    loadedWaivers = loadWaivers(absTarget);
     checkRes = checkTarget(target, {
       config: cfg,
-      waivers: loadWaivers(absTarget),
+      waivers: loadedWaivers,
       tier: analysisTier,
       reportUnusedIgnores: flags.reportUnusedIgnores,
       dsCss: flags.dsCss,
       rtl: flags.rtl,
-      profile: flags.profile,
+      profile: explicitProfile,
+      defaultProfile: DEFAULT_GATE_PROFILE,
       ruleSet: flags.ruleSet,
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
@@ -28885,26 +29644,38 @@ function main() {
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
   } catch (err) {
-    console.error(`ERROR: ${escCtl(err instanceof Error ? err.message : String(err))}`);
-    process.exit(2);
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
   }
   const { filesScanned, files: coverage, counts, waived: allWaived, unusedIgnores: allUnused } = checkRes;
   const allActive = listTier === analysisTier ? checkRes.active : checkRes.active.filter((f) => f.tier === listTier);
-  // Exit contract: 0 pass, 1 gate findings (or unanalysed files under --fail-on-unanalysed), 3 analysis incomplete.
+  // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
   const unanalysed = coverage.analysed === 0 || coverage.skippedCount > 0;
   const coverageStatus = coverage.failedCount > 0 ? "incomplete" : coverage.analysed === 0 ? "no_files" : coverage.skippedCount > 0 ? "partial" : "complete";
   const blocking = flags.failOn !== undefined ? failOnBlockingCount(flags.failOn, counts) : flags.tier === "all" ? counts.floor + counts.reflex : flags.tier === "reflex" ? counts.reflex : counts.floor;
-  const passed = (flags.failOn !== undefined ? blocking === 0 : checkRes.passed) && !(flags.failOnUnanalysed && unanalysed) && !(flags.failOnUnusedIgnores && allUnused.length > 0);
-  const exitCode = blocking > 0 ? 1 : coverage.failedCount > 0 ? 3 : passed ? 0 : 1;
+  const gateFailed = blocking > 0 || (flags.failOnUnanalysed && unanalysed) || (flags.failOnUnusedIgnores && allUnused.length > 0);
+  const passed = !gateFailed && coverage.failedCount === 0;
+  const exitCode = gateFailed ? 1 : coverage.failedCount > 0 ? 3 : 0;
 
   const isFileTarget = existsSync(absTarget) && statSync(absTarget).isFile();
   const repoRoot = isFileTarget ? dirname(absTarget) : absTarget;
-  const outputFindings = isFileTarget ? allActive.map((f) => ({ ...f, file: absTarget })) : allActive;
+  const isCentralWaiverPath = (p) => {
+    const n = String(p || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
+  const outputFindings = allActive.map((f) => {
+    if (isCentralWaiverPath(f.file)) {
+      return { ...f, file: resolve(loadedWaivers?.dir || repoRoot, ".dsaf/waivers.json") };
+    }
+    return isFileTarget ? { ...f, file: absTarget } : f;
+  });
 
   if (flags.sarif) {
-    const outPath = resolve(flags.sarif);
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults }), null, 2) + "\n", "utf8");
+    writeValidatedOutputFile(
+      flags.sarif,
+      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults }), null, 2) + "\n",
+      { label: "--sarif", rootDir: repoRoot }
+    );
   }
 
   if (checkRes.unknownValues.count > 0) {
@@ -28916,7 +29687,7 @@ function main() {
   } else if (flags.format === "dense") {
     const densePayload = {
       schema: "dsaf-hook/1",
-      target,
+      target: portableTargetPath(absTarget),
       tier: listTier,
       passed,
       counts,

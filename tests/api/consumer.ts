@@ -3,7 +3,15 @@
 import { audit, check, formatSarif, loadConfig, RULE_CATALOG, RULE_METADATA } from "@cyberskill/dsaf";
 import type { AuditOptions, AuditResult, Config, Coverage, Finding, RuleCatalogEntry, RuleMetadata, Verdict } from "@cyberskill/dsaf";
 
-const options: AuditOptions = { profile: "wcag22-aa", failOn: "floor", config: null, waivers: null };
+const options: AuditOptions = {
+  profile: "wcag22-aa",
+  failOn: "floor",
+  config: null,
+  waivers: null,
+  findingsNdjsonPath: "out.ndjson",
+  cacheDir: ".dsaf/cache",
+};
+const ruleLevelCheck: Config["rules"][string] = "warn";
 const result: AuditResult = check("src", options);
 const same: AuditResult = audit("src");
 const findings: Finding[] = result.ciFindings;
@@ -30,4 +38,4 @@ const bad: AuditOptions = { profile: "lenient" };
 // @ts-expect-error check() takes a path
 check(42);
 
-export { same, first, line, code, analysed, sarifVersion, profile, tier, since, bad };
+export { same, first, line, code, analysed, sarifVersion, profile, tier, since, bad, ruleLevelCheck };

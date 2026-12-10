@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cyberskill-official.github.io/dsaf/schemas/dsaf-personas-1.schema.json",
   "title": "dsaf-personas/1",
-  "description": "Result of `dsaf personas <target> --json` (also written to .dsaf/personas.json).",
+  "description": "Result of `dsaf personas <target> --json` (written to a file when `--out` is passed; `dsaf update` refreshes `.dsaf/personas.json` when present).",
   "type": "object",
   "required": [
     "schema",

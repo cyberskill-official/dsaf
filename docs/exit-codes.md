@@ -109,8 +109,8 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Empty directory with `--fail-on-unanalysed` | `1` | `1` |
 | HTML `<img>` missing `alt` (`Floor`) | `1` | `1`, `status: "hard_fail"` |
 | Same input with `--fail-on none` | `0` | `0` |
-| Unknown flag | `2` | `2` (`dsaf-error/1` under `--json`) |
-| Invalid `--fail-on` / `--profile`, unknown configuration key, malformed waiver | `2` | `2` |
+| Unknown flag | `2` (`dsaf-error/1` under `--json`) | `2` (`dsaf-error/1` under `--json`) |
+| Invalid `--fail-on` / `--profile`, missing target, unknown configuration key, malformed waiver | `2` | `2` |
 | 1.68 MB stylesheet next to a clean page | `0`, `partial`, `too-large (1680000 bytes > 1000000)` | `0`, `status: "partial"` |
 | Same input with `--fail-on-unanalysed` | `1` | `1` |
 | File lacking read permission | `3`, `incomplete`, `unreadable (EACCES)` | `3`, `status: "incomplete"` |
@@ -124,7 +124,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Expired entry in `.dsaf/waivers.json` | — | `0` (`dsaf/waiver-expired` Reflex); `1` with `--fail-on reflex` |
 | Unparseable token JSON | — | `3` (`dsaf tokens`: `3`) |
 | `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
-| `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`dsaf runtime`: `2`) |
+| `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
 
 ## 8. Handling exit codes in shell scripts
 

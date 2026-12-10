@@ -1,6 +1,6 @@
 # Sample Conformance Mode Audit Report (`v2026.12.4`)
 
-This example shows the audit report generated when running **DSAF (Design System Audit Framework)** in **Conformance Mode (`Mode C`)** against an application that consumes a design system. The target is the synthetic fixture `fixtures/synthetic/mode-c-app`; every command below reproduces the measured values directly from the repository root.
+This example shows the audit report generated when running **DSAF (Design System Audit Framework)** in **Conformance Mode (`Mode C`)** against an application that consumes a design system. The target is the synthetic fixture `fixtures/synthetic/mode-c-app`; the static and manifest fixture commands below reproduce the measured values directly from the repository root, while the live runtime and prior-artifact template commands show the flags to pair against a running server or generated `audit-summary.json`.
 
 The report covers five stages:
 
@@ -52,7 +52,7 @@ This scan reports:
 
 ## 3. Weighted scorecard (`dsaf-scores/2`)
 
-Generated via `node bin/dsaf.mjs scorecard --input <cal-c.json> --format markdown` and stored in `fixtures/calibration/mode-c-app.scores.json`:
+This table shows the pre-computed `dsaf-scores/2` calibration scorecard in `fixtures/calibration/mode-c-app.scores.json` (run `node bin/dsaf.mjs scorecard --input <raw-score-input.json> --format markdown` on raw `before`/`after_track_a`/`after_track_b` inputs to validate and summarize a scorecard):
 
 | Pillar | Weight | Points/Step (+1) | Before | Track A (Pragmatic) | Track B (North-Star) |
 |---|---|---|---|---|---|
@@ -83,16 +83,20 @@ Each approved remediation track renders inside DSAF's single-file Comparison She
 
 ![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/public/assets/preview-shell-showcase.png)
 
-To audit a live multi-route application against `DESIGN.md` in `v2026.12.4`, pair static drift and adoption checks with the commands below (supporting lossless `--format dense` compression from both the command-line tool and the 16-tool Model Context Protocol server):
+To audit a live multi-route application against `DESIGN.md` in `v2026.12.4`, start with the reproducible fixture commands below (`manifest`, `ds-manifest`, `rules`, `doctor`), then run the live-server `runtime` and artifact-driven `baseline` / `--finding-baseline` commands against your running URL (`http://localhost:3000` here is an example) and generated `audit-summary.json` (supporting lossless `--format dense` compression from both the command-line tool and the 16-tool Model Context Protocol server):
 
 ```bash
+# Reproducible directly against the synthetic fixture:
 node bin/dsaf.mjs manifest --json
 node bin/dsaf.mjs ds-manifest fixtures/synthetic/mode-c-app --format dense
 node bin/dsaf.mjs rules --for src/styles.css --target fixtures/synthetic/mode-c-app --format dense
-node bin/dsaf.mjs runtime http://localhost:3000 --live --routes /,/dashboard --brand DESIGN.md --browser webkit --mask ".timestamp" --out audit-output/conformance/runtime.json
-node bin/dsaf.mjs baseline write --findings audit-output/conformance/audit-summary.json --out .dsaf/finding-baseline.json
-node bin/dsaf.mjs check fixtures/synthetic/mode-c-app --changed origin/main --finding-baseline .dsaf/finding-baseline.json --scope new --fail-on-new --format dense
 node bin/dsaf.mjs doctor . --refresh-receipts
+
+# Templates for a live development server and generated audit artifacts:
+# node bin/dsaf.mjs audit fixtures/synthetic/mode-c-app --out audit-output/conformance --json
+# node bin/dsaf.mjs runtime http://localhost:3000 --live --routes /,/dashboard --brand DESIGN.md --browser webkit --mask ".timestamp" --out audit-output/conformance/runtime.json
+# node bin/dsaf.mjs baseline write --findings audit-output/conformance/audit-summary.json --out .dsaf/finding-baseline.json
+# node bin/dsaf.mjs check fixtures/synthetic/mode-c-app --changed origin/main --finding-baseline .dsaf/finding-baseline.json --scope new --fail-on-new --format dense
 ```
 
 How these commands fit together:
@@ -101,7 +105,7 @@ How these commands fit together:
 - `dsaf ds-manifest` outputs the repository's non-scoring design system contract (`dsaf-ds-manifest/1`).
 - `dsaf rules --for <paths>` or `--diff <baseRef>` filters rules, token guidance, and `DESIGN.md` constraints strictly for modified paths (`dsaf-rules-for/1`).
 - `--format dense` reduces output volume by at least 50% without dropping finding fields.
-- Finding baselines key entries without line numbers (`relPath::ruleId::normalizedValue`, `componentOrRoute::storyId::ruleId`) so refactoring never invalidates legacy debt snapshots. Unbaselined findings surface as `dsaf/new-drift-finding`, while fixed entries appear in `resolvedBaselineEntries`.
+- Finding baselines (`dsaf-finding-baseline/2`) store line-independent entry objects (`{ ruleId, tier, file, snippetHash, occurrence, preciseHash? }`), so refactoring never creates new findings. Findings not matched by a baseline entry keep their original `ruleId`s (and emit a summary `dsaf/new-drift-finding` `Reflex` finding whenever any new `Floor` or `Reflex` finding occurs), while fixed entries appear in `resolvedBaselineEntries`.
 - `dsaf doctor` validates SHA-256 `evidence` receipt hashes in `.dsaf/waivers.json` and `scores.json`, reporting modified files as `receipt_drift` (`dsaf/waiver-receipt-drift`).
 - `dsaf classify-diff` and `--changed` categorize diffs as `"logic-only"`, `"appearance-only"`, or `"interaction-affecting"`.
 

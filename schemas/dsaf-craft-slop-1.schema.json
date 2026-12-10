@@ -259,7 +259,6 @@
           "severity",
           "file",
           "line",
-          "label",
           "message"
         ],
         "properties": {

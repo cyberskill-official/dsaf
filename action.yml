@@ -30,11 +30,11 @@ inputs:
     required: false
     default: ""
   extra-reports:
-    description: "Also write junit.xml, gl-code-quality-report.json, metrics.json and wcag-summary.md into out-dir (needs dsaf >= 0.19)"
+    description: "Also write junit.xml, gl-code-quality-report.json, metrics.json and wcag-summary.md into out-dir (needs dsaf >= 2026.12)"
     required: false
     default: "false"
   fail-on-floor:
-    description: "Fail the workflow if unwaivable Floor findings are active"
+    description: "Fail the workflow if active Floor findings remain"
     required: false
     default: "true"
   run-doctor:
@@ -69,7 +69,7 @@ outputs:
     description: "Path to generated SARIF 2.1.0 file"
     value: ${{ steps.audit.outputs.sarif-path }}
   floor-count:
-    description: "Active unwaivable Floor defect count"
+    description: "Active Floor defect count"
     value: ${{ steps.audit.outputs.floor-count }}
   reflex-count:
     description: "Active Reflex defect count"
@@ -296,6 +296,9 @@ runs:
           } else if (relTarget !== "" && !relTarget.startsWith("..")) {
             cliScope = relTarget;
           }
+          if (cliScope && cliScope.toLowerCase() === "new") {
+            cliScope = `./${cliScope}`;
+          }
 
           const OUT_RESERVED = [
             "audit-summary.json",
@@ -348,16 +351,6 @@ runs:
               process.exit(2);
             }
           }
-
-          if (fs.existsSync(resolvedOutDir)) {
-            for (const fname of OUT_RESERVED) {
-              const p = path.join(resolvedOutDir, fname);
-              if (fs.existsSync(p)) fs.unlinkSync(p);
-            }
-          }
-          if (directSarif && fs.existsSync(directSarif)) {
-            fs.unlinkSync(directSarif);
-          }
           process.stdout.write(JSON.stringify([".", cliScope, canonOutRel, canonSarifRel]));
         ')
         PREP_EXIT=$?
@@ -385,25 +378,73 @@ runs:
             ARGS+=(--junit "${EFFECTIVE_OUT_DIR}/junit.xml" --gitlab-codequality "${EFFECTIVE_OUT_DIR}/gl-code-quality-report.json" --metrics "${EFFECTIVE_OUT_DIR}/metrics.json" --wcag-summary "${EFFECTIVE_OUT_DIR}/wcag-summary.md")
           fi
           DSAF_VER_TRIMMED=$(printf '%s' "$DSAF_VERSION" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-          CLI_CMD=()
+          CLI_BIN=""
+          CLI_READY=1
           if [ -n "${DSAF_CLI_BIN:-}" ] && [ -f "${DSAF_CLI_BIN}" ]; then
-            CLI_CMD=(node "$DSAF_CLI_BIN")
+            CLI_BIN="$DSAF_CLI_BIN"
           elif [ "$DSAF_VER_TRIMMED" = "bundled" ] || [ -z "$DSAF_VER_TRIMMED" ]; then
-            CLI_CMD=(node "${DSAF_ACTION_PATH}/bin/dsaf.mjs")
+            CLI_BIN="${DSAF_ACTION_PATH}/bin/dsaf.mjs"
           else
-            # A pinned dsaf-version is installed into a private prefix from outside the audited checkout, so a node_modules
-            # directory or .npmrc committed there cannot choose the code that runs. The checkout is only the audit target.
-            DSAF_PREFIX="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dsaf-cli-${DSAF_VER_TRIMMED}"
-            if [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
-              mkdir -p "$DSAF_PREFIX"
+            # A pinned dsaf-version is installed into a private temp prefix from outside the audited checkout, so a
+            # node_modules directory or .npmrc committed there cannot choose the code that runs.
+            _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+            _TMP_BASE="${_TMP_BASE%/}"
+            _TMP_BASE="${_TMP_BASE%\\}"
+            DSAF_PREFIX=$(mktemp -d "${_TMP_BASE}/dsaf-cli-XXXXXX")
+            MKTEMP_EXIT=$?
+            if [ "$MKTEMP_EXIT" -ne 0 ] || [ -z "$DSAF_PREFIX" ] || [ ! -d "$DSAF_PREFIX" ]; then
+              echo "::error::Failed to create temp directory for @cyberskill/dsaf@${DSAF_VER_TRIMMED}."
+              CLI_READY=0
+              AUDIT_EXIT=3
+            else
               (cd "$DSAF_PREFIX" && npm install --prefix "$DSAF_PREFIX" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" >&2)
+              INSTALL_EXIT=$?
+              if [ "$INSTALL_EXIT" -ne 0 ] || [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
+                echo "::error::Failed to install @cyberskill/dsaf@${DSAF_VER_TRIMMED} (exit=${INSTALL_EXIT})."
+                rm -rf "$DSAF_PREFIX" 2>/dev/null || true
+                DSAF_PREFIX=""
+                CLI_READY=0
+                AUDIT_EXIT=3
+              else
+                CLI_BIN="$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"
+              fi
             fi
-            CLI_CMD=(node "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs")
           fi
-          "${CLI_CMD[@]}" "${ARGS[@]}"
-          AUDIT_EXIT=$?
+          if [ "$CLI_READY" -eq 1 ]; then
+            CLEAN_OUT_DIR="$EFFECTIVE_OUT_DIR" CLEAN_SARIF="$EFFECTIVE_SARIF" CLEAN_DOCTOR="$DSAF_RUN_DOCTOR" CLEAN_EXTRA="$DSAF_EXTRA_REPORTS" node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const outDir = process.env.CLEAN_OUT_DIR || "";
+              const sarif = process.env.CLEAN_SARIF || "";
+              const reserved = [
+                "audit-summary.json", "audit-summary.md", "recon.json", "tokens.json",
+                "runtime.json", "figma-diff.json", "figma-diff.md", "audit-diff.md",
+                ...(process.env.CLEAN_DOCTOR === "true" ? ["doctor.json"] : []),
+                ...(process.env.CLEAN_EXTRA === "true" ? ["junit.xml", "gl-code-quality-report.json", "metrics.json", "wcag-summary.md"] : []),
+              ];
+              const safeUnlink = (p) => {
+                try {
+                  const st = fs.lstatSync(p);
+                  if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(p);
+                } catch {}
+              };
+              if (outDir && fs.existsSync(outDir)) {
+                for (const fname of reserved) safeUnlink(path.join(outDir, fname));
+              }
+              if (sarif) safeUnlink(sarif);
+            '
+            node "$CLI_BIN" "${ARGS[@]}"
+            AUDIT_EXIT=$?
+          else
+            CLI_BIN=""
+            EFFECTIVE_OUT_DIR=""
+            EFFECTIVE_SARIF=""
+            SUMMARY_JSON=""
+            SUMMARY_MD=""
+          fi
         else
           AUDIT_EXIT=$PREP_EXIT
+          CLI_BIN=""
           EFFECTIVE_OUT_DIR=""
           EFFECTIVE_SARIF=""
           SUMMARY_JSON=""
@@ -425,15 +466,18 @@ runs:
           UPDATE_NOTICE=$(DSAF_UPD_JSON="$UPD_JSON" DSAF_RUNNING_VER="$RUNNING_VER" DSAF_UPD_MOD="${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" node --input-type=module -e '
             import { pathToFileURL } from "node:url";
             try {
+              const cleanVal = (s) => String(s || "").replace(/[\r\n\u0000-\u001f\u007f-\u009f]/g, "").trim();
               const { parseSemver, compareSemver } = await import(pathToFileURL(process.env.DSAF_UPD_MOD).href);
               const d = JSON.parse(process.env.DSAF_UPD_JSON || "{}");
-              const running = (process.env.DSAF_RUNNING_VER || d.currentVersion || "").trim();
-              const latest = String(d.latestVersion || "").trim();
+              const rawRunning = cleanVal(process.env.DSAF_RUNNING_VER || d.currentVersion);
+              const safeRunning = rawRunning && parseSemver(rawRunning) ? rawRunning : "";
+              const latest = cleanVal(d.latestVersion);
               const newer = latest && parseSemver(latest)
-                ? (running && parseSemver(running) ? compareSemver(latest, running) === 1 : Boolean(d.outdated))
+                ? (safeRunning ? compareSemver(latest, safeRunning) === 1 : Boolean(d.outdated))
                 : false;
               if (newer) {
-                console.log(`DSAF v${latest} is available (running v${running || "unknown"}). Use cyberskill-official/dsaf@v2026 or run npx @cyberskill/dsaf@latest update.`);
+                const majorTag = `v${String(latest).replace(/^v/i, "").split(".")[0]}`;
+                console.log(`DSAF v${latest} is available (running ${safeRunning ? `v${safeRunning}` : "unknown"}). Use cyberskill-official/dsaf@${majorTag} or run npx @cyberskill/dsaf@latest update.`);
               }
             } catch {}
           ')
@@ -442,7 +486,7 @@ runs:
           fi
         fi
 
-        OUT_AUDIT_EXIT="$AUDIT_EXIT" OUT_SUMMARY_JSON="$SUMMARY_JSON" OUT_SUMMARY_MD="$SUMMARY_MD" OUT_SARIF_PATH="$SARIF_PATH" OUT_SARIF_EXISTS="$SARIF_EXISTS" OUT_UPDATE_NOTICE="$UPDATE_NOTICE" node - "$GITHUB_OUTPUT" <<'EOF'
+        OUT_AUDIT_EXIT="$AUDIT_EXIT" OUT_CLI_BIN="$CLI_BIN" OUT_CLI_PREFIX="${DSAF_PREFIX:-}" OUT_SUMMARY_JSON="$SUMMARY_JSON" OUT_SUMMARY_MD="$SUMMARY_MD" OUT_SARIF_PATH="$SARIF_PATH" OUT_SARIF_EXISTS="$SARIF_EXISTS" OUT_UPDATE_NOTICE="$UPDATE_NOTICE" node - "$GITHUB_OUTPUT" <<'EOF'
         const fs = require("node:fs");
         const crypto = require("node:crypto");
         const [outPath] = process.argv.slice(2);
@@ -450,10 +494,12 @@ runs:
         let floor = 0;
         let reflex = 0;
         if (summaryPath && fs.existsSync(summaryPath)) {
-          const data = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
-          const counts = data.ciGate || data.ci?.counts || data.tokens?.ciFindings?.counts || {};
-          floor = Number(counts.floor || 0);
-          reflex = Number(counts.reflex || 0);
+          try {
+            const data = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+            const counts = data.ciGate || data.ci?.counts || data.tokens?.ciFindings?.counts || {};
+            floor = Number(counts.floor || 0);
+            reflex = Number(counts.reflex || 0);
+          } catch {}
         }
         const pairs = [
           ["audit-exit", process.env.OUT_AUDIT_EXIT ?? ""],
@@ -464,11 +510,54 @@ runs:
           ["update-notice", process.env.OUT_UPDATE_NOTICE ?? ""],
           ["floor-count", String(floor)],
           ["reflex-count", String(reflex)],
+          ["cli-bin", process.env.OUT_CLI_BIN ?? ""],
+          ["cli-prefix", process.env.OUT_CLI_PREFIX ?? ""],
         ];
         const delim = `DSAF_EOF_${crypto.randomBytes(12).toString("hex")}`;
         const chunk = pairs.map(([k, v]) => `${k}<<${delim}\n${String(v).replaceAll(delim, "")}\n${delim}\n`).join("");
         fs.appendFileSync(outPath, chunk);
+        const stepSummaryPath = process.env.GITHUB_STEP_SUMMARY || "";
+        const summaryMdPath = process.env.OUT_SUMMARY_MD || "";
+        if (stepSummaryPath && summaryMdPath && fs.existsSync(summaryMdPath)) {
+          try {
+            const truncateMd = (md, maxBytes, suffix) => {
+              if (Buffer.byteLength(md, "utf8") <= maxBytes) return md;
+              let lo = 0;
+              let hi = md.length;
+              while (lo < hi) {
+                const mid = (lo + hi + 1) >> 1;
+                if (Buffer.byteLength(md.slice(0, mid), "utf8") <= maxBytes) lo = mid;
+                else hi = mid - 1;
+              }
+              let end = lo;
+              const nl = md.lastIndexOf("\n", end);
+              if (nl > 0) end = nl;
+              let kept = md.slice(0, end);
+              let inFence = null;
+              for (const line of kept.split("\n")) {
+                const m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+                if (!m) continue;
+                const ch = m[1][0];
+                const len = m[1].length;
+                if (!inFence) inFence = { ch, len };
+                else if (ch === inFence.ch && len >= inFence.len && /^ {0,3}(?:`{3,}|~{3,})\s*$/.test(line)) inFence = null;
+              }
+              if (inFence) kept += `\n${inFence.ch.repeat(inFence.len)}`;
+              return kept + suffix;
+            };
+            const rawMd = fs.readFileSync(summaryMdPath, "utf8");
+            const upd = process.env.OUT_UPDATE_NOTICE ? `\n\n> **Update notice:** ${process.env.OUT_UPDATE_NOTICE}` : "";
+            const header = `### DSAF Audit Summary (Floor: ${floor}, Reflex: ${reflex})\n\n`;
+            const suffix = "\n\n*(Truncated by DSAF Action)*";
+            const maxBodyBytes = Math.max(4096, 900 * 1024 - Buffer.byteLength(header + upd + suffix, "utf8"));
+            const clippedMd = truncateMd(rawMd, maxBodyBytes, suffix);
+            fs.appendFileSync(stepSummaryPath, `${header}${clippedMd}${upd}\n`);
+          } catch {}
+        }
         EOF
+        if [ -n "${DSAF_PREFIX:-}" ] && { [ "${DSAF_RUN_DOCTOR:-false}" != "true" ] || [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; }; then
+          rm -rf "$DSAF_PREFIX" 2>/dev/null || true
+        fi
         if [ "$AUDIT_EXIT" -ge 2 ] || { [ "$AUDIT_EXIT" -ne 0 ] && [ ! -f "$SUMMARY_JSON" ]; }; then
           echo "::error::DSAF audit failed with fatal error (audit-exit=${AUDIT_EXIT}, summary missing or config error)."
           exit "$AUDIT_EXIT"
@@ -484,6 +573,10 @@ runs:
         DSAF_OUT_DIR: ${{ inputs.out-dir }}
         DSAF_SARIF_FILE: ${{ inputs.sarif-file }}
         DSAF_VERSION: ${{ inputs.dsaf-version }}
+        DSAF_GATE_PROFILE: ${{ inputs.profile }}
+        DSAF_RULE_SET: ${{ inputs.rule-set }}
+        DSAF_AUDIT_CLI_BIN: ${{ steps.audit.outputs.cli-bin }}
+        DSAF_AUDIT_CLI_PREFIX: ${{ steps.audit.outputs.cli-prefix }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
         set +e
@@ -682,6 +775,9 @@ runs:
           } else if (relTarget !== "" && !relTarget.startsWith("..")) {
             cliScope = relTarget;
           }
+          if (cliScope && cliScope.toLowerCase() === "new") {
+            cliScope = `./${cliScope}`;
+          }
 
           const docFile = path.join(resolvedOutDir, "doctor.json");
           assertNotSymlink(docFile, "doctor.json");
@@ -702,7 +798,6 @@ runs:
             }
           }
 
-          if (fs.existsSync(resolvedOutDir) && fs.existsSync(docFile)) fs.unlinkSync(docFile);
           const docOutRel = canonOutRel === "." ? "doctor.json" : `${canonOutRel}/doctor.json`;
           process.stdout.write(JSON.stringify([".", cliScope, docOutRel]));
         ')
@@ -715,25 +810,78 @@ runs:
           if [ -n "$DOC_EFFECTIVE_SCOPE" ]; then
             DOCTOR_ARGS+=(--scope "$DOC_EFFECTIVE_SCOPE")
           fi
-          DSAF_VER_TRIMMED=$(printf '%s' "$DSAF_VERSION" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-          if [ -n "${DSAF_CLI_BIN:-}" ] && [ -f "${DSAF_CLI_BIN}" ]; then
-            node "$DSAF_CLI_BIN" "${DOCTOR_ARGS[@]}"
-          elif [ "$DSAF_VER_TRIMMED" = "bundled" ] || [ -z "$DSAF_VER_TRIMMED" ]; then
-            node "${DSAF_ACTION_PATH}/bin/dsaf.mjs" "${DOCTOR_ARGS[@]}"
-          else
-            # A pinned dsaf-version is installed into a private prefix from outside the audited checkout, so a node_modules
-            # directory or .npmrc committed there cannot choose the code that runs. The checkout is only the audit target.
-            DSAF_PREFIX="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/dsaf-cli-${DSAF_VER_TRIMMED}"
-            if [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
-              mkdir -p "$DSAF_PREFIX"
-              (cd "$DSAF_PREFIX" && npm install --prefix "$DSAF_PREFIX" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" >&2)
-            fi
-            node "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" "${DOCTOR_ARGS[@]}"
+          if [ -n "${DSAF_GATE_PROFILE:-}" ]; then
+            DOCTOR_ARGS+=(--profile "$DSAF_GATE_PROFILE")
           fi
-          DOCTOR_EXIT=$?
+          if [ -n "${DSAF_RULE_SET:-}" ]; then
+            DOCTOR_ARGS+=(--rule-set "$DSAF_RULE_SET")
+          fi
+          DSAF_VER_TRIMMED=$(printf '%s' "$DSAF_VERSION" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          DOC_CLI_BIN=""
+          DOC_CLI_READY=1
+          if [ -n "${DSAF_AUDIT_CLI_BIN:-}" ] && [ -f "${DSAF_AUDIT_CLI_BIN}" ]; then
+            DOC_CLI_BIN="$DSAF_AUDIT_CLI_BIN"
+          elif [ -n "${DSAF_CLI_BIN:-}" ] && [ -f "${DSAF_CLI_BIN}" ]; then
+            DOC_CLI_BIN="$DSAF_CLI_BIN"
+          elif [ "$DSAF_VER_TRIMMED" = "bundled" ] || [ -z "$DSAF_VER_TRIMMED" ]; then
+            DOC_CLI_BIN="${DSAF_ACTION_PATH}/bin/dsaf.mjs"
+          else
+            # A pinned dsaf-version is installed into a private temp prefix from outside the audited checkout, so a
+            # node_modules directory or .npmrc committed there cannot choose the code that runs.
+            _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+            _TMP_BASE="${_TMP_BASE%/}"
+            _TMP_BASE="${_TMP_BASE%\\}"
+            DSAF_PREFIX=$(mktemp -d "${_TMP_BASE}/dsaf-cli-XXXXXX")
+            MKTEMP_EXIT=$?
+            if [ "$MKTEMP_EXIT" -ne 0 ] || [ -z "$DSAF_PREFIX" ] || [ ! -d "$DSAF_PREFIX" ]; then
+              echo "::error::Failed to create temp directory for @cyberskill/dsaf@${DSAF_VER_TRIMMED} for doctor."
+              DOC_CLI_READY=0
+              DOCTOR_EXIT=3
+            else
+              (cd "$DSAF_PREFIX" && npm install --prefix "$DSAF_PREFIX" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@cyberskill/dsaf@${DSAF_VER_TRIMMED}" >&2)
+              DOC_INSTALL_EXIT=$?
+              if [ "$DOC_INSTALL_EXIT" -ne 0 ] || [ ! -f "$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs" ]; then
+                echo "::error::Failed to install @cyberskill/dsaf@${DSAF_VER_TRIMMED} for doctor (exit=${DOC_INSTALL_EXIT})."
+                rm -rf "$DSAF_PREFIX" 2>/dev/null || true
+                DSAF_PREFIX=""
+                DOC_CLI_READY=0
+                DOCTOR_EXIT=3
+              else
+                DOC_CLI_BIN="$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"
+                DOC_OWNED_PREFIX="$DSAF_PREFIX"
+              fi
+            fi
+          fi
+          if [ "$DOC_CLI_READY" -eq 1 ]; then
+            CLEAN_DOC_JSON="$DOCTOR_JSON" node -e '
+              const fs = require("node:fs");
+              const p = process.env.CLEAN_DOC_JSON || "";
+              if (!p) process.exit(0);
+              try {
+                const st = fs.lstatSync(p);
+                if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(p);
+              } catch {}
+            '
+            node "$DOC_CLI_BIN" "${DOCTOR_ARGS[@]}"
+            DOCTOR_EXIT=$?
+          else
+            DOCTOR_JSON=""
+          fi
         else
           DOCTOR_EXIT=$DOC_PREP_EXIT
           DOCTOR_JSON=""
+        fi
+        if [ -n "${DOC_OWNED_PREFIX:-}" ]; then
+          rm -rf "$DOC_OWNED_PREFIX" 2>/dev/null || true
+        fi
+        _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+        _TMP_BASE="${_TMP_BASE%/}"
+        _TMP_BASE="${_TMP_BASE%\\}"
+        EXPECTED_TMP_BASE="${_TMP_BASE}/dsaf-cli-"
+        if [ -n "${DSAF_AUDIT_CLI_PREFIX:-}" ]; then
+          case "$DSAF_AUDIT_CLI_PREFIX" in
+            "${EXPECTED_TMP_BASE}"*) rm -rf "$DSAF_AUDIT_CLI_PREFIX" 2>/dev/null || true ;;
+          esac
         fi
         set -e
         OUT_DOC_EXIT="$DOCTOR_EXIT" node - "$GITHUB_OUTPUT" <<'EOF'
@@ -749,7 +897,7 @@ runs:
           exit "$DOCTOR_EXIT"
         fi
         if [ "$DOCTOR_EXIT" -ne 0 ]; then
-          echo "::warning::DSAF Doctor reported active Floor defects (exit=${DOCTOR_EXIT})."
+          echo "::warning::DSAF Doctor reported issues requiring attention (exit=${DOCTOR_EXIT})."
         fi
 
     - name: Upload SARIF 2.1.0 to GitHub Code Scanning
@@ -776,7 +924,24 @@ runs:
           const mdPath = process.env.SUMMARY_MD;
           if (!mdPath || !fs.existsSync(mdPath)) return;
           const raw = fs.readFileSync(mdPath, "utf8");
-          const clipped = raw.length > 60000 ? raw.slice(0, 60000) + "\n\n*(Truncated by DSAF Action)*" : raw;
+          const truncateMd = (md, maxChars, suffix) => {
+            if (md.length <= maxChars) return md;
+            let cut = md.lastIndexOf("\n", maxChars);
+            if (cut <= 0) cut = maxChars;
+            let kept = md.slice(0, cut);
+            let inFence = null;
+            for (const line of kept.split("\n")) {
+              const m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+              if (!m) continue;
+              const ch = m[1][0];
+              const len = m[1].length;
+              if (!inFence) inFence = { ch, len };
+              else if (ch === inFence.ch && len >= inFence.len && /^ {0,3}(?:`{3,}|~{3,})\s*$/.test(line)) inFence = null;
+            }
+            if (inFence) kept += `\n${inFence.ch.repeat(inFence.len)}`;
+            return kept + suffix;
+          };
+          const clipped = truncateMd(raw, 60000, "\n\n*(Truncated by DSAF Action)*");
           const updTip = process.env.UPDATE_NOTICE ? `\n\n> **Update notice:** ${process.env.UPDATE_NOTICE}` : "";
           const body = `${marker}\n### DSAF Audit Summary (Floor: ${process.env.FLOOR_COUNT}, Reflex: ${process.env.REFLEX_COUNT})\n\n${clipped}${updTip}`;
           const { owner, repo } = context.repo;

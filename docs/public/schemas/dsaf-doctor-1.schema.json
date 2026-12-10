@@ -10,8 +10,7 @@
     "target",
     "passed",
     "summary",
-    "checks",
-    "designMdSummary"
+    "checks"
   ],
   "properties": {
     "schema": {
@@ -98,7 +97,10 @@
       }
     },
     "designMdSummary": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "required": [
         "file",
         "format",

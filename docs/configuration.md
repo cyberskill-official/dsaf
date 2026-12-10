@@ -31,9 +31,9 @@ The output reports `path`, `sources` (every configuration in the inheritance cha
 
 - DSAF searches upward from the target directory for the nearest `dsaf.config.json`, stopping at the repository root (the directory containing `.git`). In a monorepo, individual packages can maintain separate policies.
 - Directories above the repository root are never read. Outside a Git repository, only the target directory itself is searched.
-- Pass `--config <file>` on `dsaf check`, `dsaf audit`, or `dsaf hook check` to specify a file explicitly.
+- Pass `--config <file>` on `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, or `dsaf doctor` to specify a file explicitly.
 - Only one discovered `dsaf.config.json` applies; parent files are not merged implicitly unless referenced through `extends`.
-- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf baseline write`, and `dsaf baseline prune` read `dsaf.config.json`. `dsaf runtime` does not read it; pass `--profile` and `--rule-set` on the command line instead.
+- `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf config`, and repository scans in `dsaf baseline write` / `dsaf baseline prune` (`--findings <file>` uses that precomputed file instead) read `dsaf.config.json`. `dsaf runtime` does not read it; pass `--profile` and `--rule-set` on the command line instead.
 
 ## Configuration keys
 
@@ -49,7 +49,7 @@ Any key not listed below fails validation with exit code `2`.
 | `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the configuration file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
-| `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing both `approvedBy` and `expires` to waive Floor findings. |
+| `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
 
 All rule identifiers are listed in the [Rule Reference](rules-reference.md).
@@ -58,6 +58,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 
 - Values starting with `.` or `/` resolve relative to the file containing `extends`; pointing to a directory loads its `dsaf.config.json`.
 - Bare package names resolve upward through `node_modules/<package>` (reading either the specified file or the package's `dsaf.config.json`).
+- For auto-discovered `dsaf.config.json` files, both the configuration file itself and any `extends` targets (relative paths, symlinks, or `node_modules` walks) must stay within the repository root. Pass `--config <file>` to extend shared policy files outside the repository.
 - When given an array, later parents override earlier parents, and the child configuration overrides all parents.
 - `rules` merges key by key; `ignores` and `locked` concatenate; all other keys replace parent values.
 - Circular references, inheritance chains deeper than 8 levels, or missing parents exit with code `2`.
@@ -69,7 +70,7 @@ Organizations can lock baseline standards in a shared parent configuration:
 - Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, or `"ignores"` rejects any child value that differs from the parent.
 - Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
 
-Any lock violation — including passing a different `--profile` flag on the command line when `profile` is locked — exits with code `2` and names the locking configuration file.
+Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
 
 ## Precedence order
 
@@ -80,11 +81,11 @@ Highest precedence first:
 | Profile | `--profile` flag | `profile` in `dsaf.config.json` | `DSAF_PROFILE` environment variable | `wcag22-aa` |
 | Rule set | `--rule-set` flag | `ruleSet` in `dsaf.config.json` | none | — |
 | Fail on unanalyzed files | Enabled if either `--fail-on-unanalysed` or `failOnUnanalysed` is `true` | — | — | — |
-| File size limit | `--max-file-size` (`hook check`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` |
+| File size limit | `--max-file-size` (`check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` |
 
 `rules` and `ignores` are configured exclusively in `dsaf.config.json`.
 
-`--profile` and `--rule-set` are supported by `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf runtime`, `dsaf baseline write`, and `dsaf baseline prune`. Baselines record the profile and rule set used when created; later diffs under another gate emit a single warning without altering counts or verdicts.
+`--profile` and `--rule-set` are supported by `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf runtime`, `dsaf baseline write`, `dsaf baseline prune`, and `dsaf diff`. Baselines record the profile and rule set used when created; later diffs under another gate emit a single warning without altering counts or verdicts.
 
 Execution flags (`--jobs`, `--cache`, `--cache-dir`, `--fail-on`, `--fail-on-unused-ignores`) are runtime controls and have no `dsaf.config.json` keys.
 
@@ -117,7 +118,7 @@ Waivers are stored outside `dsaf.config.json` so policy changes and temporary ex
 Every central waiver entry requires `rule`, `reason`, `owner`, and either `files` (a glob or array of globs) or `file` + `snippetHash` (SHA-256 of the trimmed source line). `expires`, `ticket`, and `approvedBy` are optional. Unknown keys, unknown rule identifiers, or boilerplate reasons exit with code `2`.
 
 - Expired waivers suppress nothing and emit `dsaf/waiver-expired` (`Reflex`).
-- Waiving a `Floor` rule requires both `"allowFloorWaivers": true` in `dsaf.config.json` and both `approvedBy` and `expires` on the waiver entry.
+- Waiving a `Floor` rule requires both `"allowFloorWaivers": true` in `dsaf.config.json` and `owner`, `approvedBy`, and non-expired `expires` (`YYYY-MM-DD >= today`) on the waiver entry.
 - Integrity rules with basis `meta` cannot be waived.
 
 ## Integrity receipts, provenance, and manifest coverage
@@ -137,7 +138,7 @@ Every central waiver entry requires `rule`, `reason`, `owner`, and either `files
 ```json
 {
   "na_justifications": {
-    "D5": {
+    "DS05": {
       "reason": "No motion animations ship on this static documentation surface.",
       "owner": "design-systems-lead",
       "verifiedBy": "audit-runtime",

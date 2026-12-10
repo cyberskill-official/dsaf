@@ -39,8 +39,7 @@
         "latestVersion",
         "outdated",
         "fromCache",
-        "checkedAt",
-        "reason"
+        "checkedAt"
       ],
       "properties": {
         "ok": {

@@ -93,7 +93,7 @@ export function runCase(c, ws) {
       encoding: "utf8",
       maxBuffer: 256 * 1024 * 1024,
       // DSAF_PROFILE is blanked so the default gate profile applies even when the caller runs self-tests under `strict`.
-      env: { ...process.env, SOURCE_DATE_EPOCH: "1700000000", DSAF_NO_UPDATE_CHECK: "1", DSAF_OFFLINE: "1", DSAF_PROFILE: "", HOME: home, USERPROFILE: home, NO_COLOR: "1", ...c.env },
+      env: { ...process.env, SOURCE_DATE_EPOCH: "1700000000", DSAF_NO_UPDATE_CHECK: "1", DSAF_OFFLINE: "1", DSAF_PROFILE: "", DSAF_UPDATE_CACHE: "", DSAF_UPDATE_CACHE_DIR: "", HOME: home, USERPROFILE: home, NO_COLOR: "1", ...c.env },
     });
     status = res.status;
     text = res.stdout || "";
@@ -115,3 +115,99 @@ export function runCase(c, ws) {
 const HELPERS = {
   "hook-findings": { name: "hook-findings", args: ["hook", "check", "@/repo/index.html", "--tier", "all", "--json"], exit: [0, 1], save: "@/out/findings.json" },
 };
+
+/** Minimal non-happy-path workspace: no DTCG tokens, no DESIGN.md (plus a Schema-B repo), adoption-low trigger, all-NA scorecard. */
+export function makeMinimalWorkspace() {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-schemas-min-")));
+  for (const d of ["repo/src", "repo-schema-b", "repo-schema-a-nested", "inputs", "out", "home/.dsaf"]) mkdirSync(join(tmp, d), { recursive: true });
+  writeFileSync(join(tmp, "repo/package.json"), JSON.stringify({ name: "plain-consumer-app", private: true, dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+  writeFileSync(join(tmp, "repo/src/styles.css"), ".card { display: flex; }\n");
+  const rawButtons = Array.from({ length: 10 }, (_, i) => `<button type="button">Raw ${i}</button>`).join("");
+  writeFileSync(join(tmp, "repo/src/App.jsx"), `import { Button } from "@acme/ui";\nexport function App() { return <div><Button>Ok</Button>${rawButtons}</div>; }\n`);
+  writeFileSync(join(tmp, "repo/index.html"), '<!doctype html><html lang="en"><head><title>Plain</title></head><body><main><h1>Plain</h1><button type="button">Go</button></main></body></html>\n');
+  writeFileSync(join(tmp, "repo-schema-b/DESIGN.md"), "# Plain System\n\n## 1. Visual Theme\nCanvas #ffffff and ink #0f172a.\n");
+  writeFileSync(join(tmp, "repo-schema-b/index.html"), '<!doctype html><html lang="en"><head><title>Schema B</title></head><body><main><h1>Schema B</h1></main></body></html>\n');
+  writeFileSync(
+    join(tmp, "repo-schema-a-nested/DESIGN.md"),
+    [
+      "---",
+      "name: Nested System",
+      "colors:",
+      '  primary: "#1d4ed8"',
+      '  on-primary: "#ffffff"',
+      '  background: "#ffffff"',
+      '  surface: "#f8fafc"',
+      '  text: "#0f172a"',
+      "  dark:",
+      '    primary: "#60a5fa"',
+      '    on-primary: "#0f172a"',
+      '    background: "#0b1120"',
+      '    surface: "#111827"',
+      '    text: "#f8fafc"',
+      "typography:",
+      "  weight-regular: 400",
+      "  weight-semibold: 600",
+      "  body:",
+      "    font: Inter",
+      "    size: 16px",
+      "components:",
+      '  button: "Primary CTA"',
+      "  tags:",
+      '    - "primary"',
+      '    - "secondary"',
+      "  button-primary:",
+      '    font-weight: "{typography.weight-semibold}"',
+      "---",
+      "# Nested System",
+    ].join("\n") + "\n"
+  );
+  writeFileSync(join(tmp, "repo-schema-a-nested/index.html"), '<!doctype html><html lang="en"><head><title>Nested</title></head><body><main><h1>Nested</h1></main></body></html>\n');
+  mkdirSync(join(tmp, "repo-schema-a-seq"), { recursive: true });
+  writeFileSync(
+    join(tmp, "repo-schema-a-seq/DESIGN.md"),
+    [
+      "---",
+      'name: "Seq Category System"',
+      "colors:",
+      '  - "#1d4ed8"',
+      "typography:",
+      "  - Inter",
+      "components:",
+      "  - Button",
+      "---",
+      "# Seq Category System",
+    ].join("\n") + "\n"
+  );
+  writeFileSync(join(tmp, "inputs/empty-figma.json"), JSON.stringify({}));
+  writeFileSync(
+    join(tmp, "inputs/craft-slop-nolabel.json"),
+    JSON.stringify({
+      tinyText: [{ selector: ".note", text: "Footnote", fontSize: 10 }],
+      controlRows: [[{ tag: "button", height: 32 }, { tag: "button", height: 40 }]],
+    })
+  );
+  writeFileSync(
+    join(tmp, "inputs/arr-findings.json"),
+    JSON.stringify([{ ruleId: "dsaf/custom-check", tier: "reflex", file: "src/styles.css", line: 1, message: "Minimal array finding" }])
+  );
+  writeFileSync(
+    join(tmp, "inputs/min-runtime.json"),
+    JSON.stringify({
+      schema: "dsaf-runtime/2",
+      files: [{ file: "index.html", computedVars: { "--brand-x": "#1d4ed8", "--shipped-only": "#0f766e" } }],
+    })
+  );
+  writeFileSync(
+    join(tmp, "home/.dsaf/update-check.json"),
+    JSON.stringify({ ok: true, checkedAt: new Date().toISOString(), currentVersion: PKG_VERSION, latestVersion: PKG_VERSION, outdated: false })
+  );
+  writeFileSync(
+    join(tmp, "inputs/all-na-scorecard.json"),
+    JSON.stringify({
+      type: "visual",
+      before: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`V${String(i + 1).padStart(2, "0")}`, { score: "N/A", findings: [] }])),
+      na_justifications: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`V${String(i + 1).padStart(2, "0")}`, { reason: "All criteria intentionally marked N/A for non-happy-path schema check.", owner: "dsaf-test", verifiedBy: "human" }])),
+    })
+  );
+  return { tmp, done: new Map(), cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
+}

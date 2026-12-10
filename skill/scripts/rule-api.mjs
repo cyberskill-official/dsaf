@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 const META_KEYS = ["id", "tier", "defaultLevel", "shortDescription", "help", "basis", "standards", "rationale", "fixable", "maturity", "since"];
 const SURFACES = ["element"];
 const REGISTRY = new Map();
+const DEFINED_RULES = new WeakSet();
 
 export function defineRule(rule) {
   const meta = rule && rule.meta;
@@ -26,11 +27,13 @@ export function defineRule(rule) {
   if (missing.length > 0) throw new Error(`defineRule(${meta.id}): meta is missing ${missing.join(", ")}`);
   if (!["floor", "reflex", "finish"].includes(meta.tier)) throw new Error(`defineRule(${meta.id}): meta.tier must be floor, reflex or finish`);
   if (!["error", "warning", "note"].includes(meta.defaultLevel)) throw new Error(`defineRule(${meta.id}): meta.defaultLevel must be error, warning or note`);
-  return Object.freeze({ meta: Object.freeze({ ...meta }), create: rule.create });
+  const defined = Object.freeze({ meta: Object.freeze({ ...meta }), create: rule.create });
+  DEFINED_RULES.add(defined);
+  return defined;
 }
 
 export function registerRule(rule) {
-  const defined = Object.isFrozen(rule) && rule.meta ? rule : defineRule(rule);
+  const defined = DEFINED_RULES.has(rule) ? rule : defineRule(rule);
   if (REGISTRY.has(defined.meta.id)) throw new Error(`registerRule: '${defined.meta.id}' is already registered`);
   REGISTRY.set(defined.meta.id, defined);
   return defined;
@@ -50,8 +53,17 @@ export function elementVisitor(host) {
     const { id, tier, defaultLevel } = rule.meta;
     const created = rule.create({
       filePath: host.filePath,
-      report({ node = null, offset = node ? node.start : 0, message }) {
-        host.findings.push({ file: host.filePath, line: host.lineOf(offset), ruleId: id, tier, severity: defaultLevel, message });
+      report(arg = {}) {
+        const { node = null, offset, message } = arg && typeof arg === "object" ? arg : {};
+        const resolvedOffset = offset ?? (node ? node.start : 0) ?? 0;
+        host.findings.push({
+          file: host.filePath,
+          line: host.lineOf(resolvedOffset),
+          ruleId: id,
+          tier,
+          severity: defaultLevel,
+          message: String(message ?? id),
+        });
       },
     }) || {};
     const unknown = Object.keys(created).filter((k) => !SURFACES.includes(k));
@@ -94,12 +106,22 @@ async function runSelfTest() {
   ]);
   registerRule({ meta: { ...meta, id: "acme/no-bar" }, create: () => ({ declaration() {} }) });
   assert.throws(() => elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1 }), /unknown handler 'declaration'/);
+  assert.throws(
+    () => registerRule(Object.freeze({ meta: Object.freeze({ ...meta, id: "InvalidRuleId", tier: "bogus" }), create: () => ({}) })),
+    /invalid meta\.id/,
+    "Arbitrary frozen objects must not bypass defineRule validation"
+  );
 
   // End to end through the real scanner: the migrated rule still fires from its own file.
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   REGISTRY.delete("acme/no-bar");
+  REGISTRY.set("acme/report-default", defineRule({ meta: { ...meta, id: "acme/report-default" }, create: (ctx) => ({ element: () => ctx.report() }) }));
+  const defFindings = [];
+  elementVisitor({ filePath: "a.html", findings: defFindings, lineOf: (o) => o + 1 })({ tag: "div", start: 7 });
+  assert.equal(defFindings.find((f) => f.ruleId === "acme/report-default")?.line, 1);
+  REGISTRY.delete("acme/report-default");
   const { checkFile } = await import("./dsaf-hook.mjs");
   const dir = mkdtempSync(join(tmpdir(), "dsaf-rule-api-"));
   try {

@@ -35,10 +35,17 @@ jobs:
           fi
           tag="v$(node -p 'require("./package.json").version')"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
             echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists: nothing to release."
-          else
+          elif [ "$RC" -eq 2 ]; then
             echo "release=true" >> "$GITHUB_OUTPUT"; echo "$tag has no tag yet: releasing."
+          else
+            echo "ERROR: git ls-remote failed with exit code $RC." >&2
+            exit "$RC"
           fi
 
   # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke) for this exact SHA.
@@ -87,7 +94,7 @@ jobs:
               console.error("ERROR: npm pack --dry-run --json produced an empty file list.");
               process.exit(1);
             }
-            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
+            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|tests|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
             const leaked = files.filter((p) => forbiddenRe.test(p));
             if (leaked.length > 0) {
               console.error("ERROR: non-publishable repo path(s) leaked into npm tarball:", leaked);
@@ -155,6 +162,11 @@ jobs:
               }
             }
 
+            const npmTagRe = /^[A-Za-z0-9._-]+$/;
+            if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major)) || /[\r\n]/.test(String(skipReason))) {
+              console.error(`Invalid release metadata for GITHUB_OUTPUT: npm_tag=${JSON.stringify(npmTag)} major=${JSON.stringify(major)}`);
+              process.exit(1);
+            }
             const outFile = process.env.GITHUB_OUTPUT;
             if (outFile) {
               appendFileSync(
@@ -257,7 +269,7 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
         run: |
-          awk -v h="## $TAG " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
+          awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
           pre=""; if [ "$NPM_TAG" != "latest" ]; then pre="--prerelease"; fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \

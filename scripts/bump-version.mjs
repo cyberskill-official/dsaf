@@ -14,11 +14,16 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "plugins", ".claude-plugin", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
 // History and records of past releases keep the version they were written for.
-const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/results.json"]);
-const SKIP_DIRS = new Set(["node_modules", ".git", ".cache"]);
-const SKIP_LINE = /What.s New in|compareSemver\(|since: "/;
+const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/package-lock.json", "docs/package-lock.json", "benchmarks/comparison/results.json", "benchmarks/accuracy/SCORECARD.md", "benchmarks/accuracy/scorecard.json"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "cache", "dist"]);
+const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*/;
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|html|css|txt)$/;
-const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function makeVersionRe(version, global = false) {
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:(?<=[^0-9A-Za-z.]|^)|(?<=(?:^|[^0-9A-Za-z.])[vV]))${escaped}(?!\\.\\d|[0-9A-Za-z-+])`, global ? "g" : "");
+}
 
 function* walk(abs) {
   const st = statSync(abs);
@@ -31,6 +36,7 @@ function* walk(abs) {
 
 function occurrences(version) {
   const hits = [];
+  const verMatchRe = makeVersionRe(version, false);
   for (const r of ROOTS) {
     let files;
     try {
@@ -42,7 +48,7 @@ function occurrences(version) {
       const rel = relative(ROOT, file).split("\\").join("/");
       if (SKIP_FILES.has(rel) || !TEXT_EXT.test(rel)) continue;
       const lines = readFileSync(file, "utf8").split("\n");
-      const idx = lines.flatMap((l, i) => (l.includes(version) && !SKIP_LINE.test(l) ? [i] : []));
+      const idx = lines.flatMap((l, i) => (verMatchRe.test(l) && !SKIP_LINE.test(l) ? [i] : []));
       if (idx.length) hits.push({ file, rel, lines, idx });
     }
   }
@@ -69,8 +75,9 @@ if (arg === current) {
   process.exit(2);
 }
 const hits = occurrences(current);
+const verRe = makeVersionRe(current, true);
 for (const h of hits) {
-  for (const i of h.idx) h.lines[i] = h.lines[i].split(current).join(arg);
+  for (const i of h.idx) h.lines[i] = h.lines[i].replace(verRe, arg);
   writeFileSync(h.file, h.lines.join("\n"));
 }
 console.log(`BUMPED ${current} -> ${arg}: ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files.`);
