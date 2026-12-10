@@ -14,7 +14,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 - **47 official W3C ACT Rules cases (`act`):** The first two `failed` and first two `passed` HTML cases across 12 W3C ACT rules (`24` defect pages, `23` clean pages).
 - **5 clean control pages (`controls`):** Clean baseline patterns.
 
-**Uniform scoring rule:** A page counts as reported when a tool emits at least one error- or violation-level finding mapped to a WCAG Level A or AA requirement (`Floor` and `Reflex` for DSAF; `Finish` and `needsReview` excluded).
+**Uniform scoring rule:** DSAF runs `dsaf runtime <url> --json --profile strict`. For the seven other tools (and `axe-core` findings run inside DSAF), a page counts as reported when a tool emits at least one error- or violation-level finding mapped to a WCAG Level A or AA requirement (`needsReview` and advisory/best-practice findings excluded). For DSAF's own rules, all `Floor` and `Reflex` findings count (including engineering and design-system checks beyond WCAG A or AA), while `Finish` findings and `needsReview` entries are excluded.
 
 ### Overall results (all 78 pages: 45 defect, 33 clean)
 

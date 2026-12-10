@@ -2574,8 +2574,21 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         ldReplacements.push(String(res ?? branchExpr));
         return `\u0001LD:${idx}\u0001`;
       });
+      const MAX_COMP_LEN = 32_768;
       const outerResolved = resolveLinearCssVars(skeleton, nextStack, modeHintKey, reqLdMode);
-      return outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => ldReplacements[Number(idx)]);
+      let totalLen = 0;
+      let capped = false;
+      const expanded = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => {
+        const rep = ldReplacements[Number(idx)] ?? "";
+        if (capped) return "";
+        if (totalLen + rep.length > MAX_COMP_LEN) {
+          capped = true;
+          return rep.slice(0, Math.max(0, MAX_COMP_LEN - totalLen));
+        }
+        totalLen += rep.length;
+        return rep;
+      });
+      return expanded.length > MAX_COMP_LEN ? expanded.slice(0, MAX_COMP_LEN) : expanded;
     }
     return resolveLinearCssVars(effStr, nextStack, modeHintKey, reqLdMode);
   };
@@ -3668,7 +3681,31 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   const aliases = new Map();
   const fallbacks = new Map();
   const composites = new Map();
-  const st = statSync(abs);
+  let lst;
+  try {
+    lst = lstatSync(abs);
+  } catch {
+    throw new Error(`Tokens target not found: ${abs}`);
+  }
+  let st;
+  try {
+    st = statSync(abs);
+  } catch {
+    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink tokens target: ${abs}`);
+    throw new Error(`Tokens target not found: ${abs}`);
+  }
+  if (lst.isSymbolicLink()) {
+    const allowedRoot = findGitRoot(dirname(abs)) || dirname(abs);
+    let realAbs = null;
+    try {
+      realAbs = realpathSync(abs);
+    } catch {
+      realAbs = null;
+    }
+    if (!st.isDirectory() || !realAbs || !isWithinRoot(realAbs, realpathSync(allowedRoot))) {
+      throw new Error(`Refusing symlink tokens target: ${abs}`);
+    }
+  }
 
   const rawJsonEntries = [];
   const seenJsonFiles = new Set();
@@ -12019,6 +12056,34 @@ spacing:
       const deepOut = flattenGenericTokens(deepObj);
       assert.ok(performance.now() - tDeep0 < 200, "R16-SEC-H2: 300-deep nested token object must bound safely in <200ms");
       assert.ok(deepOut instanceof Map, "R16-SEC-H2: bounded flattenGenericTokens returns Map without RangeError");
+
+      // R17-SEC-L5: resolveCssVarsInComposite output cap & single-file --tokens symlink rejection
+      const r17CompDir = join(scratch, "r17-comp");
+      mkdirSync(r17CompDir, { recursive: true });
+      const bigVal = "#".padEnd(12000, "1");
+      writeFileSync(
+        join(r17CompDir, "tokens.css"),
+        `:root { --a: ${bigVal}; --comp: light-dark(var(--a), var(--a)) light-dark(var(--a), var(--a)) light-dark(var(--a), var(--a)); }\n`
+      );
+      const r17CompToks = loadDefinedTokens(join(r17CompDir, "tokens.css"));
+      assert.ok(
+        (r17CompToks.get("comp") || "").length <= 32_768,
+        `R17-SEC-L5: composite expansion must be capped <= 32768 chars, got ${(r17CompToks.get("comp") || "").length}`
+      );
+      const r17SymTok = join(r17CompDir, "link.tokens.json");
+      writeFileSync(join(r17CompDir, "real.tokens.json"), '{"color":{"brand":{"$value":"#112233","$type":"color"}}}');
+      let tokSymMade = false;
+      try {
+        symlinkSync(join(r17CompDir, "real.tokens.json"), r17SymTok);
+        tokSymMade = true;
+      } catch {}
+      if (tokSymMade) {
+        assert.throws(
+          () => loadDefinedTokens(r17SymTok),
+          /Refusing symlink tokens target/i,
+          "R17-SEC-L5: single-file symlink --tokens must be refused"
+        );
+      }
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");

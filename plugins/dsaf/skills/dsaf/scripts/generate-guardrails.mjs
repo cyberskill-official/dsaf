@@ -433,7 +433,7 @@ function hasCloseTagAfter(src, rawTag, afterPos) {
   if (!src || afterPos >= src.length) return false;
   const tagKey = String(rawTag || "").toLowerCase();
   if (!tagKey) return false;
-  if (src.length < 2048) {
+  if (src.length < 2048 || src.length - afterPos < 2048) {
     const safe = tagKey.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
     const re = new RegExp("</" + safe + "\\\\s*>", "gi");
     re.lastIndex = Math.max(0, afterPos);
@@ -948,8 +948,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   const isColonAfter = /^\\s*:/.test(afterRp);
                   if (isArrowAfter || isColonAfter) {
                     const paramInner = buf.slice(afterGt + 1, rpEnd).trim();
-                    const safeTag = t.rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
-                    const hasCloseTag = new RegExp("</" + safeTag + "\\\\s*>", "i").test(buf.slice(rpEnd + 1));
+                    const hasCloseTag = hasCloseTagAfter(buf, t.rawTag, rpEnd + 1);
                     const rtKind = isColonAfter ? classifyAfterReturnType(buf, rpEnd + 1) : null;
                     if (
                       (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /[:?=]|^\\s*$|^\\.\\.\\./.test(paramInner))) ||
@@ -967,8 +966,7 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
                   }
                 }
               } else if (isTsModifierGeneric && (buf[afterGt] === "{" || /=/.test(trimNonExpr))) {
-                const safeTag = t.rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
-                if (!new RegExp("</" + safeTag + "\\\\s*>", "i").test(buf.slice(curPos + 1))) isTsGeneric = true;
+                if (!hasCloseTagAfter(buf, t.rawTag, curPos + 1)) isTsGeneric = true;
               }
             }
           }
@@ -10382,6 +10380,14 @@ if (isStyle) {
       .flatMap((t) => t.attrStrSpans || [])
       .filter((sp) => Array.isArray(sp) && sp[1] > sp[0])
       .sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const swAttrMaxEnd = new Array(swAttrSorted.length);
+    {
+      let curMax = 0;
+      for (let k = 0; k < swAttrSorted.length; k++) {
+        if (swAttrSorted[k][1] > curMax) curMax = swAttrSorted[k][1];
+        swAttrMaxEnd[k] = curMax;
+      }
+    }
     const swAttrCoveringStrict = (mStart, mEnd) => {
       if (!hasMergedSpanAt(swAttrMerged, mStart)) return false;
       let lo = 0;
@@ -10392,6 +10398,7 @@ if (isStyle) {
         else hi = mid;
       }
       for (let k = lo - 1; k >= 0; k--) {
+        if (swAttrMaxEnd[k] <= mEnd) break;
         const [as, ae] = swAttrSorted[k];
         if (ae <= mStart) continue;
         if (mEnd < ae && (afterSvg.slice(as + 1, mStart).trim() !== "" || afterSvg.slice(mEnd, ae - 1).trim() !== "")) {
@@ -16835,6 +16842,22 @@ export const Logo = () => (
       assert.ok(injSkillHeading.includes("\\[link\\]"), "R16-SEC-L2: SKILL.md heading preserves escaped brackets");
       const injLlms = compileLlmsTxt({ targetDir: mdInjRepo }).content;
       assert.equal(injLlms.includes("<img"), false, "R16-SEC-L2: llms.txt escapes raw HTML tags");
+
+      // R17-SEC-H3 + R17-ENG-M2: 4k <A>()=>1; before </A> and 16k swatch attribute hexes finish fast
+      const r17PerfDir = join(scratch, "r17-gen-perf");
+      mkdirSync(r17PerfDir, { recursive: true });
+      writeFileSync(
+        join(r17PerfDir, "GenBeforeClose.tsx"),
+        "export const f = " + "<A>() => 1;\n".repeat(4000) + "export const el = <A>ok</A>;\n"
+      );
+      writeFileSync(
+        join(r17PerfDir, "ManyAttrHex.tsx"),
+        "export const Row = () => (<div>" + '<span data-x="label #111111" />\n'.repeat(16000) + "</div>);\n"
+      );
+      const tR170 = performance.now();
+      const r17ChkOut = spawnSync(process.execPath, [checkerPath, r17PerfDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR170 < 1500, "R17-SEC-H3/ENG-M2: 4k <A>()=>1; before </A> and 16k swatch attrs finish in <1500ms");
+      assert.equal(r17ChkOut.status, 0, "R17-SEC-H3/ENG-M2: clean perf fixtures should pass");
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

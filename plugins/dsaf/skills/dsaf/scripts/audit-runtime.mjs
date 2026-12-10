@@ -2398,7 +2398,11 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
         if (hop >= MAX_HOPS) {
           throw new StorybookSecurityError(`Blocked '--storybook' redirect loop (> ${MAX_HOPS} hops) from ${probeUrl}`);
         }
-        curUrl = new URL(resp.location, curUrl.href);
+        try {
+          curUrl = new URL(resp.location, curUrl.href);
+        } catch {
+          return null;
+        }
         continue;
       }
       if (status < 200 || status >= 300) return null;
@@ -2419,7 +2423,11 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
       if (hop >= MAX_HOPS) {
         throw new StorybookSecurityError(`Blocked '--storybook' redirect loop (> ${MAX_HOPS} hops) from ${probeUrl}`);
       }
-      curUrl = new URL(loc, curUrl.href);
+      try {
+        curUrl = new URL(loc, curUrl.href);
+      } catch {
+        return null;
+      }
       continue;
     }
     if (!res.ok) return null;
@@ -14884,8 +14892,17 @@ async function main() {
     }
     if (args.screenshotDiff) {
       const absDiff = resolve(args.screenshotDiff);
-      if (!existsSync(absDiff) || !statSync(absDiff).isFile()) {
+      let diffSt;
+      try {
+        diffSt = statSync(absDiff);
+      } catch {
+        diffSt = null;
+      }
+      if (!diffSt || !diffSt.isFile()) {
         throw new Error(`Screenshot baseline file not found: ${absDiff}`);
+      }
+      if (diffSt.size > 50_000_000) {
+        throw new Error(`Screenshot baseline exceeds 50 MB limit (${diffSt.size} bytes): ${absDiff}`);
       }
       preDecodedDiffImg = decodePngRgba(readFileSync(absDiff));
     }

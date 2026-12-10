@@ -59,7 +59,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/rsc-barrel-use-client`](#rsc-barrel-use-client) | `error` | `jsx` | `modeS` | Mode S barrel index re-exports multiple modules with a blanket 'use client' directive, breaking RSC tree-shaking. **Fix:** Move 'use client' directives into individual client leaf components instead of package/folder index barrels. |
 | [`dsaf/runtime-broken-image`](#runtime-broken-image) | `error` | `jsx`, `html` | `always` | Visible image failed to load (naturalWidth === 0). **Fix:** Fix broken asset path/URL or provide valid fallback media so naturalWidth > 0. |
 | [`dsaf/runtime-check-failed`](#runtime-check-failed) | `error` | `jsx`, `html` | `always` | Live runtime accessibility, layout, or contrast check failed. **Fix:** Inspect Playwright runtime output (APCA/WCAG, overflow, hit areas, axe-core) and fix Floor failures. |
-| [`dsaf/runtime-contrast`](#runtime-contrast) | `error` | `jsx`, `html` | `always` | Rendered text or control boundary fails WCAG contrast. **Fix:** Raise text contrast to 4.5:1 (3:1 large text) and control boundaries to 3:1 against their rendered background. |
+| [`dsaf/runtime-contrast`](#runtime-contrast) | `error` | `jsx`, `html` | `always` | Rendered text or control boundary fails WCAG contrast. **Fix:** Raise text contrast to 4.5:1 (3:1 large text) and form control boundaries (input, select, textarea) to 3:1 against their rendered background (low-contrast borders on text-labeled buttons and links are reported at Finish tier as non-blocking advice). |
 | [`dsaf/runtime-covered-text`](#runtime-covered-text) | `error` | `jsx`, `html` | `always` | Rendered text is covered by another element. **Fix:** Fix stacking or layout so no element paints over readable text. |
 | [`dsaf/runtime-disabled-hover`](#runtime-disabled-hover) | `error` | `jsx`, `html` | `always` | Disabled interactive control mutates painted styles under forced :hover. **Fix:** Ensure disabled controls emit zero visual paint changes on hover via :not(:disabled):not([aria-disabled='true']). |
 | [`dsaf/runtime-focus-leak`](#runtime-focus-leak) | `error` | `jsx`, `html` | `always` | Element is focusable while visually hidden or inert. **Fix:** Remove hidden elements from the tab order (hidden, inert, or tabindex=-1) until they are shown. |
@@ -3279,7 +3279,7 @@ Rendered text or control boundary fails WCAG contrast.
 - **Success criteria:** WCAG 2.2 1.4.3 (Level AA); WCAG 2.2 1.4.11 (Level AA)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Low rendered contrast makes text and controls unreadable for low-vision users.
-- **Fix:** Raise text contrast to 4.5:1 (3:1 large text) and control boundaries to 3:1 against their rendered background.
+- **Fix:** Raise text contrast to 4.5:1 (3:1 large text) and form control boundaries (input, select, textarea) to 3:1 against their rendered background (low-contrast borders on text-labeled buttons and links are reported at Finish tier as non-blocking advice).
 - **Configure:** `"rules": { "dsaf/runtime-contrast": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 

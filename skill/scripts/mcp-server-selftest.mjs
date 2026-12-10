@@ -1181,6 +1181,40 @@ export async function runMcpSelfTest({
         true,
         "R16-ENG-M3: dsaf_hook_check tier='floor' + profile='wcag22-aa' + reportUnusedIgnores=true must keep dsaf/unused-ignore"
       );
+
+      // R17-ENG-H1 + R17-ENG-M1: dsaf_hook_check tier="floor" + profile="strict" + failOnUnusedIgnores=true
+      // must catch stale Reflex dsaf-ignore AND preserve dsaf/waiver-malformed in findings/active
+      const r17McpUnusedDir = join(scratch, "r17-mcp-unused");
+      mkdirSync(r17McpUnusedDir, { recursive: true });
+      const r17StaleReflexCss = join(r17McpUnusedDir, "stale-reflex.css");
+      writeFileSync(r17StaleReflexCss, "/* dsaf-ignore dsaf/no-transition-all -- stale reflex directive */\n.ok { color: var(--ink); }\n");
+      const r17HookUnusedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7244,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r17StaleReflexCss, tier: "floor", profile: "strict", failOnUnusedIgnores: true } },
+      });
+      assert.equal(r17HookUnusedRes.result.isError, false);
+      const r17HookUnusedJson = JSON.parse(r17HookUnusedRes.result.content[0].text);
+      assert.equal(r17HookUnusedJson.passed, false, "R17-ENG-H1: stale Reflex dsaf-ignore must fail failOnUnusedIgnores even at tier='floor'");
+      assert.equal(r17HookUnusedJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), true);
+
+      const r17MalformedCss = join(r17McpUnusedDir, "malformed.css");
+      writeFileSync(r17MalformedCss, "/* dsaf-ignore dsaf/no-such-rule -- typo rule */\n.ok { color: var(--ink); }\n");
+      const r17HookMalformedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7245,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r17MalformedCss, tier: "floor", profile: "strict", failOnUnusedIgnores: true } },
+      });
+      assert.equal(r17HookMalformedRes.result.isError, false);
+      const r17HookMalformedJson = JSON.parse(r17HookMalformedRes.result.content[0].text);
+      assert.equal(r17HookMalformedJson.passed, false, "R17-ENG-M1: unknown-rule dsaf/waiver-malformed must fail failOnUnusedIgnores at tier='floor'");
+      assert.equal(
+        r17HookMalformedJson.findings.some((f) => f.ruleId === "dsaf/waiver-malformed"),
+        true,
+        "R17-ENG-M1: dsaf_hook_check must preserve dsaf/waiver-malformed in findings/active when listTier !== analysisTier"
+      );
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

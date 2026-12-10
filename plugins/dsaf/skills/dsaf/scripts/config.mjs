@@ -179,8 +179,10 @@ function assertLocks(cand, base, file) {
     for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
-    if (cand.rules && cand.rules[name] !== undefined && RANK[cand.rules[name]] < RANK[base.rules[name] ?? "error"]) {
-      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${cand.rules[name]}"`);
+    const candRuleVal = cand.rules && Object.prototype.hasOwnProperty.call(cand.rules, name) ? cand.rules[name] : undefined;
+    const baseRuleVal = Object.prototype.hasOwnProperty.call(base.rules, name) ? base.rules[name] : undefined;
+    if (candRuleVal !== undefined && RANK[candRuleVal] < RANK[baseRuleVal ?? "error"]) {
+      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${candRuleVal}"`);
     }
   }
 }
@@ -208,7 +210,7 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
     }
     const hasBaseRule = Object.prototype.hasOwnProperty.call(baseRules, name) && baseRules[name] !== undefined;
     const baseLvl = hasBaseRule ? baseRules[name] : "error";
-    const candLvl = candRules[name];
+    const candLvl = Object.prototype.hasOwnProperty.call(candRules, name) ? candRules[name] : undefined;
     if (hasBaseRule ? candLvl === undefined || RANK[candLvl] < RANK[baseLvl] : candLvl !== undefined && RANK[candLvl] < RANK[baseLvl]) {
       fail(label, `rule "${name}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
     }
@@ -695,6 +697,17 @@ function runSelfTest() {
     assert.equal(ignoreMatcher({ ignores: [""] })("/a.css"), false, "R10-ENG-H1: empty ignore must match nothing");
     assert.equal(compileLinearGlob("**/", { exact: true })(""), false, "R10-ENG-H1: exact **/ must not match empty string");
     assert.equal(compileLinearGlob("a/**/", { exact: true })("a/b"), true, "R10-ENG-H1: exact a/**/ must match files inside a/");
+    assert.doesNotThrow(
+      () => assertConfigRespectsLocks({ rules: {} }, { locked: ["toString", "constructor"], rules: {}, path: "locked.json" }),
+      "R17-SEC-L3: Object.prototype property names in locked rules must not crash"
+    );
+    w("repo/lock-proto-base/dsaf.config.json", { locked: ["toString", "constructor"] });
+    w("repo/lock-proto-child/dsaf.config.json", { extends: "../lock-proto-base/dsaf.config.json", rules: {} });
+    assert.deepEqual(
+      loadConfig(join(root, "repo/lock-proto-child")).locked,
+      ["constructor", "toString"],
+      "R17-SEC-L3: extends inheritance with prototype property names in locked must use own-property lookup"
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

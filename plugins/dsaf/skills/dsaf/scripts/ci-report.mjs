@@ -924,7 +924,7 @@ export const RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Rendered text or control boundary fails WCAG contrast.",
-    help: "Raise text contrast to 4.5:1 (3:1 large text) and control boundaries to 3:1 against their rendered background.",
+    help: "Raise text contrast to 4.5:1 (3:1 large text) and form control boundaries (input, select, textarea) to 3:1 against their rendered background (low-contrast borders on text-labeled buttons and links are reported at Finish tier as non-blocking advice).",
   },
   "dsaf/runtime-focus-leak": {
     id: "dsaf/runtime-focus-leak",
@@ -2306,12 +2306,64 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   return -1;
 }
 
+const SRC_LINE_SLASH_CACHE = new Map();
+function getLineSlashIndex(s) {
+  if (!s || s.length < 2048) return null;
+  let cached = SRC_LINE_SLASH_CACHE.get(s);
+  if (cached) {
+    SRC_LINE_SLASH_CACHE.delete(s);
+    SRC_LINE_SLASH_CACHE.set(s, cached);
+    return cached;
+  }
+  const nlOffsets = [];
+  for (let p = s.indexOf("\n"); p !== -1; p = s.indexOf("\n", p + 1)) nlOffsets.push(p);
+  const ssOffsets = [];
+  for (let p = s.indexOf("//"); p !== -1; p = s.indexOf("//", p + 2)) ssOffsets.push(p);
+  cached = { nlOffsets, ssOffsets };
+  if (SRC_LINE_SLASH_CACHE.size >= 8) {
+    SRC_LINE_SLASH_CACHE.delete(SRC_LINE_SLASH_CACHE.keys().next().value);
+  }
+  SRC_LINE_SLASH_CACHE.set(s, cached);
+  return cached;
+}
+
 function skipWsAndJsCommentsBack(s, pos, minStart = 0, allowJsx = true) {
+  const lsMeta = getLineSlashIndex(s);
   let cur = pos;
   while (cur >= minStart) {
     cur = skipWsAndBlockCommentsBack(s, cur, minStart, true, allowJsx);
     if (cur < minStart) break;
-    const lineStart = Math.max(minStart, s.lastIndexOf("\n", cur) + 1);
+    let lineStart;
+    if (lsMeta) {
+      const nl = lsMeta.nlOffsets;
+      let lo = 0;
+      let hi = nl.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (nl[mid] <= cur) lo = mid + 1;
+        else hi = mid;
+      }
+      const prevNl = lo > 0 ? nl[lo - 1] : -1;
+      lineStart = Math.max(minStart, prevNl + 1);
+      const ss = lsMeta.ssOffsets;
+      let sLo = 0;
+      let sHi = ss.length;
+      while (sLo < sHi) {
+        const mid = (sLo + sHi) >>> 1;
+        if (ss[mid] < lineStart) sLo = mid + 1;
+        else sHi = mid;
+      }
+      const lc =
+        sLo < ss.length && ss[sLo] < cur + 1
+          ? findLineCommentStartOnLine(s, lineStart, cur + 1, minStart, allowJsx)
+          : -1;
+      if (lc !== -1) {
+        cur = lc - 1;
+        continue;
+      }
+      break;
+    }
+    lineStart = Math.max(minStart, s.lastIndexOf("\n", cur) + 1);
     const lc = findLineCommentStartOnLine(s, lineStart, cur + 1, minStart, allowJsx);
     if (lc !== -1) {
       cur = lc - 1;
@@ -3153,8 +3205,12 @@ export function splitTopLevelCommas(selStr) {
   return parts;
 }
 
-const SINGLE_TOKEN_SELECTOR_RE =
-  /^(?:@theme(?:\s+(?:inline|static|reference|default))*|@property\s+--[a-zA-Z0-9_-]+|(?::root|:host|\[data-(?:uxs-)?theme(?:\s*(?:[~|^$*]?=[^\]]*))?\]|\.(?:dark|light)|(?:html|body)(?:\[data-(?:uxs-)?theme(?:\s*(?:[~|^$*]?=[^\]]*))?\]|\.(?:dark|light))+)(?:\[data-(?:uxs-)?theme(?:\s*(?:[~|^$*]?=[^\]]*))?\]|\.(?:dark|light))*)$/i;
+const SINGLE_THEME_ATTR_OR_CLASS =
+  "(?:\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\]|\\.(?:dark|light))";
+const SINGLE_TOKEN_SELECTOR_RE = new RegExp(
+  `^(?:@theme(?:\\s+(?:inline|static|reference|default))*|@property\\s+--[a-zA-Z0-9_-]+|(?::root|:host)${SINGLE_THEME_ATTR_OR_CLASS}*|(?:html|body)?${SINGLE_THEME_ATTR_OR_CLASS}+)$`,
+  "i"
+);
 
 export function isTokenDefinitionHeader(hdr) {
   const clean = String(hdr || "").trim();
@@ -4065,8 +4121,15 @@ const isTemplatePrefixOp = (str, allowJsx = true) => {
 function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen, hasTrimmedNewline = false, allowJsx = true) {
   const effLsIdx = effCtx.lastIndexOf("\n") + 1;
   const lPfx = effCtx.slice(effLsIdx);
-  const rawLsIdx = s.lastIndexOf("\n", backtickIdx - 1) + 1;
-  const rawLinePfx = s.slice(rawLsIdx, backtickIdx);
+  const rawLineIsWsOnly = (() => {
+    for (let rk = backtickIdx - 1; rk >= 0; rk--) {
+      const rc = s[rk];
+      if (rc === "\n") return true;
+      if (!isWsChar(rc)) return false;
+    }
+    return true;
+  })();
+  const rawLineNoTrailingWs = backtickIdx === 0 || s[backtickIdx - 1] === "\n" || !isWsChar(s[backtickIdx - 1]);
   const isJsOpPfx = isTemplatePrefixOp(lPfx, allowJsx);
   const isGenericTpl = !isJsOpPfx && endsWithGenericTaggedTemplate(effCtx, effCtx.length, allowJsx);
   const isCtrlHeaderParenEnd = (ctxStr, closeParenIdx) => {
@@ -4398,11 +4461,11 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
       (beforeChain.endsWith(")") && isCtrlHeaderParenEnd(beforeChain, beforeChain.length - 1))
     );
   };
-  if (lPfx.trim() === "" || (hasTrimmedNewline && rawLinePfx.trim() === "")) {
+  if (lPfx.trim() === "" || (hasTrimmedNewline && rawLineIsWsOnly)) {
     const before = effCtx.trimEnd();
     if (before === "") return true;
     if (isGenericTpl) return true;
-    if (hasTrimmedNewline && rawLinePfx.trim() === "") return isAsiStmtEnd(before);
+    if (hasTrimmedNewline && rawLineIsWsOnly) return isAsiStmtEnd(before);
     if (effLsIdx > 0) return isAsiStmtEnd(prevStmtBeforeLine());
     return isTemplatePrefixOp(before, allowJsx);
   }
@@ -4420,7 +4483,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
       const preOpen = skipWsAndJsCommentsBack(effCtx, openIdx - 1, 0, allowJsx);
       if (preOpen >= 0 && effCtx[preOpen] === ")" && isCtrlHeaderParenEnd(effCtx, preOpen)) return true;
       if (preOpen >= 0 && /[\w$)\]>]/.test(effCtx[preOpen])) {
-        if (trailLen === 0 && cleanCtxEnd === ctxLen && rawLinePfx.length === rawLinePfx.trimEnd().length) return true;
+        if (trailLen === 0 && cleanCtxEnd === ctxLen && rawLineNoTrailingWs) return true;
         return walkCalleeChainFrom(preOpen, openIdx);
       }
       if (closeCh === ")") {
@@ -4446,7 +4509,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
           !(beforeKwIdx >= 2 && effCtx[beforeKwIdx - 1] === "." && effCtx[beforeKwIdx - 2] === ".")));
     if (!isMemberTag) return false;
   }
-  if (tagM[1].length === 0 && cleanCtxEnd === ctxLen && rawLinePfx.length === rawLinePfx.trimEnd().length) return true;
+  if (tagM[1].length === 0 && cleanCtxEnd === ctxLen && rawLineNoTrailingWs) return true;
   const rawStrippedTag = lPfx.replace(/(?:#?[A-Za-z_$][\w$]*(?:\??\.\s*#?[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "");
   const strippedTagEnd = skipWsAndJsCommentsBack(rawStrippedTag, rawStrippedTag.length - 1, 0, allowJsx);
   const strippedTag = strippedTagEnd >= 0 ? rawStrippedTag.slice(0, strippedTagEnd + 1).trimEnd() : "";
@@ -5845,7 +5908,7 @@ export function computeJsOuterStringSpans(raw, options = {}) {
   return scanCommentsPreservingLines(raw, false, true, options).stringSpans || [];
 }
 
-function hasSortedSpanAt(spans, idx) {
+export function hasSortedSpanAt(spans, idx) {
   if (!spans || spans.length === 0) return false;
   let lo = 0;
   let hi = spans.length - 1;
@@ -5861,7 +5924,7 @@ function hasSortedSpanAt(spans, idx) {
   return false;
 }
 
-function mergeSortedSpans(spans) {
+export function mergeSortedSpans(spans) {
   if (!Array.isArray(spans) || spans.length === 0) return [];
   const pairs = [];
   for (const sp of spans) {
@@ -5940,6 +6003,9 @@ function findInnermostOpenTagAt(markupCtx, idx) {
   while (k !== -1 && idx >= sorted[k].end) k = parent[k];
   return k !== -1 ? { cache, k, tag: sorted[k] } : null;
 }
+
+const CLOSE_SCOPE_CACHE = new Map();
+const MAX_CLOSE_SCAN_STEPS = 200_000;
 
 const CLOSE_TAG_MAX_INDEX_CACHE = new Map();
 function hasCloseTagAfter(src, rawTag, afterPos) {
@@ -6125,21 +6191,18 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
   tagRe.lastIndex = 0;
   const sForCtx = markupCtx ? s : stripCommentsPreservingLines(s, scanOptions);
   const ctx = markupCtx || scanMarkupContexts(sForCtx, scanOptions);
-  const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
-  const inAttrVal = (idx) =>
-    ctx.openTags.some((tag) => idx > tag.start && idx < tag.end && tag.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae));
   const rawStyleSpans = findRawNonJsxStyleSpans(sForCtx, ctx, scanOptions);
+  const nonCodeSpans = mergeSortedSpans([
+    ...(ctx.proseSpans || []),
+    ...(ctx.jsStringSpans || []),
+    ...rawStyleSpans,
+    ...(ctx.openTags || []).flatMap((t) => t.attrValueSpans || []),
+  ]);
   const chars = s.split("");
   const allowJsx = resolveMarkupSfcFlags(scanOptions).allowJsx;
   const skipTsGen = (startCur) => skipTsGenericArgsInSrc(sForCtx, startCur);
   for (const m of sForCtx.matchAll(tagRe)) {
-    if (
-      sForCtx[m.index] !== s[m.index] ||
-      inSpans(m.index, ctx.proseSpans) ||
-      inSpans(m.index, ctx.jsStringSpans) ||
-      inSpans(m.index, rawStyleSpans) ||
-      inAttrVal(m.index)
-    ) {
+    if (sForCtx[m.index] !== s[m.index] || hasSortedSpanAt(nonCodeSpans, m.index)) {
       continue;
     }
     const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
@@ -10709,10 +10772,13 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
   const s = markupCtx ? rawS : stripCommentsPreservingLines(rawS, scanOptions || {});
   const ctx = markupCtx || scanMarkupContexts(s, scanOptions);
   const allowJsx = resolveMarkupSfcFlags(scanOptions).allowJsx;
-  const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
-  const inAttrVal = (idx) =>
-    ctx.openTags.some((tag) => idx > tag.start && idx < tag.end && tag.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae));
   const rawStyleSpans = findRawNonJsxStyleSpans(s, ctx, scanOptions);
+  const nonCodeSpans = mergeSortedSpans([
+    ...(ctx.proseSpans || []),
+    ...(ctx.jsStringSpans || []),
+    ...rawStyleSpans,
+    ...(ctx.openTags || []).flatMap((t) => t.attrValueSpans || []),
+  ]);
   const skipTsGen = (startCur) => skipTsGenericArgsInSrc(s, startCur);
   const ranges = [];
   const seenStarts = new Set();
@@ -10820,12 +10886,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
     }
   };
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
-    if (
-      inSpans(m.index, ctx.proseSpans) ||
-      inSpans(m.index, ctx.jsStringSpans) ||
-      inSpans(m.index, rawStyleSpans) ||
-      inAttrVal(m.index)
-    ) {
+    if (hasSortedSpanAt(nonCodeSpans, m.index)) {
       continue;
     }
     const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
@@ -11288,6 +11349,12 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   while (l < r && /\s/.test(str[l])) l++;
   while (r > l && /\s/.test(str[r - 1])) r--;
   if (l >= r) return r;
+  const asIdx = str.indexOf("as", l);
+  const satIdx = str.indexOf("satisfies", l);
+  const hasCastHint = (asIdx !== -1 && asIdx < r) || (satIdx !== -1 && satIdx < r);
+  let firstCastPos = -1;
+  let hasOuterSwitch = false;
+  if (hasCastHint) {
   const findCloseBrace = (idx) =>
     findBalFn ? findBalFn(str, idx, "{", "}") : findBalancedDelimEndSimple(str, idx, "{", "}");
   const skipWsAndCommentsTo = (pos) => {
@@ -11381,8 +11448,6 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   let br = 0;
   let q = null;
   let lastSig = "";
-  let firstCastPos = -1;
-  let hasOuterSwitch = false;
   const parenStack = [];
   for (let k = l; k < r; k++) {
     const c = str[k];
@@ -11548,6 +11613,7 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   if (firstCastPos !== -1) {
     const cut = skipWsAndJsCommentsBack(str, firstCastPos - 1, l, false) + 1;
     if (cut > l) return cut;
+  }
   }
   if (r > l + 1 && str[r - 1] === "!") {
     let b = skipWsAndBlockCommentsBack(str, r - 2, l, false, true);
@@ -11953,23 +12019,60 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
             const hasCloseTagInSameScope = () => {
               if (closeInSameScopeCache !== null) return closeInSameScopeCache;
               if (fullCtx?.inCloseScan || !hasCloseTag) return (closeInSameScopeCache = false);
+              let scopeEntry = CLOSE_SCOPE_CACHE.get(disambSrc);
+              if (!scopeEntry) {
+                scopeEntry = { steps: 0, byTag: new Map() };
+                if (CLOSE_SCOPE_CACHE.size >= 16) {
+                  CLOSE_SCOPE_CACHE.delete(CLOSE_SCOPE_CACHE.keys().next().value);
+                }
+                CLOSE_SCOPE_CACHE.set(disambSrc, scopeEntry);
+              } else {
+                CLOSE_SCOPE_CACHE.delete(disambSrc);
+                CLOSE_SCOPE_CACHE.set(disambSrc, scopeEntry);
+              }
+              let tagPosMap = scopeEntry.byTag.get(tagLower);
+              if (!tagPosMap) {
+                tagPosMap = new Map();
+                scopeEntry.byTag.set(tagLower, tagPosMap);
+              }
+              const cachedRes = tagPosMap.get(rpEnd + 1);
+              if (cachedRes !== undefined) return (closeInSameScopeCache = cachedRes);
+              if (scopeEntry.steps >= MAX_CLOSE_SCAN_STEPS) return (closeInSameScopeCache = false);
+
               const safeTag = rawTag.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
               const closeTagRe = new RegExp("</" + safeTag + "\\s*>", "i");
               const tagStack = [tagLower];
+              const visitedOuterRParens = [];
+              let sawScopeRelativeQuirk = false;
               let kD = 0;
               let sq = null;
               let lastSig = ")";
               const pStack = [];
+              const finishScopeScan = (result, exhausted = false) => {
+                if (!exhausted) {
+                  tagPosMap.set(rpEnd + 1, result);
+                  if (!sawScopeRelativeQuirk) {
+                    for (const vp of visitedOuterRParens) tagPosMap.set(vp, result);
+                  }
+                }
+                return (closeInSameScopeCache = result);
+              };
               for (let si = rpEnd + 1; si < disambSrc.length; si++) {
+                if (++scopeEntry.steps > MAX_CLOSE_SCAN_STEPS) {
+                  return finishScopeScan(false, true);
+                }
                 const sc = disambSrc[si];
                 if (sq) {
                   if (sc === "\\" && si + 1 < disambSrc.length) {
-                    si += quotedEscLen(disambSrc, si, disambSrc.length) - 1;
+                    const escL = quotedEscLen(disambSrc, si, disambSrc.length);
+                    scopeEntry.steps += Math.max(0, escL - 1);
+                    si += escL - 1;
                     continue;
                   }
                   if (sq === "`" && sc === "$" && disambSrc[si + 1] === "{") {
                     const bEnd = findBalancedDelimEndSimple(disambSrc, si + 1, "{", "}", true, false, false, nestDepth);
                     if (bEnd !== -1) {
+                      scopeEntry.steps += Math.max(0, bEnd - si);
                       si = bEnd;
                       continue;
                     }
@@ -11991,6 +12094,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                       const tail = disambSrc.slice(si + 2, lineTailEnd);
                       const cm = closeTagRe.exec(tail);
                       if (cm) {
+                        sawScopeRelativeQuirk = true;
                         const afterClose = tail.slice(cm.index + cm[0].length);
                         const before = disambSrc.slice(rpEnd + 1, si);
                         const lineStartOfSi = disambSrc.lastIndexOf("\n", si) + 1;
@@ -12000,7 +12104,9 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                         }
                       }
                     }
-                    si = nl === -1 ? disambSrc.length : nl;
+                    const nextSi = nl === -1 ? disambSrc.length : nl;
+                    scopeEntry.steps += Math.max(0, nextSi - si);
+                    si = nextSi;
                     continue;
                   }
                   if (sc === "/" && disambSrc[si + 1] === "*") {
@@ -12015,12 +12121,15 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                           Boolean(cm) &&
                           (/^\s*[,;)\]}<]/.test(afterClose) || afterEndCh === '"' || afterEndCh === "'" || afterEndCh === "`");
                         if (!crossesOut) {
+                          scopeEntry.steps += Math.max(0, ce + 1 - si);
                           si = ce + 1;
                         }
                       }
                       continue;
                     }
-                    si = ce === -1 ? disambSrc.length : ce + 1;
+                    const nextSi = ce === -1 ? disambSrc.length : ce + 1;
+                    scopeEntry.steps += Math.max(0, nextSi - si);
+                    si = nextSi;
                     continue;
                   }
                   if (sc === "/") {
@@ -12029,6 +12138,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                       const rxBody = disambSrc.slice(si + 1, rxEnd);
                       if (!atOuterLevel || !closeTagRe.test(rxBody)) {
                         lastSig = "/";
+                        scopeEntry.steps += Math.max(0, rxEnd - 1 - si);
                         si = rxEnd - 1;
                         continue;
                       }
@@ -12079,6 +12189,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                           }
                           qk++;
                         }
+                        if (hasCloseBt && closeTagRe.test(disambSrc.slice(si + 1, closeBtIdx))) sawScopeRelativeQuirk = true;
                         const minCtxOff = Math.max(fullCtx?.minOffset ?? 0, rpEnd + 1);
                         const btCanStart =
                           hasCloseBt &&
@@ -12117,20 +12228,23 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   if (disambSrc.startsWith("</>", si) && tagStack[tagStack.length - 1] === "") {
                     tagStack.pop();
                     lastSig = ">";
+                    scopeEntry.steps += 2;
                     si += 2;
                     continue;
                   }
                   const closeM = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)\s*>/.exec(disambSrc.slice(si, si + 96));
                   if (closeM && closeM[1].toLowerCase() === tagStack[tagStack.length - 1]) {
                     tagStack.pop();
-                    if (tagStack.length === 0) return (closeInSameScopeCache = true);
+                    if (tagStack.length === 0) return finishScopeScan(true);
                     lastSig = ">";
+                    scopeEntry.steps += closeM[0].length - 1;
                     si += closeM[0].length - 1;
                     continue;
                   }
                   if (disambSrc.startsWith("<>", si) && disambSrc.indexOf("</>", si + 2) !== -1) {
                     tagStack.push("");
                     lastSig = ">";
+                    scopeEntry.steps += 1;
                     si += 1;
                     continue;
                   }
@@ -12159,6 +12273,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                           }
                         }
                         lastSig = ">";
+                        scopeEntry.steps += Math.max(0, innerOpen.end - 1 - si);
                         si = innerOpen.end - 1;
                         continue;
                       }
@@ -12169,7 +12284,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   kD++;
                   lastSig = "{";
                 } else if (sc === "}") {
-                  if (kD === 0) return (closeInSameScopeCache = false);
+                  if (kD === 0) return finishScopeScan(false);
                   kD--;
                   lastSig = "}";
                 } else if (sc === "(") {
@@ -12177,14 +12292,18 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   lastSig = "(";
                 } else if (sc === ")") {
                   lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+                  if (kD === 0 && tagStack.length === 1 && pStack.length === 0 && lastSig === ")") {
+                    visitedOuterRParens.push(si + 1);
+                  }
                 } else if (sc === "=" && disambSrc[si + 1] === ">") {
                   lastSig = "=>";
+                  scopeEntry.steps += 1;
                   si++;
                 } else if (!/\s/.test(sc)) {
                   lastSig = sc;
                 }
               }
-              return (closeInSameScopeCache = false);
+              return finishScopeScan(false);
             };
             if (
               /(?:^|[=:({[,;&|?]|=>|\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\s*$/.test(
@@ -12221,8 +12340,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
             }
           }
         } else if (!isSelf && isTsModifierGeneric && (disambSrc[afterGt] === "{" || /=/.test(trimNonExpr))) {
-          const safeTag = rawTag.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
-          if (!new RegExp("</" + safeTag + "\\s*>", "i").test(disambSrc.slice(disambGt + 1))) return null;
+          if (!hasCloseTagAfter(disambSrc, rawTag, disambGt + 1)) return null;
         }
       }
       return {
@@ -22479,6 +22597,33 @@ function runSelfTest() {
       assert.equal(denseOneLine("hi\u001b[31m\u009b!"), "hi\\x1b[31m\\x9b!", "R16-SEC-M6: denseOneLine escapes ANSI and C1");
       assert.equal(denseOneLine({ msg: "ok\u007f\u009b" }), '{"msg":"ok\\x7f\\x9b"}', "R16-SEC-M6: denseOneLine escapes DEL/C1 inside objects");
       assert.equal(denseOneLine("tab\there"), "tab\there", "R16-SEC-M6: denseOneLine preserves clean tabs");
+
+      // R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE & stripTokenBlocksPreservingLines stay linear on repeated .dark/[data-theme]
+      const badSel = "html" + ".dark".repeat(40_000) + "! { color: #fff; }";
+      const tSel0 = performance.now();
+      assert.equal(isTokenDefinitionHeader("html" + ".dark".repeat(40_000) + "!"), false);
+      stripTokenBlocksPreservingLines(badSel);
+      assert.ok(performance.now() - tSel0 < 100, "R17-SEC-H2: SINGLE_TOKEN_SELECTOR_RE must run in linear time");
+
+      // R17-SEC-H3: hasCloseTagInSameScope stays bounded/linear on repeated <A>()=>1 before </A> and distinct closed tags
+      const repGenWithClose = "const f = <A>()=>1;\n".repeat(2000) + "</A>";
+      const tRep0 = performance.now();
+      scanMarkupContexts(repGenWithClose, { filePath: "RepGenClose.tsx" });
+      assert.ok(performance.now() - tRep0 < 200, "R17-SEC-H3: 2k <A>()=>1 + trailing </A> must finish in <200ms");
+
+      const repDistinct = Array.from({ length: 2000 }, (_, i) => `const f${i} = <T${i}>()=>1; </T${i}>`).join("\n");
+      const tDist0 = performance.now();
+      scanMarkupContexts(repDistinct, { filePath: "RepDistinct.tsx" });
+      assert.ok(performance.now() - tDist0 < 250, "R17-SEC-H3: 2k distinct <Ti>()=>1 </Ti> must finish in <250ms");
+
+      // R17-SEC-M1: CSS-in-JS span lookups stay fast with 4k openTags + 4k styled templates
+      const cssInJsBig = '<div a="1" />'.repeat(4000) + " const x = styled.div`color:red`;".repeat(4000);
+      const tCssInJs0 = performance.now();
+      const bigMarkupCtx = scanMarkupContexts(cssInJsBig, { filePath: "BigCssInJs.tsx" });
+      const tplRanges = findCssInJsTemplateRanges(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
+      assert.equal(tplRanges.length, 4000);
+      blankStyledTemplateCustomPropsPreservingLines(cssInJsBig, bigMarkupCtx, { filePath: "BigCssInJs.tsx" });
+      assert.ok(performance.now() - tCssInJs0 < 250, "R17-SEC-M1: 4k tags + 4k styled templates must finish in <250ms");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

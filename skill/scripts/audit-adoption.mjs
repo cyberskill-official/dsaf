@@ -1878,9 +1878,19 @@ export function validateRegistryJson(rootDir, opts = {}) {
     }
   }
   if (errors.length === 0) {
-    if (st.size > 2_000_000) {
-      errors.push(`registry.json exceeds 2 MB size limit (${st.size} bytes)`);
-    } else {
+    let targetSt = st;
+    if (st.isSymbolicLink()) {
+      try {
+        targetSt = statSync(candPath);
+      } catch {
+        errors.push("registry.json symlink target could not be inspected");
+      }
+    }
+    if (errors.length === 0 && !targetSt.isFile()) {
+      errors.push("registry.json is not a regular file");
+    } else if (errors.length === 0 && targetSt.size > 2_000_000) {
+      errors.push(`registry.json exceeds 2 MB size limit (${targetSt.size} bytes)`);
+    } else if (errors.length === 0) {
       try {
         const rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
         if (rawReg === null) {
@@ -2992,6 +3002,25 @@ function runSelfTest() {
       const r16ExplicitStrict = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "wcag21-aa" }, profile: "design-system" });
       const r16RscExp = r16ExplicitStrict.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
       assert.equal(r16RscExp?.tier, "floor", "R16-ENG-L1: explicit profile must override config.profile and defaultProfile");
+
+      // R17-SEC-L1: validateRegistryJson checks symlink target size via statSync, not lstatSync link length
+      const r17RegDir = join(scratch, "r17-reg-sym");
+      mkdirSync(join(r17RegDir, "data"), { recursive: true });
+      const bigTarget = join(r17RegDir, "data/huge-reg.json");
+      writeFileSync(bigTarget, `{"items":[${'"a",'.repeat(600_000)}"z"]}`);
+      let regSymMade = false;
+      try {
+        symlinkSync(bigTarget, join(r17RegDir, "registry.json"));
+        regSymMade = true;
+      } catch {}
+      if (regSymMade) {
+        const regRes = validateRegistryJson(r17RegDir);
+        assert.equal(regRes.valid, false, "R17-SEC-L1: oversized symlinked registry.json inside repo must fail validation");
+        assert.ok(
+          (regRes.errors || []).some((e) => /2 MB/i.test(e)),
+          `R17-SEC-L1: expected 2 MB size error, got ${JSON.stringify(regRes.errors)}`
+        );
+      }
     }
 
     console.log(

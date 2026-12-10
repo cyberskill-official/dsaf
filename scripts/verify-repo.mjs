@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -48,6 +48,7 @@ function scanRepoTexts(dir, out = []) {
     }
     // Git-ignored VitePress build output and cache (docs/.vitepress/dist, docs/.vitepress/cache).
     if (dir.endsWith(".vitepress") && (e.name === "dist" || e.name === "cache")) continue;
+    if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) scanRepoTexts(full, out);
     else if (TEXT_EXTS.has(extname(e.name).toLowerCase())) out.push(full);
@@ -59,6 +60,7 @@ function scanDisallowedOsFiles(dir) {
   const hits = [];
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (e.name === "node_modules" || e.name === ".git") continue;
+    if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.name === ".DS_Store" || e.name === "__pycache__") hits.push(full);
     else if (e.isDirectory()) hits.push(...scanDisallowedOsFiles(full));
@@ -610,8 +612,8 @@ function main() {
     const extractLocalImports = (src) => {
       const specs = [];
       const n = src.length;
-      let i = 0;
-      if (src.startsWith("#!")) {
+      let i = src.charCodeAt(0) === 0xfeff ? 1 : 0;
+      if (src.startsWith("#!", i)) {
         while (i < n && src[i] !== "\n") i++;
       }
       const skipWsComments = () => {
@@ -1090,7 +1092,10 @@ function main() {
         } else if (spec.startsWith("@cyberskill/dsaf/")) {
           childRel = spec.slice("@cyberskill/dsaf/".length);
         }
-        if (!childRel || !existsSync(join(REPO_ROOT, childRel))) continue;
+        if (!childRel) continue;
+        if (!existsSync(join(REPO_ROOT, childRel))) {
+          throw new Error(`Missing local import target '${childRel}' referenced from ${entryRel} (${spec})`);
+        }
         collectStaticClosure(childRel, seen);
       }
       return seen;
@@ -1310,8 +1315,23 @@ function main() {
   for (const dir of ["schemas", "docs/public/schemas"]) {
     const other = dir === "schemas" ? "docs/public/schemas" : "schemas";
     for (const name of readdirSync(join(REPO_ROOT, dir))) {
+      const srcPath = join(REPO_ROOT, dir, name);
       const twin = join(REPO_ROOT, other, name);
-      if (!existsSync(twin) || Buffer.compare(readFileSync(join(REPO_ROOT, dir, name)), readFileSync(twin)) !== 0) {
+      const srcLst = lstatSync(srcPath);
+      if (srcLst.isSymbolicLink() || !srcLst.isFile()) {
+        console.error(`ERROR: ${dir}/${name} must be a regular non-symlink file.`);
+        process.exit(1);
+      }
+      if (!existsSync(twin)) {
+        console.error(`ERROR: docs/public/schemas/ is out of step with schemas/ (${name}). Run: rm -rf docs/public/schemas && cp -R schemas docs/public/schemas`);
+        process.exit(1);
+      }
+      const twinLst = lstatSync(twin);
+      if (twinLst.isSymbolicLink() || !twinLst.isFile()) {
+        console.error(`ERROR: ${other}/${name} must be a regular non-symlink file.`);
+        process.exit(1);
+      }
+      if (Buffer.compare(readFileSync(srcPath), readFileSync(twin)) !== 0) {
         console.error(`ERROR: docs/public/schemas/ is out of step with schemas/ (${name}). Run: rm -rf docs/public/schemas && cp -R schemas docs/public/schemas`);
         process.exit(1);
       }
@@ -1327,7 +1347,16 @@ function main() {
     process.exit(1);
   }
   runNode(syncPluginPath, ["--check"]);
-  if (Buffer.compare(readFileSync(join(SKILL_DIR, "resources/preview-shell.html")), readFileSync(join(REPO_ROOT, "docs/public/demo/preview-shell.html"))) !== 0) {
+  const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
+  const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");
+  for (const [label, p] of [["skill/resources/preview-shell.html", skillPreviewPath], ["docs/public/demo/preview-shell.html", docsPreviewPath]]) {
+    const lst = existsSync(p) ? lstatSync(p) : null;
+    if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
+      console.error(`ERROR: ${label} must be a regular non-symlink file.`);
+      process.exit(1);
+    }
+  }
+  if (Buffer.compare(readFileSync(skillPreviewPath), readFileSync(docsPreviewPath)) !== 0) {
     console.error("ERROR: docs/public/demo/preview-shell.html differs from skill/resources/preview-shell.html");
     process.exit(1);
   }

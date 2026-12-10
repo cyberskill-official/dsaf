@@ -51,7 +51,7 @@ Across every audited viewport, light/dark theme, and `forced-colors: active` sta
 
 ### Rendering, contrast, and layout probes
 
-- **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and interactive input/control boundary contrast (`>= 3.0:1`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
+- **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and boundary contrast (`>= 3.0:1` on form inputs and icon-only controls per WCAG `1.4.11`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds; text-labeled buttons and link buttons rely on their text label and emit an advisory `Finish`-tier note when border/fill contrast is below `3.0:1`. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
 - **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
 - **Windows High Contrast / Forced Colors (`dsaf/runtime-forced-colors`):** Emulates `forced-colors: active` to confirm interactive controls and focus indicators retain visible boundaries and outlines.
 - **Zoom, 400% reflow, and mobile target checks:** Tests `200%` text scaling, `320px`/`375px` horizontal reflow, `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
@@ -72,11 +72,11 @@ Inspect a single rendered element (piercing open Shadow DOM) to debug box model 
 ```bash
 npx @cyberskill/dsaf inspect http://localhost:3000 --selector "button.primary" --json
 npx @cyberskill/dsaf inspect http://localhost:3000 --selector ".card-title" --patch "color: #0f172a"
-npx @cyberskill/dsaf inspect http://localhost:3000 --interactive
+npx @cyberskill/dsaf inspect --cdp 9222 --interactive
 ```
 
 - `--patch "<declarations>"` previews the contrast and layout impact of CSS changes non-destructively without modifying source files.
-- `--interactive` launches a command-line click-to-inspect overlay in the browser window (CLI only; disabled over Model Context Protocol for security).
+- `--interactive` attaches a click-to-inspect overlay to an already-open tab when paired with `--cdp` (without `--cdp`, `dsaf inspect` launches headless Chromium and closes once inspection completes; CLI only, disabled over Model Context Protocol for security).
 
 ## 5. Visual craft and advisory AI-slop engine (`dsaf craft-slop`)
 

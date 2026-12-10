@@ -53,6 +53,7 @@ import { errorExitCode,
   formatDenseOutput,
   formatGithubAnnotations,
   formatSarif,
+  hasSortedSpanAt,
   isDirectCliEntry,
   isNonCallHelperDecl,
   isNonJsxPath,
@@ -63,6 +64,7 @@ import { errorExitCode,
   maskCssQuotedStringsInTemplatePreservingLines,
   maskCssQuotedStringsPreservingLines,
   maskCssUrlsPreservingLines,
+  mergeSortedSpans,
   maskMarkupProsePreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
@@ -908,32 +910,29 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null, depth = 0) 
         }
       }
       const out = [];
-      let masked = trimmed;
-      let cursor = 0;
-      while (cursor < masked.length) {
-        const lm = /\blight-dark\s*\(/i.exec(masked.slice(cursor));
-        if (!lm) break;
-        const absStart = cursor + lm.index;
-        if (absStart > 0 && /[a-zA-Z0-9_-]/.test(masked[absStart - 1])) {
-          cursor = absStart + lm[0].length;
-          continue;
-        }
-        const openP = masked.indexOf("(", absStart);
-        const closeP = findBalancedCssParenEnd(masked, openP);
+      const ldRe = /\blight-dark\s*\(/gi;
+      const parts = [];
+      let lastEmit = 0;
+      let lm;
+      while ((lm = ldRe.exec(trimmed)) !== null) {
+        const absStart = lm.index;
+        if (absStart > 0 && /[a-zA-Z0-9_-]/.test(trimmed[absStart - 1])) continue;
+        const openP = trimmed.indexOf("(", absStart);
+        const closeP = findBalancedCssParenEnd(trimmed, openP);
         if (closeP === -1) break;
-        const innerBody = masked.slice(openP + 1, closeP);
+        const innerBody = trimmed.slice(openP + 1, closeP);
         const args = splitCssTopLevel(innerBody, ",");
         if (args.length === 2) {
           out.push(
             ...collectRefsWithModeHints(args[0], byPath, "light", depth + 1),
             ...collectRefsWithModeHints(args[1], byPath, "dark", depth + 1)
           );
-          masked = masked.slice(0, absStart) + " ".repeat(closeP + 1 - absStart) + masked.slice(closeP + 1);
-          cursor = closeP + 1;
-          continue;
+          parts.push(trimmed.slice(lastEmit, absStart), " ".repeat(closeP + 1 - absStart));
+          lastEmit = closeP + 1;
+          ldRe.lastIndex = closeP + 1;
         }
-        cursor = absStart + lm[0].length;
       }
+      const masked = lastEmit === 0 ? trimmed : parts.join("") + trimmed.slice(lastEmit);
       for (const rm of masked.matchAll(/\{([^{}:;,"'()\r\n]+)\}/g)) {
         const clean = rm[1].trim().replace(/\.\$root$/i, "");
         if (clean) out.push({ target: clean, modeKey: inheritedMode, rawRef: null });
@@ -4580,6 +4579,44 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     return -1;
   };
   const trimExpr = (l, r) => {
+    let localParens = null;
+    const ensureLocalParens = (startBound, endBound) => {
+      if (localParens) return localParens;
+      localParens = new Map();
+      const stack = [];
+      let q = null;
+      let lastSig = "";
+      const pStack = [];
+      for (let k = startBound; k < endBound; k++) {
+        const c = expr[k];
+        if (q) {
+          if (c === "\\" && k + 1 < endBound) { k += quotedEscLen(expr, k, endBound) - 1; continue; }
+          if (q === "`" && c === "$" && k + 1 < endBound && expr[k + 1] === "{") {
+            const se = findBalLocal(expr, k + 1, "{", "}", endBound);
+            if (se === -1) break;
+            k = se;
+            lastSig = "}";
+            continue;
+          }
+          if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+          continue;
+        }
+        const reEnd = skipJsRegexInExpr(expr, k, lastSig, startBound);
+        if (reEnd !== -1 && reEnd <= endBound) { k = reEnd - 1; lastSig = "/"; continue; }
+        if (c === '"' || c === "'" || c === "`") q = c;
+        else if (c === "(") {
+          pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(startBound, k - 16), k)));
+          stack.push(k);
+          lastSig = "(";
+        } else if (c === ")") {
+          if (stack.length > 0) localParens.set(stack.pop(), k);
+          lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+        } else if (!/\s/.test(c)) {
+          lastSig = c;
+        }
+      }
+      return localParens;
+    };
     while (true) {
       while (l < r && /\s/.test(expr[l])) l++;
       while (r > l && /\s/.test(expr[r - 1])) r--;
@@ -4588,11 +4625,17 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         r = nextR;
         continue;
       }
-      if (l < r && expr[l] === "(" && findBalLocal(expr, l, "(", ")", r) === r - 1) {
+      let peeled = false;
+      while (l < r && expr[l] === "(" && expr[r - 1] === ")") {
+        const closeAt = ensureLocalParens(l, r).get(l);
+        if (closeAt !== r - 1) break;
         l++;
         r--;
-        continue;
+        while (l < r && /\s/.test(expr[l])) l++;
+        while (r > l && /\s/.test(expr[r - 1])) r--;
+        peeled = true;
       }
+      if (peeled) continue;
       break;
     }
     return [l, r];
@@ -5107,7 +5150,8 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
   const chars = s.split("");
   const effMarkupCtx = markupCtx || (scanOptions ? scanMarkupContexts(s, scanOptions) : null);
   const outerStrSpans = computeMarkupJsOuterStringSpans(s, scanOptions, effMarkupCtx);
-  const isInsideOuterString = (idx) => outerStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
+  const outerStrMerged = mergeSortedSpans(outerStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
+  const isInsideOuterString = (idx) => hasSortedSpanAt(outerStrMerged, idx);
   for (const m of s.matchAll(/(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g)) {
     if (isInsideOuterString(m.index) || !isValidJsObjKeyPos(s, m.index, scanOptions, effMarkupCtx)) continue;
     let j = m.index + m[0].length;
@@ -5192,9 +5236,13 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
 function extractCssInJsTemplateRanges(src, markupCtx = null, allowJsx = true) {
   const s = String(src || "");
   const ranges = [];
-  const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
-  const inAttrVal = (idx) =>
-    Boolean(markupCtx?.openTags?.some((tag) => idx > tag.start && idx < tag.end && tag.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae)));
+  const nonCodeMerged = markupCtx
+    ? mergeSortedSpans([
+        ...(markupCtx.proseSpans || []).map(([a, b]) => [a, b]),
+        ...(markupCtx.jsStringSpans || []).map(([a, b]) => [a, b]),
+        ...(markupCtx.openTags || []).flatMap((tag) => tag.attrValueSpans || []),
+      ])
+    : [];
   const skipGen = (curStart) => {
     let cur = curStart;
     while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -5221,7 +5269,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null, allowJsx = true) {
     return cur;
   };
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
-    if (markupCtx && (inSpans(m.index, markupCtx.proseSpans) || inSpans(m.index, markupCtx.jsStringSpans) || inAttrVal(m.index))) {
+    if (markupCtx && hasSortedSpanAt(nonCodeMerged, m.index)) {
       continue;
     }
     let cur = m.index + m[0].length;
@@ -5284,13 +5332,14 @@ function extractCssInJsTemplateRanges(src, markupCtx = null, allowJsx = true) {
 function collectCssInJsCallStyleArgSpans(srcText, markupCtx = null, allowJsx = true) {
   const s = String(srcText || "");
   const outSpans = [];
-  const isInNonCode = (idx) =>
-    Boolean(
-      markupCtx &&
-        (markupCtx.proseSpans?.some(([a, b]) => idx >= a && idx < b) ||
-          markupCtx.jsStringSpans?.some(([a, b]) => idx >= a && idx < b) ||
-          markupCtx.openTags?.some((t) => idx > t.start && idx < t.end && t.attrValueSpans?.some(([a, b]) => idx >= a && idx < b)))
-    );
+  const nonCodeMerged = markupCtx
+    ? mergeSortedSpans([
+        ...(markupCtx.proseSpans || []),
+        ...(markupCtx.jsStringSpans || []),
+        ...(markupCtx.openTags || []).flatMap((t) => t.attrValueSpans || []),
+      ])
+    : [];
+  const isInNonCode = (idx) => markupCtx && hasSortedSpanAt(nonCodeMerged, idx);
   const skipTsGen = (startCur) => {
     let cur = startCur;
     while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -5653,7 +5702,8 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
     };
     scanStrRanges(si, sStr.length);
   }
-  const inInnerStrLiteral = (idx) => innerStrSpans.some(([a, b]) => idx > a && idx < b);
+  const innerStrMerged = mergeSortedSpans(innerStrSpans.map(([a, b]) => [a + 1, b]));
+  const inInnerStrLiteral = (idx) => hasSortedSpanAt(innerStrMerged, idx);
   const entries = [];
   const propRe = new RegExp(
     `(?:(['"])${SPACING_RADIUS_JS_PROP_NAMES}\\1|(?<![a-zA-Z0-9_$-])${SPACING_RADIUS_JS_PROP_NAMES})\\s*:`,
@@ -6610,19 +6660,21 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc) {
     return out;
   };
   const maskZeroSpecWhere = (str) => {
-    let cur = String(str || "");
-    let pos = 0;
-    while (pos < cur.length) {
-      const wm = /:where\s*\(/i.exec(cur.slice(pos));
-      if (!wm) break;
-      const start = pos + wm.index;
+    const cur = String(str || "");
+    const re = /:where\s*\(/gi;
+    const parts = [];
+    let lastEmit = 0;
+    let wm;
+    while ((wm = re.exec(cur)) !== null) {
+      const start = wm.index;
       const openIdx = cur.indexOf("(", start);
       const closeIdx = findBalancedCssParenEnd(cur, openIdx);
       if (closeIdx === -1) break;
-      cur = cur.slice(0, start) + " ".repeat(closeIdx + 1 - start) + cur.slice(closeIdx + 1);
-      pos = closeIdx + 1;
+      parts.push(cur.slice(lastEmit, start), " ".repeat(closeIdx + 1 - start));
+      lastEmit = closeIdx + 1;
+      re.lastIndex = closeIdx + 1;
     }
-    return cur;
+    return lastEmit === 0 ? cur : parts.join("") + cur.slice(lastEmit);
   };
   const inspectSelectorHeader = (rawHeader, headerOffset, stack) => {
     const parentRule = [...stack].reverse().find((fr) => fr.kind === "rule");
@@ -7133,7 +7185,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   // Step 2: locate the candidates and collect the reasons to stay silent.
   const alt = [...cands.keys()].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const quickRe = new RegExp(alt);
-  const useRe = new RegExp(`(?<![\\w./-])((?:[\\w@\\[\\]().=*&>-]+:)*)!?-?(${alt})(?=!?(?:[\\s"'\`;]|$))`, "g");
+  const useRe = new RegExp(`(?<![\\w./-])(!?-?(${alt}))(?=!?(?:[\\s"'\`;]|$))`, "g");
   const defRe = new RegExp(`\\.(${alt})(?![\\w-])`, "g");
   const fileSet = new Set(files);
   const defined = new Set();
@@ -7162,10 +7214,21 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     );
     for (const m of text.matchAll(defRe)) defined.add(m[1]);
     for (const m of text.matchAll(useRe)) {
-      const lineStart = text.lastIndexOf("\n", m.index) + 1;
-      const sure = m[1] !== "" || /@apply\b[^;{}]*$/.test(text.slice(lineStart, m.index));
+      let p = m.index;
+      const minP = Math.max(0, m.index - 256);
+      while (p > minP && text[p - 1] === ":") {
+        let q = p - 1;
+        while (q > minP && /[\w@[\]().=*&>-]/.test(text[q - 1])) q--;
+        if (q === p - 1) break;
+        p = q;
+      }
+      if (p > 0 && /[\w./-]/.test(text[p - 1])) continue;
+      const prefix = text.slice(p, m.index);
+      const shown = text.slice(p, m.index + m[0].length);
+      const lineStart = text.lastIndexOf("\n", p) + 1;
+      const sure = prefix !== "" || /@apply\b[^;{}]*$/.test(text.slice(lineStart, p));
       if (!uses.has(m[2])) uses.set(m[2], []);
-      uses.get(m[2]).push({ file: relOf(cf), line: offsetToLine(text, m.index), shown: m[0], sure });
+      uses.get(m[2]).push({ file: relOf(cf), line: offsetToLine(text, p), shown, sure });
     }
   }
 
@@ -8946,6 +9009,20 @@ export function scanTarget(targetPath, options = {}) {
         }
         return chars.join("");
       };
+      const hexSpansSorted = [...hexSpansInFile].sort((a, b) => a[0] - b[0]);
+      const hasContainedHexSpan = (a, b) => {
+        let lo = 0;
+        let hi = hexSpansSorted.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (hexSpansSorted[mid][0] < a) lo = mid + 1;
+          else hi = mid;
+        }
+        for (let k = lo; k < hexSpansSorted.length && hexSpansSorted[k][0] < b; k++) {
+          if (hexSpansSorted[k][1] <= b) return true;
+        }
+        return false;
+      };
       const emitHardcodedColorFns = (sliceText, baseOff, depth = 0) => {
         if (depth > 16 || !sliceText) return;
         for (const m of findHardcodedColorFunctions(sliceText)) {
@@ -8961,7 +9038,7 @@ export function scanTarget(targetPath, options = {}) {
             if (depth === 0) unresolvedDynamicCount++;
             continue;
           }
-          if (hexSpansInFile.some(([hs, he]) => hs >= absIndex && he <= absEnd)) {
+          if (hasContainedHexSpan(absIndex, absEnd)) {
             const fnHeadM = /^([a-z-]+)\s*\(/i.exec(m.text);
             const fnName = fnHeadM ? fnHeadM[1].toLowerCase() : "";
             if (fnName === "color-mix" || fnName === "light-dark") {
@@ -17378,6 +17455,38 @@ function runSelfTest() {
         "floor",
         "R16-ENG-L1: explicit profile must override config.profile and defaultProfile in scanTarget"
       );
+
+      // R17-SEC-H1 & R17-SEC-M2: linear Tailwind @theme contract scan, :where(...) masking, light-dark(...), and deep paren peeling
+      const r17TwDir = join(scratch, "r17-tw-redos");
+      mkdirSync(r17TwDir, { recursive: true });
+      writeFileSync(join(r17TwDir, "theme.css"), "@theme {\n  --spacing-*: initial;\n  --spacing-sm: 8px;\n}\n");
+      writeFileSync(join(r17TwDir, "page.tsx"), `export const C = () => <div className="${"@".repeat(32_000)} md:p-wide" />;\n`);
+      const tTw0 = performance.now();
+      const r17TwRes = scanTarget(r17TwDir, { applyGatePolicy: true });
+      assert.ok(performance.now() - tTw0 < 200, "R17-SEC-H1: Tailwind @theme contract scan must avoid ReDoS on 32k @");
+      assert.ok(r17TwRes.ciFindings.active.some((f) => f.ruleId === "dsaf/tailwind-theme-contract" && f.message.includes("md:p-wide")), "R17-SEC-H1: still detects md:p-wide");
+
+      const r17CssWhere = join(r17TwDir, "where.css");
+      writeFileSync(r17CssWhere, `.card ${":where(a)".repeat(8_000)} { color: #112233; }\n`);
+      const tWhere0 = performance.now();
+      scanTarget(r17CssWhere);
+      assert.ok(performance.now() - tWhere0 < 200, "R17-SEC-M2: 8k :where() selector masking must finish in <200ms");
+
+      const r17LdDir = join(scratch, "r17-ld");
+      mkdirSync(r17LdDir, { recursive: true });
+      writeFileSync(
+        join(r17LdDir, "tokens.json"),
+        JSON.stringify({ color: { bg: { $type: "color", $value: "light-dark(a,b) ".repeat(8_000) } } })
+      );
+      const tLd0 = performance.now();
+      scanTarget(r17LdDir);
+      assert.ok(performance.now() - tLd0 < 200, "R17-SEC-M2: 8k light-dark() refs must finish in <200ms");
+
+      const r17ParenExpr = `${"(".repeat(4_000)}'13px' as const${")".repeat(4_000)}`;
+      const tParen0 = performance.now();
+      const r17SpRes = extractSpacingValueBranches(r17ParenExpr, { includeUnitlessPx: true });
+      assert.ok(performance.now() - tParen0 < 200, "R17-SEC-M2: 4k nested paren trimming must finish in <200ms");
+      assert.equal(r17SpRes.trim(), "'13px'", "R17-SEC-M2: 4k nested paren still extracts 13px");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

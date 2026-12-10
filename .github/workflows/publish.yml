@@ -171,13 +171,14 @@ jobs:
               process.exit(1);
             }
             const outFile = process.env.GITHUB_OUTPUT;
+            const promoteLatest = npmTag === "next" && pPkg.pre.length === 0;
             if (outFile) {
               appendFileSync(
                 outFile,
-                `npm_tag=${npmTag}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
+                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
               );
             }
-            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} major=${major} should_update_floating=${shouldUpdate}`);
+            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} promote_latest=${promoteLatest} major=${major} should_update_floating=${shouldUpdate}`);
           '
       - name: Verify bundled npm supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
@@ -217,7 +218,7 @@ jobs:
         # so `latest` follows it: the npm page and a plain `npm install` then show the current version.
         # ponytail: skipped once publishConfig.tag is `latest` (the publish itself sets the tag then). Needs the
         # dist-tag permission on the npm trusted publisher; without it this step warns and the release continues.
-        if: steps.release_meta.outputs.npm_tag == 'next'
+        if: steps.release_meta.outputs.promote_latest == 'true'
         run: |
           version="$(node -p 'require("./package.json").version')"
           # The registry lists a new version some minutes after the publish call returns.

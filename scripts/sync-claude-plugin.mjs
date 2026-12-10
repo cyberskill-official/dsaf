@@ -7,7 +7,7 @@
  *   node scripts/sync-claude-plugin.mjs --check   # exit 0 if in sync, 1 if drifted
  */
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -146,8 +146,30 @@ function buildExpectedArtifacts() {
   const skillMdPath = join(SKILL_DIR, "SKILL.md");
   const skillMdRaw = readFileSync(skillMdPath, "utf8");
   const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMdRaw);
-  const descMatch = fmMatch && /^description:[ \t]*(.+)$/m.exec(fmMatch[1]);
-  const skillDesc = descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, "") : "";
+  let skillDesc = "";
+  if (fmMatch) {
+    const fmLines = fmMatch[1].split(/\r?\n/);
+    for (let i = 0; i < fmLines.length; i++) {
+      const m = /^description:[ \t]*(.*)$/.exec(fmLines[i]);
+      if (!m) continue;
+      const inlineVal = m[1].trim();
+      if (/^[|>][+-]?$/.test(inlineVal)) {
+        const blockLines = [];
+        for (let j = i + 1; j < fmLines.length; j++) {
+          if (!fmLines[j].trim()) {
+            blockLines.push("");
+            continue;
+          }
+          if (!/^[ \t]+/.test(fmLines[j])) break;
+          blockLines.push(fmLines[j].trim());
+        }
+        skillDesc = (inlineVal.startsWith(">") ? blockLines.join(" ") : blockLines.join("\n")).trim();
+      } else {
+        skillDesc = inlineVal.replace(/^["']|["']$/g, "");
+      }
+      break;
+    }
+  }
   if (!skillDesc || skillDesc.length > 1024) {
     throw new Error(`skill/SKILL.md frontmatter 'description' must be 1..1024 characters (got ${skillDesc.length})`);
   }
@@ -244,6 +266,7 @@ function writeSync() {
   assertNotSymlink(MARKETPLACE_DIR, ".claude-plugin");
   const marketplaceJsonPath = join(MARKETPLACE_DIR, "marketplace.json");
   assertNotSymlink(marketplaceJsonPath, ".claude-plugin/marketplace.json");
+  assertNotSymlink(dirname(PLUGIN_DIR), "plugins");
   assertNotSymlink(PLUGIN_DIR, "plugins/dsaf");
 
   mkdirSync(MARKETPLACE_DIR, { recursive: true });
@@ -293,6 +316,14 @@ function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function canonScriptPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+if (process.argv[1] && canonScriptPath(process.argv[1]) === canonScriptPath(fileURLToPath(import.meta.url))) {
   main();
 }

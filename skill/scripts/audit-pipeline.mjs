@@ -484,6 +484,14 @@ export function runAuditPipeline(optsArg = {}) {
   if ((opts.baselinePath && !opts.currentPath) || (!opts.baselinePath && opts.currentPath)) {
     throw new Error("Both --baseline and --current are required together for regression diff.");
   }
+  if (opts.ratchetTolerance !== undefined && opts.ratchetTolerance !== null) {
+    if (typeof opts.ratchetTolerance !== "number" || !Number.isFinite(opts.ratchetTolerance) || opts.ratchetTolerance < 0) {
+      throw new Error(`Invalid --ratchet-tolerance '${opts.ratchetTolerance}'. Expected non-negative number.`);
+    }
+    if (!opts.baselinePath || !opts.currentPath) {
+      throw new Error("--ratchet-tolerance is only supported when both --baseline and --current are provided.");
+    }
+  }
   const canonicalizeOutputPath = (absPath) => {
     const resolved = resolve(absPath);
     const tail = [];
@@ -1226,10 +1234,11 @@ export function runAuditPipeline(optsArg = {}) {
         storybook: trimmedStorybook,
         cdp: trimmedCdp,
       }, rtPath);
-      const rtRes = runSubScript("audit-runtime.mjs", rtArgs);
+      const execSubScript = typeof opts._runSubScriptForTest === "function" ? opts._runSubScriptForTest : runSubScript;
+      const rtRes = execSubScript("audit-runtime.mjs", rtArgs);
       runtimePassed = rtRes.status === 0;
       if (rtRes.error) {
-        throw new Error(`runtime audit failed: ${rtRes.error.message}`);
+        throw Object.assign(new Error(`runtime audit failed: ${rtRes.error.message}`), { exitCode: 3 });
       }
       const rawRt = rtPath && existsSync(rtPath) ? readFileSync(rtPath, "utf8") : rtRes.stdout;
       // With --json the runtime script reports a failure to start as a dsaf-error/1 envelope on stdout: that is not a report.
@@ -1251,7 +1260,11 @@ export function runAuditPipeline(optsArg = {}) {
           runtimePassed = true;
           skippedChecks.push({ check: "runtime", reason: "Playwright/browser unavailable" });
         } else {
-          throw new Error(`runtime audit failed: ${(rtRes.stderr || rtRes.stdout || "unknown runtime error").trim()}${missingPlaywright && !opts.allowSoftSkip ? " (pass --allow-soft-skip to continue without the browser checks)" : ""}`);
+          const rtErr = new Error(
+            `runtime audit failed: ${(rtRes.stderr || rtRes.stdout || "unknown runtime error").trim()}${missingPlaywright && !opts.allowSoftSkip ? " (pass --allow-soft-skip to continue without the browser checks)" : ""}`
+          );
+          if (rtRes.status === 3 || rtRes.status === null) rtErr.exitCode = 3;
+          throw rtErr;
         }
       }
     }
@@ -1308,13 +1321,16 @@ export function runAuditPipeline(optsArg = {}) {
         if (existsSync(diffOutPath)) rmSync(diffOutPath, { force: true });
         diffArgs.push("--out", diffOutPath);
       }
-      const diffRes = runSubScript("audit-diff.mjs", diffArgs);
+      const execDiffScript = typeof opts._runSubScriptForTest === "function" ? opts._runSubScriptForTest : runSubScript;
+      const diffRes = execDiffScript("audit-diff.mjs", diffArgs);
       if (diffRes.error) {
-        throw new Error(`audit-diff failed: ${diffRes.error.message}`);
+        throw Object.assign(new Error(`audit-diff failed: ${diffRes.error.message}`), { exitCode: 3 });
       }
       if (diffRes.status !== 0 && diffRes.status !== 1) {
         const errDetail = String(diffRes.stderr || diffRes.stdout || `exit code ${diffRes.status ?? "null"}`).trim();
-        throw new Error(`audit-diff failed fatally: ${errDetail}`);
+        const diffErr = new Error(`audit-diff failed fatally: ${errDetail}`);
+        if (diffRes.status === 3 || diffRes.status === null) diffErr.exitCode = 3;
+        throw diffErr;
       }
       regressionPassed = diffRes.status === 0;
       const diffStderr = String(diffRes.stderr || "").trim();
@@ -1383,7 +1399,7 @@ export function runAuditPipeline(optsArg = {}) {
     const rawFindings = [];
     const tokenKeyCounts = new Map();
     const dedupKey = (f) =>
-      f.ruleId === "dsaf/unused-ignore" || REJECTED_WAIVER_RULES.has(f.ruleId)
+      f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed" || REJECTED_WAIVER_RULES.has(f.ruleId)
         ? `${f.file}:${f.line}:${f.ruleId}:${rejectedTarget(f)}`
         : `${f.file}:${f.line}:${f.ruleId}`;
     const tokenByKey = new Map();
@@ -1683,7 +1699,9 @@ export function runAuditPipeline(optsArg = {}) {
       waived: waivedTotal,
       waiversExpired: centralWaivers.summary.expired,
       waiversExpiringSoon: centralWaivers.summary.expiringSoon,
-      unusedIgnores: effectiveFindings.filter((f) => f.ruleId === "dsaf/unused-ignore").length,
+      unusedIgnores: effectiveFindings.filter(
+        (f) => f.ruleId === "dsaf/unused-ignore" || (f.ruleId === "dsaf/waiver-malformed" && Boolean(f.targetRuleId))
+      ).length,
       // Debt hidden by --finding-baseline stays visible to reviewers (Floor included), whatever --scope-new filters out.
       ...(findingBaselineDiff ? { baselined: findingBaselineDiff.baselinedByTier } : {}),
     };
@@ -3990,6 +4008,51 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         /exceeds 5 MB/i,
         "R16-ENG-L2: --brand > 5 MB must be rejected"
       );
+
+      // R17-ENG-H2: unknown-rule dsaf/waiver-malformed counts toward ciGate.unusedIgnores and fails --fail-on-unused-ignores
+      const r17TypoDir = join(scratch, "r17-typo-unused");
+      mkdirSync(join(r17TypoDir, "src"), { recursive: true });
+      writeFileSync(join(r17TypoDir, "src/ok.css"), "/* dsaf-ignore dsaf/no-such-rule -- typo rule */\n.ok { color: inherit; }\n");
+      const r17TypoSum = runAuditPipeline({ target: r17TypoDir, failOnUnusedIgnores: true });
+      assert.equal(r17TypoSum.ciGate.unusedIgnores, 1, "R17-ENG-H2: unknown-rule waiver-malformed must count toward ciGate.unusedIgnores");
+      assert.equal(r17TypoSum.passed, false, "R17-ENG-H2: unknown-rule waiver-malformed must fail failOnUnusedIgnores");
+      const r17TypoCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r17TypoDir, "--fail-on-unused-ignores", "--json"], { encoding: "utf8" });
+      assert.equal(r17TypoCli.status, 1, "R17-ENG-H2: CLI --fail-on-unused-ignores must exit 1 on unknown-rule dsaf-ignore");
+
+      // R17-ENG-L1: --ratchet-tolerance without --baseline/--current is rejected with exit 2
+      assert.throws(
+        () => runAuditPipeline({ target: r17TypoDir, ratchetTolerance: 1 }),
+        /--baseline and --current/,
+        "R17-ENG-L1: ratchetTolerance without baseline/current must throw"
+      );
+      assert.equal(
+        spawnSync(process.execPath, [fileURLToPath(import.meta.url), r17TypoDir, "--ratchet-tolerance", "1"], { encoding: "utf8" }).status,
+        2,
+        "R17-ENG-L1: CLI --ratchet-tolerance without --baseline/--current must exit 2"
+      );
+
+      // R17-ENG-M3: child audit-runtime.mjs / audit-diff.mjs exit 3 is preserved (not downgraded to 2)
+      assert.throws(
+        () =>
+          runAuditPipeline({
+            target: r17TypoDir,
+            url: "http://127.0.0.1:9",
+            _runSubScriptForTest: () => ({ status: 3, stdout: "", stderr: "runtime incomplete", error: null }),
+          }),
+        (err) => err?.exitCode === 3,
+        "R17-ENG-M3: child audit-runtime status 3 must preserve exitCode 3"
+      );
+      assert.throws(
+        () =>
+          runAuditPipeline({
+            target: r17TypoDir,
+            baselinePath: r16BaseSc,
+            currentPath: r16CurrSc,
+            _runSubScriptForTest: () => ({ status: 3, stdout: "", stderr: "diff fatal", error: null }),
+          }),
+        (err) => err?.exitCode === 3,
+        "R17-ENG-M3: child audit-diff status 3 must preserve exitCode 3"
+      );
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");
@@ -4336,6 +4399,6 @@ if (isDirectCliEntry(import.meta.url)) {
     main();
   } catch (err) {
     console.error("ERROR:", safeErr(err));
-    process.exit(err?.code === "DSAF_WORKER_LOST" ? 3 : errorExitCode(err)); // a --jobs thread that ended (worker-pool.mjs): tool could not finish
+    process.exit(err?.code === "DSAF_WORKER_LOST" || err?.exitCode === 3 ? 3 : errorExitCode(err)); // a --jobs thread that ended (worker-pool.mjs) or child exit 3: tool could not finish
   }
 }

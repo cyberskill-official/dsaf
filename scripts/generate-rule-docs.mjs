@@ -9,8 +9,8 @@
  * `tests/rules/<id>/{invalid,valid}/` holds fixtures (first file by name; works with zero fixtures).
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CI_REPORT_VERSION, GATE_PROFILES, RULE_CATALOG, ruleGatesInProfile } from "../skill/scripts/ci-report.mjs";
@@ -41,7 +41,16 @@ function fixtureExample(fixturesDir, slug, kind) {
   const all = readFileSync(join(dir, name), "utf8").replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n");
   const shown = all.slice(0, EXAMPLE_MAX_LINES);
   if (all.length > shown.length) shown.push(`... (${all.length - shown.length} more lines in tests/rules/${slug}/${kind}/${name})`);
-  const fence = shown.some((l) => l.includes("```")) ? "~~~~" : "```";
+  let fence = "```";
+  if (shown.some((l) => l.includes("```"))) {
+    let maxTildes = 3;
+    for (const l of shown) {
+      for (const tm of l.matchAll(/~{3,}/g)) {
+        if (tm[0].length > maxTildes) maxTildes = tm[0].length;
+      }
+    }
+    fence = "~".repeat(maxTildes + 1);
+  }
   return [`${kind === "invalid" ? "Invalid" : "Valid"} (\`tests/rules/${slug}/${kind}/${name}\`):`, "", `${fence}${extname(name).slice(1)}`, ...shown, fence, ""];
 }
 
@@ -190,11 +199,42 @@ function main() {
     process.exit(0);
   }
 
+  const assertNoSymlink = (targetPath) => {
+    const absTarget = resolve(targetPath);
+    const repoReal = realpathSync(REPO_ROOT);
+    let cur = absTarget;
+    while (true) {
+      try {
+        if (lstatSync(cur).isSymbolicLink()) {
+          throw new Error(`Refusing to write through symlink: ${cur}`);
+        }
+      } catch (err) {
+        if (err && err.code !== "ENOENT") throw err;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      const rel = relative(REPO_ROOT, parent);
+      const relReal = relative(repoReal, parent);
+      const inRepo = rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+      const inRepoReal = relReal === "" || (relReal !== ".." && !relReal.startsWith(`..${sep}`) && !isAbsolute(relReal));
+      if (!inRepo && !inRepoReal) break;
+      cur = parent;
+    }
+  };
+  assertNoSymlink(outPath);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, generated, "utf8");
   console.log(`GENERATED_RULE_DOCS: ${outPath} (${Object.keys(RULE_CATALOG).length} rules)`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function canonScriptPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+if (process.argv[1] && canonScriptPath(process.argv[1]) === canonScriptPath(fileURLToPath(import.meta.url))) {
   main();
 }

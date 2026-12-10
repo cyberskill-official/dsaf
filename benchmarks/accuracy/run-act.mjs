@@ -11,7 +11,10 @@ let check = false;
 let actDirArg = null;
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
-  if (a === "--check") {
+  if (a === "--help" || a === "-h") {
+    console.log("Usage: node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check] [--help]");
+    process.exit(0);
+  } else if (a === "--check") {
     check = true;
   } else if (a === "--act-dir") {
     if (actDirArg !== null) {
@@ -126,6 +129,7 @@ if (!check) {
   const worse = [];
   if (act.totals.inconsistentGating > (old.totals.inconsistentGating ?? 0)) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating ?? 0} -> ${act.totals.inconsistentGating}`);
   if (act.totals.inconsistent > old.totals.inconsistent) worse.push(`inconsistent rules ${old.totals.inconsistent} -> ${act.totals.inconsistent}`);
+  if (act.totals.failedDetected < (old.totals.failedDetected ?? 0)) worse.push(`detected failed cases ${old.totals.failedDetected ?? 0} -> ${act.totals.failedDetected}`);
   if (act.gate.cleanPassShare < old.gate.cleanPassShare) worse.push(`clean-page pass share ${old.gate.cleanPassShare} -> ${act.gate.cleanPassShare}`);
   if (worse.length) {
     console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);

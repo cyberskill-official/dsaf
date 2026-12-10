@@ -96,7 +96,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) |
 | `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json` or usage error | — |
 | `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json` or broken lock | — |
-| `dsaf doctor` | All diagnostics passed | Diagnostic check failed | Usage/input error | — |
+| `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input error | — |
 | `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input error | — |
 | `dsaf baseline write` | Baseline written | — | Would increase entries without `--allow-increase` | — |
 | `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input error | — |

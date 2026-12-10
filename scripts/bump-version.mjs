@@ -7,7 +7,7 @@
  * single source of that repetition: it rewrites every occurrence of the current package.json version.
  * ponytail: textual replace, safe only because a full semver string is unambiguous; history files are excluded below.
  */
-import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,8 +26,10 @@ function makeVersionRe(version, global = false) {
 }
 
 function* walk(abs) {
-  const st = statSync(abs);
+  const st = lstatSync(abs);
+  if (st.isSymbolicLink()) return;
   if (st.isFile()) return void (yield abs);
+  if (!st.isDirectory()) return;
   for (const name of readdirSync(abs).sort()) {
     if (SKIP_DIRS.has(name)) continue;
     yield* walk(join(abs, name));
@@ -41,8 +43,9 @@ function occurrences(version) {
     let files;
     try {
       files = [...walk(join(ROOT, r))];
-    } catch {
-      continue;
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
+      throw err;
     }
     for (const file of files) {
       const rel = relative(ROOT, file).split("\\").join("/");

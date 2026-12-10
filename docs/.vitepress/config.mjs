@@ -37,12 +37,27 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' }],
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:title', content: 'DSAF — Design System Audit Framework' }],
-    ['meta', { property: 'og:description', content: 'End-to-end framework for auditing design tokens, component adoption, accessibility, dark-mode contrast, layout clipping, and visual craft.' }],
     ['meta', { property: 'og:image', content: `${SITE}assets/og-card.png` }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: `${SITE}assets/og-card.png` }],
   ],
+  transformHead({ pageData }) {
+    const rel = String(pageData.relativePath || 'index.md')
+      .replace(/(?:^|\/)index\.md$/, '')
+      .replace(/\.md$/, '.html')
+    const canonical = rel ? `${SITE}${rel}` : SITE
+    const pageTitle =
+      !rel || !pageData.title || pageData.title === 'DSAF'
+        ? 'DSAF — Design System Audit Framework'
+        : `${pageData.title} | DSAF`
+    const pageDesc = String(pageData.description || description)
+    return [
+      ['link', { rel: 'canonical', href: canonical }],
+      ['meta', { property: 'og:url', content: canonical }],
+      ['meta', { property: 'og:title', content: pageTitle }],
+      ['meta', { property: 'og:description', content: pageDesc }],
+    ]
+  },
   themeConfig: {
     logo: '/favicon.svg',
     siteTitle: 'DSAF',
@@ -61,6 +76,11 @@ export default defineConfig({
         text: 'Reference',
         link: '/cli-reference',
         activeMatch: '^/(?:cli-reference|rules-reference|api|schemas|benchmarks)(?:\\.html)?$',
+      },
+      {
+        text: 'Contributing',
+        link: '/writing-a-rule',
+        activeMatch: '^/(?:writing-a-rule|releasing)(?:\\.html)?$',
       },
       { text: 'Demos', items: demos },
       { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },

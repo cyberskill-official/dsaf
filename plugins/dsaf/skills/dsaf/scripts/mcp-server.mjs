@@ -450,7 +450,12 @@ async function executeTool(name, args = {}) {
       const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
       const gateNeedsAll = failOn === "reflex" || failOn === "finish";
       const listTier = failOn === undefined || rawTier !== undefined ? (rawTier || "floor") : gateNeedsAll ? "all" : "floor";
-      const analysisTier = failOn === undefined ? (rawTier || "floor") : gateNeedsAll || listTier !== "floor" ? "all" : "floor";
+      const analysisTier =
+        failOn === undefined && !reportUnusedIgnores
+          ? rawTier || "floor"
+          : gateNeedsAll || reportUnusedIgnores || listTier !== "floor"
+          ? "all"
+          : "floor";
       const hookRes = checkTarget(absTarget, {
         tier: analysisTier,
         dsCss: safeDsCss,
@@ -462,10 +467,11 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
+      const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
       const allActive =
         listTier === analysisTier
           ? hookRes.active
-          : hookRes.active.filter((f) => f.tier === listTier || (reportUnusedIgnores && f.ruleId === "dsaf/unused-ignore"));
+          : hookRes.active.filter((f) => f.tier === listTier || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
       const cov = hookRes.files;
       const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
       const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;

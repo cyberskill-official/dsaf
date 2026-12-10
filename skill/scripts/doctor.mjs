@@ -676,6 +676,12 @@ export function runDoctor(targetDir = ".", options = {}) {
       return false;
     }
   };
+  const readBoundedUtf8 = (p, maxBytes = 2_000_000) => {
+    if (!isRegularFile(p)) return null;
+    const st = statSync(p);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(p, "utf8");
+  };
 
   // 1. CLI & guardrail parity
   const guardrailPaths = [
@@ -696,7 +702,8 @@ export function runDoctor(targetDir = ".", options = {}) {
     const versions = new Set();
     for (const gp of guardrailPaths) {
       try {
-        const rawGr = readFileSync(join(root, gp), "utf8");
+        const rawGr = readBoundedUtf8(join(root, gp));
+        if (rawGr === null) continue;
         let m = null;
         for (const ln of rawGr.split(/\r?\n/)) {
           const idx = ln.search(/DSAF/i);
@@ -821,8 +828,8 @@ export function runDoctor(targetDir = ".", options = {}) {
     const abs = join(root, hc);
     if (!isRegularFile(abs)) continue;
     try {
-      const raw = readFileSync(abs, "utf8");
-      if (/dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+hook\b/i.test(raw)) {
+      const raw = readBoundedUtf8(abs);
+      if (raw !== null && /dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+hook\b/i.test(raw)) {
         installedHooks.push(hc);
       }
     } catch {}
@@ -878,7 +885,8 @@ export function runDoctor(targetDir = ".", options = {}) {
   } catch {}
   const dsafWorkflow = wfFiles.find((wf) => {
     try {
-      const raw = readFileSync(join(root, wf), "utf8");
+      const raw = readBoundedUtf8(join(root, wf));
+      if (raw === null) return false;
       const active = stripYamlComments(raw);
       return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
     } catch {
@@ -1598,6 +1606,12 @@ export function integrityFindings(targetDir, options = {}) {
     } catch {
       return false;
     }
+  };
+  const readBoundedUtf8 = (p, maxBytes = 2_000_000) => {
+    if (!isRegularFile(p)) return null;
+    const st = statSync(p);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(p, "utf8");
   };
   const { cleanScope, scopedRoot } = resolveDoctorScope(root, options.scope);
   const out = [];
@@ -2886,6 +2900,19 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r16Refreshed = refreshReceipts(r16ProtoDir);
       assert.equal(({}).polluted, undefined);
       assert.equal(Object.prototype.hasOwnProperty.call(r16Refreshed.sources?.[0]?.data || {}, "__proto__"), false, "R16-SEC-L3: __proto__ key must be skipped in custom waivers refresh");
+
+      // R17-SEC-L2: oversized (>2 MB) guardrail/hook/workflow files are bounded and skipped without crashing
+      const r17DocDir = join(scratch, "r17-doc-big");
+      mkdirSync(join(r17DocDir, ".dsaf-guardrails"), { recursive: true });
+      mkdirSync(join(r17DocDir, ".claude"), { recursive: true });
+      mkdirSync(join(r17DocDir, ".github/workflows"), { recursive: true });
+      const bigPad = "x".repeat(2_050_000);
+      writeFileSync(join(r17DocDir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), bigPad);
+      writeFileSync(join(r17DocDir, ".claude/settings.json"), bigPad);
+      writeFileSync(join(r17DocDir, ".github/workflows/ci.yml"), bigPad);
+      const r17DocRes = runDoctor(r17DocDir, { offline: true });
+      assert.equal(r17DocRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "R17-SEC-L2: >2 MB hook config must be safely skipped");
+      assert.equal(r17DocRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", "R17-SEC-L2: >2 MB workflow must be safely skipped");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
