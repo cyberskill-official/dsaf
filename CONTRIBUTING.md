@@ -15,6 +15,7 @@ DSAF has zero npm runtime dependencies in the root package and requires **Node.j
 npm test                                    # Full repository integrity and test suite (~2 minutes)
 node skill/scripts/<script>.mjs --self-test # Run a single script's self-test suite
 node benchmarks/accuracy/run-act.mjs --check # Verify W3C ACT accuracy does not regress
+node benchmarks/accuracy/run-forensic.mjs --check # Verify forensic static accuracy does not regress
 ```
 
 Browser verification tests resolve `playwright` and `axe-core` externally (set `NODE_PATH` to a directory containing both packages).
@@ -27,7 +28,7 @@ The documentation website is a standalone VitePress application under `docs/` wi
 2. **New rule maturity:** New gating rules ship with `maturity: "experimental"` for at least one release before blocking outside `--profile strict`. See [Writing a Rule](docs/writing-a-rule.md).
 3. **Rule metadata and reference docs:** Register metadata in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`, then regenerate `docs/rules-reference.md` via `node scripts/generate-rule-docs.mjs`.
 4. **Release notes:** Add an entry in `RELEASE_NOTES.md`; changes affecting what blocks a gate belong under "Behaviour change".
-5. **Checks passing:** Both `npm test` and `node benchmarks/accuracy/run-act.mjs --check` must pass cleanly.
+5. **Checks passing:** `npm test`, `node benchmarks/accuracy/run-act.mjs --check`, and `node benchmarks/accuracy/run-forensic.mjs --check` must pass cleanly.
 
 ## Releases
 

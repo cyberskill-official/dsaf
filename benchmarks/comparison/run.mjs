@@ -170,7 +170,7 @@ const readCases = () => JSON.parse(readFileSync(CASES, "utf8")).cases;
 /** Static server on 127.0.0.1: /forensic/* is the vendored forensic directory; /WAI/* is the ACT cache, at the path the cases have on w3.org, so the images and frames they reference resolve. */
 async function serve() {
   const roots = { forensic: FORENSIC, WAI: fetchCorpus() };
-  const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png" };
+  const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg" };
   const server = createServer((req, res) => {
     let pathname;
     try {
@@ -458,7 +458,9 @@ const IBM_ARCHIVE = "13July2026";
 // ---------------------------------------------------------------------------------------------------------------
 
 async function runTools(only) {
-  for (const flag of ["--only"]) if (process.argv.includes(flag) && !Object.hasOwn(TOOLS, only)) throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
+  if (only !== undefined && only !== null && !Object.hasOwn(TOOLS, only)) {
+    throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
+  }
   if (!existsSync(join(MODULES, "playwright"))) throw new Error("benchmarks/comparison/node_modules is missing. Run `npm ci` in benchmarks/comparison first.");
   const { chromium } = require("playwright");
   const cases = readCases();

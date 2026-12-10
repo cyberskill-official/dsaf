@@ -133,6 +133,7 @@ jobs:
           NODE_PATH: /tmp/dsaf-pw/node_modules
           DSAF_REQUIRE_AJV: "1"
           DSAF_REQUIRE_PLAYWRIGHT: "1"
+          DSAF_SCHEMA_SLOW: "1"
         run: |
           node --test tests/schemas/run.mjs
       - name: Runtime rules asserted by id (coverage) & forensic runtime accuracy ratchet

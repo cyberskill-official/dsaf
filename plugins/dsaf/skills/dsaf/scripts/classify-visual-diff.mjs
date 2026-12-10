@@ -2499,12 +2499,19 @@ function main() {
         const chunks = [];
         let totalBytes = 0;
         const buf = Buffer.allocUnsafe(65536);
+        const eagainWait = new Int32Array(new SharedArrayBuffer(4));
+        let eagainRetries = 0;
         while (true) {
           let bytesRead = 0;
           try {
             bytesRead = readSync(0, buf, 0, buf.length, null);
+            eagainRetries = 0;
           } catch (err) {
-            if (err?.code === "EAGAIN") continue;
+            if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
+              if (++eagainRetries > 200) throw err;
+              Atomics.wait(eagainWait, 0, 0, 5);
+              continue;
+            }
             throw err;
           }
           if (bytesRead === 0) break;

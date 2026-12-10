@@ -213,17 +213,32 @@ if (!check) {
   const old = readScorecard().forensicRuntime;
   if (
     !old ||
-    typeof old.totals?.detected !== "number" ||
-    typeof old.totals?.cleanPassingStrict !== "number" ||
-    typeof old.totals?.cleanPassingDefault !== "number" ||
+    !Number.isFinite(old.totals?.detected) ||
+    !Number.isFinite(old.totals?.cleanPassingStrict) ||
+    !Number.isFinite(old.totals?.cleanPassingDefault) ||
+    !Number.isFinite(old.totals?.defectCases) ||
+    !Number.isFinite(old.totals?.otherRule) ||
+    !Number.isFinite(old.totals?.missed) ||
+    !Number.isFinite(old.totals?.clean) ||
     !Array.isArray(old.cases)
   ) {
-    console.error("--check: scorecard.json has no committed forensicRuntime section. Run without --check first.");
+    console.error("--check: scorecard.json is missing valid numeric 'forensicRuntime.totals' fields or 'cases' array. Run without --check first.");
     process.exit(1);
   }
   console.log(`committed: ${line(old.totals)}`);
   console.log(`now:       ${line(totals)}`);
-  const worse = ["detected", "cleanPassingStrict", "cleanPassingDefault"].filter((k) => totals[k] < old.totals[k]).map((k) => `${k} ${old.totals[k]} -> ${totals[k]}`);
+  const worse = ["detected", "cleanPassingStrict", "cleanPassingDefault"]
+    .filter((k) => totals[k] < old.totals[k])
+    .map((k) => `${k} ${old.totals[k]} -> ${totals[k]}`);
+  if (totals.defectCases > 0 && old.totals.defectCases > 0 && totals.detected / totals.defectCases < old.totals.detected / old.totals.defectCases) {
+    worse.push(`detected rate ${old.totals.detected}/${old.totals.defectCases} -> ${totals.detected}/${totals.defectCases}`);
+  }
+  if (totals.clean > 0 && old.totals.clean > 0 && totals.cleanPassingStrict / totals.clean < old.totals.cleanPassingStrict / old.totals.clean) {
+    worse.push(`cleanPassingStrict rate ${old.totals.cleanPassingStrict}/${old.totals.clean} -> ${totals.cleanPassingStrict}/${totals.clean}`);
+  }
+  if (totals.clean > 0 && old.totals.clean > 0 && totals.cleanPassingDefault / totals.clean < old.totals.cleanPassingDefault / old.totals.clean) {
+    worse.push(`cleanPassingDefault rate ${old.totals.cleanPassingDefault}/${old.totals.clean} -> ${totals.cleanPassingDefault}/${totals.clean}`);
+  }
   if (worse.length) {
     console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);
     for (const c of cases) {

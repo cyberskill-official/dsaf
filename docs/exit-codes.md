@@ -98,14 +98,16 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
 | `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input or I/O error | Internal runtime error |
 | `dsaf adoption <dir>` | Report generated with zero Floor findings | One or more Floor findings detected | Usage/input, I/O, or config policy error | Internal runtime error |
-| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input or I/O error | Incomplete execution |
+| `dsaf craft-slop <snapshot.json>` | Passed (zero Floor findings) | One or more Floor findings detected | Usage/input or I/O error | Internal runtime error |
+| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input or I/O error | Internal runtime error |
 | `dsaf scorecard` | Computed cleanly | Unowned N/A criteria under `--strict-na` | Usage, JSON, I/O, or schema error | Internal runtime error |
-| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json`, I/O, or usage error | Internal runtime error |
-| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json`, broken lock, or I/O error | Internal runtime error |
+| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json`, I/O, or usage error | — |
+| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json`, broken lock, or I/O error | — |
 | `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input or I/O error | Internal runtime error |
 | `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input or I/O error | Internal runtime error |
 | `dsaf baseline write` / `baseline prune` | Baseline written or pruned | — | Usage/input or I/O error, or would increase entries without `--allow-increase` | Underlying pipeline incomplete or internal runtime error |
 | `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input or I/O error | Internal runtime error |
+| `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 
 ## 7. Verified exit code behavior matrix
 

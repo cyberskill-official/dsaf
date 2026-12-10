@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -1404,7 +1404,8 @@ function resolvePeerDir(dir, pkg) {
   if (!isRealSubpath(nodeModules, pkgDir, false)) return null;
   const pkgJsonPath = join(pkgDir, "package.json");
   try {
-    if (lstatSync(pkgJsonPath).isSymbolicLink()) return null;
+    const pkgLst = lstatSync(pkgJsonPath);
+    if (pkgLst.isSymbolicLink() || !pkgLst.isFile() || pkgLst.size > 2_000_000) return null;
     if (JSON.parse(readFileSync(pkgJsonPath, "utf8")).name !== pkg) return null;
     try {
       const entry = require.resolve(pkgDir);
@@ -2431,6 +2432,33 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
       continue;
     }
     if (!res.ok) return null;
+    const contentLength = typeof res.headers?.get === "function" ? Number(res.headers.get("content-length")) : NaN;
+    if (Number.isFinite(contentLength) && contentLength > MAX_BYTES) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_BYTES) {
+              await reader.cancel().catch(() => {});
+              return null;
+            }
+            chunks.push(value);
+          }
+        }
+        return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+      } catch {
+        return null;
+      }
+    }
     if (typeof res.text === "function") {
       const txt = await res.text().catch(() => null);
       if (typeof txt !== "string" || Buffer.byteLength(txt, "utf8") > MAX_BYTES) return null;
@@ -2475,6 +2503,16 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     }
   } else {
     const absJson = /^file:/i.test(storybookArg) ? fileURLToPath(new URL(storybookArg)) : resolve(storybookArg);
+    if (!existsSync(absJson)) {
+      throw new Error(`Storybook index JSON not found: ${absJson}`);
+    }
+    const jsonSt = statSync(absJson);
+    if (!jsonSt.isFile()) {
+      throw new Error(`Storybook index path is not a regular file: ${absJson}`);
+    }
+    if (jsonSt.size > 20_000_000) {
+      throw new Error(`Storybook index JSON exceeds 20 MB limit (${jsonSt.size} bytes): ${absJson}`);
+    }
     const parsedJson = JSON.parse(readFileSync(absJson, "utf8"));
     if (!isPlainObj(parsedJson)) {
       throw new Error(`Invalid Storybook index JSON in ${absJson}: expected a JSON object.`);
@@ -14623,6 +14661,41 @@ async function runSelfTest() {
         assert.ok(!stkJson.files[0].findings.some((f) => f.ruleId === "dsaf/runtime-focus-obscured"), "higher-z navbar link is not obscured by lower-z sidebar");
       }
     }
+
+    // R21-SEC-L1: bounded streaming fetchStorybookJson (>5 MB), local storybook (>20 MB), and --actions (>10 MB)
+    {
+      const bigServer = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const chunk = Buffer.from("a".repeat(256 * 1024));
+        for (let i = 0; i < 24; i++) res.write(chunk);
+        res.end();
+      });
+      await new Promise((r) => bigServer.listen(0, "127.0.0.1", r));
+      try {
+        const port = bigServer.address().port;
+        const tooBig = await fetchStorybookJson(`http://127.0.0.1:${port}/index.json`, { blockPrivateHosts: false });
+        assert.equal(tooBig, null, "R21-SEC-L1: streaming fetchStorybookJson >5 MB must return null cleanly");
+      } finally {
+        await new Promise((r) => bigServer.close(r));
+      }
+      const hugeSb = join(scratch, "huge-storybook-index.json");
+      writeFileSync(hugeSb, "{}");
+      truncateSync(hugeSb, 20_000_001);
+      await assert.rejects(
+        () => resolveStorybookUrls(hugeSb, 10),
+        /20 MB/i,
+        "R21-SEC-L1: >20 MB local storybook index.json must reject before reading"
+      );
+      const hugeAct = join(scratch, "huge-actions.json");
+      writeFileSync(hugeAct, "[]");
+      truncateSync(hugeAct, 10_000_001);
+      const actCli = spawnSync(
+        process.execPath,
+        [rtSelfPath, "data:text/html,<h1>Hi</h1>", "--actions", hugeAct],
+        { encoding: "utf8" }
+      );
+      assert.equal(actCli.status, 2, "R21-SEC-L1: >10 MB --actions file must exit 2 before reading");
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -14760,7 +14833,7 @@ async function main() {
   }
   if (args.help) {
     console.log(
-      "Usage: node skill/scripts/audit-runtime.mjs <draft.html|draft-dir|url>... [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--cdp <port|url> --target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--storybook <url|index.json>] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--wiring-before a --wiring-after b] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
         EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
     );
     process.exit(0);
@@ -14834,7 +14907,12 @@ async function main() {
     validateWiringTarget(args.wiringAfter, "Wiring after");
     if (args.actions) {
       const absActions = resolve(args.actions);
-      if (!existsSync(absActions) || !statSync(absActions).isFile()) throw new Error(`--actions file not found: ${absActions}`);
+      if (!existsSync(absActions)) throw new Error(`--actions file not found: ${absActions}`);
+      const actionsSt = statSync(absActions);
+      if (!actionsSt.isFile()) throw new Error(`--actions path is not a regular file: ${absActions}`);
+      if (actionsSt.size > 10_000_000) {
+        throw new Error(`--actions file exceeds 10 MB limit (${actionsSt.size} bytes): ${absActions}`);
+      }
       let rawActions;
       try {
         rawActions = JSON.parse(readFileSync(absActions, "utf8"));

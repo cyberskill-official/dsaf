@@ -2230,7 +2230,10 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]");
+    console.log(
+      "Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]\n" +
+        "Exit codes: 0 pass, 1 active Floor findings, 2 usage/input/I/O error, 3 internal error."
+    );
     process.exit(0);
   }
   if (values["self-test"]) {

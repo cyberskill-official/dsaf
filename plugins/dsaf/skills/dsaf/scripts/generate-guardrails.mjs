@@ -7146,10 +7146,23 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (!cssCmts || cssCmts.length === 0) return;
     deferredCssWaivers.push({ src: srcCss, comments: cssCmts, baseLine });
   };
+  let cachedNlSrc = null;
+  let cachedNlOffsets = [];
   const lineAtSrc = (srcText, off) => {
-    let ln = 1;
-    for (let li = 0; li < off && li < srcText.length; li++) if (srcText[li] === "\\n") ln++;
-    return ln;
+    if (srcText !== cachedNlSrc) {
+      cachedNlSrc = srcText;
+      cachedNlOffsets = [];
+      for (let li = 0; li < srcText.length; li++) if (srcText[li] === "\\n") cachedNlOffsets.push(li);
+    }
+    const limit = off < srcText.length ? off : srcText.length;
+    let lo = 0;
+    let hi = cachedNlOffsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cachedNlOffsets[mid] < limit) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
   };
   const pushStyleChunk = (text, baseLine) => {
     if (text) styleChunks.push({ text, baseLine });
@@ -7504,22 +7517,64 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
 
   const afterStyleTags = chars.join("");
   const markupRegions = computeMarkupRegions(afterStyleTags, isMarkupSfc, ext);
-  const inJsStr = (idx) => markupRegions.strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-  const inProse = (idx) => markupRegions.proseSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-  const inRealOpenTagAttrPos = (idx) =>
-    markupRegions.openTags.some(
-      (t) =>
-        idx > t.start &&
-        idx < t.end &&
-        !t.attrStrSpans.some(([as, ae]) => idx >= as && idx < ae) &&
-        !t.exprSpans.some(([es, ee]) => idx >= es && idx < ee)
-    );
+  const styleStrMerged = mergeSortedSpansLocal(markupRegions.strSpans);
+  const styleProseMerged = mergeSortedSpansLocal(markupRegions.proseSpans);
+  const inJsStr = (idx) => hasSpanAtLocal(styleStrMerged, idx);
+  const inProse = (idx) => hasSpanAtLocal(styleProseMerged, idx);
+  const sortedOpenTags = [...markupRegions.openTags].sort((a, b) => a.start - b.start || a.end - b.end);
+  const openTagAttrCache = new WeakMap();
+  const openTagExprCache = new WeakMap();
+  const isInsideOpenTagSub = (t, idx) => {
+    let aSpans = openTagAttrCache.get(t);
+    if (!aSpans) {
+      aSpans = mergeSortedSpansLocal(t.attrStrSpans);
+      openTagAttrCache.set(t, aSpans);
+    }
+    if (hasSpanAtLocal(aSpans, idx)) return true;
+    let eSpans = openTagExprCache.get(t);
+    if (!eSpans) {
+      eSpans = mergeSortedSpansLocal(t.exprSpans);
+      openTagExprCache.set(t, eSpans);
+    }
+    return hasSpanAtLocal(eSpans, idx);
+  };
+  const openTagsPrefixMaxEnd = new Array(sortedOpenTags.length);
+  {
+    let mx = -1;
+    for (let oi = 0; oi < sortedOpenTags.length; oi++) {
+      if (sortedOpenTags[oi].end > mx) mx = sortedOpenTags[oi].end;
+      openTagsPrefixMaxEnd[oi] = mx;
+    }
+  }
+  const findContainingOpenTag = (idx) => {
+    if (sortedOpenTags.length === 0) return null;
+    let lo = 0;
+    let hi = sortedOpenTags.length - 1;
+    let upper = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sortedOpenTags[mid].start < idx) {
+        upper = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    for (let ti = upper; ti >= 0; ti--) {
+      if (openTagsPrefixMaxEnd[ti] <= idx) break;
+      const t = sortedOpenTags[ti];
+      if (idx > t.start && idx < t.end && !isInsideOpenTagSub(t, idx)) return t;
+    }
+    return null;
+  };
+  const inRealOpenTagAttrPos = (idx) => Boolean(findContainingOpenTag(idx));
   const extraTwSlices = [];
   const extraSvgSlices = [];
   const scanEmbeddedJsxInSlice = (jsSlice, sliceBaseLine = 1) => {
     if (!allowJsxInFile || depth >= 6 || !jsSlice || !jsSlice.includes("<")) return;
     const s = String(jsSlice);
-    const scanJsExpr = (s0, e0, initSig = "") => {
+    const scanJsExpr = (s0, e0, initSig = "", exprDepth = 0) => {
+      if (exprDepth > 48) return;
       let k = s0;
       let lastSig = initSig;
       const pStack = [];
@@ -7574,7 +7629,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             if (s[tk] === "$" && tk + 1 < e0 && s[tk + 1] === "{") {
               const se = findBalancedDelimEnd(s, tk + 1, "{", "}", true);
               if (se !== -1 && se < e0) {
-                scanJsExpr(tk + 2, se, "{");
+                scanJsExpr(tk + 2, se, "{", exprDepth + 1);
                 tk = se + 1;
                 continue;
               }
@@ -8114,15 +8169,6 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       maskRange(chars, m.index, endBrace + 1);
     }
   }
-
-  const findContainingOpenTag = (mStart) =>
-    markupRegions.openTags.find(
-      (t) =>
-        mStart > t.start &&
-        mStart < t.end &&
-        !t.attrStrSpans.some(([as, ae]) => mStart >= as && mStart < ae) &&
-        !t.exprSpans.some(([es, ee]) => mStart >= es && mStart < ee)
-    );
 
   const collectSvelteQuotedWaivers = (attrStr, baseLn) => {
     const s = String(attrStr || "");
@@ -8991,7 +9037,8 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     }
     const BT = String.fromCharCode(96);
     const exclusions = [];
-    const scanExcl = (a, b, initLs = "") => {
+    const scanExcl = (a, b, initLs = "", exclDepth = 0) => {
+      if (exclDepth > 48) return;
       let k = a;
       let ls = initLs;
       const pSt = [];
@@ -9032,7 +9079,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
             if (str[tk] === "$" && tk + 1 < b && str[tk + 1] === "{") {
               const be = findBalancedDelimEnd(str, tk + 1, "{", "}", allowExprJsx);
               if (be !== -1 && be < b) {
-                scanExcl(tk + 2, be, "{");
+                scanExcl(tk + 2, be, "{", exclDepth + 1);
                 tk = be + 1;
                 continue;
               }
@@ -9076,10 +9123,23 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     if (cur < endIdx) out.push([cur, endIdx]);
     return out;
   };
+  let cachedTwNlSrc = null;
+  let cachedTwNlOffsets = [];
   const lineAtOff = (srcText, off) => {
-    let ln = 1;
-    for (let li = 0; li < off && li < srcText.length; li++) if (srcText[li] === "\\n") ln++;
-    return ln;
+    if (srcText !== cachedTwNlSrc) {
+      cachedTwNlSrc = srcText;
+      cachedTwNlOffsets = [];
+      for (let li = 0; li < srcText.length; li++) if (srcText[li] === "\\n") cachedTwNlOffsets.push(li);
+    }
+    const limit = off < srcText.length ? off : srcText.length;
+    let lo = 0;
+    let hi = cachedTwNlOffsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cachedTwNlOffsets[mid] < limit) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
   };
   const unescapeJsTwChunk = (str) => {
     const raw = String(str || "");
@@ -9322,7 +9382,8 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const srcStr = String(exprStr || "");
     const outChars = srcStr.split("");
     const BT = String.fromCharCode(96);
-    const walkSpan = (sIdx, eIdx) => {
+    const walkSpan = (sIdx, eIdx, walkDepth = 0) => {
+      if (walkDepth > 48) return;
       let k = sIdx;
       let q = null;
       let ls = "";
@@ -9333,7 +9394,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           if (q === BT && ch === "$" && k + 1 < eIdx && srcStr[k + 1] === "{") {
             const se = findBalancedDelimEnd(srcStr, k + 1, "{", "}", allowExprJsx);
             if (se !== -1 && se < eIdx) {
-              walkSpan(k + 2, se);
+              walkSpan(k + 2, se, walkDepth + 1);
               k = se + 1;
               ls = "}";
               continue;
@@ -9370,26 +9431,26 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
                 while (eL < eR && /\\s/.test(srcStr[eL])) eL++;
                 while (eR > eL && /\\s/.test(srcStr[eR - 1])) eR--;
                 if (eL >= eR || srcStr.startsWith("...", eL)) {
-                  walkSpan(eL, eR);
+                  walkSpan(eL, eR, walkDepth + 1);
                   continue;
                 }
                 const cIdx = findTwTopColon(srcStr, eL, eR);
                 if (cIdx === -1) {
-                  walkSpan(eL, eR);
+                  walkSpan(eL, eR, walkDepth + 1);
                   continue;
                 }
                 const rhs = srcStr.slice(cIdx + 1, eR).trim();
                 if (isStaticallyFalsySvelteExpr(rhs)) {
                   for (let mi = eL; mi < eR; mi++) if (outChars[mi] !== "\\n") outChars[mi] = " ";
                 } else {
-                  walkSpan(cIdx + 1, eR);
+                  walkSpan(cIdx + 1, eR, walkDepth + 1);
                 }
               }
               k = objEnd + 1;
               ls = "}";
               continue;
             }
-            walkSpan(k + 1, objEnd);
+            walkSpan(k + 1, objEnd, walkDepth + 1);
             k = objEnd + 1;
             ls = "}";
             continue;
@@ -9435,6 +9496,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const tAttrMerged = mergeSortedSpansLocal(t.attrStrSpans);
     const tExprMerged = mergeSortedSpansLocal(t.exprSpans);
     const tAttrByStart = new Map(t.attrStrSpans.map((sp) => [sp[0], sp]));
+    const tExprByStart = new Map(t.exprSpans.map((ex) => [ex[0], ex]));
     const inTop = (absIdx) =>
       !hasSpanAtLocal(tAttrMerged, absIdx) &&
       !hasSpanAtLocal(tExprMerged, absIdx);
@@ -9525,7 +9587,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         }
         continue;
       }
-      const ex = t.exprSpans.find(([es]) => es === valPos + 1);
+      const ex = tExprByStart.get(valPos + 1);
       if (ex) {
         pushMaskedCoveredExpr(ex[0], ex[1], true);
         const exBase = lineAtOff(s, ex[0]);
@@ -17228,6 +17290,22 @@ export const Logo = () => (
       const r20GenOut = spawnSync(process.execPath, [checkerPath, r20GenDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR20Gen < 1200, `R20-SEC-M1/M2/M5: generated checker must finish in <1200ms, got ${Math.round(performance.now() - tR20Gen)}ms`);
       assert.equal(r20GenOut.status, 0, `R20-SEC-L1/M1/M2/M5: expected clean pass on R20 Svelte falsy paren + perf fixtures, got ${r20GenOut.status}: ${r20GenOut.stdout}`);
+
+      // R21-SEC-M1 / M4: deep nested ${...} / object literals in className + 1500 div className elements scan cleanly
+      const r21GenDir = join(scratch, "r21-gen-perf");
+      mkdirSync(r21GenDir, { recursive: true });
+      writeFileSync(
+        join(r21GenDir, "DeepClassTpl.tsx"),
+        `export const D = () => <div className={${"`${".repeat(75)}"p-2"${"}`".repeat(75)}} />;\n`
+      );
+      writeFileSync(
+        join(r21GenDir, "ManyDivTw1500.tsx"),
+        Array.from({ length: 1500 }, () => `<div className="p-2" />`).join("\n") + "\n"
+      );
+      const tR21Gen = performance.now();
+      const r21GenOut = spawnSync(process.execPath, [checkerPath, r21GenDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR21Gen < 500, `R21-SEC-M1/M4: generated checker must finish in <500ms, got ${Math.round(performance.now() - tR21Gen)}ms`);
+      assert.equal(r21GenOut.status, 0, `R21-SEC-M1/M4: expected clean pass, got ${r21GenOut.status}: ${r21GenOut.stdout}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

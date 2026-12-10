@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15899,6 +15899,10 @@ export function scanUiContent(raw, filePath, options = {}) {
         return FOCUS_COND_RE.test(cur) ? "positive" : "none";
       };
       const extractJsStyleExprValues = (exprStr, exprOffset, outlineCssProp = null, opts = {}) => {
+        const exprDepth = Number(opts._depth || 0);
+        if (exprDepth > 48) {
+          return { values: [], hasConditionalFalsy: false, hasNonFocusCondFalsy: false, condHasVisibleOutline: false };
+        }
         const out = [];
         let condHasVisibleOutline = false;
         let hasConditionalFalsy = false;
@@ -15950,45 +15954,45 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           return -1;
         };
-        const trimExpr = (l, r) => {
-          let localParens = null;
-          const ensureLocalParens = (startBound, endBound) => {
-            if (localParens) return localParens;
-            localParens = new Map();
-            const stack = [];
-            let q = null;
-            let lastSig = "";
-            const pStack = [];
-            for (let k = startBound; k < endBound; k++) {
-              const c = exprStr[k];
-              if (q) {
-                if (c === "\\" && k + 1 < endBound) { k += quotedEscLen(exprStr, k, endBound) - 1; continue; }
-                if (q === "`" && c === "$" && k + 1 < endBound && exprStr[k + 1] === "{") {
-                  const se = findBalLocal(exprStr, k + 1, "{", "}", endBound);
-                  if (se === -1) break;
-                  k = se;
-                  lastSig = "}";
-                  continue;
-                }
-                if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+        let localParens = null;
+        const ensureLocalParens = () => {
+          if (localParens) return localParens;
+          localParens = new Map();
+          const stack = [];
+          let q = null;
+          let lastSig = "";
+          const pStack = [];
+          for (let k = 0; k < exprStr.length; k++) {
+            const c = exprStr[k];
+            if (q) {
+              if (c === "\\" && k + 1 < exprStr.length) { k += quotedEscLen(exprStr, k, exprStr.length) - 1; continue; }
+              if (q === "`" && c === "$" && k + 1 < exprStr.length && exprStr[k + 1] === "{") {
+                const se = findBalLocal(exprStr, k + 1, "{", "}", exprStr.length);
+                if (se === -1) break;
+                k = se;
+                lastSig = "}";
                 continue;
               }
-              const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, startBound);
-              if (reEnd !== -1 && reEnd <= endBound) { k = reEnd - 1; lastSig = "/"; continue; }
-              if (c === '"' || c === "'" || c === "`") q = c;
-              else if (c === "(") {
-                pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(startBound, k - 16), k)));
-                stack.push(k);
-                lastSig = "(";
-              } else if (c === ")") {
-                if (stack.length > 0) localParens.set(stack.pop(), k);
-                lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
-              } else if (!/\s/.test(c)) {
-                lastSig = c;
-              }
+              if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+              continue;
             }
-            return localParens;
-          };
+            const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, 0);
+            if (reEnd !== -1 && reEnd <= exprStr.length) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (c === '"' || c === "'" || c === "`") q = c;
+            else if (c === "(") {
+              pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(0, k - 16), k)));
+              stack.push(k);
+              lastSig = "(";
+            } else if (c === ")") {
+              if (stack.length > 0) localParens.set(stack.pop(), k);
+              lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          }
+          return localParens;
+        };
+        const trimExpr = (l, r) => {
           while (true) {
             while (l < r && /\s/.test(exprStr[l])) l++;
             while (r > l && /\s/.test(exprStr[r - 1])) r--;
@@ -15999,7 +16003,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
             let peeled = false;
             while (l < r && exprStr[l] === "(" && exprStr[r - 1] === ")") {
-              const closeAt = ensureLocalParens(l, r).get(l);
+              const closeAt = ensureLocalParens().get(l);
               if (closeAt !== r - 1) break;
               l++;
               r--;
@@ -16100,73 +16104,98 @@ export function scanUiContent(raw, filePath, options = {}) {
         };
         const mergeFocusBranch = (b1, b2) =>
           b1 === "unfocused" || b2 === "unfocused" ? "unfocused" : b1 === "focused" || b2 === "focused" ? "focused" : "none";
-        const visitExpr = (start, end, underCond, focusBranch = "none") => {
-          const [l, r] = trimExpr(start, end);
-          if (l >= r) return;
-          let qPos = -1;
-          let colonPos = -1;
+        const findTopTernarySpan = (lo, hi) => {
+          let qIdx = -1;
+          let colIdx = -1;
           let tDepth = 0;
-          {
-            let p = 0, b = 0, br = 0, q = null, lastSig = "";
-            const parenStack = [];
-            for (let k = l; k < r; k++) {
-              const c = exprStr[k];
-              if (q) {
-                if (c === "\\" && k + 1 < r) { k++; continue; }
-                if (q === "`" && c === "$" && k + 1 < r && exprStr[k + 1] === "{") {
-                  const se = findBalLocal(exprStr, k + 1, "{", "}", r);
-                  if (se === -1) break;
-                  k = se;
-                  lastSig = "}";
-                  continue;
-                }
-                if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+          let p = 0, b = 0, br = 0, q = null, lastSig = "";
+          const parenStack = [];
+          for (let k = lo; k < hi; k++) {
+            const c = exprStr[k];
+            if (q) {
+              if (c === "\\" && k + 1 < hi) { k++; continue; }
+              if (q === "`" && c === "$" && k + 1 < hi && exprStr[k + 1] === "{") {
+                const se = findBalLocal(exprStr, k + 1, "{", "}", hi);
+                if (se === -1) break;
+                k = se;
+                lastSig = "}";
                 continue;
               }
-              const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, l);
-              if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
-              if (c === '"' || c === "'" || c === "`") q = c;
-              else if (c === "(") {
-                parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(l, k - 16), k)));
-                lastSig = "(";
-                p++;
-              } else if (c === ")") {
-                lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-                p = Math.max(0, p - 1);
-              } else if (c === "[") { b++; lastSig = c; }
-              else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
-              else if (c === "{") { br++; lastSig = c; }
-              else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
-              else if (p === 0 && b === 0 && br === 0) {
-                if (c === "?" && exprStr[k + 1] !== "?" && exprStr[k + 1] !== ".") {
-                  if (qPos === -1) qPos = k;
-                  tDepth++;
-                  lastSig = c;
-                } else if (c === ":" && tDepth > 0) {
-                  tDepth--;
-                  if (tDepth === 0) { colonPos = k; break; }
-                  lastSig = c;
-                } else if (!/\s/.test(c)) {
-                  lastSig = c;
-                }
+              if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+              continue;
+            }
+            const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, lo);
+            if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (c === '"' || c === "'" || c === "`") q = c;
+            else if (c === "(") {
+              parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(lo, k - 16), k)));
+              lastSig = "(";
+              p++;
+            } else if (c === ")") {
+              lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+              p = Math.max(0, p - 1);
+            } else if (c === "[") { b++; lastSig = c; }
+            else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
+            else if (c === "{") { br++; lastSig = c; }
+            else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
+            else if (p === 0 && b === 0 && br === 0) {
+              if (c === "?" && exprStr[k + 1] !== "?" && exprStr[k + 1] !== ".") {
+                if (qIdx === -1) qIdx = k;
+                tDepth++;
+                lastSig = c;
+              } else if (c === ":" && tDepth > 0) {
+                tDepth--;
+                if (tDepth === 0) { colIdx = k; break; }
+                lastSig = c;
               } else if (!/\s/.test(c)) {
                 lastSig = c;
               }
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
             }
           }
-          if (qPos !== -1 && colonPos !== -1) {
-            const focusKind = classifyFocusCondition(exprStr.slice(l, qPos));
-            const isFocusTest = focusKind !== "none";
-            const isNegatedFocus = focusKind === "negative";
-            const trueBranch = isFocusTest ? (isNegatedFocus ? "unfocused" : "focused") : focusBranch;
-            const falseBranch = isFocusTest ? (isNegatedFocus ? "focused" : "unfocused") : focusBranch;
+          return qIdx !== -1 && colIdx !== -1 ? [qIdx, colIdx] : null;
+        };
+        const visitExpr = (start, end, underCond, focusBranch = "none", depth = 0) => {
+          if (depth > 48) return;
+          const [l, r] = trimExpr(start, end);
+          if (l >= r) return;
+          const firstTern = findTopTernarySpan(l, r);
+          if (firstTern) {
+            const tArms = [];
+            let curL = l;
+            let curTern = firstTern;
+            let curFocus = focusBranch;
+            while (curTern) {
+              const [qPos, colonPos] = curTern;
+              const focusKind = classifyFocusCondition(exprStr.slice(curL, qPos));
+              const isFocusTest = focusKind !== "none";
+              const isNegatedFocus = focusKind === "negative";
+              const trueBranch = isFocusTest ? (isNegatedFocus ? "unfocused" : "focused") : curFocus;
+              const falseBranch = isFocusTest ? (isNegatedFocus ? "focused" : "unfocused") : curFocus;
+              tArms.push({ s: qPos + 1, e: colonPos, focus: trueBranch });
+              const [nextL, nextR] = trimExpr(colonPos + 1, r);
+              curL = nextL;
+              curFocus = falseBranch;
+              if (nextL >= nextR) {
+                curTern = null;
+                break;
+              }
+              curTern = findTopTernarySpan(nextL, nextR);
+              if (!curTern) {
+                tArms.push({ s: nextL, e: nextR, focus: curFocus });
+              }
+            }
             const beforeLen = out.length;
-            visitExpr(qPos + 1, colonPos, true, trueBranch);
-            visitExpr(colonPos + 1, r, true, falseBranch);
-            if (isOutlineProp && (trueBranch === "focused" || falseBranch === "focused")) {
-              const added = out.slice(beforeLen);
-              if (added.some((v) => v.focusBranch === "focused" && classifyOutlineDecl(outlineCssProp, v.val).state === "visible")) {
-                condHasVisibleOutline = true;
+            for (const arm of tArms) {
+              visitExpr(arm.s, arm.e, true, arm.focus, depth + 1);
+            }
+            if (isOutlineProp && out.length > beforeLen) {
+              for (let oi = beforeLen; oi < out.length; oi++) {
+                if (out[oi].focusBranch === "focused" && classifyOutlineDecl(outlineCssProp, out[oi].val).state === "visible") {
+                  condHasVisibleOutline = true;
+                  break;
+                }
               }
             }
             return;
@@ -16224,10 +16253,10 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (orOps.length > 0) {
             let cur = l;
             for (const [os, oe] of orOps) {
-              if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visitExpr(cur, os, true, focusBranch);
+              if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visitExpr(cur, os, true, focusBranch, depth + 1);
               cur = oe;
             }
-            if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visitExpr(cur, r, true, focusBranch);
+            if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visitExpr(cur, r, true, focusBranch, depth + 1);
             return;
           }
           if (andOps.length > 0) {
@@ -16235,17 +16264,17 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (!underCond && andOps.length === 1) {
               const andFocusKind = classifyFocusCondition(exprStr.slice(l, andOps[0][0]));
               if (andFocusKind === "positive") {
-                visitExpr(andOps[0][1], r, true, "focused");
+                visitExpr(andOps[0][1], r, true, "focused", depth + 1);
                 return;
               }
               if (andFocusKind === "negative") {
                 hasNonFocusCondFalsy = true;
-                visitExpr(andOps[0][1], r, true, "unfocused");
+                visitExpr(andOps[0][1], r, true, "unfocused", depth + 1);
                 return;
               }
             }
             if (focusBranch !== "unfocused") hasNonFocusCondFalsy = true;
-            visitExpr(andOps[andOps.length - 1][1], r, true, focusBranch);
+            visitExpr(andOps[andOps.length - 1][1], r, true, focusBranch, depth + 1);
             return;
           }
           const plusParts = [];
@@ -16293,7 +16322,11 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (plusParts.length > 1) {
             let combos = [{ val: "", offset: exprOffset + l, itemCond: underCond, focusBranch, hasLit: false }];
             for (const [ps, pe] of plusParts) {
-              const sub = extractJsStyleExprValues(exprStr.slice(ps, pe), exprOffset + ps, null, { forCssBody: true, rawNumeric: true });
+              const sub = extractJsStyleExprValues(exprStr.slice(ps, pe), exprOffset + ps, null, {
+                forCssBody: true,
+                rawNumeric: true,
+                _depth: exprDepth + 1,
+              });
               const rawPart = exprStr.slice(ps, pe).trim();
               if (sub.values.length === 0) {
                 if (sub.hasConditionalFalsy || /^(?:null|undefined|false)$/i.test(rawPart)) continue;
@@ -16410,7 +16443,11 @@ export function scanUiContent(raw, filePath, options = {}) {
                 for (const cb of combos) cb.val += pc.text;
                 continue;
               }
-              const sub = extractJsStyleExprValues(pc.inner, pc.offset, null, { forCssBody: true, rawNumeric: true });
+              const sub = extractJsStyleExprValues(pc.inner, pc.offset, null, {
+                forCssBody: true,
+                rawNumeric: true,
+                _depth: exprDepth + 1,
+              });
               let alts = [];
               if (sub.values.length > 0) {
                 const seenV = new Set();
@@ -18703,7 +18740,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         return matchedObj || isInsideTemplateStaticCss(sOff, eOff);
       };
       const scanStyledAttrsArg = (argsStart, argsEnd) => {
-        const visit = (aStart, aEnd) => {
+        const visit = (aStart, aEnd, depth = 0) => {
+          if (depth > 48) return;
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
           if (l >= r) return;
           const arrowIdx = findTopLevelArrowInSpan(nonStyleClean, l, r);
@@ -18728,9 +18766,9 @@ export function scanUiContent(raw, filePath, options = {}) {
               break;
             }
             if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
-              for (const [rs, re] of extractJsBlockReturnSpans(nonStyleClean, bl + 1, br - 1)) visit(rs, re);
+              for (const [rs, re] of extractJsBlockReturnSpans(nonStyleClean, bl + 1, br - 1)) visit(rs, re, depth + 1);
             } else {
-              visit(arrowIdx + 2, r);
+              visit(arrowIdx + 2, r, depth + 1);
             }
             return;
           }
@@ -18757,7 +18795,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           const branches = splitTopLevelExprBranches(nonStyleClean, l, r);
           if (branches) {
-            for (const [bs, be] of branches) visit(bs, be);
+            for (const [bs, be] of branches) visit(bs, be, depth + 1);
           }
         };
         for (const [as, ae] of splitCommaTop(nonStyleClean, argsStart, argsEnd)) visit(as, ae);
@@ -20367,6 +20405,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
   }
   if (scanAllForUnused) {
+    if ((options.profile && options.profile !== "strict") || options.ruleSet) {
+      applied.active = applyGateProfile(applied.active, options.profile || "strict", { ruleSet: options.ruleSet || null });
+    }
+    if (options.config) {
+      applied.active = applyConfigRules(applied.active, options.config);
+    }
     applied.active = applied.active.filter(
       (f) => isUnusedOrUnknownIgnore(f) || (tier === "reflex" ? f.tier === "reflex" : f.tier === "floor")
     );
@@ -20393,14 +20437,18 @@ export function checkFile(filePath, options = {}) {
     const cached = options.readText(abs, 5_000_000);
     if (typeof cached === "string") raw = cached;
   }
+  const maxCheckBytes = options.maxFileBytes > 0 ? options.maxFileBytes : 50_000_000;
   if (raw === undefined) {
-    if (!existsSync(abs) || !statSync(abs).isFile()) {
-      throw new Error(`File not found: ${abs}`);
-    }
+    if (!existsSync(abs)) throw new Error(`File not found: ${abs}`);
+    const fst = statSync(abs);
+    if (!fst.isFile()) throw new Error(`File not found: ${abs}`);
+    if (fst.size > maxCheckBytes) throw new Error(`File exceeds ${maxCheckBytes} byte safety limit: ${abs}`);
     raw = readFileSync(abs, "utf8");
   }
   if (raw.includes("\u0000") || raw.charCodeAt(0) === 0xfffd) {
     // Not plain UTF-8 text: decode UTF-16, or refuse binary instead of scanning garbage and reporting "clean".
+    const bst = statSync(abs);
+    if (!bst.isFile() || bst.size > maxCheckBytes) throw new Error(`File exceeds ${maxCheckBytes} byte safety limit: ${abs}`);
     const decoded = decodeSourceBytes(readFileSync(abs));
     if (decoded === null) throw Object.assign(new Error(`Binary content: ${abs}`), { code: "DSAF_BINARY" });
     raw = decoded;
@@ -20613,11 +20661,15 @@ export function collectUiFiles(targetPath, options = {}) {
 }
 
 export function runHookStdin(rawStdin, options = {}) {
+  const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
+  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
   let payload = null;
+  let parseErr = null;
   if (rawStdin && rawStdin.trim()) {
     try {
       payload = JSON.parse(rawStdin);
-    } catch {
+    } catch (err) {
+      parseErr = err;
       payload = null;
     }
   }
@@ -20634,6 +20686,45 @@ export function runHookStdin(rawStdin, options = {}) {
         ? resolve(payloadCwd, rawFilePath)
         : resolve(rawFilePath)
       : null;
+  const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
+  const isPreEdit = optGate === "pre-edit" || (!optGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
+  const isCursorPayload =
+    fmtOpt === "cursor" ||
+    (!fmtOpt &&
+      (payload?.hook_event_name === "postToolUse" ||
+        payload?.hook_event_name === "preToolUse" ||
+        payload?.hook_event_name === "afterFileEdit" ||
+        payload?.hook_event_name === "beforeFileEdit" ||
+        Array.isArray(payload?.workspace_roots)));
+  const emitHookAnalysisError = (err, label = filePath ? basename(filePath) : "stdin") => {
+    const errMsg = `DSAF hook analysis failed on ${label}: ${escCtl(safeErr(err))}`;
+    if (isPreEdit) {
+      return isCursorPayload
+        ? {
+            permission: "deny",
+            decision: "deny",
+            reason: errMsg,
+            additional_context: errMsg,
+          }
+        : {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: errMsg,
+              additionalContext: errMsg,
+            },
+          };
+    }
+    if (isCursorPayload) {
+      return { additional_context: errMsg };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext: errMsg,
+      },
+    };
+  };
 
   let preloadedDsCss = null;
   if (
@@ -20694,10 +20785,17 @@ export function runHookStdin(rawStdin, options = {}) {
   if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
     throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
   }
+  if (parseErr) {
+    return isPreEdit ? emitHookAnalysisError(parseErr, "stdin") : {};
+  }
   if (!payload || !filePath) return {};
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
   if (options.waivers === undefined) {
-    waivers = loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+    try {
+      waivers = loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+    } catch (err) {
+      return emitHookAnalysisError(err);
+    }
   }
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const cfgDir = cfg.path ? dirname(cfg.path) : (payloadCwd || cfgLookupDir);
@@ -20719,10 +20817,6 @@ export function runHookStdin(rawStdin, options = {}) {
     stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores);
   const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
-  const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
-  const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
-  const isPreEdit = optGate === "pre-edit" || (!optGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
-
   const applySingleEdit = (baseStr, oldS, newS, replaceAll = false) => {
     if (typeof newS !== "string") return null;
     if (baseStr === null) return null;
@@ -20731,45 +20825,6 @@ export function runHookStdin(rawStdin, options = {}) {
       return replaceAll ? baseStr.split(oldS).join(newS) : baseStr.replace(oldS, () => newS);
     }
     return null;
-  };
-
-  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
-  const isCursorPayload =
-    fmtOpt === "cursor" ||
-    (!fmtOpt &&
-      (payload?.hook_event_name === "postToolUse" ||
-        payload?.hook_event_name === "preToolUse" ||
-        payload?.hook_event_name === "afterFileEdit" ||
-        payload?.hook_event_name === "beforeFileEdit" ||
-        Array.isArray(payload?.workspace_roots)));
-  const emitHookAnalysisError = (err) => {
-    const errMsg = `DSAF hook analysis failed on ${basename(filePath)}: ${escCtl(safeErr(err))}`;
-    if (isPreEdit) {
-      return isCursorPayload
-        ? {
-            permission: "deny",
-            decision: "deny",
-            reason: errMsg,
-            additional_context: errMsg,
-          }
-        : {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "deny",
-              permissionDecisionReason: errMsg,
-              additionalContext: errMsg,
-            },
-          };
-    }
-    if (isCursorPayload) {
-      return { additional_context: errMsg };
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PostToolUse",
-        additionalContext: errMsg,
-      },
-    };
   };
 
   let res;
@@ -20802,7 +20857,9 @@ export function runHookStdin(rawStdin, options = {}) {
           }
         }
       }
-      if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) return {};
+      if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) {
+        return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
+      }
       try {
         diskText = readFileSync(filePath, "utf8");
       } catch {
@@ -20842,7 +20899,9 @@ export function runHookStdin(rawStdin, options = {}) {
       proposedContent = diskText;
     }
     if (typeof proposedContent !== "string") return {};
-    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && Buffer.byteLength(proposedContent, "utf8") > maxFileBytes) return {};
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && Buffer.byteLength(proposedContent, "utf8") > maxFileBytes) {
+      return emitHookAnalysisError(new Error(`Proposed content exceeds maxFileBytes (${maxFileBytes} bytes)`));
+    }
     try {
       const dsDirs = [];
       if (payloadCwd) dsDirs.push(payloadCwd);
@@ -20919,16 +20978,23 @@ export function runHookStdin(rawStdin, options = {}) {
     }
   }
   let gatedActive = res.active;
-  if (stdinProfile !== "strict" || stdinRuleSet) {
-    gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
-  }
-  if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
-  if (waivers) {
-    gatedActive = applyCentralWaivers(gatedActive, waivers, {
-      allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
-      absPath: () => filePath,
-      readText: (abs) => (proposedContent !== null && abs === filePath ? proposedContent : undefined),
-    }).active;
+  try {
+    if (stdinProfile !== "strict" || stdinRuleSet) {
+      gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
+    }
+    if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+    if (waivers) {
+      gatedActive = applyCentralWaivers(gatedActive, waivers, {
+        allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
+        config: cfg,
+        absPath: () => filePath,
+        readText: (abs) => (proposedContent !== null && abs === filePath ? proposedContent : undefined),
+      }).active;
+    }
+  } catch (err) {
+    return emitHookAnalysisError(err);
   }
   const optTier = String(options.tier || "floor").toLowerCase();
   const includeUnusedIgnores = Boolean(options.reportUnusedIgnores);
@@ -21033,6 +21099,13 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   mkdirSync(dirname(targetFile), { recursive: true });
   let cfg = {};
   if (existsSync(targetFile)) {
+    const tSt = statSync(targetFile);
+    if (!tSt.isFile()) {
+      throw new Error(`Existing ${relTarget} is not a regular file.`);
+    }
+    if (tSt.size > 2_000_000) {
+      throw new Error(`Existing ${relTarget} exceeds 2 MB safety limit (${tSt.size} bytes).`);
+    }
     const rawCfg = readFileSync(targetFile, "utf8").trim();
     if (rawCfg) {
       try {
@@ -29674,7 +29747,8 @@ function runSelfTest() {
           JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: hugeDiskCss, old_string: "none", new_string: "auto" }, cwd: r10HookDir }),
           { tier: "floor", maxFileBytes: 100 }
         );
-        assert.equal(preHugeRes.hookSpecificOutput, undefined, "R10-SEC-M9: oversized pre-edit disk file must be skipped before reading");
+        assert.equal(preHugeRes.hookSpecificOutput?.permissionDecision, "deny", "R10-SEC-M9 / R21-SEC-H1: oversized pre-edit disk file must fail closed without reading");
+        assert.match(preHugeRes.hookSpecificOutput?.permissionDecisionReason || "", /maxFileBytes/i);
 
         const wSingleCss = join(r10HookDir, "single.css");
         writeFileSync(wSingleCss, ".bad { transition: all 0.2s; }\n");
@@ -30060,6 +30134,60 @@ function runSelfTest() {
         assert.equal(r20ReflexTrans.waived.length, 1, "R20-ENG-L1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
         assert.equal(r20ReflexTrans.waived[0].tier, "reflex", "R20-ENG-L1: waived item has stamped tier='reflex'");
         assert.equal(r20ReflexTrans.counts.waived, 1, "R20-ENG-L1: counts.waived must be 1 under tier='reflex'");
+
+        // R21-SEC-H1: corrupt JSON / oversized pre-edit content / CLI stdin invalid JSON under --gate pre-edit must fail closed (deny)
+        const r21BadJson = runHookStdin("{broken-json", { gate: "pre-edit" });
+        assert.equal(r21BadJson?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: invalid JSON stdin under pre-edit must deny");
+        const r21HugeProp = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r20ErrFile, content: "x".repeat(200) } }),
+          { tier: "floor", maxFileBytes: 50 }
+        );
+        assert.equal(r21HugeProp?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: oversized proposedContent under pre-edit must deny");
+        const r21CliPreDeny = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--gate", "pre-edit"],
+          { input: "{bad-json", encoding: "utf8" }
+        );
+        assert.equal(r21CliPreDeny.status, 0);
+        assert.equal(JSON.parse(r21CliPreDeny.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: CLI stdin pre-edit parse error must emit deny");
+
+        // R21-SEC-M1 / M3: deep style ternary/template/attrs nesting stops safely and paren-wrapped ternary arms stay linear
+        const r21StyleBomb =
+          Array.from({ length: 1500 }, (_, i) => `c${i} ? 0 : (x${i})`).join(" : ") + " : (0)";
+        const r21StyleSrc =
+          `import styled from 'styled-components';\n` +
+          `const Box = styled.div.attrs(${"() => ".repeat(70)}({ style: {} }))\`color: inherit;\`;\n` +
+          `export const El = () => <div style={{ margin: ${r21StyleBomb}, padding: ${"`${".repeat(70)}"0px"${"}`".repeat(70)} }} />;\n`;
+        const tR21Style = performance.now();
+        scanUiContent(r21StyleSrc, "R21StyleBomb.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR21Style < 800, "R21-SEC-M1/M3: deep style attrs/expr/paren ternaries must scan in <800ms without stack overflow");
+
+        // R21-ENG-L2: scanUiContent(tier='floor', reportUnusedIgnores=true, profile='wcag22-aa') filters demoted rules from active
+        const r21DirectDemote = scanUiContent(
+          ".a { transition: all 0.2s; }\n/* dsaf-ignore dsaf/important-override -- host */\n.b { color: red; }\n",
+          "r21-direct.css",
+          { tier: "floor", reportUnusedIgnores: true, profile: "wcag22-aa", dsCss: false }
+        );
+        assert.equal(r21DirectDemote.active.some((f) => f.ruleId === "dsaf/no-transition-all"), false, "R21-ENG-L2: demoted no-transition-all must not leak into direct scanUiContent floor active");
+
+        // R21-ENG-M1: central waiver meta-findings honor config.rules 'off'
+        const r21CentralDir = join(r18CfgOffDir, "r21-central-waiver-cfg");
+        mkdirSync(join(r21CentralDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r21CentralDir, "app.css"), ".a { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r21CentralDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/floor-waiver-rejected": "off" } })
+        );
+        writeFileSync(
+          join(r21CentralDir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["app.css"], owner: "ui", reason: "Legacy motion waiver" }] })
+        );
+        const r21CentralChk = checkTarget(r21CentralDir, { tier: "all", dsCss: false });
+        assert.equal(
+          r21CentralChk.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+          false,
+          "R21-ENG-M1: checkTarget must apply config.rules 'off' to central floor-waiver-rejected"
+        );
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -30231,7 +30359,7 @@ function scanOneTargetFile(f, ctx, state) {
   // per-run and per-directory context (tool build, flags, DS CSS, repo signals). Only completed scans are stored.
   let cacheFile = null;
   let readText = ctx.readText;
-  if (ctx.cacheDir) {
+  if (ctx.cacheDir && size <= 50_000_000) {
     try {
       const bytes = readFileSync(f.full);
       let dirKey = state.cacheKeyByDir?.get(fDir);
@@ -30245,8 +30373,11 @@ function scanOneTargetFile(f, ctx, state) {
       if (isSymlink(dirname(cacheFile)) || isSymlink(cacheFile)) {
         cacheFile = null; // a linked entry or bucket is never read or written through
       } else if (existsSync(cacheFile)) {
-        const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
-        if (isCacheEntry(cached)) return { r: cached };
+        const cSt = statSync(cacheFile);
+        if (cSt.isFile() && cSt.size <= 20_000_000) {
+          const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
+          if (isCacheEntry(cached)) return { r: cached };
+        }
       }
       readText = () => bytes.toString("utf8");
     } catch {
@@ -30590,6 +30721,9 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
     allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+    profile,
+    ruleSet: effectiveRuleSet || null,
+    config: cfg,
     reportRoot: startDir,
     absPath: (f) => fullByRel.get(f.file) || resolve(startDir, String(f.file || "")),
   });
@@ -30640,6 +30774,35 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   };
 }
 
+function readBoundedStdin(maxBytes = 20_000_000) {
+  const chunks = [];
+  let totalBytes = 0;
+  let retries = 0;
+  const waitArr = new Int32Array(new SharedArrayBuffer(4));
+  const buf = Buffer.allocUnsafe(65536);
+  while (true) {
+    let bytesRead = 0;
+    try {
+      bytesRead = readSync(0, buf, 0, buf.length, null);
+      retries = 0;
+    } catch (err) {
+      if (err?.code === "EAGAIN") {
+        if (++retries > 200) throw Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: "EAGAIN" });
+        Atomics.wait(waitArr, 0, 0, 5);
+        continue;
+      }
+      throw err;
+    }
+    if (bytesRead === 0) break;
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      throw new Error(`Hook stdin payload exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit.`);
+    }
+    chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function main() {
   let positionals;
   let flags;
@@ -30678,9 +30841,25 @@ function main() {
     try {
       let raw = "";
       try {
-        raw = readFileSync(0, "utf8");
-      } catch {
-        raw = "";
+        raw = readBoundedStdin();
+      } catch (readErr) {
+        if (flags.gate === "pre-edit") {
+          const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(readErr))}`;
+          const denyOut =
+            flags.format === "cursor"
+              ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
+              : {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse",
+                    permissionDecision: "deny",
+                    permissionDecisionReason: msg,
+                    additionalContext: msg,
+                  },
+                };
+          process.stdout.write(JSON.stringify(denyOut));
+          return exitAfterStdoutFlush(0);
+        }
+        throw readErr;
       }
       const out = runHookStdin(raw, {
         tier: flags.tier,
@@ -30717,7 +30896,7 @@ function main() {
       return exitAfterStdoutFlush(0);
     } catch (err) {
       console.error(`ERROR: ${safeErr(err)}`);
-      process.exit(2);
+      process.exit(errorExitCode(err));
     }
   }
 

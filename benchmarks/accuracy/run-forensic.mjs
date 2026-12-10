@@ -44,17 +44,25 @@ const totals = {
 };
 if (check) {
   const prev = readScorecard().forensic?.totals;
-  if (!prev || typeof prev.detected !== "number" || typeof prev.cleanPassing !== "number") {
+  if (!prev || !Number.isFinite(prev.detected) || !Number.isFinite(prev.cleanPassing)) {
     console.error("FAIL: benchmarks/accuracy/scorecard.json is missing numeric 'forensic.totals.detected' or 'cleanPassing'.");
     process.exit(1);
   }
-  const prevStaticCases = typeof prev.staticCases === "number" ? prev.staticCases : totals.staticCases;
-  const prevClean = typeof prev.clean === "number" ? prev.clean : totals.clean;
+  if (Object.hasOwn(prev, "staticCases") && !(Number.isFinite(prev.staticCases) && prev.staticCases > 0)) {
+    console.error("FAIL: benchmarks/accuracy/scorecard.json has invalid 'forensic.totals.staticCases'.");
+    process.exit(1);
+  }
+  if (Object.hasOwn(prev, "clean") && !(Number.isFinite(prev.clean) && prev.clean > 0)) {
+    console.error("FAIL: benchmarks/accuracy/scorecard.json has invalid 'forensic.totals.clean'.");
+    process.exit(1);
+  }
+  const prevStaticCases = Object.hasOwn(prev, "staticCases") ? prev.staticCases : totals.staticCases;
+  const prevClean = Object.hasOwn(prev, "clean") ? prev.clean : totals.clean;
   const regressions = [];
-  if (totals.detected < prev.detected) {
+  if (totals.detected < prev.detected || (totals.staticCases > 0 && prevStaticCases > 0 && totals.detected / totals.staticCases < prev.detected / prevStaticCases)) {
     regressions.push(`detected ${totals.detected}/${totals.staticCases} < committed ${prev.detected}/${prevStaticCases}`);
   }
-  if (totals.cleanPassing < prev.cleanPassing) {
+  if (totals.cleanPassing < prev.cleanPassing || (totals.clean > 0 && prevClean > 0 && totals.cleanPassing / totals.clean < prev.cleanPassing / prevClean)) {
     regressions.push(`cleanPassing ${totals.cleanPassing}/${totals.clean} < committed ${prev.cleanPassing}/${prevClean}`);
   }
   if (regressions.length > 0) {

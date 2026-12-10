@@ -4582,45 +4582,45 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     }
     return -1;
   };
-  const trimExpr = (l, r) => {
-    let localParens = null;
-    const ensureLocalParens = (startBound, endBound) => {
-      if (localParens) return localParens;
-      localParens = new Map();
-      const stack = [];
-      let q = null;
-      let lastSig = "";
-      const pStack = [];
-      for (let k = startBound; k < endBound; k++) {
-        const c = expr[k];
-        if (q) {
-          if (c === "\\" && k + 1 < endBound) { k += quotedEscLen(expr, k, endBound) - 1; continue; }
-          if (q === "`" && c === "$" && k + 1 < endBound && expr[k + 1] === "{") {
-            const se = findBalLocal(expr, k + 1, "{", "}", endBound);
-            if (se === -1) break;
-            k = se;
-            lastSig = "}";
-            continue;
-          }
-          if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+  let localParens = null;
+  const ensureLocalParens = () => {
+    if (localParens) return localParens;
+    localParens = new Map();
+    const stack = [];
+    let q = null;
+    let lastSig = "";
+    const pStack = [];
+    for (let k = 0; k < expr.length; k++) {
+      const c = expr[k];
+      if (q) {
+        if (c === "\\" && k + 1 < expr.length) { k += quotedEscLen(expr, k, expr.length) - 1; continue; }
+        if (q === "`" && c === "$" && k + 1 < expr.length && expr[k + 1] === "{") {
+          const se = findBalLocal(expr, k + 1, "{", "}", expr.length);
+          if (se === -1) break;
+          k = se;
+          lastSig = "}";
           continue;
         }
-        const reEnd = skipJsRegexInExpr(expr, k, lastSig, startBound);
-        if (reEnd !== -1 && reEnd <= endBound) { k = reEnd - 1; lastSig = "/"; continue; }
-        if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") {
-          pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(startBound, k - 16), k)));
-          stack.push(k);
-          lastSig = "(";
-        } else if (c === ")") {
-          if (stack.length > 0) localParens.set(stack.pop(), k);
-          lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
-        } else if (!/\s/.test(c)) {
-          lastSig = c;
-        }
+        if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+        continue;
       }
-      return localParens;
-    };
+      const reEnd = skipJsRegexInExpr(expr, k, lastSig, 0);
+      if (reEnd !== -1 && reEnd <= expr.length) { k = reEnd - 1; lastSig = "/"; continue; }
+      if (c === '"' || c === "'" || c === "`") q = c;
+      else if (c === "(") {
+        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(0, k - 16), k)));
+        stack.push(k);
+        lastSig = "(";
+      } else if (c === ")") {
+        if (stack.length > 0) localParens.set(stack.pop(), k);
+        lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+      } else if (!/\s/.test(c)) {
+        lastSig = c;
+      }
+    }
+    return localParens;
+  };
+  const trimExpr = (l, r) => {
     while (true) {
       while (l < r && /\s/.test(expr[l])) l++;
       while (r > l && /\s/.test(expr[r - 1])) r--;
@@ -4631,7 +4631,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       }
       let peeled = false;
       while (l < r && expr[l] === "(" && expr[r - 1] === ")") {
-        const closeAt = ensureLocalParens(l, r).get(l);
+        const closeAt = ensureLocalParens().get(l);
         if (closeAt !== r - 1) break;
         l++;
         r--;
@@ -5564,7 +5564,8 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
     }
     return ret;
   };
-  const scanSpan = (s0, e0) => {
+  const scanSpan = (s0, e0, depth = 0) => {
+    if (depth > 48) return;
     let k = s0;
     let lastSig = "";
     const parenStack = [];
@@ -5643,7 +5644,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
             /(?:^|[^\w$])(?:else|try|finally|do)\s*$/.test(srcStr.slice(Math.max(s0, k - 16), k));
           if (isBlockOrFnBody) {
             for (const [rs, re] of extractBlockReturns(k + 1, endB)) {
-              scanSpan(rs, re);
+              scanSpan(rs, re, depth + 1);
             }
           }
           k = endB + 1;
@@ -5676,7 +5677,8 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
     let si = 0;
     let lastSigS = "";
     const pStackS = [];
-    const scanStrRanges = (startIdx, endIdx) => {
+    const scanStrRanges = (startIdx, endIdx, depth = 0) => {
+      if (depth > 48) return;
       let k = startIdx;
       let ls = lastSigS;
       while (k < endIdx) {
@@ -5697,7 +5699,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
                 if (tk > segS) innerStrSpans.push([segS - 1, tk]);
                 const endE = findBalIdx(sStr, tk + 1, "{", "}", endIdx, allowJsx);
                 if (endE === -1 || endE >= endIdx) { segS = endIdx; tk = endIdx; break; }
-                scanStrRanges(tk + 2, endE);
+                scanStrRanges(tk + 2, endE, depth + 1);
                 tk = endE + 1;
                 segS = tk;
                 continue;
@@ -10081,6 +10083,9 @@ export function scanTarget(targetPath, options = {}) {
       const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
       const tokCentral = applyCentralWaivers(finalCiActive, options.waivers, {
         allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+        profile: policyProfile,
+        ruleSet: policyRuleSet,
+        config: options.config,
         reportRoot: baseForRel,
         absPath: (f) => resolve(baseForRel, String(f.file || "")),
       });
@@ -17615,6 +17620,58 @@ function runSelfTest() {
       const extracted = extractSpacingValueBranches(`${deepSpacingTern} + (n + ${deepParenPx})`);
       assert.ok(performance.now() - tR20Tok < 500, "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <500ms");
       assert.ok(extracted.includes("0px") && extracted.includes("8px"), "R20-SEC-M2: flattened ternary arms still extract spacing values");
+
+      const rawCss = Array.from({ length: 120 }, () => "{ const fn = () => { return ").join("") + "'8px'" + " }; }".repeat(120);
+      const r21CssDir = join(r20TokDir, "r21-deep-span");
+      mkdirSync(r21CssDir, { recursive: true });
+      writeFileSync(join(r21CssDir, "deep.tsx"), `const x = ${rawCss};\n`);
+      const tR21Span = performance.now();
+      scanTarget(r21CssDir);
+      assert.ok(performance.now() - tR21Span < 300, "R21-SEC-M1: 120-deep JS return block chain must be bounded and finish in <300ms");
+
+      const r21DeepTernParens = Array.from({ length: 400 }, (_, i) => `${"(".repeat(4)}c${i} ? "${(i % 4) * 4}px" : "8px"${")".repeat(4)}`).join(" + ");
+      const tR21Parens = performance.now();
+      extractSpacingValueBranches(r21DeepTernParens);
+      assert.ok(performance.now() - tR21Parens < 250, "R21-SEC-M3: hoisted localParens avoids repeated expr scans in trimExpr");
+
+      const r21WaiverDir = join(r20TokDir, "r21-central-waiver");
+      mkdirSync(join(r21WaiverDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21WaiverDir, "bad.css"), ".btn { color: #ff00aa !important; }\n");
+      writeFileSync(
+        join(r21WaiverDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/hardcoded-color", files: ["bad.css"], owner: "eng", reason: "Attempt floor waiver" },
+            { rule: "dsaf/important-override", files: ["bad.css"], owner: "eng", reason: "Expired reflex waiver", expires: "2020-01-01" },
+          ],
+        })
+      );
+      const r21LoadedWaivers = loadWaivers(r21WaiverDir);
+      const r21TokCentralBase = scanTarget(r21WaiverDir, {
+        applyGatePolicy: true,
+        config: { rules: { "dsaf/hardcoded-color": "error" } },
+        waivers: r21LoadedWaivers,
+      });
+      assert.equal(
+        r21TokCentralBase.ciFindings.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "R21-ENG-M1: baseline central floor waiver must emit dsaf/floor-waiver-rejected"
+      );
+      assert.equal(
+        r21TokCentralBase.ciFindings.active.some((f) => f.ruleId === "dsaf/waiver-expired"),
+        true,
+        "R21-ENG-M1: baseline expired central waiver must emit dsaf/waiver-expired"
+      );
+      const r21TokCentralOff = scanTarget(r21WaiverDir, {
+        applyGatePolicy: true,
+        config: { rules: { "dsaf/hardcoded-color": "error", "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } },
+        waivers: r21LoadedWaivers,
+      });
+      assert.equal(
+        r21TokCentralOff.ciFindings.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"),
+        false,
+        "R21-ENG-M1: audit-tokens applyGatePolicy config rules 'off' must suppress central waiver meta-findings"
+      );
 
       const r20WaivedCss = join(r20TokDir, "waived-important.css");
       writeFileSync(r20WaivedCss, "/* dsaf-ignore dsaf/important-override -- third-party reset */\n.btn { color: #ff00aa !important; }\n");

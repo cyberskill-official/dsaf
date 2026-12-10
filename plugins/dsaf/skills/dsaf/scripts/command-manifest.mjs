@@ -610,7 +610,9 @@ function runSelfTest() {
   const hasRepoScriptsDir = existsSync(join(repoRoot, "scripts"));
   for (const [name, info] of Object.entries(CLI_COMMANDS)) {
     if (name === "verify" && !hasRepoScriptsDir) continue;
-    const absScript = join(repoRoot, info.script);
+    const absScript = info.script.startsWith("skill/scripts/")
+      ? join(scriptDir, info.script.slice("skill/scripts/".length))
+      : join(repoRoot, info.script);
     assert.equal(existsSync(absScript), true, `CLI command '${name}' target missing: ${info.script}`);
   }
 

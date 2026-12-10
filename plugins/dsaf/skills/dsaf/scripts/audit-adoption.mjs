@@ -1424,6 +1424,16 @@ export function scanAdoption(targetPath, opts = {}) {
     return out;
   };
 
+  const effRuleSetRaw = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet;
+  const effRuleSet = effRuleSetRaw !== undefined && effRuleSetRaw !== null ? parseRuleSet(effRuleSetRaw) : null;
+  const shouldApplyPolicy = Boolean(
+    opts.applyGatePolicy || opts.profile !== undefined || opts.defaultProfile !== undefined || effRuleSet || opts.config || opts.waivers
+  );
+  const effProfile = opts.profile
+    ? assertGateProfile(String(opts.profile))
+    : opts.config?.profile ||
+      (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
+
   for (const f of codeFiles) {
     const ext = extname(f.rel).toLowerCase();
     if (!CODE_EXTS.has(ext)) continue;
@@ -1622,12 +1632,12 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
 
-    if (fileDeprecatedFindings.length > 0 || (Boolean(opts?.reportUnusedIgnores) && raw.includes("dsaf-ignore"))) {
+    if (fileDeprecatedFindings.length > 0 || raw.includes("dsaf-ignore")) {
       const applied = applyIgnores(fileDeprecatedFindings, raw, f.rel, {
         evaluatedRules: ["dsaf/deprecated-prop-used"],
         reportUnusedIgnores: Boolean(opts?.reportUnusedIgnores),
-        profile: opts?.profile,
-        ruleSet: opts?.ruleSet,
+        profile: effProfile,
+        ruleSet: effRuleSet,
         config: opts?.config,
       });
       allActiveFindings.push(...applied.active);
@@ -1736,15 +1746,6 @@ export function scanAdoption(targetPath, opts = {}) {
     allActiveFindings.push(...engineeringDiscipline.findings);
   }
 
-  const effRuleSetRaw = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet;
-  const effRuleSet = effRuleSetRaw !== undefined && effRuleSetRaw !== null ? parseRuleSet(effRuleSetRaw) : null;
-  const shouldApplyPolicy = Boolean(
-    opts.applyGatePolicy || opts.profile !== undefined || opts.defaultProfile !== undefined || effRuleSet || opts.config || opts.waivers
-  );
-  const effProfile = opts.profile
-    ? assertGateProfile(String(opts.profile))
-    : opts.config?.profile ||
-      (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
   if (shouldApplyPolicy) {
     let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
     let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
@@ -1756,6 +1757,9 @@ export function scanAdoption(targetPath, opts = {}) {
       const waiverReportBase = isSingleFile ? dirname(scanRoot) : scanRoot;
       const cw = applyCentralWaivers(gated, opts.waivers, {
         allowFloorWaivers: Boolean(opts.config?.allowFloorWaivers),
+        profile: effProfile,
+        ruleSet: effRuleSet,
+        config: opts.config,
         reportRoot: waiverReportBase,
         absPath: (f) => {
           const ff = String(f?.file || "");
@@ -3075,6 +3079,61 @@ function runSelfTest() {
       const r20StaleOff = scanAdoption(r20StaleDir, { reportUnusedIgnores: true, config: { rules: { "dsaf/unused-ignore": "off" } } });
       assert.equal(r20StaleOff.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R20-ENG-M2: config.rules 'off' must suppress unused-ignore");
       assert.equal((r20StaleOff.unusedIgnores || []).length, 0, "R20-ENG-M2: config.rules 'off' clears unusedIgnores");
+
+      // R21-ENG-M1 & R21-ENG-L3: central waiver meta-findings obey policy gating, and malformed ignore emits even without deprecated findings
+      const r21AdpDir = join(scratch, "r21-central-waiver-policy");
+      mkdirSync(join(r21AdpDir, ".dsaf"), { recursive: true });
+      mkdirSync(join(r21AdpDir, "src"), { recursive: true });
+      writeFileSync(join(r21AdpDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(join(r21AdpDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: ["legacyKind"] } }));
+      writeFileSync(
+        join(r21AdpDir, "src/Btn.tsx"),
+        'import { Button } from "@acme/ui";\nexport const Btn = () => <Button legacyKind="primary">Hi</Button>;\n'
+      );
+      writeFileSync(
+        join(r21AdpDir, "src/CleanMal.tsx"),
+        "// dsaf-ignore dsaf/no-such-rule -- typo\nexport const CleanMal = () => <div />;\n"
+      );
+      writeFileSync(
+        join(r21AdpDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/deprecated-prop-used", files: ["src/Btn.tsx"], owner: "eng", reason: "Attempt floor waiver" },
+            { rule: "dsaf/deprecated-prop-used", files: ["src/CleanMal.tsx"], owner: "eng", reason: "Expired waiver", expires: "2020-01-01" },
+          ],
+        })
+      );
+      const r21LoadedWaivers = loadWaivers(r21AdpDir);
+      const r21Base = scanAdoption(r21AdpDir, {
+        applyGatePolicy: true,
+        waivers: r21LoadedWaivers,
+        config: { rules: { "dsaf/deprecated-prop-used": "error" } },
+      });
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "R21-ENG-M1: baseline central floor waiver in adoption must emit dsaf/floor-waiver-rejected"
+      );
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-expired"),
+        true,
+        "R21-ENG-M1: baseline expired central waiver in adoption must emit dsaf/waiver-expired"
+      );
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-malformed"),
+        true,
+        "R21-ENG-L3: malformed dsaf-ignore must emit dsaf/waiver-malformed even without reportUnusedIgnores or deprecated findings in that file"
+      );
+      const r21GatedOff = scanAdoption(r21AdpDir, {
+        applyGatePolicy: true,
+        waivers: r21LoadedWaivers,
+        config: { rules: { "dsaf/deprecated-prop-used": "error", "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } },
+      });
+      assert.equal(
+        r21GatedOff.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"),
+        false,
+        "R21-ENG-M1: config rules 'off' must suppress central waiver meta-findings in adoption"
+      );
 
       // R19-SEC-L1: oversized > 2 MB .dsaf/rules.json must throw cleanly without unbounded read
       const r19RulesDir = join(scratch, "r19-huge-rules");

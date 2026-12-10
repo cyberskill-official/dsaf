@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
-import { ignoreMatcher } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher } from "./config.mjs";
 import { escCtl } from "./term-safe.mjs";
 
 /** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
@@ -13364,7 +13364,8 @@ export function parseInlineIgnores(raw, options = {}) {
     }
   }
   const collectCssStyleRangesInJsExpr = (exprSrc, exprStart, exprEnd, baseOffset = 0, allowJsxSub = allowJsxBraces) => {
-    const scanSpan = (s0, e0) => {
+    const scanSpan = (s0, e0, depth = 0) => {
+      if (depth > 48) return;
       let k = s0;
       let lastSig = "";
       const parenStack = [];
@@ -13428,7 +13429,7 @@ export function parseInlineIgnores(raw, options = {}) {
             if (!findLeadingComp(k) && !findTrailingComp(tEnd + 1)) {
               addTplRange(baseOffset + k + 1, baseOffset + tEnd);
             }
-            for (const [es, ee] of exprSpans) scanSpan(es, ee);
+            for (const [es, ee] of exprSpans) scanSpan(es, ee, depth + 1);
             k = tEnd + 1;
             lastSig = "`";
             continue;
@@ -13444,7 +13445,7 @@ export function parseInlineIgnores(raw, options = {}) {
             // Intentionally skip JS object literals: style objects use real JS comments (scanned by
             // scanCommentsPreservingLines / scanJsCommentsInSpan) rather than spoofable CSS comments
             // inside property value strings (see R79 anti-spoof tests).
-            if (isBlock) scanSpan(k + 1, endB);
+            if (isBlock) scanSpan(k + 1, endB, depth + 1);
             k = endB + 1;
             lastSig = "}";
             continue;
@@ -13482,16 +13483,17 @@ export function parseInlineIgnores(raw, options = {}) {
     return subScan;
   };
   if (parsedMarkupCtx) {
-    const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
-    const inAttrVal = (idx) =>
-      parsedMarkupCtx.openTags.some((tag) => idx > tag.start && idx < tag.end && tag.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae));
+    const proseMerged = mergeSortedSpans(parsedMarkupCtx.proseSpans);
+    const jsStrMerged = mergeSortedSpans(parsedMarkupCtx.jsStringSpans);
     const rawStyleSpans = findRawNonJsxStyleSpans(cleaned, parsedMarkupCtx, sfcScanOpts);
+    const rawStyleMerged = mergeSortedSpans(rawStyleSpans);
+    const openTagAttrMerged = mergeSortedSpans(parsedMarkupCtx.openTags.flatMap((t) => t.attrValueSpans || []));
     for (const m of cleaned.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
       if (
-        inSpans(m.index, parsedMarkupCtx.proseSpans) ||
-        inSpans(m.index, parsedMarkupCtx.jsStringSpans) ||
-        inSpans(m.index, rawStyleSpans) ||
-        inAttrVal(m.index)
+        hasSortedSpanAt(proseMerged, m.index) ||
+        hasSortedSpanAt(jsStrMerged, m.index) ||
+        hasSortedSpanAt(rawStyleMerged, m.index) ||
+        hasSortedSpanAt(openTagAttrMerged, m.index)
       ) {
         continue;
       }
@@ -13568,14 +13570,15 @@ export function parseInlineIgnores(raw, options = {}) {
     const vueBoundClassAttrRe = /(?<=[\s}"'/])(?::|v-bind:)class\s*=\s*/gi;
     for (const tag of parsedMarkupCtx.openTags) {
       const tagSlice = cleaned.slice(tag.start, tag.end);
-      const inTagSub = (absIdx) =>
-        tag.attrValueSpans.some(([as, ae]) => absIdx >= as && absIdx < ae) ||
-        tag.exprSpans.some((ex) => absIdx >= ex.start && absIdx < ex.end);
+      const tagAttrMerged = mergeSortedSpans(tag.attrValueSpans);
+      const tagExprMerged = mergeSortedSpans((tag.exprSpans || []).map((ex) => [ex.start, ex.end]));
+      const tagAttrByStart = new Map((tag.attrValueSpans || []).map((sp) => [sp[0], sp]));
+      const inTagSub = (absIdx) => hasSortedSpanAt(tagAttrMerged, absIdx) || hasSortedSpanAt(tagExprMerged, absIdx);
       for (const am of tagSlice.matchAll(styleAttrRe)) {
         const absIdx = tag.start + am.index;
         if (inTagSub(absIdx)) continue;
         const valPos = absIdx + am[0].length;
-        const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+        const sp = tagAttrByStart.get(valPos);
         if (!sp || sp[1] - sp[0] < 2) continue;
         const qCh = cleaned[sp[0]];
         if (qCh !== '"' && qCh !== "'") continue;
@@ -13585,7 +13588,7 @@ export function parseInlineIgnores(raw, options = {}) {
         const absIdx = tag.start + cm.index;
         if (inTagSub(absIdx)) continue;
         const valPos = absIdx + cm[0].length;
-        const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+        const sp = tagAttrByStart.get(valPos);
         if (!sp || sp[1] - sp[0] < 2) continue;
         const qCh = cleaned[sp[0]];
         if (qCh !== '"' && qCh !== "'") continue;
@@ -13608,7 +13611,7 @@ export function parseInlineIgnores(raw, options = {}) {
             const absIdx = tag.start + vm.index;
             if (inTagSub(absIdx)) continue;
             const valPos = absIdx + vm[0].length;
-            const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+            const sp = tagAttrByStart.get(valPos);
             if (!sp || sp[1] - sp[0] < 2) continue;
             const qCh = cleaned[sp[0]];
             if (qCh !== '"' && qCh !== "'") continue;
@@ -13629,7 +13632,7 @@ export function parseInlineIgnores(raw, options = {}) {
           const absIdx = tag.start + scm.index;
           if (inTagSub(absIdx)) continue;
           const valPos = absIdx + scm[0].length;
-          const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+          const sp = tagAttrByStart.get(valPos);
           if (!sp || sp[1] - sp[0] < 2) continue;
           const qCh = cleaned[sp[0]];
           if (qCh !== '"' && qCh !== "'") continue;
@@ -13811,10 +13814,20 @@ export function parseInlineIgnores(raw, options = {}) {
       const pairKey = `${oPos}:${cPos}`;
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
-      const enclosed = allTokens.filter((t) => {
+      let loT = 0;
+      let hiT = allTokens.length;
+      while (loT < hiT) {
+        const midT = (loT + hiT) >>> 1;
+        if (allTokens[midT].start <= oPos) loT = midT + 1;
+        else hiT = midT;
+      }
+      const enclosed = [];
+      for (let ti = loT; ti < allTokens.length; ti++) {
+        const t = allTokens[ti];
+        if (t.start >= cPos) break;
         const tEnd = typeof t.end === "number" ? t.end : t.start + t.text.length;
-        return t.start > oPos && tEnd <= cPos;
-      });
+        if (tEnd <= cPos) enclosed.push(t);
+      }
       if (enclosed.length === 0) continue;
       const openLineIdx = offsetToLine(s, oPos) - 1;
       const closeLineIdx = offsetToLine(s, cPos) - 1;
@@ -13851,11 +13864,22 @@ export function parseInlineIgnores(raw, options = {}) {
   const htmlRe = /^<!--\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([\s\S]*?))?\s*-->$/i;
   const lineRe = /^\/\/\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([^\r\n]*?))?\s*$/i;
   const anyCommentLineSet = new Set();
+  const scopeTokensByLine = new Map();
   for (const tok of allTokens) {
     const endOffset = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
     const ts = offsetToLine(s, tok.start) - 1;
     const te = offsetToLine(s, Math.max(tok.start, endOffset - 1)) - 1;
-    for (let li = ts; li <= te; li++) anyCommentLineSet.add(li);
+    for (let li = ts; li <= te; li++) {
+      anyCommentLineSet.add(li);
+      if (tok.scopeStart !== undefined) {
+        let lst = scopeTokensByLine.get(li);
+        if (!lst) {
+          lst = [];
+          scopeTokensByLine.set(li, lst);
+        }
+        lst.push(tok);
+      }
+    }
   }
   const standaloneLineIndices = new Set();
   const isBareConnectorLine = (ln) => String(ln || "").replace(/&&|\|\||[{?:(]/g, "").trim().length === 0;
@@ -13902,16 +13926,23 @@ export function parseInlineIgnores(raw, options = {}) {
       while (bPos >= 0) {
         while (bPos >= 0 && /\s/.test(jsxCleanChars[bPos])) bPos--;
         if (bPos < 0) break;
-        let skipped = false;
-        for (let ci = beforeOkContainers.length - 1; ci >= 0; ci--) {
-          const pc = beforeOkContainers[ci];
-          if (bPos >= pc.openPos && bPos <= pc.closePos) {
-            bPos = pc.openPos - 1;
-            skipped = true;
-            break;
+        let loC = 0;
+        let hiC = beforeOkContainers.length - 1;
+        let candC = -1;
+        while (loC <= hiC) {
+          const midC = (loC + hiC) >>> 1;
+          if (beforeOkContainers[midC].openPos <= bPos) {
+            candC = midC;
+            loC = midC + 1;
+          } else {
+            hiC = midC - 1;
           }
         }
-        if (!skipped) break;
+        if (candC !== -1 && bPos <= beforeOkContainers[candC].closePos) {
+          bPos = beforeOkContainers[candC].openPos - 1;
+          continue;
+        }
+        break;
       }
       if (bPos < 0) {
         c.beforeOk = true;
@@ -14023,7 +14054,9 @@ export function parseInlineIgnores(raw, options = {}) {
     const la = Math.max(lineRanges[lineIdx].start, scopeStart);
     const lb = Math.min(lineRanges[lineIdx].end, scopeEnd);
     if (la > lb) return false;
-    return allTokens.some((tok) => {
+    const lineToks = scopeTokensByLine.get(lineIdx);
+    if (!lineToks) return false;
+    return lineToks.some((tok) => {
       const tEnd = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
       if (tok.start < scopeStart || tEnd > scopeEnd) return false;
       return la < lb ? tok.start < lb && tEnd > la : tok.start < la && tEnd > la;
@@ -14072,24 +14105,80 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const effectiveProfile = options.profile || effectiveConfig?.profile || "strict";
   const effectiveRuleSet =
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
-  const resolveEffectiveTier = (finding) => {
-    const lvl = effectiveConfig?.rules?.[finding.ruleId];
-    if (lvl === "off") return "finish";
+  const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
+  const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  const resolveEffectivePolicy = (finding) => {
+    const lvl = cfgRuleLevel(finding.ruleId);
+    if (lvl === "off") return { tier: "finish", severity: "note" };
     const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
-    if (lvl === "warn") return "reflex";
-    if (lvl === "error") return "floor";
-    return profiled.tier;
+    if (lvl === "warn") {
+      return {
+        tier: "reflex",
+        severity: "warning",
+        demotedBy: finding.tier !== "reflex" ? `profile:config ${effectiveConfig?.hash || "inline"}` : profiled.demotedBy,
+      };
+    }
+    if (lvl === "error") {
+      return {
+        tier: "floor",
+        severity: "error",
+        ...(finding.tier !== "floor" ? { raisedBy: `config ${effectiveConfig?.hash || "inline"}` } : {}),
+      };
+    }
+    return {
+      tier: profiled.tier,
+      severity: profiled.tier === "floor" ? "error" : profiled.tier === "reflex" ? "warning" : "note",
+      ...(profiled.demotedBy ? { demotedBy: profiled.demotedBy } : {}),
+    };
   };
   const active = [];
   const waived = [];
   const extraFindings = [];
   const rejectedDirs = new Set();
 
-  const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
-  const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
   const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off";
   const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
   const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
+
+  const dirOrder = new Map();
+  const dirByRuleLine = new Map();
+  const longDirsByRule = new Map();
+  const pushDirSlot = (map, key, dir) => {
+    let lst = map.get(key);
+    if (!lst) {
+      lst = [];
+      map.set(key, lst);
+    }
+    lst.push(dir);
+  };
+  for (let di = 0; di < directives.length; di++) {
+    const d = directives[di];
+    dirOrder.set(d, di);
+    if (d.isInline) {
+      const spanLines = Math.max(0, (d.endLine || d.line) - d.line);
+      if (spanLines <= 64) {
+        for (let ln = d.line; ln <= d.endLine; ln++) pushDirSlot(dirByRuleLine, `${d.ruleId}:${ln}`, d);
+      } else {
+        pushDirSlot(longDirsByRule, d.ruleId, d);
+      }
+    } else {
+      pushDirSlot(dirByRuleLine, `${d.ruleId}:${d.targetLine}`, d);
+    }
+  }
+  const findMatchingDirective = (ruleId, line) => {
+    const exact = dirByRuleLine.get(`${ruleId}:${line}`);
+    let best = exact ? exact[0] : null;
+    const longCands = longDirsByRule.get(ruleId);
+    if (longCands) {
+      for (const d of longCands) {
+        if ((line >= d.line && line <= d.endLine) || d.targetLine === line) {
+          if (!best || dirOrder.get(d) < dirOrder.get(best)) best = d;
+          break;
+        }
+      }
+    }
+    return best;
+  };
 
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
@@ -14101,11 +14190,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const parsedLine = typeof f.line === "string" && /^\s*\d+\s*$/.test(f.line) ? Number(f.line.trim()) : f.line;
     const normLine = Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : f.line;
     const norm = { ...f, ruleId, file: f.file || filePath, line: normLine, tier, severity };
-    const effectiveTier = resolveEffectiveTier(norm);
+    const effPol = resolveEffectivePolicy(norm);
+    const effectiveTier = effPol.tier;
 
-    const matchingDir = directives.find(
-      (d) => d.ruleId === norm.ruleId && ((norm.line >= d.line && norm.line <= d.endLine) || d.targetLine === norm.line)
-    );
+    const matchingDir = findMatchingDirective(norm.ruleId, norm.line);
 
     if (!matchingDir) {
       active.push(norm);
@@ -14153,8 +14241,16 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     }
 
     matchingDir.used = true;
-    const effSev = effectiveTier === "floor" ? "error" : effectiveTier === "reflex" ? "warning" : "note";
-    waived.push({ ...norm, tier: effectiveTier, severity: effSev, waiverReason: matchingDir.reason, waiverLine: matchingDir.line });
+    const { demotedBy: _dropDem, raisedBy: _dropRaise, ...normBase } = norm;
+    waived.push({
+      ...normBase,
+      tier: effPol.tier,
+      severity: effPol.severity,
+      ...(effPol.demotedBy ? { demotedBy: effPol.demotedBy } : {}),
+      ...(effPol.raisedBy ? { raisedBy: effPol.raisedBy } : {}),
+      waiverReason: matchingDir.reason,
+      waiverLine: matchingDir.line,
+    });
   }
 
   // D5: malformed directives and unknown rule ids are always reported (warning), with or without --report-unused-ignores,
@@ -14422,7 +14518,12 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       let lines = [];
       try {
         const provided = typeof opts.readText === "function" ? opts.readText(abs) : undefined;
-        const raw = typeof provided === "string" ? provided : readFileSync(abs, "utf8");
+        let raw = typeof provided === "string" ? provided : null;
+        if (raw === null) {
+          const st = statSync(abs);
+          if (!st.isFile() || st.size > 10_000_000) throw new Error(`Waiver snippet target unreadable or >10MB: ${abs}`);
+          raw = readFileSync(abs, "utf8");
+        }
         lines = raw.split(/\r?\n/);
       } catch {
         // unreadable file: nothing to hash, so the waiver does not match
@@ -14437,10 +14538,29 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     const abs = absPath(f);
     return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };
   });
+  const locatedByRule = new Map();
+  for (const item of located) {
+    let lst = locatedByRule.get(item.f.ruleId);
+    if (!lst) {
+      lst = [];
+      locatedByRule.set(item.f.ruleId, lst);
+    }
+    lst.push(item);
+  }
+  const liveByRule = new Map();
+  for (const item of live) {
+    let lst = liveByRule.get(item.e.rule);
+    if (!lst) {
+      lst = [];
+      liveByRule.set(item.e.rule, lst);
+    }
+    lst.push(item);
+  }
   // An expired entry is a warning, never a gate failure of its own: the findings it used to waive are active again at
   // their own tier, and an entry that matches nothing is only stale configuration.
   for (const x of expired) {
-    const back = located.filter(({ f, abs, rel }) => covers(x, f, abs, rel)).length;
+    const sameRuleLocs = locatedByRule.get(x.e.rule) || [];
+    const back = sameRuleLocs.filter(({ f, abs, rel }) => covers(x, f, abs, rel)).length;
     report(
       x.e,
       "dsaf/waiver-expired",
@@ -14452,7 +14572,8 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const waived = [];
   const rejected = new Set();
   for (const { f, abs, rel } of located) {
-    const hit = live.find((x) => covers(x, f, abs, rel));
+    const sameRuleLive = liveByRule.get(f.ruleId);
+    const hit = sameRuleLive ? sameRuleLive.find((x) => covers(x, f, abs, rel)) : null;
     if (!hit) {
       active.push(f);
       continue;
@@ -14477,8 +14598,19 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     }
     waived.push({ ...f, waiverReason: e.reason, waiverSource: WAIVERS_FILE, ...trail(e) });
   }
+  let gatedExtra = extra;
+  if (gatedExtra.length > 0) {
+    const effProfile = opts.profile || opts.config?.profile || "strict";
+    const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
+    if (effProfile !== "strict" || effRuleSet) {
+      gatedExtra = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+    }
+    if (opts.config) {
+      gatedExtra = applyConfigRules(gatedExtra, opts.config);
+    }
+  }
   summary.waived = waived.length;
-  return { active: [...active, ...extra], waived, summary };
+  return { active: [...active, ...gatedExtra], waived, summary };
 }
 
 function normalizeSarifLevel(level) {
@@ -22975,6 +23107,51 @@ function runSelfTest() {
         ["dsaf/no-transition-all", "dsaf/hardcoded-color"],
         "R20-ENG-L1: off config rules for waiver-reason-weak and floor-waiver-rejected must suppress meta-findings"
       );
+
+      // R21-SEC-M1 / M2: parseInlineIgnores linear scaling on 2.5k JSX comment expressions + bounded nested template style recursion
+      const jsx2500 = `${"{/* ok */}\n<div />\n".repeat(2500)}/* dsaf-ignore dsaf/off-grid-spacing -- spacing token pending */\n`;
+      const tParseIg0 = performance.now();
+      const parsed2500 = parseInlineIgnores(jsx2500, { filePath: "ManyJsx.tsx" });
+      assert.equal(parsed2500.length, 1);
+      assert.ok(performance.now() - tParseIg0 < 400, "R21-SEC-M2: 2.5k JSX comment containers must parse in <400ms");
+
+      const deepStyleJsx = `<div style={${"`${".repeat(80)}1${"}`".repeat(80)}} />{/* dsaf-ignore dsaf/off-grid-spacing -- bounded */}\n`;
+      assert.equal(parseInlineIgnores(deepStyleJsx, { filePath: "DeepStyle.tsx" }).length, 1, "R21-SEC-M1: deep nested template style expr does not overflow");
+
+      // R21-ENG-L1: applyIgnores preserves demotedBy on waived findings so formatSarif keeps demoted Floor waivers as warning/reflex
+      assert.equal(r20WaiveWcag.waived[0].demotedBy, "profile:wcag22-aa", "R21-ENG-L1: waived finding preserves demotedBy");
+      const r21SarifWaived = formatSarif(r20WaiveWcag.waived, { version: "2026.12.4" });
+      assert.equal(r21SarifWaived.runs[0].results[0].level, "warning", "R21-ENG-L1: SARIF keeps demoted waived rule as warning");
+      assert.equal(r21SarifWaived.runs[0].results[0].properties?.tier, "reflex");
+
+      // R21-ENG-M1: applyCentralWaivers enforces config.rules and ruleSet on dsaf/floor-waiver-rejected and dsaf/waiver-expired
+      const r21CentralDir = join(scratch, "r21-central-policy");
+      mkdirSync(join(r21CentralDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21CentralDir, "app.css"), ".a { transition: all 0.2s; color: #ff00aa; }\n");
+      const centralWaiversObj = {
+        dir: r21CentralDir,
+        entries: [
+          { rule: "dsaf/no-transition-all", files: ["app.css"], owner: "ui", reason: "Legacy motion waiver without allowFloorWaivers" },
+          { rule: "dsaf/hardcoded-color", files: ["app.css"], owner: "ui", expires: "2020-01-01", reason: "Expired color waiver" },
+        ],
+      };
+      const baseCentralF = [{ file: "app.css", line: 1, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }];
+      const r21CentralOff = applyCentralWaivers(baseCentralF, centralWaiversObj, {
+        reportRoot: r21CentralDir,
+        absPath: (f) => join(r21CentralDir, f.file),
+        config: { rules: { "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } },
+      });
+      assert.equal(r21CentralOff.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"), false, "R21-ENG-M1: off suppresses central waiver meta-findings");
+      const r21CentralWarn = applyCentralWaivers(baseCentralF, centralWaiversObj, {
+        reportRoot: r21CentralDir,
+        absPath: (f) => join(r21CentralDir, f.file),
+        ruleSet: "2020.1",
+        config: { rules: { "dsaf/floor-waiver-rejected": "warn" } },
+      });
+      const r21Rej = r21CentralWarn.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected");
+      const r21Exp = r21CentralWarn.active.find((f) => f.ruleId === "dsaf/waiver-expired");
+      assert.equal(r21Rej?.tier, "reflex", "R21-ENG-M1: warn demotes central floor-waiver-rejected to reflex");
+      assert.equal(r21Exp?.tier, "finish", "R21-ENG-M1: ruleSet 2020.1 demotes central waiver-expired to finish");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

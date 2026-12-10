@@ -1034,6 +1034,9 @@ export function runDoctor(targetDir = ".", options = {}) {
   if (cfg) tokActive = applyConfigRules(tokActive, cfg);
   const tokCentral = applyCentralWaivers(tokActive, waivers, {
     allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+    profile,
+    ruleSet,
+    config: cfg,
     reportRoot: root,
     absPath: (f) => resolve(root, String(f.file || "")),
   });
@@ -2934,6 +2937,34 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         );
         assert.equal(badCfgCli.status, 2, `R19-ENG-L1: CLI --config ${JSON.stringify(badCfg)} must exit 2`);
       }
+
+      // R21-ENG-M1: doctor tokCentral central waiver meta-findings obey config rules 'off'
+      const r21DocDir = join(scratch, "r21-doc-waiver-policy");
+      mkdirSync(join(r21DocDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21DocDir, "app.css"), ".hero { width: 100vw; }\n");
+      writeFileSync(
+        join(r21DocDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/no-100vw", files: ["app.css"], owner: "eng", reason: "Attempt floor waiver" },
+          ],
+        })
+      );
+      const r21DocBase = runDoctor(r21DocDir, { offline: true });
+      const r21HygBase = r21DocBase.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r21HygBase, "R21-ENG-M1: doctor checks must include waiver_and_floor_hygiene");
+      assert.equal(r21HygBase.status, "ACTION", "R21-ENG-M1: baseline rejected central floor waiver must trigger ACTION");
+      assert.match(r21HygBase.detail, /1 rejected Floor waiver\(s\)/, "R21-ENG-M1: baseline must count 1 rejected Floor waiver");
+      writeFileSync(join(r21DocDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/floor-waiver-rejected": "off" } }));
+      const r21DocOff = runDoctor(r21DocDir, { offline: true });
+      const r21HygOff = r21DocOff.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r21HygOff, "R21-ENG-M1: doctor checks must include waiver_and_floor_hygiene");
+      assert.match(r21HygOff.detail, /0 rejected Floor waiver\(s\)/, "R21-ENG-M1: config rules 'off' must suppress central dsaf/floor-waiver-rejected");
+      assert.equal(
+        (r21HygOff.samples || []).some((s) => s.includes("dsaf/floor-waiver-rejected")),
+        false,
+        "R21-ENG-M1: samples must not list dsaf/floor-waiver-rejected when disabled"
+      );
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

@@ -283,7 +283,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 
 | Command | Purpose |
 |---|---|
-| `dsaf runtime <target-or-url>` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
+| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
 | `dsaf inspect (<target-or-url> \| --cdp <endpoint> [--target <match>])` | Inspect a live element or primary landmark (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) via a positional target/URL or mutually exclusive `--cdp` endpoint (`--selector`, non-destructive `--patch`). |
 | `dsaf craft-slop <snapshot.json>` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 

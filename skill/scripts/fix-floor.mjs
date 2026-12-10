@@ -144,9 +144,15 @@ function findRulesContexts(startDir, boundaryDir = null) {
       seen.add(cur);
       let parsed;
       try {
+        const candSt = statSync(candidate);
+        if (!candSt.isFile() || candSt.size > 2_000_000) {
+          throw new Error(`Refusing oversized or non-regular .dsaf/rules.json (> 2 MB): ${candidate}`);
+        }
         parsed = JSON.parse(readFileSync(candidate, "utf8"));
       } catch (err) {
-        throw new Error(`Invalid JSON in ${candidate}: ${escCtl(err?.message || err)}`);
+        throw new Error(
+          err?.message?.includes("2 MB") ? err.message : `Invalid JSON in ${candidate}: ${escCtl(err?.message || err)}`
+        );
       }
       if (parsed && Object.prototype.hasOwnProperty.call(parsed, "protectedFiles")) {
         if (!Array.isArray(parsed.protectedFiles) || parsed.protectedFiles.some((x) => typeof x !== "string")) {
@@ -1830,7 +1836,10 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
   return [attrStart, wsRightEnd];
 }
 
-function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = []) {
+function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000) {
+  const fileCap = typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
+  const fileSt = statSync(absFile);
+  if (!fileSt.isFile() || fileSt.size > fileCap) return null;
   const raw = readFileSync(absFile, "utf8");
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss";
@@ -3498,7 +3507,7 @@ export function planFloorFixes(target = ".", options = {}) {
       protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
       continue;
     }
-    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks);
+    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes);
     if (!plan) continue;
     if (plan.skipped.length > 0) {
       const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
@@ -3557,8 +3566,13 @@ export function planFloorFixes(target = ".", options = {}) {
         protectedSkipped.push({ file: dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
         break;
       }
-      if (typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 && dmLst.size > reqMaxFileBytes) {
-        manualSkipped.push({ file: dmRel, ruleId: "size", line: 0, reason: `exceeded maxFileBytes=${reqMaxFileBytes}` });
+      if (dmLst.size > (typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000)) {
+        manualSkipped.push({
+          file: dmRel,
+          ruleId: "size",
+          line: 0,
+          reason: `exceeded maxFileBytes=${typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000}`,
+        });
         continue;
       }
       const origDm = readFileSync(dmAbs, "utf8");
@@ -3579,6 +3593,10 @@ export function planFloorFixes(target = ".", options = {}) {
       if (options.waivers) {
         orderFindings = applyCentralWaivers(orderFindings, options.waivers, {
           allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+          profile: dmProfile,
+          ruleSet: dmRuleSet,
+          config: options.config,
+          reportRoot: dmCfgDir,
           absPath: () => dmAbs,
         }).active;
       }
@@ -7075,6 +7093,13 @@ function runSelfTest() {
       assert.ok(r15DmEntry, "R15-ENG-L1: DESIGN.md must still be planned when central floor waiver is rejected");
       assert.equal(r15DmEntry.patchCount, 1, "R15-ENG-L1: rejected central floor waiver must not inflate DESIGN.md patchCount");
       assert.equal(r15WaiverPlan.protectedSkipped.some((s) => String(s.file).includes("waivers.json")), false, "R15-ENG-L1: central waiver file must not appear in protectedSkipped");
+
+      // R21-SEC-L1: >2 MB .dsaf/rules.json throws cleanly without unbounded read
+      const r21RulesDir = join(scratch, "r21-huge-rules");
+      mkdirSync(join(r21RulesDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21RulesDir, "a.css"), ".a { width: 100vw; }\n");
+      writeFileSync(join(r21RulesDir, ".dsaf/rules.json"), `{"protectedFiles":[${'"x",'.repeat(600_000)}"z"]}`);
+      assert.throws(() => planFloorFixes(r21RulesDir), /2 MB/i, "R21-SEC-L1: >2 MB .dsaf/rules.json must throw 2 MB limit error");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

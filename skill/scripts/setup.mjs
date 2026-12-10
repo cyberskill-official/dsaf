@@ -28,6 +28,8 @@ const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agent
 function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
   let rawCfg;
   try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > 2_000_000) return false;
     rawCfg = readFileSync(filePath, "utf8").trim();
   } catch {
     return false;
@@ -103,8 +105,12 @@ function validateHookConfigFiles(absTarget, agents = []) {
       throw new Error(`Refusing symlinked hook config '${rel}': ${cfgPath}`);
     }
     assertPathWithinRoot(absTarget, cfgPath, rel, { allowEqual: false });
-    if (!statSync(cfgPath).isFile()) {
+    const cfgSt = statSync(cfgPath);
+    if (!cfgSt.isFile()) {
       throw new Error(`Existing hook config '${rel}' is not a regular file: ${cfgPath}`);
+    }
+    if (cfgSt.size > 2_000_000) {
+      throw new Error(`Existing hook config '${rel}' exceeds 2 MB safety limit: ${cfgPath}`);
     }
     const raw = readFileSync(cfgPath, "utf8");
     if (!raw.trim()) continue;
@@ -880,6 +886,18 @@ function runSelfTest() {
         () => runSetup({ targetDir: ctlRepo, home: join(scratch, "ctl-home"), agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true }),
         (err) => /Invalid JSON in existing /.test(err.message) && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message)
       );
+
+      const bigHookRepo = join(scratch, "big-hook-repo");
+      mkdirSync(join(bigHookRepo, ".git"), { recursive: true });
+      mkdirSync(join(bigHookRepo, ".claude"), { recursive: true });
+      writeFileSync(join(bigHookRepo, ".claude", "settings.json"), `{"pad":"${"a".repeat(2_100_000)}"}`, "utf8");
+      const bigHookRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), bigHookRepo, "--with-hook", "--agent", "claude", "--scope", "project", "--no-skill", "--no-mcp", "--dry-run"],
+        { env: { ...process.env, HOME: join(scratch, "ctl-home"), USERPROFILE: join(scratch, "ctl-home") }, encoding: "utf8" }
+      );
+      assert.equal(bigHookRun.status, 2, "R21-SEC-L1: >2 MB hook config must fail closed with exit 2");
+      assert.match(bigHookRun.stderr, /2 MB/);
     }
 
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");

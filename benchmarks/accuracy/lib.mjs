@@ -67,7 +67,17 @@ export function staticCheck(docs) {
     }
     const out = names.map(() => ({ rules: new Set(), gating: new Set(), passed: true }));
     const index = new Map(names.map((n, i) => [n, i]));
-    for (const f of JSON.parse(r.stdout).findings) {
+    const report = JSON.parse(r.stdout);
+    if (
+      report.coverageStatus !== "complete" ||
+      (report.files?.failed?.length || 0) > 0 ||
+      (report.files?.skipped?.length || 0) > 0
+    ) {
+      throw new Error(
+        `dsaf hook check incomplete (coverageStatus=${report.coverageStatus}, failed=${report.files?.failed?.length || 0}, skipped=${report.files?.skipped?.length || 0})`
+      );
+    }
+    for (const f of report.findings || []) {
       const o = out[index.get(f.file)];
       if (!o) throw new Error(`finding for unknown file ${f.file}`);
       o.rules.add(f.ruleId);

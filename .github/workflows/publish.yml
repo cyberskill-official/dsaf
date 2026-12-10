@@ -144,9 +144,7 @@ jobs:
             }
 
             // The tag is created by this workflow after the publish, from the package.json version.
-            const ref = pkgTag;
-            const pRef = pPkg;
-            const shouldUpdate = pRef.pre.length === 0 && npmTag === "latest";
+            const shouldUpdate = pPkg.pre.length === 0 && npmTag === "latest";
 
             const npmTagRe = /^[A-Za-z0-9._-]+$/;
             if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major))) {

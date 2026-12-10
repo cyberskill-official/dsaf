@@ -1348,6 +1348,7 @@ function main() {
     process.exit(1);
   }
   runNode(syncPluginPath, ["--check"]);
+  runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");
   for (const [label, p] of [["skill/resources/preview-shell.html", skillPreviewPath], ["docs/public/demo/preview-shell.html", docsPreviewPath]]) {

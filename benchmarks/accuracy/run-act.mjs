@@ -120,16 +120,39 @@ if (!check) {
   console.log("Wrote benchmarks/accuracy/scorecard.json and SCORECARD.md");
 } else {
   const old = readScorecard().act;
-  if (!old) {
-    console.error("--check: scorecard.json has no committed ACT section. Run without --check first.");
+  if (
+    !old ||
+    !Array.isArray(old.rules) ||
+    !Number.isFinite(old.totals?.consistent) ||
+    !Number.isFinite(old.totals?.partial) ||
+    !Number.isFinite(old.totals?.inconsistent) ||
+    !Number.isFinite(old.totals?.inconsistentGating) ||
+    !Number.isFinite(old.totals?.none) ||
+    !Number.isFinite(old.totals?.failedDetected) ||
+    !Number.isFinite(old.gate?.cleanPagesPassing) ||
+    !Number.isFinite(old.gate?.cleanPages) ||
+    !Number.isFinite(old.gate?.cleanPassShare)
+  ) {
+    console.error("--check: scorecard.json has missing or invalid 'act' section fields. Run without --check first.");
     process.exit(1);
   }
   console.log(`committed: ${line(old)}`);
   console.log(`now:       ${line(act)}`);
   const worse = [];
-  if (act.totals.inconsistentGating > (old.totals.inconsistentGating ?? 0)) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating ?? 0} -> ${act.totals.inconsistentGating}`);
+  if (act.totals.inconsistentGating > old.totals.inconsistentGating) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating} -> ${act.totals.inconsistentGating}`);
   if (act.totals.inconsistent > old.totals.inconsistent) worse.push(`inconsistent rules ${old.totals.inconsistent} -> ${act.totals.inconsistent}`);
-  if (act.totals.failedDetected < (old.totals.failedDetected ?? 0)) worse.push(`detected failed cases ${old.totals.failedDetected ?? 0} -> ${act.totals.failedDetected}`);
+  if (act.totals.failedDetected < old.totals.failedDetected) worse.push(`detected failed cases ${old.totals.failedDetected} -> ${act.totals.failedDetected}`);
+  if (
+    Number.isFinite(old.totals.failedTotal) &&
+    old.totals.failedTotal > 0 &&
+    Number.isFinite(act.totals.failedTotal) &&
+    act.totals.failedTotal > 0 &&
+    act.totals.failedDetected / act.totals.failedTotal < old.totals.failedDetected / old.totals.failedTotal
+  ) {
+    worse.push(
+      `failed detection rate ${old.totals.failedDetected}/${old.totals.failedTotal} -> ${act.totals.failedDetected}/${act.totals.failedTotal}`
+    );
+  }
   if (act.gate.cleanPassShare < old.gate.cleanPassShare) worse.push(`clean-page pass share ${old.gate.cleanPassShare} -> ${act.gate.cleanPassShare}`);
   if (worse.length) {
     console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);

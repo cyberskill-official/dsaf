@@ -1610,6 +1610,9 @@ export function runAuditPipeline(optsArg = {}) {
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
     const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, {
       allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+      profile: gateProfile,
+      ruleSet: earlyRuleSet || null,
+      config: cfg,
       reportRoot: target,
       absPath: (f) => resolve(target, String(f.file || "")),
     });
@@ -4145,6 +4148,39 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r20PipeAdpSum = runAuditPipeline({ target: r20PipeAdpDir, failOnUnusedIgnores: true });
       assert.equal(r20PipeAdpSum.ciGate.unusedIgnores, 1, "R20-ENG-M2: stale adoption ignore must count toward ciGate.unusedIgnores");
       assert.equal(r20PipeAdpSum.passed, false, "R20-ENG-M2: stale adoption ignore must fail failOnUnusedIgnores");
+
+      // R21-ENG-M1: central waiver meta-findings in pipeline obey config rules 'off'
+      const r21PipeDir = join(scratch, "r21-pipe-waiver-policy");
+      mkdirSync(join(r21PipeDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21PipeDir, "styles.css"), ".hero { width: 100vw; color: var(--brand) !important; }\n");
+      writeFileSync(
+        join(r21PipeDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/no-100vw", files: ["styles.css"], owner: "eng", reason: "Attempt floor waiver" },
+            { rule: "dsaf/important-override", files: ["styles.css"], owner: "eng", reason: "Expired reflex waiver", expires: "2020-01-01" },
+          ],
+        })
+      );
+      const r21LoadedWaivers = loadWaivers(r21PipeDir);
+      const r21PipeBase = runAuditPipeline({ target: r21PipeDir, waivers: r21LoadedWaivers });
+      assert.equal(
+        r21PipeBase.ciFindings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "R21-ENG-M1: pipeline baseline must emit dsaf/floor-waiver-rejected"
+      );
+      assert.equal(
+        r21PipeBase.ciFindings.some((f) => f.ruleId === "dsaf/waiver-expired"),
+        true,
+        "R21-ENG-M1: pipeline baseline must emit dsaf/waiver-expired"
+      );
+      writeFileSync(join(r21PipeDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } }));
+      const r21PipeOff = runAuditPipeline({ target: r21PipeDir, waivers: r21LoadedWaivers, config: loadEffectiveConfig(r21PipeDir) });
+      assert.equal(
+        r21PipeOff.ciFindings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"),
+        false,
+        "R21-ENG-M1: pipeline config rules 'off' must suppress central waiver meta-findings"
+      );
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");

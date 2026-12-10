@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1221,6 +1221,15 @@ function runSelfTest() {
       { encoding: "utf8" }
     );
     assert.equal(badJsonCli.status, 2, "malformed --input JSON must exit 2");
+    const hugeJsonIn = join(w8Scratch, "huge-summary.json");
+    writeFileSync(hugeJsonIn, "{}");
+    truncateSync(hugeJsonIn, 50_000_001);
+    const hugeJsonCli = spawnSync(
+      process.execPath,
+      [fileURLToPath(import.meta.url), "--input", hugeJsonIn, "--out", join(w8Scratch, "huge.html")],
+      { encoding: "utf8" }
+    );
+    assert.equal(hugeJsonCli.status, 2, "R21-SEC-L1: >50 MB --input JSON must exit 2 without reading");
   } finally {
     rmSync(w8Scratch, { recursive: true, force: true });
   }
@@ -1282,8 +1291,13 @@ if (isDirectCliEntry(import.meta.url)) {
       console.error(`Error: Input file is a broken symlink: ${inPath}`);
       process.exit(2);
     }
-    if (!statSync(inPath).isFile()) {
+    const inSt = statSync(inPath);
+    if (!inSt.isFile()) {
       console.error(`Error: Input path is not a regular file: ${inPath}`);
+      process.exit(2);
+    }
+    if (inSt.size > 50_000_000) {
+      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${inPath}`);
       process.exit(2);
     }
     const outRoot = findGitRoot(dirname(inPath)) || dirname(inPath);
