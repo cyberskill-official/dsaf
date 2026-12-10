@@ -30,6 +30,10 @@ The documentation website is a standalone VitePress application under `docs/` wi
 4. **Release notes:** Add an entry in `RELEASE_NOTES.md`; changes affecting what blocks a gate belong under "Behaviour change".
 5. **Checks passing:** `npm test`, `node benchmarks/accuracy/run-act.mjs --check`, and `node benchmarks/accuracy/run-forensic.mjs --check` must pass cleanly.
 
+## Contributor License Agreement
+
+Contributions to DSAF are governed by the [CyberSkill Individual Contributor License Agreement](https://github.com/cyberskill-official/.github/blob/main/docs/CLA.md). CyberSkill organization members (`OWNER` / `MEMBER`) and allowlisted automation bots pass the read-only `cla` check automatically; external contributors confirm agreement by checking the CLA box in the pull request description.
+
 ## Releases
 
-Versioning and OpenID Connect (OIDC) publishing follow [Releasing & Compatibility](docs/releasing.md). Pre-release packages publish to the `next` npm dist-tag; `.github/workflows/publish.yml` re-runs Continuous Integration before publishing and creating release tags.
+Versioning and OpenID Connect (OIDC) publishing follow [Releasing & Compatibility](docs/releasing.md). GA releases publish to the `latest` npm dist-tag when manually triggering **Release (npm, Tag, Pages & Plugins)** (`.github/workflows/publish.yml`), which runs full CI, creates the release tag/assets, invokes `.github/workflows/pages.yml` via `workflow_call`, and dispatches sync to `cyberskill-official/plugins`.

@@ -1,0 +1,14 @@
+name: cla
+
+# CyberSkill org-wide read-only CLA check (reusable workflow; no pull_request_target).
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  cla:
+    uses: cyberskill-official/.github/.github/workflows/cla-check.yml@main
