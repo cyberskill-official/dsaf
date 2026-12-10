@@ -306,7 +306,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf update` / `dsaf upgrade [target]` | Check (`--check --fail-if-outdated`) or synchronize skills, personas, guardrails, pinned workflows, and client configurations. |
 | `dsaf guardrails [target]` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
 | `dsaf hook check` / `hook stdin` / `hook install` | Run static checks on files or live agent edits (`--tier`, `--changed`, `--cache`, `--sarif`) and install editor hooks. |
-| `dsaf rules --for <paths> \| --diff <ref>` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
+| `dsaf rules [--for <paths>] [--diff <ref>]` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
 | `dsaf mcp` / `dsaf mcp install` | Run the 16-tool stdio Model Context Protocol server or write client server configurations. |
 | `dsaf install-skill` / `manifest` / `verify` / `version` / `help` | Install skill packages, emit the CLI/MCP manifest (`--json`), run repository integrity gates (source clone only), or print version/help info. |
 

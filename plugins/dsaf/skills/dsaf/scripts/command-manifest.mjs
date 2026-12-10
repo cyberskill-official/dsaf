@@ -607,7 +607,7 @@ function runSelfTest() {
 
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(scriptDir, "../..");
-  const hasRepoScriptsDir = existsSync(join(repoRoot, "scripts"));
+  const hasRepoScriptsDir = existsSync(join(repoRoot, "bin/dsaf.mjs")) && existsSync(join(repoRoot, "scripts"));
   for (const [name, info] of Object.entries(CLI_COMMANDS)) {
     if (name === "verify" && !hasRepoScriptsDir) continue;
     const absScript = info.script.startsWith("skill/scripts/")

@@ -4092,7 +4092,8 @@ function findBalancedCssParenEnd(str, openIdx) {
 const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_`])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const CSS_DECL_HEX_COLOR_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 
-function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false) {
+function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false, nest = 0) {
+  if (nest > 64) return -1;
   if (allowJsx) {
     const hay = maxLimit < srcStr.length ? srcStr.slice(0, maxLimit) : srcStr;
     return findBalancedDelimEndSimple(hay, openIdx, openCh, closeCh, true);
@@ -4110,7 +4111,7 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < limit && srcStr[k + 1] === "{") {
-        const se = findBalIdx(srcStr, k + 1, "{", "}", limit);
+        const se = findBalIdx(srcStr, k + 1, "{", "}", limit, false, nest + 1);
         if (se === -1) return -1;
         k = se;
         lastSig = "}";
@@ -4541,7 +4542,8 @@ const stripCssVarNames = (v) => String(v || "").replace(/--[a-zA-Z0-9_-]+/g, "")
 function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}) {
   const expr = String(rawExpr || "");
   const out = [];
-  const findBalLocal = (s, openIdx, openCh, closeCh, limit) => {
+  const findBalLocal = (s, openIdx, openCh, closeCh, limit, nest = 0) => {
+    if (nest > 64) return -1;
     let d = 0;
     let q = null;
     let lastSig = openCh;
@@ -4551,7 +4553,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (q) {
         if (c === "\\" && k + 1 < limit) { k += quotedEscLen(s, k, limit) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < limit && s[k + 1] === "{") {
-          const se = findBalLocal(s, k + 1, "{", "}", limit);
+          const se = findBalLocal(s, k + 1, "{", "}", limit, nest + 1);
           if (se === -1) return -1;
           k = se;
           lastSig = "}";

@@ -46,7 +46,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 In Continuous Integration (`accuracy` job in `.github/workflows/ci.yml`), DSAF enforces a strict accuracy ratchet across all 1,195 HTML test cases (`393` failed, `472` passed, `330` inapplicable) of the `w3c/wcag-act-rules` suite:
 
 - **Mapped ACT rules (`22` rules):** `7` consistent, `9` partial, `5` inconsistent, `1` none (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
-- **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level rules like `<main>` landmark, `<title>`, and `<html lang>` intentionally flag incomplete fragments).
+- **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level Floor rules like `<title>` and `<html lang>` intentionally flag incomplete fragments).
 - **Forensic browser runtime ratchet (`77` total cases):** **53 of 54** defect cases detected with their exact expected rule (`0` missed; `1` detected via a sibling rule), and **23 of 23** clean controls passing at both `wcag22-aa` and `strict` profiles.
 
 ## 3. Reproducing the benchmarks

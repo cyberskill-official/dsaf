@@ -7136,7 +7136,8 @@ function computeJsStringLiteralSpans(src, isMarkupSfc = false, ext = "") {
 }
 
 function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "", preSvgRanges = [], depth = 0) {
-  const inPreSvg = (idx) => preSvgRanges.some((r) => idx >= r.start && idx < r.end);
+  const preSvgMerged = mergeSortedSpansLocal(preSvgRanges.map((r) => [r.start, r.end]));
+  const inPreSvg = (idx) => hasSpanAtLocal(preSvgMerged, idx);
   const BT = String.fromCharCode(96);
   const chars = raw.split("");
   const styleChunks = [];
@@ -7233,8 +7234,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   };
 
   const rawRegions = computeMarkupRegions(raw, isMarkupSfc, ext);
-  const inRawJsStr = (idx) => rawRegions.strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-  const inRawProse = (idx) => rawRegions.proseSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
+  const rawStrMerged = mergeSortedSpansLocal(rawRegions.strSpans);
+  const rawProseMerged = mergeSortedSpansLocal(rawRegions.proseSpans);
+  const inRawJsStr = (idx) => hasSpanAtLocal(rawStrMerged, idx);
+  const inRawProse = (idx) => hasSpanAtLocal(rawProseMerged, idx);
   const allowStyleTagBraceExprs = isSvelte || lowerExt === ".astro" || !isMarkupSfc;
   const extractDangerouslySetInnerHtml = (openTagStr) => {
     const srcTag = String(openTagStr || "");
@@ -7522,50 +7525,105 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   const inJsStr = (idx) => hasSpanAtLocal(styleStrMerged, idx);
   const inProse = (idx) => hasSpanAtLocal(styleProseMerged, idx);
   const sortedOpenTags = [...markupRegions.openTags].sort((a, b) => a.start - b.start || a.end - b.end);
-  const openTagAttrCache = new WeakMap();
-  const openTagExprCache = new WeakMap();
-  const isInsideOpenTagSub = (t, idx) => {
-    let aSpans = openTagAttrCache.get(t);
-    if (!aSpans) {
-      aSpans = mergeSortedSpansLocal(t.attrStrSpans);
-      openTagAttrCache.set(t, aSpans);
+  const openTagSegStarts = [];
+  const openTagSegTags = [];
+  if (sortedOpenTags.length > 0) {
+    const ivTag = [];
+    const events = [];
+    for (let ti = 0; ti < sortedOpenTags.length; ti++) {
+      const t = sortedOpenTags[ti];
+      const lim = t.end;
+      let cur = t.start + 1;
+      if (cur >= lim) continue;
+      const subs = mergeSortedSpansLocal([...(t.attrStrSpans || []), ...(t.exprSpans || [])]);
+      for (const [s, e] of subs) {
+        if (e <= cur) continue;
+        if (s >= lim) break;
+        if (s > cur) {
+          const ivId = ivTag.length;
+          ivTag.push(ti);
+          events.push({ pos: cur, add: true, id: ivId });
+          events.push({ pos: s, add: false, id: ivId });
+        }
+        if (e > cur) cur = e;
+      }
+      if (cur < lim) {
+        const ivId = ivTag.length;
+        ivTag.push(ti);
+        events.push({ pos: cur, add: true, id: ivId });
+        events.push({ pos: lim, add: false, id: ivId });
+      }
     }
-    if (hasSpanAtLocal(aSpans, idx)) return true;
-    let eSpans = openTagExprCache.get(t);
-    if (!eSpans) {
-      eSpans = mergeSortedSpansLocal(t.exprSpans);
-      openTagExprCache.set(t, eSpans);
-    }
-    return hasSpanAtLocal(eSpans, idx);
-  };
-  const openTagsPrefixMaxEnd = new Array(sortedOpenTags.length);
-  {
-    let mx = -1;
-    for (let oi = 0; oi < sortedOpenTags.length; oi++) {
-      if (sortedOpenTags[oi].end > mx) mx = sortedOpenTags[oi].end;
-      openTagsPrefixMaxEnd[oi] = mx;
+    events.sort((a, b) => a.pos - b.pos);
+    const closed = new Uint8Array(ivTag.length);
+    const heap = [];
+    const heapPush = (id) => {
+      let i = heap.length;
+      heap.push(id);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (ivTag[heap[p]] >= ivTag[heap[i]]) break;
+        const tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+      }
+    };
+    const heapPop = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        let i = 0;
+        const n = heap.length;
+        for (;;) {
+          let best = i;
+          const l = (i << 1) + 1;
+          const r = l + 1;
+          if (l < n && ivTag[heap[l]] > ivTag[heap[best]]) best = l;
+          if (r < n && ivTag[heap[r]] > ivTag[heap[best]]) best = r;
+          if (best === i) break;
+          const tmp = heap[i];
+          heap[i] = heap[best];
+          heap[best] = tmp;
+          i = best;
+        }
+      }
+      return top;
+    };
+    let ei = 0;
+    let prevTop = null;
+    while (ei < events.length) {
+      const pos = events[ei].pos;
+      while (ei < events.length && events[ei].pos === pos) {
+        const ev = events[ei++];
+        if (ev.add) heapPush(ev.id);
+        else closed[ev.id] = 1;
+      }
+      while (heap.length > 0 && closed[heap[0]]) heapPop();
+      const top = heap.length > 0 ? sortedOpenTags[ivTag[heap[0]]] : null;
+      if (top !== prevTop) {
+        openTagSegStarts.push(pos);
+        openTagSegTags.push(top);
+        prevTop = top;
+      }
     }
   }
   const findContainingOpenTag = (idx) => {
-    if (sortedOpenTags.length === 0) return null;
+    if (openTagSegStarts.length === 0) return null;
     let lo = 0;
-    let hi = sortedOpenTags.length - 1;
-    let upper = -1;
+    let hi = openTagSegStarts.length - 1;
+    let hit = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
-      if (sortedOpenTags[mid].start < idx) {
-        upper = mid;
+      if (openTagSegStarts[mid] <= idx) {
+        hit = mid;
         lo = mid + 1;
       } else {
         hi = mid - 1;
       }
     }
-    for (let ti = upper; ti >= 0; ti--) {
-      if (openTagsPrefixMaxEnd[ti] <= idx) break;
-      const t = sortedOpenTags[ti];
-      if (idx > t.start && idx < t.end && !isInsideOpenTagSub(t, idx)) return t;
-    }
-    return null;
+    return hit >= 0 ? openTagSegTags[hit] : null;
   };
   const inRealOpenTagAttrPos = (idx) => Boolean(findContainingOpenTag(idx));
   const extraTwSlices = [];
@@ -10070,12 +10128,25 @@ const WAIVABLE_REFLEX_RULES = new Set([
   "dsaf/tailwind-arbitrary",
 ]);
 ${WEAK_WAIVER_REASON_SRC}
+let cachedWaiverNlSrc = null;
+let cachedWaiverNlOffs = [];
 const lineAtOff = (str, off) => {
-  let ln = 1;
-  for (let k = 0; k < off && k < str.length; k++) {
-    if (str[k] === "\\n") ln++;
+  if (str !== cachedWaiverNlSrc) {
+    cachedWaiverNlSrc = str;
+    cachedWaiverNlOffs = [];
+    for (let k = 0; k < str.length; k++) {
+      if (str[k] === "\\n") cachedWaiverNlOffs.push(k);
+    }
   }
-  return ln;
+  const limit = off < str.length ? off : str.length;
+  let lo = 0;
+  let hi = cachedWaiverNlOffs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cachedWaiverNlOffs[mid] < limit) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo + 1;
 };
 function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, isAstroSfc = false, { strictTargetHasCode = false } = {}) {
   const waivedByRule = new Map();
@@ -10110,7 +10181,17 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       const closeLineIdx = lineAtOff(rawSrc, cPos) - 1;
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
-      const enclosed = sortedTokens.filter((t) => t.start > oPos && t.end <= cPos);
+      const enclosed = [];
+      let tLo = 0;
+      let tHi = sortedTokens.length;
+      while (tLo < tHi) {
+        const mid = (tLo + tHi) >>> 1;
+        if (sortedTokens[mid].start <= oPos) tLo = mid + 1;
+        else tHi = mid;
+      }
+      for (let ti = tLo; ti < sortedTokens.length && sortedTokens[ti].start < cPos; ti++) {
+        if (sortedTokens[ti].end <= cPos) enclosed.push(sortedTokens[ti]);
+      }
       if (enclosed.length === 0) continue;
       const container = { openPos: oPos, closePos: cPos, openLineIdx, closeLineIdx, enclosed, isSingle: openLineIdx === closeLineIdx, validJsx: false, targetIdx: -1 };
       if (openLineIdx === closeLineIdx) {
@@ -10218,39 +10299,64 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
     const liveLine = (idx) =>
       idx >= 0 && idx < lineRanges.length ? jsxCleanChars.slice(lineRanges[idx].start, lineRanges[idx].end).join("") : "";
     const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && liveLine(idx).trim() === "";
-    const beforeOkContainers = [];
+    const mergedBeforeOk = [];
+    const pushBeforeOk = (c) => {
+      const s = c.openPos;
+      const e = c.closePos;
+      if (mergedBeforeOk.length === 0) {
+        mergedBeforeOk.push([s, e]);
+        return;
+      }
+      const last = mergedBeforeOk[mergedBeforeOk.length - 1];
+      if (s <= last[1]) {
+        if (e > last[1]) last[1] = e;
+      } else {
+        mergedBeforeOk.push([s, e]);
+      }
+    };
+    const findBeforeOk = (pos) => {
+      let lo = 0;
+      let hi = mergedBeforeOk.length - 1;
+      let hit = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (mergedBeforeOk[mid][0] <= pos) {
+          hit = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return hit >= 0 && pos <= mergedBeforeOk[hit][1] ? mergedBeforeOk[hit] : null;
+    };
     allContainers.sort((a, b) => a.openPos - b.openPos);
     for (const c of allContainers) {
       if (jsxChildBraceStarts.has(c.openPos)) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
         continue;
       }
       let bPos = c.openPos - 1;
       while (bPos >= 0) {
         while (bPos >= 0 && /\\s/.test(jsxCleanChars[bPos])) bPos--;
         if (bPos < 0) break;
-        let skipped = false;
-        for (let ci = beforeOkContainers.length - 1; ci >= 0; ci--) {
-          const pc = beforeOkContainers[ci];
-          if (bPos >= pc.openPos && bPos <= pc.closePos) {
-            bPos = pc.openPos - 1;
-            skipped = true;
-            break;
-          }
+        const pc = findBeforeOk(bPos);
+        if (pc) {
+          bPos = pc[0] - 1;
+          continue;
         }
-        if (!skipped) break;
+        break;
       }
       if (bPos < 0) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
         continue;
       }
       const prevLineBegin = rawSrc.lastIndexOf("\\n", bPos) + 1;
       const beforeTokTrim = jsxCleanChars.slice(prevLineBegin, bPos + 1).join("").trim();
       if (!beforeTokTrim || beforeTokTrim === "---" || /(?:&&|\\|\\||[>({[?:,;]|=>|\\breturn)$/.test(beforeTokTrim)) {
         c.beforeOk = true;
-        beforeOkContainers.push(c);
+        pushBeforeOk(c);
       }
     }
     allContainers.sort((a, b) => b.openPos - a.openPos);
@@ -17306,6 +17412,24 @@ export const Logo = () => (
       const r21GenOut = spawnSync(process.execPath, [checkerPath, r21GenDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR21Gen < 500, `R21-SEC-M1/M4: generated checker must finish in <500ms, got ${Math.round(performance.now() - tR21Gen)}ms`);
       assert.equal(r21GenOut.status, 0, `R21-SEC-M1/M4: expected clean pass, got ${r21GenOut.status}: ${r21GenOut.stdout}`);
+
+      // R22-SEC-M2: wrapper open-tag + dense SVG/ignore containers stay linear
+      const r22GenDir = join(scratch, "r22-gen-perf");
+      mkdirSync(r22GenDir, { recursive: true });
+      writeFileSync(
+        join(r22GenDir, "WrappedTags8k.tsx"),
+        "<Wrapper prop={{ items: [\n" +
+          Array.from({ length: 8000 }, (_, i) => `{/* note ${i} */}<span style={{ color: "inherit" }} />`).join(",\n") +
+          "\n] }} />\n"
+      );
+      writeFileSync(
+        join(r22GenDir, "DenseSvgIgnore.tsx"),
+        `${"<svg><path /></svg>\n".repeat(2500)}${Array.from({ length: 2000 }, (_, i) => `/* dsaf-ignore dsaf/important-override -- override ${i} */\n.c${i} { color: inherit !important; }`).join("\n")}\n`
+      );
+      const tR22Gen = performance.now();
+      const r22GenOut = spawnSync(process.execPath, [checkerPath, r22GenDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR22Gen < 800, `R22-SEC-M2: generated checker must finish in <800ms, got ${Math.round(performance.now() - tR22Gen)}ms`);
+      assert.equal(r22GenOut.status, 0, `R22-SEC-M2: expected clean pass, got ${r22GenOut.status}: ${r22GenOut.stdout}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

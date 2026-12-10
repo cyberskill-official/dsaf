@@ -14115,14 +14115,14 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       return {
         tier: "reflex",
         severity: "warning",
-        demotedBy: finding.tier !== "reflex" ? `profile:config ${effectiveConfig?.hash || "inline"}` : profiled.demotedBy,
+        demotedBy: profiled.tier !== "reflex" ? `profile:config ${effectiveConfig?.hash || "inline"}` : profiled.demotedBy,
       };
     }
     if (lvl === "error") {
       return {
         tier: "floor",
         severity: "error",
-        ...(finding.tier !== "floor" ? { raisedBy: `config ${effectiveConfig?.hash || "inline"}` } : {}),
+        ...(profiled.tier !== "floor" ? { raisedBy: `config ${effectiveConfig?.hash || "inline"}` } : {}),
       };
     }
     return {
@@ -23152,6 +23152,22 @@ function runSelfTest() {
       const r21Exp = r21CentralWarn.active.find((f) => f.ruleId === "dsaf/waiver-expired");
       assert.equal(r21Rej?.tier, "reflex", "R21-ENG-M1: warn demotes central floor-waiver-rejected to reflex");
       assert.equal(r21Exp?.tier, "finish", "R21-ENG-M1: ruleSet 2020.1 demotes central waiver-expired to finish");
+
+      // R22-ENG-L2: resolveEffectivePolicy checks profiled.tier !== "reflex" under warn rule override
+      const r22WaivedRuleSet = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "hex" }],
+        "/* dsaf-ignore dsaf/hardcoded-color -- brand palette override */\n.btn { color: #ff00aa; }\n",
+        "a.css",
+        { ruleSet: "2020.1", config: { rules: { "dsaf/hardcoded-color": "warn" } } }
+      );
+      assert.match(r22WaivedRuleSet.waived[0]?.demotedBy || "", /^profile:config /, "R22-ENG-L2: warn raise over ruleSet demote must stamp profile:config");
+      const r22WaivedWcag = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error", message: "all" }],
+        "/* dsaf-ignore dsaf/no-transition-all -- legacy animation fallback */\n.anim { transition: all 0.2s; }\n",
+        "a.css",
+        { profile: "wcag22-aa", config: { rules: { "dsaf/no-transition-all": "warn" } } }
+      );
+      assert.equal(r22WaivedWcag.waived[0]?.demotedBy, "profile:wcag22-aa", "R22-ENG-L2: warn override on wcag22-aa-demoted rule must preserve profile:wcag22-aa");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

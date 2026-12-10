@@ -4243,7 +4243,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
   };
 }
 
-function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true) {
+function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true, nest = 0) {
+  if (nest > 64) return -1;
   let depth = 1;
   let q = null;
   let lastSig = openCh;
@@ -4256,7 +4257,7 @@ function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true
         continue;
       }
       if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
-        const se = findJsBalancedDelim(srcStr, k + 1, "{", "}", true);
+        const se = findJsBalancedDelim(srcStr, k + 1, "{", "}", true, nest + 1);
         if (se === -1) return -1;
         k = se;
         lastSig = "}";
@@ -4521,46 +4522,100 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   return -1;
 }
 
-// C2: the innermost open tag strictly containing idx, the same pick as a linear scan (smallest span, first in array
-// order on ties). Index per openTags array: tags sorted by start plus a running max of end, so a query is a binary
-// search and a short walk back instead of a pass over every tag (50k-line HTML: 150k tags x 50k queries).
-// ponytail: the walk back is still O(tags) under one tag that spans the file; an interval tree if that ever shows up.
+// C2: the innermost open tag strictly containing idx (smallest span, first in array order on ties).
+// Sweep-line segment table builds non-overlapping spans once per openTags array in O(M log M), making each query O(log M) even under file-spanning wrappers.
 const OPEN_TAG_INDEX_CACHE = new WeakMap();
 function innermostOpenTagAt(openTags, idx) {
   if (!Array.isArray(openTags) || openTags.length === 0) return null;
   let ix = OPEN_TAG_INDEX_CACHE.get(openTags);
   if (!ix || ix.len !== openTags.length) {
-    const order = openTags.map((_, k) => k).sort((a, b) => openTags[a].start - openTags[b].start || a - b);
-    const maxEnd = new Array(order.length);
-    let run = -Infinity;
-    for (let p = 0; p < order.length; p++) {
-      if (openTags[order[p]].end > run) run = openTags[order[p]].end;
-      maxEnd[p] = run;
+    const events = [];
+    for (let k = 0; k < openTags.length; k++) {
+      const t = openTags[k];
+      if (t && t.start + 1 < t.end) {
+        events.push({ pos: t.start + 1, add: true, k });
+        events.push({ pos: t.end, add: false, k });
+      }
     }
-    ix = { len: openTags.length, order, maxEnd };
+    events.sort((a, b) => a.pos - b.pos);
+    const closed = new Uint8Array(openTags.length);
+    const heap = [];
+    const cmpTag = (a, b) => {
+      const sa = openTags[a].end - openTags[a].start;
+      const sb = openTags[b].end - openTags[b].start;
+      return sa !== sb ? sa - sb : a - b;
+    };
+    const heapPush = (k) => {
+      let i = heap.length;
+      heap.push(k);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (cmpTag(heap[p], heap[i]) <= 0) break;
+        const tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+      }
+    };
+    const heapPop = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        let i = 0;
+        const n = heap.length;
+        for (;;) {
+          let smallest = i;
+          const l = (i << 1) + 1;
+          const r = l + 1;
+          if (l < n && cmpTag(heap[l], heap[smallest]) < 0) smallest = l;
+          if (r < n && cmpTag(heap[r], heap[smallest]) < 0) smallest = r;
+          if (smallest === i) break;
+          const tmp = heap[i];
+          heap[i] = heap[smallest];
+          heap[smallest] = tmp;
+          i = smallest;
+        }
+      }
+      return top;
+    };
+    const segStarts = [];
+    const segTags = [];
+    let ei = 0;
+    let prevTop = null;
+    while (ei < events.length) {
+      const pos = events[ei].pos;
+      while (ei < events.length && events[ei].pos === pos) {
+        const ev = events[ei++];
+        if (ev.add) heapPush(ev.k);
+        else closed[ev.k] = 1;
+      }
+      while (heap.length > 0 && closed[heap[0]]) heapPop();
+      const top = heap.length > 0 ? openTags[heap[0]] : null;
+      if (top !== prevTop) {
+        segStarts.push(pos);
+        segTags.push(top);
+        prevTop = top;
+      }
+    }
+    ix = { len: openTags.length, segStarts, segTags };
     OPEN_TAG_INDEX_CACHE.set(openTags, ix);
   }
+  const { segStarts, segTags } = ix;
+  if (segStarts.length === 0) return null;
   let lo = 0;
-  let hi = ix.order.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (openTags[ix.order[mid]].start < idx) lo = mid + 1;
-    else hi = mid;
-  }
-  let best = null;
-  let bestK = -1;
-  for (let p = lo - 1; p >= 0 && ix.maxEnd[p] > idx; p--) {
-    const k = ix.order[p];
-    const t = openTags[k];
-    if (!(idx < t.end)) continue;
-    const size = t.end - t.start;
-    const bestSize = best ? best.end - best.start : Infinity;
-    if (size < bestSize || (size === bestSize && k < bestK)) {
-      best = t;
-      bestK = k;
+  let hi = segStarts.length - 1;
+  let hit = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (segStarts[mid] <= idx) {
+      hit = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return best;
+  return hit >= 0 ? segTags[hit] : null;
 }
 
 export function extractClassAttributes(src, options = {}) {
@@ -15910,7 +15965,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         const isOutlineProp = Boolean(outlineCssProp);
         const forCssBody = Boolean(opts.forCssBody);
         const rawNumeric = Boolean(opts.rawNumeric);
-        const findBalLocal = (str, openIdx, openCh, closeCh, limit) => {
+        const findBalLocal = (str, openIdx, openCh, closeCh, limit, nest = 0) => {
+          if (nest > 64) return -1;
           let d = 1;
           let q = null;
           let lastSig = openCh;
@@ -15920,7 +15976,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (q) {
               if (c === "\\" && k + 1 < limit) { k++; continue; }
               if (q === "`" && c === "$" && k + 1 < limit && str[k + 1] === "{") {
-                const se = findBalLocal(str, k + 1, "{", "}", limit);
+                const se = findBalLocal(str, k + 1, "{", "}", limit, nest + 1);
                 if (se === -1) return -1;
                 k = se;
                 lastSig = "}";
@@ -20404,19 +20460,23 @@ export function scanUiContent(raw, filePath, options = {}) {
       applied.unusedIgnores.push(u);
     }
   }
-  if (scanAllForUnused) {
+  const hasPolicyTransform = Boolean((options.profile && options.profile !== "strict") || options.ruleSet || options.config);
+  if (hasPolicyTransform) {
     if ((options.profile && options.profile !== "strict") || options.ruleSet) {
       applied.active = applyGateProfile(applied.active, options.profile || "strict", { ruleSet: options.ruleSet || null });
     }
     if (options.config) {
       applied.active = applyConfigRules(applied.active, options.config);
     }
+  }
+  const applyTierFilter = scanAllForUnused || (tier !== "all" && hasPolicyTransform);
+  if (applyTierFilter) {
     applied.active = applied.active.filter(
       (f) => isUnusedOrUnknownIgnore(f) || (tier === "reflex" ? f.tier === "reflex" : f.tier === "floor")
     );
     applied.waived = applied.waived.filter((x) => (tier === "reflex" ? x.tier === "reflex" : x.tier === "floor"));
   }
-  if (scanAllForUnused || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
+  if (applyTierFilter || hasPolicyTransform || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
     applied.counts = {
       ...applied.counts,
       floor: applied.active.filter((f) => f.tier === "floor").length,
@@ -20763,14 +20823,19 @@ export function runHookStdin(rawStdin, options = {}) {
   let cfg = options.config !== undefined ? options.config : null;
   let waivers = options.waivers !== undefined ? options.waivers : null;
   if (options.config === undefined) {
-    cfg = hasExplicitConfigPath
-      ? loadEffectiveConfig(cfgLookupDir, {
-          configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
-          fallbackDir: payloadCwd || null,
-        })
-      : (filePath || payloadCwd)
-      ? (loadConfig(cfgLookupDir) || (payloadCwd ? loadConfig(payloadCwd) : null))
-      : null;
+    if (hasExplicitConfigPath) {
+      cfg = loadEffectiveConfig(cfgLookupDir, {
+        configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
+        fallbackDir: payloadCwd || null,
+      });
+    } else if (filePath || payloadCwd) {
+      try {
+        cfg = loadConfig(cfgLookupDir) || (payloadCwd ? loadConfig(payloadCwd) : null);
+      } catch (err) {
+        if (isPreEdit) return emitHookAnalysisError(err, "dsaf.config.json");
+        throw err;
+      }
+    }
   }
   if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
     throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
@@ -20788,7 +20853,12 @@ export function runHookStdin(rawStdin, options = {}) {
   if (parseErr) {
     return isPreEdit ? emitHookAnalysisError(parseErr, "stdin") : {};
   }
-  if (!payload || !filePath) return {};
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return isPreEdit ? emitHookAnalysisError(new Error("Empty or non-object JSON hook payload"), "stdin") : {};
+  }
+  if (!filePath) {
+    return isPreEdit ? emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin") : {};
+  }
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
   if (options.waivers === undefined) {
     try {
@@ -20838,7 +20908,9 @@ export function runHookStdin(rawStdin, options = {}) {
       preLst = null;
     }
     if (preLst) {
-      if (preLst.isSymbolicLink() || !preLst.isFile()) return {};
+      if (preLst.isSymbolicLink() || !preLst.isFile()) {
+        return emitHookAnalysisError(new Error("Refusing pre-edit check on symlink or non-regular file"));
+      }
       if (payloadCwd) {
         const ciCwd = process.platform === "darwin" || process.platform === "win32";
         const lexCwdRel = relative(
@@ -20851,9 +20923,11 @@ export function runHookStdin(rawStdin, options = {}) {
             const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
             const realTarget = (realpathSync.native || realpathSync)(filePath);
             const realRel = relative(ciCwd ? realCwd.toLowerCase() : realCwd, ciCwd ? realTarget.toLowerCase() : realTarget);
-            if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+            if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
+              return emitHookAnalysisError(new Error("Refusing pre-edit check on target escaping workspace cwd"));
+            }
           } catch {
-            return {};
+            return emitHookAnalysisError(new Error("Could not resolve realpath of pre-edit target"));
           }
         }
       }
@@ -20898,7 +20972,9 @@ export function runHookStdin(rawStdin, options = {}) {
     } else if (diskText !== null) {
       proposedContent = diskText;
     }
-    if (typeof proposedContent !== "string") return {};
+    if (typeof proposedContent !== "string") {
+      return emitHookAnalysisError(new Error("Missing proposed edit content in pre-edit hook payload"));
+    }
     if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && Buffer.byteLength(proposedContent, "utf8") > maxFileBytes) {
       return emitHookAnalysisError(new Error(`Proposed content exceeds maxFileBytes (${maxFileBytes} bytes)`));
     }
@@ -30188,6 +30264,75 @@ function runSelfTest() {
           false,
           "R21-ENG-M1: checkTarget must apply config.rules 'off' to central floor-waiver-rejected"
         );
+
+        // R22-SEC-H1 / M1 / M2 / ENG-L1: pre-edit fail-closed, CLI deny, sweep-line tag perf, direct scanUiContent policy filtering
+        for (const [label, pl, extraOpts] of [
+          ["empty", "", { gate: "pre-edit" }],
+          ["null", "null", { gate: "pre-edit" }],
+          ["array", "[]", { gate: "pre-edit" }],
+          ["missing file_path", JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { content: ".a{outline:none}" } }), {}],
+          ["missing proposedContent", JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r21CentralDir, "new.css") } }), {}],
+        ]) {
+          const out = runHookStdin(pl, extraOpts);
+          assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny", `R22-SEC-H1: ${label} under pre-edit must deny`);
+        }
+        const r22SymCss = join(r21CentralDir, "sym-pre.css");
+        let r22SymOk = false;
+        try {
+          symlinkSync(join(r21CentralDir, "app.css"), r22SymCss);
+          r22SymOk = true;
+        } catch {}
+        if (r22SymOk) {
+          const outSym = runHookStdin(
+            JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r22SymCss, content: ".a{color:inherit}" }, cwd: r21CentralDir }),
+            {}
+          );
+          assert.equal(outSym?.hookSpecificOutput?.permissionDecision, "deny", "R22-SEC-H1: symlinked pre-edit target must deny");
+        }
+        const r22BadCfgDir = join(scratch, "r22-bad-cfg");
+        mkdirSync(r22BadCfgDir, { recursive: true });
+        writeFileSync(join(r22BadCfgDir, "dsaf.config.json"), "{broken");
+        const r22BadAuto = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r22BadCfgDir, "a.css"), content: ".a{color:inherit}" }, cwd: r22BadCfgDir }),
+          {}
+        );
+        assert.equal(r22BadAuto?.hookSpecificOutput?.permissionDecision, "deny", "R22-SEC-M1: corrupt auto-discovered dsaf.config.json under pre-edit must deny");
+        for (const cliArgs of [
+          ["stdin", "--gate", "pre-edit", "--ds-css", "./nonexistent-ds.css"],
+          ["stdin", "--gate", "pre-edit", "--config", "./nonexistent-cfg.json"],
+          ["stdin", "--ds-css", "./nonexistent-ds.css"],
+        ]) {
+          const isAuto = cliArgs.length === 3;
+          const cliRes = spawnSync(
+            process.execPath,
+            [fileURLToPath(import.meta.url), ...cliArgs],
+            {
+              input: isAuto
+                ? JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: "a.css", content: ".a{color:inherit}" } })
+                : JSON.stringify({ tool_input: { file_path: "a.css", content: ".a{color:inherit}" } }),
+              encoding: "utf8",
+            }
+          );
+          assert.equal(cliRes.status, 0, `R22-SEC-M1: CLI ${cliArgs.join(" ")} must exit 0 with deny JSON`);
+          assert.equal(JSON.parse(cliRes.stdout)?.hookSpecificOutput?.permissionDecision, "deny", `R22-SEC-M1: CLI ${cliArgs.join(" ")} must emit permissionDecision=deny`);
+        }
+
+        const r22WrapSrc =
+          "<Wrapper prop={{ items: [\n" +
+          Array.from({ length: 16_000 }, () => '<span className="p-2" />').join(",\n") +
+          "\n] }} />\n";
+        const tR22Tags = performance.now();
+        scanUiContent(r22WrapSrc, "R22Wrap.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR22Tags < 500, "R22-SEC-M2: 16k tags inside single open tag must finish in <500ms via sweep-line index");
+
+        const r22DirectAct = scanUiContent(".a { transition: all 0.2s; }\n", "r22-l1.css", { tier: "floor", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r22DirectAct.active.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', profile='wcag22-aa') must filter demoted active");
+        const r22DirectWaiv = scanUiContent(
+          "/* dsaf-ignore dsaf/no-transition-all -- legacy animation fallback */\n.a { transition: all 0.2s; }\n",
+          "r22-l1-w.css",
+          { tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: false, dsCss: false }
+        );
+        assert.equal(r22DirectWaiv.waived.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', reportUnusedIgnores=false) must filter demoted waived");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -30319,6 +30464,7 @@ function parseFlagArgs(argv) {
       // A5: with --fail-on the gate is decoupled from --tier, which then only filters what is listed.
       failOn: values["fail-on"] === undefined ? undefined : assertFailOn(values["fail-on"]),
       tierExplicit: argv.some((a) => a === "--tier" || a.startsWith("--tier=")),
+      gateExplicit: argv.some((a) => a === "--gate" || a.startsWith("--gate=")),
       sarifMaxResults: parseSarifMaxResults(values["sarif-max-results"]),
       jobs: resolveJobs(values.jobs),
       changed: values.changed,
@@ -30786,8 +30932,8 @@ function readBoundedStdin(maxBytes = 20_000_000) {
       bytesRead = readSync(0, buf, 0, buf.length, null);
       retries = 0;
     } catch (err) {
-      if (err?.code === "EAGAIN") {
-        if (++retries > 200) throw Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: "EAGAIN" });
+      if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
+        if (++retries > 200) throw Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: err.code });
         Atomics.wait(waitArr, 0, 0, 5);
         continue;
       }
@@ -30838,28 +30984,34 @@ function main() {
       console.error(`ERROR: Unexpected extra argument '${rest[0]}' for 'stdin'.`);
       process.exit(2);
     }
+    const emitPreEditCliDeny = (err, rawText = "") => {
+      const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(err))}`;
+      const isCursor =
+        flags.format === "cursor" ||
+        (!flags.format &&
+          /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|beforeFileEdit|postToolUse|afterFileEdit)"|"workspace_roots"\s*:/.test(
+            rawText
+          ));
+      return isCursor
+        ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
+        : {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: msg,
+              additionalContext: msg,
+            },
+          };
+    };
+    let raw = "";
+    let isPreEditCli = flags.gate === "pre-edit";
     try {
-      let raw = "";
-      try {
-        raw = readBoundedStdin();
-      } catch (readErr) {
-        if (flags.gate === "pre-edit") {
-          const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(readErr))}`;
-          const denyOut =
-            flags.format === "cursor"
-              ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
-              : {
-                  hookSpecificOutput: {
-                    hookEventName: "PreToolUse",
-                    permissionDecision: "deny",
-                    permissionDecisionReason: msg,
-                    additionalContext: msg,
-                  },
-                };
-          process.stdout.write(JSON.stringify(denyOut));
-          return exitAfterStdoutFlush(0);
-        }
-        throw readErr;
+      raw = readBoundedStdin();
+      if (
+        !flags.gateExplicit &&
+        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(raw)
+      ) {
+        isPreEditCli = true;
       }
       const out = runHookStdin(raw, {
         tier: flags.tier,
@@ -30876,6 +31028,10 @@ function main() {
       process.stdout.write(JSON.stringify(out));
       return exitAfterStdoutFlush(0);
     } catch (err) {
+      if (isPreEditCli) {
+        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, raw)));
+        return exitAfterStdoutFlush(0);
+      }
       console.error(`ERROR: ${safeErr(err)}`);
       process.exit(errorExitCode(err));
     }

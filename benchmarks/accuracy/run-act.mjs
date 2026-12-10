@@ -129,8 +129,10 @@ if (!check) {
     !Number.isFinite(old.totals?.inconsistentGating) ||
     !Number.isFinite(old.totals?.none) ||
     !Number.isFinite(old.totals?.failedDetected) ||
+    (Object.hasOwn(old.totals || {}, "failedTotal") && !(Number.isFinite(old.totals.failedTotal) && old.totals.failedTotal > 0)) ||
     !Number.isFinite(old.gate?.cleanPagesPassing) ||
     !Number.isFinite(old.gate?.cleanPages) ||
+    old.gate.cleanPages <= 0 ||
     !Number.isFinite(old.gate?.cleanPassShare)
   ) {
     console.error("--check: scorecard.json has missing or invalid 'act' section fields. Run without --check first.");

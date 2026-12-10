@@ -1066,12 +1066,12 @@ export function runDoctor(targetDir = ".", options = {}) {
   let rejectedWaivers = 0;
 
   for (const f of hookActive) {
-    if (f.ruleId === "dsaf/unused-ignore") continue;
+    if (f.ruleId === "dsaf/unused-ignore" && f.tier !== "floor") continue;
     const key =
       f.ruleId === "dsaf/floor-waiver-rejected"
         ? `${f.file}:${f.line}:${f.ruleId}:${rejectedTarget(f)}`
         : `${f.file}:${f.line}:${f.ruleId}`;
-    if (f.ruleId === "dsaf/floor-waiver-rejected") {
+    if (f.ruleId === "dsaf/floor-waiver-rejected" && f.tier === "floor") {
       rejectedWaivers++;
       hookRejectedKeys.add(key);
       sampleSet.add(`${f.file}:${f.line} ${f.ruleId}`);
@@ -1082,12 +1082,12 @@ export function runDoctor(targetDir = ".", options = {}) {
     }
   }
   for (const f of tokActive) {
-    if (f.ruleId === "dsaf/unused-ignore") continue;
+    if (f.ruleId === "dsaf/unused-ignore" && f.tier !== "floor") continue;
     const key =
       f.ruleId === "dsaf/floor-waiver-rejected"
         ? `${f.file}:${f.line}:${f.ruleId}:${rejectedTarget(f)}`
         : `${f.file}:${f.line}:${f.ruleId}`;
-    if (f.ruleId === "dsaf/floor-waiver-rejected") {
+    if (f.ruleId === "dsaf/floor-waiver-rejected" && f.tier === "floor") {
       if (hookRejectedKeys.has(key)) continue;
       rejectedWaivers++;
       sampleSet.add(`${f.file}:${f.line} ${f.ruleId}`);
@@ -2965,6 +2965,16 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         false,
         "R21-ENG-M1: samples must not list dsaf/floor-waiver-rejected when disabled"
       );
+
+      // R22-ENG-L3: promoted dsaf/unused-ignore ('error') counts as Floor in doctor
+      const r22DocUnusedDir = join(scratch, "r22-doc-unused-floor");
+      mkdirSync(r22DocUnusedDir, { recursive: true });
+      writeFileSync(join(r22DocUnusedDir, "clean.css"), "/* dsaf-ignore dsaf/important-override -- stale ignore test */\n.a { color: inherit; }\n");
+      writeFileSync(join(r22DocUnusedDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/unused-ignore": "error" } }));
+      const r22DocUnused = runDoctor(r22DocUnusedDir, { offline: true });
+      const r22UnusedChk = r22DocUnused.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r22UnusedChk?.status, "ACTION", "R22-ENG-L3: error-promoted dsaf/unused-ignore must trigger ACTION in doctor");
+      assert.match(r22UnusedChk?.detail || "", /1 Floor finding\(s\)/, "R22-ENG-L3: error-promoted dsaf/unused-ignore must count as 1 Floor finding");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

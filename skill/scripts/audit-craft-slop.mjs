@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2198,6 +2198,23 @@ rounded:
         /exceeds 5 MB/i,
         "R16-ENG-L2: >5 MB --brand file must be rejected"
       );
+
+      const r22HugeSnap = join(scratch, "huge-snap.json");
+      writeFileSync(r22HugeSnap, "{}");
+      truncateSync(r22HugeSnap, 50_000_001);
+      const r22HugeCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22HugeSnap], { encoding: "utf8" });
+      assert.equal(r22HugeCli.status, 2, "R22-SEC-L2: >50 MB snapshot JSON must exit 2 without reading");
+      const r22BrokenSnap = join(scratch, "broken-snap.json");
+      let r22BrokenMade = false;
+      try {
+        symlinkSync(join(scratch, "missing-snap-target.json"), r22BrokenSnap);
+        r22BrokenMade = true;
+      } catch {}
+      if (r22BrokenMade) {
+        const r22BrokenCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22BrokenSnap], { encoding: "utf8" });
+        assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
+        assert.match(r22BrokenCli.stderr, /broken symlink/i);
+      }
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);
@@ -2261,8 +2278,27 @@ function main() {
   if (values.out !== undefined) assertNotFlagValue(values.out, "--out");
 
   const snapPath = resolve(positionals[0]);
-  if (!existsSync(snapPath) || !statSync(snapPath).isFile()) {
-    console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
+  let snapLst = null;
+  try {
+    snapLst = lstatSync(snapPath);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
+      process.exit(2);
+    }
+    throw err;
+  }
+  if (snapLst.isSymbolicLink() && !existsSync(snapPath)) {
+    console.error(`Error: Snapshot JSON file is a broken symlink: ${snapPath}`);
+    process.exit(2);
+  }
+  const snapSt = statSync(snapPath);
+  if (!snapSt.isFile()) {
+    console.error(`Error: Snapshot path is not a regular file: ${snapPath}`);
+    process.exit(2);
+  }
+  if (snapSt.size > 50_000_000) {
+    console.error(`Error: Snapshot JSON exceeds 50 MB limit (${snapSt.size} bytes): ${snapPath}`);
     process.exit(2);
   }
   const snapRootDir = findGitRoot(dirname(snapPath)) || dirname(snapPath);

@@ -2349,7 +2349,7 @@ function main() {
       console.log(
         [
           "Usage:",
-          "  node skill/scripts/audit-diff.mjs --baseline <old.json> --current <new.json> [--phase before|after_track_a|after_track_b] [--allow-regressions] [--out <diff.md>]",
+          "  node skill/scripts/audit-diff.mjs --baseline <old.json> --current <new.json> [--phase before|after_track_a|after_track_b] [--allow-regressions] [--ratchet-tolerance <n>] [--cross-os-ratchet] [--out <diff.md>] [--json]",
           "  node skill/scripts/audit-diff.mjs write [target-dir] [--out <baseline.json>] [--scope <subdir>] [--profile <gate-profile>] [--rule-set <version>] [--findings <findings.json>] [--allow-increase] [--json]",
           "  node skill/scripts/audit-diff.mjs prune [target-dir] --finding-baseline <baseline.json> [--out <pruned.json>] [--scope <subdir>] [--profile <gate-profile>] [--rule-set <version>] [--findings <findings.json>] [--json]",
           "  node skill/scripts/audit-diff.mjs --write-baseline <baseline.json> --findings <findings.json> [--repo-root <dir>] [--allow-increase] [--json]",
