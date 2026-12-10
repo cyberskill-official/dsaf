@@ -17405,7 +17405,8 @@ function runSelfTest() {
       let deepJson = { $type: "color", $value: "#111111" };
       for (let i = 0; i < 6000; i++) deepJson = { n: deepJson };
       mkdirSync(join(r10Dir, "deep-only"), { recursive: true });
-      writeFileSync(join(r10Dir, "deep-only/deep.tokens.json"), JSON.stringify(deepJson));
+      const deepJsonText = '{"n":'.repeat(6000) + '{"$type":"color","$value":"#111111"}' + "}".repeat(6000);
+      writeFileSync(join(r10Dir, "deep-only/deep.tokens.json"), deepJsonText);
       assert.doesNotThrow(() => scanTarget(join(r10Dir, "deep-only")), "R10-SEC-H3: deeply nested JSON must not throw RangeError in scanTarget");
       assert.throws(
         () => exportDtcgTokens(deepJson, "dtcg"),
