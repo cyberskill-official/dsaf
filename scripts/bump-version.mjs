@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 /**
- * One place to change the version: `node scripts/bump-version.mjs <new-version>` (or `--check`).
+ * One place to change the version:
+ *   node scripts/bump-version.mjs <new-version> [--release-notes] [--no-sync]
+ *   node scripts/bump-version.mjs --next [--release-notes] [--no-sync]
+ *   node scripts/bump-version.mjs --check
  *
  * The version string is repeated in ~25 script constants, self-test assertions, fixtures and doc headers because the
  * skill under `skill/` is installed on its own (without package.json) and must carry its version. This script is the
  * single source of that repetition: it rewrites every occurrence of the current package.json version.
- * ponytail: textual replace, safe only because a full semver string is unambiguous; history files are excluded below.
  */
-import { lstatSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "plugins", ".claude-plugin", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
@@ -19,10 +23,20 @@ const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "cache", "dist"]);
 const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d/;
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|html|css|txt)$/;
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const CALVER = /^(\d{4})\.(1[0-2]|[1-9])\.([1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 function makeVersionRe(version, global = false) {
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:(?<=[^0-9A-Za-z.]|^)|(?<=(?:^|[^0-9A-Za-z.])[vV]))${escaped}(?!\\.\\d|[0-9A-Za-z-+])`, global ? "g" : "");
+}
+
+function nextCalver(current, now = new Date()) {
+  const m = CALVER.exec(String(current || "").trim());
+  if (!m) {
+    throw new Error(`Current version '${current}' is not CalVer (YYYY.M.INT); pass an explicit version instead of --next.`);
+  }
+  const counter = Number.parseInt(m[3], 10);
+  return `${now.getUTCFullYear()}.${now.getUTCMonth() + 1}.${counter + 1}`;
 }
 
 function* walk(abs) {
@@ -58,30 +72,197 @@ function occurrences(version) {
   return hits;
 }
 
-const current = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
-const arg = process.argv[2];
-if (!arg || arg === "--help") {
-  console.log(`Usage: node scripts/bump-version.mjs <new-version> | --check\nCurrent version: ${current}`);
-  process.exit(arg ? 0 : 2);
+function collectGitReleaseBullets(targetVersion) {
+  let range = "";
+  try {
+    const latestTag = execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v*.*.*"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (latestTag) range = `${latestTag}..HEAD`;
+  } catch {
+    range = "";
+  }
+  const args = range ? ["log", range, "--pretty=format:%s"] : ["log", "-n", "20", "--pretty=format:%s"];
+  try {
+    const raw = execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const lines = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !/^chore\(release\):/i.test(s) && !/^release:\s*v?\d/i.test(s));
+    if (lines.length > 0) {
+      return lines.map((s) => `- ${s}`).join("\n");
+    }
+  } catch {
+    // Ignore git log errors and fall back to default bullet.
+  }
+  return `- Release v${targetVersion}.`;
 }
-if (arg === "--check") {
+
+function updateReleaseNotes(targetVersion) {
+  const notesPath = join(ROOT, "RELEASE_NOTES.md");
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const raw = existsSync(notesPath) ? readFileSync(notesPath, "utf8") : "# Release notes\n";
+  const escaped = targetVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`^## v${escaped}(?:\\s|$)`, "m").test(raw)) {
+    return false;
+  }
+
+  const sectionHeading = `## v${targetVersion} (${todayIso})`;
+  const unrelRe = /^## Unreleased[ \t]*\r?\n/;
+  const unrelMatch = unrelRe.exec(raw);
+
+  if (unrelMatch) {
+    const afterUnrel = raw.slice(unrelMatch.index + unrelMatch[0].length);
+    const nextVersionMatch = /^## v\d/m.exec(afterUnrel);
+    const unrelBody = (nextVersionMatch ? afterUnrel.slice(0, nextVersionMatch.index) : afterUnrel).trim();
+    const rest = nextVersionMatch ? afterUnrel.slice(nextVersionMatch.index) : "";
+    const prefix = raw.slice(0, unrelMatch.index);
+
+    if (unrelBody.length > 0) {
+      writeFileSync(notesPath, `${prefix}## Unreleased\n\n${sectionHeading}\n\n${unrelBody}\n\n${rest}`);
+    } else {
+      const bullets = collectGitReleaseBullets(targetVersion);
+      writeFileSync(notesPath, `${prefix}## Unreleased\n\n${sectionHeading}\n\n${bullets}\n\n${rest}`);
+    }
+    return true;
+  }
+
+  const bullets = collectGitReleaseBullets(targetVersion);
+  const firstVersion = /^## v\d/m.exec(raw);
+  if (firstVersion) {
+    const updated = `${raw.slice(0, firstVersion.index)}${sectionHeading}\n\n${bullets}\n\n${raw.slice(firstVersion.index)}`;
+    writeFileSync(notesPath, updated);
+  } else {
+    const sep = raw.endsWith("\n") ? "\n" : "\n\n";
+    writeFileSync(notesPath, `${raw}${sep}${sectionHeading}\n\n${bullets}\n`);
+  }
+  return true;
+}
+
+function checkVersionParity(current) {
+  const errors = [];
   const hits = occurrences(current);
-  console.log(`BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files`);
-  process.exit(0);
+
+  const pluginManifestPath = join(ROOT, "plugins", "dsaf", ".claude-plugin", "plugin.json");
+  if (!existsSync(pluginManifestPath)) {
+    errors.push("Missing plugins/dsaf/.claude-plugin/plugin.json");
+  } else {
+    const pluginJson = JSON.parse(readFileSync(pluginManifestPath, "utf8"));
+    if (pluginJson.version !== current) {
+      errors.push(`plugins/dsaf/.claude-plugin/plugin.json version (${pluginJson.version}) != ${current}`);
+    }
+  }
+
+  const marketplacePath = join(ROOT, ".claude-plugin", "marketplace.json");
+  if (!existsSync(marketplacePath)) {
+    errors.push("Missing .claude-plugin/marketplace.json");
+  } else {
+    const mJson = JSON.parse(readFileSync(marketplacePath, "utf8"));
+    const entryVer = mJson?.plugins?.[0]?.version;
+    if (entryVer !== current) {
+      errors.push(`.claude-plugin/marketplace.json plugins[0].version (${entryVer}) != ${current}`);
+    }
+  }
+
+  const notesPath = join(ROOT, "RELEASE_NOTES.md");
+  if (!existsSync(notesPath)) {
+    errors.push("Missing RELEASE_NOTES.md");
+  } else {
+    const notesTxt = readFileSync(notesPath, "utf8");
+    const escaped = current.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!new RegExp(`^## v${escaped}(?:\\s|$)`, "m").test(notesTxt)) {
+      errors.push(`RELEASE_NOTES.md missing "## v${current}" section`);
+    }
+  }
+
+  return { hits, errors };
 }
-if (!SEMVER.test(arg)) {
-  console.error(`ERROR: '${arg}' is not a semver version.`);
-  process.exit(2);
+
+function main() {
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      allowPositionals: true,
+      options: {
+        check: { type: "boolean", default: false },
+        next: { type: "boolean", default: false },
+        "release-notes": { type: "boolean", default: false },
+        "no-sync": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+
+  const current = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+  if (values.help) {
+    console.log(
+      `Usage: node scripts/bump-version.mjs (<new-version> | --next | --check) [--release-notes] [--no-sync]\nCurrent version: ${current}`
+    );
+    process.exit(0);
+  }
+  if (values.check) {
+    const { hits, errors } = checkVersionParity(current);
+    if (errors.length > 0) {
+      for (const e of errors) console.error(`ERROR: ${e}`);
+      process.exit(1);
+    }
+    console.log(`BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files`);
+    process.exit(0);
+  }
+
+  if (!values.next && positionals.length === 0) {
+    console.log(
+      `Usage: node scripts/bump-version.mjs (<new-version> | --next | --check) [--release-notes] [--no-sync]\nCurrent version: ${current}`
+    );
+    process.exit(2);
+  }
+  if (values.next && positionals.length > 0) {
+    console.error("ERROR: --next cannot be combined with an explicit positional version.");
+    process.exit(2);
+  }
+  if (positionals.length > 1) {
+    console.error(`ERROR: unexpected positional argument '${positionals[1]}'.`);
+    process.exit(2);
+  }
+
+  const target = values.next ? nextCalver(current) : positionals[0];
+  if (!SEMVER.test(target)) {
+    console.error(`ERROR: '${target}' is not a semver version.`);
+    process.exit(2);
+  }
+  if (target === current) {
+    console.error(`ERROR: version is already ${current}.`);
+    process.exit(2);
+  }
+
+  const hits = occurrences(current);
+  const verRe = makeVersionRe(current, true);
+  for (const h of hits) {
+    for (const i of h.idx) h.lines[i] = h.lines[i].replace(verRe, target);
+    writeFileSync(h.file, h.lines.join("\n"));
+  }
+  console.log(`BUMPED ${current} -> ${target}: ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files.`);
+
+  if (values["release-notes"]) {
+    const notesUpdated = updateReleaseNotes(target);
+    console.log(notesUpdated ? `Updated RELEASE_NOTES.md with ## v${target}.` : `RELEASE_NOTES.md already contains ## v${target}.`);
+  }
+
+  if (!values["no-sync"]) {
+    execFileSync(process.execPath, [join(ROOT, "scripts", "sync-claude-plugin.mjs")], { cwd: ROOT, stdio: "inherit" });
+    const ruleDocsPath = join(ROOT, "scripts", "generate-rule-docs.mjs");
+    if (existsSync(ruleDocsPath)) {
+      execFileSync(process.execPath, [ruleDocsPath], { cwd: ROOT, stdio: "inherit" });
+    }
+  } else {
+    console.log("Skipped plugin/rule-docs sync (--no-sync).");
+  }
 }
-if (arg === current) {
-  console.error(`ERROR: version is already ${current}.`);
-  process.exit(2);
-}
-const hits = occurrences(current);
-const verRe = makeVersionRe(current, true);
-for (const h of hits) {
-  for (const i of h.idx) h.lines[i] = h.lines[i].replace(verRe, arg);
-  writeFileSync(h.file, h.lines.join("\n"));
-}
-console.log(`BUMPED ${current} -> ${arg}: ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files.`);
-console.log("Next: add the RELEASE_NOTES.md entry, run `node scripts/generate-rule-docs.mjs`, `UPDATE_GOLDEN=1 npm run test:schemas`, then `npm test`.");
+
+main();

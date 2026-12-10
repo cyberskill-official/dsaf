@@ -129,7 +129,7 @@ function buildExpectedArtifacts() {
         "",
         "- **Claude Code command-line interface**: `/plugin install dsaf --marketplace cyberskill-official/dsaf`",
         "- **Claude.ai / Claude Desktop / Claude Team**: The `dsaf` skill works directly with zero extra setup. On local developer environments with Node.js 20 or later, the bundled stdio Model Context Protocol server runs automatically.",
-        "- **Standalone command-line interface**: Run anytime via `npx @cyberskill/dsaf check .` with zero npm dependencies.",
+        "- **Standalone command-line interface**: See [" + homepage + "](" + homepage + ") for zero-dependency installation and CLI usage.",
         "",
         "## Resources",
         "",

@@ -11,7 +11,7 @@ DSAF (Design System Audit Framework) audits design systems, design tokens, compo
 
 - **Claude Code command-line interface**: `/plugin install dsaf --marketplace cyberskill-official/dsaf`
 - **Claude.ai / Claude Desktop / Claude Team**: The `dsaf` skill works directly with zero extra setup. On local developer environments with Node.js 20 or later, the bundled stdio Model Context Protocol server runs automatically.
-- **Standalone command-line interface**: Run anytime via `npx @cyberskill/dsaf check .` with zero npm dependencies.
+- **Standalone command-line interface**: See [https://dsaf.cyberskill.world/](https://dsaf.cyberskill.world/) for zero-dependency installation and CLI usage.
 
 ## Resources
 

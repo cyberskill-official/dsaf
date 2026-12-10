@@ -5,7 +5,7 @@
   "type": "module",
   "publishConfig": {
     "access": "public",
-    "tag": "next"
+    "tag": "latest"
   },
   "bin": {
     "dsaf": "bin/dsaf.mjs"
@@ -84,6 +84,8 @@
     "install:skill": "node skill/scripts/install-skill.mjs",
     "sync:plugin": "node scripts/sync-claude-plugin.mjs",
     "sync:plugin:check": "node scripts/sync-claude-plugin.mjs --check",
+    "version:bump": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/bump-version.mjs --check",
     "doctor": "node skill/scripts/doctor.mjs"
   }
 }
