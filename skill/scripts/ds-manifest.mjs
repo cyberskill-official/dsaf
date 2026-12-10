@@ -1769,10 +1769,14 @@ function runSelfTest() {
     assert.equal(c3.status, 0, `git commit 3 failed: ${c3.stderr}`);
     const evilSentinel = join(scratch, "evil-manifest-git.sentinel");
     const evilSh = join(scratch, "evil-manifest-git.sh");
-    writeFileSync(evilSh, `#!/bin/sh\necho PWNED > "${evilSentinel}"\ncat "$1"\n`, { mode: 0o755 });
+    const evilSentinelGit = evilSentinel.replace(/\\/g, "/");
+    const evilShGit = evilSh.replace(/\\/g, "/");
+    writeFileSync(evilSh, `#!/bin/sh\necho PWNED > "${evilSentinelGit}"\ncat "$1"\n`, { mode: 0o755 });
+    const gitCfgPath = join(gitRepo, ".git/config");
+    const prevGitCfg = readFileSync(gitCfgPath, "utf8");
     writeFileSync(
-      join(gitRepo, ".git/config"),
-      `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = "${evilSh}"\n[diff "x"]\n\ttextconv = "${evilSh}"\n`,
+      gitCfgPath,
+      `${prevGitCfg}\n[core]\n\tfsmonitor = "${evilShGit}"\n[diff "x"]\n\ttextconv = "${evilShGit}"\n`,
       "utf8"
     );
     writeFileSync(join(gitRepo, ".gitattributes"), "*.css diff=x\n", "utf8");

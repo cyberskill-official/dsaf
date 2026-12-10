@@ -3957,7 +3957,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.equal(r15PipeCliExp.status, 2, "R15-ENG-M2: explicit --profile must reject when profile is locked unset");
       }
 
-      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+      if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
         chmodSync(join(r1EdgeDir, "src/locked"), 0o000);
         try {
           const unreadRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r1EdgeDir, "--json"], { encoding: "utf8" });
