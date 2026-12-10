@@ -40,10 +40,10 @@ See [Network and Privacy](network-and-privacy.md) for navigation policies and [E
 | `--cdp <port-or-url> [--target <match>]` | Attach to an already-running Chrome DevTools Protocol instance without reloading or mutating tabs. |
 | `--mask <selectors>` | Mask dynamic regions (timestamps, avatars, counters) before screenshot comparison (`--screenshot-diff`). |
 | `--lighthouse` | Collect Lighthouse category scores on HTTP(S) targets attached via `--cdp` when `lighthouse` is installed. |
-| `--rtl` | Enable right-to-left layout and directional property checks. |
+| `--reflow-400` | Verify WCAG `1.4.10` 400% reflow at `320x256` with horizontal overflow checks (`dsaf/runtime-reflow-400-overflow`). |
 | `--no-sandbox` | Disable the Chromium operating system sandbox inside root containers (or set `DSAF_NO_SANDBOX=1`). |
 | `--same-origin-only` | Block navigation away from the starting origin (cross-scheme navigation to `file:` or `data:` and popups are always blocked). |
-| `--extended-viewports` | Expand viewport coverage beyond standard desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
+| `--extended-viewports` | Add extra viewports (`320x640` narrow mobile and `1920x1080` wide desktop) beyond default desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
 
 ## 3. Zero-tolerance browser and accessibility probes
 
@@ -51,10 +51,10 @@ Across every audited viewport, light/dark theme, and `forced-colors: active` sta
 
 ### Rendering, contrast, and layout probes
 
-- **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and interactive input/control boundary contrast (`>= 3.0:1`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
+- **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and boundary contrast (`>= 3.0:1` on form inputs and icon-only controls per WCAG `1.4.11`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds; text-labeled buttons and link buttons rely on their text label and emit an advisory `Finish`-tier note when border/fill contrast is below `3.0:1`. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
 - **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
 - **Windows High Contrast / Forced Colors (`dsaf/runtime-forced-colors`):** Emulates `forced-colors: active` to confirm interactive controls and focus indicators retain visible boundaries and outlines.
-- **Zoom, 400% reflow, and mobile target checks:** Tests `200%` text scaling, `320px`/`375px` horizontal reflow, `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
+- **Zoom, 400% reflow, RTL, and mobile target checks:** Tests `200%` text scaling (`720x450`) and `375px` mobile checks by default, opt-in `320px` 400% reflow (`--reflow-400`) and extended viewports (`--extended-viewports` adding `320x640` and `1920x1080`), automatic right-to-left directional layout checks when a page sets `dir="rtl"` (static checking uses `--rtl` on `dsaf check`/`audit`/`hook check`), `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
 - **One-off inconsistent component variants (`N-of-1` clusters):** Collects rendered button and input signatures (`height`, `borderRadius`, `fontSize`, `borderWidth`) across pages to surface fragmented one-off implementations.
 
 ### WCAG 2.2 behavioral and WAI-ARIA keyboard probes
@@ -72,11 +72,11 @@ Inspect a single rendered element (piercing open Shadow DOM) to debug box model 
 ```bash
 npx @cyberskill/dsaf inspect http://localhost:3000 --selector "button.primary" --json
 npx @cyberskill/dsaf inspect http://localhost:3000 --selector ".card-title" --patch "color: #0f172a"
-npx @cyberskill/dsaf inspect http://localhost:3000 --interactive
+npx @cyberskill/dsaf inspect --cdp 9222 --interactive
 ```
 
 - `--patch "<declarations>"` previews the contrast and layout impact of CSS changes non-destructively without modifying source files.
-- `--interactive` launches a command-line click-to-inspect overlay in the browser window (CLI only; disabled over Model Context Protocol for security).
+- `--interactive` attaches a click-to-inspect overlay to an already-open tab when paired with `--cdp` (without `--cdp`, `dsaf inspect` launches headless Chromium and closes once inspection completes; CLI only, disabled over Model Context Protocol for security).
 
 ## 5. Visual craft and advisory AI-slop engine (`dsaf craft-slop`)
 
@@ -86,4 +86,4 @@ DSAF runs deterministic geometric and typographic craft checks automatically ins
 - **Sibling control rhythm (`dsaf/craft-control-rhythm`):** Flags inline sibling controls (such as an input next to a submit button) whose height differs by more than `2px` or vertical centerline differs by more than `3px`.
 - **Gray-on-color (`dsaf/craft-gray-on-color`):** Flags low-chroma gray text rendered directly on chromatic surfaces.
 - **Typography and spacing hygiene:** Detects tight line height (`< 1.35` on prose), overly narrow or wide line lengths (`< 35ch` or `> 80ch`), skipped heading levels, single-word heading orphans, cramped padding, tiny text (`< 11px`), body copy in all-caps, justified body text, and edge-flush cards.
-- **Advisory AI-slop score (`dsaf/slop-ai-tell`, `0..100`):** Measures generic generated-UI patterns (nested box-in-box cards, stacked gradient icon tiles, gradient body text, spotlight dark glows, marquee strips, hero eyebrow chips, excessive em-dashes) while preserving rectangular callout borders (`border-accent-on-rounded` exception). Always advisory (`Finish`/`Reflex`), never blocking.
+- **Advisory AI-slop score (`dsaf/slop-ai-tell`, `0..100`):** Measures generic generated-UI patterns (nested box-in-box cards, stacked gradient icon tiles, gradient body text, spotlight dark glows, marquee strips, hero eyebrow chips, excessive em-dashes) while preserving rectangular callout borders (`border-accent-on-rounded` exception). Always advisory (`Finish` tier), never blocking.

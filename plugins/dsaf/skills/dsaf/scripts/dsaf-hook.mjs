@@ -10,23 +10,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, loadConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { resolveJobs, startWorkers } from "./worker-pool.mjs";
-import { escCtl } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { elementVisitor } from "./rule-api.mjs";
 import "./rules/index.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
+  errorExitCode,
   loadWaivers,
+  matchStarWildcard,
   assertWritableOutputFile,
+  writeValidatedOutputFile,
+  findGitRoot,
+  runSafeGit,
   blankCssCustomPropDeclsPreservingLines,
   blankStyledTemplateCustomPropsPreservingLines,
   canStartJsTemplateLiteral,
@@ -62,6 +67,7 @@ import {
   normalizeJsCssQuoteEscapesWithMap,
   unwrapStaticJsPropKey,
   offsetToLine as ciOffsetToLine,
+  offsetToLineAndColumn,
   quotedEscLen,
   scanMarkupContexts,
   skipJsRegexInExpr,
@@ -81,10 +87,92 @@ import {
   failOnBlockingCount,
   parseSarifMaxResults,
   portableTargetPath,
+  scanStaticImportsLinear,
+  hasSortedSpanAt,
+  mergeSortedSpans,
   EXIT_CODES_HELP,
 } from "./ci-report.mjs";
 
-export { maskCssQuotedStringsPreservingLines };
+const isUnusedOrUnknownIgnore = (f) =>
+  Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
+
+function hasMergedSpanContaining(spans, s, e) {
+  if (!spans || spans.length === 0) return false;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const sp = spans[mid];
+    if (s < sp[0]) hi = mid - 1;
+    else if (s >= sp[1]) lo = mid + 1;
+    else return e <= sp[1];
+  }
+  return false;
+}
+
+function buildIntervalTree(items, depth = 0) {
+  if (!items || items.length === 0) return null;
+  if (items.length <= 16 || depth >= 32) return { leaf: items };
+  const pts = new Array(items.length * 2);
+  for (let i = 0; i < items.length; i++) {
+    pts[i * 2] = items[i].s;
+    pts[i * 2 + 1] = items[i].e;
+  }
+  pts.sort((a, b) => a - b);
+  const mid = pts[pts.length >> 1];
+  const left = [];
+  const right = [];
+  const center = [];
+  for (const it of items) {
+    if (it.e < mid) left.push(it);
+    else if (it.s > mid) right.push(it);
+    else center.push(it);
+  }
+  if (left.length === items.length || right.length === items.length) return { leaf: items };
+  return {
+    mid,
+    byStart: [...center].sort((a, b) => a.s - b.s),
+    byEnd: [...center].sort((a, b) => b.e - a.e),
+    left: buildIntervalTree(left, depth + 1),
+    right: buildIntervalTree(right, depth + 1),
+  };
+}
+
+function someIntervalContaining(node, sOff, eOff, cb) {
+  while (node) {
+    if (node.leaf) {
+      for (const it of node.leaf) {
+        if (sOff >= it.s && eOff <= it.e && cb(it.v)) return true;
+      }
+      return false;
+    }
+    if (sOff < node.mid) {
+      for (const it of node.byStart) {
+        if (it.s > sOff) break;
+        if (eOff <= it.e && cb(it.v)) return true;
+      }
+      if (eOff < node.mid) node = node.left;
+      else return false;
+    } else {
+      for (const it of node.byEnd) {
+        if (it.e < eOff) break;
+        if (sOff >= it.s && cb(it.v)) return true;
+      }
+      if (sOff > node.mid) node = node.right;
+      else return false;
+    }
+  }
+  return false;
+}
+
+function forEachIntervalContaining(node, sOff, eOff, cb) {
+  someIntervalContaining(node, sOff, eOff, (v) => {
+    cb(v);
+    return false;
+  });
+}
+
+export { maskCssQuotedStringsPreservingLines, scanStaticImportsLinear };
 
 // A7: finding columns (1-based, UTF-16 code units), derived in one place instead of in every emitter.
 // Emitters resolve `line` through offsetToLine() right before they push, so this wrapper remembers the last
@@ -97,12 +185,14 @@ let colRawLen = -1;
 let colLastLine = 0;
 let colLastCol = 0;
 function offsetToLine(text, offset) {
-  const line = ciOffsetToLine(text, offset);
   if (text.length === colRawLen && offset >= 0 && offset < colRawLen) {
+    const { line, column } = offsetToLineAndColumn(text, offset);
     colLastLine = line;
-    colLastCol = offset === 0 ? 1 : offset - text.lastIndexOf("\n", offset - 1);
-  } else colLastLine = 0;
-  return line;
+    colLastCol = column;
+    return line;
+  }
+  colLastLine = 0;
+  return ciOffsetToLine(text, offset);
 }
 function columnTracked(list) {
   Object.defineProperty(list, "push", {
@@ -672,8 +762,29 @@ function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null
 function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes = 512 * 1024) {
   const found = [];
   const seen = new Set();
-  const scanDistCssDir = (distDir) => {
-    if (!existsSync(distDir)) return;
+  const isTrustedDir = (dir) => {
+    try {
+      const lst = lstatSync(dir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+      if (process.platform === "win32") return true;
+      return !(lst.mode & 0o002) && (lst.uid === process.getuid() || lst.uid === 0);
+    } catch {
+      return false;
+    }
+  };
+  const isRealWithin = (parentDir, childPath) => {
+    try {
+      const pReal = (realpathSync.native || realpathSync)(parentDir);
+      const cReal = (realpathSync.native || realpathSync)(childPath);
+      const ci = process.platform === "darwin" || process.platform === "win32";
+      const rel = relative(ci ? pReal.toLowerCase() : pReal, ci ? cReal.toLowerCase() : cReal);
+      return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  };
+  const scanDistCssDir = (distDir, nmDir) => {
+    if (!isTrustedDir(distDir) || !isRealWithin(nmDir, distDir)) return;
     let files;
     try {
       files = readdirSync(distDir, { withFileTypes: true });
@@ -686,8 +797,8 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
       const full = join(distDir, f.name);
       if (seen.has(full)) continue;
       try {
-        const st = statSync(full);
-        if (st.isFile() && st.size <= maxBytes) {
+        const lst = lstatSync(full);
+        if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= maxBytes && isRealWithin(nmDir, full)) {
           seen.add(full);
           found.push(full);
         }
@@ -699,7 +810,7 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
   let cur = resolve(startDir || ".");
   for (let lvl = 0; lvl <= maxLevels && found.length < maxFiles; lvl++) {
     const nm = join(cur, "node_modules");
-    if (existsSync(nm)) {
+    if (isTrustedDir(cur) && isTrustedDir(nm)) {
       let entries = [];
       try {
         entries = readdirSync(nm, { withFileTypes: true });
@@ -708,9 +819,10 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
       }
       for (const entry of entries) {
         if (found.length >= maxFiles) break;
-        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         if (entry.name.startsWith("@")) {
           const scopeDir = join(nm, entry.name);
+          if (!isTrustedDir(scopeDir) || !isRealWithin(nm, scopeDir)) continue;
           let pkgs = [];
           try {
             pkgs = readdirSync(scopeDir, { withFileTypes: true });
@@ -719,14 +831,20 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
           }
           for (const pkg of pkgs) {
             if (found.length >= maxFiles) break;
+            if (!pkg.isDirectory() || pkg.isSymbolicLink()) continue;
             if (!/^(?:design|ui)/i.test(pkg.name)) continue;
-            scanDistCssDir(join(scopeDir, pkg.name, "dist"));
+            const pkgDir = join(scopeDir, pkg.name);
+            if (!isTrustedDir(pkgDir) || !isRealWithin(nm, pkgDir)) continue;
+            scanDistCssDir(join(pkgDir, "dist"), nm);
           }
         } else if (/design-system/i.test(entry.name)) {
-          scanDistCssDir(join(nm, entry.name, "dist"));
+          const pkgDir = join(nm, entry.name);
+          if (!isTrustedDir(pkgDir) || !isRealWithin(nm, pkgDir)) continue;
+          scanDistCssDir(join(pkgDir, "dist"), nm);
         }
       }
     }
+    if (existsSync(join(cur, ".git"))) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -1075,10 +1193,12 @@ const HAS_ZERO_CSS_LEN_OR_NONE_TOK_RE = new RegExp(`(?:^|\\s)(?:${ZERO_CSS_LEN_S
 const STATIC_ZERO_CSS_LEN_SIGNED_RE = new RegExp(`^[-+]?${ZERO_CSS_LEN_SRC}$`, "i");
 const STATIC_NUM_CSS_LEN_SIGNED_RE = new RegExp(`^[-+]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)${CSS_LEN_UNIT_SRC}?$`, "i");
 
-function evalConstCssLengthExpr(expr) {
+function evalConstCssLengthExpr(expr, depth = 0) {
+  if (depth > 256) return null;
   const s = String(expr || "").trim();
   if (!s) return null;
   let i = 0;
+  let localDepth = 0;
   const skipWs = () => {
     while (i < s.length && /\s/.test(s[i])) i++;
   };
@@ -1123,9 +1243,12 @@ function evalConstCssLengthExpr(expr) {
   const parseUnary = () => {
     skipWs();
     if (s[i] === "+" || s[i] === "-") {
+      if (depth + localDepth >= 256) return null;
+      localDepth++;
       const sign = s[i] === "-" ? -1 : 1;
       i++;
       const inner = parseUnary();
+      localDepth--;
       return inner ? { v: sign * inner.v, u: inner.u } : null;
     }
     return parsePrimary();
@@ -1133,8 +1256,11 @@ function evalConstCssLengthExpr(expr) {
   const parsePrimary = () => {
     skipWs();
     if (s[i] === "(") {
+      if (depth + localDepth >= 256) return null;
+      localDepth++;
       i++;
       const inner = parseExpr();
+      localDepth--;
       skipWs();
       if (!inner || s[i] !== ")") return null;
       i++;
@@ -1160,10 +1286,10 @@ function evalConstCssLengthExpr(expr) {
       const body = s.slice(openIdx + 1, k - 1);
       i = k;
       const fn = fnM[1].toLowerCase();
-      if (fn === "calc") return evalConstCssLengthExpr(body);
+      if (fn === "calc") return evalConstCssLengthExpr(body, depth + localDepth + 1);
       const rawArgs = splitCssMathTopLevelArgs(body);
       if (rawArgs.length === 0) return null;
-      const vals = rawArgs.map(evalConstCssLengthExpr);
+      const vals = rawArgs.map((arg) => evalConstCssLengthExpr(arg, depth + localDepth + 1));
       if (vals.some((v) => !v)) return null;
       const units = new Set(vals.filter((v) => v.v !== 0).map((v) => v.u).filter(Boolean));
       if (units.size > 1) return null;
@@ -2516,6 +2642,7 @@ const REFLEX_EVALUATED_RULES_BASE = [
   "dsaf/no-useless-hover",
   "dsaf/no-component-color-override",
   "dsaf/shadow-part-drift",
+  "dsaf/a11y-landmark-main",
 ];
 const REFLEX_EVALUATED_RULES_MOTION = [...REFLEX_EVALUATED_RULES_BASE, "dsaf/motion-raw-timing"];
 const ALL_EVALUATED_RULES_BASE = [...FLOOR_EVALUATED_RULES, ...REFLEX_EVALUATED_RULES_BASE];
@@ -3188,8 +3315,9 @@ function expandTopLevelIsWhereBranches(sel, maxBranches) {
     ? memoSelectorCall(expandTopLevelIsWhereBranchesUncached, sel)
     : expandTopLevelIsWhereBranchesUncached(sel, maxBranches);
 }
-function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
+function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24, depth = 0) {
   const s = String(sel || "");
+  if (depth >= 24) return [s];
   if (!/:(?:is|where)\(/i.test(s)) return [s];
   let q = null;
   let brack = 0;
@@ -3244,7 +3372,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
             if (candidates.every((c) => c !== null)) {
               const expanded = [];
               for (const candidate of candidates) {
-                const sub = expandTopLevelIsWhereBranches(candidate, maxBranches - expanded.length);
+                const sub = expandTopLevelIsWhereBranchesUncached(candidate, maxBranches - expanded.length, depth + 1);
                 for (const item of sub) {
                   expanded.push(item);
                   if (expanded.length > maxBranches) return [s];
@@ -3256,6 +3384,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
           i = closeIdx + 1;
           continue;
         }
+        return [s];
       } else {
         const mFn = /^:[a-z-]+\(/i.exec(s.slice(i));
         if (mFn) {
@@ -3287,6 +3416,7 @@ function expandTopLevelIsWhereBranchesUncached(sel, maxBranches = 24) {
             i = k;
             continue;
           }
+          return [s];
         }
       }
     }
@@ -4113,7 +4243,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
   };
 }
 
-function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true) {
+function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true, nest = 0) {
+  if (nest > 64) return -1;
   let depth = 1;
   let q = null;
   let lastSig = openCh;
@@ -4126,7 +4257,7 @@ function findJsBalancedDelim(srcStr, openIdx, openCh, closeCh, allowRegex = true
         continue;
       }
       if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
-        const se = findJsBalancedDelim(srcStr, k + 1, "{", "}", true);
+        const se = findJsBalancedDelim(srcStr, k + 1, "{", "}", true, nest + 1);
         if (se === -1) return -1;
         k = se;
         lastSig = "}";
@@ -4172,10 +4303,7 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
   const s = String(src || "");
   const ctx = markupCtx || scanMarkupContexts(s, { isMarkupSfc: true, braceExprs: true });
   const findInnermostSvelteTag = (idx) => {
-    let best = null;
-    for (const t of ctx.openTags) {
-      if (idx > t.start && idx < t.end && (!best || t.start >= best.start)) best = t;
-    }
+    const best = innermostOpenTagAt(ctx.openTags, idx);
     if (!best) return null;
     if (best.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae)) return null;
     if (best.exprSpans.some((ex) => idx >= ex.innerStart && idx < ex.innerEnd)) return null;
@@ -4239,9 +4367,50 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
   return out;
 }
 
+const TS_GEN_CALL_CACHE = new Map();
+const MAX_TS_GEN_CALL_CACHE = 8;
+
+function getTsGenCallFailSet(str, limit) {
+  let entry = TS_GEN_CALL_CACHE.get(str);
+  if (entry) {
+    TS_GEN_CALL_CACHE.delete(str);
+    TS_GEN_CALL_CACHE.set(str, entry);
+  } else {
+    entry = { lastGt: str.lastIndexOf(">"), failByLimit: new Map() };
+    if (TS_GEN_CALL_CACHE.size >= MAX_TS_GEN_CALL_CACHE) {
+      const oldestKey = TS_GEN_CALL_CACHE.keys().next().value;
+      TS_GEN_CALL_CACHE.delete(oldestKey);
+    }
+    TS_GEN_CALL_CACHE.set(str, entry);
+  }
+  let failSet = entry.failByLimit.get(limit);
+  if (!failSet) {
+    failSet = new Set();
+    entry.failByLimit.set(limit, failSet);
+  }
+  return { lastGt: entry.lastGt, failSet };
+}
+
 function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   if (idx < 0 || idx >= limit || str[idx] !== "<") return -1;
   if (!prevSig || prevSig === "control)" || !/[A-Za-z0-9_$)\].]$/.test(prevSig)) return -1;
+  const { lastGt, failSet } = getTsGenCallFailSet(str, limit);
+  if (lastGt === -1 || idx >= lastGt || failSet.has(idx)) return -1;
+  const nestedLts = [{ pos: idx, p: 0, b: 0, br: 0 }];
+  const failAll = () => {
+    for (const ent of nestedLts) failSet.add(ent.pos);
+    return -1;
+  };
+  const dropClosedNestedLts = () => {
+    while (
+      nestedLts.length > 0 &&
+      (nestedLts[nestedLts.length - 1].p > gParen ||
+        nestedLts[nestedLts.length - 1].b > gBrack ||
+        nestedLts[nestedLts.length - 1].br > gBrace)
+    ) {
+      failSet.add(nestedLts.pop().pos);
+    }
+  };
   let angle = 1;
   let gp = idx + 1;
   let gq = null;
@@ -4292,38 +4461,52 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
       gp++;
       continue;
     }
+    if (gc === "=" && str[gp + 1] === ">") {
+      gp += 2;
+      continue;
+    }
     if (gc === "(") gParen++;
     else if (gc === ")") {
-      if (gParen === 0) return -1;
+      if (gParen === 0) return failAll();
       gParen--;
+      dropClosedNestedLts();
     } else if (gc === "[") gBrack++;
     else if (gc === "]") {
-      if (gBrack === 0) return -1;
+      if (gBrack === 0) return failAll();
       gBrack--;
+      dropClosedNestedLts();
     } else if (gc === "{") gBrace++;
     else if (gc === "}") {
-      if (gBrace === 0) return -1;
+      if (gBrace === 0) return failAll();
       gBrace--;
+      dropClosedNestedLts();
+    } else if (gc === "<") {
+      nestedLts.push({ pos: gp, p: gParen, b: gBrack, br: gBrace });
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle++;
+    } else if (gc === ">" && str[gp - 1] !== "=") {
+      const top = nestedLts[nestedLts.length - 1];
+      if (top && top.p === gParen && top.b === gBrack && top.br === gBrace) nestedLts.pop();
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle--;
     } else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
-      if (gc === "=" && str[gp + 1] === ">") {
-        gp += 2;
-        continue;
-      }
       if (
         gc === ";" ||
+        gc === "+" ||
+        gc === "*" ||
+        gc === "%" ||
+        gc === "^" ||
+        gc === "~" ||
+        (gc === "=" && str[gp + 1] !== ">" && str[gp + 1] !== "=") ||
         (gc === "&" && str[gp + 1] === "&") ||
         (gc === "|" && str[gp + 1] === "|") ||
         (gc === "?" && str[gp + 1] === "?") ||
         ((gc === "=" || gc === "!") && str[gp + 1] === "=")
       ) {
-        return -1;
+        return failAll();
       }
-      if (gc === "<") angle++;
-      else if (gc === ">") angle--;
     }
     gp++;
   }
-  if (angle !== 0 || gq || tplStack.length > 0 || gParen !== 0 || gBrack !== 0 || gBrace !== 0) return -1;
+  if (angle !== 0 || gq || tplStack.length > 0 || gParen !== 0 || gBrack !== 0 || gBrace !== 0) return failAll();
   let after = gp;
   while (after < limit && /\s/.test(str[after])) after++;
   if (
@@ -4332,49 +4515,104 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   ) {
     return gp;
   }
+  failSet.add(idx);
   return -1;
 }
 
-// C2: the innermost open tag strictly containing idx, the same pick as a linear scan (smallest span, first in array
-// order on ties). Index per openTags array: tags sorted by start plus a running max of end, so a query is a binary
-// search and a short walk back instead of a pass over every tag (50k-line HTML: 150k tags x 50k queries).
-// ponytail: the walk back is still O(tags) under one tag that spans the file; an interval tree if that ever shows up.
+// C2: the innermost open tag strictly containing idx (smallest span, first in array order on ties).
+// Sweep-line segment table builds non-overlapping spans once per openTags array in O(M log M), making each query O(log M) even under file-spanning wrappers.
 const OPEN_TAG_INDEX_CACHE = new WeakMap();
 function innermostOpenTagAt(openTags, idx) {
   if (!Array.isArray(openTags) || openTags.length === 0) return null;
   let ix = OPEN_TAG_INDEX_CACHE.get(openTags);
   if (!ix || ix.len !== openTags.length) {
-    const order = openTags.map((_, k) => k).sort((a, b) => openTags[a].start - openTags[b].start || a - b);
-    const maxEnd = new Array(order.length);
-    let run = -Infinity;
-    for (let p = 0; p < order.length; p++) {
-      if (openTags[order[p]].end > run) run = openTags[order[p]].end;
-      maxEnd[p] = run;
+    const events = [];
+    for (let k = 0; k < openTags.length; k++) {
+      const t = openTags[k];
+      if (t && t.start + 1 < t.end) {
+        events.push({ pos: t.start + 1, add: true, k });
+        events.push({ pos: t.end, add: false, k });
+      }
     }
-    ix = { len: openTags.length, order, maxEnd };
+    events.sort((a, b) => a.pos - b.pos);
+    const closed = new Uint8Array(openTags.length);
+    const heap = [];
+    const cmpTag = (a, b) => {
+      const sa = openTags[a].end - openTags[a].start;
+      const sb = openTags[b].end - openTags[b].start;
+      return sa !== sb ? sa - sb : a - b;
+    };
+    const heapPush = (k) => {
+      let i = heap.length;
+      heap.push(k);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (cmpTag(heap[p], heap[i]) <= 0) break;
+        const tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+      }
+    };
+    const heapPop = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        let i = 0;
+        const n = heap.length;
+        for (;;) {
+          let smallest = i;
+          const l = (i << 1) + 1;
+          const r = l + 1;
+          if (l < n && cmpTag(heap[l], heap[smallest]) < 0) smallest = l;
+          if (r < n && cmpTag(heap[r], heap[smallest]) < 0) smallest = r;
+          if (smallest === i) break;
+          const tmp = heap[i];
+          heap[i] = heap[smallest];
+          heap[smallest] = tmp;
+          i = smallest;
+        }
+      }
+      return top;
+    };
+    const segStarts = [];
+    const segTags = [];
+    let ei = 0;
+    let prevTop = null;
+    while (ei < events.length) {
+      const pos = events[ei].pos;
+      while (ei < events.length && events[ei].pos === pos) {
+        const ev = events[ei++];
+        if (ev.add) heapPush(ev.k);
+        else closed[ev.k] = 1;
+      }
+      while (heap.length > 0 && closed[heap[0]]) heapPop();
+      const top = heap.length > 0 ? openTags[heap[0]] : null;
+      if (top !== prevTop) {
+        segStarts.push(pos);
+        segTags.push(top);
+        prevTop = top;
+      }
+    }
+    ix = { len: openTags.length, segStarts, segTags };
     OPEN_TAG_INDEX_CACHE.set(openTags, ix);
   }
+  const { segStarts, segTags } = ix;
+  if (segStarts.length === 0) return null;
   let lo = 0;
-  let hi = ix.order.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (openTags[ix.order[mid]].start < idx) lo = mid + 1;
-    else hi = mid;
-  }
-  let best = null;
-  let bestK = -1;
-  for (let p = lo - 1; p >= 0 && ix.maxEnd[p] > idx; p--) {
-    const k = ix.order[p];
-    const t = openTags[k];
-    if (!(idx < t.end)) continue;
-    const size = t.end - t.start;
-    const bestSize = best ? best.end - best.start : Infinity;
-    if (size < bestSize || (size === bestSize && k < bestK)) {
-      best = t;
-      bestK = k;
+  let hi = segStarts.length - 1;
+  let hit = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (segStarts[mid] <= idx) {
+      hit = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return best;
+  return hit >= 0 ? segTags[hit] : null;
 }
 
 export function extractClassAttributes(src, options = {}) {
@@ -4392,11 +4630,18 @@ export function extractClassAttributes(src, options = {}) {
   const attrRanges = [];
   let cursor = 0;
   let ctx = null;
+  let proseMerged = [];
   const openTagByStart = new Map();
   const openNonSelfClosingTagNames = new Set();
   const proseEndAt = (pos) => {
-    for (const [ps, pe] of ctx?.proseSpans || []) {
-      if (pos >= ps && pos < pe) return pe;
+    let lo = 0;
+    let hi = proseMerged.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const sp = proseMerged[mid];
+      if (pos < sp[0]) hi = mid - 1;
+      else if (pos >= sp[1]) lo = mid + 1;
+      else return sp[1];
     }
     return -1;
   };
@@ -4572,11 +4817,30 @@ export function extractClassAttributes(src, options = {}) {
     return { endIdx: -1, quasi: "", exprSpans: [] };
   };
 
+  const twDelimCache = new Map();
   const findBalancedDelimEnd = (openIdx, openCh, closeCh) => {
+    let modeMap = null;
+    if (openCh !== closeCh && s.length >= 256) {
+      const modeKey = `${openCh}${closeCh}`;
+      modeMap = twDelimCache.get(modeKey);
+      if (!modeMap) {
+        modeMap = new Map();
+        twDelimCache.set(modeKey, modeMap);
+      }
+      const hit = modeMap.get(openIdx);
+      if (hit !== undefined) return hit;
+    }
     let depth = 1;
     let q = null;
     let lastSig = openCh;
     const parenStack = [];
+    const openStack = modeMap ? [openIdx] : null;
+    const failAll = () => {
+      if (modeMap && openStack) {
+        for (const o of openStack) modeMap.set(o, -1);
+      }
+      return -1;
+    };
     let i = openIdx + 1;
     while (i < s.length && depth > 0) {
       const ch = s[i];
@@ -4587,7 +4851,7 @@ export function extractClassAttributes(src, options = {}) {
         }
         if (q === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
           const subEnd = findBalancedDelimEnd(i + 1, "{", "}");
-          if (subEnd === -1) return -1;
+          if (subEnd === -1) return failAll();
           lastSig = "}";
           i = subEnd + 1;
           continue;
@@ -4609,7 +4873,7 @@ export function extractClassAttributes(src, options = {}) {
       }
       if (ch === "/" && s[i + 1] === "*") {
         const endC = s.indexOf("*/", i + 2);
-        if (endC === -1) return -1;
+        if (endC === -1) return failAll();
         i = endC + 2;
         continue;
       }
@@ -4620,9 +4884,15 @@ export function extractClassAttributes(src, options = {}) {
         continue;
       }
       if (ch === '"' || ch === "'" || ch === "`") q = ch;
-      else if (ch === openCh) depth++;
-      else if (ch === closeCh) {
+      else if (ch === openCh) {
+        depth++;
+        if (openStack) openStack.push(i);
+      } else if (ch === closeCh) {
         depth--;
+        if (openStack && openStack.length > 0) {
+          const o = openStack.pop();
+          if (i - o >= 16) modeMap.set(o, i);
+        }
         if (depth === 0) return i;
       }
       if (!q) {
@@ -4637,7 +4907,7 @@ export function extractClassAttributes(src, options = {}) {
       }
       i++;
     }
-    return -1;
+    return failAll();
   };
 
   const splitTopLevelSpan = (start, end, sepChar) => {
@@ -4710,7 +4980,21 @@ export function extractClassAttributes(src, options = {}) {
     return parts;
   };
 
-  const scanFallbackLiterals = (start, end, results) => {
+  const hasPrevEq = (lo, idx) => {
+    let k = idx - 1;
+    while (k >= lo && /\s/.test(s[k])) k--;
+    return k - 1 >= lo && s[k] === "=" && (s[k - 1] === "=" || s[k - 1] === "!");
+  };
+  const hasNextEq = (idx, hi) => {
+    let k = idx;
+    while (k < hi && /\s/.test(s[k])) k++;
+    if (k + 1 >= hi || (s[k] !== "=" && s[k] !== "!") || s[k + 1] !== "=") return false;
+    const after = k + 2 < hi && s[k + 2] === "=" ? k + 3 : k + 2;
+    return after >= hi || s[after] !== "=";
+  };
+
+  const scanFallbackLiterals = (start, end, results, depth = 0) => {
+    if (depth > 64) return;
     let i = start;
     let lastSig = "";
     const parenStack = [];
@@ -4739,8 +5023,8 @@ export function extractClassAttributes(src, options = {}) {
       if (ch === '"' || ch === "'") {
         const endQ = findQuotedEnd(i);
         if (endQ === -1 || endQ >= end) break;
-        const prevEq = /(?:===|!==|==|!=)\s*$/.test(s.slice(start, i));
-        const nextEq = /^\s*(?:===|!==|==|!=)(?!=)/.test(s.slice(endQ + 1, end));
+        const prevEq = hasPrevEq(start, i);
+        const nextEq = hasNextEq(endQ + 1, end);
         if (!prevEq && !nextEq) {
           results.push({
             contentStart: i + 1,
@@ -4758,8 +5042,8 @@ export function extractClassAttributes(src, options = {}) {
       if (ch === "`") {
         const tpl = scanTemplateInfo(i);
         if (tpl.endIdx === -1 || tpl.endIdx >= end) break;
-        const prevEq = /(?:===|!==|==|!=)\s*$/.test(s.slice(start, i));
-        const nextEq = /^\s*(?:===|!==|==|!=)(?!=)/.test(s.slice(tpl.endIdx + 1, end));
+        const prevEq = hasPrevEq(start, i);
+        const nextEq = hasNextEq(tpl.endIdx + 1, end);
         if (!prevEq && !nextEq) {
           results.push({
             contentStart: i + 1,
@@ -4771,7 +5055,7 @@ export function extractClassAttributes(src, options = {}) {
           });
         }
         for (const [es, ee] of tpl.exprSpans) {
-          scanFallbackLiterals(es, ee, results);
+          scanFallbackLiterals(es, ee, results, depth + 1);
         }
         lastSig = "`";
         i = tpl.endIdx + 1;
@@ -5027,10 +5311,28 @@ export function extractClassAttributes(src, options = {}) {
     return out;
   };
 
+  const lastGtInSrc = s.lastIndexOf(">");
+  const failedOptGenPos = new Set();
   function skipOptionalTsGenericAt(idx) {
     let gp = idx;
     while (gp < s.length && /\s/.test(s[gp])) gp++;
-    if (s[gp] !== "<") return gp;
+    if (gp >= s.length || s[gp] !== "<") return gp;
+    if (lastGtInSrc === -1 || gp >= lastGtInSrc || failedOptGenPos.has(gp)) return -1;
+    const nestedLts = [{ pos: gp, p: 0, b: 0, br: 0 }];
+    const failAll = () => {
+      for (const ent of nestedLts) failedOptGenPos.add(ent.pos);
+      return -1;
+    };
+    const dropClosedNestedLts = () => {
+      while (
+        nestedLts.length > 0 &&
+        (nestedLts[nestedLts.length - 1].p > gParen ||
+          nestedLts[nestedLts.length - 1].b > gBrack ||
+          nestedLts[nestedLts.length - 1].br > gBrace)
+      ) {
+        failedOptGenPos.add(nestedLts.pop().pos);
+      }
+    };
     let angle = 1;
     let gq = null;
     let gParen = 0;
@@ -5048,21 +5350,54 @@ export function extractClassAttributes(src, options = {}) {
         gp++;
         continue;
       }
+      if (gc === "=" && s[gp + 1] === ">") {
+        gp += 2;
+        continue;
+      }
       if (gc === '"' || gc === "'" || gc === "`") gq = gc;
       else if (gc === "(") gParen++;
-      else if (gc === ")") gParen = Math.max(0, gParen - 1);
-      else if (gc === "[") gBrack++;
-      else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
-      else if (gc === "{") gBrace++;
-      else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
-      else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
-        if (gc === "<") angle++;
-        else if (gc === ">" && s[gp - 1] !== "=") angle--;
-        else if (gc === ";") return -1;
+      else if (gc === ")") {
+        if (gParen === 0) return failAll();
+        gParen--;
+        dropClosedNestedLts();
+      } else if (gc === "[") gBrack++;
+      else if (gc === "]") {
+        if (gBrack === 0) return failAll();
+        gBrack--;
+        dropClosedNestedLts();
+      } else if (gc === "{") gBrace++;
+      else if (gc === "}") {
+        if (gBrace === 0) return failAll();
+        gBrace--;
+        dropClosedNestedLts();
+      } else if (gc === "<") {
+        nestedLts.push({ pos: gp, p: gParen, b: gBrack, br: gBrace });
+        if (gParen === 0 && gBrack === 0 && gBrace === 0) angle++;
+      } else if (gc === ">" && s[gp - 1] !== "=") {
+        const top = nestedLts[nestedLts.length - 1];
+        if (top && top.p === gParen && top.b === gBrack && top.br === gBrace) nestedLts.pop();
+        if (gParen === 0 && gBrack === 0 && gBrace === 0) angle--;
+      } else if (
+        gParen === 0 &&
+        gBrack === 0 &&
+        gBrace === 0 &&
+        (gc === ";" ||
+          gc === "+" ||
+          gc === "*" ||
+          gc === "%" ||
+          gc === "^" ||
+          gc === "~" ||
+          (gc === "=" && s[gp + 1] !== ">" && s[gp + 1] !== "=") ||
+          (gc === "&" && s[gp + 1] === "&") ||
+          (gc === "|" && s[gp + 1] === "|") ||
+          (gc === "?" && s[gp + 1] === "?") ||
+          ((gc === "=" || gc === "!") && s[gp + 1] === "="))
+      ) {
+        return failAll();
       }
       gp++;
     }
-    if (angle !== 0) return -1;
+    if (angle !== 0) return failAll();
     while (gp < s.length && /\s/.test(s[gp])) gp++;
     return gp;
   }
@@ -5074,25 +5409,36 @@ export function extractClassAttributes(src, options = {}) {
         )
       : x?.content || "";
 
-  const scanExpr = (start, end, isCond, results, altGroupsOut = null) => {
+  const scanExpr = (start, end, isCond, results, altGroupsOut = null, depth = 0) => {
     let l = start;
     let r = end;
+    if (depth > 64) {
+      scanFallbackLiterals(l, r, results);
+      return;
+    }
     while (true) {
-      while (l < r && /\s/.test(s[l])) l++;
-      while (r > l && /\s/.test(s[r - 1])) r--;
-      const tailMatch = /\s*\.\s*(?:filter\s*\(\s*Boolean\s*\)|join\s*\(\s*(?:"\s+"|'\s+'|`\s+`)\s*\)|trim\s*\(\s*\))\s*$/.exec(s.slice(l, r));
-      if (tailMatch && tailMatch[0].length < r - l) {
-        r -= tailMatch[0].length;
-        continue;
+      while (true) {
+        while (l < r && /\s/.test(s[l])) l++;
+        while (r > l && /\s/.test(s[r - 1])) r--;
+        if (l < r && s[l] === "(" && s[r - 1] === ")" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
+          l++;
+          r--;
+          continue;
+        }
+        break;
+      }
+      if (l < r && s[r - 1] === ")") {
+        const tailMatch = /\s*\.\s*(?:filter\s*\(\s*Boolean\s*\)|join\s*\(\s*(?:"\s+"|'\s+'|`\s+`)\s*\)|trim\s*\(\s*\))\s*$/.exec(
+          s.slice(Math.max(l, r - 256), r)
+        );
+        if (tailMatch && tailMatch[0].length < r - l) {
+          r -= tailMatch[0].length;
+          continue;
+        }
       }
       const nextR = ciStripTrailingTsCastEnd(s, l, r, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
       if (nextR !== r) {
         r = nextR;
-        continue;
-      }
-      if (l < r && s[l] === "(" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
-        l++;
-        r--;
         continue;
       }
       break;
@@ -5122,14 +5468,16 @@ export function extractClassAttributes(src, options = {}) {
           isJsString: true,
         });
         for (const [es, ee] of tpl.exprSpans) {
-          scanExpr(es, ee, isCond, results, altGroupsOut);
+          scanExpr(es, ee, isCond, results, altGroupsOut, depth + 1);
         }
         return;
       }
     }
     if (hasTopLevelConditionalOp(l, r)) {
       const splitByPrecedence = () => {
-        const findTernaryPair = () => {
+        const findTernaryChain = () => {
+          const arms = [];
+          let curStart = l;
           let qPos = -1;
           let tDepth = 0;
           let paren = 0;
@@ -5197,10 +5545,9 @@ export function extractClassAttributes(src, options = {}) {
               } else if (c === ":" && tDepth > 0) {
                 tDepth--;
                 if (tDepth === 0 && qPos !== -1) {
-                  return [
-                    [qPos + 1, k],
-                    [k + 1, r],
-                  ];
+                  arms.push([qPos + 1, k]);
+                  curStart = k + 1;
+                  qPos = -1;
                 }
                 lastSig = c;
               } else if (!/\s/.test(c)) {
@@ -5211,10 +5558,11 @@ export function extractClassAttributes(src, options = {}) {
             }
             k++;
           }
-          return [];
+          if (arms.length > 0) arms.push([curStart, r]);
+          return arms;
         };
-        const tSpans = findTernaryPair();
-        if (tSpans.length > 0) return { isTernary: tSpans.length === 2, branches: tSpans };
+        const tSpans = findTernaryChain();
+        if (tSpans.length >= 2) return { isTernary: true, branches: tSpans };
 
         const findOps = (mode) => {
           const ops = [];
@@ -5310,11 +5658,12 @@ export function extractClassAttributes(src, options = {}) {
       if (branches.length > 0) {
         const allBranchLits = [];
         const armVariantLists = [];
+        let totalArmVariants = 0;
         let armsExceeded = false;
         for (const [bs, be] of branches) {
           const brLits = [];
           const brAltGroups = [];
-          scanExpr(bs, be, false, brLits, brAltGroups);
+          scanExpr(bs, be, false, brLits, brAltGroups, depth + 1);
           const brUncond = brLits.filter((x) => x.unconditional);
           if (brLits.length > 0) {
             for (const lit of brLits) {
@@ -5341,7 +5690,7 @@ export function extractClassAttributes(src, options = {}) {
               for (const v of variants) {
                 for (const b of grp) {
                   next.push([v, b].filter(Boolean).join(" ").trim());
-                  if (next.length > 16) {
+                  if (totalArmVariants + next.length > 16) {
                     armsExceeded = true;
                     break;
                   }
@@ -5351,11 +5700,15 @@ export function extractClassAttributes(src, options = {}) {
               if (armsExceeded) break;
               variants = next;
             }
-            armVariantLists.push(variants);
+            if (!armsExceeded) {
+              totalArmVariants += variants.length;
+              if (totalArmVariants > 16) armsExceeded = true;
+              else armVariantLists.push(variants);
+            }
           }
         }
-        if (isTernary && altGroupsOut && !isCond && !armsExceeded && armVariantLists.length === 2) {
-          const combined = [...armVariantLists[0], ...armVariantLists[1]];
+        if (isTernary && altGroupsOut && !isCond && !armsExceeded && armVariantLists.length >= 2) {
+          const combined = armVariantLists.flat();
           if (combined.length >= 2 && combined.length <= 16 && combined.every((v) => v.trim().length > 0)) {
             altGroupsOut.push(combined);
             for (const lit of allBranchLits) {
@@ -5371,7 +5724,7 @@ export function extractClassAttributes(src, options = {}) {
     }
     if (s[l] === "[" && findBalancedDelimEnd(l, "[", "]") === r - 1) {
       for (const [ps, pe] of splitTopLevelSpan(l + 1, r - 1, ",")) {
-        scanExpr(ps, pe, isCond, results, altGroupsOut);
+        scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
       }
       return;
     }
@@ -5452,9 +5805,9 @@ export function extractClassAttributes(src, options = {}) {
         }
         const entryCond = isCond || rhsTrim !== "true";
         if (s[ks] === "[" && findBalancedDelimEnd(ks, "[", "]") === ke - 1) {
-          scanExpr(ks + 1, ke - 1, entryCond, results, entryCond ? null : altGroupsOut);
+          scanExpr(ks + 1, ke - 1, entryCond, results, entryCond ? null : altGroupsOut, depth + 1);
         } else if (s[ks] === '"' || s[ks] === "'" || s[ks] === "`") {
-          scanExpr(ks, ke, entryCond, results, entryCond ? null : altGroupsOut);
+          scanExpr(ks, ke, entryCond, results, entryCond ? null : altGroupsOut, depth + 1);
         } else if (ks < ke && /^[A-Za-z0-9_$-]+$/.test(s.slice(ks, ke))) {
           results.push({
             contentStart: ks,
@@ -5472,7 +5825,7 @@ export function extractClassAttributes(src, options = {}) {
       const openP = skipOptionalTsGenericAt(l + helperMatch[0].length);
       if (openP !== -1 && openP < r && s[openP] === "(" && findBalancedDelimEnd(openP, "(", ")") === r - 1) {
         for (const [ps, pe] of splitTopLevelSpan(openP + 1, r - 1, ",")) {
-          scanExpr(ps, pe, isCond, results, altGroupsOut);
+          scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
         }
         return;
       }
@@ -5480,7 +5833,7 @@ export function extractClassAttributes(src, options = {}) {
     const addParts = splitTopLevelSpan(l, r, "+");
     if (addParts.length > 1) {
       for (const [ps, pe] of addParts) {
-        scanExpr(ps, pe, isCond, results, altGroupsOut);
+        scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
       }
       return;
     }
@@ -5497,6 +5850,7 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   ctx = options.markupCtx || scanMarkupContexts(s, options);
+  proseMerged = mergeSortedSpans(ctx.proseSpans);
   for (const t of ctx.openTags) {
     openTagByStart.set(t.start, t);
     const rawTag = s.slice(t.start, t.end);
@@ -5561,34 +5915,132 @@ export function extractClassAttributes(src, options = {}) {
   }
   const joinSibs = (...parts) => parts.filter(Boolean).join(" ").trim();
 
+  const REL_SIB_RE =
+    /(?:focus|ring|outline|border|bg-|text-|shadow|underline|decoration|dark:|hover:|active:|transition|duration|ease|delay|animate|sr-only|pointer-events|cursor|opacity|appearance|accent-|caret-|fill-|stroke-|divide-|from-|via-|to-|color|placeholder|aria-|data-|group-|peer-)/i;
+  const splitSibTokens = (txt) => {
+    const res = [];
+    let curStart = -1;
+    let q = null;
+    let br = 0;
+    for (let k = 0; k < txt.length; k++) {
+      const c = txt[k];
+      if (q) {
+        if (c === "\\" && k + 1 < txt.length) {
+          k++;
+          continue;
+        }
+        if (c === q) q = null;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") {
+        if (curStart === -1) curStart = k;
+        q = c;
+      } else if (c === "[") {
+        if (curStart === -1) curStart = k;
+        br++;
+      } else if (c === "]") {
+        if (curStart === -1) curStart = k;
+        if (br > 0) br--;
+      } else if (br === 0 && /\s/.test(c)) {
+        if (curStart !== -1) {
+          res.push(txt.slice(curStart, k));
+          curStart = -1;
+        }
+      } else if (curStart === -1) {
+        curStart = k;
+      }
+    }
+    if (curStart !== -1) res.push(txt.slice(curStart));
+    return res;
+  };
+  const buildOtherStringsForLarge = (texts, extraStr = "") => {
+    const tokFreq = new Map();
+    const uniqOrder = [];
+    const perItemToks = texts.map((txt) => {
+      const toks = [];
+      const seenItem = new Set();
+      if (txt) {
+        for (const t of splitSibTokens(String(txt))) {
+          if (!t || seenItem.has(t)) continue;
+          seenItem.add(t);
+          toks.push(t);
+          const prev = tokFreq.get(t) || 0;
+          if (prev === 0) uniqOrder.push(t);
+          tokFreq.set(t, prev + 1);
+        }
+      }
+      return toks;
+    });
+    const relPool = uniqOrder.length > 128 ? uniqOrder.filter((t) => REL_SIB_RE.test(t)).slice(0, 128) : uniqOrder;
+    const allPooled = relPool.length === 0 && uniqOrder.length > 0 ? uniqOrder.slice(0, 128) : relPool;
+    const poolSet = new Set(allPooled);
+    const allJoined = joinSibs(allPooled.join(" "), extraStr);
+    const sibCache = new Map();
+    return {
+      allJoined,
+      forIndex(idx) {
+        const toks = perItemToks[idx];
+        let exclKey = "";
+        for (const t of toks) {
+          if (tokFreq.get(t) === 1 && poolSet.has(t)) {
+            exclKey += (exclKey ? "\0" : "") + t;
+          }
+        }
+        if (!exclKey) return allJoined;
+        let cached = sibCache.get(exclKey);
+        if (cached !== undefined) return cached;
+        const exclSet = new Set(exclKey.split("\0"));
+        cached = joinSibs(allPooled.filter((t) => !exclSet.has(t)).join(" "), extraStr);
+        sibCache.set(exclKey, cached);
+        return cached;
+      },
+    };
+  };
+
   const emitExprLits = (exprLits, extraUncond = "", extraAltGroups = []) => {
     const dirSib = activeTagForEmit ? (svelteSiblingsByTag.get(activeTagForEmit) || []).join(" ") : "";
     const combinedExtra = joinSibs(extraUncond, dirSib);
     const exprAltGroups = Array.isArray(exprLits.altGroups) ? exprLits.altGroups : [];
     recordTagAttrAltGroups(activeTagForEmit, exprAltGroups);
-    const attrLevelAlts = dedupeAltGroups(exprAltGroups, extraAltGroups);
+    const attrLevelAlts = exprAltGroups.length > 0 || extraAltGroups.length > 0 ? dedupeAltGroups(exprAltGroups, extraAltGroups) : [];
     const uncond = exprLits.filter((x) => x.unconditional);
-    const uncondJoined = [
-      ...uncond.map((x) => maskedLitText(x)),
-      ...(combinedExtra ? [combinedExtra] : []),
-    ]
-      .filter(Boolean)
-      .join(" ");
+    const largeOther = uncond.length > 32 ? buildOtherStringsForLarge(uncond.map((u) => maskedLitText(u)), combinedExtra) : null;
+    const uncondIdx = largeOther ? new Map(uncond.map((u, idx) => [u, idx])) : null;
+    const uncondJoined = largeOther
+      ? largeOther.allJoined
+      : [
+          ...uncond.map((x) => maskedLitText(x)),
+          ...(combinedExtra ? [combinedExtra] : []),
+        ]
+          .filter(Boolean)
+          .join(" ");
+    const sharedAllAlts = exprAltGroups.length > 0 || extraAltGroups.length > 0 ? attrLevelAlts : [];
     for (const lit of exprLits) {
-      const siblingClasses = lit.unconditional
-        ? [
-            ...uncond.filter((u) => u !== lit).map((u) => maskedLitText(u)),
-            lit.localSiblingClasses || "",
-            ...(combinedExtra ? [combinedExtra] : []),
-          ]
-            .filter(Boolean)
-            .join(" ")
-        : [uncondJoined, lit.localSiblingClasses || ""].filter(Boolean).join(" ");
-      const sibAlts = dedupeAltGroups(
-        lit.localSiblingAltGroups,
-        exprAltGroups.filter((g) => !lit._ownAltGroups?.has(g)),
-        extraAltGroups
-      );
+      let siblingClasses;
+      if (lit.unconditional) {
+        const baseOthers = largeOther
+          ? largeOther.forIndex(uncondIdx.get(lit))
+          : [
+              ...uncond.filter((u) => u !== lit).map((u) => maskedLitText(u)),
+              ...(combinedExtra ? [combinedExtra] : []),
+            ]
+              .filter(Boolean)
+              .join(" ");
+        siblingClasses = joinSibs(baseOthers, lit.localSiblingClasses || "");
+      } else {
+        siblingClasses = joinSibs(uncondJoined, lit.localSiblingClasses || "");
+      }
+      const hasLitAlts = Array.isArray(lit.localSiblingAltGroups) && lit.localSiblingAltGroups.length > 0;
+      const sibAlts =
+        exprAltGroups.length === 0 && !hasLitAlts && extraAltGroups.length === 0
+          ? []
+          : !hasLitAlts && (!lit._ownAltGroups || lit._ownAltGroups.size === 0)
+          ? sharedAllAlts
+          : dedupeAltGroups(
+              lit.localSiblingAltGroups,
+              exprAltGroups.filter((g) => !lit._ownAltGroups?.has(g)),
+              extraAltGroups
+            );
       emitEntryToOut(activeTagForEmit, {
         contentStart: lit.contentStart,
         contentEnd: lit.contentEnd,
@@ -5608,19 +6060,28 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   const findInnermostOpenTag = (idx) => innermostOpenTagAt(ctx.openTags, idx);
-  const inAnySpan = (idx, spans) => {
-    for (const [ss, se] of spans) {
-      if (idx >= ss && idx < se) return true;
+  const jsStrMerged = mergeSortedSpans(ctx.jsStringSpans);
+  const openTagAttrValMerged = mergeSortedSpans(ctx.openTags.flatMap((t) => t.attrValueSpans || []));
+  const tagAttrSpanCache = new WeakMap();
+  const getSortedTagAttrSpans = (tag) => {
+    let spans = tagAttrSpanCache.get(tag);
+    if (!spans) {
+      spans = mergeSortedSpans(tag.attrValueSpans || []);
+      tagAttrSpanCache.set(tag, spans);
     }
-    return false;
+    return spans;
   };
-  const isHelperBlockedPos = (idx) => {
-    if (inAnySpan(idx, ctx.proseSpans) || inAnySpan(idx, ctx.jsStringSpans)) return true;
-    for (const t of ctx.openTags) {
-      if (idx > t.start && idx < t.end && inAnySpan(idx, t.attrValueSpans)) return true;
+  const tagExprSpanCache = new WeakMap();
+  const getSortedTagExprSpans = (tag) => {
+    let spans = tagExprSpanCache.get(tag);
+    if (!spans) {
+      spans = mergeSortedSpans((tag.exprSpans || []).map((ex) => [ex.start, ex.end]));
+      tagExprSpanCache.set(tag, spans);
     }
-    return false;
+    return spans;
   };
+  const isHelperBlockedPos = (idx) =>
+    hasSortedSpanAt(proseMerged, idx) || hasSortedSpanAt(jsStrMerged, idx) || hasSortedSpanAt(openTagAttrValMerged, idx);
 
   const isHtmlOnly =
     /\.html?$/i.test(String(options.filePath || "")) ||
@@ -5635,8 +6096,8 @@ export function extractClassAttributes(src, options = {}) {
     if (m.index < cursor) continue;
     const tag = findInnermostOpenTag(m.index);
     if (!tag) continue;
-    if (inAnySpan(m.index, tag.attrValueSpans)) continue;
-    if (tag.exprSpans.some((ex) => m.index >= ex.start && m.index < ex.end)) continue;
+    if (hasSortedSpanAt(getSortedTagAttrSpans(tag), m.index)) continue;
+    if (hasSortedSpanAt(getSortedTagExprSpans(tag), m.index)) continue;
     let i = m.index + m[0].length;
     while (i < s.length && /\s/.test(s[i])) i++;
     const ch = s[i];
@@ -5849,8 +6310,11 @@ export function extractClassAttributes(src, options = {}) {
     for (const e of tagEntries) delete e._attrGroup;
   }
   if (options.includeHelpers) {
+    const attrRangeTree = buildIntervalTree(
+      attrRanges.filter((r) => r && r.end > r.start).map((r) => ({ s: r.start, e: r.end, v: r }))
+    );
     const insideAttr = (idx) =>
-      attrRanges.some((r) => idx >= r.start && idx < r.end && findInnermostOpenTag(idx) === r.tag);
+      someIntervalContaining(attrRangeTree, idx, idx + 1, (r) => findInnermostOpenTag(idx) === r.tag);
     const findTopLevelColonInSpan = (l, r) => {
       let p = 0;
       let b = 0;
@@ -5922,16 +6386,19 @@ export function extractClassAttributes(src, options = {}) {
       let cl = ns;
       let cr = ne;
       while (true) {
-        while (cl < cr && /\s/.test(s[cl])) cl++;
-        while (cr > cl && /\s/.test(s[cr - 1])) cr--;
+        while (true) {
+          while (cl < cr && /\s/.test(s[cl])) cl++;
+          while (cr > cl && /\s/.test(s[cr - 1])) cr--;
+          if (cl < cr && s[cl] === "(" && s[cr - 1] === ")" && findBalancedDelimEnd(cl, "(", ")") === cr - 1) {
+            cl++;
+            cr--;
+            continue;
+          }
+          break;
+        }
         const nextCr = ciStripTrailingTsCastEnd(s, cl, cr, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
         if (nextCr !== cr) {
           cr = nextCr;
-          continue;
-        }
-        if (cl < cr && s[cl] === "(" && findBalancedDelimEnd(cl, "(", ")") === cr - 1) {
-          cl++;
-          cr--;
           continue;
         }
         break;
@@ -5970,16 +6437,19 @@ export function extractClassAttributes(src, options = {}) {
       let l = ns;
       let r = ne;
       while (true) {
-        while (l < r && /\s/.test(s[l])) l++;
-        while (r > l && /\s/.test(s[r - 1])) r--;
+        while (true) {
+          while (l < r && /\s/.test(s[l])) l++;
+          while (r > l && /\s/.test(s[r - 1])) r--;
+          if (l < r && s[l] === "(" && s[r - 1] === ")" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
+            l++;
+            r--;
+            continue;
+          }
+          break;
+        }
         const nextR = ciStripTrailingTsCastEnd(s, l, r, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
         if (nextR !== r) {
           r = nextR;
-          continue;
-        }
-        if (l < r && s[l] === "(" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
-          l++;
-          r--;
           continue;
         }
         break;
@@ -6121,14 +6591,46 @@ export function extractClassAttributes(src, options = {}) {
       } else {
         const argSlice = isCva ? args.slice(0, 1) : args;
         const argGroups = argSlice.map(([ps, pe]) => collectExprLits(ps, pe));
-        for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
-          const otherArgsUncond = argGroups
-            .filter((_, idx) => idx !== gIdx)
-            .flatMap((g) => g.filter((x) => x.unconditional).map((x) => maskedLitText(x)))
-            .join(" ")
-            .trim();
-          const otherArgsAltGroups = dedupeAltGroups(...argGroups.filter((_, idx) => idx !== gIdx).map((g) => g.altGroups));
-          emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+        if (argGroups.length > 32) {
+          const perArgUncond = argGroups.map((g) =>
+            g
+              .filter((x) => x.unconditional)
+              .map((x) => maskedLitText(x))
+              .join(" ")
+              .trim()
+          );
+          const otherSibs = buildOtherStringsForLarge(perArgUncond);
+          const groupsWithAlts = [];
+          for (let i = 0; i < argGroups.length; i++) {
+            if (Array.isArray(argGroups[i].altGroups) && argGroups[i].altGroups.length > 0) groupsWithAlts.push(i);
+          }
+          const allCombinedAlts =
+            groupsWithAlts.length > 0
+              ? dedupeAltGroups(...groupsWithAlts.slice(0, 64).map((idx) => argGroups[idx].altGroups))
+              : [];
+          for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
+            const otherArgsUncond = otherSibs.forIndex(gIdx);
+            let otherArgsAltGroups = [];
+            if (groupsWithAlts.length > 0) {
+              const ownHas = Array.isArray(argGroups[gIdx].altGroups) && argGroups[gIdx].altGroups.length > 0;
+              otherArgsAltGroups = !ownHas
+                ? allCombinedAlts
+                : groupsWithAlts.length <= 32
+                ? dedupeAltGroups(...groupsWithAlts.filter((idx) => idx !== gIdx).map((idx) => argGroups[idx].altGroups))
+                : allCombinedAlts;
+            }
+            emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+          }
+        } else {
+          for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
+            const otherArgsUncond = argGroups
+              .filter((_, idx) => idx !== gIdx)
+              .flatMap((g) => g.filter((x) => x.unconditional).map((x) => maskedLitText(x)))
+              .join(" ")
+              .trim();
+            const otherArgsAltGroups = dedupeAltGroups(...argGroups.filter((_, idx) => idx !== gIdx).map((g) => g.altGroups));
+            emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+          }
         }
       }
       helperCursor = closeP + 1;
@@ -6142,91 +6644,32 @@ export function extractTailwindClassSpans(src, options = {}) {
 }
 
 function findBalancedSvelteExprEnd(srcStr, openIdx, openCh, closeCh) {
-  let depth = 1;
-  let q = null;
-  let lastSig = openCh;
-  const parenStack = [];
-  for (let k = openIdx + 1; k < srcStr.length; k++) {
-    const c = srcStr[k];
-    if (q) {
-      if (c === "\\" && k + 1 < srcStr.length) {
-        k += quotedEscLen(srcStr, k, srcStr.length) - 1;
-        continue;
-      }
-      if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
-        const se = findBalancedSvelteExprEnd(srcStr, k + 1, "{", "}");
-        if (se === -1) return -1;
-        k = se;
-        lastSig = "}";
-        continue;
-      }
-      if (c === q || (q !== "`" && c === "\n")) {
-        q = null;
-        lastSig = c;
-      }
-      continue;
-    }
-    if (c === "/" && srcStr[k + 1] === "*") {
-      const ce = srcStr.indexOf("*/", k + 2);
-      if (ce === -1) return -1;
-      k = ce + 1;
-      continue;
-    }
-    if (c === "/" && srcStr[k + 1] === "/") {
-      const nl = srcStr.indexOf("\n", k + 2);
-      if (nl === -1) return -1;
-      k = nl;
-      lastSig = "";
-      continue;
-    }
-    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, openIdx + 1);
-    if (reEnd !== -1) {
-      k = reEnd - 1;
-      lastSig = "/";
-      continue;
-    }
-    if (c === '"' || c === "'" || c === "`") q = c;
-    else if (c === "(") {
-      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(0, k - 16), k)));
-      if (openCh === "(") depth++;
-      lastSig = "(";
-    } else if (c === ")") {
-      const isCtrl = parenStack.length > 0 && parenStack.pop();
-      if (closeCh === ")") {
-        depth--;
-        if (depth === 0) return k;
-      }
-      lastSig = isCtrl ? "control)" : ")";
-    } else if (c === openCh) {
-      depth++;
-      lastSig = c;
-    } else if (c === closeCh) {
-      depth--;
-      if (depth === 0) return k;
-      lastSig = c;
-    } else if (!/\s/.test(c)) {
-      lastSig = c;
-    }
-  }
-  return -1;
+  return findBalancedDelimEndSimple(srcStr, openIdx, openCh, closeCh, false);
 }
 
-export function isStaticallyFalsySvelteExpr(rawExpr) {
+export function isStaticallyFalsySvelteExpr(rawExpr, depth = 0) {
+  if (depth > 48) return false;
   const stripOuter = (str) => {
-    let s0 = String(str || "").trim();
-    while (s0) {
-      const cut = ciStripTrailingTsCastEnd(s0, 0, s0.length, (src0, oi, oc, cc) => findBalancedSvelteExprEnd(src0, oi, oc, cc));
-      if (cut !== s0.length) {
-        s0 = s0.slice(0, cut).trim();
+    const raw = String(str || "").trim();
+    let l = 0;
+    let r = raw.length;
+    while (l < r) {
+      while (l < r && /\s/.test(raw[l])) l++;
+      while (r > l && /\s/.test(raw[r - 1])) r--;
+      if (l >= r) break;
+      const cut = ciStripTrailingTsCastEnd(raw, l, r, (src0, oi, oc, cc) => findBalancedDelimEndSimple(src0, oi, oc, cc, false));
+      if (cut !== r) {
+        r = cut;
         continue;
       }
-      if (s0.startsWith("(") && findBalancedSvelteExprEnd(s0, 0, "(", ")") === s0.length - 1) {
-        s0 = s0.slice(1, -1).trim();
+      if (raw[l] === "(" && findBalancedDelimEndSimple(raw, l, "(", ")", false) === r - 1) {
+        l++;
+        r--;
         continue;
       }
       break;
     }
-    return s0;
+    return raw.slice(l, r);
   };
   const e = stripOuter(rawExpr);
   if (!e) return false;
@@ -6251,7 +6694,7 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
         continue;
       }
       if (q === "`" && c === "$" && e[k + 1] === "{") {
-        const se = findBalancedSvelteExprEnd(e, k + 1, "{", "}");
+        const se = findBalancedDelimEndSimple(e, k + 1, "{", "}", false);
         if (se === -1) break;
         k = se;
         continue;
@@ -6307,15 +6750,18 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
     } else if (!/\s/.test(c)) lastSig = c;
   }
   if (qPos !== -1 && colPos !== -1) {
-    return isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(e.slice(colPos + 1));
+    return (
+      isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos), depth + 1) &&
+      isStaticallyFalsySvelteExpr(e.slice(colPos + 1), depth + 1)
+    );
   }
   if (topOrs.length > 0) {
     topOrs.push(e.slice(orStart));
-    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg));
+    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   if (topAnds.length > 0) {
     topAnds.push(e.slice(partStart));
-    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
+    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   return false;
 }
@@ -8281,11 +8727,11 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
       throw new Error(`External DS CSS list contains an empty path: ${rawP}`);
     }
     for (const p of parts) {
-      const candidates = [resolve(p)];
+      const candidates = [];
       for (const baseD of Array.isArray(extraBaseDirs) ? extraBaseDirs : []) {
         if (typeof baseD === "string" && baseD.trim()) candidates.push(resolve(baseD, p));
       }
-      candidates.push(resolve(startDir || ".", p));
+      candidates.push(resolve(startDir || ".", p), resolve(p));
       const chosen =
         candidates.find((c) => {
           try {
@@ -8294,8 +8740,20 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
             return false;
           }
         }) || candidates[0];
+      let chosenLst;
+      try {
+        chosenLst = lstatSync(chosen);
+      } catch {
+        throw new Error(`External DS CSS file not found: ${p}`);
+      }
       if (!existsSync(chosen) || !statSync(chosen).isFile()) {
         throw new Error(`External DS CSS file not found: ${p}`);
+      }
+      if (chosenLst.isSymbolicLink()) {
+        const chosenSt = statSync(chosen);
+        if (chosenSt.size > 5_000_000) throw new Error(`External DS CSS file exceeds 5 MB limit: ${chosen}`);
+      } else if (chosenLst.size > 5_000_000) {
+        throw new Error(`External DS CSS file exceeds 5 MB limit: ${chosen}`);
       }
       if (!seen.has(chosen)) {
         seen.add(chosen);
@@ -8315,6 +8773,8 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
   for (const p of paths) {
     let raw = "";
     try {
+      const st = statSync(p);
+      if (st.size > 5_000_000) continue;
       raw = readFileSync(p, "utf8");
     } catch {
       continue;
@@ -8805,30 +9265,37 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     if (bSegs.length === 0 || nSegs.length < bSegs.length) return false;
     if (!branchSubjectsCoversTarget(bSegs[bSegs.length - 1], nSegs[nSegs.length - 1])) return false;
     if (bSegs.length === 1) return true;
-    const matchAt = (bi, ni) => {
+    const stack = [[bSegs.length - 1, nSegs.length - 1]];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const [bi, ni] = stack.pop();
       if (bi === 0) return true;
+      const stateKey = `${bi}:${ni}`;
+      if (seen.has(stateKey)) continue;
+      seen.add(stateKey);
       const bc = bCombs[bi - 1];
       const bTarget = bSegs[bi - 1];
       if (bc === ">" || bc === "+") {
-        if (ni - 1 < 0 || nCombs[ni - 1] !== bc) return false;
-        return branchSubjectsCoversTarget(bTarget, nSegs[ni - 1]) && matchAt(bi - 1, ni - 1);
+        if (ni - 1 >= 0 && nCombs[ni - 1] === bc && branchSubjectsCoversTarget(bTarget, nSegs[ni - 1])) {
+          stack.push([bi - 1, ni - 1]);
+        }
+        continue;
       }
       if (bc === "~") {
         for (let k = ni - 1; k >= 0; k--) {
           if (nCombs[k] !== "+" && nCombs[k] !== "~") break;
-          if (branchSubjectsCoversTarget(bTarget, nSegs[k]) && matchAt(bi - 1, k)) return true;
+          if (branchSubjectsCoversTarget(bTarget, nSegs[k])) stack.push([bi - 1, k]);
         }
-        return false;
+        continue;
       }
       for (let k = ni - 1; k >= 0; k--) {
         const nc = nCombs[k];
-        if (nc === " " || nc === ">") {
-          if (branchSubjectsCoversTarget(bTarget, nSegs[k]) && matchAt(bi - 1, k)) return true;
+        if ((nc === " " || nc === ">") && branchSubjectsCoversTarget(bTarget, nSegs[k])) {
+          stack.push([bi - 1, k]);
         }
       }
-      return false;
-    };
-    return matchAt(bSegs.length - 1, nSegs.length - 1);
+    }
+    return false;
   };
   const extractNonFocusNotClauses = (sel) => {
     const clauses = new Set();
@@ -10249,7 +10716,7 @@ const NON_UI_INTERACTIVE_TAGS = new Set(["div", "span", "p", "section", "article
 const DISABLED_CSS_SELECTOR_RE =
   /(?<!\\):disabled(?![a-zA-Z0-9_-])|\[\s*(?:aria-disabled(?:\s*=\s*(?:["']?true["']?))?|disabled(?:\s*=\s*(?:["']?(?:true|disabled|)?["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-])/i;
 const CONTROL_CSS_SELECTOR_RE =
-  /(?:^|[\s>+~,.#[:])(?:button|input|select|textarea|summary)(?=$|[\s>+~,.#:[\]])|\.(?:[a-z0-9_-]*[-_])?(?:btn|button|cta|control|toggle|switch|checkbox|radio|input|select|textarea|tab|trigger)(?:[-_][a-z0-9_-]+)*(?=$|[\s>+~,.#:[\]])|\[\s*role\s*=\s*["']?(?:button|switch|checkbox|radio|menuitem|tab)["']?\s*\]/i;
+  /(?:^|[\s>+~,.#[:])(?:button|input|select|textarea|summary)(?=$|[\s>+~,.#:[\]])|\.(?:[a-z0-9_-]*[-_])?(?:btn|button|cta|control|toggle|switch|checkbox|radio|input|select|textarea|tab|trigger)(?:[-_][a-z0-9_-]+)?(?=$|[\s>+~,.#:[\]])|\[\s*role\s*=\s*["']?(?:button|switch|checkbox|radio|menuitem|tab)["']?\s*\]/i;
 const HOVER_DISABLED_GUARD_RE =
   /(?<!\\)(?::not\([^)]*(?::disabled\b|\[\s*(?:disabled|aria-disabled(?:\s*=\s*(?:["']?true["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-]))[^)]*\)|:enabled(?![a-zA-Z0-9_-]))/i;
 const TW_SPECTRAL_COLOR_RE =
@@ -10408,13 +10875,13 @@ function hasExternalSemanticCssFromPaths(startDir, dsCssPaths = [], extraBaseDir
   for (const rawP of explicitList) {
     if (typeof rawP !== "string" || !rawP.trim()) continue;
     for (const part of rawP.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const tries = [resolve(part)];
+      const tries = [];
       for (const bd of Array.isArray(extraBaseDirs) ? extraBaseDirs : []) {
         if (typeof bd === "string" && bd.trim()) tries.push(resolve(bd, part));
       }
-      tries.push(resolve(startDir || ".", part));
+      tries.push(resolve(startDir || ".", part), resolve(part));
       const hit = tries.find((c) => {
-        try { return existsSync(c) && statSync(c).isFile(); } catch { return false; }
+        try { return existsSync(c) && statSync(c).isFile() && statSync(c).size <= 5_000_000; } catch { return false; }
       });
       if (hit) candidates.push(hit);
     }
@@ -10425,6 +10892,7 @@ function hasExternalSemanticCssFromPaths(startDir, dsCssPaths = [], extraBaseDir
   let res = false;
   for (const p of candidates) {
     try {
+      if (statSync(p).size > 5_000_000) continue;
       const txt = readFileSync(p, "utf8");
       const clean = stripCommentsPreservingLines(txt, { filePath: p, allowJsx: false });
       if (/@theme\b|--[a-zA-Z0-9_-]+\s*:/i.test(clean)) {
@@ -10453,21 +10921,46 @@ export function discoverRepoHookContext(startDir, options = {}) {
   const safeRealDir = (d) => {
     try { return (realpathSync.native || realpathSync)(d); } catch { return resolve(d); }
   };
+  const isWithinReal = (parentReal, candidate) => {
+    try {
+      const cReal = (realpathSync.native || realpathSync)(candidate);
+      const ci = process.platform === "darwin" || process.platform === "win32";
+      const rel = relative(ci ? parentReal.toLowerCase() : parentReal, ci ? cReal.toLowerCase() : cReal);
+      return !rel || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+    } catch {
+      return false;
+    }
+  };
+
+  let insideGitRepo = false;
+  for (let probe = baseDir, l = 0; l < 14; l++, probe = dirname(probe)) {
+    if (existsSync(join(probe, ".git"))) {
+      insideGitRepo = true;
+      break;
+    }
+    if (dirname(probe) === probe) break;
+  }
 
   for (let lvl = 0; lvl < 14; lvl++) {
     const realCur = safeRealDir(cur);
     if (seenDirs.has(realCur)) break;
     seenDirs.add(realCur);
 
-    const rulesPath = join(cur, ".dsaf", "rules.json");
+    const dsafDir = join(cur, ".dsaf");
+    const rulesPath = join(dsafDir, "rules.json");
     if (existsSync(rulesPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          if (parsed.rtl === true) rtlFromRepo = true;
-          if (Array.isArray(parsed.componentSources)) {
-            for (const s of parsed.componentSources) {
-              if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+        if (!lstatSync(dsafDir).isSymbolicLink() && !lstatSync(rulesPath).isSymbolicLink() && isWithinReal(realCur, rulesPath)) {
+          const rulesSt = statSync(rulesPath);
+          if (rulesSt.isFile() && rulesSt.size <= 2_000_000) {
+            const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              if (parsed.rtl === true) rtlFromRepo = true;
+              if (Array.isArray(parsed.componentSources)) {
+                for (const s of parsed.componentSources) {
+                  if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+                }
+              }
             }
           }
         }
@@ -10475,15 +10968,21 @@ export function discoverRepoHookContext(startDir, options = {}) {
     }
 
     for (const i18nCandidate of ["i18n", "locales", "src/i18n", "src/locales", "i18n.config.ts", "i18n.config.js", "i18n.config.mjs", "next-i18next.config.js", "next-i18next.config.mjs"]) {
-      if (existsSync(join(cur, i18nCandidate))) rtlFromRepo = true;
+      const i18nPath = join(cur, i18nCandidate);
+      if (existsSync(i18nPath) && isWithinReal(realCur, i18nPath)) rtlFromRepo = true;
     }
     const pkgPath = join(cur, "package.json");
-    if (existsSync(pkgPath)) {
+    if (existsSync(pkgPath) && isWithinReal(realCur, pkgPath)) {
       try {
-        const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-        const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
-        for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
-          if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
+        if (!lstatSync(pkgPath).isSymbolicLink()) {
+          const pkgSt = statSync(pkgPath);
+          if (pkgSt.isFile() && pkgSt.size <= 2_000_000) {
+            const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+            const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
+            for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
+              if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
+            }
+          }
         }
       } catch {}
     }
@@ -10491,7 +10990,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
     if (!hasSemanticTokensFromRepo) {
       for (const tokJson of ["tokens.tokens.json", "tokens.json", "design-tokens.json"]) {
         const tp = join(cur, tokJson);
-        if (existsSync(tp)) {
+        if (existsSync(tp) && isWithinReal(realCur, tp)) {
           try {
             const st = statSync(tp);
             if (st.isFile() && st.size <= 512 * 1024) {
@@ -10510,11 +11009,12 @@ export function discoverRepoHookContext(startDir, options = {}) {
       if (!hasSemanticTokensFromRepo && existsSync(join(cur, "tokens"))) {
         try {
           const tokDir = join(cur, "tokens");
-          if (statSync(tokDir).isDirectory()) {
+          if (!lstatSync(tokDir).isSymbolicLink() && statSync(tokDir).isDirectory() && isWithinReal(realCur, tokDir)) {
             for (const f of readdirSync(tokDir)) {
               if (!f.endsWith(".json")) continue;
               const fp = join(tokDir, f);
-              if (statSync(fp).isFile()) {
+              const fst = lstatSync(fp);
+              if (!fst.isSymbolicLink() && fst.isFile() && fst.size <= 512 * 1024 && isWithinReal(realCur, fp)) {
                 const fText = readFileSync(fp, "utf8");
                 if (/"\$value"\s*:/.test(fText)) hasSemanticTokensFromRepo = true;
                 if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(fText)) hasMotionTokensFromRepo = true;
@@ -10540,7 +11040,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
           "styles/theme.css",
         ]) {
           const cp = join(cur, cssRel);
-          if (existsSync(cp)) {
+          if (existsSync(cp) && isWithinReal(realCur, cp)) {
             try {
               const st = statSync(cp);
               if (st.isFile() && st.size <= 512 * 1024) {
@@ -10554,13 +11054,14 @@ export function discoverRepoHookContext(startDir, options = {}) {
       }
     }
 
-    if (existsSync(join(cur, ".git"))) break;
+    if (!insideGitRepo || existsSync(join(cur, ".git"))) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
 
   if (!hasSemanticTokensFromRepo && existsSync(baseDir)) {
+    const baseReal = safeRealDir(baseDir);
     for (const cssRel of [
       "tokens.css",
       "design-tokens.css",
@@ -10576,6 +11077,8 @@ export function discoverRepoHookContext(startDir, options = {}) {
       const cp = join(baseDir, cssRel);
       if (existsSync(cp)) {
         try {
+          const lst = lstatSync(cp);
+          if (lst.isSymbolicLink() || !isWithinReal(baseReal, cp)) continue;
           const st = statSync(cp);
           if (st.isFile() && st.size <= 512 * 1024) {
             const cTxt = readFileSync(cp, "utf8");
@@ -10702,13 +11205,107 @@ function maskJsQuotedLiteralsPreservingLines(src) {
   return chars.join("");
 }
 
+function createBlockedPosChecker(markupCtx, includeAttrValues = true) {
+  let blockedIntervals = null;
+  const getBlockedIntervals = () => {
+    if (!blockedIntervals) {
+      const raw = [...(markupCtx?.proseSpans || []), ...(markupCtx?.jsStringSpans || [])];
+      if (includeAttrValues) {
+        for (const t of markupCtx?.openTags || []) {
+          if (t.attrValueSpans) for (const sp of t.attrValueSpans) raw.push(sp);
+        }
+      }
+      raw.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged = [];
+      for (const sp of raw) {
+        if (sp[0] >= sp[1]) continue;
+        if (merged.length > 0 && sp[0] <= merged[merged.length - 1][1]) {
+          if (sp[1] > merged[merged.length - 1][1]) merged[merged.length - 1][1] = sp[1];
+        } else {
+          merged.push([sp[0], sp[1]]);
+        }
+      }
+      blockedIntervals = merged;
+    }
+    return blockedIntervals;
+  };
+  return (idx) => {
+    const spans = getBlockedIntervals();
+    let lo = 0;
+    let hi = spans.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [a, b] = spans[mid];
+      if (idx < a) hi = mid - 1;
+      else if (idx >= b) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
+}
+
+function getSortedOpenTags(markupCtx) {
+  if (!markupCtx || !Array.isArray(markupCtx.openTags) || markupCtx.openTags.length === 0) return [];
+  let sorted = markupCtx.__hookSortedOpenTags;
+  if (!sorted || sorted.length !== markupCtx.openTags.length) {
+    sorted = [...markupCtx.openTags].sort((a, b) => a.start - b.start || b.end - a.end);
+    markupCtx.__hookSortedOpenTags = sorted;
+  }
+  return sorted;
+}
+
+function findEnclosingOpenTagSorted(markupCtx, idx) {
+  const sorted = getSortedOpenTags(markupCtx);
+  if (sorted.length === 0) return null;
+  let parent = markupCtx.__hookOpenTagParent;
+  if (!parent || parent.length !== sorted.length) {
+    parent = new Int32Array(sorted.length);
+    const stk = [];
+    for (let k = 0; k < sorted.length; k++) {
+      const t = sorted[k];
+      while (stk.length > 0 && sorted[stk[stk.length - 1]].end <= t.start) stk.pop();
+      parent[k] = stk.length > 0 ? stk[stk.length - 1] : -1;
+      stk.push(k);
+    }
+    markupCtx.__hookOpenTagParent = parent;
+  }
+  let lo = 0;
+  let hi = sorted.length - 1;
+  let k = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid].start < idx) {
+      k = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  while (k !== -1 && idx >= sorted[k].end) k = parent[k];
+  return k !== -1 ? sorted[k] : null;
+}
+
+function filterOpenTagsInSpan(markupCtx, bStart, bEnd) {
+  const sorted = getSortedOpenTags(markupCtx);
+  if (sorted.length === 0) return [];
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid].start < bStart) lo = mid + 1;
+    else hi = mid;
+  }
+  const out = [];
+  for (let k = lo; k < sorted.length && sorted[k].start < bEnd; k++) {
+    if (sorted[k].end <= bEnd) out.push(sorted[k]);
+  }
+  return out;
+}
+
 function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJsxForFile, filePath, findings) {
   const findBal = (srcStr, openIdx, oCh, cCh) =>
     findBalancedDelimEndSimple(srcStr, openIdx, oCh, cCh, allowJsxForFile, false, false);
-  const isBlockedCodePos = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+  const isBlockedCodePos = createBlockedPosChecker(markupCtx, true);
 
   const extractFnBodyFromOpenParen = (src, openParenIdx) => {
     const closeParen = findBal(src, openParenIdx, "(", ")");
@@ -10731,12 +11328,13 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
         else if (tc === ")") tp = Math.max(0, tp - 1);
         else if (tc === "[") tb++;
         else if (tc === "]") tb = Math.max(0, tb - 1);
-        else if (tp === 0 && tb === 0 && tbr === 0 && (tc === "{" || src.startsWith("=>", p))) break;
+        else if (tp === 0 && tb === 0 && tbr === 0 && (tc === ";" || tc === "{" || src.startsWith("=>", p))) break;
         else if (tc === "{") tbr++;
         else if (tc === "}") tbr = Math.max(0, tbr - 1);
         p++;
       }
     }
+    if (src[p] === ";") return null;
     if (src.startsWith("=>", p)) {
       p += 2;
       while (p < src.length && /\s/.test(src[p])) p++;
@@ -10746,35 +11344,30 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       if (endB === -1) return null;
       return src.slice(p + 1, endB);
     }
-    const rest = src.slice(p);
-    const semi = rest.search(/[;\n]/);
-    return semi === -1 ? rest : rest.slice(0, semi);
+    let semi = p;
+    while (semi < src.length && src[semi] !== ";" && src[semi] !== "\n") semi++;
+    return src.slice(p, semi);
   };
 
-  const resolveNamedHandlerBody = (identName) => {
-    const cleanId = String(identName || "").replace(/^this\./, "").trim();
-    if (!/^[A-Za-z_$][\w$]*$/.test(cleanId)) return null;
-    const esc = cleanId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const fnRe = new RegExp(
-      `(?:^|[;\\n{}])\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${esc}\\s*(?:<[^>]*>)?\\s*\\(`,
-      "g"
-    );
-    for (const fm of nonStyleClean.matchAll(fnRe)) {
-      if (isBlockedCodePos(fm.index)) continue;
+  let namedHandlerIndex = null;
+  const buildNamedHandlerIndex = () => {
+    const map = new Map();
+    const fnDeclRe = /(?:^|[;\n{}])\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/g;
+    for (const fm of nonStyleClean.matchAll(fnDeclRe)) {
+      const name = fm[1];
+      if (map.has(name) || isBlockedCodePos(fm.index)) continue;
       const openP = nonStyleClean.indexOf("(", fm.index);
       const body = extractFnBodyFromOpenParen(nonStyleClean, openP);
-      if (body !== null) return body;
+      if (body !== null) map.set(name, body);
     }
-    const varRe = new RegExp(
-      `(?:^|[;\\n{}])\\s*(?:export\\s+)?(?:const|let|var)\\s+${esc}\\s*(?::[^=\\n]+)?=\\s*(?:async\\s+)?`,
-      "g"
-    );
-    for (const vm of nonStyleClean.matchAll(varRe)) {
-      if (isBlockedCodePos(vm.index)) continue;
+    const varDeclRe = /(?:^|[;\n{}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(?:async\s+)?/g;
+    for (const vm of nonStyleClean.matchAll(varDeclRe)) {
+      const name = vm[1];
+      if (map.has(name) || isBlockedCodePos(vm.index)) continue;
       let p = vm.index + vm[0].length;
       if (nonStyleClean[p] === "(") {
         const body = extractFnBodyFromOpenParen(nonStyleClean, p);
-        if (body !== null) return body;
+        if (body !== null) map.set(name, body);
       } else {
         const idArrow = /^[A-Za-z_$][\w$]*\s*=>/.exec(nonStyleClean.slice(p, p + 128));
         if (idArrow) {
@@ -10782,22 +11375,41 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
           while (p < nonStyleClean.length && /\s/.test(nonStyleClean[p])) p++;
           if (nonStyleClean[p] === "{") {
             const endB = findBal(nonStyleClean, p, "{", "}");
-            if (endB !== -1) return nonStyleClean.slice(p + 1, endB);
+            if (endB !== -1) map.set(name, nonStyleClean.slice(p + 1, endB));
           } else {
-            const rest = nonStyleClean.slice(p);
-            const semi = rest.search(/[;\n]/);
-            return semi === -1 ? rest : rest.slice(0, semi);
+            let semi = p;
+            while (semi < nonStyleClean.length && nonStyleClean[semi] !== ";" && nonStyleClean[semi] !== "\n") semi++;
+            map.set(name, nonStyleClean.slice(p, semi));
           }
         }
       }
     }
-    return null;
+    return map;
+  };
+  const resolveNamedHandlerBody = (identName) => {
+    const cleanId = String(identName || "").replace(/^this\./, "").trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(cleanId)) return null;
+    if (!namedHandlerIndex) namedHandlerIndex = buildNamedHandlerIndex();
+    return namedHandlerIndex.get(cleanId) ?? null;
+  };
+  const bodyVerdictCache = new Map();
+  const isBodyUnguarded = (bodyToCheck, cacheKey = null) => {
+    if (!bodyToCheck) return false;
+    if (cacheKey && bodyVerdictCache.has(cacheKey)) return bodyVerdictCache.get(cacheKey);
+    let result = false;
+    if (IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) {
+      const guardScanSurface = maskJsQuotedLiteralsPreservingLines(bodyToCheck);
+      result = !IME_GUARD_RE.test(guardScanSurface);
+    }
+    if (cacheKey) bodyVerdictCache.set(cacheKey, result);
+    return result;
   };
 
   const inspectHandlerExpr = (rawExpr, reportOffset) => {
     const expr = String(rawExpr || "").trim();
     if (!expr) return;
     let bodyToCheck = null;
+    let verdictKey = null;
     if (/^(?:async\s+)?(?:\(|[A-Za-z_$][\w$]*\s*=>|function\b)/.test(expr)) {
       if (/^(?:async\s+)?(?:function\b|\()/.test(expr)) {
         const openP = expr.indexOf("(");
@@ -10810,18 +11422,22 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       if (bodyToCheck !== null && !IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) {
         const fwdM = /^(?:\{\s*(?:return\s+)?)?(?:this\.)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*;?\s*\}?$/.exec(bodyToCheck.trim());
         if (fwdM) {
-          const resolved = resolveNamedHandlerBody(fwdM[1]);
-          if (resolved !== null) bodyToCheck = resolved;
+          const fwdId = fwdM[1].trim();
+          const resolved = resolveNamedHandlerBody(fwdId);
+          if (resolved !== null) {
+            bodyToCheck = resolved;
+            verdictKey = `id:${fwdId}`;
+          }
         }
       }
     } else if (/^(?:this\.)?[A-Za-z_$][\w$]*$/.test(expr)) {
-      bodyToCheck = resolveNamedHandlerBody(expr);
+      const cleanId = expr.replace(/^this\./, "").trim();
+      bodyToCheck = resolveNamedHandlerBody(cleanId);
+      if (bodyToCheck !== null) verdictKey = `id:${cleanId}`;
     } else {
       bodyToCheck = expr;
     }
-    if (!bodyToCheck || !IME_TARGET_KEY_CHECK_RE.test(bodyToCheck)) return;
-    const guardScanSurface = maskJsQuotedLiteralsPreservingLines(bodyToCheck);
-    if (IME_GUARD_RE.test(guardScanSurface)) return;
+    if (!isBodyUnguarded(bodyToCheck, verdictKey)) return;
     const ln = offsetToLine(cleanComments, reportOffset);
     if (seenLines.has(ln)) return;
     seenLines.add(ln);
@@ -10909,10 +11525,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
   if (!allowJsxForFile || !markupCtx || markupCtx.openTags.length === 0) return;
   const findBal = (srcStr, openIdx, oCh, cCh) =>
     findBalancedDelimEndSimple(srcStr, openIdx, oCh, cCh, allowJsxForFile, false, false);
-  const isBlockedCodePos = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+  const isBlockedCodePos = createBlockedPosChecker(markupCtx, true);
 
   const parseComponentParams = (paramsRaw) => {
     const trimmed = String(paramsRaw || "").trim();
@@ -10984,7 +11597,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     const paramMeta = parseComponentParams(nonStyleClean.slice(paramsStart + 1, closeP));
     if (!paramMeta) return;
     const [bStart, bEnd] = bodyRange;
-    const compTags = markupCtx.openTags.filter((t) => t.start >= bStart && t.end <= bEnd);
+    const compTags = filterOpenTagsInSpan(markupCtx, bStart, bEnd);
     if (compTags.length === 0) return;
 
     if (paramMeta.hasClassNameProp && paramMeta.classVarName) {
@@ -11051,7 +11664,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     }
   };
 
-  for (const fm of nonStyleClean.matchAll(/(?:^|[;\n}])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*|)\s*(?:<[^>{]*>)?\s*\(/g)) {
+  for (const fm of nonStyleClean.matchAll(/(?:^|[;\r\n}])[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*|)\s*(?:<[^>{]*>)?\s*\(/g)) {
     if (isBlockedCodePos(fm.index)) continue;
     const fnName = fm[1];
     if (!fnName && !/\bexport\s+default\s+function\b/.test(fm[0])) continue;
@@ -11071,7 +11684,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
         else if (tc === ")") tp = Math.max(0, tp - 1);
         else if (tc === "[") tb++;
         else if (tc === "]") tb = Math.max(0, tb - 1);
-        else if (tp === 0 && tb === 0 && tbr === 0 && tc === "{") break;
+        else if (tp === 0 && tb === 0 && tbr === 0 && (tc === ";" || tc === "{")) break;
         else if (tc === "{") tbr++;
         else if (tc === "}") tbr = Math.max(0, tbr - 1);
         p++;
@@ -11083,7 +11696,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     }
   }
 
-  for (const am of nonStyleClean.matchAll(/(?:^|[;\n}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*(?:(?:React\.)?(?:forwardRef|memo)\s*)?/g)) {
+  for (const am of nonStyleClean.matchAll(/(?:^|[;\r\n}])[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*(?:(?:React\.)?(?:forwardRef|memo)\s*)?/g)) {
     if (isBlockedCodePos(am.index)) continue;
     let openP = am.index + am[0].length;
     if (/\b(?:forwardRef|memo)\b/.test(am[0])) {
@@ -11115,7 +11728,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
         const bodyRange = resolveBodySpanFromArrowOrBlock(openP + bareArrow[0].length);
         if (bodyRange) {
           const [bStart, bEnd] = bodyRange;
-          const compTags = markupCtx.openTags.filter((t) => t.start >= bStart && t.end <= bEnd);
+          const compTags = filterOpenTagsInSpan(markupCtx, bStart, bEnd);
           const spreadRe = new RegExp(`\\{\\s*\\.\\.\\.${bareArrow[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\}`);
           const propClsRe = new RegExp(`\\b${bareArrow[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\.\\s*className\\b`);
           for (const t of compTags) {
@@ -11158,7 +11771,7 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
         else if (tc === "]") tb = Math.max(0, tb - 1);
         else if (tc === "{") tbr++;
         else if (tc === "}") tbr = Math.max(0, tbr - 1);
-        else if (tp === 0 && tb === 0 && tbr === 0 && nonStyleClean.startsWith("=>", p)) break;
+        else if (tp === 0 && tb === 0 && tbr === 0 && (tc === ";" || nonStyleClean.startsWith("=>", p))) break;
         p++;
       }
     }
@@ -11178,8 +11791,7 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
         const base = p.slice(0, -2);
         if (src === base || src.startsWith(`${base}/`)) return true;
       } else if (p.includes("*")) {
-        const re = new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-        if (re.test(src)) return true;
+        if (matchStarWildcard(p, src)) return true;
       } else if (src === p || src.startsWith(p.endsWith("/") ? p : `${p}/`)) {
         return true;
       }
@@ -11189,13 +11801,12 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
 
   const importedComps = new Set();
   const importedNs = new Set();
-  const isBlockedPos = (idx) =>
-    markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-    markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
-  for (const im of cleanComments.matchAll(/(?:^|[;\n])\s*import\s+(?!type\b)([\s\S]*?)\s+from\s+["']([^"'\n]+)["']/g)) {
-    if (isBlockedPos(im.index)) continue;
-    const spec = im[1].trim();
-    const src = im[2].trim();
+  const isBlockedPos = createBlockedPosChecker(markupCtx, false);
+  for (const hit of scanStaticImportsLinear(cleanComments, { allowSideEffect: false })) {
+    if (isBlockedPos(hit.index)) continue;
+    const spec = hit.clause.trim();
+    if (!spec) continue;
+    const src = hit.source.trim();
     if (!matchImportSource(src)) continue;
     const nsM = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(spec);
     if (nsM) importedNs.add(nsM[1]);
@@ -11221,13 +11832,7 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
     const dot = rawTag.indexOf(".");
     return dot > 0 && importedNs.has(rawTag.slice(0, dot));
   };
-  const findEnclosingTag = (idx) => {
-    let best = null;
-    for (const t of markupCtx.openTags) {
-      if (idx > t.start && idx < t.end && (!best || t.end - t.start < best.end - best.start)) best = t;
-    }
-    return best;
-  };
+  const findEnclosingTag = (idx) => findEnclosingOpenTagSorted(markupCtx, idx);
   const seenOffsets = new Set();
   for (const span of tailwindSpans) {
     const tag = findEnclosingTag(span.contentStart);
@@ -11687,6 +12292,22 @@ function scanMarkupTwAttrWave1({
 
   const seenHoverDisabledSpans = new Set();
   const seenUselessHoverTags = new Set();
+  const tagInteractiveAttrCache = new WeakMap();
+  const hasInteractiveTagAttr = (encTag) => {
+    const cached = tagInteractiveAttrCache.get(encTag);
+    if (cached !== undefined) return cached;
+    const tagSlice = nonStyleClean.slice(encTag.start, encTag.end);
+    // Strip quoted attr values before checking attribute names to ignore strings inside unrelated props
+    const tagChars = tagSlice.split("");
+    for (const [vs, ve] of encTag.attrValueSpans) {
+      const rs = Math.max(0, vs - encTag.start);
+      const re = Math.min(tagSlice.length, ve - encTag.start);
+      for (let k = rs; k < re; k++) if (tagChars[k] !== "\n") tagChars[k] = " ";
+    }
+    const res = nonInteractiveAttrCheckRe.test(tagChars.join(""));
+    tagInteractiveAttrCache.set(encTag, res);
+    return res;
+  };
   const nonInteractiveAttrCheckRe =
     /(?<![a-zA-Z0-9_$-])(?:onClick(?:Capture)?|onDoubleClick|onKeyDown(?:Capture)?|onKeyUp|onKeyPress|onPointerDown|onMouseDown|on:(?:click|keydown)|(?:@|v-on:)(?:click|keydown)|onclick|onkeydown|role|tabIndex|tabindex|contentEditable|contenteditable)\s*=/;
 
@@ -11780,16 +12401,7 @@ function scanMarkupTwAttrWave1({
     if (encTag && !seenUselessHoverTags.has(encTag.start)) {
       const tagNameLow = String(encTag.tag || encTag.rawTag || "").toLowerCase();
       if (NON_UI_INTERACTIVE_TAGS.has(tagNameLow)) {
-        const tagSlice = nonStyleClean.slice(encTag.start, encTag.end);
-        // Strip quoted attr values before checking attribute names to ignore strings inside unrelated props
-        const tagChars = tagSlice.split("");
-        for (const [vs, ve] of encTag.attrValueSpans) {
-          const rs = Math.max(0, vs - encTag.start);
-          const re = Math.min(tagSlice.length, ve - encTag.start);
-          for (let k = rs; k < re; k++) if (tagChars[k] !== "\n") tagChars[k] = " ";
-        }
-        const tagHeaderOnly = tagChars.join("");
-        const hasInteractiveAttr = nonInteractiveAttrCheckRe.test(tagHeaderOnly);
+        const hasInteractiveAttr = hasInteractiveTagAttr(encTag);
         const hasGroupOrPeer =
           localToks.some((x) => /^(?:group|peer)(?:\/[a-zA-Z0-9_-]+)?$/.test(splitTwTokenParts(x.tok).core)) ||
           siblingToks.some((t) => /^(?:group|peer)(?:\/[a-zA-Z0-9_-]+)?$/.test(splitTwTokenParts(t).core));
@@ -12873,6 +13485,9 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
     }
   };
   let repoRoot = null;
+  let repoReal = null;
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const nativeReal = (p) => (realpathSync.native || realpathSync)(p);
   const insideRepo = (abs) => {
     if (repoRoot === null) {
       repoRoot = fileDir;
@@ -12883,9 +13498,21 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
         }
         if (dirname(cur) === cur) break;
       }
+      try {
+        repoReal = nativeReal(repoRoot);
+      } catch {
+        repoReal = repoRoot;
+      }
     }
     const rel = relative(repoRoot, abs);
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+    try {
+      const candReal = nativeReal(abs);
+      const realRel = relative(ciFs ? repoReal.toLowerCase() : repoReal, ciFs ? candReal.toLowerCase() : candReal);
+      return Boolean(realRel && realRel !== ".." && !realRel.startsWith(`..${sep}`) && !isAbsolute(realRel));
+    } catch {
+      return false;
+    }
   };
   const resolveModulePath = (fromDir, spec) => {
     if (!/^\.\.?\//.test(spec)) return null;
@@ -12894,8 +13521,10 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
     for (const stem of stems) {
       for (const suffix of ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs"]) {
         const cand = stem + suffix;
-        if (!/\.(?:m?[jt]s|[jt]sx)$/i.test(cand) || !insideRepo(cand)) continue;
-        if (existsSync(cand) && lstatSync(cand).isFile()) return cand;
+        if (!/\.(?:m?[jt]s|[jt]sx)$/i.test(cand) || !existsSync(cand)) continue;
+        try {
+          if (lstatSync(cand).isFile() && insideRepo(cand)) return cand;
+        } catch {}
       }
     }
     return null;
@@ -13198,23 +13827,28 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       const b = Math.min(chars.length, eAbs - base);
       for (let i = a; i < b; i++) chars[i] = " ";
     };
-    const walkDesc = (node) => {
-      for (const ch of node.children) {
+    const walkStack = [nd];
+    while (walkStack.length > 0) {
+      const node = walkStack.pop();
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        const ch = node.children[i];
         maskLocal(ch.start, ch.end);
         if (!ch.isVoid && ch.closeEnd > ch.closeStart) maskLocal(ch.closeStart, ch.closeEnd);
         if (ch.isNative && isAttrAriaTrue(ch.byBase.get("aria-hidden"))) {
           maskLocal(ch.start, ch.closeEnd);
           continue;
         }
-        walkDesc(ch);
+        walkStack.push(ch);
       }
-    };
-    walkDesc(nd);
+    }
     return checkStrippedTextOrExpr(chars.join(""));
   };
 
   const hasAccessibleChildName = (nd) => {
-    for (const ch of nd.children) {
+    const stack = [];
+    for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
+    while (stack.length > 0) {
+      const ch = stack.pop();
       if (isAttrAriaTrue(ch.byBase.get("aria-hidden"))) continue;
       if (ch.hasSpread) return true;
       if (ch.isNative && ch.tag === "img") {
@@ -13232,14 +13866,18 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         const hasTitleChild = ch.children.some((g) => g.isNative && g.tag === "title" && hasNonEmptyTextOrExpr(g));
         if (hasTitleChild) return true;
       }
-      if (hasAccessibleChildName(ch)) return true;
+      for (let i = ch.children.length - 1; i >= 0; i--) stack.push(ch.children[i]);
     }
     return false;
   };
 
   const hasDescendant = (nd, pred) => {
-    for (const ch of nd.children) {
-      if (pred(ch) || hasDescendant(ch, pred)) return true;
+    const stack = [];
+    for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
+    while (stack.length > 0) {
+      const ch = stack.pop();
+      if (pred(ch)) return true;
+      for (let i = ch.children.length - 1; i >= 0; i--) stack.push(ch.children[i]);
     }
     return false;
   };
@@ -13769,8 +14407,11 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       let tdCount = 0;
       let thCount = 0;
       let hasDynamicTablePart = false;
-      const walkTable = (cur) => {
-        for (const ch of cur.children) {
+      const walkTableStack = [nd];
+      while (walkTableStack.length > 0) {
+        const cur = walkTableStack.pop();
+        for (let i = cur.children.length - 1; i >= 0; i--) {
+          const ch = cur.children[i];
           if (ch.isCustomComponent) {
             hasDynamicTablePart = true;
             continue;
@@ -13787,10 +14428,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
               hasDynamicTablePart = true;
             }
           }
-          walkTable(ch);
+          walkTableStack.push(ch);
         }
-      };
-      walkTable(nd);
+      }
       if (tdCount >= 2 && thCount === 0 && !hasDynamicTablePart) {
         pushA11y(
           nd,
@@ -13901,13 +14541,67 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 // as its own fragment without its parent. Upgrade path: drive this from the JS lexer if either shows up as noise.
 export function projectLitHtmlTemplates(src) {
   const s = String(src || "");
+  const MAX_LIT_DEPTH = 64;
   const out = [];
-  const nl = (t) => "\n".repeat((t.match(/\n/g) || []).length);
+  const countNls = (str) => {
+    let c = 0;
+    for (let k = str.indexOf("\n"); k !== -1; k = str.indexOf("\n", k + 1)) c++;
+    return c;
+  };
+  const nl = (t) => "\n".repeat(countNls(t));
   const isHtmlTagAt = (bt) => /(?<![\w$.])html$/.test(s.slice(Math.max(0, bt - 5), bt));
   const bindName = (head) => head.replace(/([?.@:]?)([^\s"'<>=/?.@:][^\s"'<>=/]*)\s*=\s*$/, (_m, p, n) => `${p === "@" ? "@" : ":"}${n}=`);
+  const skipDeepBalanced = (from, startMode) => {
+    const stk = [startMode];
+    let i = from;
+    while (i < s.length && stk.length > 0) {
+      const top = stk[stk.length - 1];
+      const c = s[i];
+      if (top === "tpl") {
+        if (c === "\\" && i + 1 < s.length) {
+          i += 2;
+          continue;
+        }
+        if (c === "$" && s[i + 1] === "{") {
+          stk.push(0);
+          i += 2;
+          continue;
+        }
+        if (c === "`") {
+          stk.pop();
+          i++;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? 2 : 1;
+        i = j + 1;
+        continue;
+      }
+      if (c === "`") {
+        stk.push("tpl");
+        i++;
+        continue;
+      }
+      if (c === "{") stk[stk.length - 1]++;
+      else if (c === "}") {
+        if (top === 0) stk.pop();
+        else stk[stk.length - 1]--;
+      }
+      i++;
+    }
+    return i;
+  };
   // Walks a `${ ... }` expression from just after `${`; returns the index of its closing brace and its text with
   // nested templates replaced by `0` (those are projected on their own).
-  const walkExpr = (from) => {
+  const walkExpr = (from, litDepth) => {
+    if (litDepth >= MAX_LIT_DEPTH) {
+      const endPos = skipDeepBalanced(from, 0);
+      return { end: Math.max(from, endPos - 1), text: "0" + nl(s.slice(from, endPos)) };
+    }
     let depth = 0;
     let text = "";
     for (let i = from; i < s.length; i++) {
@@ -13918,7 +14612,7 @@ export function projectLitHtmlTemplates(src) {
         text += s.slice(i, j + 1);
         i = j;
       } else if (c === "`") {
-        const end = walkTemplate(i + 1, isHtmlTagAt(i));
+        const end = walkTemplate(i + 1, isHtmlTagAt(i), litDepth + 1);
         text = `${text.replace(/html$/, "")}0${nl(s.slice(i, end))}`;
         i = end - 1;
       } else if (c === "{") {
@@ -13933,12 +14627,18 @@ export function projectLitHtmlTemplates(src) {
     return { end: s.length, text };
   };
   // Walks a template body from just after the opening backtick; returns the index after the closing backtick.
-  function walkTemplate(from, collect) {
-    let proj = collect ? nl(s.slice(0, from)) : "";
+  function walkTemplate(from, collect, litDepth = 0) {
+    if (litDepth >= MAX_LIT_DEPTH) {
+      return skipDeepBalanced(from, "tpl");
+    }
+    let proj = collect ? "\n".repeat(Math.max(0, ciOffsetToLine(s, from) - 1)) : "";
     let state = "text"; // text | tag | quoted
     let quote = "";
     let valStart = 0;
     let valHasExpr = false;
+    let rawTextTag = "";
+    let openTagName = "";
+    let lastSigInTag = "";
     let i = from;
     for (; i < s.length; i++) {
       const c = s[i];
@@ -13949,7 +14649,7 @@ export function projectLitHtmlTemplates(src) {
         continue;
       }
       if (c === "$" && s[i + 1] === "{") {
-        const ex = walkExpr(i + 2);
+        const ex = walkExpr(i + 2, litDepth);
         const exprText = ex.text.replace(/"/g, "'");
         if (state === "quoted") {
           valHasExpr = true;
@@ -13957,24 +14657,46 @@ export function projectLitHtmlTemplates(src) {
         } else if (state === "tag") {
           proj = /=\s*$/.test(proj) ? `${bindName(proj)}"${exprText.trim() || "0"}"${nl(exprText.replace(/\S[^]*\S/, ""))}` : `${proj} v-bind="0"${nl(exprText)} `;
         } else {
-          const inRawText = /<(style|script)\b(?![^]*<\/\1)/i.test(proj);
-          proj += `${inRawText ? " " : "{{ 0 }}"}${nl(exprText)}`;
+          proj += `${rawTextTag !== "" ? " " : "{{ 0 }}"}${nl(exprText)}`;
         }
         i = ex.end;
         continue;
       }
       if (state === "text") {
-        if (c === "<" && /[a-zA-Z/]/.test(s[i + 1] || "")) state = "tag";
+        if (rawTextTag !== "") {
+          if (c === "<" && s[i + 1] === "/") {
+            const closeRawM = /^<\/(style|script)(?=[\s/>])/i.exec(s.slice(i, i + 16));
+            if (closeRawM && closeRawM[1].toLowerCase() === rawTextTag) {
+              rawTextTag = "";
+              state = "tag";
+              openTagName = "";
+              lastSigInTag = "";
+            }
+          }
+        } else if (c === "<" && /[a-zA-Z/]/.test(s[i + 1] || "")) {
+          state = "tag";
+          lastSigInTag = "";
+          const rawOpenM = /^<(style|script)(?=[\s/>])/i.exec(s.slice(i, i + 16));
+          openTagName = rawOpenM ? rawOpenM[1].toLowerCase() : "";
+        }
       } else if (state === "tag") {
-        if (c === ">") state = "text";
-        else if (c === '"' || c === "'") {
+        if (c === ">") {
+          state = "text";
+          if (openTagName && lastSigInTag !== "/") rawTextTag = openTagName;
+          openTagName = "";
+          lastSigInTag = "";
+        } else if (c === '"' || c === "'") {
           state = "quoted";
           quote = c;
           valStart = proj.length;
           valHasExpr = false;
+          lastSigInTag = c;
+        } else if (!/\s/.test(c)) {
+          lastSigInTag = c;
         }
       } else if (c === quote) {
         state = "tag";
+        lastSigInTag = quote;
         if (valHasExpr) {
           proj = `${bindName(proj.slice(0, valStart))}"\`${proj.slice(valStart + 1).replace(/"/g, "'")}\`"`;
           continue;
@@ -13986,14 +14708,22 @@ export function projectLitHtmlTemplates(src) {
     return i + 1;
   }
   const re = /(?<![\w$.])html`/g;
-  for (let m; (m = re.exec(s)); ) re.lastIndex = walkTemplate(m.index + m[0].length, true);
+  for (let m; (m = re.exec(s)); ) re.lastIndex = walkTemplate(m.index + m[0].length, true, 0);
   return out;
 }
 
 export function scanUiContent(raw, filePath, options = {}) {
   const tier = String(options.tier || "floor").toLowerCase();
-  const includeFloor = tier !== "reflex";
-  const includeReflex = tier === "all" || tier === "reflex";
+  const effectiveProfile = options.profile || options.config?.profile || options.defaultProfile || "strict";
+  const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  const effectiveRuleSet = reqRuleSet || parseRuleSet(options.config?.ruleSet) || null;
+  const hasRuleOverrides = Boolean(options.config?.rules && Object.keys(options.config.rules).length > 0);
+  const hasPolicyTransform = hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet);
+  const scanAllForUnused =
+    Boolean(options.reportUnusedIgnores) && !options.litProjection && tier !== "all" && String(raw || "").includes("dsaf-ignore");
+  const expandTier = scanAllForUnused || (tier !== "all" && hasPolicyTransform);
+  const includeFloor = tier !== "reflex" || expandTier;
+  const includeReflex = tier === "all" || tier === "reflex" || expandTier;
   const ext = extname(filePath).toLowerCase();
   if (!UI_EXTS.has(ext)) {
     return { file: filePath, active: [], waived: [], unusedIgnores: [], counts: { floor: 0, reflex: 0, finish: 0, waived: 0, unusedIgnores: 0 } };
@@ -14497,6 +15227,44 @@ export function scanUiContent(raw, filePath, options = {}) {
   const trimAttrExprSpan = (srcStr, a, b) => {
     let l = a;
     let r = b;
+    let localParens = null;
+    const ensureLocalParens = (startBound, endBound) => {
+      if (localParens) return localParens;
+      localParens = new Map();
+      const stack = [];
+      let q = null;
+      let lastSig = "";
+      const pStack = [];
+      for (let k = startBound; k < endBound; k++) {
+        const c = srcStr[k];
+        if (q) {
+          if (c === "\\" && k + 1 < endBound) { k += quotedEscLen(srcStr, k, endBound) - 1; continue; }
+          if (q === "`" && c === "$" && k + 1 < endBound && srcStr[k + 1] === "{") {
+            const se = findBal(srcStr, k + 1, "{", "}", false);
+            if (se === -1 || se >= endBound) break;
+            k = se;
+            lastSig = "}";
+            continue;
+          }
+          if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+          continue;
+        }
+        const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, startBound);
+        if (reEnd !== -1 && reEnd <= endBound) { k = reEnd - 1; lastSig = "/"; continue; }
+        if (c === '"' || c === "'" || c === "`") q = c;
+        else if (c === "(") {
+          pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(startBound, k - 16), k)));
+          stack.push(k);
+          lastSig = "(";
+        } else if (c === ")") {
+          if (stack.length > 0) localParens.set(stack.pop(), k);
+          lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+        } else if (!/\s/.test(c)) {
+          lastSig = c;
+        }
+      }
+      return localParens;
+    };
     while (true) {
       while (l < r && /\s/.test(srcStr[l])) l++;
       while (r > l && /\s/.test(srcStr[r - 1])) r--;
@@ -14505,10 +15273,26 @@ export function scanUiContent(raw, filePath, options = {}) {
         r = nextR;
         continue;
       }
-      if (l < r && srcStr[l] === "(" && findBal(srcStr, l, "(", ")") === r - 1) {
-        l++;
-        r--;
-        continue;
+      if (l < r && srcStr[l] === "(" && srcStr[r - 1] === ")") {
+        if (allowJsxForFile && srcStr.slice(l, r).includes("<")) {
+          if (findBal(srcStr, l, "(", ")") === r - 1) {
+            l++;
+            r--;
+            continue;
+          }
+        } else {
+          let peeled = false;
+          while (l < r && srcStr[l] === "(" && srcStr[r - 1] === ")") {
+            const closeAt = ensureLocalParens(l, r).get(l);
+            if (closeAt !== r - 1) break;
+            l++;
+            r--;
+            while (l < r && /\s/.test(srcStr[l])) l++;
+            while (r > l && /\s/.test(srcStr[r - 1])) r--;
+            peeled = true;
+          }
+          if (peeled) continue;
+        }
       }
       break;
     }
@@ -15173,6 +15957,10 @@ export function scanUiContent(raw, filePath, options = {}) {
         return FOCUS_COND_RE.test(cur) ? "positive" : "none";
       };
       const extractJsStyleExprValues = (exprStr, exprOffset, outlineCssProp = null, opts = {}) => {
+        const exprDepth = Number(opts._depth || 0);
+        if (exprDepth > 48) {
+          return { values: [], hasConditionalFalsy: false, hasNonFocusCondFalsy: false, condHasVisibleOutline: false };
+        }
         const out = [];
         let condHasVisibleOutline = false;
         let hasConditionalFalsy = false;
@@ -15180,7 +15968,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         const isOutlineProp = Boolean(outlineCssProp);
         const forCssBody = Boolean(opts.forCssBody);
         const rawNumeric = Boolean(opts.rawNumeric);
-        const findBalLocal = (str, openIdx, openCh, closeCh, limit) => {
+        const findBalLocal = (str, openIdx, openCh, closeCh, limit, nest = 0) => {
+          if (nest > 64) return -1;
           let d = 1;
           let q = null;
           let lastSig = openCh;
@@ -15190,7 +15979,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (q) {
               if (c === "\\" && k + 1 < limit) { k++; continue; }
               if (q === "`" && c === "$" && k + 1 < limit && str[k + 1] === "{") {
-                const se = findBalLocal(str, k + 1, "{", "}", limit);
+                const se = findBalLocal(str, k + 1, "{", "}", limit, nest + 1);
                 if (se === -1) return -1;
                 k = se;
                 lastSig = "}";
@@ -15224,6 +16013,44 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           return -1;
         };
+        let localParens = null;
+        const ensureLocalParens = () => {
+          if (localParens) return localParens;
+          localParens = new Map();
+          const stack = [];
+          let q = null;
+          let lastSig = "";
+          const pStack = [];
+          for (let k = 0; k < exprStr.length; k++) {
+            const c = exprStr[k];
+            if (q) {
+              if (c === "\\" && k + 1 < exprStr.length) { k += quotedEscLen(exprStr, k, exprStr.length) - 1; continue; }
+              if (q === "`" && c === "$" && k + 1 < exprStr.length && exprStr[k + 1] === "{") {
+                const se = findBalLocal(exprStr, k + 1, "{", "}", exprStr.length);
+                if (se === -1) break;
+                k = se;
+                lastSig = "}";
+                continue;
+              }
+              if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+              continue;
+            }
+            const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, 0);
+            if (reEnd !== -1 && reEnd <= exprStr.length) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (c === '"' || c === "'" || c === "`") q = c;
+            else if (c === "(") {
+              pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(0, k - 16), k)));
+              stack.push(k);
+              lastSig = "(";
+            } else if (c === ")") {
+              if (stack.length > 0) localParens.set(stack.pop(), k);
+              lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          }
+          return localParens;
+        };
         const trimExpr = (l, r) => {
           while (true) {
             while (l < r && /\s/.test(exprStr[l])) l++;
@@ -15233,11 +16060,17 @@ export function scanUiContent(raw, filePath, options = {}) {
               r = nextR;
               continue;
             }
-            if (l < r && exprStr[l] === "(" && findBalLocal(exprStr, l, "(", ")", r) === r - 1) {
+            let peeled = false;
+            while (l < r && exprStr[l] === "(" && exprStr[r - 1] === ")") {
+              const closeAt = ensureLocalParens().get(l);
+              if (closeAt !== r - 1) break;
               l++;
               r--;
-              continue;
+              while (l < r && /\s/.test(exprStr[l])) l++;
+              while (r > l && /\s/.test(exprStr[r - 1])) r--;
+              peeled = true;
             }
+            if (peeled) continue;
             break;
           }
           return [l, r];
@@ -15330,73 +16163,98 @@ export function scanUiContent(raw, filePath, options = {}) {
         };
         const mergeFocusBranch = (b1, b2) =>
           b1 === "unfocused" || b2 === "unfocused" ? "unfocused" : b1 === "focused" || b2 === "focused" ? "focused" : "none";
-        const visitExpr = (start, end, underCond, focusBranch = "none") => {
-          const [l, r] = trimExpr(start, end);
-          if (l >= r) return;
-          let qPos = -1;
-          let colonPos = -1;
+        const findTopTernarySpan = (lo, hi) => {
+          let qIdx = -1;
+          let colIdx = -1;
           let tDepth = 0;
-          {
-            let p = 0, b = 0, br = 0, q = null, lastSig = "";
-            const parenStack = [];
-            for (let k = l; k < r; k++) {
-              const c = exprStr[k];
-              if (q) {
-                if (c === "\\" && k + 1 < r) { k++; continue; }
-                if (q === "`" && c === "$" && k + 1 < r && exprStr[k + 1] === "{") {
-                  const se = findBalLocal(exprStr, k + 1, "{", "}", r);
-                  if (se === -1) break;
-                  k = se;
-                  lastSig = "}";
-                  continue;
-                }
-                if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+          let p = 0, b = 0, br = 0, q = null, lastSig = "";
+          const parenStack = [];
+          for (let k = lo; k < hi; k++) {
+            const c = exprStr[k];
+            if (q) {
+              if (c === "\\" && k + 1 < hi) { k++; continue; }
+              if (q === "`" && c === "$" && k + 1 < hi && exprStr[k + 1] === "{") {
+                const se = findBalLocal(exprStr, k + 1, "{", "}", hi);
+                if (se === -1) break;
+                k = se;
+                lastSig = "}";
                 continue;
               }
-              const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, l);
-              if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
-              if (c === '"' || c === "'" || c === "`") q = c;
-              else if (c === "(") {
-                parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(l, k - 16), k)));
-                lastSig = "(";
-                p++;
-              } else if (c === ")") {
-                lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-                p = Math.max(0, p - 1);
-              } else if (c === "[") { b++; lastSig = c; }
-              else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
-              else if (c === "{") { br++; lastSig = c; }
-              else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
-              else if (p === 0 && b === 0 && br === 0) {
-                if (c === "?" && exprStr[k + 1] !== "?" && exprStr[k + 1] !== ".") {
-                  if (qPos === -1) qPos = k;
-                  tDepth++;
-                  lastSig = c;
-                } else if (c === ":" && tDepth > 0) {
-                  tDepth--;
-                  if (tDepth === 0) { colonPos = k; break; }
-                  lastSig = c;
-                } else if (!/\s/.test(c)) {
-                  lastSig = c;
-                }
+              if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+              continue;
+            }
+            const reEnd = skipJsRegexInExpr(exprStr, k, lastSig, lo);
+            if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (c === '"' || c === "'" || c === "`") q = c;
+            else if (c === "(") {
+              parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(exprStr.slice(Math.max(lo, k - 16), k)));
+              lastSig = "(";
+              p++;
+            } else if (c === ")") {
+              lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+              p = Math.max(0, p - 1);
+            } else if (c === "[") { b++; lastSig = c; }
+            else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
+            else if (c === "{") { br++; lastSig = c; }
+            else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
+            else if (p === 0 && b === 0 && br === 0) {
+              if (c === "?" && exprStr[k + 1] !== "?" && exprStr[k + 1] !== ".") {
+                if (qIdx === -1) qIdx = k;
+                tDepth++;
+                lastSig = c;
+              } else if (c === ":" && tDepth > 0) {
+                tDepth--;
+                if (tDepth === 0) { colIdx = k; break; }
+                lastSig = c;
               } else if (!/\s/.test(c)) {
                 lastSig = c;
               }
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
             }
           }
-          if (qPos !== -1 && colonPos !== -1) {
-            const focusKind = classifyFocusCondition(exprStr.slice(l, qPos));
-            const isFocusTest = focusKind !== "none";
-            const isNegatedFocus = focusKind === "negative";
-            const trueBranch = isFocusTest ? (isNegatedFocus ? "unfocused" : "focused") : focusBranch;
-            const falseBranch = isFocusTest ? (isNegatedFocus ? "focused" : "unfocused") : focusBranch;
+          return qIdx !== -1 && colIdx !== -1 ? [qIdx, colIdx] : null;
+        };
+        const visitExpr = (start, end, underCond, focusBranch = "none", depth = 0) => {
+          if (depth > 48) return;
+          const [l, r] = trimExpr(start, end);
+          if (l >= r) return;
+          const firstTern = findTopTernarySpan(l, r);
+          if (firstTern) {
+            const tArms = [];
+            let curL = l;
+            let curTern = firstTern;
+            let curFocus = focusBranch;
+            while (curTern) {
+              const [qPos, colonPos] = curTern;
+              const focusKind = classifyFocusCondition(exprStr.slice(curL, qPos));
+              const isFocusTest = focusKind !== "none";
+              const isNegatedFocus = focusKind === "negative";
+              const trueBranch = isFocusTest ? (isNegatedFocus ? "unfocused" : "focused") : curFocus;
+              const falseBranch = isFocusTest ? (isNegatedFocus ? "focused" : "unfocused") : curFocus;
+              tArms.push({ s: qPos + 1, e: colonPos, focus: trueBranch });
+              const [nextL, nextR] = trimExpr(colonPos + 1, r);
+              curL = nextL;
+              curFocus = falseBranch;
+              if (nextL >= nextR) {
+                curTern = null;
+                break;
+              }
+              curTern = findTopTernarySpan(nextL, nextR);
+              if (!curTern) {
+                tArms.push({ s: nextL, e: nextR, focus: curFocus });
+              }
+            }
             const beforeLen = out.length;
-            visitExpr(qPos + 1, colonPos, true, trueBranch);
-            visitExpr(colonPos + 1, r, true, falseBranch);
-            if (isOutlineProp && (trueBranch === "focused" || falseBranch === "focused")) {
-              const added = out.slice(beforeLen);
-              if (added.some((v) => v.focusBranch === "focused" && classifyOutlineDecl(outlineCssProp, v.val).state === "visible")) {
-                condHasVisibleOutline = true;
+            for (const arm of tArms) {
+              visitExpr(arm.s, arm.e, true, arm.focus, depth + 1);
+            }
+            if (isOutlineProp && out.length > beforeLen) {
+              for (let oi = beforeLen; oi < out.length; oi++) {
+                if (out[oi].focusBranch === "focused" && classifyOutlineDecl(outlineCssProp, out[oi].val).state === "visible") {
+                  condHasVisibleOutline = true;
+                  break;
+                }
               }
             }
             return;
@@ -15454,10 +16312,10 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (orOps.length > 0) {
             let cur = l;
             for (const [os, oe] of orOps) {
-              if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visitExpr(cur, os, true, focusBranch);
+              if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visitExpr(cur, os, true, focusBranch, depth + 1);
               cur = oe;
             }
-            if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visitExpr(cur, r, true, focusBranch);
+            if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visitExpr(cur, r, true, focusBranch, depth + 1);
             return;
           }
           if (andOps.length > 0) {
@@ -15465,17 +16323,17 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (!underCond && andOps.length === 1) {
               const andFocusKind = classifyFocusCondition(exprStr.slice(l, andOps[0][0]));
               if (andFocusKind === "positive") {
-                visitExpr(andOps[0][1], r, true, "focused");
+                visitExpr(andOps[0][1], r, true, "focused", depth + 1);
                 return;
               }
               if (andFocusKind === "negative") {
                 hasNonFocusCondFalsy = true;
-                visitExpr(andOps[0][1], r, true, "unfocused");
+                visitExpr(andOps[0][1], r, true, "unfocused", depth + 1);
                 return;
               }
             }
             if (focusBranch !== "unfocused") hasNonFocusCondFalsy = true;
-            visitExpr(andOps[andOps.length - 1][1], r, true, focusBranch);
+            visitExpr(andOps[andOps.length - 1][1], r, true, focusBranch, depth + 1);
             return;
           }
           const plusParts = [];
@@ -15523,7 +16381,11 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (plusParts.length > 1) {
             let combos = [{ val: "", offset: exprOffset + l, itemCond: underCond, focusBranch, hasLit: false }];
             for (const [ps, pe] of plusParts) {
-              const sub = extractJsStyleExprValues(exprStr.slice(ps, pe), exprOffset + ps, null, { forCssBody: true, rawNumeric: true });
+              const sub = extractJsStyleExprValues(exprStr.slice(ps, pe), exprOffset + ps, null, {
+                forCssBody: true,
+                rawNumeric: true,
+                _depth: exprDepth + 1,
+              });
               const rawPart = exprStr.slice(ps, pe).trim();
               if (sub.values.length === 0) {
                 if (sub.hasConditionalFalsy || /^(?:null|undefined|false)$/i.test(rawPart)) continue;
@@ -15640,7 +16502,11 @@ export function scanUiContent(raw, filePath, options = {}) {
                 for (const cb of combos) cb.val += pc.text;
                 continue;
               }
-              const sub = extractJsStyleExprValues(pc.inner, pc.offset, null, { forCssBody: true, rawNumeric: true });
+              const sub = extractJsStyleExprValues(pc.inner, pc.offset, null, {
+                forCssBody: true,
+                rawNumeric: true,
+                _depth: exprDepth + 1,
+              });
               let alts = [];
               if (sub.values.length > 0) {
                 const seenV = new Set();
@@ -15716,16 +16582,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         let l = 0;
         let r = exprRaw.length;
         while (true) {
-          while (l < r && /\s/.test(exprRaw[l])) l++;
-          while (r > l && /\s/.test(exprRaw[r - 1])) r--;
+          while (true) {
+            while (l < r && /\s/.test(exprRaw[l])) l++;
+            while (r > l && /\s/.test(exprRaw[r - 1])) r--;
+            if (l < r && exprRaw[l] === "(" && exprRaw[r - 1] === ")" && findBal(exprRaw, l, "(", ")") === r - 1) {
+              l++;
+              r--;
+              continue;
+            }
+            break;
+          }
           const tsEnd = ciStripTrailingTsCastEnd(exprRaw, l, r);
           if (tsEnd !== r) {
             r = tsEnd;
-            continue;
-          }
-          if (l < r && exprRaw[l] === "(" && findBal(exprRaw, l, "(", ")") === r - 1) {
-            l++;
-            r--;
             continue;
           }
           break;
@@ -15894,16 +16763,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         const trimSpan = (a, b) => {
           let l = a, r = b;
           while (true) {
-            while (l < r && /\s/.test(nonStyleClean[l])) l++;
-            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            while (true) {
+              while (l < r && /\s/.test(nonStyleClean[l])) l++;
+              while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+              if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+                l++;
+                r--;
+                continue;
+              }
+              break;
+            }
             const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
             if (nextR !== r) {
               r = nextR;
-              continue;
-            }
-            if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-              l++;
-              r--;
               continue;
             }
             break;
@@ -16230,16 +17102,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         let l = spanStart;
         let r = spanEnd;
         while (true) {
-          while (l < r && /\s/.test(nonStyleClean[l])) l++;
-          while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+          while (true) {
+            while (l < r && /\s/.test(nonStyleClean[l])) l++;
+            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+              l++;
+              r--;
+              continue;
+            }
+            break;
+          }
           const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
           if (nextR !== r) {
             r = nextR;
-            continue;
-          }
-          if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-            l++;
-            r--;
             continue;
           }
           break;
@@ -16578,16 +17453,19 @@ export function scanUiContent(raw, filePath, options = {}) {
           let l = spanS;
           let r = spanE;
           while (true) {
-            while (l < r && /\s/.test(nonStyleClean[l])) l++;
-            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            while (true) {
+              while (l < r && /\s/.test(nonStyleClean[l])) l++;
+              while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+              if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+                l++;
+                r--;
+                continue;
+              }
+              break;
+            }
             const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
             if (nextR !== r) {
               r = nextR;
-              continue;
-            }
-            if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-              l++;
-              r--;
               continue;
             }
             break;
@@ -16691,18 +17569,28 @@ export function scanUiContent(raw, filePath, options = {}) {
             const nestedSpans = collectNestedObjSpans(ent.rhsStart, ent.rhsEnd, false);
             const rawSel = ent.key.trim();
             const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
-            const callsInEnt = pendingStyledCalls.filter(
-              (pcItem) =>
-                pcItem.callStart >= ent.rhsStart &&
+            let pLo = 0;
+            let pHi = pendingStyledCalls.length;
+            while (pLo < pHi) {
+              const mid = (pLo + pHi) >>> 1;
+              if (pendingStyledCalls[mid].callStart < ent.rhsStart) pLo = mid + 1;
+              else pHi = mid;
+            }
+            const callsInEnt = [];
+            for (let pi = pLo; pi < pendingStyledCalls.length; pi++) {
+              const pcItem = pendingStyledCalls[pi];
+              if (pcItem.callStart > ent.rhsEnd) break;
+              if (
                 pcItem.callEnd <= ent.rhsEnd &&
                 !nestedSpans.some((sp) => pcItem.callStart >= sp.start && pcItem.callEnd <= sp.end)
-            );
-            for (const pcItem of callsInEnt) {
-              if (
-                !callsInEnt.some(
-                  (other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd
-                )
               ) {
+                callsInEnt.push(pcItem);
+              }
+            }
+            let maxCallEnd = -1;
+            for (const pcItem of callsInEnt) {
+              if (pcItem.callEnd > maxCallEnd) {
+                maxCallEnd = pcItem.callEnd;
                 nestedStyledCalls.push({ pc: pcItem, inKeyframes: isKf || pcItem.isKeyframesCall });
               }
             }
@@ -17083,10 +17971,11 @@ export function scanUiContent(raw, filePath, options = {}) {
           const [ul, ur] = trimAttrExprSpan(nonStyleClean, unwrapped[0].offset, unwrapped[0].offset + unwrapped[0].expr.length);
           const identExpr = unwrapped[0].expr.trim();
           const varBinding = /^[A-Za-z_$][\w$]*$/.test(identExpr) ? resolveStyledVarBefore(identExpr, tr.outerStart) : null;
+          const tplMatchList = getTplSearch().byEndPlus1.get(ur);
           const childTr =
-            styledTemplateRanges.find(
-              (r) => r !== tr && r !== scanOpts._skipTpl && !visitedTpls.has(r) && r.outerStart === ul && r.end + 1 === ur
-            ) || (varBinding?.tr && varBinding.tr !== tr && varBinding.tr !== scanOpts._skipTpl && !visitedTpls.has(varBinding.tr) ? varBinding.tr : null);
+            (tplMatchList
+              ? tplMatchList.find((r) => r !== tr && r !== scanOpts._skipTpl && !visitedTpls.has(r) && r.outerStart === ul)
+              : null) || (varBinding?.tr && varBinding.tr !== tr && varBinding.tr !== scanOpts._skipTpl && !visitedTpls.has(varBinding.tr) ? varBinding.tr : null);
           const computeInterpOrder = () => {
             const absPos = tr.start + meta.sRel;
             const relInBlk = absPos - (containingBlk.bodyStart || tr.start);
@@ -17103,7 +17992,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             continue;
           }
           const childPc =
-            pendingStyledCalls.find((pcItem) => pcItem.callStart === ul && pcItem.callEnd === ur) ||
+            getPendingCallsByEnd().get(ur)?.find((pcItem) => pcItem.callStart === ul) ||
             varBinding?.pc ||
             null;
           if (childPc) {
@@ -17367,7 +18256,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (closeB !== -1 && closeB < lEnd) {
               if (
                 !isAlreadyScannedStyledSpan(k, closeB + 1) &&
-                !pendingStyledCalls.some((pcItem) => k >= pcItem.callStart && closeB + 1 <= pcItem.callEnd)
+                !someIntervalContaining(getPendingCallsTree(), k, closeB + 1, () => true)
               ) {
                 scanCssInJsObjectSpan(k + 1, closeB);
                 foundObj = true;
@@ -17380,6 +18269,59 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (!/\s/.test(c)) lastSig = c;
         }
         return foundObj;
+      };
+      const findTopLevelTernarySpan = (str, lo, hi) => {
+        let p = 0, b = 0, br = 0, td = 0, q = null, lastSig = "";
+        let qPos = -1, colPos = -1;
+        const parenStack = [];
+        for (let k = lo; k < hi; k++) {
+          const c = str[k];
+          if (q) {
+            if (c === "\\" && k + 1 < hi) { k++; continue; }
+            if (q === "`" && c === "$" && k + 1 < hi && str[k + 1] === "{") {
+              const se = findBal(str, k + 1, "{", "}");
+              if (se === -1 || se >= hi) break;
+              k = se;
+              lastSig = "}";
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+            continue;
+          }
+          const reEnd = skipJsRegexInExpr(str, k, lastSig, lo);
+          if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
+          if (c === '"' || c === "'" || c === "`") q = c;
+          else if (c === "(") {
+            parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(str.slice(Math.max(lo, k - 16), k)));
+            p++;
+            lastSig = "(";
+          } else if (c === ")") {
+            lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+            p = Math.max(0, p - 1);
+          } else if (c === "[") { b++; lastSig = c; }
+          else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
+          else if (c === "{") { br++; lastSig = c; }
+          else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
+          else if (p === 0 && b === 0 && br === 0) {
+            if (c === "?" && str[k + 1] !== "?" && str[k + 1] !== ".") {
+              if (qPos === -1) qPos = k;
+              td++;
+              lastSig = c;
+            } else if (c === ":" && td > 0) {
+              td--;
+              if (td === 0 && colPos === -1) {
+                colPos = k;
+                return { qPos, colPos };
+              }
+              lastSig = c;
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          } else if (!/\s/.test(c)) {
+            lastSig = c;
+          }
+        }
+        return null;
       };
       const splitTopLevelExprBranches = (str, sStart, sEnd) => {
         let p = 0, b = 0, br = 0, td = 0, q = null, lastSig = "";
@@ -17435,7 +18377,20 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
         }
         if (qPos !== -1 && colPos !== -1) {
-          return [[qPos + 1, colPos], [colPos + 1, sEnd]];
+          const tArms = [[qPos + 1, colPos]];
+          let tCur = colPos + 1;
+          while (tCur < sEnd) {
+            while (tCur < sEnd && /\s/.test(str[tCur])) tCur++;
+            if (tCur >= sEnd) break;
+            const nextT = findTopLevelTernarySpan(str, tCur, sEnd);
+            if (!nextT) {
+              tArms.push([tCur, sEnd]);
+              break;
+            }
+            tArms.push([nextT.qPos + 1, nextT.colPos]);
+            tCur = nextT.colPos + 1;
+          }
+          return tArms;
         }
         if (logicSplits.length > 0) {
           const segs = [];
@@ -17486,11 +18441,13 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return -1;
       };
-      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true, scanOpts = {}) => {
+      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true, scanOpts = {}, depth = 0) => {
+        if (depth > 64) return scanOpts.emitFindings === false ? [] : undefined;
         const items = [];
         const subScopes = [];
         const fallbackStyledCalls = [];
-        const collectComposedItems = (aStart, aEnd, isUnconditional) => {
+        const collectComposedItems = (aStart, aEnd, isUnconditional, itemDepth = 0) => {
+          if (itemDepth > 64) return;
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
           if (l >= r) return;
           const arrowIdx = findTopLevelArrowInSpan(nonStyleClean, l, r);
@@ -17499,16 +18456,19 @@ export function scanUiContent(raw, filePath, options = {}) {
             let br = r;
             let bodyWrapped = false;
             while (true) {
-              while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
-              while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+              while (true) {
+                while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
+                while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+                if (bl < br && nonStyleClean[bl] === "(" && nonStyleClean[br - 1] === ")" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
+                  bl++;
+                  br--;
+                  bodyWrapped = true;
+                  continue;
+                }
+                break;
+              }
               const nextR = stripTrailingTsCastEnd(nonStyleClean, bl, br);
               if (nextR !== br) { br = nextR; continue; }
-              if (bl < br && nonStyleClean[bl] === "(" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
-                bl++;
-                br--;
-                bodyWrapped = true;
-                continue;
-              }
               break;
             }
             if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
@@ -17516,20 +18476,22 @@ export function scanUiContent(raw, filePath, options = {}) {
                 subScopes.push([rs, re]);
               }
             } else {
-              collectComposedItems(arrowIdx + 2, r, isUnconditional);
+              collectComposedItems(arrowIdx + 2, r, isUnconditional, itemDepth + 1);
             }
             return;
           }
-          const matchedStyledTpl = styledTemplateRanges.find(
-            (tr) => tr.outerStart >= l && tr.end + 1 === r && /^\s*$/.test(nonStyleClean.slice(l, tr.outerStart))
-          );
+          const tplExactList = getTplSearch().byEndPlus1.get(r);
+          const matchedStyledTpl = tplExactList
+            ? tplExactList.find((tr) => tr.outerStart >= l && /^\s*$/.test(nonStyleClean.slice(l, tr.outerStart)))
+            : null;
           if (matchedStyledTpl) {
             items.push({ kind: "styledTpl", tr: matchedStyledTpl, unconditional: isUnconditional });
             return;
           }
-          const matchedStyledCall = pendingStyledCalls.find(
-            (pcItem) => pcItem.callStart >= l && pcItem.callEnd === r && /^\s*$/.test(nonStyleClean.slice(l, pcItem.callStart))
-          );
+          const callExactList = getPendingCallsByEnd().get(r);
+          const matchedStyledCall = callExactList
+            ? callExactList.find((pcItem) => pcItem.callStart >= l && /^\s*$/.test(nonStyleClean.slice(l, pcItem.callStart)))
+            : null;
           if (matchedStyledCall) {
             if ((scanOpts.emitFindings === false || !scannedStyledCalls.has(matchedStyledCall)) && !isInsideTemplateStaticCss(matchedStyledCall.callStart, matchedStyledCall.callEnd)) {
               items.push({ kind: "styledCall", pc: matchedStyledCall, unconditional: isUnconditional });
@@ -17544,7 +18506,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           if (nonStyleClean[l] === "[" && findBal(nonStyleClean, l, "[", "]") === r - 1) {
             for (const [es, ee] of splitCommaTop(nonStyleClean, l + 1, r - 1)) {
-              collectComposedItems(es, ee, isUnconditional);
+              collectComposedItems(es, ee, isUnconditional, itemDepth + 1);
             }
             return;
           }
@@ -17591,18 +18553,32 @@ export function scanUiContent(raw, filePath, options = {}) {
             for (const [bs, be] of branches) subScopes.push([bs, be]);
             return;
           }
-          if (!styledObjCallRanges.some(([os, oe]) => l >= os && r <= oe)) {
+          if (!hasStyledObjCallCovering(l, r)) {
             scanTopObjectLiterals(nonStyleClean, l, r);
             if (scanOpts.emitFindings !== false) {
-              const callsInRange = pendingStyledCalls.filter(
-                (pcItem) =>
-                  pcItem.callStart >= l &&
+              const callsInRange = [];
+              let pLo = 0;
+              let pHi = pendingStyledCalls.length;
+              while (pLo < pHi) {
+                const mid = (pLo + pHi) >>> 1;
+                if (pendingStyledCalls[mid].callStart < l) pLo = mid + 1;
+                else pHi = mid;
+              }
+              for (let pi = pLo; pi < pendingStyledCalls.length; pi++) {
+                const pcItem = pendingStyledCalls[pi];
+                if (pcItem.callStart > r) break;
+                if (
                   pcItem.callEnd <= r &&
                   !scannedStyledCalls.has(pcItem) &&
                   !isInsideTemplateStaticCss(pcItem.callStart, pcItem.callEnd)
-              );
+                ) {
+                  callsInRange.push(pcItem);
+                }
+              }
+              let maxEnd = -1;
               for (const pcItem of callsInRange) {
-                if (!callsInRange.some((other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd)) {
+                if (pcItem.callEnd > maxEnd) {
+                  maxEnd = pcItem.callEnd;
                   fallbackStyledCalls.push(pcItem);
                 }
               }
@@ -17643,7 +18619,8 @@ export function scanUiContent(raw, filePath, options = {}) {
               inKeyframes || item.pc.isKeyframesCall,
               [],
               allowExternalFocus,
-              { emitFindings: false, ...encForwardOpts }
+              { emitFindings: false, ...encForwardOpts },
+              depth + 1
             );
           }
         }
@@ -17663,8 +18640,8 @@ export function scanUiContent(raw, filePath, options = {}) {
             for (const { pc: npc, inKeyframes: nKf } of item.grp.nestedStyledCalls || []) {
               if (!scannedStyledCalls.has(npc) && !isInsideTemplateStaticCss(npc.callStart, npc.callEnd)) {
                 scannedStyledCalls.add(npc);
-                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus, encForwardOpts);
-                styledObjCallRanges.push([npc.argsStart - 1, npc.callEnd]);
+                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
+                pushStyledObjCallRange(npc.argsStart - 1, npc.callEnd);
               }
             }
           } else if (item.kind === "cssStr") {
@@ -17680,8 +18657,8 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (item.kind === "styledCall") {
             if (!scannedStyledCalls.has(item.pc) && !isInsideTemplateStaticCss(item.pc.callStart, item.pc.callEnd)) {
               scannedStyledCalls.add(item.pc);
-              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus, encForwardOpts);
-              styledObjCallRanges.push([item.pc.argsStart - 1, item.pc.callEnd]);
+              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
+              pushStyledObjCallRange(item.pc.argsStart - 1, item.pc.callEnd);
             }
           }
         }
@@ -17689,50 +18666,141 @@ export function scanUiContent(raw, filePath, options = {}) {
         for (const fpc of fallbackStyledCalls) {
           if (!scannedStyledCalls.has(fpc) && !isInsideTemplateStaticCss(fpc.callStart, fpc.callEnd)) {
             scannedStyledCalls.add(fpc);
-            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus, encForwardOpts);
-            styledObjCallRanges.push([fpc.argsStart - 1, fpc.callEnd]);
+            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
+            pushStyledObjCallRange(fpc.argsStart - 1, fpc.callEnd);
           }
         }
 
         for (const [ss, se] of subScopes) {
-          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, { ...scanOpts, ...encForwardOpts });
+          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, { ...scanOpts, ...encForwardOpts }, depth + 1);
         }
       };
 
       // A. CSS-in-JS tagged templates (`styled.div`...``, `styled(Comp).attrs(...)`...``, `css`...``, `createGlobalStyle`...``, `keyframes`...``)
+      const nonCodeProseMerged = mergeSortedSpans(markupCtx.proseSpans);
+      const nonCodeJsStrMerged = mergeSortedSpans(markupCtx.jsStringSpans);
+      const nonCodeAttrValMerged = mergeSortedSpans(markupCtx.openTags.flatMap((t) => t.attrValueSpans || []));
       const isInNonCodeCssInJsCtx = (idx) =>
-        inTagSpan(idx, markupCtx.proseSpans) ||
-        inTagSpan(idx, markupCtx.jsStringSpans) ||
-        markupCtx.openTags.some((t) => idx > t.start && idx < t.end && inTagSpan(idx, t.attrValueSpans));
+        hasSortedSpanAt(nonCodeProseMerged, idx) ||
+        hasSortedSpanAt(nonCodeJsStrMerged, idx) ||
+        hasSortedSpanAt(nonCodeAttrValMerged, idx);
       const styledRe = /(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g;
       const styledTemplateRanges = [];
-      const styledObjCallRanges = [];
       const pendingStyledCalls = [];
       const scannedStyledCalls = new Set();
       const pendingAttrsCalls = [];
-      const isInsideTemplateStaticCss = (sOff, eOff) =>
-        styledTemplateRanges.some(
-          (r) =>
-            sOff >= r.start &&
-            eOff <= r.end &&
-            !(Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee))
-        );
-      const isAlreadyScannedStyledSpan = (sOff, eOff) =>
-        styledObjCallRanges.some(
-          ([os, oe]) =>
-            sOff >= os &&
-            eOff <= oe &&
-            !styledTemplateRanges.some(
-              (r) =>
-                r.start >= os &&
-                r.end <= oe &&
-                Array.isArray(r.exprSpans) &&
-                r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee && os < es)
-            )
-        ) ||
-        isInsideTemplateStaticCss(sOff, eOff);
+      const objCallRuns = [];
+      const mergeObjRuns = (a, b) => {
+        const res = new Array(a.items.length + b.items.length);
+        let i = 0;
+        let j = 0;
+        let k = 0;
+        while (i < a.items.length && j < b.items.length) {
+          const ai = a.items[i];
+          const bj = b.items[j];
+          res[k++] = ai.s < bj.s || (ai.s === bj.s && ai.e >= bj.e) ? a.items[i++] : b.items[j++];
+        }
+        while (i < a.items.length) res[k++] = a.items[i++];
+        while (j < b.items.length) res[k++] = b.items[j++];
+        return { items: res, tree: null };
+      };
+      const pushStyledObjCallRange = (os, oe) => {
+        if (!(oe > os)) return;
+        let cur = { items: [{ s: os, e: oe, v: [os, oe] }], tree: null };
+        while (objCallRuns.length > 0 && objCallRuns[objCallRuns.length - 1].items.length <= cur.items.length) {
+          cur = mergeObjRuns(objCallRuns.pop(), cur);
+        }
+        objCallRuns.push(cur);
+      };
+      const someStyledObjContaining = (sOff, eOff, pred) => {
+        for (const run of objCallRuns) {
+          if (!run.tree) run.tree = buildIntervalTree(run.items);
+          if (someIntervalContaining(run.tree, sOff, eOff, ([os, oe]) => !pred || pred(os, oe))) return true;
+        }
+        return false;
+      };
+      const hasStyledObjCallCovering = (sOff, eOff) => someStyledObjContaining(sOff, eOff, null);
+      let tplSearchCache = null;
+      let pendingCallsByEndCache = null;
+      let pendingCallsTreeCache = null;
+      const getPendingCallsTree = () => {
+        if (pendingCallsTreeCache && pendingCallsTreeCache.len === pendingStyledCalls.length) return pendingCallsTreeCache.tree;
+        const tree = buildIntervalTree(pendingStyledCalls.map((pc) => ({ s: pc.callStart, e: pc.callEnd, v: pc })));
+        pendingCallsTreeCache = { len: pendingStyledCalls.length, tree };
+        return tree;
+      };
+      const getTplExprSpans = (r) => {
+        if (r._mergedExprSpans === undefined) {
+          r._mergedExprSpans = Array.isArray(r.exprSpans) && r.exprSpans.length > 0 ? mergeSortedSpans(r.exprSpans) : [];
+        }
+        return r._mergedExprSpans;
+      };
+      const getTplSearch = () => {
+        if (tplSearchCache && tplSearchCache.len === styledTemplateRanges.length) return tplSearchCache;
+        const tree = buildIntervalTree(styledTemplateRanges.map((r) => ({ s: r.start, e: r.end, v: r })));
+        const byEndPlus1 = new Map();
+        for (const r of styledTemplateRanges) {
+          const key = r.end + 1;
+          let list = byEndPlus1.get(key);
+          if (!list) {
+            list = [];
+            byEndPlus1.set(key, list);
+          }
+          list.push(r);
+        }
+        tplSearchCache = { len: styledTemplateRanges.length, tree, byEndPlus1 };
+        return tplSearchCache;
+      };
+      const getPendingCallsByEnd = () => {
+        if (pendingCallsByEndCache && pendingCallsByEndCache.len === pendingStyledCalls.length) return pendingCallsByEndCache.map;
+        const map = new Map();
+        for (const pc of pendingStyledCalls) {
+          let list = map.get(pc.callEnd);
+          if (!list) {
+            list = [];
+            map.set(pc.callEnd, list);
+          }
+          list.push(pc);
+        }
+        pendingCallsByEndCache = { len: pendingStyledCalls.length, map };
+        return map;
+      };
+      const isInsideTemplateStaticCss = (sOff, eOff) => {
+        const { tree } = getTplSearch();
+        return someIntervalContaining(tree, sOff, eOff, (r) => !hasMergedSpanContaining(getTplExprSpans(r), sOff, eOff));
+      };
+      const isAlreadyScannedStyledSpan = (sOff, eOff) => {
+        const { tree } = getTplSearch();
+        const coveringExprTpls = [];
+        forEachIntervalContaining(tree, sOff, eOff, (r) => {
+          const exprs = getTplExprSpans(r);
+          if (exprs.length === 0) return;
+          let lo = 0;
+          let hi = exprs.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const sp = exprs[mid];
+            if (sOff < sp[0]) hi = mid - 1;
+            else if (sOff >= sp[1]) lo = mid + 1;
+            else {
+              if (eOff <= sp[1]) coveringExprTpls.push([r, sp[0]]);
+              break;
+            }
+          }
+        });
+        const matchedObj =
+          coveringExprTpls.length === 0
+            ? hasStyledObjCallCovering(sOff, eOff)
+            : someStyledObjContaining(
+                sOff,
+                eOff,
+                (os, oe) => !coveringExprTpls.some(([r, es]) => r.start >= os && r.end <= oe && os < es)
+              );
+        return matchedObj || isInsideTemplateStaticCss(sOff, eOff);
+      };
       const scanStyledAttrsArg = (argsStart, argsEnd) => {
-        const visit = (aStart, aEnd) => {
+        const visit = (aStart, aEnd, depth = 0) => {
+          if (depth > 48) return;
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
           if (l >= r) return;
           const arrowIdx = findTopLevelArrowInSpan(nonStyleClean, l, r);
@@ -17741,22 +18809,25 @@ export function scanUiContent(raw, filePath, options = {}) {
             let br = r;
             let bodyWrapped = false;
             while (true) {
-              while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
-              while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+              while (true) {
+                while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
+                while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+                if (bl < br && nonStyleClean[bl] === "(" && nonStyleClean[br - 1] === ")" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
+                  bl++;
+                  br--;
+                  bodyWrapped = true;
+                  continue;
+                }
+                break;
+              }
               const nextR = stripTrailingTsCastEnd(nonStyleClean, bl, br);
               if (nextR !== br) { br = nextR; continue; }
-              if (bl < br && nonStyleClean[bl] === "(" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
-                bl++;
-                br--;
-                bodyWrapped = true;
-                continue;
-              }
               break;
             }
             if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
-              for (const [rs, re] of extractJsBlockReturnSpans(nonStyleClean, bl + 1, br - 1)) visit(rs, re);
+              for (const [rs, re] of extractJsBlockReturnSpans(nonStyleClean, bl + 1, br - 1)) visit(rs, re, depth + 1);
             } else {
-              visit(arrowIdx + 2, r);
+              visit(arrowIdx + 2, r, depth + 1);
             }
             return;
           }
@@ -17783,7 +18854,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           const branches = splitTopLevelExprBranches(nonStyleClean, l, r);
           if (branches) {
-            for (const [bs, be] of branches) visit(bs, be);
+            for (const [bs, be] of branches) visit(bs, be, depth + 1);
           }
         };
         for (const [as, ae] of splitCommaTop(nonStyleClean, argsStart, argsEnd)) visit(as, ae);
@@ -17875,12 +18946,12 @@ export function scanUiContent(raw, filePath, options = {}) {
 
       const findInnermostEnclosingTpl = (sOff, eOff, excludeTr = null) => {
         let best = null;
-        for (const r of styledTemplateRanges) {
-          if (r === excludeTr) continue;
-          if (Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee)) {
-            if (!best || r.end - r.start < best.end - best.start) best = r;
+        forEachIntervalContaining(getTplSearch().tree, sOff, eOff, (r) => {
+          if (r === excludeTr) return;
+          if (hasMergedSpanContaining(getTplExprSpans(r), sOff, eOff) && (!best || r.end - r.start < best.end - best.start)) {
+            best = r;
           }
-        }
+        });
         return best;
       };
 
@@ -17895,7 +18966,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       };
       const findDeclaredVarNameBefore = (outerStart) => {
         const prefix = nonStyleClean.slice(Math.max(0, outerStart - 160), outerStart);
-        const vm = /(?:^|[;\n}])\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*$/.exec(prefix);
+        const vm = /(?:^|[;\r\n}])[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*$/.exec(prefix);
         return vm ? vm[1] : null;
       };
       const isDeclInScopeBefore = (endPos, beforePos) => {
@@ -17993,14 +19064,14 @@ export function scanUiContent(raw, filePath, options = {}) {
           true,
           containingOuter ? { enclosingBlock: containingOuter, rootSelectorPrefix: containingOuter.resolvedSelector || containingOuter.selector } : {}
         );
-        styledObjCallRanges.push([pc.argsStart - 1, pc.callEnd]);
+        pushStyledObjCallRange(pc.argsStart - 1, pc.callEnd);
       }
       const seenAttrsStarts = new Set();
       for (const ac of pendingAttrsCalls) {
         if (seenAttrsStarts.has(ac.callStart) || isInsideTemplateStaticCss(ac.callStart, ac.callEnd)) continue;
         seenAttrsStarts.add(ac.callStart);
         scanStyledAttrsArg(ac.argsStart, ac.argsEnd);
-        styledObjCallRanges.push([ac.callStart, ac.callEnd]);
+        pushStyledObjCallRange(ac.callStart, ac.callEnd);
       }
 
       // Process innermost-safe CSS-in-JS template slices (masking child ${...} spans; inject dynamic value tokens only inside declaration values)
@@ -18479,7 +19550,9 @@ export function scanUiContent(raw, filePath, options = {}) {
         return [];
       }
       const outRanges = [];
-      const taggedTplRanges = findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd]);
+      const taggedTplMerged = mergeSortedSpans(
+        findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd])
+      );
       if (baseSrc.includes("css")) {
         for (const am of baseSrc.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
           if (!ciIsRealOpenTagAttrPos(surfCtx, am.index)) continue;
@@ -18498,7 +19571,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         if (closeBrace === -1) continue;
         for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, openBrace + 1, closeBrace)) {
           if (sp.end <= sp.start) continue;
-          if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+          if (hasMergedSpanContaining(taggedTplMerged, sp.start, sp.end)) continue;
           outRanges.push({ ...sp, isJsString: !sp.isTemplate });
         }
       }
@@ -18512,7 +19585,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           const vStart = vm.index + vm[0].indexOf(qChar) + 1;
           for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, vStart, vStart + vVal.length)) {
             if (sp.end <= sp.start) continue;
-            if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+            if (hasMergedSpanContaining(taggedTplMerged, sp.start, sp.end)) continue;
             const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
             if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart, markupOpts, surfCtx)) continue;
             outRanges.push({ ...sp, isJsString: !sp.isTemplate });
@@ -18527,11 +19600,16 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
       const outCallRanges = [];
       const seenStarts = new Set();
-      const taggedTplRanges = findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd]);
+      const taggedTplMerged = mergeSortedSpans(
+        findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd])
+      );
+      const surfProseMerged = mergeSortedSpans(surfCtx.proseSpans);
+      const surfJsStrMerged = mergeSortedSpans(surfCtx.jsStringSpans);
+      const surfAttrValMerged = mergeSortedSpans(surfCtx.openTags.flatMap((t) => t.attrValueSpans || []));
       const isInNonCode = (idx) =>
-        surfCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
-        surfCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
-        surfCtx.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+        hasSortedSpanAt(surfProseMerged, idx) ||
+        hasSortedSpanAt(surfJsStrMerged, idx) ||
+        hasSortedSpanAt(surfAttrValMerged, idx);
       const callRe = /(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g;
       for (const m of baseSrc.matchAll(callRe)) {
         if (isInNonCode(m.index)) continue;
@@ -18590,7 +19668,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         const pushSpansFromArgs = (argStart, argEnd) => {
           for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, argStart, argEnd)) {
             if (sp.end <= sp.start || seenStarts.has(sp.start)) continue;
-            if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+            if (hasMergedSpanContaining(taggedTplMerged, sp.start, sp.end)) continue;
             const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
             if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart, markupOpts, surfCtx)) continue;
             seenStarts.add(sp.start);
@@ -18720,7 +19798,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         const nvOutChars = nvBase.split("");
         const nvMarkupCtx = markupOpts ? (nvBase === surface ? reflexSurfCtx : scanMarkupContexts(nvBase, markupOpts)) : null;
         const nvOuterStrSpans = computeMarkupJsOuterStringSpans(nvBase, markupOpts, nvMarkupCtx);
-        const isInsideNvStr = (idx) => nvOuterStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
+        const nvOuterStrMerged = mergeSortedSpans(nvOuterStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
+        const isInsideNvStr = (idx) => hasSortedSpanAt(nvOuterStrMerged, idx);
         const blankCustomPropRe = /(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g;
         let cpm;
         while ((cpm = blankCustomPropRe.exec(nvBase)) !== null) {
@@ -19306,23 +20385,34 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
   }
 
+  const LIT_WAIVER_META = new Set(["dsaf/unused-ignore", "dsaf/waiver-malformed", "dsaf/floor-waiver-rejected", "dsaf/waiver-reason-weak"]);
+  const litMetaActive = [];
+  const litWaived = [];
+  const litUnused = [];
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
+    const litTier = expandTier ? "all" : options.tier;
     for (const proj of projectLitHtmlTemplates(cleanComments)) {
-      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, litProjection: true, reportUnusedIgnores: false });
+      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
       colLastLine = 0;
       for (const f of inner.active) {
         // the projection keeps lines, not offsets: drop its column, fillFindingColumns() gives the line's first token
-        if (!findings.some((o) => o.line === f.line && o.ruleId === f.ruleId)) findings.push({ ...f, file: filePath, column: 0 });
+        if (LIT_WAIVER_META.has(f.ruleId)) {
+          litMetaActive.push({ ...f, file: filePath, column: 0 });
+        } else if (!findings.some((o) => o.line === f.line && o.ruleId === f.ruleId)) {
+          findings.push({ ...f, file: filePath, column: 0 });
+        }
       }
+      for (const w of inner.waived || []) litWaived.push({ ...w, file: filePath, column: 0 });
+      for (const u of inner.unusedIgnores || []) litUnused.push({ ...u, file: filePath, column: 0 });
       for (const [rid, n] of Object.entries(inner.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
     }
   }
   // B7(b): present only when something was left unjudged, so results of files without such values keep their shape.
   const unknownExtra = { ...(Object.keys(unknownByRule).length > 0 ? { unknownValues: unknownByRule } : {}), ...(followedImports ? { followedImports: true } : {}) };
 
-  if (findings.length === 0 && !raw.includes("dsaf-ignore")) {
+  if (findings.length === 0 && litMetaActive.length === 0 && litWaived.length === 0 && litUnused.length === 0 && !raw.includes("dsaf-ignore")) {
     return {
       file: filePath,
       active: [],
@@ -19346,7 +20436,69 @@ export function scanUiContent(raw, filePath, options = {}) {
   const applied = applyIgnores(findings, raw, filePath, {
     reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
     evaluatedRules,
+    profile: effectiveProfile,
+    ruleSet: effectiveRuleSet,
+    config: options.config,
   });
+  if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
+    const metaKey = (x) => `${x.line}:${x.ruleId}:${x.targetRuleId || ""}`;
+    const seenAct = new Set(applied.active.filter((x) => LIT_WAIVER_META.has(x.ruleId)).map(metaKey));
+    for (const m of litMetaActive) {
+      const k = metaKey(m);
+      if (seenAct.has(k)) continue;
+      seenAct.add(k);
+      applied.active.push(m);
+    }
+    const seenWaived = new Set(applied.waived.map((x) => `${x.line}:${x.ruleId}`));
+    for (const w of litWaived) {
+      const k = `${w.line}:${w.ruleId}`;
+      if (seenWaived.has(k)) continue;
+      applied.waived.push(w);
+    }
+    const seenUnused = new Set(applied.unusedIgnores.map(metaKey));
+    for (const u of litUnused) {
+      const k = metaKey(u);
+      if (seenUnused.has(k)) continue;
+      seenUnused.add(k);
+      applied.unusedIgnores.push(u);
+    }
+  }
+  if (hasPolicyTransform) {
+    if (effectiveProfile !== "strict" || effectiveRuleSet) {
+      applied.active = applyGateProfile(applied.active, effectiveProfile, { ruleSet: effectiveRuleSet || null });
+      applied.waived = applyGateProfile(applied.waived, effectiveProfile, { ruleSet: effectiveRuleSet || null });
+    }
+    if (options.config) {
+      applied.active = applyConfigRules(applied.active, options.config);
+      applied.waived = applyConfigRules(applied.waived, options.config);
+      const dropUnusedRule = options.config.rules?.["dsaf/unused-ignore"] === "off";
+      const dropMalformedRule = options.config.rules?.["dsaf/waiver-malformed"] === "off";
+      if ((dropUnusedRule || dropMalformedRule) && applied.unusedIgnores.length > 0) {
+        applied.unusedIgnores = applied.unusedIgnores.filter(
+          (u) => !((dropUnusedRule && u?.ruleId === "dsaf/unused-ignore") || (dropMalformedRule && u?.ruleId === "dsaf/waiver-malformed"))
+        );
+      }
+    }
+  }
+  const applyTierFilter = expandTier;
+  if (applyTierFilter) {
+    applied.active = applied.active.filter((f) => {
+      if (f?.ruleId === "dsaf/waiver-malformed") return true;
+      if (options.reportUnusedIgnores && f?.ruleId === "dsaf/unused-ignore") return true;
+      return tier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
+    });
+    applied.waived = applied.waived.filter((x) => (tier === "reflex" ? x.tier === "reflex" : x.tier === "floor"));
+  }
+  if (applyTierFilter || hasPolicyTransform || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
+    applied.counts = {
+      ...applied.counts,
+      floor: applied.active.filter((f) => f.tier === "floor").length,
+      reflex: applied.active.filter((f) => f.tier === "reflex").length,
+      finish: applied.active.filter((f) => f.tier === "finish").length,
+      waived: applied.waived.length,
+      unusedIgnores: applied.unusedIgnores.length,
+    };
+  }
   fillFindingColumns(raw, [applied.active, applied.waived, applied.unusedIgnores]);
   return { file: filePath, ...applied, ...unknownExtra };
 }
@@ -19358,14 +20510,18 @@ export function checkFile(filePath, options = {}) {
     const cached = options.readText(abs, 5_000_000);
     if (typeof cached === "string") raw = cached;
   }
+  const maxCheckBytes = options.maxFileBytes > 0 ? options.maxFileBytes : 50_000_000;
   if (raw === undefined) {
-    if (!existsSync(abs) || !statSync(abs).isFile()) {
-      throw new Error(`File not found: ${abs}`);
-    }
+    if (!existsSync(abs)) throw new Error(`File not found: ${abs}`);
+    const fst = statSync(abs);
+    if (!fst.isFile()) throw new Error(`File not found: ${abs}`);
+    if (fst.size > maxCheckBytes) throw new Error(`File exceeds ${maxCheckBytes} byte safety limit: ${abs}`);
     raw = readFileSync(abs, "utf8");
   }
   if (raw.includes("\u0000") || raw.charCodeAt(0) === 0xfffd) {
     // Not plain UTF-8 text: decode UTF-16, or refuse binary instead of scanning garbage and reporting "clean".
+    const bst = statSync(abs);
+    if (!bst.isFile() || bst.size > maxCheckBytes) throw new Error(`File exceeds ${maxCheckBytes} byte safety limit: ${abs}`);
     const decoded = decodeSourceBytes(readFileSync(abs));
     if (decoded === null) throw Object.assign(new Error(`Binary content: ${abs}`), { code: "DSAF_BINARY" });
     raw = decoded;
@@ -19397,7 +20553,7 @@ export function collectUiFiles(targetPath, options = {}) {
   const noteSkipped = (p, reason) => Array.isArray(options.skipped) && options.skipped.push({ path: p, reason });
   const noteFailed = (p, reason) => Array.isArray(options.failed) && options.failed.push({ path: p, reason });
   if (st.isFile()) {
-    const relFile = targetPath.replace(/\\/g, "/");
+    const relFile = basename(abs);
     if (!UI_EXTS.has(extname(abs).toLowerCase()) && Array.isArray(options.skipped)) {
       noteSkipped(relFile, "unsupported-extension");
       return [];
@@ -19577,28 +20733,228 @@ export function collectUiFiles(targetPath, options = {}) {
   return out.sort((a, b) => cmpPath(a.rel, b.rel));
 }
 
+function resolveLexInsideCwd(absCwd, absTarget) {
+  const isWin = process.platform === "win32";
+  const isDriveRoot = isWin && absCwd.length === 3 && absCwd[1] === ":";
+  const cwdTrim = absCwd.length > 1 && !isDriveRoot && absCwd.endsWith(sep) ? absCwd.slice(0, -1) : absCwd;
+  const relExact = relative(absCwd, absTarget);
+  if (relExact === "" || (relExact !== ".." && !relExact.startsWith(`..${sep}`) && !isAbsolute(relExact))) {
+    return { inside: true, baseStart: absCwd, segs: relExact ? relExact.split(sep).filter((s) => s && s !== ".") : [] };
+  }
+  if (process.platform === "darwin" || isWin) {
+    const lowCwd = cwdTrim.toLowerCase();
+    const lowTarget = absTarget.toLowerCase();
+    const matchExact = lowTarget === lowCwd;
+    const matchPrefix = cwdTrim === sep || isDriveRoot ? lowTarget.startsWith(lowCwd) : lowTarget.startsWith(lowCwd + sep);
+    if (matchExact || matchPrefix) {
+      const targetPrefix = matchExact ? absTarget : absTarget.slice(0, cwdTrim.length || 1);
+      try {
+        const stCwd = statSync(absCwd);
+        const stPre = statSync(targetPrefix);
+        if (stCwd.dev === stPre.dev && stCwd.ino === stPre.ino) {
+          const suffix = matchExact ? "" : cwdTrim === sep || isDriveRoot ? absTarget.slice(cwdTrim.length) : absTarget.slice(cwdTrim.length + sep.length);
+          return { inside: true, baseStart: targetPrefix, segs: suffix ? suffix.split(sep).filter((s) => s && s !== ".") : [] };
+        }
+      } catch {}
+    }
+  }
+  return { inside: false, baseStart: absCwd, segs: [] };
+}
+
+function validatePreEditTargetPath(filePath, payloadCwd) {
+  const realCi = process.platform === "win32";
+  const normRealKey = (p) => (realCi ? p.toLowerCase() : p);
+  const realOf = (p) => (realpathSync.native || realpathSync)(p);
+  const absTarget = resolve(filePath);
+  let preLst = null;
+  let deepestExistingDir = null;
+
+  if (payloadCwd) {
+    const absCwd = resolve(payloadCwd);
+    let realCwd;
+    try {
+      const cwdLst = lstatSync(absCwd);
+      if (!cwdLst.isDirectory() && !cwdLst.isSymbolicLink()) {
+        return { error: new Error("Workspace cwd is not a directory"), inCwd: true };
+      }
+      realCwd = realOf(absCwd);
+      if (!statSync(realCwd).isDirectory()) {
+        return { error: new Error("Workspace cwd does not resolve to a directory"), inCwd: true };
+      }
+    } catch (err) {
+      return { error: err?.code === "ENOENT" ? new Error("Workspace cwd does not exist") : err, inCwd: true };
+    }
+    const lexCheck = resolveLexInsideCwd(absCwd, absTarget);
+    if (lexCheck.inside) {
+      const { baseStart, segs } = lexCheck;
+      if (segs.length === 0) {
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: true };
+      }
+      let cur = baseStart;
+      deepestExistingDir = baseStart;
+      for (let i = 0; i < segs.length; i++) {
+        cur = join(cur, segs[i]);
+        const isLast = i === segs.length - 1;
+        let st;
+        try {
+          st = lstatSync(cur);
+        } catch (err) {
+          if (err?.code === "ENOENT") break;
+          return { error: err, inCwd: true };
+        }
+        if (st.isSymbolicLink() || (isLast && !st.isFile()) || (!isLast && !st.isDirectory())) {
+          return {
+            error: new Error(
+              isLast || st.isSymbolicLink()
+                ? "Refusing pre-edit check on symlink or non-regular file"
+                : "Refusing pre-edit check on non-directory parent path"
+            ),
+            inCwd: true,
+          };
+        }
+        if (isLast) preLst = st;
+        else deepestExistingDir = cur;
+      }
+      try {
+        const realCheck = realOf(preLst ? absTarget : deepestExistingDir);
+        const realRel = relative(normRealKey(realCwd), normRealKey(realCheck));
+        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
+          return { error: new Error("Refusing pre-edit check on target escaping workspace cwd"), inCwd: true };
+        }
+      } catch {
+        return { error: new Error("Could not resolve realpath of pre-edit target"), inCwd: true };
+      }
+      return { error: null, preLst, cfgStartDir: deepestExistingDir, inCwd: true };
+    }
+  }
+
+  let cur = absTarget;
+  for (let isTarget = true; ; isTarget = false) {
+    const par = dirname(cur);
+    if (!isTarget && (cur === par || (process.platform === "darwin" && (cur === "/var" || cur === "/tmp" || cur === "/etc")))) break;
+    let st = null;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code !== "ENOENT") return { error: err, inCwd: false };
+    }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: false };
+      }
+      if (isTarget) {
+        if (!st.isFile()) return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: false };
+        preLst = st;
+      } else {
+        if (!st.isDirectory()) return { error: new Error("Refusing pre-edit check on non-directory parent path"), inCwd: false };
+        if (!deepestExistingDir) deepestExistingDir = cur;
+      }
+    }
+    if (!par || par === cur) break;
+    cur = par;
+  }
+  return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget), inCwd: false };
+}
+
 export function runHookStdin(rawStdin, options = {}) {
+  const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
+  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
   let payload = null;
+  let parseErr = null;
   if (rawStdin && rawStdin.trim()) {
     try {
       payload = JSON.parse(rawStdin);
-    } catch {
+    } catch (err) {
+      parseErr = err;
       payload = null;
     }
   }
   const rawFilePath = payload?.tool_input?.file_path || payload?.tool_input?.path || payload?.file_path;
-  const payloadCwd =
-    typeof payload?.cwd === "string" && payload.cwd.trim()
-      ? resolve(payload.cwd.trim())
-      : Array.isArray(payload?.workspace_roots) && typeof payload.workspace_roots[0] === "string" && payload.workspace_roots[0].trim()
-      ? resolve(payload.workspace_roots[0].trim())
-      : null;
+  let payloadCwd = null;
+  if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
+    payloadCwd = resolve(payload.cwd.trim());
+  } else if (Array.isArray(payload?.workspace_roots)) {
+    const roots = payload.workspace_roots.filter((r) => typeof r === "string" && r.trim()).map((r) => resolve(r.trim()));
+    if (roots.length > 0) {
+      if (typeof rawFilePath === "string" && rawFilePath.trim() && isAbsolute(rawFilePath.trim())) {
+        const absRaw = resolve(rawFilePath.trim());
+        payloadCwd = roots.find((r) => resolveLexInsideCwd(r, absRaw).inside) || roots[0];
+      } else {
+        payloadCwd = roots[0];
+      }
+    }
+  }
   const filePath =
-    typeof rawFilePath === "string" && rawFilePath
+    typeof rawFilePath === "string" && rawFilePath.trim().length > 0
       ? payloadCwd
         ? resolve(payloadCwd, rawFilePath)
         : resolve(rawFilePath)
       : null;
+  const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
+  const autoGate = !optGate || optGate === "both";
+  const isPreEdit = optGate === "pre-edit" || (autoGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
+  const isCursorPayload =
+    fmtOpt === "cursor" ||
+    (!fmtOpt &&
+      (payload?.hook_event_name === "postToolUse" ||
+        payload?.hook_event_name === "preToolUse" ||
+        payload?.hook_event_name === "afterFileEdit" ||
+        payload?.hook_event_name === "beforeFileEdit" ||
+        Array.isArray(payload?.workspace_roots)));
+  const emitHookAnalysisError = (err, label = filePath ? basename(filePath) : "stdin") => {
+    const errMsg = `DSAF hook analysis failed on ${label}: ${escCtl(safeErr(err))}`;
+    if (isPreEdit) {
+      return isCursorPayload
+        ? {
+            permission: "deny",
+            decision: "deny",
+            reason: errMsg,
+            additional_context: errMsg,
+          }
+        : {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: errMsg,
+              additionalContext: errMsg,
+            },
+          };
+    }
+    if (isCursorPayload) {
+      return { additional_context: errMsg };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext: errMsg,
+      },
+    };
+  };
+
+  let preTargetCheck = null;
+  if (isPreEdit) {
+    if (parseErr) return emitHookAnalysisError(parseErr, "stdin");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return emitHookAnalysisError(new Error("Empty or non-object JSON hook payload"), "stdin");
+    }
+    if (!filePath) {
+      return emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin");
+    }
+    preTargetCheck = validatePreEditTargetPath(filePath, payloadCwd);
+    if (preTargetCheck.error) return emitHookAnalysisError(preTargetCheck.error);
+  }
+
+  const inWorkspaceCwd = Boolean(
+    payloadCwd &&
+      filePath &&
+      (preTargetCheck ? preTargetCheck.inCwd : resolveLexInsideCwd(payloadCwd, filePath).inside)
+  );
+  const effectiveContextDir =
+    payloadCwd && filePath && !inWorkspaceCwd
+      ? payloadCwd
+      : filePath
+      ? dirname(filePath)
+      : payloadCwd || process.cwd();
 
   let preloadedDsCss = null;
   if (
@@ -19607,19 +20963,105 @@ export function runHookStdin(rawStdin, options = {}) {
   ) {
     const baseDirs = [];
     if (payloadCwd) baseDirs.push(payloadCwd);
-    if (filePath) baseDirs.push(dirname(filePath));
-    preloadedDsCss = discoverExternalDsCss(
-      filePath ? dirname(filePath) : payloadCwd || process.cwd(),
-      options.dsCss,
-      baseDirs
-    );
+    if (filePath && (!payloadCwd || inWorkspaceCwd)) baseDirs.push(dirname(filePath));
+    preloadedDsCss = discoverExternalDsCss(effectiveContextDir, options.dsCss, baseDirs);
   }
-  if (!payload || !filePath) return {};
+  const hasExplicitConfigPath = options.config === undefined && options.configPath !== undefined && options.configPath !== null;
+  if (typeof options.ruleSet === "string" && !options.ruleSet.trim()) {
+    throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+  }
+  const reqStdinRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  const nearestExistingDir = (startD) => {
+    let cur = startD;
+    for (let i = 0; i < 64; i++) {
+      if (cur && existsSync(cur)) {
+        try {
+          if (lstatSync(cur).isDirectory()) return cur;
+        } catch {}
+      }
+      const par = dirname(cur);
+      if (!par || par === cur) break;
+      cur = par;
+    }
+    return payloadCwd && existsSync(payloadCwd) ? payloadCwd : ".";
+  };
+  const cfgLookupDir =
+    payloadCwd && filePath && !inWorkspaceCwd
+      ? payloadCwd
+      : preTargetCheck
+      ? preTargetCheck.cfgStartDir
+      : filePath
+      ? nearestExistingDir(dirname(filePath))
+      : payloadCwd || process.cwd();
+  let cfg = options.config !== undefined ? options.config : null;
+  let waivers = options.waivers !== undefined ? options.waivers : null;
+  if (options.config === undefined) {
+    if (hasExplicitConfigPath) {
+      cfg = loadEffectiveConfig(cfgLookupDir, {
+        configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
+        fallbackDir: payloadCwd || null,
+      });
+    } else if (filePath || payloadCwd) {
+      try {
+        cfg = loadConfig(cfgLookupDir) || (payloadCwd ? loadConfig(payloadCwd) : null);
+      } catch (err) {
+        if (isPreEdit) return emitHookAnalysisError(err, "dsaf.config.json");
+        throw err;
+      }
+    }
+  }
+  if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
+    throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
+  }
+  if (cfg?.locked?.includes("ruleSet") && reqStdinRuleSet) {
+    const reqRs = reqStdinRuleSet.join(".");
+    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+  }
+  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
+    throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+  }
+  if (parseErr) {
+    return isPreEdit ? emitHookAnalysisError(parseErr, "stdin") : {};
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return isPreEdit ? emitHookAnalysisError(new Error("Empty or non-object JSON hook payload"), "stdin") : {};
+  }
+  if (!filePath) {
+    return isPreEdit ? emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin") : {};
+  }
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
-
-  const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
-  const payloadHookEvt = String(payload?.hook_event_name || payload?.hookEventName || "").trim();
-  const isPreEdit = optGate === "pre-edit" || (!optGate && /^(?:PreToolUse|preToolUse|beforeFileEdit)$/i.test(payloadHookEvt));
+  if (options.waivers === undefined) {
+    try {
+      waivers =
+        payloadCwd && !inWorkspaceCwd
+          ? loadWaivers(payloadCwd)
+          : loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+    } catch (err) {
+      return emitHookAnalysisError(err);
+    }
+  }
+  if (cfg && cfg.ignores && cfg.ignores.length > 0) {
+    const cfgDir = cfg.path ? dirname(cfg.path) : (payloadCwd || cfgLookupDir);
+    const relFromCfg = relative(cfgDir, filePath).replace(/\\/g, "/");
+    if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && ignoreMatcher(cfg)(relFromCfg)) {
+      return {};
+    }
+  }
+  const envNum = (name, dflt) => {
+    const raw = String(process.env[name] ?? "").trim();
+    const num = Number(raw);
+    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
+  };
+  const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
+  const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
+  const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
+  const stdinHasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  const stdinHasTierTransform =
+    stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores);
+  const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
   const applySingleEdit = (baseStr, oldS, newS, replaceAll = false) => {
     if (typeof newS !== "string") return null;
@@ -19632,24 +21074,42 @@ export function runHookStdin(rawStdin, options = {}) {
   };
 
   let res;
+  let proposedContent = null;
   if (isPreEdit) {
     let diskText = null;
-    if (existsSync(filePath)) {
-      let isRegular = false;
-      try {
-        isRegular = statSync(filePath).isFile();
-      } catch {
-        return {};
+    const preLst = preTargetCheck?.preLst || null;
+    if (preLst) {
+      if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) {
+        return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
       }
-      if (!isRegular) return {};
+      let fd;
       try {
-        diskText = readFileSync(filePath, "utf8");
-      } catch {
-        diskText = null;
+        fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+        const fst = fstatSync(fd);
+        if (!fst.isFile()) {
+          return emitHookAnalysisError(new Error("Refusing pre-edit check on symlink or non-regular file"));
+        }
+        if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && fst.size > maxFileBytes) {
+          return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
+        }
+        diskText = readFileSync(fd, "utf8");
+      } catch (readErr) {
+        return emitHookAnalysisError(readErr);
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {}
+        }
       }
     }
+    const hasOwnProp = (o, k) => Boolean(o) && Object.prototype.hasOwnProperty.call(o, k);
     const ti = payload?.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
-    let proposedContent = null;
+    const malformedPreInput =
+      (hasOwnProp(ti, "content") && ti.content !== undefined && typeof ti.content !== "string") ||
+      (hasOwnProp(ti, "new_string") && ti.new_string !== undefined && typeof ti.new_string !== "string") ||
+      (hasOwnProp(ti, "edits") && ti.edits !== undefined && (!Array.isArray(ti.edits) || ti.edits.length === 0)) ||
+      (hasOwnProp(payload, "content") && payload.content !== undefined && typeof payload.content !== "string");
     if (typeof ti.content === "string") {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
@@ -19670,72 +21130,129 @@ export function runHookStdin(rawStdin, options = {}) {
         }
         cur = nxt;
       }
-      proposedContent = ok
-        ? cur
-        : ti.edits
-            .map((ed) => (ed && typeof ed === "object" ? ed.new_string ?? ed.new_content ?? ed.content ?? "" : ""))
-            .filter(Boolean)
-            .join("\n");
+      if (ok) {
+        proposedContent = cur;
+      } else {
+        const fallbackParts = ti.edits
+          .map((ed) => (ed && typeof ed === "object" ? ed.new_string ?? ed.new_content ?? ed.content : undefined))
+          .filter((v) => typeof v === "string");
+        proposedContent = fallbackParts.length === ti.edits.length && fallbackParts.length > 0 ? fallbackParts.join("\n") : null;
+      }
     } else if (typeof payload?.content === "string") {
       proposedContent = payload.content;
-    } else if (diskText !== null) {
+    } else if (!malformedPreInput && diskText !== null) {
       proposedContent = diskText;
     }
-    if (typeof proposedContent !== "string") return {};
+    if (typeof proposedContent !== "string") {
+      return emitHookAnalysisError(new Error("Missing proposed edit content in pre-edit hook payload"));
+    }
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && Buffer.byteLength(proposedContent, "utf8") > maxFileBytes) {
+      return emitHookAnalysisError(new Error(`Proposed content exceeds maxFileBytes (${maxFileBytes} bytes)`));
+    }
     try {
       const dsDirs = [];
       if (payloadCwd) dsDirs.push(payloadCwd);
-      dsDirs.push(dirname(filePath));
+      if (!payloadCwd || inWorkspaceCwd) dsDirs.push(dirname(filePath));
       const externalCssBlocks =
         preloadedDsCss ??
         (options.dsCss === false
           ? []
-          : discoverExternalDsCss(dirname(filePath), options.dsCss ?? [], payloadCwd ? [payloadCwd] : []));
-      const repoContext = discoverRepoHookContext(dirname(filePath), {
+          : discoverExternalDsCss(effectiveContextDir, options.dsCss ?? [], payloadCwd ? [payloadCwd] : []));
+      const repoContext = discoverRepoHookContext(effectiveContextDir, {
         dsCss: options.dsCss,
         dsCssBaseDirs: dsDirs,
       });
       res = scanUiContent(proposedContent, basename(filePath), {
-        tier: options.tier || "floor",
+        tier: stdinScanTier,
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
         rtl: Boolean(options.rtl),
         externalCssBlocks,
         dsCss: options.dsCss,
         dsCssBaseDirs: dsDirs,
         repoContext,
-        fileDir: dirname(filePath),
+        fileDir: effectiveContextDir,
+        config: cfg,
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
       });
-    } catch {
-      return {};
+    } catch (err) {
+      return emitHookAnalysisError(err);
     }
   } else {
-    if (!existsSync(filePath)) return {};
-    let isRegular = false;
+    let postLst = null;
     try {
-      isRegular = statSync(filePath).isFile();
+      postLst = lstatSync(filePath);
     } catch {
       return {};
     }
-    if (!isRegular) return {};
+    if (postLst.isSymbolicLink() || !postLst.isFile()) return {};
+    if (payloadCwd && inWorkspaceCwd) {
+      const realCi = process.platform === "win32";
+      try {
+        const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
+        const realTarget = (realpathSync.native || realpathSync)(filePath);
+        const realRel = relative(realCi ? realCwd.toLowerCase() : realCwd, realCi ? realTarget.toLowerCase() : realTarget);
+        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+      } catch {
+        return {};
+      }
+    }
+    if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) return {};
 
     try {
+      const postDsDirs = payloadCwd && !inWorkspaceCwd ? [payloadCwd] : payloadCwd ? [payloadCwd, dirname(filePath)] : [dirname(filePath)];
+      const postExternalCss =
+        preloadedDsCss ??
+        (payloadCwd && !inWorkspaceCwd
+          ? options.dsCss === false
+            ? []
+            : discoverExternalDsCss(payloadCwd, options.dsCss ?? [], [payloadCwd])
+          : undefined);
+      const postRepoCtx =
+        payloadCwd && !inWorkspaceCwd
+          ? discoverRepoHookContext(payloadCwd, { dsCss: options.dsCss, dsCssBaseDirs: postDsDirs })
+          : undefined;
       res = checkFile(filePath, {
-        tier: options.tier || "floor",
+        tier: stdinScanTier,
         displayPath: basename(filePath),
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
         rtl: Boolean(options.rtl),
-        ...(preloadedDsCss
-          ? { externalCssBlocks: preloadedDsCss }
+        config: cfg,
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
+        ...(postExternalCss !== undefined
+          ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
+        ...(postRepoCtx !== undefined ? { repoContext: postRepoCtx } : {}),
       });
-    } catch {
-      return {};
+    } catch (err) {
+      if (err?.code === "ENOENT") return {};
+      return emitHookAnalysisError(err);
     }
+  }
+  let gatedActive = res.active;
+  try {
+    if (stdinProfile !== "strict" || stdinRuleSet) {
+      gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
+    }
+    if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+    if (waivers) {
+      gatedActive = applyCentralWaivers(gatedActive, waivers, {
+        allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+        profile: stdinProfile,
+        ruleSet: stdinRuleSet,
+        config: cfg,
+        absPath: () => filePath,
+        readText: (abs) => (proposedContent !== null && abs === filePath ? proposedContent : undefined),
+      }).active;
+    }
+  } catch (err) {
+    return emitHookAnalysisError(err);
   }
   const optTier = String(options.tier || "floor").toLowerCase();
   const includeUnusedIgnores = Boolean(options.reportUnusedIgnores);
-  const blocking = res.active.filter((f) => {
-    if (includeUnusedIgnores && f.ruleId === "dsaf/unused-ignore") return true;
+  const blocking = gatedActive.filter((f) => {
+    if (includeUnusedIgnores && isUnusedOrUnknownIgnore(f)) return true;
     return optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
   });
   if (blocking.length === 0) return {};
@@ -19745,7 +21262,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const hasFloor = blocking.some((f) => f.tier === "floor");
   const hasReflex = blocking.some((f) => f.tier === "reflex");
   const advice = hasFloor
-    ? "Fix Floor violations before finishing (Floor rules cannot be waived)."
+    ? "Fix Floor violations before finishing (inline dsaf-ignore cannot waive Floor rules)."
     : hasReflex
     ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
     : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
@@ -19759,15 +21276,6 @@ export function runHookStdin(rawStdin, options = {}) {
       : "Unused-Ignore";
   const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
   const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}`;
-  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
-  const isCursorPayload =
-    fmtOpt === "cursor" ||
-    (!fmtOpt &&
-      (payload?.hook_event_name === "postToolUse" ||
-        payload?.hook_event_name === "preToolUse" ||
-        payload?.hook_event_name === "afterFileEdit" ||
-        payload?.hook_event_name === "beforeFileEdit" ||
-        Array.isArray(payload?.workspace_roots)));
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -19844,6 +21352,13 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   mkdirSync(dirname(targetFile), { recursive: true });
   let cfg = {};
   if (existsSync(targetFile)) {
+    const tSt = statSync(targetFile);
+    if (!tSt.isFile()) {
+      throw new Error(`Existing ${relTarget} is not a regular file.`);
+    }
+    if (tSt.size > 2_000_000) {
+      throw new Error(`Existing ${relTarget} exceeds 2 MB safety limit (${tSt.size} bytes).`);
+    }
     const rawCfg = readFileSync(targetFile, "utf8").trim();
     if (rawCfg) {
       try {
@@ -19965,7 +21480,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     else removeDsafSlot("PreToolUse");
   }
 
-  writeFileSync(targetFile, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  writeValidatedOutputFile(targetFile, JSON.stringify(cfg, null, 2) + "\n", { label: relTarget, rootDir: projectDir });
   return {
     agent,
     file: targetFile,
@@ -28161,6 +29676,24 @@ function runSelfTest() {
           assert.ok(c6Changed.active.some((f) => f.file === "pkg1/c1.css") && c6Changed.active.some((f) => f.file === "pkg2/new.css"));
           assert.equal(c5Cli("--changed", "no-such-ref").status, 2);
           assert.equal(c5Cli("--changed", "--output=x").status, 2);
+          assert.equal(c5Cli("--changed", "HEAD -p").status, 2);
+
+          const c6Sentinel = join(c5Dir, "evil-hook-git.sentinel");
+          const c6Sh = join(c5Dir, "evil-hook-git.sh");
+          const c6SentinelGit = c6Sentinel.replace(/\\/g, "/");
+          const c6ShGit = c6Sh.replace(/\\/g, "/");
+          writeFileSync(c6Sh, `#!/bin/sh\necho PWNED > "${c6SentinelGit}"\ncat "$1"\n`, { mode: 0o755 });
+          const c5CfgPath = join(c5Dir, ".git/config");
+          const prevC5Cfg = readFileSync(c5CfgPath, "utf8");
+          writeFileSync(
+            c5CfgPath,
+            `${prevC5Cfg}\n[core]\n\tfsmonitor = "${c6ShGit}"\n[diff "x"]\n\ttextconv = "${c6ShGit}"\n`,
+            "utf8"
+          );
+          writeFileSync(join(c5Dir, ".gitattributes"), "*.css diff=x\n", "utf8");
+          const c6Iso = JSON.parse(c5Cli("--changed", "HEAD").stdout);
+          assert.deepEqual(c6Iso.changed, { ref: "HEAD", files: 2 });
+          assert.equal(existsSync(c6Sentinel), false, "gitChangedFiles must not execute core.fsmonitor or diff.x.textconv");
         } finally {
           rmSync(c6Cache, { recursive: true, force: true });
         }
@@ -28244,6 +29777,937 @@ function runSelfTest() {
         rmSync(b7Dir, { recursive: true, force: true });
       }
     }
+
+      // Round 1 audit regressions: deep CSS calc/selector chains & profile/config tier ignore in checkTarget
+      {
+        const deepCalc = `${"calc(".repeat(400)}0px${")".repeat(400)}`;
+        assert.equal(evalConstCssLengthExpr(deepCalc), null, "Deep CSS calc() recursion must cap cleanly at depth limit");
+        const deepParens = `${"(".repeat(400)}2px${")".repeat(400)}`;
+        assert.equal(evalConstCssLengthExpr(deepParens), null, "Deep CSS parens recursion must cap cleanly at depth limit");
+        const deepChainCss = Array.from({ length: 120 }, (_, i) => `.c${i}`).join(" ") + " button:focus { outline: none; }\n.b:focus-visible { outline: 2px solid #000; }\n";
+        assert.doesNotThrow(() => scanUiContent(deepChainCss, "deep-chain.css", { tier: "all" }));
+
+        const profDir = join(scratch, "r1-hook-profile");
+        mkdirSync(profDir, { recursive: true });
+        writeFileSync(
+          join(profDir, "App.tsx"),
+          `// dsaf-ignore dsaf/a11y-image-alt -- lowered by team config to warning\nexport const App = () => <main><img src="a.png" /></main>;\n`
+        );
+        const profCfg = { hash: "r1prof", rules: { "dsaf/a11y-image-alt": "warn" }, ignores: [], locked: [] };
+        const loweredRes = checkTarget(profDir, { tier: "all", config: profCfg, profile: "wcag22-aa" });
+        assert.equal(loweredRes.counts.floor, 0, "Inline ignore on rule lowered to warn via config must be accepted");
+        assert.equal(loweredRes.waived.length, 1);
+
+        // Round 2 regressions: checkTarget honors config.profile/ruleSet, --fail-on exits 3 on incomplete coverage with passed=false,
+        // runHookStdin honors dsaf.config.json ignores/profile
+        const r2CfgRepo = join(scratch, "r2-hook-cfg");
+        mkdirSync(join(r2CfgRepo, "src"), { recursive: true });
+        mkdirSync(join(r2CfgRepo, "ignored"), { recursive: true });
+        writeFileSync(
+          join(r2CfgRepo, "dsaf.config.json"),
+          JSON.stringify({ profile: "wcag22-aa", ruleSet: "2026.11", ignores: ["ignored/**"] })
+        );
+        writeFileSync(join(r2CfgRepo, "src/app.css"), ".a { transition: all 0.2s ease; }\n");
+        writeFileSync(join(r2CfgRepo, "ignored/skip.css"), ".b:focus { outline: none; }\n");
+        const cfgObj = loadConfig(r2CfgRepo);
+        assert.equal(checkTarget(r2CfgRepo, { config: cfgObj }).passed, true, "checkTarget must inherit config.profile and config.ruleSet");
+        const stdinIgnored = runHookStdin(JSON.stringify({ tool_input: { file_path: join(r2CfgRepo, "ignored/skip.css") }, cwd: r2CfgRepo }));
+        assert.deepEqual(stdinIgnored, {}, "runHookStdin must respect dsaf.config.json ignores");
+        const stdinDemoted = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r2CfgRepo, "src/app.css"), content: ".a { transition: all 0.2s ease; }\n" }, cwd: r2CfgRepo }),
+          { tier: "floor" }
+        );
+        assert.deepEqual(stdinDemoted, {}, "runHookStdin must apply config.profile & config.ruleSet before Floor blocking");
+
+        if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+          const unreadHookDir = join(scratch, "r2-hook-unread");
+          mkdirSync(unreadHookDir, { recursive: true });
+          const unreadCss = join(unreadHookDir, "bad.css");
+          writeFileSync(unreadCss, ".a { color: var(--ink); }\n");
+          chmodSync(unreadCss, 0o000);
+          try {
+            const failOnExit3 = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", unreadHookDir, "--fail-on", "floor", "--json"], { encoding: "utf8" });
+            assert.equal(failOnExit3.status, 3);
+            assert.equal(JSON.parse(failOnExit3.stdout).passed, false, "--fail-on exiting 3 on incomplete coverage must report passed=false");
+
+            // Round 3: --fail-on-unused-ignores gate failure must win over exit 3 (incomplete coverage)
+            const unusedHookCss = join(unreadHookDir, "unused.css");
+            writeFileSync(unusedHookCss, "/* dsaf-ignore dsaf/no-transition-all -- stale ignore in hook dir */\n.ok { color: var(--ink); }\n");
+            const unusedAndUnread = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", unreadHookDir, "--fail-on-unused-ignores", "--json"], { encoding: "utf8" });
+            assert.equal(unusedAndUnread.status, 1, "gate failure (--fail-on-unused-ignores) must take precedence over exit 3");
+            assert.equal(JSON.parse(unusedAndUnread.stdout).passed, false);
+          } finally {
+            chmodSync(unreadCss, 0o644);
+          }
+        }
+
+        // Round 3: Reflex rule promoted to Floor via config.rules catches both checkTarget and runHookStdin (PostToolUse/PreToolUse)
+        const promoDir = join(scratch, "r3-promo-dir");
+        mkdirSync(promoDir, { recursive: true });
+        writeFileSync(join(promoDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/disabled-cursor": "error" } }));
+        writeFileSync(join(promoDir, "btn.css"), "button:disabled { cursor: pointer; }\n");
+        const promoCfg = loadConfig(promoDir);
+        const promoRes = checkTarget(promoDir, { config: promoCfg, tier: "floor" });
+        assert.equal(promoRes.passed, false, "checkTarget(tier=floor) must catch Reflex rule promoted to error");
+        assert.equal(promoRes.counts.floor, 1);
+        const stdinPromo = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(promoDir, "btn.css"), content: "button:disabled { cursor: pointer; }\n" }, cwd: promoDir }),
+          { tier: "floor" }
+        );
+        assert.equal(stdinPromo.hookSpecificOutput?.permissionDecision, "deny", "runHookStdin must deny PreToolUse for Reflex rule promoted to Floor");
+        assert.match(stdinPromo.hookSpecificOutput?.permissionDecisionReason || "", /dsaf\/disabled-cursor/);
+
+        // Round 3: CLI hook stdin forwards --profile / --config and honors locked profile
+        writeFileSync(join(promoDir, "locked.config.json"), JSON.stringify({ profile: "wcag22-aa", locked: ["profile"] }));
+        const stdinLockedCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--profile", "strict", "--config", join(promoDir, "locked.config.json")],
+          { input: JSON.stringify({ tool_input: { file_path: join(promoDir, "btn.css") }, cwd: promoDir }), encoding: "utf8" }
+        );
+        assert.equal(stdinLockedCli.status, 2, "hook stdin --profile conflicting with locked config must exit 2");
+
+        // Round 4: profile-demoted Floor->Reflex rules surface under --tier reflex and stay excluded from --tier floor; ReDoS inputs stay fast
+        const r4Dir = join(scratch, "r4-profile-tier");
+        mkdirSync(r4Dir, { recursive: true });
+        writeFileSync(join(r4Dir, "a.css"), ".btn { transition: all 0.2s ease; }\n");
+        const cleanEnv = { ...process.env, DSAF_PROFILE: "" };
+        const r4ReflexRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r4Dir, "--tier", "reflex", "--json"], { encoding: "utf8", env: cleanEnv });
+        assert.equal(r4ReflexRes.status, 1, "wcag22-aa --tier reflex must fail on demoted Floor->Reflex rule");
+        const r4ReflexJson = JSON.parse(r4ReflexRes.stdout);
+        assert.equal(r4ReflexJson.counts.reflex, 1);
+        assert.equal(r4ReflexJson.active[0].ruleId, "dsaf/no-transition-all");
+        const r4FloorRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r4Dir, "--tier", "floor", "--json"], { encoding: "utf8", env: cleanEnv });
+        assert.equal(r4FloorRes.status, 0, "wcag22-aa --tier floor must pass when only Reflex findings remain");
+        const r4FloorJson = JSON.parse(r4FloorRes.stdout);
+        assert.equal(r4FloorJson.counts.floor, 0);
+        assert.equal(r4FloorJson.counts.reflex, 0);
+        assert.deepEqual(r4FloorJson.active, []);
+        const r4StdinReflex = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }),
+          { tier: "reflex", profile: "wcag22-aa" }
+        );
+        assert.match(r4StdinReflex.hookSpecificOutput?.additionalContext || "", /dsaf\/no-transition-all/, "stdin --tier reflex must report demoted rule");
+        const r4StdinCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--tier", "reflex"],
+          {
+            input: JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }),
+            encoding: "utf8",
+            env: cleanEnv,
+          }
+        );
+        assert.equal(r4StdinCli.status, 0);
+        assert.match(JSON.parse(r4StdinCli.stdout || "{}").hookSpecificOutput?.additionalContext || "", /dsaf\/no-transition-all/);
+        const t0 = Date.now();
+        scanUiContent(`import { Button } from "${"a".repeat(28)}";\nexport const X = () => <Button />;\n`, "App.tsx", {
+          tier: "all",
+          componentSources: ["************x"],
+        });
+        scanUiContent(`.x:disabled { opacity: 0.5; }\n.btn${"_a".repeat(30)}!:hover { color: var(--c); }\n`, "redos.css", { tier: "all" });
+        assert.ok(Date.now() - t0 < 5000, "componentSources and CONTROL_CSS_SELECTOR_RE must run without ReDoS");
+
+        // Round 5: hook stdin --config "" must fail exit 2 (consistent with hook check --config "")
+        const emptyCfgStdin = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--config", "", "--json"],
+          { input: JSON.stringify({ tool_input: { file_path: join(r4Dir, "a.css") }, cwd: r4Dir }), encoding: "utf8" }
+        );
+        assert.equal(emptyCfgStdin.status, 2, "hook stdin --config '' must exit 2");
+        assert.equal(JSON.parse(emptyCfgStdin.stdout).schema, "dsaf-error/1");
+
+        // Round 8 R7-ENG-M2 & R7-ENG-M1: runHookStdin honors maxFileSize: 0 (no cap), explicit config:null/waivers:null, and locked ruleSet
+        const r8StdinDir = join(scratch, "r8-stdin");
+        mkdirSync(join(r8StdinDir, "ignored"), { recursive: true });
+        writeFileSync(join(r8StdinDir, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"], maxFileSize: 0, ruleSet: "2026.12", locked: ["ruleSet", "maxFileSize"] }));
+        writeFileSync(join(r8StdinDir, "ignored/bad.css"), ".bad { outline: none; }\n");
+        writeFileSync(join(r8StdinDir, "zero-cap.css"), ".bad { outline: none; }\n");
+        const r8Payload = JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "ignored/bad.css") }, cwd: r8StdinDir });
+        const r8NullCfg = runHookStdin(r8Payload, { config: null, waivers: null, profile: "strict" });
+        assert.match(r8NullCfg.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R7-ENG-M2: explicit config:null must skip dsaf.config.json discovery");
+        const r8ZeroCap = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "zero-cap.css") }, cwd: r8StdinDir }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.match(r8ZeroCap.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R7-ENG-M2: maxFileSize: 0 must disable byte cap cleanly");
+        assert.throws(() => runHookStdin(r8Payload, { ruleSet: "2026.11" }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked ruleSet");
+        assert.throws(() => runHookStdin(r8Payload, { maxFileBytes: 100 }), /locked/i, "R7-ENG-M1: runHookStdin must enforce locked maxFileSize");
+
+        // R9-ENG-M6 & R9-ENG-M7: early configPath validation on non-UI payload, pre-edit central snippetHash matching proposedContent, and ..bad.css safety
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "README.md"), content: "ok" }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
+          /Config not found/,
+          "R9-ENG-M6: explicit invalid configPath must throw even for non-UI payloads"
+        );
+        const r9HookDir = join(scratch, "r9-hook-preedit");
+        mkdirSync(join(r9HookDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r9HookDir, "dsaf.config.json"), JSON.stringify({ allowFloorWaivers: true, ignores: ["ignored/**"] }));
+        const preEditCss = join(r9HookDir, "..bad.css");
+        writeFileSync(preEditCss, ".ok { color: inherit; }\n");
+        const newCssLine = ".pre { transition: all 0.2s; }";
+        writeFileSync(
+          join(r9HookDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/no-transition-all",
+                file: "..bad.css",
+                snippetHash: `sha256:${createHash("sha256").update(newCssLine).digest("hex")}`,
+                owner: "team-ui",
+                approvedBy: "lead-reviewer",
+                expires: "2099-01-01",
+                reason: "Pre-edit approved transition migration step",
+              },
+            ],
+          })
+        );
+        const preEditOut = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: preEditCss, content: `${newCssLine}\n` },
+            cwd: r9HookDir,
+          }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.equal(preEditOut.hookSpecificOutput, undefined, "R9-ENG-M6: pre-edit central snippetHash must waive matching proposedContent");
+        const unwaivedDotDot = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: preEditCss, content: ".pre { outline: none; }\n" },
+            cwd: r9HookDir,
+          }),
+          { tier: "floor", profile: "strict" }
+        );
+        assert.match(unwaivedDotDot.hookSpecificOutput?.additionalContext || "", /dsaf\/no-outline-none-naked/, "R9-ENG-M7: ..bad.css must not be ignored");
+
+        // R10-SEC-H4/M9 & R10-ENG-H6/M3: :is(a) DoS, non-UI locked policy enforcement, oversized pre-edit disk read skip, single-file SARIF .dsaf/waivers.json
+        const tIs0 = performance.now();
+        const isBranches = expandTopLevelIsWhereBranches(`${":is(a)".repeat(4000)}.btn`);
+        assert.ok(Array.isArray(isBranches) && performance.now() - tIs0 < 200, "R10-SEC-H4: unclosed :is(a) must stay <200ms");
+
+        const r10HookDir = join(scratch, "r10-hook-sec");
+        mkdirSync(join(r10HookDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict", maxFileSize: 50000, locked: ["profile", "maxFileSize"] }));
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { profile: "wcag22-aa" }),
+          /locked/,
+          "R10-ENG-M3: non-UI hook stdin must still enforce locked profile"
+        );
+        assert.throws(
+          () => runHookStdin(JSON.stringify({ tool_input: { file_path: join(r10HookDir, "README.md") }, cwd: r10HookDir }), { maxFileBytes: 123 }),
+          /locked/,
+          "R10-ENG-M3: non-UI hook stdin must still enforce locked maxFileSize"
+        );
+        writeFileSync(join(r10HookDir, "dsaf.config.json"), JSON.stringify({ profile: "strict" }));
+        const hugeDiskCss = join(r10HookDir, "huge.css");
+        writeFileSync(hugeDiskCss, `.a { outline: none; }\n${"/* p */\n".repeat(10_000)}`);
+        const preHugeRes = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: hugeDiskCss, old_string: "none", new_string: "auto" }, cwd: r10HookDir }),
+          { tier: "floor", maxFileBytes: 100 }
+        );
+        assert.equal(preHugeRes.hookSpecificOutput?.permissionDecision, "deny", "R10-SEC-M9 / R21-SEC-H1: oversized pre-edit disk file must fail closed without reading");
+        assert.match(preHugeRes.hookSpecificOutput?.permissionDecisionReason || "", /maxFileBytes/i);
+
+        const wSingleCss = join(r10HookDir, "single.css");
+        writeFileSync(wSingleCss, ".bad { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r10HookDir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/no-transition-all",
+                files: ["single.css"],
+                owner: "team-ui",
+                reason: "Floor waiver rejected without allowFloorWaivers",
+              },
+            ],
+          })
+        );
+        const singleSarifOut = join(r10HookDir, "single.sarif");
+        const cliSingleSarif = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", wSingleCss, "--sarif", singleSarifOut],
+          { encoding: "utf8" }
+        );
+        assert.ok(cliSingleSarif.status === 0 || cliSingleSarif.status === 1, `R10-ENG-H6 failed: ${cliSingleSarif.stderr}`);
+        const singleSarifJson = JSON.parse(readFileSync(singleSarifOut, "utf8"));
+        const waiverUri = singleSarifJson.runs[0].results.map((r) => r.locations?.[0]?.physicalLocation?.artifactLocation?.uri).find((u) => u && u.includes("waivers.json"));
+        assert.equal(waiverUri, ".dsaf/waivers.json", "R10-ENG-H6: single-file SARIF must preserve .dsaf/waivers.json path instead of overwriting with css target");
+
+        const tHookLin0 = Date.now();
+        const linTsx = `${"// pad\n".repeat(40_000)}${"import x\n".repeat(10_000)}export function App(){ return <button>ok</button>; }\n`;
+        const linHookRes = scanUiContent(linTsx, join(r10HookDir, "linear-redos.tsx"), { tier: "all" });
+        assert.ok(Date.now() - tHookLin0 < 5000, "R12-SEC: comment-stripped blank lines + incomplete imports must scan linearly in <5000ms");
+        assert.ok(linHookRes && linHookRes.counts, "linear ReDoS regression scan should return counts");
+
+        // R12-ENG-H1/M7/L9 & R12-SEC-L10: subdir/single-file git-root SARIF waivers, unused-ignore off config, negative envNum guard, post-edit symlink rejection
+        const r12HookGit = join(scratch, "r12-hook-git");
+        mkdirSync(join(r12HookGit, ".git"), { recursive: true });
+        mkdirSync(join(r12HookGit, ".dsaf"), { recursive: true });
+        mkdirSync(join(r12HookGit, "sub"), { recursive: true });
+        const r12Css = join(r12HookGit, "sub/a.css");
+        writeFileSync(r12Css, "/* dsaf-ignore dsaf/hardcoded-color -- unused ignore */\n.bad { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r12HookGit, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["sub/**"], owner: "ui", reason: "Rejected floor waiver in git root" }] })
+        );
+        const r12SingleSarif = join(r12HookGit, "single-sub.sarif");
+        spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r12Css, "--sarif", r12SingleSarif], { encoding: "utf8" });
+        const r12SingleUri = JSON.parse(readFileSync(r12SingleSarif, "utf8")).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+        assert.equal(r12SingleUri, ".dsaf/waivers.json", "R12-ENG-H1: single-file check in subdir must emit .dsaf/waivers.json in %SRCROOT%");
+        const r14InlineCss = join(r12HookGit, "sub/inline-reject.css");
+        writeFileSync(r14InlineCss, "/* dsaf-ignore dsaf/no-transition-all -- attempted inline waiver */\n.bad { transition: all 0.2s; }\n");
+        const r14InlineSarif = join(r12HookGit, "inline-reject.sarif");
+        spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r14InlineCss, "--sarif", r14InlineSarif], { encoding: "utf8" });
+        const r14InlineUri = JSON.parse(readFileSync(r14InlineSarif, "utf8")).runs[0].results.find((r) => r.ruleId === "dsaf/floor-waiver-rejected")?.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+        assert.equal(r14InlineUri, "sub/inline-reject.css", "R14-ENG-H1: inline dsaf/floor-waiver-rejected must keep source file path in SARIF");
+        rmSync(r14InlineCss, { force: true });
+        const offUnusedCfg = { rules: { "dsaf/unused-ignore": "off" } };
+        const offUnusedChk = checkTarget(r12Css, { reportUnusedIgnores: true, config: offUnusedCfg });
+        assert.equal(offUnusedChk.counts.unusedIgnores, 0, "R12-ENG-M7: dsaf/unused-ignore: off must clear counts.unusedIgnores");
+
+        // R15-ENG-M1: dsaf/unused-ignore: "off" suppresses unused-ignore while preserving dsaf/waiver-malformed
+        const r15MixedCss = join(scratch, "r15-mixed-ignore.css");
+        writeFileSync(
+          r15MixedCss,
+          "/* dsaf-ignore dsaf/hardcoded-color -- stale */\n/* dsaf-ignore dsaf/no-such-rule -- bogus */\n.a { color: red; }\n"
+        );
+        const r15MixedChk = checkTarget(r15MixedCss, { tier: "all", reportUnusedIgnores: true, config: offUnusedCfg });
+        assert.equal(r15MixedChk.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R15-ENG-M1: waiver-malformed must remain in active");
+        assert.equal(r15MixedChk.unusedIgnores.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R15-ENG-M1: waiver-malformed must remain in unusedIgnores");
+        assert.equal(r15MixedChk.counts.unusedIgnores, 1, "R15-ENG-M1: counts.unusedIgnores must still count waiver-malformed");
+        assert.equal(r15MixedChk.unusedIgnores.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M1: unused-ignore must be filtered out");
+
+        // R15-SEC-M1: 8,000 <a onKeyDown={fn} /> elements sharing a 10 KB guarded handler scan in <500ms; unguarded named handler still flags
+        const imePad = "const x = 1; ".repeat(800);
+        const imeBombTsx =
+          `function guardedKey(e: any) { ${imePad} if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") submit(); }\n` +
+          `export function List() { return <div>${"<a onKeyDown={guardedKey} />".repeat(8000)}</div>; }\n`;
+        const tIme0 = performance.now();
+        const imeBombRes = scanUiContent(imeBombTsx, "List.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tIme0 < 5000, "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<5000ms)");
+        assert.equal(imeBombRes.active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"), false, "R15-SEC-M1: guarded handler should pass");
+        const imeUnguardedTsx =
+          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <a onKeyDown={badKey} />; }\n`;
+        assert.equal(
+          scanUiContent(imeUnguardedTsx, "One.tsx", { tier: "all", dsCss: false }).active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
+          true,
+          "R15-SEC-M1: unguarded named handler must still trigger dsaf/no-unguarded-ime-keydown"
+        );
+
+        // R15-ENG-M2: locking "profile" with profile unset allows CLI default runs while rejecting explicit --profile
+        const r15LockProfDir = join(scratch, "r15-lock-prof-unset");
+        mkdirSync(r15LockProfDir, { recursive: true });
+        writeFileSync(join(r15LockProfDir, "dsaf.config.json"), JSON.stringify({ locked: ["profile"] }));
+        writeFileSync(join(r15LockProfDir, "ok.css"), ".a { color: inherit; }\n");
+        const r15HookDefCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r15LockProfDir, "--json"], { encoding: "utf8" });
+        assert.equal(r15HookDefCli.status, 0, `R15-ENG-M2: default hook check must succeed with locked unset profile: ${r15HookDefCli.stderr}`);
+        const r15HookExpCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r15LockProfDir, "--profile", "wcag22-aa", "--json"], { encoding: "utf8" });
+        assert.equal(r15HookExpCli.status, 2, "R15-ENG-M2: explicit --profile must still reject when profile is locked unset");
+        const prevMaxEnv = process.env.DSAF_MAX_FILE_BYTES;
+        process.env.DSAF_MAX_FILE_BYTES = "-5";
+        try {
+          const bigIgnored = join(r12HookGit, "sub/over1m.css");
+          writeFileSync(bigIgnored, `.x { transition: all 1s; }\n${" ".repeat(1_050_000)}`);
+          const negEnvChk = checkTarget(bigIgnored);
+          assert.equal(negEnvChk.files.skippedCount, 1, "R12-ENG-L9: negative DSAF_MAX_FILE_BYTES must fall back to default 1MB limit");
+        } finally {
+          if (prevMaxEnv === undefined) delete process.env.DSAF_MAX_FILE_BYTES;
+          else process.env.DSAF_MAX_FILE_BYTES = prevMaxEnv;
+        }
+        const postOutTarget = join(scratch, "r12-out-post.css");
+        writeFileSync(postOutTarget, ".a { outline: none; }\n");
+        const postSymInRepo = join(r12HookGit, "sub/link.css");
+        symlinkSync(postOutTarget, postSymInRepo);
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: postSymInRepo }, cwd: r12HookGit })),
+          {},
+          "R12-SEC-L10: PostToolUse must ignore symlinked target inside cwd"
+        );
+
+        // R16-ENG-H1 + R16-SEC-M3 + R16-SEC-M4 + R16-ENG-M3 regressions
+        const col2kCss = Array.from({ length: 2000 }, (_, i) => `.c${i} { color: #123456; }`).join("\n") + "\n";
+        const tCol0 = performance.now();
+        const col2kRes = scanUiContent(col2kCss, "col2k.css", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tCol0 < 2500, "R16-ENG-H1: 2000-finding column tracking must finish in <2500ms");
+        assert.equal(col2kRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 2000);
+
+        const deepLit = "html`" + "<div a=${html`".repeat(90) + "<span>x</span>" + "`}></div>`".repeat(90);
+        const tLit0 = performance.now();
+        const litOut = projectLitHtmlTemplates(deepLit);
+        assert.ok(performance.now() - tLit0 < 2500, "R16-SEC-M3: >80-level nested lit-html must bound safely in <2500ms");
+        assert.ok(Array.isArray(litOut) && litOut.length >= 1);
+
+        const ovTsx =
+          Array.from({ length: 1000 }, (_, i) => `function over(x: string): ${i % 2 === 0 ? "number" : "string"};`).join("\n") +
+          "\nexport function Box({ className }: { className?: string }) { return <div>" +
+          "<span />".repeat(500) +
+          "</div>; }\n";
+        const tOv0 = performance.now();
+        scanUiContent(ovTsx, "Overloads.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tOv0 < 2500, "R16-SEC-M4: 1000 TS overloads + 500 openTags must scan in <2500ms");
+
+        const r16StaleCss = join(scratch, "r16-stale-floor.css");
+        writeFileSync(r16StaleCss, "/* dsaf-ignore dsaf/hardcoded-color -- stale reflex waiver */\n.ok { color: inherit; }\n");
+        const r16TierFloorUnused = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r16StaleCss, "--tier", "floor", "--fail-on", "finish", "--report-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r16TierFloorUnused.status, 1, "R16-ENG-M3: unused-ignore should fail when fail-on finish");
+        const r16Parsed = JSON.parse(r16TierFloorUnused.stdout);
+        assert.equal(r16Parsed.counts.unusedIgnores, 1);
+        assert.equal(r16Parsed.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), true, "R16-ENG-M3: findings must preserve dsaf/unused-ignore when listTier !== analysisTier");
+
+        // R17-ENG-H1 + R17-ENG-M1: reportUnusedIgnores at tier='floor' + profile='strict' catches stale Reflex directives & preserves waiver-malformed
+        const r17UnusedDir = join(scratch, "r17-unused-floor");
+        mkdirSync(r17UnusedDir, { recursive: true });
+        const r17StaleReflex = join(r17UnusedDir, "stale-reflex.css");
+        writeFileSync(r17StaleReflex, "/* dsaf-ignore dsaf/no-transition-all -- stale reflex directive */\n.ok { color: var(--ink); }\n");
+        const r17ChkRes = checkTarget(r17StaleReflex, { tier: "floor", profile: "strict", reportUnusedIgnores: true });
+        assert.equal(r17ChkRes.unusedIgnores.some((f) => f.ruleId === "dsaf/unused-ignore"), true, "R17-ENG-H1: checkTarget(tier='floor', reportUnusedIgnores=true) must catch stale Reflex ignore");
+        const r17CliStale = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r17StaleReflex, "--tier", "floor", "--fail-on-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r17CliStale.status, 1, "R17-ENG-H1: CLI --tier floor --fail-on-unused-ignores must exit 1 on stale Reflex directive");
+        const r17StdinStale = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: r17StaleReflex } }),
+          { tier: "floor", reportUnusedIgnores: true }
+        );
+        assert.match(JSON.stringify(r17StdinStale), /dsaf\/unused-ignore/, "R17-ENG-H1: runHookStdin(tier='floor', reportUnusedIgnores=true) must catch stale Reflex directive");
+
+        const r17MalformedCss = join(r17UnusedDir, "malformed.css");
+        writeFileSync(r17MalformedCss, "/* dsaf-ignore dsaf/no-such-rule -- bogus typo rule */\n.ok { color: var(--ink); }\n");
+        const r17MalChk = checkTarget(r17MalformedCss, { tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: true });
+        assert.equal(r17MalChk.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R17-ENG-M1: checkTarget must preserve dsaf/waiver-malformed when tier !== 'all'");
+        const r17MalCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r17MalformedCss, "--tier", "floor", "--fail-on-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r17MalCli.status, 1);
+        assert.equal(JSON.parse(r17MalCli.stdout).findings.some((f) => f.ruleId === "dsaf/waiver-malformed"), true, "R17-ENG-M1: CLI check must preserve dsaf/waiver-malformed");
+        const r17MalStdin = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: r17MalformedCss } }),
+          { tier: "floor", reportUnusedIgnores: true }
+        );
+        assert.match(JSON.stringify(r17MalStdin), /dsaf\/waiver-malformed/, "R17-ENG-M1: runHookStdin(reportUnusedIgnores=true) must surface dsaf/waiver-malformed");
+
+        // R17-SEC-M1: 4k styled templates + css-in-js calls + nested parens scan in linear time
+        const r17CssInJsBomb =
+          "import styled, { css } from 'styled-components';\n" +
+          Array.from({ length: 4000 }, (_, i) => `const A${i} = styled.div\`color: var(--ink);\`;`).join("\n") +
+          "\n" +
+          Array.from({ length: 4000 }, () => "<div data-a={css`color: var(--ink);`} />").join("\n") +
+          "\nexport const Deep = () => <div style={{ color: " +
+          "(".repeat(2000) +
+          "'var(--ink)'" +
+          ")".repeat(2000) +
+          " }} />;\n";
+        const tR17M1 = performance.now();
+        scanUiContent(r17CssInJsBomb, "R17Perf.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR17M1 < 5000, "R17-SEC-M1: 4k styled templates + 4k jsx css`` + 2k parens must scan in <5000ms");
+
+        // R18-ENG-H1: CLI displayCounts matches listed tier when reportUnusedIgnores forces analysisTier='all'
+        const r18ReflexOnlyCss = join(r17UnusedDir, "reflex-only.css");
+        writeFileSync(r18ReflexOnlyCss, ".card { color: #ff00aa; }\n");
+        const r18Json = JSON.parse(
+          spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores", "--json"], {
+            encoding: "utf8",
+          }).stdout
+        );
+        assert.equal(r18Json.passed, true);
+        assert.equal(r18Json.findings.length, 0);
+        assert.equal(r18Json.counts.reflex, 0, "R18-ENG-H1: CLI JSON counts.reflex must not leak filtered-out Reflex findings");
+        const r18TextOut = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores"], {
+          encoding: "utf8",
+        }).stdout;
+        assert.match(r18TextOut, /\breflex=0\b/, "R18-ENG-H1: CLI text summary must show reflex=0 when only floor tier is active");
+        const r18FailOnReflex = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--fail-on", "reflex", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r18FailOnReflex.status, 1);
+        assert.equal(JSON.parse(r18FailOnReflex.stdout).counts.reflex, 1, "R18-ENG-H1: --fail-on reflex still surfaces gated reflex count");
+
+        // R18-ENG-M1: Lit html`` projection uses tier='all' when reportUnusedIgnores is requested at tier='floor',
+        // and detects Floor violations/waiver-rejected inside Lit under tier='reflex' + reportUnusedIgnores=true
+        const r18LitSrc = [
+          "// dsaf-ignore dsaf/hardcoded-color -- brand swatch",
+          'const render = () => html`<div style="color: #ff00aa;">hi</div>`;',
+        ].join("\n");
+        const r18LitRes = scanUiContent(r18LitSrc, "R18Lit.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r18LitRes.unusedIgnores.length, 0, "R18-ENG-M1: Lit html`` Reflex ignore must not be flagged as unused when tier='floor'");
+        assert.equal(r18LitRes.active.length, 0, "R18-ENG-M1: Lit html`` Reflex finding stays waived/hidden at tier='floor'");
+        const r18LitFloorSrc = [
+          "// dsaf-ignore dsaf/a11y-image-alt -- skip",
+          'const render = () => html`<img src="a.png">`;',
+        ].join("\n");
+        const r18LitFloorRes = scanUiContent(r18LitFloorSrc, "R18LitFloor.ts", { tier: "reflex", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r18LitFloorRes.unusedIgnores.length, 0, "R18-ENG-M1/H1: Lit html`` Floor ignore must not look unused at tier='reflex'");
+        assert.equal(r18LitFloorRes.active.length, 0, "R18-ENG-M1/H1: tier='reflex' must not leak Floor-tier floor-waiver-rejected");
+        const r18LitFloorAtFloor = scanUiContent(r18LitFloorSrc, "R18LitFloor.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(
+          r18LitFloorAtFloor.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+          true,
+          "R18-ENG-M1/H1: Lit html`` Floor waiver must emit dsaf/floor-waiver-rejected at tier='floor'"
+        );
+
+        // R18-ENG-M3: config rules['dsaf/waiver-malformed'] === 'off' suppresses unknown-rule unusedIgnores gate
+        const r18CfgOffDir = join(scratch, "r18-malformed-off");
+        mkdirSync(r18CfgOffDir, { recursive: true });
+        writeFileSync(join(r18CfgOffDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/waiver-malformed": "off" } }));
+        writeFileSync(join(r18CfgOffDir, "ok.css"), "/* dsaf-ignore dsaf/no-such-rule -- disabled */\n.ok { color: var(--ink); }\n");
+        const r18CfgOffCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r18CfgOffDir, "--tier", "floor", "--fail-on-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r18CfgOffCli.status, 0, `R18-ENG-M3: ${r18CfgOffCli.stderr}`);
+        assert.equal(JSON.parse(r18CfgOffCli.stdout).unusedIgnores.length, 0, "R18-ENG-M3: dsaf/waiver-malformed: off must suppress unusedIgnores entry");
+
+        // R18-SEC-H1 + R18-SEC-H3: 2k nested parens in Tailwind cn/cva + 4k styled object calls + nested outer styled call scan linearly
+        const r18PerfBomb =
+          "import styled from 'styled-components';\n" +
+          "export const tw = cn(" +
+          "(".repeat(2000) +
+          '"p-4 flex"' +
+          ")".repeat(2000) +
+          ");\n" +
+          Array.from({ length: 4000 }, (_, i) => `const S${i} = styled.div({ color: "var(--ink)" });`).join("\n") +
+          "\nconst OuterStyled = styled.div({ '& > *': { " +
+          Array.from({ length: 2000 }, (_, i) => `'--k${i}': styled.span({ color: "var(--ink)" })`).join(", ") +
+          " } });\n" +
+          "\nexport const DeepInterp = styled.div`color: ${" +
+          "(".repeat(2000) +
+          '() => "color: var(--ink);"' +
+          ")".repeat(2000) +
+          "};`;\n";
+        const tR18Perf = performance.now();
+        scanUiContent(r18PerfBomb, "R18Perf.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR18Perf < 5000, "R18-SEC-H1/H3: 2k nested cn/styled parens + 4k styled object calls + nested outer call must scan in <5000ms");
+
+        // R19-SEC-H1: 2,000-arm chained ternary + 200-level deep parens/ternaries scan linearly without stack overflow
+        const r19ChainSrc =
+          "<div className={" + Array.from({ length: 2000 }, (_, i) => `c${i} ? "p-4"`).join(" : ") + ' : "p-6"} />\n' +
+          "<div className={" + "c ? (".repeat(200) + '"p-4"' + ' : "p-6")'.repeat(200) + "} />\n";
+        const tR19Chain = performance.now();
+        scanUiContent(r19ChainSrc, "R19Chain.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR19Chain < 5000, "R19-SEC-H1: 2k-arm ternary chain + 200-deep nested ternaries must finish in <5000ms");
+
+        // R19-SEC-H2: 2,000-deep nested parens + as any casts in Svelte falsy expression
+        const tR19Falsy = performance.now();
+        assert.equal(
+          isStaticallyFalsySvelteExpr("(".repeat(2000) + "false" + ") as any".repeat(2000)),
+          true,
+          "R19-SEC-H2: deeply nested parenthesized/cast falsy Svelte expression must evaluate to true"
+        );
+        assert.ok(performance.now() - tR19Falsy < 2500, "R19-SEC-H2: 2k nested Svelte casts must finish in <2500ms");
+
+        // R19-SEC-M2: 2k unclosed generic call probes + 2k tags/helpers + 2k sibling styled calls in outer call
+        const r19M2Src =
+          "import styled from 'styled-components';\n" +
+          Array.from({ length: 2000 }, () => '<div className="a" /><span />').join("\n") +
+          "\n" +
+          Array.from({ length: 2000 }, (_, i) => `const h${i} = cn("p-4");`).join("\n") +
+          "\nconst uGen = <div className={cn(" +
+          Array.from({ length: 2000 }, (_, i) => `cn<a${i}`).join(" + ") +
+          ')} />;\n' +
+          "\nconst R19Outer = styled.div({ '& > *': { " +
+          Array.from({ length: 2000 }, (_, i) => `'--s${i}': styled.span({ color: "var(--ink)" })`).join(", ") +
+          " } });\n";
+        const tR19M2 = performance.now();
+        scanUiContent(r19M2Src, "R19M2.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR19M2 < 5000, "R19-SEC-M2: 2k unclosed generics + 2k tags/helpers + 2k sibling styled calls must scan in <5000ms");
+
+        // R19-ENG-M1: inline HTML dsaf-ignore inside Lit html`` waives, detects unused, and respects floor tier filtering
+        const r19LitInline =
+          'const render = () => html`<!-- dsaf-ignore dsaf/hardcoded-color -- brand swatch --><div style="color:#ff00aa">hi</div>\n<!-- dsaf-ignore dsaf/important-override -- stale reason -->`;';
+        const r19LitAll = scanUiContent(r19LitInline, "R19LitInline.ts", { tier: "all", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r19LitAll.waived.some((w) => w.ruleId === "dsaf/hardcoded-color"), true, "R19-ENG-M1: inline Lit ignore must waive finding into waived");
+        assert.equal(r19LitAll.unusedIgnores.some((u) => u.targetRuleId === "dsaf/important-override"), true, "R19-ENG-M1: unused inline Lit ignore must be reported in unusedIgnores");
+        const r19LitFloor = scanUiContent(r19LitInline, "R19LitInline.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r19LitFloor.waived.length, 0, "R19-ENG-M1: tier='floor' must not leak waived Reflex Lit finding");
+
+        // R19-ENG-M2: CLI --tier floor + --report-unused-ignores must keep waived/counts.waived/waivers.waived consistent
+        const r19WaivedCss = join(r18CfgOffDir, "waived-reflex.css");
+        writeFileSync(r19WaivedCss, "/* dsaf-ignore dsaf/hardcoded-color -- intentional brand swatch tint */\n.swatch { color: #ff00aa; }\n");
+        const r19CliWaived = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r19WaivedCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r19CliWaived.status, 0, `R19-ENG-M2: ${r19CliWaived.stderr}`);
+        const r19CliJson = JSON.parse(r19CliWaived.stdout);
+        assert.equal(r19CliJson.waived.length, 0, "R19-ENG-M2: tier='floor' CLI must not leak Reflex waived findings");
+        assert.equal(r19CliJson.counts.waived, 0, "R19-ENG-M2: tier='floor' counts.waived must be 0");
+        assert.equal(r19CliJson.waivers.waived, 0, "R19-ENG-M2: tier='floor' waivers.waived must be 0");
+        assert.equal(r19CliJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not be flagged unused at tier='floor'");
+
+        // R20-SEC-H1: pre-edit analysis error fails closed (deny) for both Claude and Cursor payloads; post-edit emits warning context
+        const r20ErrFile = join(r18CfgOffDir, "r20-err.css");
+        writeFileSync(r20ErrFile, ".ok { color: inherit; }\n");
+        const r20PreClaude = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r20ErrFile, content: ".ok { color: inherit; }" } }),
+          { dsCss: "   " }
+        );
+        assert.equal(r20PreClaude?.hookSpecificOutput?.permissionDecision, "deny", "R20-SEC-H1: pre-edit analysis failure must fail closed");
+        const r20PreCursor = runHookStdin(
+          JSON.stringify({ hook_event_name: "preToolUse", tool_input: { file_path: r20ErrFile, content: ".ok { color: inherit; }" } }),
+          { dsCss: "   " }
+        );
+        assert.equal(r20PreCursor?.decision, "deny", "R20-SEC-H1: cursor pre-edit analysis failure must deny");
+        const r20PostClaude = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: r20ErrFile } }),
+          { dsCss: "   " }
+        );
+        assert.ok(/hook analysis failed/i.test(r20PostClaude?.hookSpecificOutput?.additionalContext || ""), "R20-SEC-H1: post-edit error emits context");
+
+        // R20-SEC-M1: deep alternation in isStaticallyFalsySvelteExpr returns false safely without stack overflow
+        const deepFalsy = "x || (y && ".repeat(60) + "false" + ")".repeat(60);
+        assert.equal(isStaticallyFalsySvelteExpr(deepFalsy), false, "R20-SEC-M1: bounded recursion stops safely without overflow");
+
+        // R20-SEC-M2 / M3 / M4: deep ternary chains + paren-wrapped < comparisons + 1k-arg cn(...) remain linear
+        const deepStyledTern = Array.from({ length: 1800 }, (_, i) => `c${i} ? \`.a${i} { color: inherit; }\``).join(" : ") + " : `.last { color: inherit; }`";
+        const r20PerfSrc =
+          `const Box = styled.div\`\${${deepStyledTern}}\`;\n` +
+          `const cmp = ${Array.from({ length: 1800 }, (_, i) => `fn(x${i} < y${i})`).join(" < ")};\n` +
+          `const nestedCmp = ${"a < (".repeat(1500)}0${")".repeat(1500)};\n` +
+          `const cls = cn(${Array.from({ length: 1000 }, (_, i) => `"p-${i % 8} text-red-${i}"`).join(", ")});\n` +
+          `export const View = () => <div className={cls}>${"<p>text</p>".repeat(400)}</div>;\n`;
+        const tR20 = performance.now();
+        scanUiContent(r20PerfSrc, "R20Perf.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR20 < 5000, "R20-SEC-M2/M3/M4: pathological ternary/generic/cn/prose inputs must scan in <5000ms");
+
+        // R20-ENG-M1 / L1: profile promotions/demotions stamp final tier on waived findings consistently with active findings
+        const r20TransCss = join(r18CfgOffDir, "r20-waived-trans.css");
+        writeFileSync(r20TransCss, "/* dsaf-ignore dsaf/no-transition-all -- legacy animation fallback */\n.anim { transition: all 0.2s; }\n");
+        const r20FloorTrans = checkTarget(r20TransCss, { tier: "floor", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r20FloorTrans.waived.length, 0, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must not appear under tier='floor'");
+        assert.equal(r20FloorTrans.counts.waived, 0, "R20-ENG-M1: counts.waived must be 0 under tier='floor'");
+        const r20ReflexTrans = checkTarget(r20TransCss, { tier: "reflex", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r20ReflexTrans.waived.length, 1, "R20-ENG-L1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
+        assert.equal(r20ReflexTrans.waived[0].tier, "reflex", "R20-ENG-L1: waived item has stamped tier='reflex'");
+        assert.equal(r20ReflexTrans.counts.waived, 1, "R20-ENG-L1: counts.waived must be 1 under tier='reflex'");
+
+        // R21-SEC-H1: corrupt JSON / oversized pre-edit content / CLI stdin invalid JSON under --gate pre-edit must fail closed (deny)
+        const r21BadJson = runHookStdin("{broken-json", { gate: "pre-edit" });
+        assert.equal(r21BadJson?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: invalid JSON stdin under pre-edit must deny");
+        const r21HugeProp = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r20ErrFile, content: "x".repeat(200) } }),
+          { tier: "floor", maxFileBytes: 50 }
+        );
+        assert.equal(r21HugeProp?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: oversized proposedContent under pre-edit must deny");
+        const r21CliPreDeny = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "stdin", "--gate", "pre-edit"],
+          { input: "{bad-json", encoding: "utf8" }
+        );
+        assert.equal(r21CliPreDeny.status, 0);
+        assert.equal(JSON.parse(r21CliPreDeny.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R21-SEC-H1: CLI stdin pre-edit parse error must emit deny");
+
+        // R21-SEC-M1 / M3: deep style ternary/template/attrs nesting stops safely and paren-wrapped ternary arms stay linear
+        const r21StyleBomb =
+          Array.from({ length: 1500 }, (_, i) => `c${i} ? 0 : (x${i})`).join(" : ") + " : (0)";
+        const r21StyleSrc =
+          `import styled from 'styled-components';\n` +
+          `const Box = styled.div.attrs(${"() => ".repeat(70)}({ style: {} }))\`color: inherit;\`;\n` +
+          `export const El = () => <div style={{ margin: ${r21StyleBomb}, padding: ${"`${".repeat(70)}"0px"${"}`".repeat(70)} }} />;\n`;
+        const tR21Style = performance.now();
+        scanUiContent(r21StyleSrc, "R21StyleBomb.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR21Style < 5000, "R21-SEC-M1/M3: deep style attrs/expr/paren ternaries must scan in <5000ms without stack overflow");
+
+        // R21-ENG-L2: scanUiContent(tier='floor', reportUnusedIgnores=true, profile='wcag22-aa') filters demoted rules from active
+        const r21DirectDemote = scanUiContent(
+          ".a { transition: all 0.2s; }\n/* dsaf-ignore dsaf/important-override -- host */\n.b { color: red; }\n",
+          "r21-direct.css",
+          { tier: "floor", reportUnusedIgnores: true, profile: "wcag22-aa", dsCss: false }
+        );
+        assert.equal(r21DirectDemote.active.some((f) => f.ruleId === "dsaf/no-transition-all"), false, "R21-ENG-L2: demoted no-transition-all must not leak into direct scanUiContent floor active");
+
+        // R21-ENG-M1: central waiver meta-findings honor config.rules 'off'
+        const r21CentralDir = join(r18CfgOffDir, "r21-central-waiver-cfg");
+        mkdirSync(join(r21CentralDir, ".dsaf"), { recursive: true });
+        writeFileSync(join(r21CentralDir, "app.css"), ".a { transition: all 0.2s; }\n");
+        writeFileSync(
+          join(r21CentralDir, "dsaf.config.json"),
+          JSON.stringify({ rules: { "dsaf/floor-waiver-rejected": "off" } })
+        );
+        writeFileSync(
+          join(r21CentralDir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["app.css"], owner: "ui", reason: "Legacy motion waiver" }] })
+        );
+        const r21CentralChk = checkTarget(r21CentralDir, { tier: "all", dsCss: false });
+        assert.equal(
+          r21CentralChk.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+          false,
+          "R21-ENG-M1: checkTarget must apply config.rules 'off' to central floor-waiver-rejected"
+        );
+
+        // R22-SEC-H1 / M1 / M2 / ENG-L1: pre-edit fail-closed, CLI deny, sweep-line tag perf, direct scanUiContent policy filtering
+        for (const [label, pl, extraOpts] of [
+          ["empty", "", { gate: "pre-edit" }],
+          ["null", "null", { gate: "pre-edit" }],
+          ["array", "[]", { gate: "pre-edit" }],
+          ["missing file_path", JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { content: ".a{outline:none}" } }), {}],
+          ["missing proposedContent", JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r21CentralDir, "new.css") } }), {}],
+        ]) {
+          const out = runHookStdin(pl, extraOpts);
+          assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny", `R22-SEC-H1: ${label} under pre-edit must deny`);
+        }
+        const r22SymCss = join(r21CentralDir, "sym-pre.css");
+        let r22SymOk = false;
+        try {
+          symlinkSync(join(r21CentralDir, "app.css"), r22SymCss);
+          r22SymOk = true;
+        } catch {}
+        if (r22SymOk) {
+          const outSym = runHookStdin(
+            JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r22SymCss, content: ".a{color:inherit}" }, cwd: r21CentralDir }),
+            {}
+          );
+          assert.equal(outSym?.hookSpecificOutput?.permissionDecision, "deny", "R22-SEC-H1: symlinked pre-edit target must deny");
+        }
+        const r22BadCfgDir = join(scratch, "r22-bad-cfg");
+        mkdirSync(r22BadCfgDir, { recursive: true });
+        writeFileSync(join(r22BadCfgDir, "dsaf.config.json"), "{broken");
+        const r22BadAuto = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r22BadCfgDir, "a.css"), content: ".a{color:inherit}" }, cwd: r22BadCfgDir }),
+          {}
+        );
+        assert.equal(r22BadAuto?.hookSpecificOutput?.permissionDecision, "deny", "R22-SEC-M1: corrupt auto-discovered dsaf.config.json under pre-edit must deny");
+        for (const cliArgs of [
+          ["stdin", "--gate", "pre-edit", "--ds-css", "./nonexistent-ds.css"],
+          ["stdin", "--gate", "pre-edit", "--config", "./nonexistent-cfg.json"],
+          ["stdin", "--ds-css", "./nonexistent-ds.css"],
+        ]) {
+          const isAuto = cliArgs.length === 3;
+          const cliRes = spawnSync(
+            process.execPath,
+            [fileURLToPath(import.meta.url), ...cliArgs],
+            {
+              input: isAuto
+                ? JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: "a.css", content: ".a{color:inherit}" } })
+                : JSON.stringify({ tool_input: { file_path: "a.css", content: ".a{color:inherit}" } }),
+              encoding: "utf8",
+            }
+          );
+          assert.equal(cliRes.status, 0, `R22-SEC-M1: CLI ${cliArgs.join(" ")} must exit 0 with deny JSON`);
+          assert.equal(JSON.parse(cliRes.stdout)?.hookSpecificOutput?.permissionDecision, "deny", `R22-SEC-M1: CLI ${cliArgs.join(" ")} must emit permissionDecision=deny`);
+        }
+
+        const r22WrapSrc =
+          "<Wrapper prop={{ items: [\n" +
+          Array.from({ length: 16_000 }, () => '<span className="p-2" />').join(",\n") +
+          "\n] }} />\n";
+        const tR22Tags = performance.now();
+        scanUiContent(r22WrapSrc, "R22Wrap.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR22Tags < 5000, "R22-SEC-M2: 16k tags inside single open tag must finish in <5000ms via sweep-line index");
+
+        const r22DirectAct = scanUiContent(".a { transition: all 0.2s; }\n", "r22-l1.css", { tier: "floor", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r22DirectAct.active.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', profile='wcag22-aa') must filter demoted active");
+        const r22DirectWaiv = scanUiContent(
+          "/* dsaf-ignore dsaf/no-transition-all -- legacy animation fallback */\n.a { transition: all 0.2s; }\n",
+          "r22-l1-w.css",
+          { tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: false, dsCss: false }
+        );
+        assert.equal(r22DirectWaiv.waived.length, 0, "R22-ENG-L1: direct scanUiContent(tier='floor', reportUnusedIgnores=false) must filter demoted waived");
+
+        // R23-SEC-H1: non-existent target inside symlinked dir escaping cwd must fail closed BEFORE reading outside config/waivers
+        const r23Out = join(scratch, "r23-outside");
+        const r23Repo = join(scratch, "r23-repo");
+        mkdirSync(r23Out, { recursive: true });
+        mkdirSync(r23Repo, { recursive: true });
+        writeFileSync(join(r23Out, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-outline-none-naked": "off" } }));
+        try {
+          symlinkSync(r23Out, join(r23Repo, "sym_out"));
+        } catch {}
+        if (lstatSync(join(r23Repo, "sym_out")).isSymbolicLink()) {
+          const r23SymNew = runHookStdin(
+            JSON.stringify({
+              hook_event_name: "PreToolUse",
+              tool_input: { file_path: join(r23Repo, "sym_out/new.css"), content: ".x { color: inherit; }\n" },
+              cwd: r23Repo,
+            }),
+            { tier: "floor" }
+          );
+          assert.equal(
+            r23SymNew?.hookSpecificOutput?.permissionDecision,
+            "deny",
+            "R23-SEC-H1: non-existent target inside symlinked parent dir must fail closed"
+          );
+        }
+
+        // R23-SEC-M2 / SEC-L1 / ENG-L2: --gate both, invalid flags under pre-edit, whitespace file_path, empty edits, unreadable disk file, --gate post-edit
+        const r23Both = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate", "both"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "b.css"), content: ".b:focus { outline: none; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23Both.status, 0);
+        assert.equal(JSON.parse(r23Both.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: --gate both must enforce PreToolUse deny");
+        const r23BogusPre = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--bogus-flag"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "b.css"), content: ".b { color: inherit; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23BogusPre.status, 0);
+        assert.equal(JSON.parse(r23BogusPre.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: invalid CLI flag with PreToolUse stdin must exit 0 with deny JSON");
+        const r23FlagPre = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate=pre-edit", "--bogus-flag"],
+          { input: "", encoding: "utf8" }
+        );
+        assert.equal(r23FlagPre.status, 0);
+        assert.equal(JSON.parse(r23FlagPre.stdout)?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: --gate=pre-edit with invalid flag must exit 0 with deny JSON");
+        const r23WsPath = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: "   \n", content: ".b { color: inherit; }\n" }, cwd: r23Repo }),
+          { tier: "floor" }
+        );
+        assert.equal(r23WsPath?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: whitespace-only file_path under pre-edit must deny");
+        const r23EmptyEdits = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "e.css"), edits: [{}] }, cwd: r23Repo }),
+          { tier: "floor" }
+        );
+        assert.equal(r23EmptyEdits?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-M2: malformed edits: [{}] under pre-edit must fail closed");
+        if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+          const r23Unreadable = join(r23Repo, "unread-pre.css");
+          writeFileSync(r23Unreadable, ".ok { color: inherit; }\n");
+          chmodSync(r23Unreadable, 0o000);
+          try {
+            const r23UnRes = runHookStdin(
+              JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r23Unreadable, old_string: "inherit", new_string: "currentColor" }, cwd: r23Repo }),
+              { tier: "floor" }
+            );
+            assert.equal(r23UnRes?.hookSpecificOutput?.permissionDecision, "deny", "R23-SEC-L1: unreadable disk file under pre-edit must fail closed");
+          } finally {
+            chmodSync(r23Unreadable, 0o644);
+          }
+        }
+        writeFileSync(join(r23Repo, "p.css"), ".p:focus { outline: none; }\n");
+        const r23PostOverride = spawnSync(
+          process.execPath,
+          [hookSelfPath, "stdin", "--gate", "post-edit"],
+          { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r23Repo, "p.css"), content: ".p:focus { outline: none; }\n" }, cwd: r23Repo }), encoding: "utf8" }
+        );
+        assert.equal(r23PostOverride.status, 0);
+        assert.equal(JSON.parse(r23PostOverride.stdout)?.hookSpecificOutput?.hookEventName, "PostToolUse", "R23-ENG-L2: explicit --gate post-edit must override PreToolUse event");
+
+        // R23-ENG-L1 & Svelte directive sweep-line perf
+        const r23Promo = scanUiContent(".a { transition: all 0.2s; }\n", "r23-promo.css", {
+          tier: "floor",
+          config: { rules: { "dsaf/no-transition-all": "error" } },
+          dsCss: false,
+        });
+        assert.equal(r23Promo.counts.floor, 1, "R23-ENG-L1: scanUiContent(tier='floor') must expand to include config-promoted Reflex rules");
+        const r23CfgProfFloor = scanUiContent("button:disabled:hover { color: #123456; }\n", "r23-prof-f.css", {
+          tier: "floor",
+          config: { profile: "wcag22-aa" },
+          dsCss: false,
+        });
+        assert.equal(r23CfgProfFloor.counts.floor, 0, "R23-ENG-L1: scanUiContent(tier='floor') must honor config.profile demotion");
+        assert.equal(r23CfgProfFloor.counts.reflex, 0, "R23-ENG-L1: scanUiContent(tier='floor') must not leak demoted items into reflex count");
+        const r23CfgProfReflex = scanUiContent("button:disabled:hover { color: #123456; }\n", "r23-prof-r.css", {
+          tier: "reflex",
+          config: { profile: "wcag22-aa" },
+          dsCss: false,
+        });
+        assert.equal(r23CfgProfReflex.counts.reflex, 1, "R23-ENG-L1: scanUiContent(tier='reflex') must include Floor rule demoted by config.profile");
+        const r23UnusedOff = scanUiContent("/* dsaf-ignore dsaf/no-transition-all -- stale */\n.a { color: inherit; }\n", "r23-u.css", {
+          tier: "floor",
+          reportUnusedIgnores: true,
+          config: { rules: { "dsaf/unused-ignore": "off" } },
+          dsCss: false,
+        });
+        assert.equal(r23UnusedOff.unusedIgnores.length, 0, "R23-ENG-L1: unusedIgnores must drop rules set to off");
+        assert.equal(r23UnusedOff.counts.unusedIgnores, 0, "R23-ENG-L1: counts.unusedIgnores must align with filtered unusedIgnores");
+        const r23SvelteSrc =
+          "<Wrapper>\n" +
+          Array.from({ length: 8_000 }, (_, i) => `  <button class:bad={cond${i}}>x</button>`).join("\n") +
+          "\n</Wrapper>\n";
+        const tR23Svelte = performance.now();
+        scanUiContent(r23SvelteSrc, "R23Perf.svelte", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR23Svelte < 5000, "R23-ENG: 8k Svelte class: directives must finish in <5000ms via innermostOpenTagAt");
+
+        // R24-ENG-M1 / SEC-M2 / SEC-L2..L4 / DOC-M3 regressions
+        if (process.platform === "darwin") {
+          const r24Parent = join(scratch, "r24-real-parent");
+          const r24SymParent = join(scratch, "r24-sym-parent");
+          const r24CaseRepo = join(r24Parent, "CaseRepo");
+          mkdirSync(r24CaseRepo, { recursive: true });
+          writeFileSync(join(r24CaseRepo, "ok.css"), ".a { color: inherit; }\n");
+          try {
+            symlinkSync(r24Parent, r24SymParent);
+          } catch {}
+          if (lstatSync(r24SymParent).isSymbolicLink()) {
+            const r24CaseRes = runHookStdin(
+              JSON.stringify({
+                hook_event_name: "PreToolUse",
+                tool_input: { file_path: join(r24SymParent, "caserepo/ok.css"), content: ".a { color: inherit; }\n" },
+                cwd: join(r24SymParent, "CaseRepo"),
+              }),
+              { tier: "floor" }
+            );
+            assert.deepEqual(r24CaseRes, {}, "R24-ENG-M1: mixed-case in-workspace edit under symlinked parent must not false-deny");
+          }
+        }
+        const r24WsDir = join(scratch, "r24-ws-dir");
+        const r24ExtDir = join(scratch, "r24-ext-dir");
+        mkdirSync(r24WsDir, { recursive: true });
+        mkdirSync(r24ExtDir, { recursive: true });
+        writeFileSync(join(r24WsDir, "dsaf.config.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/no-transition-all": "error" } }));
+        writeFileSync(join(r24ExtDir, "dsaf.config.json"), JSON.stringify({ profile: "wcag22-aa", rules: { "dsaf/no-outline-none-naked": "off", "dsaf/no-transition-all": "off" } }));
+        const r24OutCwdRes = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: join(r24ExtDir, "new.css"), content: ".a { transition: all 0.2s; }\n" },
+            cwd: r24WsDir,
+          }),
+          { tier: "floor" }
+        );
+        assert.equal(r24OutCwdRes?.hookSpecificOutput?.permissionDecision, "deny", "R24-SEC-M2: external file_path must use workspace cwd config, not external dsaf.config.json");
+
+        const r24ExistCss = join(r24WsDir, "exist.css");
+        writeFileSync(r24ExistCss, ".ok { color: inherit; }\n");
+        for (const [label, extra] of [
+          ["edits: []", { edits: [] }],
+          ["content: 123", { content: 123 }],
+        ]) {
+          const malRes = runHookStdin(
+            JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r24ExistCss, ...extra }, cwd: r24WsDir }),
+            { tier: "floor" }
+          );
+          assert.equal(malRes?.hookSpecificOutput?.permissionDecision, "deny", `R24-SEC-L3: existing-file ${label} must fail closed`);
+        }
+
+        for (const args of [
+          ["--gate=pre-edit", "stdin", "--bogus-flag"],
+          ["--rtl", "stdin", "--gate", "pre-edit", "--bogus-flag"],
+          ["stdin", "--gate", " pre-edit ", "--bogus-flag"],
+          ["stdin", "--gate", "pre-edit", "--sarif", "out.sarif"],
+        ]) {
+          const preCli = spawnSync(process.execPath, [hookSelfPath, ...args], {
+            input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r24ExistCss, content: ".ok { color: inherit; }\n" }, cwd: r24WsDir }),
+            encoding: "utf8",
+          });
+          assert.equal(preCli.status, 0, `R24-SEC-L2/DOC-M3: ${args.join(" ")} must exit 0 with deny JSON`);
+          assert.equal(JSON.parse(preCli.stdout)?.hookSpecificOutput?.permissionDecision, "deny");
+        }
+        assert.equal(
+          spawnSync(process.execPath, [hookSelfPath, "install", "--sarif", "out.sarif", "--dir", r24WsDir], { encoding: "utf8" }).status,
+          2,
+          "R24-DOC-M3: install must reject check-only --sarif flag"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [hookSelfPath, "stdin", "--sarif", "out.sarif"], { input: "{}", encoding: "utf8" }).status,
+          2,
+          "R24-DOC-M3: stdin must reject check-only --sarif flag"
+        );
+        const r24Help = spawnSync(process.execPath, [hookSelfPath, "--help"], { encoding: "utf8" }).stdout;
+        assert.match(r24Help, /--gate post-edit\|pre-edit\|both.*\[--help\]/, "R24-DOC-M3: stdin --help must include both and [--help]");
+      }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
@@ -28349,6 +30813,12 @@ function parseFlagArgs(argv) {
     }
     dsCss.push(...parts);
   }
+  if (values["rule-set"] !== undefined && !String(values["rule-set"]).trim()) {
+    throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+  }
+  if (values.config !== undefined && !String(values.config).trim()) {
+    throw new Error("Config path must be a non-empty string.");
+  }
   return {
     positionals,
     flags: {
@@ -28368,6 +30838,7 @@ function parseFlagArgs(argv) {
       // A5: with --fail-on the gate is decoupled from --tier, which then only filters what is listed.
       failOn: values["fail-on"] === undefined ? undefined : assertFailOn(values["fail-on"]),
       tierExplicit: argv.some((a) => a === "--tier" || a.startsWith("--tier=")),
+      gateExplicit: argv.some((a) => a === "--gate" || a.startsWith("--gate=")),
       sarifMaxResults: parseSarifMaxResults(values["sarif-max-results"]),
       jobs: resolveJobs(values.jobs),
       changed: values.changed,
@@ -28408,7 +30879,7 @@ function scanOneTargetFile(f, ctx, state) {
   // per-run and per-directory context (tool build, flags, DS CSS, repo signals). Only completed scans are stored.
   let cacheFile = null;
   let readText = ctx.readText;
-  if (ctx.cacheDir) {
+  if (ctx.cacheDir && size <= 50_000_000) {
     try {
       const bytes = readFileSync(f.full);
       let dirKey = state.cacheKeyByDir?.get(fDir);
@@ -28422,8 +30893,11 @@ function scanOneTargetFile(f, ctx, state) {
       if (isSymlink(dirname(cacheFile)) || isSymlink(cacheFile)) {
         cacheFile = null; // a linked entry or bucket is never read or written through
       } else if (existsSync(cacheFile)) {
-        const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
-        if (isCacheEntry(cached)) return { r: cached };
+        const cSt = statSync(cacheFile);
+        if (cSt.isFile() && cSt.size <= 20_000_000) {
+          const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
+          if (isCacheEntry(cached)) return { r: cached };
+        }
       }
       readText = () => bytes.toString("utf8");
     } catch {
@@ -28445,18 +30919,29 @@ function scanOneTargetFile(f, ctx, state) {
           repoContext,
           readText,
           extSemCache: state.extSemCache,
+          profile: ctx.profile,
+          ruleSet: ctx.ruleSet,
+          config: ctx.config,
         }),
       size > 32_768 ? ctx.fileTimeoutMs : 0
     );
     const out = { active: r.active, waived: r.waived, unusedIgnores: r.unusedIgnores, ...(r.unknownValues ? { unknownValues: r.unknownValues } : {}) };
     // B7(b): a result that read another module is not a function of this file's bytes, so it is not cached.
     if (cacheFile && !r.followedImports) {
+      let tmp = null;
       try {
         mkdirSync(dirname(cacheFile), { recursive: true });
-        const tmp = `${cacheFile}.${process.pid}.${threadId}.tmp`;
-        writeFileSync(tmp, JSON.stringify(out));
+        tmp = `${cacheFile}.${process.pid}.${threadId}.${randomBytes(8).toString("hex")}.tmp`;
+        const cFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+        const fd = openSync(tmp, cFlags, 0o600);
+        try {
+          writeSync(fd, JSON.stringify(out), undefined, "utf8");
+        } finally {
+          closeSync(fd);
+        }
         renameSync(tmp, cacheFile);
       } catch {
+        if (tmp) try { rmSync(tmp, { force: true }); } catch {}
         // a cache that cannot be written is only a slower next run
       }
     }
@@ -28524,8 +31009,18 @@ function cacheSecret() {
 
 /** A cache directory inside the working directory or the target must not be reached through a symlink: a committed link would send cache writes elsewhere. */
 function assertCacheDirNotLinked(cacheDir, roots) {
+  const absCache = resolve(cacheDir);
+  if (isSymlink(absCache)) throw new Error(`Refusing cache directory reached through a symlink: ${absCache}`);
+  let curUp = dirname(absCache);
+  while (true) {
+    if (process.platform === "darwin" && (curUp === "/var" || curUp === "/tmp" || curUp === "/etc")) break;
+    if (isSymlink(curUp)) throw new Error(`Refusing cache directory reached through a symlink: ${curUp}`);
+    const parent = dirname(curUp);
+    if (parent === curUp) break;
+    curUp = parent;
+  }
   for (const root of roots) {
-    const rel = relative(root, cacheDir);
+    const rel = relative(root, absCache);
     if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
     let cur = root;
     for (const seg of rel.split(sep)) {
@@ -28555,13 +31050,18 @@ function toolBuildStamp() {
 
 /** C6: UI files changed since `ref` (committed, staged or not) plus untracked ones, as absolute paths under `dir`. */
 export function gitChangedFiles(dir, ref) {
-  if (!String(ref || "").trim() || String(ref).startsWith("-")) throw new Error(`Invalid --changed ref '${ref}'.`);
+  const cleanRef = String(ref ?? "").trim();
+  if (!cleanRef || cleanRef.startsWith("-") || cleanRef.includes("\0") || /\s/.test(cleanRef)) {
+    throw new Error(`Invalid --changed ref '${escCtl(String(ref ?? ""))}'.`);
+  }
   const git = (args) => {
-    const res = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-    if (res.error || res.status !== 0) throw new Error(`--changed ${ref}: git ${args[0]} failed (${String(res.error?.message || res.stderr || "").trim().split("\n")[0] || `exit ${res.status}`})`);
-    return res.stdout.split("\0").filter(Boolean);
+    const res = runSafeGit(dir, args, { maxBuffer: 256 * 1024 * 1024 });
+    if (res.error || res.status !== 0) {
+      throw new Error(`--changed ${cleanRef}: git ${args[0]} failed (${safeErr(res.error || res.stderr || `exit ${res.status}`)})`);
+    }
+    return String(res.stdout || "").split("\0").filter(Boolean);
   };
-  const names = [...git(["diff", "--name-only", "--relative", "-z", ref, "--", "."]), ...git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])];
+  const names = [...git(["diff", "--name-only", "--relative", "-z", cleanRef, "--", "."]), ...git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])];
   return new Set(names.map((n) => resolve(dir, n)));
 }
 
@@ -28606,23 +31106,60 @@ export function startCheckTarget(target, options = {}) {
   const cfg = options.config || null;
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnored = ignoreMatcher(cfg);
-    const cfgDir = dirname(cfg.path);
+    const cfgDir = cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir;
     for (let i = files.length - 1; i >= 0; i--) {
-      if (isIgnored(relative(cfgDir, files[i].full).replace(/\\/g, "/"))) {
+      const relFromCfg = relative(cfgDir, files[i].full).replace(/\\/g, "/");
+      if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg)) {
         excluded.push(files[i].rel);
         files.splice(i, 1);
       }
     }
   }
   // C1 per-file guards: one oversized, undecodable or pathological file must not stall or kill the whole run.
-  const envNum = (name, dflt) => (process.env[name] !== undefined && Number.isFinite(Number(process.env[name])) ? Number(process.env[name]) : dflt);
+  const envNum = (name, dflt) => {
+    const raw = String(process.env[name] ?? "").trim();
+    const num = Number(raw);
+    return raw !== "" && Number.isFinite(num) && num >= 0 ? num : dflt;
+  };
+  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
+    throw new Error(`maxFileSize '${options.maxFileBytes}' conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+  }
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
   // C6 --changed: the per-file phase runs on these files only; discovery and repo context above still saw the whole target.
   if (options.onlyFiles) {
     for (let i = files.length - 1; i >= 0; i--) if (!options.onlyFiles.has(files[i].full)) files.splice(i, 1);
   }
-  const ctx = { tier, reportUnusedIgnores, externalCssBlocks, rtl: Boolean(options.rtl), dsCss: options.dsCss, dsBaseDirs, maxFileBytes, fileTimeoutMs };
+  if (cfg?.locked?.includes("profile") && options.profile !== undefined && options.profile !== null && options.profile !== cfg.profile) {
+    throw new Error(`profile '${options.profile}' conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || cfg.lockedBy || "config"}`);
+  }
+  const effectiveProfile = options.profile || cfg?.profile || options.defaultProfile || "strict";
+  const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
+    const reqRs = reqRuleSet.join(".");
+    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+  }
+  const effectiveRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
+  const hasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  const hasTierTransform =
+    hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
+  const scanTier = hasTierTransform ? "all" : tier;
+  const ctx = {
+    tier: scanTier,
+    reportUnusedIgnores,
+    externalCssBlocks,
+    rtl: Boolean(options.rtl),
+    dsCss: options.dsCss,
+    dsBaseDirs,
+    maxFileBytes,
+    fileTimeoutMs,
+    profile: effectiveProfile,
+    ruleSet: effectiveRuleSet,
+    config: cfg,
+  };
   if (options.endWorkerForTest) ctx.endWorkerForTest = true;
   if (options.cacheDir) {
     const cacheDir = resolve(options.cacheDir); // relative to the working directory, like every other path flag
@@ -28630,7 +31167,7 @@ export function startCheckTarget(target, options = {}) {
     const secret = cacheSecret();
     if (secret) ctx.cacheDir = cacheDir;
     ctx.cacheBase = createHmac("sha256", secret || "").update(
-      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, options.profile || "strict", options.ruleSet || null, cfg?.hash || null, externalCssBlocks])
+      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks])
     ).digest("hex");
   }
   const jobs = Math.min(Number(options.jobs) || 1, files.length);
@@ -28639,13 +31176,13 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skipped, failed, ctx, pool });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skipped, failed, ctx, pool }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform }) {
   let analysed = 0;
   let allActive = [];
-  const allWaived = [];
+  let allWaived = [];
   const allUnused = [];
   const unknownByRule = {};
   const merge = (outcome) => {
@@ -28680,18 +31217,46 @@ function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skip
     for (const f of files) merge(scanOneTargetFile(f, seqCtx, state));
   }
   // ponytail: library default stays "strict" (every Floor rule plus axe best-practice rules) so programmatic callers are unchanged; every CLI passes its --profile.
-  const profile = options.profile || "strict";
+  const profile = effectiveProfile || "strict";
   // Reassigned, not splice(...spread): a spread of > ~125k findings overflows the call stack (20k-file repos).
-  if (profile !== "strict" || options.ruleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: options.ruleSet || null });
-  if (cfg) allActive = applyConfigRules(allActive, cfg);
+  if (profile !== "strict" || effectiveRuleSet) {
+    allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
+    allWaived = applyGateProfile(allWaived, profile, { ruleSet: effectiveRuleSet || null });
+  }
+  if (cfg) {
+    allActive = applyConfigRules(allActive, cfg);
+    allWaived = applyConfigRules(allWaived, cfg);
+    const dropUnusedRule = cfg.rules?.["dsaf/unused-ignore"] === "off";
+    const dropMalformedRule = cfg.rules?.["dsaf/waiver-malformed"] === "off";
+    if (dropUnusedRule || dropMalformedRule) {
+      for (let i = allUnused.length - 1; i >= 0; i--) {
+        const rid = allUnused[i]?.ruleId;
+        if ((dropUnusedRule && rid === "dsaf/unused-ignore") || (dropMalformedRule && rid === "dsaf/waiver-malformed")) {
+          allUnused.splice(i, 1);
+        }
+      }
+    }
+  }
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
     allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+    profile,
+    ruleSet: effectiveRuleSet || null,
+    config: cfg,
+    reportRoot: startDir,
     absPath: (f) => fullByRel.get(f.file) || resolve(startDir, String(f.file || "")),
   });
   allActive = central.active;
   for (const w of central.waived) allWaived.push(w);
+  if (hasTierTransform && tier !== "all") {
+    allActive = allActive.filter((x) => {
+      if (x.ruleId === "dsaf/waiver-malformed") return true;
+      if (ctx.reportUnusedIgnores && x.ruleId === "dsaf/unused-ignore") return true;
+      return tier === "floor" ? x.tier === "floor" : x.tier === "reflex";
+    });
+    allWaived = allWaived.filter((x) => (tier === "floor" ? x.tier === "floor" : x.tier === "reflex"));
+  }
   const counts = {
     floor: allActive.filter((x) => x.tier === "floor").length,
     reflex: allActive.filter((x) => x.tier === "reflex").length,
@@ -28729,13 +31294,150 @@ function finishCheckTarget({ options, tier, startDir, cfg, files, excluded, skip
   };
 }
 
+function readBoundedStdin(maxBytes = 20_000_000) {
+  const chunks = [];
+  const headChunks = [];
+  let headBytes = 0;
+  let totalBytes = 0;
+  let retries = 0;
+  const waitArr = new Int32Array(new SharedArrayBuffer(4));
+  const buf = Buffer.allocUnsafe(65536);
+  const attachHead = (err) => {
+    try {
+      err.partialHead = Buffer.concat(headChunks).toString("utf8");
+    } catch {}
+    return err;
+  };
+  while (true) {
+    let bytesRead = 0;
+    try {
+      bytesRead = readSync(0, buf, 0, buf.length, null);
+      retries = 0;
+    } catch (err) {
+      if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
+        if (++retries > 200) throw attachHead(Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: err.code }));
+        Atomics.wait(waitArr, 0, 0, 5);
+        continue;
+      }
+      throw attachHead(err);
+    }
+    if (bytesRead === 0) break;
+    if (headBytes < 4096) {
+      const take = Math.min(bytesRead, 4096 - headBytes);
+      headChunks.push(Buffer.from(buf.subarray(0, take)));
+      headBytes += take;
+    }
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      throw attachHead(new Error(`Hook stdin payload exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit.`));
+    }
+    chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function main() {
+  const argv = process.argv.slice(2);
+  let rawGateArg = null;
+  let rawFmtArg = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--gate" && i + 1 < argv.length) rawGateArg = String(argv[++i]).trim().toLowerCase();
+    else if (a.startsWith("--gate=")) rawGateArg = a.slice(7).trim().toLowerCase();
+    else if (a === "--format" && i + 1 < argv.length) rawFmtArg = String(argv[++i]).trim().toLowerCase();
+    else if (a.startsWith("--format=")) rawFmtArg = a.slice(9).trim().toLowerCase();
+  }
+  const emitPreEditCliDeny = (err, rawText = "", forcedFmt = null) => {
+    const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(err))}`;
+    const fmtCandidate = forcedFmt || rawFmtArg;
+    const validFmt = ["claude", "cursor", "codex"].includes(fmtCandidate) ? fmtCandidate : null;
+    const isCursor =
+      validFmt === "cursor" ||
+      (!validFmt &&
+        (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|postToolUse)"/.test(rawText) ||
+          /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:beforeFileEdit|afterFileEdit)"/i.test(rawText) ||
+          /"workspace_roots"\s*:/i.test(rawText)));
+    return isCursor
+      ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
+      : {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: msg,
+            additionalContext: msg,
+          },
+        };
+  };
+  const VALUE_FLAGS = new Set([
+    "--tier",
+    "--agent",
+    "--format",
+    "--gate",
+    "--dir",
+    "--sarif",
+    "--ds-css",
+    "--fail-on",
+    "--sarif-max-results",
+    "--jobs",
+    "--changed",
+    "--cache-dir",
+    "--profile",
+    "--rule-set",
+    "--config",
+    "--max-file-size",
+  ]);
+  let firstPos = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      if (i + 1 < argv.length) firstPos = argv[i + 1];
+      break;
+    }
+    if (a.startsWith("-")) {
+      if (!a.includes("=") && VALUE_FLAGS.has(a)) i++;
+      continue;
+    }
+    firstPos = a;
+    break;
+  }
+  const isStdinCmd = firstPos === "stdin";
+  const hasCliFlag = (name) => argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+  const tryEmitPreEditArgError = (err, forceStdin = false) => {
+    if (!forceStdin && !isStdinCmd) return false;
+    const validFmt = ["claude", "cursor", "codex"].includes(rawFmtArg) ? rawFmtArg : null;
+    if (rawGateArg === "pre-edit") {
+      let rawPeek = "";
+      if (!validFmt && !process.stdin.isTTY) {
+        try {
+          rawPeek = readBoundedStdin();
+        } catch (readErr) {
+          rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
+        }
+      }
+      process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
+      return exitAfterStdoutFlush(0), true;
+    }
+    if (rawGateArg !== "post-edit" && !process.stdin.isTTY) {
+      let rawPeek = "";
+      try {
+        rawPeek = readBoundedStdin();
+      } catch (readErr) {
+        rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
+      }
+      if (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(rawPeek)) {
+        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
+        return exitAfterStdoutFlush(0), true;
+      }
+    }
+    return false;
+  };
   let positionals;
   let flags;
   try {
-    ({ positionals, flags } = parseFlagArgs(process.argv.slice(2)));
+    ({ positionals, flags } = parseFlagArgs(argv));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    if (tryEmitPreEditArgError(err)) return;
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   if (flags.help || (!flags.selfTest && positionals.length === 0)) {
@@ -28744,8 +31446,8 @@ function main() {
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
         "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
-        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit] [--format claude|cursor|codex]",
-        "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest]",
+        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
+        "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
         `${EXIT_CODES_HELP} (hook check; without --fail-on the gate is the --tier selection, default floor; with it --tier only filters the listing)`,
       ].join("\n")
@@ -28756,38 +31458,109 @@ function main() {
 
   const [sub, ...rest] = positionals;
   if (sub === "stdin") {
+    const badStdinFlags = [
+      "agent",
+      "dir",
+      "local",
+      "track-latest",
+      "sarif",
+      "json",
+      "github",
+      "fail-on-unanalysed",
+      "fail-on-unused-ignores",
+      "fail-on",
+      "sarif-max-results",
+      "jobs",
+      "changed",
+      "cache",
+      "cache-dir",
+    ].filter(hasCliFlag);
+    if (badStdinFlags.length > 0) {
+      const msg = `Unsupported option(s) for 'stdin': ${badStdinFlags.map((f) => `--${f}`).join(", ")}.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
+      process.exit(2);
+    }
     if (flags.format && !["claude", "cursor", "codex"].includes(flags.format)) {
-      console.error(`ERROR: Unsupported --format '${flags.format}' for 'stdin'. Expected claude, cursor, or codex.`);
+      const msg = `Unsupported --format '${flags.format}' for 'stdin'. Expected claude, cursor, or codex.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
       process.exit(2);
     }
     if (rest.length > 0) {
-      console.error(`ERROR: Unexpected extra argument '${rest[0]}' for 'stdin'.`);
+      const msg = `Unexpected extra argument '${rest[0]}' for 'stdin'.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
       process.exit(2);
     }
+    let raw = "";
+    let isPreEditCli = flags.gate === "pre-edit";
     try {
-      let raw = "";
-      try {
-        raw = readFileSync(0, "utf8");
-      } catch {
-        raw = "";
+      raw = readBoundedStdin();
+      if (
+        (!flags.gateExplicit || flags.gate === "both") &&
+        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(raw)
+      ) {
+        isPreEditCli = true;
       }
       const out = runHookStdin(raw, {
         tier: flags.tier,
         reportUnusedIgnores: flags.reportUnusedIgnores,
         dsCss: flags.dsCss,
         rtl: flags.rtl,
-        gate: flags.gate === "post-edit" ? undefined : flags.gate,
+        gate: flags.gateExplicit ? flags.gate : undefined,
         format: flags.format,
+        profile: flags.profile,
+        ruleSet: flags.ruleSet,
+        configPath: flags.configPath,
+        ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
       });
       process.stdout.write(JSON.stringify(out));
       return exitAfterStdoutFlush(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(2);
+      if (
+        !isPreEditCli &&
+        (!flags.gateExplicit || flags.gate === "both") &&
+        typeof err?.partialHead === "string" &&
+        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(err.partialHead)
+      ) {
+        isPreEditCli = true;
+      }
+      if (isPreEditCli) {
+        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, raw || err?.partialHead || "")));
+        return exitAfterStdoutFlush(0);
+      }
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
     }
   }
 
   if (sub === "install") {
+    const badInstallFlags = [
+      "tier",
+      "ds-css",
+      "rtl",
+      "sarif",
+      "json",
+      "github",
+      "report-unused-ignores",
+      "fail-on-unanalysed",
+      "fail-on-unused-ignores",
+      "fail-on",
+      "sarif-max-results",
+      "jobs",
+      "changed",
+      "cache",
+      "cache-dir",
+      "profile",
+      "rule-set",
+      "config",
+      "max-file-size",
+    ].filter(hasCliFlag);
+    if (badInstallFlags.length > 0) {
+      console.error(`ERROR: Unsupported option(s) for 'install': ${badInstallFlags.map((f) => `--${f}`).join(", ")}.`);
+      process.exit(2);
+    }
     if (flags.format && !["claude", "cursor", "codex"].includes(flags.format)) {
       console.error(`ERROR: Unsupported --format '${flags.format}' for 'install'.`);
       process.exit(2);
@@ -28801,8 +31574,8 @@ function main() {
       console.log(`DSAF_HOOK_INSTALLED: agent=${res.agent} gate=${res.gate || flags.gate} file=${res.file} command=${res.command}`);
       return exitAfterStdoutFlush(0);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(2);
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
     }
   }
 
@@ -28852,32 +31625,54 @@ function main() {
       const targetRoot = statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
       assertWritableOutputFile(flags.sarif, "--sarif", { rootDir: targetRoot });
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
   }
   let checkRes;
   let cfg = null;
+  let loadedWaivers = null;
   // --fail-on reflex|finish has to see every tier; --tier then says which findings are listed (default: the gated ones).
   const gateNeedsAll = flags.failOn === "reflex" || flags.failOn === "finish";
   const listTier = flags.failOn === undefined || flags.tierExplicit ? flags.tier : gateNeedsAll ? "all" : "floor";
-  const analysisTier = flags.failOn === undefined ? flags.tier : gateNeedsAll || listTier !== "floor" ? "all" : "floor";
+  const analysisTier =
+    flags.failOn === undefined && !flags.reportUnusedIgnores
+      ? flags.tier
+      : gateNeedsAll || flags.reportUnusedIgnores || listTier !== "floor"
+      ? "all"
+      : "floor";
   try {
-    cfg = loadConfig(absTarget, { configPath: flags.configPath });
+    cfg = loadEffectiveConfig(absTarget, { configPath: flags.configPath });
     if (cfg?.locked.includes("profile") && flags.profile && flags.profile !== cfg.profile) {
-      throw new Error(`--profile ${flags.profile} conflicts with "profile": "${cfg.profile}", locked by ${cfg.path}`);
+      throw new Error(`--profile ${flags.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path}`);
     }
-    flags.profile = flags.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
+    if (cfg?.locked.includes("ruleSet") && flags.ruleSet) {
+      const reqRs = flags.ruleSet.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path}`);
+      }
+    }
+    if (cfg?.locked.includes("maxFileSize") && flags.maxFileSize !== undefined && flags.maxFileSize !== cfg.maxFileSize) {
+      throw new Error(`--max-file-size ${flags.maxFileSize} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path}`);
+    }
+    if (cfg?.locked.includes("failOnUnanalysed") && flags.failOnUnanalysed && !cfg.failOnUnanalysed) {
+      throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cfg.path}`);
+    }
+    const explicitProfile = flags.profile;
+    flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
     flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
+    loadedWaivers = loadWaivers(absTarget);
     checkRes = checkTarget(target, {
       config: cfg,
-      waivers: loadWaivers(absTarget),
+      waivers: loadedWaivers,
       tier: analysisTier,
       reportUnusedIgnores: flags.reportUnusedIgnores,
       dsCss: flags.dsCss,
       rtl: flags.rtl,
-      profile: flags.profile,
+      profile: explicitProfile,
+      defaultProfile: DEFAULT_GATE_PROFILE,
       ruleSet: flags.ruleSet,
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
@@ -28885,26 +31680,62 @@ function main() {
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
   } catch (err) {
-    console.error(`ERROR: ${escCtl(err instanceof Error ? err.message : String(err))}`);
-    process.exit(2);
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
   }
   const { filesScanned, files: coverage, counts, waived: allWaived, unusedIgnores: allUnused } = checkRes;
-  const allActive = listTier === analysisTier ? checkRes.active : checkRes.active.filter((f) => f.tier === listTier);
-  // Exit contract: 0 pass, 1 gate findings (or unanalysed files under --fail-on-unanalysed), 3 analysis incomplete.
+  const allActive =
+    listTier === analysisTier
+      ? checkRes.active
+      : checkRes.active.filter(
+          (f) => f.tier === listTier || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
+        );
+  const countsReflectAllTiers = gateNeedsAll || (flags.failOn === "floor" && listTier === "reflex");
+  const displayWaived =
+    listTier === analysisTier || countsReflectAllTiers
+      ? allWaived
+      : allWaived.filter((f) => f.tier === listTier);
+  const displayWaivers =
+    listTier === analysisTier || countsReflectAllTiers
+      ? checkRes.waivers
+      : { ...checkRes.waivers, waived: displayWaived.length };
+  const displayCounts =
+    listTier === analysisTier || countsReflectAllTiers
+      ? counts
+      : {
+          ...counts,
+          floor: allActive.filter((x) => x.tier === "floor").length,
+          reflex: allActive.filter((x) => x.tier === "reflex").length,
+          finish: allActive.filter((x) => x.tier === "finish").length,
+          waived: displayWaived.length,
+        };
+  // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
   const unanalysed = coverage.analysed === 0 || coverage.skippedCount > 0;
   const coverageStatus = coverage.failedCount > 0 ? "incomplete" : coverage.analysed === 0 ? "no_files" : coverage.skippedCount > 0 ? "partial" : "complete";
   const blocking = flags.failOn !== undefined ? failOnBlockingCount(flags.failOn, counts) : flags.tier === "all" ? counts.floor + counts.reflex : flags.tier === "reflex" ? counts.reflex : counts.floor;
-  const passed = (flags.failOn !== undefined ? blocking === 0 : checkRes.passed) && !(flags.failOnUnanalysed && unanalysed) && !(flags.failOnUnusedIgnores && allUnused.length > 0);
-  const exitCode = blocking > 0 ? 1 : coverage.failedCount > 0 ? 3 : passed ? 0 : 1;
+  const gateFailed = blocking > 0 || (flags.failOnUnanalysed && unanalysed) || (flags.failOnUnusedIgnores && allUnused.length > 0);
+  const passed = !gateFailed && coverage.failedCount === 0;
+  const exitCode = gateFailed ? 1 : coverage.failedCount > 0 ? 3 : 0;
 
   const isFileTarget = existsSync(absTarget) && statSync(absTarget).isFile();
   const repoRoot = isFileTarget ? dirname(absTarget) : absTarget;
-  const outputFindings = isFileTarget ? allActive.map((f) => ({ ...f, file: absTarget })) : allActive;
+  const isCentralWaiverPath = (p) => {
+    const n = String(p || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
+  const outputFindings = allActive.map((f) => {
+    if (isCentralWaiverPath(f.file)) {
+      return { ...f, file: resolve(loadedWaivers?.dir || repoRoot, ".dsaf/waivers.json") };
+    }
+    return isFileTarget ? { ...f, file: absTarget } : f;
+  });
 
   if (flags.sarif) {
-    const outPath = resolve(flags.sarif);
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults }), null, 2) + "\n", "utf8");
+    writeValidatedOutputFile(
+      flags.sarif,
+      JSON.stringify(formatSarif(outputFindings, { toolVersion: CI_REPORT_VERSION, repoRoot, maxResults: flags.sarifMaxResults }), null, 2) + "\n",
+      { label: "--sarif", rootDir: repoRoot }
+    );
   }
 
   if (checkRes.unknownValues.count > 0) {
@@ -28916,21 +31747,21 @@ function main() {
   } else if (flags.format === "dense") {
     const densePayload = {
       schema: "dsaf-hook/1",
-      target,
+      target: portableTargetPath(absTarget),
       tier: listTier,
       passed,
-      counts,
+      counts: displayCounts,
       active: allActive,
-      waived: allWaived,
+      waived: displayWaived,
       unusedIgnores: allUnused,
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts, waivers: checkRes.waivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: allWaived, unusedIgnores: allUnused }, null, 2));
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused }, null, 2));
   } else {
-    console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${counts.floor} reflex=${counts.reflex} waived=${counts.waived} unusedIgnores=${counts.unusedIgnores}`);
-    console.log(`DSAF_HOOK_WAIVERS: waived=${checkRes.waivers.waived} expired=${checkRes.waivers.expired} expiringWithin30Days=${checkRes.waivers.expiringSoon}`);
+    console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
+    console.log(`DSAF_HOOK_WAIVERS: waived=${displayWaivers.waived} expired=${displayWaivers.expired} expiringWithin30Days=${displayWaivers.expiringSoon}`);
     for (const f of allActive.slice(0, 30)) {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}`);
     }

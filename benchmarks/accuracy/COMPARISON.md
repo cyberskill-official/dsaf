@@ -21,10 +21,10 @@ Run of 2026-12-08 on darwin 27.2.0 (arm64, 10 cores, Apple M5), Node v24.20.0, C
 | dsaf 2026.12.4 | 44 | 12 | 0.871 |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
-| Lighthouse (accessibility) 13.7.0 | 19 | 3 | 0.613 |
+| Lighthouse (accessibility) 13.7.0, 11 pages not scored | 19 | 3 | 0.613 |
 | Siteimprove Alfa 0.121.0 | 21 | 8 | 0.568 |
 | QualWeb 0.9.5 | 20 | 6 | 0.563 |
-| HTML_CodeSniffer 2.5.1 | 21 | 12 | 0.538 |
+| HTML_CodeSniffer 2.5.1, 1 page not scored | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 <!-- generated:topline:end -->
 
@@ -38,7 +38,7 @@ The forensic defect pages decide overall rankings. Because they test defects req
 | `act` | `24` with a defect, `23` clean | Official W3C ACT Rules test cases: the first two `failed` and first two `passed` HTML cases per test case identifier across 12 rules |
 | `controls` | `5` clean | Clean control pages from [forensic/pkg1/](forensic/pkg1/) |
 
-A page counts as reported when the tool emits at least one finding at its violation or error severity mapped to a Web Content Accessibility Guidelines (WCAG) Level A or AA requirement. Best-practice, advisory, `needs-review`, `cantTell`, `incomplete`, `warning`, and `notice` levels are excluded for DSAF and all other tools alike. For DSAF, `Floor` and `Reflex` findings count while `Finish` findings and `needsReview` entries do not, and bundled `axe-core` findings count only when tagged WCAG A or AA. A reported page with a labeled defect counts as a true positive (TP), and a reported clean page counts as a false positive (FP), regardless of whether the finding names the exact labeled rule.
+For the seven other tools (and for `axe-core` findings run inside DSAF), a page counts as reported when the tool emits at least one finding at its violation or error severity mapped to a Web Content Accessibility Guidelines (WCAG) Level A or AA requirement. Best-practice, advisory, `needs-review`, `cantTell`, `incomplete`, `warning`, and `notice` levels do not count. For DSAF's own rules, `Floor` and `Reflex` findings count (including engineering and design-system craft checks beyond WCAG Level A or AA), while `Finish` findings and `needsReview` entries do not. A reported page with a labeled defect counts as a true positive (TP), and a reported clean page counts as a false positive (FP), regardless of whether the finding names the exact labeled rule.
 
 The 12 ACT rules, tool-by-tool mapping rules, and exact command invocations appear in the [harness README](../comparison/README.md).
 
@@ -135,6 +135,8 @@ Notes on single tools:
 - dsaf: `dsaf/runtime-contrast` is among the counted rules on 3 pages (`pkg2/forensic/f08-invalid-disabled-light.html`, `pkg2/forensic/f09-dark-mode-collapse.html`, `pkg2/forensic/f19-focus-obscured-sticky.html`) and is the only counted rule on 0.
 - HTML_CodeSniffer: 1 page(s) not scored because the tool failed on them (TypeError: Cannot read properties of undefined (reading 'replace')).
 - Lighthouse (accessibility): 11 page(s) not scored because the tool failed on them (Runtime error encountered: The page did not paint any content. Please ensure you keep the browser window in the foreground during the load and try again. (NO_FCP)).
+- Lighthouse ACT denominator: 36 of 47 ACT pages were scored (11 skipped due to NO_FCP on non-painting snippets).
+- Loose adapter buckets include IBM `potentialviolation` and `recommendation` findings, plus QualWeb failed techniques and `warning` outcomes (potential failures needing confirmation).
 - QualWeb: counting failed WCAG techniques (`QW-WCAG-T*`) as well as failed ACT rules would make it report on 45 of 45 pages with a defect and 33 of 33 clean pages.
 - ACT pages labelled clean on which axe-core reports `html-has-lang` or `document-title`: 6 of 23.
 <!-- generated:notes:end -->

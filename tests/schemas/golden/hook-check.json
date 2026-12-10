@@ -33,7 +33,7 @@
   },
   "active": [
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 19,
       "ruleId": "dsaf/no-transition-all",
       "tier": "reflex",
@@ -43,7 +43,7 @@
       "demotedBy": "profile:wcag22-aa"
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 22,
       "ruleId": "dsaf/no-outline-none-naked",
       "tier": "floor",
@@ -52,7 +52,7 @@
       "column": 3
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 9,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -61,7 +61,7 @@
       "column": 15
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 12,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -70,7 +70,7 @@
       "column": 10
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 17,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -79,7 +79,7 @@
       "column": 21
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 18,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -90,7 +90,7 @@
   ],
   "findings": [
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 19,
       "ruleId": "dsaf/no-transition-all",
       "tier": "reflex",
@@ -100,7 +100,7 @@
       "demotedBy": "profile:wcag22-aa"
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 22,
       "ruleId": "dsaf/no-outline-none-naked",
       "tier": "floor",
@@ -109,7 +109,7 @@
       "column": 3
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 9,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -118,7 +118,7 @@
       "column": 15
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 12,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -127,7 +127,7 @@
       "column": 10
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 17,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",
@@ -136,7 +136,7 @@
       "column": 21
     },
     {
-      "file": "<tmp>/repo/styles.css",
+      "file": "styles.css",
       "line": 18,
       "ruleId": "dsaf/hardcoded-color",
       "tier": "reflex",

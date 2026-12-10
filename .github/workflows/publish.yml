@@ -34,11 +34,21 @@ jobs:
             echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2; exit 1
           fi
           tag="v$(node -p 'require("./package.json").version')"
+          if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'; then
+            echo "ERROR: invalid release tag '$tag'." >&2; exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+          set +e
+          git ls-remote --exit-code --tags origin -- "refs/tags/$tag" >/dev/null 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
             echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists: nothing to release."
-          else
+          elif [ "$RC" -eq 2 ]; then
             echo "release=true" >> "$GITHUB_OUTPUT"; echo "$tag has no tag yet: releasing."
+          else
+            echo "ERROR: git ls-remote failed with exit code $RC." >&2
+            exit "$RC"
           fi
 
   # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke) for this exact SHA.
@@ -61,8 +71,8 @@ jobs:
     outputs:
       major: ${{ steps.release_meta.outputs.major }}
       npm_tag: ${{ steps.release_meta.outputs.npm_tag }}
+      is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
       should_update_floating: ${{ steps.release_meta.outputs.should_update_floating }}
-      skip_reason: ${{ steps.release_meta.outputs.skip_reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -87,7 +97,7 @@ jobs:
               console.error("ERROR: npm pack --dry-run --json produced an empty file list.");
               process.exit(1);
             }
-            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
+            const forbiddenRe = /^(?:docs|fixtures|scripts|examples|benchmarks|tests|\.github|\.claude-plugin|plugins)(?:\/|$)|^action\.yml$|(^|\/)(?:\.?evolve(?:\/|$)|\.DS_Store$)/i;
             const leaked = files.filter((p) => forbiddenRe.test(p));
             if (leaked.length > 0) {
               console.error("ERROR: non-publishable repo path(s) leaked into npm tarball:", leaked);
@@ -124,45 +134,33 @@ jobs:
             let npmTag = "latest";
             // Calendar versions carry no pre-release suffix: package.json publishConfig.tag names the channel until general availability.
             const channel = pkg.publishConfig?.tag;
-            if (channel && channel !== "latest") {
-              npmTag = channel;
-            } else if (pPkg.pre.length > 0) {
+            const behindAnyStable = stableTags.some((t) => compareSemver(pkgTag, t) === -1);
+            if (pPkg.pre.length > 0) {
               npmTag = "next";
-            } else if (stableTags.some((t) => compareSemver(pkgTag, t) === -1)) {
+            } else if (behindAnyStable) {
               npmTag = `maintenance-${major}`;
+            } else if (channel && channel !== "latest") {
+              npmTag = channel;
             }
 
             // The tag is created by this workflow after the publish, from the package.json version.
-            const ref = pkgTag;
-            const pRef = pPkg;
-            let shouldUpdate = false;
-            let skipReason = "";
-            {
-              if (pRef.pre.length > 0 || npmTag !== "latest") {
-                skipReason = "is not a general-availability release";
-              } else {
-                const sameMajorStable = stableTags.filter((t) => {
-                  const pt = parseSemver(t);
-                  return pt && `v${pt.major}` === `v${pRef.major}`;
-                });
-                const behindMajor = sameMajorStable.some((t) => compareSemver(ref, t) === -1);
-                if (behindMajor) {
-                  skipReason = `is older than an existing v${pRef.major}.* tag`;
-                } else {
-                  shouldUpdate = true;
-                  skipReason = "";
-                }
-              }
-            }
+            const shouldUpdate = pPkg.pre.length === 0 && npmTag === "latest";
 
+            const npmTagRe = /^[A-Za-z0-9._-]+$/;
+            if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major))) {
+              console.error(`Invalid release metadata for GITHUB_OUTPUT: npm_tag=${JSON.stringify(npmTag)} major=${JSON.stringify(major)}`);
+              process.exit(1);
+            }
             const outFile = process.env.GITHUB_OUTPUT;
+            const promoteLatest = npmTag === "next" && pPkg.pre.length === 0 && !behindAnyStable;
+            const isPrerelease = pPkg.pre.length > 0 || (!behindAnyStable && Boolean(channel && channel !== "latest"));
             if (outFile) {
               appendFileSync(
                 outFile,
-                `npm_tag=${npmTag}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
+                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nis_prerelease=${isPrerelease ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\n`
               );
             }
-            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} major=${major} should_update_floating=${shouldUpdate}`);
+            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} promote_latest=${promoteLatest} is_prerelease=${isPrerelease} major=${major} should_update_floating=${shouldUpdate}`);
           '
       - name: Verify bundled npm supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
@@ -202,7 +200,7 @@ jobs:
         # so `latest` follows it: the npm page and a plain `npm install` then show the current version.
         # ponytail: skipped once publishConfig.tag is `latest` (the publish itself sets the tag then). Needs the
         # dist-tag permission on the npm trusted publisher; without it this step warns and the release continues.
-        if: steps.release_meta.outputs.npm_tag == 'next'
+        if: steps.release_meta.outputs.promote_latest == 'true'
         run: |
           version="$(node -p 'require("./package.json").version')"
           # The registry lists a new version some minutes after the publish call returns.
@@ -234,13 +232,21 @@ jobs:
           python3 -I - "plugins/dsaf" "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" <<'PY'
           import os, sys, zipfile
           root, plugin_out, zip_out = sys.argv[1], sys.argv[2], sys.argv[3]
+          if os.path.islink(root):
+              raise SystemExit(f"Symlink not permitted at plugin root: {root}")
           entries = []
-          for dirpath, dirnames, filenames in os.walk(root):
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+              for d in dirnames:
+                  dp = os.path.join(dirpath, d)
+                  if os.path.islink(dp):
+                      raise SystemExit(f"Symlink directory not permitted inside plugin archive: {dp}")
               dirnames[:] = sorted(d for d in dirnames if d not in {".DS_Store", "__pycache__", "node_modules"})
               for fname in sorted(filenames):
                   if fname in {".DS_Store"}:
                       continue
                   full = os.path.join(dirpath, fname)
+                  if os.path.islink(full):
+                      raise SystemExit(f"Symlink file not permitted inside plugin archive: {full}")
                   rel = os.path.relpath(full, root).replace(os.sep, "/")
                   entries.append((full, rel))
           entries.sort(key=lambda x: x[1])
@@ -255,13 +261,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
-          NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
+          IS_PRERELEASE: ${{ needs.publish.outputs.is_prerelease }}
         run: |
-          awk -v h="## $TAG " 'index($0,h)==1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
+          awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
-          pre=""; if [ "$NPM_TAG" != "latest" ]; then pre="--prerelease"; fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
-            "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          pre=""; if [ "$IS_PRERELEASE" = "true" ]; then pre="--prerelease"; fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          fi
 
   update-floating-tag:
     needs: [publish, tag-and-release]

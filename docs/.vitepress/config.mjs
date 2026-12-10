@@ -37,12 +37,30 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' }],
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:title', content: 'DSAF — Design System Audit Framework' }],
-    ['meta', { property: 'og:description', content: 'End-to-end framework for auditing design tokens, component adoption, accessibility, dark-mode contrast, layout clipping, and visual craft.' }],
     ['meta', { property: 'og:image', content: `${SITE}assets/og-card.png` }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: `${SITE}assets/og-card.png` }],
   ],
+  transformHead({ pageData }) {
+    if (pageData.isNotFound) {
+      return [['meta', { name: 'robots', content: 'noindex' }]]
+    }
+    const rel = String(pageData.relativePath || 'index.md')
+      .replace(/(?:^|\/)index\.md$/, '')
+      .replace(/\.md$/, '.html')
+    const canonical = rel ? `${SITE}${rel}` : SITE
+    const pageTitle =
+      !rel || !pageData.title || pageData.title === 'DSAF'
+        ? 'DSAF — Design System Audit Framework'
+        : `${pageData.title} | DSAF`
+    const pageDesc = String(pageData.description || description)
+    return [
+      ['link', { rel: 'canonical', href: canonical }],
+      ['meta', { property: 'og:url', content: canonical }],
+      ['meta', { property: 'og:title', content: pageTitle }],
+      ['meta', { property: 'og:description', content: pageDesc }],
+    ]
+  },
   themeConfig: {
     logo: '/favicon.svg',
     siteTitle: 'DSAF',
@@ -50,21 +68,29 @@ export default defineConfig({
       {
         text: 'Guide',
         link: '/getting-started',
-        activeMatch: '^/(getting-started|concepts|design-system-auditing|browser-verification|ai-agents)',
+        activeMatch: '^/(?:getting-started|concepts|design-system-auditing|browser-verification|ai-agents)(?:\\.html)?$',
       },
       {
         text: 'Governance',
         link: '/configuration',
-        activeMatch: '^/(configuration|exit-codes|ci-recipes|network-and-privacy)',
+        activeMatch: '^/(?:configuration|exit-codes|ci-recipes|network-and-privacy)(?:\\.html)?$',
       },
       {
         text: 'Reference',
         link: '/cli-reference',
-        activeMatch: '^/(cli-reference|rules-reference|api|schemas|benchmarks)',
+        activeMatch: '^/(?:cli-reference|rules-reference|api|schemas|benchmarks)(?:\\.html)?$',
       },
       { text: 'Demos', items: demos },
-      { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },
-      { text: 'npm', link: NPM },
+      {
+        text: 'Project',
+        activeMatch: '^/(?:writing-a-rule|releasing)(?:\\.html)?$',
+        items: [
+          { text: 'Writing a Rule', link: '/writing-a-rule' },
+          { text: 'Releasing & Compatibility', link: '/releasing' },
+          { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },
+          { text: 'npm Package', link: NPM },
+        ],
+      },
     ],
     sidebar: [
       {

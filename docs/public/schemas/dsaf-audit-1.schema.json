@@ -223,6 +223,25 @@
       "type": "string",
       "description": "Optional. Present only when the run was pinned with `--rule-set` or config `ruleSet`: the pinned version."
     },
+    "config": {
+      "type": "object",
+      "description": "Optional. Present when a dsaf.config.json (or inline config) applied to the run.",
+      "required": ["path", "hash"],
+      "properties": {
+        "path": { "type": "string" },
+        "hash": { "type": "string" }
+      }
+    },
+    "waivers": {
+      "type": "object",
+      "description": "Optional. Present when central waivers were loaded or passed for the run.",
+      "properties": {
+        "waived": { "type": "integer", "minimum": 0 },
+        "expired": { "type": "integer", "minimum": 0 },
+        "expiringSoon": { "type": "integer", "minimum": 0 },
+        "findings": { "type": "array", "items": { "type": "object" } }
+      }
+    },
     "files": {
       "type": "object",
       "required": [
@@ -465,7 +484,10 @@
               "type": "number"
             },
             "tokenCompliancePct": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "scaleClassification": {
               "type": "object"
@@ -558,10 +580,16 @@
           "type": "boolean"
         },
         "name": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "version": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "pairsEvaluated": {
           "type": "number"

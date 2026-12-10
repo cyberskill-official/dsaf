@@ -14,7 +14,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 - **47 official W3C ACT Rules cases (`act`):** The first two `failed` and first two `passed` HTML cases across 12 W3C ACT rules (`24` defect pages, `23` clean pages).
 - **5 clean control pages (`controls`):** Clean baseline patterns.
 
-**Uniform scoring rule:** A page counts as reported when a tool emits at least one error- or violation-level finding mapped to a WCAG Level A or AA requirement (`Floor` and `Reflex` for DSAF; `Finish` and `needsReview` excluded).
+**Uniform scoring rule:** DSAF runs `dsaf runtime <url> --json --profile strict`. For the seven other tools (and `axe-core` findings run inside DSAF), a page counts as reported when a tool emits at least one error- or violation-level finding mapped to a WCAG Level A or AA requirement (`needsReview` and advisory/best-practice findings excluded). For DSAF's own rules, all `Floor` and `Reflex` findings count (including engineering and design-system checks beyond WCAG A or AA), while `Finish` findings and `needsReview` entries are excluded.
 
 ### Overall results (all 78 pages: 45 defect, 33 clean)
 
@@ -33,7 +33,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 
 - **Forensic pages (21 defect, 5 clean):** DSAF achieves **0.976 F1** (20 of 21 defects detected, 0 false positives on the 5 clean pages). Next highest is `pa11y` at **0.429 F1** (6 detected, 1 false positive). The 1 missed forensic page (`f13-accent-area-budget.html`) is a visual craft check reported at DSAF's advisory `Finish` tier, which the strict error-level scoring rule excludes.
 - **Official W3C ACT pages (24 defect, 23 clean):** DSAF finds **24 of 24 defects (1.000 recall)** and ranks **4th of 8 by F1 (0.800)** because additional rendered-page checks (such as forced-colors boundaries and iOS input zoom thresholds) fire on minimal 3-to-5 line HTML test fragments that omit full page styling.
-- **Clean control pages (5 clean):** DSAF reports **0 findings** across all 5 clean controls (`7` of `8` tools report `0`; `pa11y` reports `1`).
+- **Clean control pages (5 clean):** DSAF reports **0 findings** across all 5 clean controls (`6` of `8` tools report `0` on all 5 pages; `HTML_CodeSniffer` reports `0` across `4` scored controls with `1` error; `pa11y` reports `1`).
 
 ### Important limitations
 
@@ -45,8 +45,8 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 
 In Continuous Integration (`accuracy` job in `.github/workflows/ci.yml`), DSAF enforces a strict accuracy ratchet across all 1,195 HTML test cases (`393` failed, `472` passed, `330` inapplicable) of the `w3c/wcag-act-rules` suite:
 
-- **Mapped ACT rules (`22` rules):** `7` consistent, `9` partial, `5` inconsistent (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
-- **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level rules like `<main>` landmark, `<title>`, and `<html lang>` intentionally flag incomplete fragments).
+- **Mapped ACT rules (`22` rules):** `7` consistent, `9` partial, `5` inconsistent, `1` none (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
+- **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level Floor rules like `<title>` and `<html lang>` intentionally flag incomplete fragments).
 - **Forensic browser runtime ratchet (`77` total cases):** **53 of 54** defect cases detected with their exact expected rule (`0` missed; `1` detected via a sibling rule), and **23 of 23** clean controls passing at both `wcag22-aa` and `strict` profiles.
 
 ## 3. Reproducing the benchmarks
@@ -56,7 +56,7 @@ From a clone of the repository:
 ```bash
 # Static W3C ACT + forensic scorecard ratchets
 node benchmarks/accuracy/run-act.mjs --check
-node benchmarks/accuracy/run-forensic.mjs
+node benchmarks/accuracy/run-forensic.mjs --check
 
 # Browser runtime forensic ratchet (requires Playwright and axe-core)
 node benchmarks/accuracy/run-forensic-runtime.mjs --check

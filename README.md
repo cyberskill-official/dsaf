@@ -184,7 +184,7 @@ DSAF searches upward from the target directory to the repository root (never abo
 
 - `extends` resolves relative paths or installed packages shipping a `dsaf.config.json`.
 - `rules` overrides individual rules to `"off"`, `"warn"`, or `"error"`.
-- `locked` prevents extending configurations (or command-line `--profile` flags) from weakening locked settings; a locked rule may be raised to `"error"`, never lowered.
+- `locked` prevents extending configurations (or `--profile`, `--rule-set`, `--max-file-size`, and explicit `--config` overrides on the command line or via Model Context Protocol) from weakening locked settings; a locked rule may be raised to `"error"`, never lowered.
 - Every audit run embeds `config: { path, hash }` in its JSON output for reproducibility. Run `dsaf config <directory>` to inspect the resolved policy. See [Configuration & Policy](docs/configuration.md) for all keys, precedence rules, and `.dsaf/waivers.json` syntax.
 
 ### Backward compatibility and stability
@@ -199,8 +199,8 @@ DSAF searches upward from the target directory to the repository root (never abo
 |---|---|
 | `0` | Gate passed. Inspect `Files:` (or `files` in `--json`): `no_files` and `partial` statuses pass unless `--fail-on-unanalysed` is set. |
 | `1` | Gate failed: active finding at or above `--fail-on`, runtime/regression/`--fail-on-new` failure, or skipped/missing files under `--fail-on-unanalysed`. |
-| `2` | Usage, configuration, or input error (unknown flag, missing target, unreadable input, unwritable output, invalid token JSON, broken configuration lock). |
-| `3` | Incomplete execution: an in-scope file failed analysis, crashed, exceeded depth limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
+| `2` | Usage, configuration, or input error (unknown flag, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, unwritable output, broken configuration lock). |
+| `3` | Incomplete execution: an in-scope file failed to read or analyze, a token JSON file failed to parse, or analysis crashed, exceeded depth limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 
 Every audit reports `files: { discovered, analysed, excluded[], skipped[{path, reason}], failed[{path, reason}] }` with exact `excludedCount`, `skippedCount`, and `failedCount` totals (individual lists cap at 200 entries). Files are skipped with explicit reasons when they exceed the file size limit (default 1 MB via `maxFileSize`, `DSAF_MAX_FILE_BYTES`, or `--max-file-size`), exceed the per-file timeout (`10s` / `DSAF_FILE_TIMEOUT_MS`), are binary, or use unsupported template formats (`.less`, `.sass`, `.styl`, `.pcss`, `.mdx`, `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`). UTF-16 sources are decoded automatically, and `SOURCE_DATE_EPOCH` yields byte-identical JSON timestamps.
 
@@ -211,16 +211,16 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | Flag | Commands | Purpose |
 |---|---|---|
 | `--fail-on <floor\|reflex\|finish\|none>` | `check`, `audit`, `hook check`, `tokens`, `runtime` | Fail with exit `1` when findings at or above this tier are active (default `floor`; `tokens` defaults to `none`). |
-| `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `runtime`, `baseline write`, `baseline prune` | Select the gate profile and rule-set compatibility pin; baselines record both values. |
-| `--config <file>` | `check`, `audit`, `hook check` | Use an explicit `dsaf.config.json` path instead of upward discovery. |
+| `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime`, `baseline write`, `baseline prune`, `diff` | Select the gate profile and rule-set compatibility pin; baselines record both values. |
+| `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Use an explicit `dsaf.config.json` path instead of upward discovery. |
 | `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Fail with exit `1` if zero files were analyzed or any file was skipped. |
 | `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run per-file static and token scans across worker threads (`auto` = CPU cores minus one; sequential fallback on worker heap exhaustion). |
 | `--findings-ndjson <file>` | `check`, `audit` | Stream the complete, uncapped finding list as newline-delimited JSON. |
 | `--max-findings-in-summary <n>` | `check`, `audit` | Limit inline JSON summary findings (default `1000`; `0` for unlimited). |
 | `--changed <git-ref>` | `hook check`, `check`, `audit` | On `hook check`, scans only files modified since the reference. On `check` and `audit`, scans all files and classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`). |
 | `--cache`, `--cache-dir <dir>` | `hook check`, `check`, `audit` | Reuse keyed per-file scan results from `.dsaf/cache` (add to `.gitignore`) or a custom directory. |
-| `--fail-on-unused-ignores` | `check`, `audit`, `hook check` | Fail with exit `1` when an inline `dsaf-ignore` comment suppresses nothing (`--report-unused-ignores` lists without failing). |
-| `--max-file-size <bytes>` | `hook check` | Override the per-file byte ceiling (default `1000000`; `0` for unlimited). |
+| `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (plus `hook stdin`, `tokens` for `--report-unused-ignores`) | `--report-unused-ignores` lists inline `dsaf-ignore` comments that suppress nothing (`dsaf/unused-ignore`); `--fail-on-unused-ignores` implies it and fails with exit `1` when any are active. |
+| `--max-file-size <bytes>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Override the per-file byte ceiling (default `1000000`; `0` for unlimited). |
 | `--junit`, `--gitlab-codequality`, `--metrics`, `--wcag-summary <file>` | `check`, `audit` | Emit JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, or per-criterion WCAG summaries. |
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Cap SARIF results (default `5000`; `0` for unlimited) with explicit truncation metadata. |
 | `--actions <file.json>` | `runtime` | Audit interactive UI states (`click`, `hover`, `focus`, `fill`, `press`, `waitFor`, `expect`) with `action:<name>` tagging; `--fail-on-unreachable-action` fails unreachable states. |
@@ -236,7 +236,7 @@ Central waivers with accountable owners and expiration dates live in `.dsaf/waiv
 
 ## Empirical browser benchmark
 
-While DSAF spans design tokens, component adoption, visual craft, and policy governance, its rendered **browser verification engine** (`dsaf runtime`) is benchmarked reproducibly against seven established accessibility tools across 78 pages in the same Chromium binary under one uniform scoring rule: 21 forensic pages with defects that require rendered browser inspection (keyboard traps, 200% zoom clipping, broken WAI-ARIA keyboard patterns, forced-colors failures) plus 10 clean control pages, alongside 47 official W3C Accessibility Conformance Testing (ACT) Rules test cases (24 failing, 23 passing).
+While DSAF spans design tokens, component adoption, visual craft, and policy governance, its rendered **browser verification engine** (`dsaf runtime`) is benchmarked reproducibly against seven established accessibility tools across 78 pages in the same Chromium binary (for the other seven tools and for `axe/*` findings in DSAF, strict scoring counts Web Content Accessibility Guidelines Level A/AA errors; DSAF's own `Floor` and `Reflex` rules also count): 21 forensic pages with defects that require rendered browser inspection (keyboard traps, 200% zoom clipping, broken WAI-ARIA keyboard patterns, forced-colors failures) plus 10 clean control pages, alongside 47 official W3C Accessibility Conformance Testing (ACT) Rules test cases (24 failing, 23 passing).
 
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
@@ -265,7 +265,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf audit <target>` | Complete read-only audit pipeline emitting HTML reports, SARIF 2.1.0, JUnit XML, GitLab Code Quality, metrics, WCAG summaries, and `--out` bundles. |
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes and `DESIGN.md` section ordering repairs. |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
-| `dsaf doctor [directory]` | 10-point read-only diagnostic verifying guardrails, tokens, hooks, waivers, runtime prerequisites, SHA-256 receipt parity, and npm freshness. |
+| `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
 | `dsaf integrity` | Run skill payload integrity checks and embedded self-tests. |
 
 ### Design systems, tokens, and component adoption
@@ -283,9 +283,9 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 
 | Command | Purpose |
 |---|---|
-| `dsaf runtime <target-or-url>` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
-| `dsaf inspect [url] --selector <selector>` | Inspect a single live element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) or preview non-destructive CSS patches. |
-| `dsaf craft-slop [snapshot.json]` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
+| `dsaf runtime (<target-or-url> \| --cdp <endpoint> \| --storybook <src> \| --wiring-before <a> --wiring-after <b>)` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
+| `dsaf inspect (<target-or-url> \| --cdp <endpoint> [--target <match>])` | Inspect a live element or primary landmark (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) via a positional target/URL or mutually exclusive `--cdp` endpoint (`--selector`, non-destructive `--patch`). |
+| `dsaf craft-slop <snapshot.json>` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
 ### Governance, baselines, and diffs
 
@@ -294,7 +294,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf config [directory]` | Resolve and print the effective `dsaf.config.json` (including `extends`, `locked`, path, and SHA-256 hash). |
 | `dsaf waivers list [directory]` | List `.dsaf/waivers.json` entries as `active`, `expiring`, or `expired` (`--expiring`, `--days`). |
 | `dsaf baseline write` / `baseline prune` | Create churn-proof `dsaf-finding-baseline/2` snapshots keyed without line numbers and prune resolved entries. |
-| `dsaf diff` | Compare two audit outputs or check findings against a baseline (`--fail-on-new`) to enforce regression gates. |
+| `dsaf diff` | Compare two scorecards (`dsaf-scores/2`) or check findings against a baseline (`--fail-on-new`) to enforce regression gates. |
 | `dsaf classify-diff` | Classify a unified Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` verification scopes. |
 | `dsaf scorecard --input <file>` | Compute deterministic weighted scorecards and Hard Floor blockers (`--strict-na`). |
 
@@ -306,7 +306,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf update` / `dsaf upgrade [target]` | Check (`--check --fail-if-outdated`) or synchronize skills, personas, guardrails, pinned workflows, and client configurations. |
 | `dsaf guardrails [target]` | Generate CI discipline scripts, regression workflows, `AGENTS-dsaf-rules.md`, `llms.txt`/`llms-full.txt`, starter `DESIGN.md`, or standalone `--plugin` bundles. |
 | `dsaf hook check` / `hook stdin` / `hook install` | Run static checks on files or live agent edits (`--tier`, `--changed`, `--cache`, `--sarif`) and install editor hooks. |
-| `dsaf rules --for <paths> \| --diff <ref>` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
+| `dsaf rules [--for <paths>] [--diff <ref>]` | Return only the rules, token guidance, and `DESIGN.md` constraints relevant to modified file paths (`--format dense`). |
 | `dsaf mcp` / `dsaf mcp install` | Run the 16-tool stdio Model Context Protocol server or write client server configurations. |
 | `dsaf install-skill` / `manifest` / `verify` / `version` / `help` | Install skill packages, emit the CLI/MCP manifest (`--json`), run repository integrity gates (source clone only), or print version/help info. |
 

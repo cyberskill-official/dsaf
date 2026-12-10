@@ -1,0 +1,1291 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+export async function runMcpSelfTest({
+  canonPathSimple,
+  createFrameReader,
+  createMcpDispatcher,
+  formatMcpResponse,
+  installMcpConfig,
+  isStableInstallPath,
+  MAX_FRAME_BYTES,
+  MCP_SERVER_VERSION,
+  resolveMcpTargets,
+  TOOL_DEFINITIONS,
+  writeStdout,
+}) {
+  const mcpServerFile = join(dirname(fileURLToPath(import.meta.url)), "mcp-server.mjs");
+  const scratch = mkdtempSync(join(tmpdir(), "dsaf-mcp-test-"));
+  try {
+    mkdirSync(join(scratch, "src"), { recursive: true });
+    writeFileSync(join(scratch, "src/tokens.css"), ":root { --bg: #FFFDF8; --ink: #45210E; }\n.card { background: var(--bg); color: var(--ink); }\n", "utf8");
+    writeFileSync(join(scratch, "src/App.tsx"), "export function App() { return <button type=\"button\">Save</button>; }\n", "utf8");
+    const runtimeJson = join(scratch, "runtime.json");
+    writeFileSync(
+      runtimeJson,
+      JSON.stringify({
+        schema: "dsaf-runtime/2",
+        allPassed: true,
+        files: [{ file: "index.html", computedVars: { "--bg": "#FFFDF8", "--ink": "#45210E" }, checks: [] }],
+      })
+    );
+
+    const dispatch = createMcpDispatcher();
+    const responses = [];
+    let readerQueue = Promise.resolve();
+    const reader = createFrameReader((msg, mode) => {
+      readerQueue = readerQueue.then(async () => {
+        const out = await dispatch(msg);
+        if (out) responses.push(formatMcpResponse(out, mode));
+      });
+    });
+
+    // 1. Test Content-Length framing (initialize + notification)
+    const initReq = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    const notifReq = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
+    reader(`Content-Length: ${Buffer.byteLength(initReq)}\r\n\r\n${initReq}Content-Length: ${Buffer.byteLength(notifReq)}\r\n\r\n${notifReq}`);
+    await readerQueue;
+    assert.equal(responses.length, 1);
+    assert.match(responses[0], /^Content-Length: \d+\r\n\r\n/);
+    const initParsed = JSON.parse(responses[0].split("\r\n\r\n")[1]);
+    assert.equal(initParsed.result.serverInfo.name, "dsaf");
+    assert.equal(initParsed.result.serverInfo.version, MCP_SERVER_VERSION);
+
+    // 2. Test NDJSON framing (tools/list + tool calls + unknown method)
+    responses.length = 0;
+    reader(
+      [
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: scratch } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: join(scratch, "src") } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: join(scratch, "src"), tier: "all" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: scratch, offline: true } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "dsaf_figma_diff", arguments: { tokens: join(scratch, "src"), runtime: runtimeJson } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: join(scratch, "src") } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "dsaf_personas", arguments: { target: scratch, depth: "deep" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 10, method: "unknown/method" }),
+      ].join("\n") + "\n"
+    );
+    await readerQueue;
+
+    assert.equal(responses.length, 9);
+    const listRes = JSON.parse(responses[0]);
+    assert.equal(listRes.result.tools.length, 16);
+
+    const reconRes = JSON.parse(JSON.parse(responses[1]).result.content[0].text);
+    assert.ok(["S", "C", "P"].includes(reconRes.recommendedMode));
+
+    const tokRes = JSON.parse(JSON.parse(responses[2]).result.content[0].text);
+    assert.equal(tokRes.drift.hardcodedColorHits, 0);
+
+    const hookRes = JSON.parse(JSON.parse(responses[3]).result.content[0].text);
+    assert.equal(hookRes.counts.floor, 0);
+
+    const docRes = JSON.parse(JSON.parse(responses[4]).result.content[0].text);
+    assert.equal(docRes.version, MCP_SERVER_VERSION);
+
+    const diffRes = JSON.parse(JSON.parse(responses[5]).result.content[0].text);
+    assert.equal(diffRes.triangulationStatus, "2-vertex (Defined <-> Shipped)");
+    assert.equal(diffRes.summary.matchedCount, 2);
+
+    const fixRes = JSON.parse(JSON.parse(responses[6]).result.content[0].text);
+    assert.equal(fixRes.dryRun, true);
+    assert.equal(fixRes.beforeFloor, 0);
+
+    const persRes = JSON.parse(JSON.parse(responses[7]).result.content[0].text);
+    assert.equal(persRes.schema, "dsaf-personas/1");
+    assert.equal(persRes.uncapped, true);
+    assert.ok(persRes.personaCount >= 6);
+
+    const unknownRes = JSON.parse(responses[8]);
+    assert.equal(unknownRes.error.code, -32601);
+
+    // 2b. Test dsaf_audit + multi-header split multibyte UTF-8 frame + parse error isolation
+    responses.length = 0;
+    const frameErrors = [];
+    let utfQueue = Promise.resolve();
+    const utfReader = createFrameReader(
+      (msg, mode) => {
+        utfQueue = utfQueue.then(async () => {
+          const out = await dispatch(msg);
+          if (out) responses.push(formatMcpResponse(out, mode));
+        });
+      },
+      (err) => frameErrors.push(err.message)
+    );
+    const auditReq = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "dsaf_audit", arguments: { target: scratch } },
+    });
+    const framed = Buffer.from(
+      `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(auditReq)}\r\n\r\n${auditReq}`,
+      "utf8"
+    );
+    utfReader(framed.subarray(0, 42));
+    utfReader(framed.subarray(42));
+    await utfQueue;
+    assert.equal(responses.length, 1);
+    const auditRes = JSON.parse(JSON.parse(responses[0].split("\r\n\r\n")[1]).result.content[0].text);
+    assert.equal(auditRes.schema, "dsaf-audit/1");
+    assert.equal(auditRes.engine_version, MCP_SERVER_VERSION);
+
+    utfReader("{broken-json}\n" + JSON.stringify({ jsonrpc: "2.0", id: 13, method: "ping" }) + "\n");
+    await utfQueue;
+    assert.equal(frameErrors.length, 1, "Malformed line must report error without breaking subsequent frame");
+    assert.equal(responses.length, 2);
+
+    // 3. Test installMcpConfig merge, default exact-version pin vs --track-latest & dry-run
+    const existingCfg = join(scratch, ".mcp.json");
+    writeFileSync(existingCfg, JSON.stringify({ mcpServers: { other: { command: "echo" } }, unrelated: true }, null, 2));
+    const dryMcp = installMcpConfig({ agent: "cursor", scope: "project", cwd: scratch, dryRun: true });
+    assert.equal(dryMcp[0].dryRun, true);
+    assert.equal(existsSync(join(scratch, ".cursor/mcp.json")), false);
+    const written = installMcpConfig({ agent: "all", scope: "project", cwd: scratch });
+    assert.equal(written.length, 4);
+    const parsedClaude = JSON.parse(readFileSync(existingCfg, "utf8"));
+    assert.equal(parsedClaude.unrelated, true);
+    assert.equal(parsedClaude.mcpServers.other.command, "echo");
+    assert.deepEqual(parsedClaude.mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
+    installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true });
+    assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
+    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true, pin: true, dryRun: true }), /Cannot combine --track-latest/);
+    const usStable = join(scratch, "us-inst/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    const usNpx = join(scratch, "_npx/abc123/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
+    for (const b of [usStable, usNpx]) {
+      mkdirSync(dirname(b), { recursive: true });
+      writeFileSync(b, "");
+    }
+    const usNoTmp = [join(scratch, "not-the-temp-dir")];
+    assert.equal(isStableInstallPath(usStable, usNoTmp), true);
+    assert.equal(isStableInstallPath(usNpx, usNoTmp), false, "a path under an _npx cache is not a stable install");
+    assert.equal(isStableInstallPath(usStable), false, "a path under the OS temp dir is not a stable install");
+    assert.equal(isStableInstallPath(join(scratch, "us-missing/bin/dsaf.mjs"), usNoTmp), false);
+    const usHome = join(scratch, "us-home");
+    mkdirSync(usHome, { recursive: true });
+    const usRead = () => JSON.parse(readFileSync(join(usHome, ".claude.json"), "utf8")).mcpServers.dsaf;
+    const usDry = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usNpx, tmpRoots: usNoTmp, dryRun: true });
+    assert.equal(usDry[0].launch, "npx-prefix");
+    assert.equal(existsSync(join(usHome, ".claude.json")) || existsSync(join(usHome, ".dsaf")), false);
+    const usPath = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usStable, tmpRoots: usNoTmp });
+    assert.deepEqual(usRead(), { command: "node", args: [usStable, "mcp"] });
+    assert.equal(usPath[0].launch, "path");
+    assert.equal(existsSync(join(usHome, ".dsaf")), false);
+    for (const [bin, roots] of [[usNpx, usNoTmp], [usStable, undefined]]) {
+      installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: bin, tmpRoots: roots });
+      assert.deepEqual(usRead(), { command: "npx", args: ["--prefix", join(usHome, ".dsaf", "npx"), "-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
+      assert.ok(statSync(join(usHome, ".dsaf/npx")).isDirectory());
+    }
+    installMcpConfig({ agent: "claude", scope: "user", home: usHome, trackLatest: true, dsafBin: usStable, tmpRoots: usNoTmp });
+    assert.deepEqual(usRead(), { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
+    assert.equal(installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, dsafBin: usStable, tmpRoots: usNoTmp })[0].launch, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
+    installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, pin: true });
+    assert.deepEqual(
+      JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf,
+      { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] }
+    );
+
+    // 4. Round 2 regressions
+    const r2Msgs = [];
+    const r2Errs = [];
+    const r2Reader = createFrameReader(
+      (msg, mode) => r2Msgs.push({ msg, mode }),
+      (err) => r2Errs.push(err.message)
+    );
+    const pingBody = JSON.stringify({ jsonrpc: "2.0", id: 21, method: "ping" });
+    r2Reader(`Content-Length: ${Buffer.byteLength(pingBody)}\r\n`);
+    r2Reader(`\r\n${pingBody}`);
+    r2Reader(JSON.stringify({ jsonrpc: "2.0", id: 22, method: "ping", note: "Content-Length: 99" }) + "\n\n");
+    assert.equal(r2Errs.length, 0);
+    assert.equal(r2Msgs.length, 2);
+    assert.equal(r2Msgs[0].mode, "content-length");
+    assert.equal(r2Msgs[1].mode, "ndjson");
+    assert.equal(resolveMcpTargets({ agent: "claude,ALL", cwd: scratch }).length, 4);
+    const dirTarget = join(scratch, "custom-mcp-dir");
+    mkdirSync(dirTarget, { recursive: true });
+    const dirWritten = installMcpConfig({ dir: dirTarget });
+    assert.equal(dirWritten[0].path, join(dirTarget, "mcp.json"));
+
+    // 5. Round 3 regressions
+    assert.equal(await dispatch({ jsonrpc: "2.0", method: "tools/list" }), null, "Notification without id must return null");
+    assert.equal(await dispatch({ jsonrpc: "2.0", method: "initialize" }), null);
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 99, method: 123 })).error.code, -32600, "Non-string method must return -32600");
+    assert.throws(() => resolveMcpTargets({ agent: "typo,all", scope: "project", cwd: scratch }), /Unknown --agent 'typo'/);
+
+    const r3Errs = [];
+    const r3Msgs = [];
+    const r3Reader = createFrameReader(
+      (msg, mode) => r3Msgs.push({ msg, mode }),
+      (err) => r3Errs.push(err.message)
+    );
+    r3Reader(`Content-Length: 40garbage\r\n\r\n${pingBody}`);
+    assert.equal(r3Errs.length, 1, "Malformed Content-Length suffix must trigger error");
+    assert.equal(r3Msgs.length, 0);
+    r3Reader("{" + "x".repeat(MAX_FRAME_BYTES + 16));
+    assert.equal(r3Errs.length, 2, "Oversized unterminated NDJSON buffer must trigger error");
+
+    // 6. Round 4 regressions
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 30, method: "tools/call", params: "bad" })).error.code, -32602);
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "unknown_tool", arguments: {} } })).error.code, -32602);
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "dsaf_recon", arguments: "invalid" } })).error.code, -32602);
+    const missTargetRes = await dispatch({ jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "dsaf_recon", arguments: {} } });
+    assert.equal(missTargetRes.result.isError, true, "Missing required target must fail rather than scan process.cwd()");
+    assert.match(missTargetRes.result.content[0].text, /Parameter 'target' is required/);
+    assert.throws(() => resolveMcpTargets({ agent: "constructor", scope: "project", cwd: scratch }), /Unknown --agent 'constructor'/);
+
+    const atomicDir = join(scratch, "atomic-mcp");
+    mkdirSync(join(atomicDir, ".cursor"), { recursive: true });
+    writeFileSync(join(atomicDir, ".mcp.json"), JSON.stringify({ keep: "before" }));
+    writeFileSync(join(atomicDir, ".cursor/mcp.json"), "{ invalid");
+    assert.throws(() => installMcpConfig({ agent: "all", scope: "project", cwd: atomicDir }), /Existing MCP config is not valid JSON/);
+    assert.deepEqual(JSON.parse(readFileSync(join(atomicDir, ".mcp.json"), "utf8")), { keep: "before" }, "Malformed target #2 must prevent partial overwrite of target #1");
+
+    // 7. Round 5 regression
+    const ndMsgs = [];
+    const ndErrs = [];
+    const ndReader = createFrameReader(
+      (msg, mode) => ndMsgs.push({ msg, mode }),
+      (err) => ndErrs.push(err.message)
+    );
+    ndReader('{"jsonrpc":"2.0","id":40,"method":"ping"}\nfoo: bar\n{"jsonrpc":"2.0","id":41,"method":"ping"}\n');
+    assert.equal(ndErrs.length, 1, "Malformed header-like line in NDJSON must emit error immediately");
+    assert.deepEqual(ndMsgs.map((m) => m.msg.id), [40, 41], "Subsequent NDJSON frames after malformed colon line must parse");
+
+    // 8. Round 6 regressions
+    const r6HdrMsgs = [];
+    const r6HdrErrs = [];
+    const r6HdrReader = createFrameReader(
+      (msg, mode) => r6HdrMsgs.push({ msg, mode }),
+      (err) => r6HdrErrs.push(err.message)
+    );
+    const p6 = JSON.stringify({ jsonrpc: "2.0", id: 50, method: "ping" });
+    r6HdrReader(`X-Trace-Id: abc\r\nContent-Length: ${Buffer.byteLength(p6)}\r\n`);
+    r6HdrReader(`\r\n${p6}`);
+    assert.equal(r6HdrErrs.length, 0);
+    assert.equal(r6HdrMsgs.length, 1);
+
+    const r6Hdr2Msgs = [];
+    const r6Hdr2Errs = [];
+    const r6Hdr2Reader = createFrameReader(
+      (msg, mode) => r6Hdr2Msgs.push({ msg, mode }),
+      (err) => r6Hdr2Errs.push(err.message)
+    );
+    r6Hdr2Reader("X-Trace-Id: abc\r\n");
+    r6Hdr2Reader(`Content-Length: ${Buffer.byteLength(p6)}\r\n\r\n${p6}`);
+    assert.equal(r6Hdr2Errs.length, 0);
+    assert.equal(r6Hdr2Msgs.length, 1);
+
+    const r7SplitMsgs = [];
+    const r7SplitErrs = [];
+    const r7SplitReader = createFrameReader(
+      (msg, mode) => r7SplitMsgs.push({ msg, mode }),
+      (err) => r7SplitErrs.push(err.message)
+    );
+    const r7Full = `X-Trace-Id: abc\r\nContent-Length: ${Buffer.byteLength(p6)}\r\n\r\n${p6}`;
+    r7SplitReader(r7Full.slice(0, 24));
+    r7SplitReader(r7Full.slice(24));
+    assert.equal(r7SplitErrs.length, 0);
+    assert.equal(r7SplitMsgs.length, 1);
+
+    const r7Bad1Errs = [];
+    const r7Bad1Msgs = [];
+    const r7Bad1Reader = createFrameReader(
+      (msg, mode) => r7Bad1Msgs.push({ msg, mode }),
+      (err) => r7Bad1Errs.push(err.message)
+    );
+    r7Bad1Reader('foo: bar\n{"jsonrpc":"2.0","id":41,"method":"ping"}\n');
+    assert.ok(r7Bad1Errs.length >= 1);
+
+    const r7Bad2Errs = [];
+    const r7Bad2Reader = createFrameReader(
+      () => {},
+      (err) => r7Bad2Errs.push(err.message)
+    );
+    r7Bad2Reader("X-Trace-Id: abc\r\n{bad");
+    assert.ok(r7Bad2Errs.length >= 1);
+
+    const handlerErrs = [];
+    const throwReader = createFrameReader(
+      () => {
+        throw new Error("handler boom");
+      },
+      (err) => handlerErrs.push(err.message)
+    );
+    assert.throws(() => throwReader(`${p6}\n`), /handler boom/);
+    assert.equal(handlerErrs.length, 0);
+
+    const r8Errs = [];
+    const r8Msgs = [];
+    const r8Reader = createFrameReader(
+      (msg, mode) => r8Msgs.push({ msg, mode }),
+      (err) => r8Errs.push(err.message)
+    );
+    const oversizedBad = Buffer.concat([Buffer.alloc(10 * 1024 * 1024 + 16, 0x78), Buffer.from(`\n${p6}\n`)]);
+    r8Reader(oversizedBad);
+    assert.equal(r8Errs.length, 1);
+    assert.match(r8Errs[0], /exceeded 10MB limit/);
+    assert.equal(r8Msgs.length, 1);
+
+    // Round 9 regressions
+    const r9MixMsgs = [];
+    const r9MixErrs = [];
+    const r9MixReader = createFrameReader(
+      (msg, mode) => r9MixMsgs.push({ msg, mode }),
+      (err) => r9MixErrs.push(err.message)
+    );
+    const pPing2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
+    r9MixReader(`bad-garbage\n{"jsonrpc":"2.0","id":1,"method":"ping"}\nContent-Length: ${Buffer.byteLength(pPing2)}\r\n\r\n${pPing2}`);
+    assert.equal(r9MixErrs.length, 1);
+    assert.deepEqual(r9MixMsgs.map((x) => [x.msg.id, x.mode]), [[1, "ndjson"], [2, "content-length"]]);
+
+    const r9StallMsgs = [];
+    const r9StallErrs = [];
+    const r9StallReader = createFrameReader(
+      (msg, mode) => r9StallMsgs.push({ msg, mode }),
+      (err) => r9StallErrs.push(err.message)
+    );
+    r9StallReader('Content-Type: application/json\r\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    assert.equal(r9StallErrs.length, 1);
+    assert.equal(r9StallMsgs.length, 1);
+    assert.equal(r9StallMsgs[0].msg.id, 1);
+
+    const r9DupErrs = [];
+    const r9DupMsgs = [];
+    const r9DupReader = createFrameReader(
+      (msg, mode) => r9DupMsgs.push({ msg, mode }),
+      (err) => r9DupErrs.push(err.message)
+    );
+    r9DupReader(`Content-Length: ${Buffer.byteLength(pPing2)}\r\nContent-Length: 999\r\n\r\n${pPing2}`);
+    assert.equal(r9DupErrs.length, 1);
+    assert.match(r9DupErrs[0], /Duplicate Content-Length header/);
+    assert.equal(r9DupMsgs.length, 0);
+
+    const r9BigHdrErrs = [];
+    const r9BigHdrReader = createFrameReader(() => {}, (err) => r9BigHdrErrs.push(err.message));
+    r9BigHdrReader(`X-Huge: ${"a".repeat(17_000)}\r\nContent-Length: 2\r\n\r\n{}`);
+    assert.equal(r9BigHdrErrs.length, 1);
+    assert.match(r9BigHdrErrs[0], /exceeded 16KB/);
+
+    // R11-SEC-M1
+    for (const prefixBuf of [Buffer.from("\x0b"), Buffer.from("\x0c"), Buffer.from([0xa0])]) {
+      const m1Errs = [];
+      const m1Reader = createFrameReader(() => {}, (err) => m1Errs.push(err.message));
+      m1Reader(Buffer.concat([prefixBuf, Buffer.from("{" + "a".repeat(16500) + "\nContent-Length: 5\n\n")]));
+      assert.equal(m1Errs.length, 1);
+    }
+
+    // R11-A1-04
+    const r11FoldCases = [
+      { raw: `Content-Length:\r\nContent-Length: ${Buffer.byteLength(pPing2)}\r\n\r\n${pPing2}`, errRe: /Duplicate Content-Length header/, forbidRe: null },
+      { raw: "Content-Length:\r\nX-Trace-Id: secret\r\n\r\n{}", errRe: /Invalid Content-Length:/, forbidRe: /X-Trace-Id|secret/ },
+      { raw: "Content-Length:\r\nFoo: 2\r\n\r\n{}", errRe: /Invalid Content-Length:/, forbidRe: /Foo/ },
+    ];
+    for (const tc of r11FoldCases) {
+      const r11FoldErrs = [], r11FoldMsgs = [];
+      const r11FoldReader = createFrameReader((msg, mode) => r11FoldMsgs.push({ msg, mode }), (err) => r11FoldErrs.push(err.message));
+      r11FoldReader(tc.raw);
+      assert.equal(r11FoldErrs.length, 1);
+      assert.match(r11FoldErrs[0], tc.errRe);
+      if (tc.forbidRe) assert.doesNotMatch(r11FoldErrs[0], tc.forbidRe);
+      assert.equal(r11FoldMsgs.length, 0);
+    }
+
+    // R13-A1-01
+    const r13Outside = mkdtempSync(join(tmpdir(), "dsaf-mcp-outside-"));
+    try {
+      writeFileSync(join(r13Outside, "leak.css"), ".x { color: #ff00aa; }\n");
+      symlinkSync(r13Outside, join(scratch, "esc-link"));
+      for (const [label, args] of [
+        ["parent traversal", { target: join(scratch, "src"), scope: ".." }],
+        ["file target with scope", { target: join(scratch, "src/tokens.css"), scope: ".." }],
+        ["escaping symlink scope", { target: scratch, scope: "esc-link" }],
+        ["non-string scope", { target: scratch, scope: 123 }],
+        ["root escape scope", { target: scratch, scope: "/" }],
+      ]) {
+        const badRes = await dispatch({ jsonrpc: "2.0", id: 910, method: "tools/call", params: { name: "dsaf_tokens", arguments: args } });
+        assert.equal(badRes.result.isError, true, `dsaf_tokens must reject ${label}`);
+      }
+      const r13AbsOk = await dispatch({ jsonrpc: "2.0", id: 911, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: scratch, scope: join(scratch, "src") } } });
+      assert.notEqual(r13AbsOk.result.isError, true);
+      assert.equal(JSON.parse(r13AbsOk.result.content[0].text).filesScanned.uiAndStyle, 2);
+    } finally {
+      rmSync(r13Outside, { recursive: true, force: true });
+    }
+
+    // R14-A1-02/03
+    for (const badScope of [false, 0, ["bin"]]) {
+      const badAudit = await dispatch({ jsonrpc: "2.0", id: 920, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: scratch, scope: badScope } } });
+      assert.equal(badAudit.result.isError, true);
+      assert.match(badAudit.result.content[0].text, /Parameter 'scope' must be a string\./);
+    }
+
+    const r14CliCwd = join(scratch, "r14-cli");
+    mkdirSync(r14CliCwd, { recursive: true });
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "./examples", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    assert.equal(existsSync(join(r14CliCwd, ".mcp.json")), false);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "--dry-run", "--pin"], { cwd: r14CliCwd, input: "", encoding: "utf8" }).status, 2);
+
+    // R15-A1-02/03
+    assert.throws(() => resolveMcpTargets({ dir: "" }), /--dir.*non-empty/);
+    assert.throws(() => resolveMcpTargets({ dir: "   " }), /--dir.*non-empty/);
+    assert.throws(() => resolveMcpTargets({ scope: "project", cwd: "" }), /--cwd.*non-empty/);
+    assert.throws(() => resolveMcpTargets({ scope: "project", cwd: "   " }), /--cwd.*non-empty/);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--dir", "", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--cwd", " ", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--tag", " ", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    for (const [toolName, badArgs] of [
+      ["dsaf_doctor", { target: scratch, dsCss: "bad" }],
+      ["dsaf_hook_check", { target: scratch, tier: "bad" }],
+      ["dsaf_hook_check", { target: scratch, dsCss: [123] }],
+      ["dsaf_fix_preview", { target: scratch, rule: "bad" }],
+      ["dsaf_fix_preview", { target: scratch, maxFiles: "2" }],
+      ["dsaf_fix_preview", { target: scratch, maxFiles: 0 }],
+      ["dsaf_personas", { target: scratch, max: -1 }],
+      ["dsaf_personas", { target: scratch, depth: "invalid" }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: 123 }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: {} }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: join(scratch, "src/tokens.css"), codeConnect: [] }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: join(scratch, "src/tokens.css"), prefix: 42 }],
+      ["dsaf_tokens", { target: scratch, includeDemos: "yes" }],
+    ]) {
+      const badCall = await dispatch({ jsonrpc: "2.0", id: 925, method: "tools/call", params: { name: toolName, arguments: badArgs } });
+      assert.equal(badCall.result.isError, true, `${toolName} must reject invalid args`);
+    }
+
+    // R16-A1-01/02
+    const r16Body = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n';
+    for (const smugglePayload of [
+      `Content-Length: ${Buffer.byteLength(r16Body)}\r\nContent-Length: 999\r\n\r\n${r16Body}`,
+      `Content-Length:\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`,
+      `Content-Type: application/json\r\n\r\n${r16Body}`,
+      `Content-Length: 40garbage\r\n\r\n${r16Body}`,
+      `X-Huge: ${"a".repeat(17_000)}\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`,
+    ]) {
+      const sMsgs = [], sErrs = [];
+      createFrameReader((m, mode) => sMsgs.push({ m, mode }), (e) => sErrs.push(e.message))(smugglePayload);
+      assert.equal(sErrs.length, 1);
+      assert.equal(sMsgs.length, 0);
+    }
+
+    const r16SplitMsgs = [], r16SplitErrs = [];
+    const r16SplitReader = createFrameReader((m, mode) => r16SplitMsgs.push({ m, mode }), (e) => r16SplitErrs.push(e.message));
+    const r16ValidNext = JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" });
+    r16SplitReader(`Content-Length: ${Buffer.byteLength(r16Body)}\r\nContent-Length: 999\r\n\r\n`);
+    r16SplitReader(r16Body);
+    r16SplitReader(`Content-Length: ${Buffer.byteLength(r16ValidNext)}\r\n\r\n${r16ValidNext}`);
+    assert.equal(r16SplitErrs.length, 1);
+    assert.deepEqual(r16SplitMsgs, [{ m: { jsonrpc: "2.0", id: 99, method: "ping" }, mode: "content-length" }]);
+
+    const r16BigSplitMsgs = [], r16BigSplitErrs = [];
+    const r16BigSplitReader = createFrameReader((m, mode) => r16BigSplitMsgs.push({ m, mode }), (e) => r16BigSplitErrs.push(e.message));
+    r16BigSplitReader(`X-Huge: ${"a".repeat(17_000)}`);
+    r16BigSplitReader(`tail\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`);
+    assert.equal(r16BigSplitErrs.length, 1);
+    assert.equal(r16BigSplitMsgs.length, 0);
+
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 926, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: scratch, outDir: "   " } } })).result.isError, true);
+
+    // R17-R18
+    for (const badHdrPayload of [
+      `Content-Length: 999\r\nX_Bad: 1\r\n\r\n${r16Body}`,
+      `X-Ok: 1\r\nX_Bad: 2\r\nContent-Length: 999\r\n\r\n${r16Body}`,
+    ]) {
+      const mMsgs = [], mErrs = [];
+      createFrameReader((m, mode) => mMsgs.push({ m, mode }), (e) => mErrs.push(e.message))(badHdrPayload);
+      assert.equal(mErrs.length, 1);
+      assert.equal(mMsgs.length, 0);
+    }
+
+    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, pin: true, packageTag: "next" }), /Cannot combine --pin and --tag/);
+    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, packageTag: "foo bar" }), /Invalid --tag/);
+    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, packageTag: "@bad" }), /Invalid --tag/);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--tag", "foo bar", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--pin", "--tag", "next", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--tag", "", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
+
+    for (const wsScope of ["", "   "]) {
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 930, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: scratch, scope: wsScope } } })).result.isError, true);
+    }
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 931, method: "tools/call", params: { name: "dsaf_evolve_status", arguments: { target: scratch } } })).error.code, -32602);
+    assert.equal((await dispatch({ jsonrpc: "2.0", id: 932, method: "tools/call", params: { name: "dsaf_personas", arguments: { target: join(scratch, "nonexistent-dir") } } })).result.isError, true);
+
+    const r18Msgs = [], r18Errs = [];
+    createFrameReader((m, mode) => r18Msgs.push({ m, mode }), (e) => r18Errs.push(e.message))(`X_Bad: 1\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`);
+    assert.equal(r18Errs.length, 1);
+    assert.equal(r18Msgs.length, 0);
+
+    for (const [toolName, badArgs] of [
+      ["dsaf_audit", { target: scratch, scope: "" }],
+      ["dsaf_audit", { target: scratch, figmaPath: "" }],
+      ["dsaf_audit", { target: scratch, outDir: "" }],
+      ["dsaf_hook_check", { target: scratch, tier: "" }],
+      ["dsaf_personas", { target: scratch, depth: "" }],
+      ["dsaf_personas", { target: scratch, customPath: "" }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: "" }],
+      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: "" }],
+    ]) {
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 935, method: "tools/call", params: { name: toolName, arguments: badArgs } })).result.isError, true);
+    }
+
+    const r18Home = join(scratch, "r18-home-mcp");
+    const r18RegularFile = join(scratch, "r18-not-a-dir.txt");
+    mkdirSync(r18Home, { recursive: true });
+    writeFileSync(join(r18Home, ".gemini"), "not-a-dir\n");
+    writeFileSync(r18RegularFile, "not a dir\n");
+    assert.throws(() => installMcpConfig({ agent: "claude,antigravity", scope: "user", home: r18Home }), /not a (?:valid )?directory/);
+    assert.equal(existsSync(join(r18Home, ".claude.json")), false);
+    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r18RegularFile, dryRun: true }), /not a (?:valid )?directory/);
+    assert.throws(() => installMcpConfig({ agent: "claude", dir: r18RegularFile, dryRun: true }), /not a (?:valid )?directory/);
+
+    // R19-R20
+    {
+      const r19Msgs = [], r19Errs = [];
+      const r19Reader = createFrameReader((m, mode) => r19Msgs.push({ id: m.id, mode }), (e) => r19Errs.push(e.message));
+      const b1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+      r19Reader(`Content-Length: ${Buffer.byteLength(b1)}\r\nContent-Length: 999\r\n\r\n`);
+      r19Reader(b1);
+      r19Reader(formatMcpResponse({ jsonrpc: "2.0", id: 2, method: "ping" }, "content-length"));
+      r19Reader(formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length"));
+      assert.deepEqual(r19Errs, ["Duplicate Content-Length header"]);
+      assert.deepEqual(r19Msgs, [{ id: 2, mode: "content-length" }, { id: 3, mode: "content-length" }]);
+    }
+    const hookTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_hook_check");
+    assert.deepEqual(hookTool.inputSchema.properties.tier.enum, ["floor", "reflex", "all"]);
+    assert.equal(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_fix_preview").inputSchema.properties.maxFiles.type, "integer");
+    assert.equal(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_personas").inputSchema.properties.max.type, "integer");
+
+    {
+      const r20CoalMsgs = [], r20CoalErrs = [];
+      const r20CoalReader = createFrameReader((m, mode) => r20CoalMsgs.push({ id: m.id, mode }), (e) => r20CoalErrs.push(e.message));
+      const b1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+      r20CoalReader(
+        `Content-Length: ${Buffer.byteLength(b1)}\r\nContent-Length: 999\r\n\r\n${b1}` +
+          formatMcpResponse({ jsonrpc: "2.0", id: 2, method: "ping" }, "content-length") +
+          formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length")
+      );
+      assert.deepEqual(r20CoalErrs, ["Duplicate Content-Length header"]);
+      assert.deepEqual(r20CoalMsgs, [{ id: 2, mode: "content-length" }, { id: 3, mode: "content-length" }]);
+
+      const r20CtMsgs = [], r20CtErrs = [];
+      const r20CtReader = createFrameReader((m, mode) => r20CtMsgs.push({ id: m.id, mode }), (e) => r20CtErrs.push(e.message));
+      r20CtReader(`Content-Type: application/json\r\n\r\n${b1}` + formatMcpResponse({ jsonrpc: "2.0", id: 4, method: "ping" }, "content-length"));
+      assert.deepEqual(r20CtErrs, ["Missing Content-Length header"]);
+      assert.deepEqual(r20CtMsgs, [{ id: 4, mode: "content-length" }]);
+
+      for (const [pfx, rest] of [["Content-Len", "gth: "], ["Con", "tent-Length: "]]) {
+        const pMsgs = [], pErrs = [];
+        const pReader = createFrameReader((m, mode) => pMsgs.push({ id: m.id, mode }), (e) => pErrs.push(e.message));
+        const okPayload = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" });
+        pReader("Content-Type: application/json\r\n\r\n");
+        pReader(Buffer.concat([Buffer.from("{"), Buffer.alloc(10 * 1024 * 1024 + 32, 0x78), Buffer.from(`\n${pfx}`)]));
+        pReader(`${rest}${Buffer.byteLength(okPayload)}\r\n\r\n${okPayload}`);
+        assert.deepEqual(pErrs, ["Missing Content-Length header"]);
+        assert.deepEqual(pMsgs, [{ id: 5, mode: "content-length" }]);
+      }
+    }
+
+    const r20MixedDir = join(scratch, "r20-mixed");
+    mkdirSync(r20MixedDir, { recursive: true });
+    writeFileSync(join(r20MixedDir, "floorOnly.css"), ".a:focus { outline: none; }\n");
+    const r20FloorOnlyReflex = JSON.parse(
+      (await dispatch({ jsonrpc: "2.0", id: 940, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: join(r20MixedDir, "floorOnly.css"), tier: "reflex" } } })).result.content[0].text
+    );
+    assert.equal(r20FloorOnlyReflex.passed, true);
+    assert.equal(r20FloorOnlyReflex.counts.floor, 0);
+    assert.equal(r20FloorOnlyReflex.counts.reflex, 0);
+    writeFileSync(join(r20MixedDir, "both.css"), ".a:focus { outline: none; }\n.b { color: #ff00aa; }\n");
+    const r20BothReflex = JSON.parse(
+      (await dispatch({ jsonrpc: "2.0", id: 941, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: join(r20MixedDir, "both.css"), tier: "reflex" } } })).result.content[0].text
+    );
+    assert.equal(r20BothReflex.passed, false);
+    assert.equal(r20BothReflex.counts.floor, 0);
+    assert.equal(r20BothReflex.counts.reflex, 1);
+
+    const figmaDiffTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_figma_diff");
+    assert.deepEqual(figmaDiffTool.inputSchema.anyOf, [{ required: ["figma"] }, { required: ["runtime"] }]);
+    const docTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_doctor");
+    assert.equal(docTool.inputSchema.properties.scope.type, "string");
+    assert.equal(docTool.inputSchema.properties.offline.type, "boolean");
+    const docSubDir = join(scratch, "r20-doc-sub");
+    mkdirSync(join(docSubDir, "apps/web"), { recursive: true });
+    writeFileSync(join(docSubDir, "bad.css"), ".bad:focus { outline: none; }\n");
+    writeFileSync(join(docSubDir, "apps/web/btn.css"), ".b { color: var(--fg); }\n");
+    const docOptCall = JSON.parse(
+      (await dispatch({ jsonrpc: "2.0", id: 942, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: docSubDir, scope: "apps/web", offline: true } } })).result.content[0].text
+    );
+    assert.equal(docOptCall.schema, "dsaf-doctor/1");
+    assert.match(docOptCall.checks.find((c) => c.id === "waiver_and_floor_hygiene").detail, /Scanned 1 UI file\(s\): 0 Floor findings/);
+    assert.match(docOptCall.checks.find((c) => c.id === "cli_update_freshness").detail, /(?:offline mode|cached|latest)/i);
+
+    // R21
+    const r21BigMsgs = [], r21BigErrs = [];
+    const r21PingBody = JSON.stringify({ jsonrpc: "2.0", id: 943, method: "ping" });
+    createFrameReader((msg, mode) => r21BigMsgs.push({ msg, mode }), (err) => r21BigErrs.push(err.message))(
+      `X_Bad: ${"a".repeat(17_000)}\r\nContent-Length: 2\r\n\r\n{}Content-Length: ${Buffer.byteLength(r21PingBody)}\r\n\r\n${r21PingBody}`
+    );
+    assert.equal(r21BigErrs.length, 1);
+    assert.equal(r21BigMsgs.length, 1);
+    assert.equal(r21BigMsgs[0].msg.id, 943);
+
+    const prevUpCache = process.env.DSAF_UPDATE_CACHE;
+    const prevNoUp = process.env.DSAF_NO_UPDATE_CHECK;
+    const prevCi = process.env.CI;
+    const r21CacheFile = join(scratch, "r21-update-cache.json");
+    writeFileSync(r21CacheFile, JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion: "9999.9.9", checkedAt: new Date().toISOString() }));
+    try {
+      process.env.DSAF_UPDATE_CACHE = r21CacheFile;
+      delete process.env.DSAF_NO_UPDATE_CHECK;
+      delete process.env.CI;
+      const docOnlineCall = JSON.parse(
+        (await dispatch({ jsonrpc: "2.0", id: 944, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: docSubDir, scope: "apps/web", offline: false } } })).result.content[0].text
+      );
+      assert.equal(docOnlineCall.checks.find((c) => c.id === "cli_update_freshness").status, "WARN");
+    } finally {
+      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
+      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
+      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
+      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
+      if (prevCi === undefined) delete process.env.CI;
+      else process.env.CI = prevCi;
+    }
+
+    // R22-R59 framing, symlinks, doctor scope
+    const r22Ping2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
+    const r22PingFrame3 = formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length");
+    {
+      const mMsgs = [], mErrs = [];
+      createFrameReader((m, mode) => mMsgs.push({ id: m.id, mode }), (e) => mErrs.push(e.message))(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n` +
+          `X_Bad: ${"a".repeat(17_000)}\r\nContent-Length: ${Buffer.byteLength(r22Ping2)}\r\n\r\n${r22Ping2}` +
+          r22PingFrame3
+      );
+      assert.equal(mErrs.length, 1);
+      assert.deepEqual(mMsgs, [{ id: 1, mode: "ndjson" }, { id: 3, mode: "content-length" }]);
+    }
+    for (const [tailFirst, secondHead] of [[`X_Bad: ${"a".repeat(17_000)}`, "\r\n"], [`X_Bad: ${"a".repeat(17_000)}\r\n`, ""]]) {
+      for (const priorNdjson of [false, true]) {
+        const sMsgs = [], sErrs = [];
+        const sReader = createFrameReader((m, mode) => sMsgs.push({ id: m.id, mode }), (e) => sErrs.push(e.message));
+        if (priorNdjson) sReader(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+        sReader(tailFirst);
+        sReader(`${secondHead}Content-Length: ${Buffer.byteLength(r22Ping2)}\r\n\r\n${r22Ping2}${r22PingFrame3}`);
+        assert.equal(sErrs.length, 1);
+        assert.deepEqual(sMsgs, priorNdjson ? [{ id: 1, mode: "ndjson" }, { id: 3, mode: "content-length" }] : [{ id: 3, mode: "content-length" }]);
+      }
+    }
+
+    const r22MissingCache = join(scratch, "r22-never-created-cache.json");
+    try {
+      process.env.DSAF_UPDATE_CACHE = r22MissingCache;
+      delete process.env.DSAF_NO_UPDATE_CHECK;
+      const badDocTarget = await dispatch({ jsonrpc: "2.0", id: 945, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: join(scratch, "no-such-dir"), offline: false } } });
+      assert.equal(badDocTarget.result.isError, true);
+      assert.equal(existsSync(r22MissingCache), false);
+    } finally {
+      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
+      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
+      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
+      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
+    }
+
+    // R23
+    const r23Ping = JSON.stringify({ jsonrpc: "2.0", id: 23, method: "ping" });
+    const r23Frame = formatMcpResponse({ jsonrpc: "2.0", id: 23, method: "ping" }, "content-length");
+    for (const ws of ["\r", "\v"]) {
+      const m = [], e = [];
+      createFrameReader((msg) => m.push(msg), (err) => e.push(err.message))(`Content-Length: ${Buffer.byteLength(r23Ping)}\r\nContent-Length${ws}: 999\r\n\r\n${r23Ping}`);
+      assert.equal(m.length, 0);
+      assert.equal(e.length > 0, true);
+    }
+    for (const badChunks of [[`Bad Header: ${"a".repeat(17000)}`, `\r\n${r23Frame}`], [`X_Bad: 1\r\n`, r23Frame]]) {
+      const m = [], e = [];
+      const rdr = createFrameReader((msg) => m.push(msg), (err) => e.push(err.message));
+      badChunks.forEach((c) => rdr(c));
+      assert.equal(m.length, 0);
+      assert.equal(e.length > 0, true);
+    }
+    for (const recChunks of [
+      [`Content-Length: 7\r\nContent-Length: 999\r\n\r\n{"a":1}${r23Frame}`],
+      [`Content-Length: 5\r\nContent-Length: 999\r\n\r\nhello\r\n${r23Frame}`],
+      [`Content-Length: 7\r\nX-Huge: ${"a".repeat(17000)}\r\n\r\n{"a":1}`, r23Frame],
+      [`Content-Length: 5\r\nX-Huge: ${"a".repeat(17000)}\r\nhello\r\n`, r23Frame],
+    ]) {
+      const m = [];
+      const rdr = createFrameReader((msg) => m.push(msg.id), () => {});
+      recChunks.forEach((c) => rdr(c));
+      assert.deepEqual(m, [23]);
+    }
+
+    const r23FdDir = join(scratch, "r23-figmadiff");
+    mkdirSync(join(r23FdDir, "dir"), { recursive: true });
+    writeFileSync(join(r23FdDir, "tok.css"), ":root { --a: #111; }\n");
+    writeFileSync(join(r23FdDir, "null.json"), "null");
+    writeFileSync(join(r23FdDir, "arr.json"), "[]");
+    for (const badFdArgs of [
+      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "null.json") },
+      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "arr.json") },
+      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "dir") },
+      { tokens: join(r23FdDir, "tok.css"), runtime: join(r23FdDir, "null.json") },
+    ]) {
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 2304, method: "tools/call", params: { name: "dsaf_figma_diff", arguments: badFdArgs } })).result.isError, true);
+    }
+
+    const r23CiCache = join(scratch, "r23-ci-cache.json");
+    try {
+      process.env.CI = "true";
+      delete process.env.DSAF_NO_UPDATE_CHECK;
+      process.env.DSAF_UPDATE_CACHE = r23CiCache;
+      const docCi = JSON.parse(
+        (await dispatch({ jsonrpc: "2.0", id: 2305, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: docSubDir, offline: false } } })).result.content[0].text
+      );
+      assert.doesNotMatch(docCi.checks.find((c) => c.id === "cli_update_freshness").detail, /\(online\)/);
+      assert.equal(existsSync(r23CiCache), false);
+    } finally {
+      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
+      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
+      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
+      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
+      if (prevCi === undefined) delete process.env.CI;
+      else process.env.CI = prevCi;
+    }
+
+    const r23EscRepo = join(scratch, "r23-esc-mcp");
+    mkdirSync(r23EscRepo, { recursive: true });
+    const r23OutMcp = join(scratch, "r23-out-mcp.json");
+    writeFileSync(r23OutMcp, '{"keep":1}');
+    symlinkSync(r23OutMcp, join(r23EscRepo, ".mcp.json"));
+    assert.throws(() => installMcpConfig({ cwd: r23EscRepo, scope: "project", agent: "claude", dryRun: false }), /escapes/i);
+    rmSync(join(r23EscRepo, ".mcp.json"));
+    writeFileSync(join(r23EscRepo, ".mcp.json"), '{"mcpServers":[]}');
+    assert.throws(() => installMcpConfig({ cwd: r23EscRepo, scope: "project", agent: "claude", dryRun: false }), /mcpServers/i);
+    assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "--dir", scratch, "--scope", "bogus", "--agent", "bogus", "--dry-run"], { encoding: "utf8" }).status, 2);
+
+    // R24-R59 & R146-R155 framing & symlink install regressions
+    for (const [hdrPad, splitSecond] of [
+      [`X-Pad: ${"a".repeat(17000)}\r\nContent-Len`, `gth: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
+      [`X-Pad: ${"a".repeat(17000)}\r\nContent-Ty`, `pe: application/vscode-jsonrpc\r\nContent-Length: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
+      [`X-Pad: ${"a".repeat(17000)}\r\n   `, `Content-Length: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
+    ]) {
+      const m = [], e = [];
+      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
+      rdr(hdrPad);
+      rdr(splitSecond);
+      assert.equal(m.length, 0);
+      assert.equal(e.length, 1);
+    }
+    {
+      const m = [], e = [];
+      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
+      rdr(`{"jsonrpc":"2.0","id":1,"params":"${"a".repeat(10 * 1024 * 1024 + 64)}`);
+      rdr("a".repeat(1024));
+      rdr('"}\n');
+      assert.equal(m.length, 0);
+      assert.equal(e.length, 1);
+    }
+    {
+      const m = [], e = [];
+      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
+      rdr(`[${" ".repeat(10 * 1024 * 1024 + 64)}`);
+      rdr(`,\n{"jsonrpc":"2.0","id":77,"method":"tools/list"}\n]\n`);
+      rdr(`{"jsonrpc":"2.0","id":78,"method":"ping"}\n`);
+      assert.deepEqual(m, [78]);
+      assert.equal(e.length, 1);
+    }
+    assert.equal(resolveMcpTargets({ agent: "claude", scope: "PROJECT", cwd: scratch })[0].scope, "project");
+
+    {
+      const r30Proj = join(scratch, "r30-mcp-proj"), r30Home = join(scratch, "r30-mcp-home"), r30Dir = join(scratch, "r30-mcp-dir");
+      mkdirSync(r30Proj, { recursive: true });
+      mkdirSync(r30Home, { recursive: true });
+      mkdirSync(r30Dir, { recursive: true });
+      const r30Shared = join(r30Proj, "shared.json"), r30Outside = join(scratch, "r30-outside-secret.json"), r30DirVictim = join(scratch, "r30-dir-victim.json");
+      writeFileSync(r30Shared, '{"keep":"shared"}\n');
+      writeFileSync(r30Outside, '{"keep":"outside"}\n');
+      writeFileSync(r30DirVictim, '{"keep":"dir"}\n');
+      symlinkSync(r30Shared, join(r30Proj, ".mcp.json"));
+      symlinkSync(r30Outside, join(r30Home, ".claude.json"));
+      symlinkSync(r30DirVictim, join(r30Dir, "custom-mcp.json"));
+      for (const dr of [true, false]) {
+        assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r30Proj, dryRun: dr }), /symlinked MCP config target/i);
+        assert.throws(() => installMcpConfig({ agent: "claude", scope: "user", home: r30Home, dryRun: dr }), /symlinked MCP config target/i);
+        assert.throws(() => installMcpConfig({ dir: join(r30Dir, "custom-mcp.json"), dryRun: dr }), /symlinked MCP config target/i);
+      }
+    }
+
+    // Batch arrays + framing resync + escaping symlinks in dsaf_hook_check/dsaf_tokens
+    const emptyBatch = await dispatch([]);
+    assert.equal(emptyBatch.error.code, -32600);
+    assert.equal(await dispatch([{ jsonrpc: "2.0", method: "notifications/initialized" }, { jsonrpc: "2.0", method: "ping" }]), null);
+    const mixedBatch = await dispatch([{ jsonrpc: "2.0", id: 1, method: "ping" }, { jsonrpc: "2.0", method: "notifications/initialized" }, { jsonrpc: "2.0", id: 2, method: "tools/list" }, 42, [{ jsonrpc: "2.0", id: 3, method: "ping" }]]);
+    assert.equal(mixedBatch.length, 4);
+
+    const r48Out = join(scratch, "r48-outside"), r48Repo = join(scratch, "r48-repo");
+    mkdirSync(join(r48Out, "sub"), { recursive: true });
+    mkdirSync(join(r48Repo, "src"), { recursive: true });
+    writeFileSync(join(r48Out, "leak.css"), ".bad:focus { outline: none; color: #ff00aa; }\n");
+    writeFileSync(join(r48Out, "sub/dir-leak.css"), ".dir-bad:focus { outline: none; }\n");
+    writeFileSync(join(r48Out, "leak.tokens.json"), JSON.stringify({ $type: "color", brand: { bad: { $value: "#ff00aa" } } }));
+    writeFileSync(join(r48Repo, "src/ok.css"), ".ok:focus-visible { outline: 2px solid var(--focus); }\n");
+    symlinkSync(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"));
+    symlinkSync(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"));
+    symlinkSync(join(r48Out, "leak.tokens.json"), join(r48Repo, "leak.tokens.json"));
+
+    const r48HookData = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 4801, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: r48Repo, tier: "all" } } })).result.content[0].text);
+    assert.equal(r48HookData.filesScanned, 1);
+    assert.equal(r48HookData.passed, true);
+    const r48TokData = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 4802, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: r48Repo } } })).result.content[0].text);
+    assert.equal(r48TokData.filesScanned.tokenJson, 0);
+    assert.equal(r48TokData.filesScanned.uiAndStyle, 1);
+
+    const r59Repo = join(scratch, "r59-scope-repo"), r59Other = join(scratch, "r59-other-cwd");
+    mkdirSync(join(r59Repo, "styles"), { recursive: true });
+    mkdirSync(join(r59Repo, "apps/web/src"), { recursive: true });
+    mkdirSync(r59Other, { recursive: true });
+    writeFileSync(join(r59Repo, "styles/ds.css"), ".btn:focus-visible { outline: 2px solid #1d4ed8; }\n");
+    writeFileSync(join(r59Repo, "apps/web/src/app.css"), ".btn { outline: none; }\n");
+    const prevCwd59 = process.cwd();
+    process.chdir(r59Other);
+    try {
+      const r59DocRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 5901,
+        method: "tools/call",
+        params: { name: "dsaf_doctor", arguments: { target: r59Repo, scope: "apps/web", dsCss: ["styles/ds.css"], offline: true } },
+      });
+      assert.equal(Boolean(r59DocRes.result?.isError), false);
+      assert.equal(JSON.parse(r59DocRes.result.content[0].text).checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
+    } finally {
+      process.chdir(prevCwd59);
+    }
+
+    // R146
+    const r146Cwd = join(scratch, "r146-flag-mcp");
+    mkdirSync(r146Cwd, { recursive: true });
+    for (const flagArg of ["--dir=-h", "--dir=--json", "--cwd=-h"]) {
+      const res = spawnSync(process.execPath, [mcpServerFile, "install", flagArg], { cwd: r146Cwd, encoding: "utf8" });
+      assert.equal(res.status, 2);
+      assert.match(res.stderr, /CLI flag/i);
+    }
+
+    // Wave 4 + lazy-load proof + stdio E2E
+    {
+      const w4Dir = join(scratch, "w4-tools");
+      mkdirSync(join(w4Dir, "src/components/ui"), { recursive: true });
+      writeFileSync(join(w4Dir, "package.json"), JSON.stringify({ name: "w4-app", dependencies: { react: "^19.0.0" } }));
+      writeFileSync(join(w4Dir, "src/components/ui/Button.tsx"), "export function Button({ children }: any) { return <button>{children}</button>; }\n");
+      writeFileSync(join(w4Dir, "src/Page.tsx"), "import { Button } from '@/components/ui/Button';\nexport const Page = () => <div><Button>Go</Button><input aria-label=\"Input\" /></div>;\n");
+      writeFileSync(join(w4Dir, "src/app.css"), ".bad { width: 100vw; color: #ff00aa; }\n");
+      writeFileSync(join(w4Dir, "DESIGN.md"), `---\nversion: "${MCP_SERVER_VERSION}"\nname: "W4 DS"\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n  on-primary: "#ffffff"\n---\n# W4 DS\n`);
+
+      assert.equal(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6001, method: "tools/call", params: { name: "dsaf_design_md", arguments: { target: w4Dir } } })).result.content[0].text).schema, "dsaf-design-md/1");
+      assert.equal(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6002, method: "tools/call", params: { name: "dsaf_adoption", arguments: { target: w4Dir } } })).result.content[0].text).dsInstances, 1);
+      assert.equal(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6003, method: "tools/call", params: { name: "dsaf_ds_manifest", arguments: { target: w4Dir } } })).result.content[0].text).schema, "dsaf-ds-manifest/1");
+      assert.deepEqual(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6004, method: "tools/call", params: { name: "dsaf_rules_for", arguments: { target: w4Dir, paths: ["src/app.css", "src/Page.tsx"] } } })).result.content[0].text).domains, ["css", "jsx"]);
+
+      const sampleDiff = "diff --git a/src/app.css b/src/app.css\n--- a/src/app.css\n+++ b/src/app.css\n@@ -1 +1 @@\n+.btn { pointer-events: none; color: #ff00aa; }";
+      assert.equal(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6005, method: "tools/call", params: { name: "dsaf_classify_diff", arguments: { diffText: sampleDiff } } })).result.content[0].text).bucket, "interaction-affecting");
+
+      const auditJsonCall = await dispatch({ jsonrpc: "2.0", id: 6007, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: w4Dir } } });
+      const auditDenseCall = await dispatch({ jsonrpc: "2.0", id: 6008, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: w4Dir, format: "dense" } } });
+      assert.ok(auditDenseCall.result.content[0].text.length <= auditJsonCall.result.content[0].text.length * 0.5);
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 6009, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: w4Dir, format: "xml" } } })).result.isError, true);
+
+      const mcpSrc = readFileSync(mcpServerFile, "utf8");
+      const staticSpecs = [...mcpSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+      assert.ok(
+        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs"),
+        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs, found: ${staticSpecs.join(", ")}`
+      );
+      const lazyProbe = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          [
+            'import inspector from "node:inspector";',
+            "const s = new inspector.Session(); s.connect();",
+            "const urls = [];",
+            's.on("Debugger.scriptParsed", (m) => { if (m.params.url.endsWith(".mjs")) urls.push(m.params.url); });',
+            'await new Promise((r) => s.post("Debugger.enable", r));',
+            `const mod = await import(${JSON.stringify(pathToFileURL(mcpServerFile).href)});`,
+            "const d = mod.createMcpDispatcher();",
+            'const r1 = await d({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });',
+            'const r2 = await d({ jsonrpc: "2.0", id: 2, method: "tools/list" });',
+            "s.disconnect();",
+            "console.log(JSON.stringify({ ver: r1.result.serverInfo.version, toolCount: r2.result.tools.length, urls }));",
+          ].join("\n"),
+        ],
+        { encoding: "utf8" }
+      );
+      assert.equal(lazyProbe.status, 0, `Lazy probe failed: ${lazyProbe.stderr}`);
+      const lazyOut = JSON.parse(lazyProbe.stdout);
+      assert.equal(lazyOut.ver, MCP_SERVER_VERSION);
+      assert.equal(lazyOut.toolCount, 16);
+      assert.deepEqual(
+        lazyOut.urls.filter((u) => /(?:mcp-server-selftest|ci-report|audit-tokens|dsaf-hook|audit-runtime|audit-pipeline|doctor|recon|audit-figma-diff|fix-floor|generate-personas|audit-design-md|audit-adoption|ds-manifest|classify-visual-diff)\.mjs$/i.test(u)),
+        []
+      );
+
+      const ndjsonBatch = [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: w4Dir } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+      ].join("\n") + "\n";
+      const ndRun = spawnSync(process.execPath, [mcpServerFile], { input: ndjsonBatch, encoding: "utf8" });
+      assert.equal(ndRun.status, 0);
+      assert.deepEqual(ndRun.stdout.trim().split("\n").map((line) => JSON.parse(line).id), [1, 2, 3, 4]);
+
+      const clReqs = [
+        { jsonrpc: "2.0", id: 11, method: "initialize", params: {} },
+        { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "dsaf_ds_manifest", arguments: { target: w4Dir, format: "dense" } } },
+        { jsonrpc: "2.0", id: 13, method: "ping" },
+      ].map((r) => { const b = JSON.stringify(r); return `Content-Length: ${Buffer.byteLength(b, "utf8")}\r\n\r\n${b}`; }).join("");
+      const clRun = spawnSync(process.execPath, [mcpServerFile], { input: clReqs, encoding: "utf8" });
+      assert.equal(clRun.status, 0);
+      const clOutIds = [];
+      createFrameReader((m) => clOutIds.push(m.id))(clRun.stdout);
+      assert.deepEqual(clOutIds, [11, 12, 13]);
+
+      // Wave 5 + Wave 7 + Wave 8 + R2 + R4 + R8-R12 regressions
+      const dmA = join(w4Dir, "A_DESIGN.md"), dmB = join(w4Dir, "B_DESIGN.md");
+      writeFileSync(dmA, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Spec A\n");
+      writeFileSync(dmB, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#cbd5e1\"\n  primary: \"#1d4ed8\"\n---\n# Spec B\n");
+      assert.match(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6010, method: "tools/call", params: { name: "dsaf_design_md_export", arguments: { target: dmA, exportFormat: "tailwind-v4" } } })).result.content[0].text).content, /@theme \{/);
+      assert.equal(JSON.parse((await dispatch({ jsonrpc: "2.0", id: 6011, method: "tools/call", params: { name: "dsaf_design_md_diff", arguments: { base: dmA, head: dmB } } })).result.content[0].text).regression, true);
+
+      const inspJsonRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7010,
+        method: "tools/call",
+        params: {
+          name: "dsaf_inspect",
+          arguments: {
+            selector: "#save",
+            interactive: true,
+            sample: { found: true, tag: "button", id: "save", role: "button", accessibleName: "Save", bbox: { left: 0, top: 0, width: 88, height: 44 }, fontSizePx: 16, lineHeightPx: 24, fgRgb: [255, 255, 255], bgRgb: [29, 78, 216], isInteractive: true, focusable: true },
+          },
+        },
+      });
+      const parsedInsp = JSON.parse(inspJsonRes.result.content[0].text);
+      assert.equal(parsedInsp.schema, "dsaf-inspect/1");
+      assert.equal(parsedInsp.interactiveOverlayInjected, undefined);
+      assert.equal(Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_inspect").inputSchema.properties, "interactive"), false);
+
+      // R10-R11-R12 regressions
+      const r10Mcp = join(scratch, "r10-mcp-sec");
+      const r10Repo = join(r10Mcp, "repo");
+      const r10OutDir = join(r10Mcp, "outside");
+      mkdirSync(join(r10Repo, ".git"), { recursive: true });
+      mkdirSync(join(r10Repo, "src"), { recursive: true });
+      mkdirSync(r10OutDir, { recursive: true });
+      writeFileSync(join(r10Repo, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+      writeFileSync(join(r10Repo, "registry.json"), JSON.stringify({ items: [] }));
+      writeFileSync(join(r10Repo, "src/a.css"), ".a { color: #ff00aa; }\n");
+      writeFileSync(join(r10Repo, "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: ["profile", "failOnUnanalysed"], failOnUnanalysed: false }));
+      const sameProfileCfg = join(r10Repo, "same-profile.json");
+      writeFileSync(sameProfileCfg, JSON.stringify({ profile: "strict" }));
+      const laxCfg = join(r10Repo, "lax.config.json");
+      writeFileSync(laxCfg, JSON.stringify({ profile: "wcag22-aa" }));
+      const extCfg = join(r10OutDir, "ext.config.json");
+      writeFileSync(extCfg, JSON.stringify({ profile: "wcag22-aa" }));
+
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7211, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: r10Repo, configPath: laxCfg } } })).result.isError, true);
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7212, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: r10Repo, configPath: extCfg } } })).result.isError, true);
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7213, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: ["file://", "/etc/hosts"].join("") } } })).result.isError, true);
+      for (const badHost of ["[::ffff:169.254.169.254]", "[0:0:0:0:0:ffff:169.254.169.254]", "[::ffff:100.100.100.200]", "[::169.254.169.254]", "[fd00:ec2::254]", "[2001::a9fe:a9fe]", "[64:ff9b::1:169.254.169.254]", "[100::1]", "[2001:db8::1]", "198.18.0.1", "192.88.99.1", "10.0.0.1", "0.0.0.0"]) {
+        assert.equal((await dispatch({ jsonrpc: "2.0", id: 7214, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: `http://${badHost}/latest/meta-data/` } } })).result.isError, true, `must reject ${badHost}`);
+      }
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7214, method: "tools/call", params: { name: "dsaf_inspect", arguments: { cdp: "http://169.254.169.254/latest/meta-data/", selector: "body" } } })).result.isError, true);
+
+      const hookSubDir = join(r10Repo, "src");
+      const mcpHookJson = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 7218, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: hookSubDir, tier: "all" } } })).result.content[0].text);
+      assert.equal(mcpHookJson.schema, "dsaf-hook/1");
+      assert.equal(mcpHookJson.target, "src");
+
+      const figTargetDir = join(r10Repo, "fig-cwd-test");
+      mkdirSync(join(figTargetDir, "src"), { recursive: true });
+      writeFileSync(join(figTargetDir, "src/a.css"), ".a { color: #ff00aa; }\n");
+      writeFileSync(join(figTargetDir, "figma.json"), JSON.stringify({ variables: { a: { name: "tok-a", resolvedType: "COLOR", valuesByMode: { "1:0": { r: 1, g: 0, b: 0, a: 1 } } } } }));
+      writeFileSync(join(r10OutDir, "figma.json"), JSON.stringify({ variables: { x: { name: "ext-1", resolvedType: "COLOR", valuesByMode: { "1:0": { r: 1, g: 0, b: 0, a: 1 } } }, y: { name: "ext-2", resolvedType: "COLOR", valuesByMode: { "1:0": { r: 0, g: 1, b: 0, a: 1 } } } } }));
+      const prevCwd = process.cwd();
+      process.chdir(r10OutDir);
+      try {
+        const mcpFigRes = await dispatch({ jsonrpc: "2.0", id: 7219, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: figTargetDir, figmaPath: "figma.json" } } });
+        assert.equal(mcpFigRes.result.isError, false);
+        assert.equal(JSON.parse(mcpFigRes.result.content[0].text).figmaDiff.summary.figmaVariables, 1);
+      } finally {
+        process.chdir(prevCwd);
+      }
+
+      // R12-SEC-H3: explicit configPath matching locked value must preserve workspaceCfg.locked against profile override
+      assert.equal(
+        (await dispatch({ jsonrpc: "2.0", id: 7220, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: r10Repo, configPath: sameProfileCfg, profile: "wcag22-aa" } } })).result.isError,
+        true,
+        "R12-SEC-H3: explicit configPath without 'locked' must not unlock workspace profile"
+      );
+
+      // R12-SEC-H4: dsaf_design_md* must refuse escaping rootDir: "/"
+      const r12DmRepo = join(scratch, "r12-dm-sec");
+      mkdirSync(join(r12DmRepo, ".git"), { recursive: true });
+      const r12OutsideDm = join(scratch, "r12-outside-DESIGN.md");
+      writeFileSync(r12OutsideDm, "---\nname: Outside\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Outside\n");
+      symlinkSync(r12OutsideDm, join(r12DmRepo, "DESIGN.md"));
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7221, method: "tools/call", params: { name: "dsaf_design_md", arguments: { target: r12DmRepo, rootDir: "/" } } })).result.isError, true, "R12-SEC-H4: rootDir '/' must fail containment");
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7222, method: "tools/call", params: { name: "dsaf_design_md_export", arguments: { target: join(r12DmRepo, "DESIGN.md"), rootDir: "/" } } })).result.isError, true, "R12-SEC-H4: dsaf_design_md_export rootDir '/' must fail containment");
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7223, method: "tools/call", params: { name: "dsaf_design_md_diff", arguments: { base: dmA, head: join(r12DmRepo, "DESIGN.md"), rootDir: "/" } } })).result.isError, true, "R12-SEC-H4: dsaf_design_md_diff rootDir '/' must fail containment");
+
+      // R14-SEC-L1/L3: Teredo/NAT64 SSRF blocks + directory-symlink ceiling tightening in dsaf_design_md*
+      for (const badHost of ["http://[2001::a9fe:a9fe]/", "http://[64:ff9b:1::808:808]/"]) {
+        const badInsp = await dispatch({ jsonrpc: "2.0", id: 7228, method: "tools/call", params: { name: "dsaf_inspect", arguments: { target: badHost } } });
+        assert.equal(badInsp.result.isError, true, `R14-SEC-L1: dsaf_inspect must reject ${badHost}`);
+      }
+      const r14OutSymDir = join(scratch, "r14-outside-dm-dir");
+      mkdirSync(r14OutSymDir, { recursive: true });
+      writeFileSync(join(r14OutSymDir, "DESIGN.md"), "---\nname: OutsideDir\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# OutsideDir\n");
+      const r14SymInRepo = join(r12DmRepo, "sym-dm-sub");
+      symlinkSync(r14OutSymDir, r14SymInRepo);
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7229, method: "tools/call", params: { name: "dsaf_design_md", arguments: { target: r14SymInRepo } } })).result.isError, true, "R14-SEC-L3: dsaf_design_md must reject symlinked subdir escaping git root");
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7230, method: "tools/call", params: { name: "dsaf_design_md_diff", arguments: { base: dmA, head: join(r14SymInRepo, "DESIGN.md") } } })).result.isError, true, "R14-SEC-L3: dsaf_design_md_diff must reject regular DESIGN.md inside symlinked subdir");
+
+      // R15-SEC-L2: external dir with its own .git behind symlink must still be refused
+      const r15ExtGitDir = join(scratch, "r15-ext-git-dm");
+      mkdirSync(join(r15ExtGitDir, ".git"), { recursive: true });
+      writeFileSync(join(r15ExtGitDir, "DESIGN.md"), "---\nname: ExtGit\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# ExtGit\n");
+      const r15HostDir = join(scratch, "r15-host-dir");
+      mkdirSync(r15HostDir, { recursive: true });
+      const r15SymExtGit = join(r15HostDir, "ext-git-link");
+      symlinkSync(r15ExtGitDir, r15SymExtGit);
+      assert.equal(
+        (await dispatch({ jsonrpc: "2.0", id: 7231, method: "tools/call", params: { name: "dsaf_design_md", arguments: { target: r15SymExtGit } } })).result.isError,
+        true,
+        "R15-SEC-L2: dsaf_design_md must reject symlinked external dir containing its own .git"
+      );
+
+      // R12-ENG-M1/M2: dsaf_hook_check honors config.failOnUnanalysed & failOnUnanalysed lock
+      const emptyHookDir = join(scratch, "r12-empty-hook");
+      mkdirSync(emptyHookDir, { recursive: true });
+      writeFileSync(join(emptyHookDir, "notes.txt"), "hello\n");
+      writeFileSync(join(emptyHookDir, "dsaf.config.json"), JSON.stringify({ failOnUnanalysed: true, locked: ["failOnUnanalysed"] }));
+      const emptyHookRes = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 7224, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: emptyHookDir } } })).result.content[0].text);
+      assert.equal(emptyHookRes.coverageStatus, "no_files");
+      assert.equal(emptyHookRes.passed, false, "R12-ENG-M1: dsaf_hook_check must honor config.failOnUnanalysed");
+      assert.equal((await dispatch({ jsonrpc: "2.0", id: 7225, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: emptyHookDir, failOnUnanalysed: false } } })).result.isError, true, "R12-ENG-M2: locked failOnUnanalysed must reject conflict");
+
+      // R12-SEC-L11: writeStdout must not leak error listeners across >15 calls
+      const baselineErrListeners = process.stdout.listenerCount("error");
+      for (let wi = 0; wi < 16; wi++) await writeStdout("");
+      assert.equal(process.stdout.listenerCount("error"), baselineErrListeners, "R12-SEC-L11: writeStdout must clean up error listener");
+
+      const r12DoctorHome = join(scratch, "r12-doc-home");
+      mkdirSync(r12DoctorHome, { recursive: true });
+      writeFileSync(join(r12DoctorHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "node", args: [join(scratch, "missing-pkg", "bin", "dsaf.mjs"), "mcp"] } } }));
+      const prevHomeEnv = process.env.HOME;
+      const prevUserProfileEnv = process.env.USERPROFILE;
+      process.env.HOME = r12DoctorHome;
+      process.env.USERPROFILE = r12DoctorHome;
+      try {
+        const docHomeRes = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 7226, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: r10Repo, offline: true } } })).result.content[0].text);
+        assert.ok(docHomeRes.checks.some((c) => c.id === "mcp_entry"), "R12-ENG-L8: dsaf_doctor must forward home to runDoctor");
+      } finally {
+        if (prevHomeEnv === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHomeEnv;
+        if (prevUserProfileEnv === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfileEnv;
+      }
+
+      // R10-ENG-H3/M5/DOC-H3
+      const r10AdoptionRepo = join(scratch, "r10-ad-mcp");
+      mkdirSync(r10AdoptionRepo, { recursive: true });
+      writeFileSync(join(r10AdoptionRepo, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+      writeFileSync(join(r10AdoptionRepo, "registry.json"), JSON.stringify({ items: [] }));
+      writeFileSync(join(r10AdoptionRepo, "offreg.config.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/registry-schema-invalid": "off" } }));
+      const mcpAdopt = await dispatch({ jsonrpc: "2.0", id: 7215, method: "tools/call", params: { name: "dsaf_adoption", arguments: { target: r10AdoptionRepo, configPath: join(r10AdoptionRepo, "offreg.config.json") } } });
+      assert.equal(mcpAdopt.result.isError, false);
+      assert.equal(JSON.parse(mcpAdopt.result.content[0].text).passed, true);
+
+      const mcpDocLock = await dispatch({ jsonrpc: "2.0", id: 7216, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: r10Repo, offline: true, profile: "wcag22-aa" } } });
+      assert.equal(mcpDocLock.result.isError, true);
+
+      const mcpAudJson = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 7217, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: r10Repo } } })).result.content[0].text);
+      assert.equal(mcpAudJson.target, ".");
+      assert.equal(mcpAudJson.tokens.target, ".");
+
+      // R15-ENG-M3: single-file & scoped dense MCP calls must not leak secret machine root path
+      const r15DenseSecret = join(scratch, "r15-mcp-secret-root");
+      mkdirSync(join(r15DenseSecret, "packages/web/src"), { recursive: true });
+      writeFileSync(join(r15DenseSecret, "package.json"), JSON.stringify({ name: "@acme/app", private: true }));
+      writeFileSync(join(r15DenseSecret, "packages/web/src/a.css"), ".a { color: #123456; }\n");
+      const r15DenseSingleAd = (await dispatch({ jsonrpc: "2.0", id: 7232, method: "tools/call", params: { name: "dsaf_adoption", arguments: { target: join(r15DenseSecret, "packages/web/src/a.css"), format: "dense" } } })).result.content[0].text;
+      assert.match(r15DenseSingleAd, /\|target=a\.css/);
+      assert.equal(r15DenseSingleAd.includes(r15DenseSecret), false, "R15-ENG-M3: dsaf_adoption single-file dense output must not leak machine path");
+      const r15DenseSingleTok = (await dispatch({ jsonrpc: "2.0", id: 7233, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: join(r15DenseSecret, "packages/web/src/a.css"), format: "dense" } } })).result.content[0].text;
+      assert.equal(r15DenseSingleTok.includes(r15DenseSecret), false, "R15-ENG-M3: dsaf_tokens single-file dense output must not leak machine path");
+      const r15DenseScopedAd = (await dispatch({ jsonrpc: "2.0", id: 7234, method: "tools/call", params: { name: "dsaf_adoption", arguments: { target: r15DenseSecret, scope: "packages/web", format: "dense" } } })).result.content[0].text;
+      assert.match(r15DenseScopedAd, /\|target=r15-mcp-secret-root/);
+      assert.equal(r15DenseScopedAd.includes(r15DenseSecret), false, "R15-ENG-M3: dsaf_adoption scoped dense output must not leak machine path");
+
+      // R15-ENG-M2: locked ["profile"] with profile unset allows default MCP calls and rejects explicit profile
+      const r15McpLock = join(scratch, "r15-mcp-lock-unset");
+      mkdirSync(r15McpLock, { recursive: true });
+      writeFileSync(join(r15McpLock, "dsaf.config.json"), JSON.stringify({ locked: ["profile"] }));
+      writeFileSync(join(r15McpLock, "a.css"), ".a { color: inherit; }\n");
+      for (const toolName of ["dsaf_hook_check", "dsaf_audit", "dsaf_fix_preview", "dsaf_doctor"]) {
+        const defCall = await dispatch({
+          jsonrpc: "2.0",
+          id: 7240,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: r15McpLock, ...(toolName === "dsaf_doctor" ? { offline: true } : {}) } },
+        });
+        assert.equal(defCall.result.isError, false, `R15-ENG-M2: ${toolName} default call must succeed with locked unset profile: ${defCall.result.content[0]?.text}`);
+        const expCall = await dispatch({
+          jsonrpc: "2.0",
+          id: 7241,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: r15McpLock, profile: "wcag22-aa", ...(toolName === "dsaf_doctor" ? { offline: true } : {}) } },
+        });
+        assert.equal(expCall.result.isError, true, `R15-ENG-M2: ${toolName} explicit profile must fail with locked unset profile`);
+      }
+
+      // R16-ENG-M3: dsaf_hook_check with tier="floor" + reportUnusedIgnores=true preserves dsaf/unused-ignore (both failOn="finish" & profile="wcag22-aa")
+      const r16McpUnusedDir = join(scratch, "r16-mcp-unused");
+      mkdirSync(r16McpUnusedDir, { recursive: true });
+      const r16McpUnusedCss = join(r16McpUnusedDir, "stale.css");
+      writeFileSync(r16McpUnusedCss, "/* dsaf-ignore dsaf/hardcoded-color -- stale reflex waiver */\n.ok { color: inherit; }\n");
+      const r16HookRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7242,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r16McpUnusedCss, tier: "floor", failOn: "finish", reportUnusedIgnores: true } },
+      });
+      assert.equal(r16HookRes.result.isError, false);
+      const r16HookJson = JSON.parse(r16HookRes.result.content[0].text);
+      assert.equal(r16HookJson.passed, false, "R16-ENG-M3: unused-ignore must fail when failOn='finish'");
+      assert.equal(
+        r16HookJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"),
+        true,
+        "R16-ENG-M3: dsaf_hook_check tier='floor' + failOn='finish' + reportUnusedIgnores=true must keep dsaf/unused-ignore"
+      );
+      const r16HookWcagRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7243,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r16McpUnusedCss, tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r16HookWcagRes.result.isError, false);
+      const r16HookWcagJson = JSON.parse(r16HookWcagRes.result.content[0].text);
+      assert.equal(
+        r16HookWcagJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"),
+        true,
+        "R16-ENG-M3: dsaf_hook_check tier='floor' + profile='wcag22-aa' + reportUnusedIgnores=true must keep dsaf/unused-ignore"
+      );
+
+      // R17-ENG-H1 + R17-ENG-M1: dsaf_hook_check tier="floor" + profile="strict" + failOnUnusedIgnores=true
+      // must catch stale Reflex dsaf-ignore AND preserve dsaf/waiver-malformed in findings/active
+      const r17McpUnusedDir = join(scratch, "r17-mcp-unused");
+      mkdirSync(r17McpUnusedDir, { recursive: true });
+      const r17StaleReflexCss = join(r17McpUnusedDir, "stale-reflex.css");
+      writeFileSync(r17StaleReflexCss, "/* dsaf-ignore dsaf/no-transition-all -- stale reflex directive */\n.ok { color: var(--ink); }\n");
+      const r17HookUnusedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7244,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r17StaleReflexCss, tier: "floor", profile: "strict", failOnUnusedIgnores: true } },
+      });
+      assert.equal(r17HookUnusedRes.result.isError, false);
+      const r17HookUnusedJson = JSON.parse(r17HookUnusedRes.result.content[0].text);
+      assert.equal(r17HookUnusedJson.passed, false, "R17-ENG-H1: stale Reflex dsaf-ignore must fail failOnUnusedIgnores even at tier='floor'");
+      assert.equal(r17HookUnusedJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), true);
+
+      const r17MalformedCss = join(r17McpUnusedDir, "malformed.css");
+      writeFileSync(r17MalformedCss, "/* dsaf-ignore dsaf/no-such-rule -- typo rule */\n.ok { color: var(--ink); }\n");
+      const r17HookMalformedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7245,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r17MalformedCss, tier: "floor", profile: "strict", failOnUnusedIgnores: true } },
+      });
+      assert.equal(r17HookMalformedRes.result.isError, false);
+      const r17HookMalformedJson = JSON.parse(r17HookMalformedRes.result.content[0].text);
+      assert.equal(r17HookMalformedJson.passed, false, "R17-ENG-M1: unknown-rule dsaf/waiver-malformed must fail failOnUnusedIgnores at tier='floor'");
+      assert.equal(
+        r17HookMalformedJson.findings.some((f) => f.ruleId === "dsaf/waiver-malformed"),
+        true,
+        "R17-ENG-M1: dsaf_hook_check must preserve dsaf/waiver-malformed in findings/active when listTier !== analysisTier"
+      );
+
+      // R18-ENG-H1: dsaf_hook_check with tier="floor" + reportUnusedIgnores=true must align counts with listed findings
+      const r18ReflexOnlyCss = join(r17McpUnusedDir, "reflex-only.css");
+      writeFileSync(r18ReflexOnlyCss, ".card { color: #ff00aa; }\n");
+      const r18HookCountsRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7246,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r18ReflexOnlyCss, tier: "floor", profile: "strict", reportUnusedIgnores: true } },
+      });
+      assert.equal(r18HookCountsRes.result.isError, false);
+      const r18HookCountsJson = JSON.parse(r18HookCountsRes.result.content[0].text);
+      assert.equal(r18HookCountsJson.passed, true);
+      assert.equal(r18HookCountsJson.findings.length, 0);
+      assert.equal(r18HookCountsJson.counts.reflex, 0, "R18-ENG-H1: counts.reflex must not leak filtered-out Reflex findings");
+
+      // R19-ENG-M2: dsaf_hook_check tier="floor" + profile="strict" + reportUnusedIgnores=true must align waived/counts.waived/waivers.waived
+      const r19WaivedCss = join(r17McpUnusedDir, "waived-reflex.css");
+      writeFileSync(r19WaivedCss, "/* dsaf-ignore dsaf/hardcoded-color -- intentional brand swatch tint */\n.swatch { color: #ff00aa; }\n");
+      const r19HookWaivedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7247,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r19WaivedCss, tier: "floor", profile: "strict", reportUnusedIgnores: true } },
+      });
+      assert.equal(r19HookWaivedRes.result.isError, false);
+      const r19HookWaivedJson = JSON.parse(r19HookWaivedRes.result.content[0].text);
+      assert.equal(r19HookWaivedJson.passed, true);
+      assert.equal(r19HookWaivedJson.waived.length, 0, "R19-ENG-M2: MCP tier='floor' must not leak waived Reflex findings");
+      assert.equal(r19HookWaivedJson.counts.waived, 0, "R19-ENG-M2: MCP tier='floor' counts.waived must be 0");
+      assert.equal(r19HookWaivedJson.waivers.waived, 0, "R19-ENG-M2: MCP tier='floor' waivers.waived must be 0");
+      assert.equal(r19HookWaivedJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not appear in unusedIgnores");
+
+      // R20-ENG-M1: inline-waived dsaf/no-transition-all demoted by default wcag22-aa profile must align with reflex tier, not floor
+      const r20DemotedTransCss = join(r17McpUnusedDir, "waived-trans.css");
+      writeFileSync(
+        r20DemotedTransCss,
+        "/* dsaf-ignore dsaf/no-transition-all -- intentional smooth drawer reveal */\n.drawer { transition: all 0.2s ease; }\n"
+      );
+      const r20AtFloor = await dispatch({
+        jsonrpc: "2.0",
+        id: 7248,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r20DemotedTransCss, tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r20AtFloor.result.isError, false);
+      const r20AtFloorJson = JSON.parse(r20AtFloor.result.content[0].text);
+      assert.equal(r20AtFloorJson.waived.length, 0, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must not appear under tier='floor'");
+      assert.equal(r20AtFloorJson.counts.waived, 0, "R20-ENG-M1: counts.waived must be 0 under tier='floor'");
+      assert.equal(r20AtFloorJson.waivers.waived, 0, "R20-ENG-M1: waivers.waived must be 0 under tier='floor'");
+
+      const r20AtReflex = await dispatch({
+        jsonrpc: "2.0",
+        id: 7249,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r20DemotedTransCss, tier: "reflex", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r20AtReflex.result.isError, false);
+      const r20AtReflexJson = JSON.parse(r20AtReflex.result.content[0].text);
+      assert.equal(r20AtReflexJson.waived.length, 1, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
+      assert.equal(r20AtReflexJson.waived[0].tier, "reflex");
+      assert.equal(r20AtReflexJson.counts.waived, 1);
+    }
+
+    console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
+    return 0;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}

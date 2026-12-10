@@ -7,12 +7,13 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const HTML_REPORT_VERSION = "2026.12.4";
 
@@ -45,21 +46,19 @@ function sanitizePreviewHref(raw) {
 
 function tryInlineScreenshotDataUri(shotPath, opts = {}) {
   const raw = String(shotPath || "").trim();
-  if (!raw) return null;
+  if (!raw || !opts.baseDir) return null;
   const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? opts.maxBytes : 512 * 1024;
   const ext = extname(raw).toLowerCase();
   const mimeMap = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
   const mime = mimeMap[ext];
   if (!mime) return null;
   try {
-    const abs = isAbsolute(raw) ? raw : resolve(opts.baseDir || process.cwd(), raw);
+    const abs = isAbsolute(raw) ? raw : resolve(opts.baseDir, raw);
     if (!existsSync(abs)) return null;
     const real = (realpathSync.native || realpathSync)(abs);
-    if (opts.baseDir) {
-      const rootReal = (realpathSync.native || realpathSync)(resolve(opts.baseDir));
-      const rel = relative(rootReal, real);
-      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-    }
+    const rootReal = (realpathSync.native || realpathSync)(resolve(opts.baseDir));
+    const rel = relative(rootReal, real);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
     const st = statSync(real);
     if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
     return `data:${mime};base64,${readFileSync(real).toString("base64")}`;
@@ -122,7 +121,7 @@ export function renderHtmlReport(summary, opts = {}) {
   const safePreviewHref = sanitizePreviewHref(o.previewHref);
   const previewLink = safePreviewHref ? `<a class="btn" href="${esc(safePreviewHref)}">Open Preview Shell</a>` : "";
   const designMdBadge = dm
-    ? ` · <span class="pill ${dm.passed ? "pill--pass" : "pill--fail"}">DESIGN.md: ${dm.passed ? "PASS" : "FAIL"} (${esc(safeNum(dm.completenessScorePct, 0))}%)</span>`
+    ? `<span class="pill ${dm.passed ? "pill--pass" : "pill--fail"}">DESIGN.md: ${dm.passed ? "PASS" : "FAIL"} (${esc(safeNum(dm.completenessScorePct, 0))}%)</span>`
     : "";
   const designMdCells = dm
     ? `\n            <div class="metric-cell"><p class="metric-k">DESIGN.md Contract</p><p class="metric-v"><span class="pill ${dm.passed ? "pill--pass" : "pill--fail"}">${dm.passed ? "PASS" : "FAIL"}</span> · ${esc(dm.format || "unknown")}</p></div>\n            <div class="metric-cell"><p class="metric-k">DESIGN.md Contrast &amp; Completeness</p><p class="metric-v">${esc(safeNum(dm.contrastFailures))} fail(s) · ${esc(safeNum(dm.completenessScorePct, 0))}% (${esc(safeNum(dm.completenessGaps))} gaps)</p></div>`
@@ -132,8 +131,8 @@ export function renderHtmlReport(summary, opts = {}) {
   );
   const runtimeBadge =
     rt && (rt.slopScore || rt.brandDrift)
-      ? `${rt.slopScore ? ` · <span class="pill">AI-Slop: ${esc(safeNum(rt.slopScore.slopScore, 0))}/100 (${esc(rt.slopScore.grade || "A")})</span>` : ""}${
-          rt.brandDrift ? ` · <span class="pill ${rt.brandDrift.passed ? "pill--pass" : "pill--fail"}">Brand: ${rt.brandDrift.passed ? "PASS" : "FAIL"} (${esc(safeNum(rt.brandDrift.brandScore, 0))}%)</span>` : ""
+      ? `${rt.slopScore ? `<span class="pill">AI-Slop: ${esc(safeNum(rt.slopScore.slopScore, 0))}/100 (${esc(rt.slopScore.grade || "A")})</span>` : ""}${
+          rt.brandDrift ? `<span class="pill ${rt.brandDrift.passed ? "pill--pass" : "pill--fail"}">Brand: ${rt.brandDrift.passed ? "PASS" : "FAIL"} (${esc(safeNum(rt.brandDrift.brandScore, 0))}%)</span>` : ""
         }`
       : "";
   const runtimeWave2Cells = hasRuntimeWave2
@@ -155,9 +154,9 @@ export function renderHtmlReport(summary, opts = {}) {
   const adoptionBadge = ad
     ? `${
         ad.componentAdoptionPct != null
-          ? ` · <span class="pill">Adoption: ${esc(safeNum(ad.componentAdoptionPct, 0))}%</span>`
+          ? `<span class="pill">Adoption: ${esc(safeNum(ad.componentAdoptionPct, 0))}%</span>`
           : ad.storyCoveragePct != null
-          ? ` · <span class="pill">Story Coverage: ${esc(safeNum(ad.storyCoveragePct, 0))}%</span>`
+          ? `<span class="pill">Story Coverage: ${esc(safeNum(ad.storyCoveragePct, 0))}%</span>`
           : ""
       }`
     : "";
@@ -169,13 +168,13 @@ export function renderHtmlReport(summary, opts = {}) {
       })()
     : "";
   const diffClassBadge = dc && dc.bucket
-    ? ` · <span class="pill">Diff: ${esc(dc.bucket)} (${esc(safeNum(dc.score))})</span>`
+    ? `<span class="pill">Diff: ${esc(dc.bucket)} (${esc(safeNum(dc.score))})</span>`
     : "";
   const diffClassCells = dc && dc.bucket
     ? `\n            <div class="metric-cell"><p class="metric-k">Visual-Impact PR Diff</p><p class="metric-v">${esc(dc.bucket)} (score ${esc(safeNum(dc.score))}) · ${esc((Array.isArray(dc.recommendedChecks) ? dc.recommendedChecks : []).join(", ") || "none")}</p></div>`
     : "";
   const baselineDiffBadge = fb
-    ? ` · <span class="pill ${safeNum(fb.newCount) === 0 ? "pill--pass" : "pill--warn"}">Baseline: ${esc(safeNum(fb.newCount))} new / ${esc(safeNum(fb.baselinedCount))} baselined</span>`
+    ? `<span class="pill ${safeNum(fb.newCount) === 0 ? "pill--pass" : "pill--warn"}">Baseline: ${esc(safeNum(fb.newCount))} new / ${esc(safeNum(fb.baselinedCount))} baselined</span>`
     : "";
   const baselineDiffCells = fb
     ? `\n            <div class="metric-cell"><p class="metric-k">Finding Baseline Diff</p><p class="metric-v">${esc(safeNum(fb.newCount))} new · ${esc(safeNum(fb.baselinedCount))} baselined · ${esc(safeNum(fb.resolvedCount))} resolved</p></div>`
@@ -465,6 +464,10 @@ export function renderHtmlReport(summary, opts = {}) {
       color: var(--muted);
       font-size: 14px;
       overflow-wrap: anywhere;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
     }
 
     .summary-strip {
@@ -534,7 +537,7 @@ export function renderHtmlReport(summary, opts = {}) {
       font-size: 14px;
       font-weight: 600;
       min-height: 44px;
-      padding: 9px 13px;
+      padding: 8px 12px;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -642,7 +645,7 @@ export function renderHtmlReport(summary, opts = {}) {
     .gallery-section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 10px; }
     .gallery-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .gallery-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; overflow-wrap: anywhere; }
-    .gallery-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .gallery-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
     .gallery-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); margin-top: 8px; display: block; }
 
     .report-foot {
@@ -658,6 +661,7 @@ export function renderHtmlReport(summary, opts = {}) {
     @media (max-width: 720px) {
       .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .metrics-grid { grid-template-columns: minmax(0, 1fr); }
+      .gallery-grid { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -680,7 +684,7 @@ export function renderHtmlReport(summary, opts = {}) {
     <section class="report-head">
       <div>
         <h1>${esc(repoLabel)}</h1>
-        <p class="meta-line">Topology: <strong>Mode ${esc(r.recommendedMode || "P")}</strong> (${esc(r.topologyLabel || "Product")}) · Surface: <strong>${esc(r.surfaceMode || "persuade")}</strong> · DSAF v${esc(s.engine_version || HTML_REPORT_VERSION)}${designMdBadge}${runtimeBadge}${wave3Badge}</p>
+        <p class="meta-line"><span class="meta-text">Topology: <strong>Mode ${esc(r.recommendedMode || "P")}</strong> — ${esc(String(r.topologyLabel || "Product").replace(/^Mode\s+[SCP]\s+[—-]\s+/i, ""))} · Surface: <strong>${esc(r.surfaceMode || "persuade")}</strong> · DSAF v${esc(s.engine_version || HTML_REPORT_VERSION)}</span>${designMdBadge}${runtimeBadge}${wave3Badge}</p>
       </div>
       ${(() => {
         const genDate = String(s.generated || "").slice(0, 10).trim();
@@ -1209,6 +1213,23 @@ function runSelfTest() {
     );
     assert.match(inlineHtml, /src="data:image\/png;base64,iVBORw0KGgo/);
     assert.equal((inlineHtml.match(/class="gallery-img"/g) || []).length, 1);
+    const badJsonIn = join(w8Scratch, "bad-summary.json");
+    writeFileSync(badJsonIn, "{broken");
+    const badJsonCli = spawnSync(
+      process.execPath,
+      [fileURLToPath(import.meta.url), "--input", badJsonIn, "--out", join(w8Scratch, "bad.html")],
+      { encoding: "utf8" }
+    );
+    assert.equal(badJsonCli.status, 2, "malformed --input JSON must exit 2");
+    const hugeJsonIn = join(w8Scratch, "huge-summary.json");
+    writeFileSync(hugeJsonIn, "{}");
+    truncateSync(hugeJsonIn, 50_000_001);
+    const hugeJsonCli = spawnSync(
+      process.execPath,
+      [fileURLToPath(import.meta.url), "--input", hugeJsonIn, "--out", join(w8Scratch, "huge.html")],
+      { encoding: "utf8" }
+    );
+    assert.equal(hugeJsonCli.status, 2, "R21-SEC-L1: >50 MB --input JSON must exit 2 without reading");
   } finally {
     rmSync(w8Scratch, { recursive: true, force: true });
   }
@@ -1232,7 +1253,7 @@ if (isDirectCliEntry(import.meta.url)) {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   try {
@@ -1270,32 +1291,37 @@ if (isDirectCliEntry(import.meta.url)) {
       console.error(`Error: Input file is a broken symlink: ${inPath}`);
       process.exit(2);
     }
-    if (!statSync(inPath).isFile()) {
+    const inSt = statSync(inPath);
+    if (!inSt.isFile()) {
       console.error(`Error: Input path is not a regular file: ${inPath}`);
       process.exit(2);
     }
+    if (inSt.size > 50_000_000) {
+      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${inPath}`);
+      process.exit(2);
+    }
+    const outRoot = findGitRoot(dirname(inPath)) || dirname(inPath);
     let outHtml;
     try {
-      outHtml = assertWritableOutputFile(values.out, "--out");
+      outHtml = assertWritableOutputFile(values.out, "--out", { rootDir: outRoot });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
     const summaryData = JSON.parse(readFileSync(inPath, "utf8"));
-    mkdirSync(dirname(outHtml), { recursive: true });
-    writeFileSync(
-      outHtml,
+    const writtenHtml = writeValidatedOutputFile(
+      values.out,
       renderHtmlReport(summaryData, {
         previewHref: values["preview-href"],
         title: values.title,
         inlineScreenshots: Boolean(values["inline-screenshots"]),
         baseDir: dirname(inPath),
       }),
-      "utf8"
+      { label: "--out", rootDir: outRoot }
     );
-    console.log(`DSAF_HTML_REPORT_WRITTEN: ${outHtml}`);
+    console.log(`DSAF_HTML_REPORT_WRITTEN: ${writtenHtml}`);
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
   }
 }

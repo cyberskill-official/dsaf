@@ -17,8 +17,8 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CASES, REPO_ROOT, makeWorkspace, normalise, runCase } from "./cases.mjs";
-import { validate } from "./validate.mjs";
+import { CASES, REPO_ROOT, makeMinimalWorkspace, makeWorkspace, normalise, runCase } from "./cases.mjs";
+import { validate, validateSchemaSubset } from "./validate.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA_DIR = join(REPO_ROOT, "schemas");
@@ -31,8 +31,14 @@ const optional = (id) => {
   }
 };
 const hasPlaywright = Boolean(optional("playwright") || optional("@playwright/test"));
+if (process.env.DSAF_REQUIRE_PLAYWRIGHT === "1") {
+  assert.ok(hasPlaywright, "DSAF_REQUIRE_PLAYWRIGHT=1 is set, but playwright could not be resolved (check NODE_PATH).");
+}
 const Ajv = optional("ajv/dist/2020");
-const ajv = Ajv ? new (Ajv.default || Ajv)({ strict: false, allErrors: true }) : null;
+if (process.env.DSAF_REQUIRE_AJV === "1") {
+  assert.ok(Ajv, "DSAF_REQUIRE_AJV=1 is set, but ajv/dist/2020 could not be resolved (check NODE_PATH).");
+}
+const ajv = Ajv ? new (Ajv.default || Ajv)({ strict: true, allowUnionTypes: true, allErrors: true }) : null;
 
 const schemaFiles = readdirSync(SCHEMA_DIR).filter((f) => f.endsWith(".schema.json")).sort();
 const schemas = Object.fromEntries(schemaFiles.map((f) => [f.replace(/\.schema\.json$/, ""), JSON.parse(readFileSync(join(SCHEMA_DIR, f), "utf8"))]));
@@ -47,11 +53,15 @@ function check(name, json) {
   }
 }
 
-const workspaces = [
-  { label: "fixture", ws: makeWorkspace(), golden: true },
-  { label: "fixture + mode-s-ds", ws: makeWorkspace(join(REPO_ROOT, "fixtures/synthetic/mode-s-ds")), golden: false },
-];
+const workspaces = [];
 after(() => workspaces.forEach((w) => w.ws.cleanup()));
+try {
+  workspaces.push({ label: "fixture", ws: makeWorkspace(), golden: true });
+  workspaces.push({ label: "fixture + mode-s-ds", ws: makeWorkspace(join(REPO_ROOT, "fixtures/synthetic/mode-s-ds")), golden: false });
+} catch (err) {
+  workspaces.forEach((w) => w.ws.cleanup());
+  throw err;
+}
 
 for (const { label, ws, golden } of workspaces) {
   for (const c of CASES) {
@@ -78,7 +88,8 @@ test("every schema is well-formed, inside the validator's subset, and exercised 
     assert.equal(schema.properties.schema.const, name.replace(/-(\d+)$/, "/$1"), name);
     assert.ok(CASES.some((c) => c.schema === name), `${name}: no case in tests/schemas/cases.mjs`);
     // An object that satisfies nothing: the only complaints may be about the instance, never about an unsupported keyword.
-    assert.deepEqual(validate({}, schema).filter((e) => e.includes("outside the supported subset")), [], name);
+    assert.deepEqual(validateSchemaSubset(schema), [], `${name}: unsupported keyword or unresolved $ref inside schema`);
+    if (ajv) assert.ok(ajv.getSchema(schema.$id) || ajv.compile(schema), `${name}: failed ajv Draft 2020-12 schema compilation`);
   }
   const listed = readFileSync(join(REPO_ROOT, "docs/schemas.md"), "utf8");
   for (const f of schemaFiles) assert.ok(listed.includes(f), `docs/schemas.md does not list ${f}`);
@@ -96,4 +107,199 @@ test("validator rejects what the schemas forbid", () => {
   assert.deepEqual(validate({ n: 1, v: "ab", r: [true] }, sub), []);
   assert.equal(validate({ n: -1, v: "b", r: [1], z: 0 }, sub).length, 4);
   assert.equal(validate({}, { format: "date" }).length, 1, "unknown keywords are reported, not ignored");
+  assert.ok(validateSchemaSubset({ type: "object", properties: { a: { maxLength: 10 } } }).length > 0, "R12-CI-L5: unknown nested property keyword rejected");
+  assert.ok(validateSchemaSubset({ type: "object", $defs: { d: { minLength: 2 } }, properties: { a: { $ref: "#/$defs/d" } } }).length > 0, "R12-CI-L5: unknown $defs keyword rejected");
+  assert.ok(validateSchemaSubset({ type: "object", properties: { a: { $ref: "#/$defs/constructor" } } }).length > 0, "R12-CI-L5: Object prototype property must not count as $defs entry");
+
+  // R8-DOC-M3: dsaf-runtime-actions-1 must reject empty states/steps and timeout > 30000
+  const actSchema = schemas["dsaf-runtime-actions-1"];
+  const actBadEmptyStates = { schema: "dsaf-runtime-actions/1", states: [] };
+  const actBadEmptySteps = { schema: "dsaf-runtime-actions/1", states: [{ name: "open", steps: [] }] };
+  const actBadTimeout = { schema: "dsaf-runtime-actions/1", states: [{ name: "open", steps: [{ click: "#go", timeout: 30001 }] }] };
+  assert.ok(validate(actBadEmptyStates, actSchema).length > 0, "empty states[] must be rejected");
+  assert.ok(validate(actBadEmptySteps, actSchema).length > 0, "empty steps[] must be rejected");
+  assert.ok(validate(actBadTimeout, actSchema).length > 0, "timeout > 30000 must be rejected");
+  if (ajv) {
+    const actFn = ajv.getSchema(actSchema.$id) || ajv.compile(actSchema);
+    assert.equal(actFn(actBadEmptyStates), false, "ajv must reject empty states[]");
+    assert.equal(actFn(actBadEmptySteps), false, "ajv must reject empty steps[]");
+    assert.equal(actFn(actBadTimeout), false, "ajv must reject timeout > 30000");
+  }
+});
+
+test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
+  const minWs = makeMinimalWorkspace();
+  try {
+    const tokensRes = runCase({ name: "min-tokens", schema: "dsaf-tokens-2", args: ["tokens", "@/repo", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(tokensRes.json.dtcg, null);
+    assert.equal(tokensRes.json.dtcgModes, null);
+    assert.equal(tokensRes.json.drift.tokenCompliancePct, null);
+    check("dsaf-tokens-2", tokensRes.json);
+
+    const adoptionRes = runCase({ name: "min-adoption", schema: "dsaf-adoption-1", args: ["adoption", "@/repo", "--json"], exit: [0, 1] }, minWs);
+    assert.ok(adoptionRes.json.findings.some((f) => f.ruleId === "dsaf/adoption-low"));
+    check("dsaf-adoption-1", adoptionRes.json);
+
+    const auditRes = runCase({ name: "min-audit", schema: "dsaf-audit-1", args: ["audit", "@/repo", "--json"], exit: [0, 1] }, minWs);
+    check("dsaf-audit-1", auditRes.json);
+
+    const auditSchemaBRes = runCase({ name: "min-audit-schema-b", schema: "dsaf-audit-1", args: ["audit", "@/repo-schema-b", "--json"], exit: [0, 1] }, minWs);
+    check("dsaf-audit-1", auditSchemaBRes.json);
+
+    const doctorRes = runCase({ name: "min-doctor", schema: "dsaf-doctor-1", args: ["doctor", "@/repo", "--offline", "--json"], exit: [0, 1] }, minWs);
+    check("dsaf-doctor-1", doctorRes.json);
+
+    const scoreRes = runCase({ name: "min-scorecard", schema: "dsaf-scores-2", args: ["scorecard", "--input", "@/inputs/all-na-scorecard.json", "--json"], exit: [0] }, minWs);
+    assert.equal(scoreRes.json.phases.before.total, null);
+    check("dsaf-scores-2", scoreRes.json);
+
+    // Round 3 non-happy-path schemas:
+    // 1. dsaf-figma-diff-1 without DESIGN.md, with empty figma vars, and 2-vertex --runtime mode
+    const figmaEmptyRes = runCase({ name: "min-figma-empty", schema: "dsaf-figma-diff-1", args: ["figma-diff", "--tokens", "@/repo", "--figma", "@/inputs/empty-figma.json", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(figmaEmptyRes.json.designMdDrift, undefined);
+    assert.equal(figmaEmptyRes.json.summary.triangulationCoveragePct, null);
+    check("dsaf-figma-diff-1", figmaEmptyRes.json);
+
+    const figma2VertexRes = runCase({ name: "min-figma-2v", schema: "dsaf-figma-diff-1", args: ["figma-diff", "--tokens", "@/repo", "--runtime", "@/inputs/min-runtime.json", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(figma2VertexRes.json.designMdDrift, undefined);
+    check("dsaf-figma-diff-1", figma2VertexRes.json);
+
+    // 2. dsaf-update-1 with fresh cache omitting cli.reason
+    const updateCacheRes = runCase({ name: "min-update-cached", schema: "dsaf-update-1", args: ["update", "@/repo", "--check", "--offline", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(updateCacheRes.json.cli.reason, undefined);
+    check("dsaf-update-1", updateCacheRes.json);
+
+    // 3. dsaf-finding-baseline-2 and dsaf-baseline-prune-1 with profile: null (--findings array without profile)
+    const baseNullRes = runCase({ name: "min-base-null", schema: "dsaf-finding-baseline-2", args: ["baseline", "write", "@/repo", "--findings", "@/inputs/arr-findings.json", "--out", "@/out/null-base.json", "--json"], exit: [0], read: "@/out/null-base.json" }, minWs);
+    assert.equal(baseNullRes.json.profile, null);
+    check("dsaf-finding-baseline-2", baseNullRes.json);
+
+    const pruneNullRes = runCase({ name: "min-prune-null", schema: "dsaf-baseline-prune-1", args: ["baseline", "prune", "@/repo", "--finding-baseline", "@/out/null-base.json", "--findings", "@/inputs/arr-findings.json", "--out", "@/out/null-pruned.json", "--json"], exit: [0] }, minWs);
+    assert.equal(pruneNullRes.json.baseline.profile, null);
+    check("dsaf-baseline-prune-1", pruneNullRes.json);
+
+    // 4. dsaf-design-md-1 plain Schema B with metadata.*: null & dsaf-ds-manifest-1 without DESIGN.md
+    const dmSchemaBRes = runCase({ name: "min-dm-b", schema: "dsaf-design-md-1", args: ["design-md", "@/repo-schema-b", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(dmSchemaBRes.json.metadata.version, null);
+    check("dsaf-design-md-1", dmSchemaBRes.json);
+
+    const manifestEmptyRes = runCase({ name: "min-ds-manifest-empty", schema: "dsaf-ds-manifest-1", args: ["ds-manifest", "@/repo", "--json"], exit: [0] }, minWs);
+    assert.equal(manifestEmptyRes.json.designMd.file, null);
+    check("dsaf-ds-manifest-1", manifestEmptyRes.json);
+
+    // 5. dsaf-inspect-1 with found: false (element: null) & sparse null typography/colors
+    check("dsaf-inspect-1", {
+      schema: "dsaf-inspect/1",
+      version: "2026.12.4",
+      selector: ".missing",
+      url: "http://127.0.0.1:4173/",
+      found: false,
+      element: null,
+      hints: ["Element not found"],
+    });
+    check("dsaf-inspect-1", {
+      schema: "dsaf-inspect/1",
+      version: "2026.12.4",
+      selector: "div",
+      url: "http://127.0.0.1:4173/",
+      found: true,
+      element: {
+        tag: "div",
+        id: null,
+        role: null,
+        accessibleName: "",
+        bbox: { left: 0, top: 0, width: 10, height: 10 },
+        typography: { fontFamily: null, fontSizePx: null, lineHeightPx: null, fontWeight: null },
+        colors: { color: null, backgroundColor: null, wcagContrast: null, apcaLc: null },
+        cssCustomProperties: {},
+        ariaStates: {},
+        focusable: false,
+      },
+      hints: [],
+    });
+
+    check("dsaf-runtime-2", {
+      schema: "dsaf-runtime/2",
+      browser: "chromium",
+      axeLoaded: false,
+      cdpAttached: false,
+      files: [{
+        file: "http://127.0.0.1:4173/",
+        sourcePath: null,
+        pageErrors: [],
+        consoleErrors: [],
+        hiddenOverlaysCount: 0,
+        storyReadiness: null,
+        webVitals: {},
+        computedVars: {},
+        shell: null,
+        interactions: null,
+        screenshot: null,
+        reducedMotion: null,
+        pixelBehind: [],
+        disabledAudit: {},
+        forcedColors: {},
+        wcag22Probes: {},
+        modalEscapeStack: {},
+        focusPixelDiff: {},
+        textSpacingTorture: {},
+        zoom200Resilience: {},
+        darkLightPatches: {},
+        diacriticsAndStates: {},
+        zeroJsResilience: null,
+        accentArea: null,
+        annotatedScreenshot: null,
+        craftQuality: {},
+        slopScore: {},
+        brandDrift: null,
+        findings: [],
+        checks: [],
+        passed: true,
+        needsReview: [],
+        probeCoverage: [],
+      }],
+      wiringDiff: null,
+      screenshotDiff: null,
+      lighthouse: null,
+      multiPageConsistency: null,
+      brandDrift: null,
+      craftQuality: null,
+      slopScore: null,
+      disabledAudit: null,
+      forcedColors: null,
+      wcag22Probes: null,
+      modalEscapeStack: null,
+      forensicResilience: null,
+      annotatedScreenshots: [],
+      findings: [],
+      allPassed: true,
+      needsReview: [],
+      profile: "wcag22-aa",
+      failOn: "floor",
+    });
+
+    // Round 4 non-happy-path schemas:
+    // 1. dsaf-craft-slop-1 findings without `label` (typography/control-rhythm evaluators)
+    const craftNoLabelRes = runCase({ name: "min-craft-nolabel", schema: "dsaf-craft-slop-1", args: ["craft-slop", "@/inputs/craft-slop-nolabel.json", "--json"], exit: [0, 1] }, minWs);
+    assert.ok(craftNoLabelRes.json.findings.some((f) => f.label === undefined));
+    check("dsaf-craft-slop-1", craftNoLabelRes.json);
+
+    // 2. dsaf-design-md-1 Schema A with nested `tokens.typography` object, scalar/array component entries, and numeric YAML scalars (`weight-*` & component ref)
+    const dmNestedTypoRes = runCase({ name: "min-dm-nested-typo", schema: "dsaf-design-md-1", args: ["design-md", "@/repo-schema-a-nested/DESIGN.md", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(dmNestedTypoRes.json.tokens.components.button, "Primary CTA");
+    assert.equal(Array.isArray(dmNestedTypoRes.json.tokens.components.tags), true);
+    assert.equal(typeof dmNestedTypoRes.json.tokens.typography.body, "object");
+    assert.equal(typeof dmNestedTypoRes.json.tokens.components["button-primary"]["font-weight"], "number");
+    assert.equal(typeof dmNestedTypoRes.json.tokens.flat["typography.weight-regular"], "number");
+    check("dsaf-design-md-1", dmNestedTypoRes.json);
+
+    // 3. dsaf-design-md-1 Schema A with YAML sequence top-level token categories coerced to plain objects
+    const dmSeqRes = runCase({ name: "min-dm-seq", schema: "dsaf-design-md-1", args: ["design-md", "@/repo-schema-a-seq/DESIGN.md", "--json"], exit: [0, 1] }, minWs);
+    assert.equal(Array.isArray(dmSeqRes.json.tokens.colors), false);
+    assert.equal(Array.isArray(dmSeqRes.json.tokens.typography), false);
+    assert.equal(Array.isArray(dmSeqRes.json.tokens.components), false);
+    check("dsaf-design-md-1", dmSeqRes.json);
+  } finally {
+    minWs.cleanup();
+  }
 });

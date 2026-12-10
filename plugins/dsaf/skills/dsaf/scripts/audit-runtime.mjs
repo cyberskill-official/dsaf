@@ -7,8 +7,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
+import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,9 +26,10 @@ import {
   evaluateMultiPageConsistency,
   evaluateSiblingControlRhythm,
   evaluateTypographyCraft,
+  resolveSafeBrandDesignMd,
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
-import { RULE_CATALOG, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { RULE_CATALOG, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 const require = createRequire(import.meta.url);
@@ -958,7 +963,11 @@ export function isConsentOverlayElement(meta) {
 export function normalizeCdpEndpoint(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
-  if (/^\d+$/.test(s)) return `http://127.0.0.1:${s}`;
+  if (/^\d+$/.test(s)) {
+    const p = Number(s);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`Invalid CDP port '${s}': expected 1..65535.`);
+    return `http://127.0.0.1:${p}`;
+  }
   return s;
 }
 
@@ -1151,6 +1160,7 @@ export function parseArgs(argv) {
       "reflow-400": { type: "boolean", default: false },
       "max-accent-area": { type: "string" },
       "annotate-failures": { type: "boolean", default: false },
+      "root-dir": { type: "string" },
       inspect: { type: "boolean", default: false },
       selector: { type: "string" },
       patch: { type: "string" },
@@ -1286,7 +1296,12 @@ export function parseArgs(argv) {
     skipShellCheck: Boolean(values["skip-shell-check"]),
     shell: Boolean(values.shell),
     profile: assertGateProfile(String(values.profile)),
-    ruleSet: parseRuleSet(values["rule-set"]),
+    ruleSet: (() => {
+      if (values["rule-set"] !== undefined && !String(values["rule-set"]).trim()) {
+        throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+      }
+      return parseRuleSet(values["rule-set"]);
+    })(),
     skipInteractions: Boolean(values["skip-interactions"]),
     noSandbox: Boolean(values["no-sandbox"]) || process.env.DSAF_NO_SANDBOX === "1",
     sameOriginOnly: Boolean(values["same-origin-only"]),
@@ -1295,6 +1310,7 @@ export function parseArgs(argv) {
     reflow400: Boolean(values["reflow-400"]),
     maxAccentArea,
     annotateFailures: Boolean(values["annotate-failures"]),
+    rootDir: reqVal("root-dir"),
     inspect: Boolean(values.inspect),
     selector: reqVal("selector"),
     patch: patchVal,
@@ -1316,8 +1332,8 @@ export function parseArgs(argv) {
  */
 function peerDirTrusted(dir) {
   try {
-    const st = statSync(dir);
-    if (!st.isDirectory()) return false;
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
     if (process.platform === "win32") return true;
     // Never a world-writable directory (a shared temp directory) or one owned by another user.
     return !(st.mode & 0o002) && (st.uid === process.getuid() || st.uid === 0);
@@ -1326,8 +1342,22 @@ function peerDirTrusted(dir) {
   }
 }
 
+function isRealSubpath(parentDir, childPath, allowEqual = false) {
+  try {
+    const parentReal = (realpathSync.native || realpathSync)(parentDir);
+    const childReal = (realpathSync.native || realpathSync)(childPath);
+    const ci = process.platform === "darwin" || process.platform === "win32";
+    const rel = relative(ci ? parentReal.toLowerCase() : parentReal, ci ? childReal.toLowerCase() : childReal);
+    if (!rel) return allowEqual;
+    return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
 /** Directories whose node_modules may hold a peer: from the cwd, then each target, up to the first project root. */
 export function collectAncestorDirs(targetPaths = []) {
+  if (process.env.DSAF_NO_TARGET_PEERS === "1") return [];
   const dirs = [];
   const seen = new Set();
   const pushAncestors = (startDir) => {
@@ -1342,7 +1372,6 @@ export function collectAncestorDirs(targetPaths = []) {
     }
   };
   pushAncestors(process.cwd());
-  if (process.env.DSAF_NO_TARGET_PEERS === "1") return dirs;
   for (const t of targetPaths) {
     if (!t || /^(?:https?|data):/i.test(t)) continue;
     let p = t;
@@ -1369,9 +1398,20 @@ export function collectAncestorDirs(targetPaths = []) {
 function resolvePeerDir(dir, pkg) {
   const nodeModules = join(dir, "node_modules");
   const pkgDir = join(nodeModules, pkg);
-  if (!peerDirTrusted(nodeModules) || !peerDirTrusted(pkgDir)) return null;
+  if (!peerDirTrusted(nodeModules)) return null;
+  if (pkg.includes("/") && !peerDirTrusted(dirname(pkgDir))) return null;
+  if (!peerDirTrusted(pkgDir)) return null;
+  if (!isRealSubpath(nodeModules, pkgDir, false)) return null;
+  const pkgJsonPath = join(pkgDir, "package.json");
   try {
-    return JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")).name === pkg ? pkgDir : null;
+    const pkgLst = lstatSync(pkgJsonPath);
+    if (pkgLst.isSymbolicLink() || !pkgLst.isFile() || pkgLst.size > 2_000_000) return null;
+    if (JSON.parse(readFileSync(pkgJsonPath, "utf8")).name !== pkg) return null;
+    try {
+      const entry = require.resolve(pkgDir);
+      if (!isRealSubpath(pkgDir, entry, true)) return null;
+    } catch {}
+    return pkgDir;
   } catch {
     return null;
   }
@@ -1396,7 +1436,19 @@ function loadPeer(names, targetPaths, accept) {
   for (const dir of collectAncestorDirs(targetPaths)) {
     for (const name of names) {
       const pkgDir = resolvePeerDir(dir, name);
-      const mod = pkgDir && attempt(pkgDir, true);
+      if (!pkgDir) continue;
+      let entry = null;
+      try {
+        entry = require.resolve(pkgDir);
+      } catch (err) {
+        loadError ??= `${pkgDir}: ${err?.message ?? err}`;
+        continue;
+      }
+      if (!isRealSubpath(pkgDir, entry, true)) {
+        loadError ??= `${pkgDir}: resolved entrypoint escapes package directory`;
+        continue;
+      }
+      const mod = attempt(pkgDir, true);
       if (mod) return { mod };
     }
   }
@@ -1546,9 +1598,253 @@ async function launchBrowser(pw, browserName = "chromium", explicitPath = null, 
   return launchChromium(pw.chromium, explicitPath, noSandbox);
 }
 
+function canonClosestExisting(absPath) {
+  let cur = resolve(absPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  let baseReal;
+  try {
+    baseReal = (realpathSync.native || realpathSync)(cur);
+  } catch {
+    baseReal = cur;
+  }
+  return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+}
+
+function isLoopbackHostName(rawHost) {
+  const s = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  return s === "localhost" || s.endsWith(".localhost") || s === "127.0.0.1" || s === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s);
+}
+
+function isDisallowedIpv4Runtime(a, b, c, d, blockLoopback = false) {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (blockLoopback && a === 127) return true;
+  if (a === 0 || a === 10 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)) return true;
+  if ((a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return true;
+  if ((a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99)) return true;
+  if ((a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113) || a >= 224) return true;
+  return false;
+}
+
+export function isDisallowedPrivateHost(rawHost, { blockLoopback = false } = {}) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") return true;
+  if (blockLoopback && (host === "localhost" || host.endsWith(".localhost"))) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const [a, b, c, d] = host.split(".").map(Number);
+    return isDisallowedIpv4Runtime(a, b, c, d, blockLoopback);
+  }
+  if (!host.includes(":")) return false;
+  let ipv6 = host;
+  const lastColon = host.lastIndexOf(":");
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return true;
+    const [a, b, c, d] = tail.split(".").map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
+    ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = ipv6.split("::");
+  if (halves.length > 2) return true;
+  const parseParts = (s) => (s === "" ? [] : s.split(":").map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? Number.parseInt(p, 16) : -1)));
+  const left = parseParts(halves[0]);
+  const right = halves.length === 2 ? parseParts(halves[1]) : [];
+  if (left.includes(-1) || right.includes(-1)) return true;
+  const words =
+    halves.length === 2
+      ? left.length + right.length < 8
+        ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
+        : null
+      : left.length === 8
+      ? left
+      : null;
+  if (!words) return true;
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 1) {
+    return blockLoopback;
+  }
+  if (words.every((w) => w === 0)) return true;
+  if ((words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xffc0) === 0xfec0 || (words[0] & 0xfe00) === 0xfc00 || (words[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+  if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true; // Discard-Only 100::/64
+  if (words[0] === 0x2001 && (words[1] === 0 || words[1] === 0x0db8 || (words[1] & 0xfff0) === 0x0010 || (words[1] & 0xfff0) === 0x0020)) {
+    return true; // Teredo (2001::/32), Docs (2001:db8::/32), ORCHID/ORCHIDv2
+  }
+  const ip4 = [words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff];
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0xffff) {
+    return isDisallowedIpv4Runtime(...ip4, blockLoopback);
+  }
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) return true;
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) {
+    return isDisallowedIpv4Runtime(...ip4, blockLoopback);
+  }
+  if (words[0] === 0x0064 && words[1] === 0xff9b) {
+    return words[2] !== 0 || words[3] !== 0 || words[4] !== 0 || words[5] !== 0 || isDisallowedIpv4Runtime(...ip4, blockLoopback);
+  }
+  if (words[0] === 0x2002) return isDisallowedIpv4Runtime(words[1] >> 8, words[1] & 0xff, words[2] >> 8, words[2] & 0xff, blockLoopback);
+  return false;
+}
+
+async function resolveHostDisallowed(rawHost, { blockLoopback = false } = {}) {
+  if (isDisallowedPrivateHost(rawHost, { blockLoopback })) return true;
+  const h = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
+  const addrs = await dnsLookup(h, { all: true }).catch(() => null);
+  if (!Array.isArray(addrs) || addrs.length === 0) return false;
+  const effectiveBlockLoopback = blockLoopback || !(h === "localhost" || h.endsWith(".localhost"));
+  return addrs.some((rec) => isDisallowedPrivateHost(rec.address, { blockLoopback: effectiveBlockLoopback }));
+}
+
+async function resolvePinnedAddresses(rawHost, { blockLoopback = false } = {}) {
+  if (isDisallowedPrivateHost(rawHost, { blockLoopback })) return { blocked: true, addresses: [] };
+  const h = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!h) return { blocked: true, addresses: [] };
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return { blocked: false, addresses: [{ address: h, family: 4 }] };
+  if (h.includes(":")) return { blocked: false, addresses: [{ address: h, family: 6 }] };
+  const addrs = await dnsLookup(h, { all: true }).catch(() => null);
+  const isLocalName = h === "localhost" || h.endsWith(".localhost");
+  if (!Array.isArray(addrs) || addrs.length === 0) {
+    if (!blockLoopback && isLocalName) return { blocked: false, addresses: [{ address: "127.0.0.1", family: 4 }] };
+    return { blocked: false, addresses: [] };
+  }
+  const effectiveBlockLoopback = blockLoopback || !isLocalName;
+  if (addrs.some((rec) => isDisallowedPrivateHost(rec.address, { blockLoopback: effectiveBlockLoopback }))) {
+    return { blocked: true, addresses: [] };
+  }
+  return { blocked: false, addresses: addrs.map((r) => ({ address: r.address, family: r.family })) };
+}
+
+function fetchPinnedHttp(
+  urlObj,
+  {
+    method = "GET",
+    headers = {},
+    body = null,
+    addresses = [],
+    timeoutMs = 15_000,
+    maxBytes = 25 * 1024 * 1024,
+    blockLoopback = true,
+  } = {}
+) {
+  return new Promise((resolveReq, rejectReq) => {
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      return rejectReq(new Error(`DNS resolution returned no addresses for '${urlObj.hostname}'`));
+    }
+    const cleanHost = String(urlObj.hostname || "").replace(/^\[|\]$/g, "");
+    const isHttps = urlObj.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const isIpLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleanHost) || cleanHost.includes(":");
+    const outHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      const lk = String(k).toLowerCase();
+      if (
+        lk === "host" ||
+        lk === "connection" ||
+        lk === "accept-encoding" ||
+        lk === "content-length" ||
+        lk === "transfer-encoding" ||
+        lk === "keep-alive" ||
+        lk === "proxy-connection" ||
+        lk.startsWith(":")
+      ) {
+        continue;
+      }
+      if (v !== undefined && v !== null) outHeaders[lk] = Array.isArray(v) ? v.join(", ") : String(v);
+    }
+    outHeaders.host = urlObj.host;
+    outHeaders["accept-encoding"] = "identity";
+    const bodyBuf = body ? (Buffer.isBuffer(body) ? body : Buffer.from(body)) : null;
+    if (bodyBuf && bodyBuf.length > 0) {
+      outHeaders["content-length"] = String(bodyBuf.length);
+    }
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectReq(err);
+    };
+    const req = mod.request(
+      {
+        host: cleanHost,
+        port: urlObj.port ? Number(urlObj.port) : isHttps ? 443 : 80,
+        path: `${urlObj.pathname}${urlObj.search}`,
+        method,
+        headers: outHeaders,
+        agent: false,
+        ...(isHttps && !isIpLiteral ? { servername: cleanHost } : {}),
+        lookup(_host, opts, cb) {
+          if (typeof opts === "function") {
+            cb = opts;
+            opts = {};
+          }
+          const filtered = opts?.family ? addresses.filter((a) => a.family === opts.family) : addresses;
+          const picked = filtered.length > 0 ? filtered : addresses;
+          if (opts && opts.all) return cb(null, picked.map((a) => ({ address: a.address, family: a.family })));
+          return cb(null, picked[0].address, picked[0].family);
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let exceededLimit = false;
+        res.on("data", (chunk) => {
+          if (exceededLimit || settled) return;
+          total += chunk.length;
+          if (total > maxBytes) {
+            exceededLimit = true;
+            const limitErr = new Error(`Response exceeded ${maxBytes} bytes limit`);
+            fail(limitErr);
+            req.destroy(limitErr);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (settled || exceededLimit) return;
+          settled = true;
+          const flatHeaders = {};
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            const lk = String(k).toLowerCase();
+            if (lk === "transfer-encoding" || lk === "connection" || lk === "keep-alive" || lk === "proxy-connection" || lk === "content-length") {
+              continue;
+            }
+            if (v !== undefined && v !== null) flatHeaders[lk] = Array.isArray(v) ? v.join(", ") : String(v);
+          }
+          resolveReq({
+            status: res.statusCode || 200,
+            headers: flatHeaders,
+            body: Buffer.concat(chunks),
+            location: typeof res.headers?.location === "string" ? res.headers.location : Array.isArray(res.headers?.location) ? res.headers.location[0] || "" : "",
+          });
+        });
+        res.on("error", fail);
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on("socket", (sock) => {
+      const checkAddr = () => {
+        if (sock.remoteAddress && isDisallowedPrivateHost(sock.remoteAddress, { blockLoopback })) {
+          req.destroy(new Error(`Blocked private server IP (${sock.remoteAddress})`));
+        }
+      };
+      if (sock.remoteAddress) checkAddr();
+      else sock.once("connect", checkAddr);
+    });
+    req.on("error", fail);
+    if (bodyBuf && bodyBuf.length > 0) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 // Navigation policy for audited pages: the reason the top-level frame may not go from `base` to `next`, or null.
-// http(s) stays http(s) (any origin unless sameOriginOnly); a file: page stays inside its starting directory tree.
-// ponytail: the file: check compares URL paths, symlinks are not resolved; realpath both sides if that matters.
+// http(s) stays http(s) (any origin unless sameOriginOnly); a file: page stays inside its resolved starting directory tree.
 export function navBlockReason(base, next, sameOriginOnly = false) {
   const cls = (u) => (u.protocol === "http:" || u.protocol === "https:" ? "http(s):" : u.protocol);
   let b;
@@ -1557,7 +1853,7 @@ export function navBlockReason(base, next, sameOriginOnly = false) {
   } catch {
     return null;
   }
-  if (!["http(s):", "file:", "data:"].includes(cls(b))) return null;
+  if (b.protocol === "data:" && cls(b) !== "data:") return null;
   let n;
   try {
     n = new URL(next);
@@ -1565,9 +1861,23 @@ export function navBlockReason(base, next, sameOriginOnly = false) {
     return "unparseable URL";
   }
   if (n.protocol === "about:" || n.protocol === "chrome-error:") return null; // empty / browser error documents
+  if (!["http(s):", "file:", "data:"].includes(cls(b))) {
+    return `disallowed base scheme '${cls(b)}' may not navigate to ${cls(n)}`;
+  }
   if (cls(n) !== cls(b)) return `${cls(b)} page may not navigate to ${cls(n)}`;
-  if (b.protocol === "file:" && (n.host !== b.host || !n.pathname.startsWith(new URL(".", b).pathname))) {
-    return "file outside the starting directory";
+  if (b.protocol === "file:") {
+    if (n.host !== b.host) return "file outside the starting directory";
+    try {
+      const baseDirReal = canonClosestExisting(fileURLToPath(new URL(".", b)));
+      const nextReal = canonClosestExisting(fileURLToPath(n));
+      const ci = process.platform === "darwin" || process.platform === "win32";
+      const rel = relative(ci ? baseDirReal.toLowerCase() : baseDirReal, ci ? nextReal.toLowerCase() : nextReal);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        return "file outside the starting directory";
+      }
+    } catch {
+      return "file outside the starting directory";
+    }
   }
   if (sameOriginOnly && cls(b) === "http(s):" && n.origin !== b.origin) return "--same-origin-only: leaves the starting origin";
   return null;
@@ -1579,52 +1889,316 @@ export const NAV_POLICY_NOTE = "dsaf navigation policy: ";
 // audit did not open are closed. Each event is pushed once to `notes`. arm() is called after the initial navigation:
 // from then on the landed URL is the base, so server redirects during the first load (login/SSO) are not blocked.
 // With --cdp only the audited tab's navigations are cancelled; nothing is closed or blanked in the user's browser.
-async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = false, notes = [] } = {}) {
+async function installNavPolicy(page, startUrl, { cdp = false, sameOriginOnly = false, blockPrivateHosts = process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1", notes = [] } = {}) {
   let base = startUrl;
   let armed = false;
+  let disposed = false;
+  let cdpDisallowed = false;
+  let blockedInitial = false;
+  const baseHost = (() => {
+    try {
+      return new URL(startUrl).hostname;
+    } catch {
+      return "";
+    }
+  })();
+  const baseIsLoopback = isLoopbackHostName(baseHost);
+  const privateReasonFor = (urlStr) => {
+    if (!blockPrivateHosts || !/^(?:https?|wss?):/i.test(urlStr)) return null;
+    try {
+      const u = new URL(urlStr);
+      if (isDisallowedPrivateHost(u.hostname, { blockLoopback: !baseIsLoopback })) {
+        return `disallowed private host '${u.hostname}'`;
+      }
+    } catch {}
+    return null;
+  };
+  const privateReasonForAsync = async (urlStr) => {
+    if (!blockPrivateHosts || !/^(?:https?|wss?):/i.test(urlStr)) return null;
+    try {
+      const u = new URL(urlStr);
+      if (await resolveHostDisallowed(u.hostname, { blockLoopback: !baseIsLoopback })) {
+        return `disallowed private host '${u.hostname}'`;
+      }
+    } catch {
+      return "unparseable URL";
+    }
+    return null;
+  };
+  const sameOriginViolation = (urlStr) => {
+    if (!sameOriginOnly || !/^(?:https?|wss?):/i.test(urlStr)) return null;
+    let b;
+    let u;
+    try {
+      b = new URL(base);
+      u = new URL(urlStr);
+    } catch {
+      return "unparseable URL";
+    }
+    if (b.protocol !== "http:" && b.protocol !== "https:") {
+      return "--same-origin-only: leaves the starting scheme";
+    }
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.origin !== b.origin ? "--same-origin-only: leaves the starting origin" : null;
+    }
+    if (u.protocol === "ws:" || u.protocol === "wss:") {
+      return u.host !== b.host || (b.protocol === "https:" && u.protocol === "ws:")
+        ? "--same-origin-only: WebSocket leaves the starting origin"
+        : null;
+    }
+    return null;
+  };
   const note = (what, url) => {
     const msg = `${NAV_POLICY_NOTE}${what}: ${String(url).slice(0, 300)}`;
     if (!notes.includes(msg)) notes.push(msg);
   };
-  const onRoute = async (route) => {
-    const req = route.request();
-    let top = req.isNavigationRequest();
-    if (top) {
-      try {
-        top = req.frame().parentFrame() === null;
-      } catch {}
+  const blockInitialOrNav = (route, isNav, isTop, label, targetUrl) => {
+    note(label, targetUrl);
+    if (!isNav) return route.abort("blockedbyclient").catch(() => {});
+    if (!armed && isTop) {
+      blockedInitial = true;
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Blocked</title><body></body>" }).catch(() => {});
     }
-    const why = top ? navBlockReason(base, req.url(), armed && sameOriginOnly) : null;
-    if (!why) return route.fallback().catch(() => {});
-    note(`blocked navigation (${why})`, req.url());
-    // 204 cancels the navigation and keeps the current document; an aborted request would replace it with an error page.
     return route.fulfill({ status: 204, body: "" }).catch(() => {});
   };
+  const routeTarget = !cdp && typeof page.context === "function" && page.context() ? page.context() : page;
+  const onRoute = async (route) => {
+    if (disposed) return route.fallback().catch(() => {});
+    const req = route.request();
+    if (!cdp) {
+      if (typeof req.serviceWorker === "function" && req.serviceWorker()) {
+        note("blocked service worker request", req.url());
+        return route.abort("blockedbyclient").catch(() => {});
+      }
+      let reqPage = null;
+      let framePending = false;
+      try {
+        reqPage = req.frame()?.page?.() || null;
+      } catch (err) {
+        if (req.isNavigationRequest() || /before the frame is created/i.test(err?.message || "")) {
+          framePending = true;
+        }
+      }
+      if (framePending || (reqPage && reqPage !== page)) {
+        note("blocked popup request", req.url());
+        return route.abort("blockedbyclient").catch(() => {});
+      }
+    }
+    const isNav = req.isNavigationRequest();
+    let top = true;
+    try {
+      top = req.frame().parentFrame() === null;
+    } catch {}
+    if (blockPrivateHosts && /^https?:/i.test(req.url())) {
+      const MAX_HOPS = 5;
+      let curUrl;
+      try {
+        curUrl = new URL(req.url());
+      } catch {
+        return blockInitialOrNav(route, isNav, top, "blocked invalid URL", req.url());
+      }
+      let curMethod = req.method();
+      let curHeaders = await req.allHeaders().catch(() => req.headers());
+      let curBody = curMethod !== "GET" && curMethod !== "HEAD" ? req.postDataBuffer() : null;
+      for (let hop = 0; hop <= MAX_HOPS; hop++) {
+        if (curUrl.protocol !== "http:" && curUrl.protocol !== "https:") {
+          return blockInitialOrNav(route, isNav, top, `blocked disallowed scheme '${curUrl.protocol}'`, curUrl.href);
+        }
+        const navWhy = isNav ? navBlockReason(base, curUrl.href, sameOriginOnly) : sameOriginViolation(curUrl.href);
+        if (navWhy) {
+          return blockInitialOrNav(route, isNav, top, `blocked ${isNav ? (top ? "navigation" : "subframe navigation") : "request"} (${navWhy})`, curUrl.href);
+        }
+        const pinned = await resolvePinnedAddresses(curUrl.hostname, { blockLoopback: !baseIsLoopback });
+        if (pinned.blocked) {
+          return blockInitialOrNav(route, isNav, top, `blocked private ${top && isNav ? "navigation" : "request"} (${curUrl.hostname})`, curUrl.href);
+        }
+        if (pinned.addresses.length === 0) {
+          return route.abort("namenotresolved").catch(() => {});
+        }
+        let resp;
+        try {
+          resp = await fetchPinnedHttp(curUrl, {
+            method: curMethod,
+            headers: curHeaders,
+            body: curBody,
+            addresses: pinned.addresses,
+            blockLoopback: !baseIsLoopback,
+          });
+        } catch {
+          return route.abort("failed").catch(() => {});
+        }
+        const status = resp.status;
+        const loc = status >= 300 && status < 400 ? resp.location : "";
+        if (loc && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+          if (hop >= MAX_HOPS) {
+            return blockInitialOrNav(route, isNav, top, `blocked redirect loop (> ${MAX_HOPS} hops)`, curUrl.href);
+          }
+          let nextUrl;
+          try {
+            nextUrl = new URL(loc, curUrl.href);
+          } catch {
+            return blockInitialOrNav(route, isNav, top, "blocked invalid redirect Location", loc);
+          }
+          if (nextUrl.origin !== curUrl.origin && curHeaders) {
+            const stripped = { ...curHeaders };
+            for (const k of Object.keys(stripped)) {
+              const lk = k.toLowerCase();
+              if (lk === "authorization" || lk === "cookie" || lk === "proxy-authorization") delete stripped[k];
+            }
+            curHeaders = stripped;
+          }
+          if (status === 301 || status === 302 || status === 303) {
+            curMethod = "GET";
+            curBody = null;
+            if (curHeaders) {
+              const noCt = { ...curHeaders };
+              for (const k of Object.keys(noCt)) {
+                if (k.toLowerCase() === "content-type") delete noCt[k];
+              }
+              curHeaders = noCt;
+            }
+          }
+          curUrl = nextUrl;
+          continue;
+        }
+        const fulfillOpts = {
+          status: resp.status,
+          headers: resp.headers,
+          ...(resp.status === 204 || resp.status === 304 ? {} : { body: resp.body }),
+        };
+        return route.fulfill(fulfillOpts).catch(() => {});
+      }
+      return route.abort("blockedbyclient").catch(() => {});
+    }
+    if (!isNav) return route.fallback().catch(() => {});
+    const why = navBlockReason(base, req.url(), sameOriginOnly);
+    if (!why) return route.fallback().catch(() => {});
+    return blockInitialOrNav(route, true, top, `blocked ${top ? "navigation" : "subframe navigation"} (${why})`, req.url());
+  };
+  const onResponse = blockPrivateHosts && !cdp
+    ? async (resp) => {
+        if (disposed) return;
+        try {
+          const sa = await resp.serverAddr();
+          if (sa?.ipAddress && isDisallowedPrivateHost(sa.ipAddress, { blockLoopback: !baseIsLoopback })) {
+            blockedInitial = true;
+            note(`blocked private server IP (${sa.ipAddress})`, resp.url());
+            if (!disposed) await page.goto("about:blank").catch(() => {});
+          }
+        } catch {}
+      }
+    : null;
+  const wsAttached = blockPrivateHosts && typeof routeTarget.routeWebSocket === "function";
+  const onWs = wsAttached
+    ? async (ws) => {
+        if (disposed) return ws.close({ code: 1001, reason: "disposed" }).catch(() => {});
+        if (!cdp) {
+          let wsPage = null;
+          try {
+            wsPage = typeof ws.page === "function" ? ws.page() : null;
+          } catch {}
+          if (wsPage && wsPage !== page) {
+            note("blocked popup WebSocket", ws.url());
+            return ws.close({ code: 1008, reason: "popup blocked" }).catch(() => {});
+          }
+        }
+        const uStr = ws.url();
+        const origWhy = sameOriginViolation(uStr);
+        if (origWhy) {
+          note(`blocked WebSocket (${origWhy})`, uStr);
+          return ws.close({ code: 1008, reason: "origin policy" }).catch(() => {});
+        }
+        let wu;
+        try {
+          wu = new URL(uStr);
+        } catch {
+          return ws.close({ code: 1008, reason: "invalid url" }).catch(() => {});
+        }
+        if (await resolveHostDisallowed(wu.hostname, { blockLoopback: !baseIsLoopback })) {
+          note(`blocked private WebSocket (${wu.hostname})`, uStr);
+          return ws.close({ code: 1008, reason: "private host" }).catch(() => {});
+        }
+        const cleanWsHost = wu.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+        const isWsIp = isIP(cleanWsHost) !== 0;
+        const isWsLocalhost = cleanWsHost === "localhost";
+        if (!isWsIp && !(baseIsLoopback && isWsLocalhost)) {
+          note(`blocked unpinned WebSocket (${wu.hostname})`, uStr);
+          return ws.close({ code: 1008, reason: "unpinned host" }).catch(() => {});
+        }
+        try {
+          const srv = ws.connectToServer();
+          ws.onMessage((msg) => { try { srv.send(msg); } catch {} });
+          srv.onMessage((msg) => { try { ws.send(msg); } catch {} });
+          ws.onClose((code, reason) => { try { srv.close({ code, reason }); } catch {} });
+          srv.onClose((code, reason) => { try { ws.close({ code, reason }); } catch {} });
+        } catch {
+          try { ws.close({ code: 1011, reason: "upstream failed" }); } catch {}
+        }
+      }
+    : null;
+  if (onWs) {
+    await routeTarget.routeWebSocket("**/*", onWs);
+  }
   // Redirect hops and data:/blob: navigations never reach the route handler, so the committed URL is checked too.
+  const applyCommittedViolation = (frame, isTop, why) => {
+    if (!why || disposed) return;
+    if (!armed) blockedInitial = true;
+    note(
+      isTop ? `page left the audited location (${why})${cdp ? "" : "; tab blanked"}` : `blocked subframe navigation (${why})${cdp ? "" : "; frame blanked"}`,
+      frame.url()
+    );
+    if (cdp) cdpDisallowed = true;
+    else (isTop ? page : frame).goto("about:blank").catch(() => {});
+  };
   const onNavigated = (frame) => {
-    if (!armed || frame.parentFrame() !== null) return;
-    const why = navBlockReason(base, frame.url(), sameOriginOnly);
-    if (!why) return;
-    note(`page left the audited location (${why})${cdp ? "" : "; tab blanked"}`, frame.url());
-    if (!cdp) page.goto("about:blank").catch(() => {});
+    let isTop = true;
+    try {
+      isTop = frame.parentFrame() === null;
+    } catch {}
+    const u = frame.url();
+    const syncWhy = navBlockReason(base, u, sameOriginOnly) || privateReasonFor(u);
+    if (syncWhy) return applyCommittedViolation(frame, isTop, syncWhy);
+    if (blockPrivateHosts) {
+      void privateReasonForAsync(u).then((asyncWhy) => applyCommittedViolation(frame, isTop, asyncWhy));
+    }
   };
   const onPopup = (p) => {
     if (p === page) return;
     note("closed popup", p.url() || "about:blank");
     p.close().catch(() => {});
   };
-  await page.route("**/*", onRoute);
+  await routeTarget.route("**/*", onRoute);
+  if (onResponse) page.on("response", onResponse);
   page.on("framenavigated", onNavigated);
-  if (!cdp) page.context().on("page", onPopup);
+  if (!cdp) routeTarget.on("page", onPopup);
   return {
-    arm() {
+    async arm() {
       const landed = page.url();
-      if (!armed && landed && !landed.startsWith("about:") && !navBlockReason(base, landed, false)) base = landed;
+      const badInitial =
+        landed && !landed.startsWith("about:")
+          ? navBlockReason(base, landed, sameOriginOnly) || (await privateReasonForAsync(landed))
+          : null;
+      if (badInitial) {
+        blockedInitial = true;
+        note(`page left the audited location (${badInitial})${cdp ? "" : "; tab blanked"}`, landed);
+        if (cdp) cdpDisallowed = true;
+        else await page.goto("about:blank").catch(() => {});
+      } else if (!armed && landed && !landed.startsWith("about:") && !sameOriginOnly) {
+        base = landed;
+      }
       armed = true;
     },
+    hasCdpViolation: () => cdpDisallowed,
+    hasBlockedInitial: () => blockedInitial,
     async dispose() {
+      disposed = true;
+      if (!cdp) routeTarget.off("page", onPopup);
       page.off("framenavigated", onNavigated);
-      await page.unroute("**/*", onRoute).catch(() => {});
+      if (onResponse) page.off("response", onResponse);
+      if (onWs && typeof routeTarget.unrouteWebSocket === "function") {
+        await routeTarget.unrouteWebSocket("**/*", onWs).catch(() => {});
+      }
+      await routeTarget.unroute("**/*", onRoute).catch(() => {});
     },
   };
 }
@@ -1734,7 +2308,10 @@ export function findAxe(explicitPath, targetPaths = []) {
   for (const dir of collectAncestorDirs(targetPaths)) {
     const pkgDir = resolvePeerDir(dir, "axe-core");
     for (const p of pkgDir ? [join(pkgDir, "axe.min.js"), join(pkgDir, "axe.js")] : []) {
-      if (existsSync(p)) return p;
+      try {
+        const st = lstatSync(p);
+        if (!st.isSymbolicLink() && st.isFile() && isRealSubpath(pkgDir, p, false)) return p;
+      } catch {}
     }
   }
   return null;
@@ -1784,25 +2361,138 @@ function canonFilePath(rawPath) {
   }
 }
 
+class StorybookSecurityError extends Error {}
+
+async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1" } = {}) {
+  const MAX_HOPS = 5;
+  const MAX_BYTES = 5_000_000;
+  let curUrl = new URL(probeUrl);
+  const startIsLoopback = isLoopbackHostName(curUrl.hostname);
+  for (let hop = 0; hop <= MAX_HOPS; hop++) {
+    if (curUrl.protocol !== "http:" && curUrl.protocol !== "https:") {
+      throw new StorybookSecurityError(`Disallowed URL scheme '${curUrl.protocol}' for '--storybook' redirect.`);
+    }
+    const blockLoopback = hop === 0 ? false : !startIsLoopback;
+    if (blockPrivateHosts) {
+      const pinned = await resolvePinnedAddresses(curUrl.hostname, { blockLoopback });
+      if (pinned.blocked) {
+        throw new StorybookSecurityError(`Disallowed private or metadata host for '--storybook': ${curUrl.hostname}`);
+      }
+      if (pinned.addresses.length === 0) return null;
+      let resp;
+      try {
+        resp = await fetchPinnedHttp(curUrl, {
+          method: "GET",
+          addresses: pinned.addresses,
+          timeoutMs: 15_000,
+          maxBytes: MAX_BYTES,
+          blockLoopback,
+        });
+      } catch (err) {
+        if (/Blocked private server IP/i.test(err?.message || "")) {
+          throw new StorybookSecurityError(err.message);
+        }
+        return null;
+      }
+      const status = resp.status;
+      if (resp.location && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+        if (hop >= MAX_HOPS) {
+          throw new StorybookSecurityError(`Blocked '--storybook' redirect loop (> ${MAX_HOPS} hops) from ${probeUrl}`);
+        }
+        try {
+          curUrl = new URL(resp.location, curUrl.href);
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      if (status < 200 || status >= 300) return null;
+      try {
+        return JSON.parse(resp.body.toString("utf8"));
+      } catch {
+        return null;
+      }
+    }
+    const res = await fetch(curUrl.href, {
+      redirect: "manual",
+      signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined,
+    }).catch(() => null);
+    if (!res) return null;
+    const status = typeof res.status === "number" ? res.status : res.ok ? 200 : 400;
+    const loc = typeof res.headers?.get === "function" ? res.headers.get("location") : "";
+    if (loc && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+      if (hop >= MAX_HOPS) {
+        throw new StorybookSecurityError(`Blocked '--storybook' redirect loop (> ${MAX_HOPS} hops) from ${probeUrl}`);
+      }
+      try {
+        curUrl = new URL(loc, curUrl.href);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (!res.ok) return null;
+    const contentLength = typeof res.headers?.get === "function" ? Number(res.headers.get("content-length")) : NaN;
+    if (Number.isFinite(contentLength) && contentLength > MAX_BYTES) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_BYTES) {
+              await reader.cancel().catch(() => {});
+              return null;
+            }
+            chunks.push(value);
+          }
+        }
+        return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+      } catch {
+        return null;
+      }
+    }
+    if (typeof res.text === "function") {
+      const txt = await res.text().catch(() => null);
+      if (typeof txt !== "string" || Buffer.byteLength(txt, "utf8") > MAX_BYTES) return null;
+      try {
+        return JSON.parse(txt);
+      } catch {
+        return null;
+      }
+    }
+    return await res.json().catch(() => null);
+  }
+  return null;
+}
+
 async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
   let baseUrl = null;
   let indexData = null;
   const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
   if (/^https?:\/\//i.test(storybookArg)) {
     const parsedUrl = new URL(storybookArg);
+    const blockPrivateHosts = process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1";
+    if (blockPrivateHosts && (await resolveHostDisallowed(parsedUrl.hostname, { blockLoopback: false }))) {
+      throw new Error(`Disallowed private or metadata host for '--storybook': ${parsedUrl.hostname}`);
+    }
     parsedUrl.search = "";
     parsedUrl.hash = "";
     const clean = parsedUrl.toString().replace(/\/$/, "");
     for (const suffix of /\.json$/i.test(clean) ? [""] : ["/index.json", "/stories.json"]) {
       const probe = `${clean}${suffix}`;
-      const res = await fetch(probe).catch(() => null);
-      if (res && res.ok) {
-        const fetchedJson = await res.json().catch(() => null);
-        if (isPlainObj(fetchedJson)) {
-          indexData = fetchedJson;
-          baseUrl = clean.replace(/\/[^/]+\.json$/i, "");
-          break;
-        }
+      const fetchedJson = await fetchStorybookJson(probe, { blockPrivateHosts });
+      if (isPlainObj(fetchedJson)) {
+        indexData = fetchedJson;
+        baseUrl = clean.replace(/\/[^/]+\.json$/i, "");
+        break;
       }
     }
     if (!indexData) {
@@ -1813,6 +2503,16 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     }
   } else {
     const absJson = /^file:/i.test(storybookArg) ? fileURLToPath(new URL(storybookArg)) : resolve(storybookArg);
+    if (!existsSync(absJson)) {
+      throw new Error(`Storybook index JSON not found: ${absJson}`);
+    }
+    const jsonSt = statSync(absJson);
+    if (!jsonSt.isFile()) {
+      throw new Error(`Storybook index path is not a regular file: ${absJson}`);
+    }
+    if (jsonSt.size > 20_000_000) {
+      throw new Error(`Storybook index JSON exceeds 20 MB limit (${jsonSt.size} bytes): ${absJson}`);
+    }
     const parsedJson = JSON.parse(readFileSync(absJson, "utf8"));
     if (!isPlainObj(parsedJson)) {
       throw new Error(`Invalid Storybook index JSON in ${absJson}: expected a JSON object.`);
@@ -6940,12 +7640,12 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
   if (!browser || !targetUrl || /^cdp:/i.test(targetUrl)) {
     return { checked: false, skippedReason: "cdp_or_missing_url", findings: [], passed: true };
   }
-  const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, viewport: { width: 1440, height: 900 } });
+  const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   const zPage = await ctx.newPage();
   try {
     const zNav = await installNavPolicy(zPage, targetUrl, { sameOriginOnly: opts.sameOriginOnly, notes: opts.navNotes });
     await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
-    zNav.arm();
+    await zNav.arm();
     const snap = await zPage.evaluate(() => {
       const txt = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
       const bodyHeight = document.body ? document.body.getBoundingClientRect().height : 0;
@@ -7003,13 +7703,60 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
   }
 }
 
+function validateOutputAgainstRoots(targetPath, label, guardRoots = []) {
+  const roots = Array.isArray(guardRoots) ? guardRoots.filter(Boolean) : [];
+  if (roots.length === 0) return assertWritableOutputFile(targetPath, label);
+  let out = null;
+  for (const rootDir of roots) {
+    out = assertWritableOutputFile(targetPath, label, { rootDir });
+  }
+  return out;
+}
+
+function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
+  const absOut = validateOutputAgainstRoots(destPath, label, guardRoots);
+  mkdirSync(dirname(absOut), { recursive: true });
+  validateOutputAgainstRoots(destPath, label, guardRoots);
+  try {
+    if (lstatSync(absOut).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(absOut, flags, 0o666);
+  } catch (err) {
+    if (err?.code === "ELOOP") throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+    }
+    const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
+    let offset = 0;
+    while (offset < raw.length) {
+      const wrote = writeSync(fd, raw, offset, raw.length - offset);
+      if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
+      offset += wrote;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return absOut;
+}
+
 /**
  * Probe 1j (Wave 6): Capture failure-overlay screenshot (`--annotate-failures`).
  */
-export async function captureAnnotatedFailureScreenshot(page, boxes = [], outPath) {
+export async function captureAnnotatedFailureScreenshot(page, boxes = [], outPath, opts = {}) {
   if (!outPath) return null;
-  const resolvedOut = resolve(outPath);
-  mkdirSync(dirname(resolvedOut), { recursive: true });
+  const label = opts.label || "--annotate-failures";
+  const guardRoots = Array.isArray(opts.guardRoots) ? opts.guardRoots : opts.rootDir ? [opts.rootDir] : [];
+  const resolvedOut = validateOutputAgainstRoots(outPath, label, guardRoots);
   const items = boxes.filter((b) => b && b.bbox && b.bbox.width > 0 && b.bbox.height > 0).slice(0, 32);
   await page.evaluate((list) => {
     for (const el of document.querySelectorAll('[data-dsaf-annotation="1"]')) el.remove();
@@ -7026,9 +7773,9 @@ export async function captureAnnotatedFailureScreenshot(page, boxes = [], outPat
       (document.body || document.documentElement).appendChild(div);
     }
   }, items);
+  let pngBuf;
   try {
-    await captureStabilizedScreenshot(page, { path: resolvedOut, fullPage: false, mask: null });
-    return resolvedOut;
+    pngBuf = await captureStabilizedScreenshot(page, { fullPage: false, mask: null });
   } finally {
     await page
       .evaluate(() => {
@@ -7036,6 +7783,7 @@ export async function captureAnnotatedFailureScreenshot(page, boxes = [], outPat
       })
       .catch(() => {});
   }
+  return writeValidatedBinaryFile(resolvedOut, pngBuf, label, guardRoots);
 }
 
 /**
@@ -7637,15 +8385,59 @@ export async function auditFocusNotObscured(page, opts = {}) {
         }
         const fr = el.getBoundingClientRect();
         if (fr.width <= 0 || fr.height <= 0) continue;
-        const elZRaw = parseInt(String(getComputedStyle(el).zIndex || "0"), 10);
-        const elZ = Number.isFinite(elZRaw) ? elZRaw : 0;
+        const isStackingCtx = (node) => {
+          if (!node || node.nodeType !== 1) return false;
+          if (node === document.documentElement) return true;
+          const cs = getComputedStyle(node);
+          if (cs.position === "fixed" || cs.position === "sticky") return true;
+          if ((cs.position === "relative" || cs.position === "absolute") && cs.zIndex !== "auto") return true;
+          if (parseFloat(cs.opacity) < 1) return true;
+          if (cs.transform !== "none" || cs.filter !== "none" || cs.backdropFilter !== "none") return true;
+          if (cs.clipPath !== "none" || cs.isolation === "isolate" || cs.mixBlendMode !== "normal") return true;
+          if (cs.contain && /(?:layout|paint|strict|content)/.test(cs.contain)) return true;
+          if (cs.containerType && cs.containerType !== "normal") return true;
+          if (cs.zIndex !== "auto" && node.parentElement) {
+            const pcs = getComputedStyle(node.parentElement);
+            if (pcs.display.includes("flex") || pcs.display.includes("grid")) return true;
+          }
+          return false;
+        };
+        const stackingChain = (node) => {
+          const chain = [];
+          let cur = node;
+          while (cur && cur.nodeType === 1) {
+            if (cur === node || isStackingCtx(cur)) chain.push(cur);
+            cur = cur.parentElement;
+          }
+          return chain.reverse();
+        };
+        const elChain = stackingChain(el);
+        const canLayerCoverEl = (slEl) => {
+          const slChain = stackingChain(slEl);
+          let commonIdx = 0;
+          while (commonIdx + 1 < slChain.length && commonIdx + 1 < elChain.length && slChain[commonIdx + 1] === elChain[commonIdx + 1]) {
+            commonIdx++;
+          }
+          const repA = slChain[commonIdx + 1] || slEl;
+          const repB = elChain[commonIdx + 1] || el;
+          const zAraw = parseInt(String(getComputedStyle(repA).zIndex || "0"), 10);
+          const zA = Number.isFinite(zAraw) ? zAraw : 0;
+          if (!isStackingCtx(repB)) {
+            if (zA < 0) return false;
+            if (zA > 0) return true;
+            if (getComputedStyle(repB).position === "static") return true;
+            return Boolean(repA.compareDocumentPosition(repB) & Node.DOCUMENT_POSITION_PRECEDING);
+          }
+          const zBraw = parseInt(String(getComputedStyle(repB).zIndex || "0"), 10);
+          const zB = Number.isFinite(zBraw) ? zBraw : 0;
+          if (zA !== zB) return zA > zB;
+          return Boolean(repA.compareDocumentPosition(repB) & Node.DOCUMENT_POSITION_PRECEDING);
+        };
         const coveringNow = () => {
           const covering = [];
           for (const sl of getStickyLayers()) {
             if (sl.el === el || sl.el.contains(el) || el.contains(sl.el)) continue;
-            const posRel = sl.el.compareDocumentPosition(el);
-            const stickyAfterInDom = Boolean(posRel & Node.DOCUMENT_POSITION_PRECEDING);
-            if (sl.z < elZ || (sl.z === elZ && !stickyAfterInDom && getComputedStyle(el).position !== "static")) continue;
+            if (!canLayerCoverEl(sl.el)) continue;
             covering.push(sl.rect);
           }
           return covering;
@@ -10893,7 +11685,7 @@ async function captureWiringInventory(page, target, sameOriginOnly = false) {
 
 async function captureWiringInventoryOf(page, url, nav) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
-  nav.arm();
+  await nav.arm();
   await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
   await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => null);
   if (/^https?:\/\//i.test(url)) await page.waitForTimeout(250);
@@ -11028,15 +11820,29 @@ async function runSelfTest() {
       // The package.json name is checked before anything is required.
       assert.equal(loadPeer(["dsaf-selftest-renamed"], [foreign], Boolean).loadError, null, "a package whose name does not match must not load");
       assert.equal(existsSync(marker), false);
-      // The MCP server's child never takes peers from the target.
+      // The MCP server's child never takes peers from the target OR cwd.
       process.env.DSAF_NO_TARGET_PEERS = "1";
       try {
-        assert.ok(!collectAncestorDirs([foreign]).includes(foreign), "DSAF_NO_TARGET_PEERS=1 must drop target directories");
+        assert.deepEqual(collectAncestorDirs([foreign]), [], "DSAF_NO_TARGET_PEERS=1 must drop both cwd and target directories");
         assert.equal(loadPeer(["dsaf-selftest-peer"], [foreign], Boolean).mod, null);
         assert.equal(existsSync(marker), false, "MCP path must not execute the target's peer");
       } finally {
         delete process.env.DSAF_NO_TARGET_PEERS;
       }
+      // Symlinked peer dirs and package.json main fields escaping node_modules must be rejected.
+      const escapePeerDir = join(foreign, "node_modules", "dsaf-escape-peer");
+      mkdirSync(escapePeerDir, { recursive: true });
+      writeFileSync(join(sec, "evil-peer.js"), `require("fs").appendFileSync(${JSON.stringify(marker)}, "evil-main\\n");\n`);
+      writeFileSync(join(escapePeerDir, "package.json"), JSON.stringify({ name: "dsaf-escape-peer", main: "../../../evil-peer.js" }));
+      assert.equal(resolvePeerDir(foreign, "dsaf-escape-peer"), null, "package.json main escaping pkgDir must be rejected");
+      assert.equal(loadPeer(["dsaf-escape-peer"], [foreign], Boolean).mod, null);
+      const symPeerDir = join(foreign, "node_modules", "dsaf-sym-peer");
+      mkdirSync(join(sec, "outside-sym-peer"), { recursive: true });
+      writeFileSync(join(sec, "outside-sym-peer", "package.json"), JSON.stringify({ name: "dsaf-sym-peer", main: "index.js" }));
+      writeFileSync(join(sec, "outside-sym-peer", "index.js"), "module.exports = {};\n");
+      symlinkSync(join(sec, "outside-sym-peer"), symPeerDir);
+      assert.equal(resolvePeerDir(foreign, "dsaf-sym-peer"), null, "symlinked peer directory must be rejected");
+      assert.equal(existsSync(marker), false);
       // A world-writable ancestor (a shared temp directory) or its node_modules is never a module source.
       if (process.platform !== "win32") {
         const shared = join(sec, "shared");
@@ -12402,6 +13208,25 @@ async function runSelfTest() {
     // R57 (A3-M5 unreachable .json Storybook URL rejects, A3-L2 .HTM collection, A3-M4 validateShellStateSnapshot):
     {
       const { createServer } = await import("node:http");
+      const srv302 = createServer((_req, res) => {
+        res.writeHead(302, { Location: "http://169.254.169.254/latest/index.json" });
+        res.end();
+      });
+      await new Promise((resOk) => srv302.listen(0, "127.0.0.1", resOk));
+      const prevBlockEnv = process.env.DSAF_BLOCK_PRIVATE_HOSTS;
+      process.env.DSAF_BLOCK_PRIVATE_HOSTS = "1";
+      try {
+        const port302 = srv302.address().port;
+        await assert.rejects(
+          resolveStorybookUrls(`http://127.0.0.1:${port302}/index.json`, 10),
+          /Disallowed private or metadata host/i,
+          "R14-SEC-H2: Storybook redirect to 169.254.169.254 must reject under DSAF_BLOCK_PRIVATE_HOSTS=1"
+        );
+      } finally {
+        if (prevBlockEnv === undefined) delete process.env.DSAF_BLOCK_PRIVATE_HOSTS;
+        else process.env.DSAF_BLOCK_PRIVATE_HOSTS = prevBlockEnv;
+        await new Promise((resClose) => srv302.close(resClose));
+      }
       const srv404 = createServer((_req, res) => {
         res.writeHead(404);
         res.end("Not found");
@@ -12576,6 +13401,43 @@ async function runSelfTest() {
         assert.ok(navBlockReason(navLocal, new URL("../secret.html", navLocal).href), "file: page must stay inside its starting directory");
         assert.ok(navBlockReason(navLocal, new URL("%2e%2e/secret.html", navLocal).href));
         assert.ok(navBlockReason(navLocal, "https://a.test/"));
+        const symNavSite = join(scratch, "nav-sym", "site");
+        const symNavOutside = join(scratch, "nav-sym", "outside");
+        mkdirSync(symNavSite, { recursive: true });
+        mkdirSync(symNavOutside, { recursive: true });
+        writeFileSync(join(symNavOutside, "secret.html"), "<!doctype html><title>s</title>");
+        symlinkSync(symNavOutside, join(symNavSite, "sym"));
+        assert.ok(
+          navBlockReason(pathToFileURL(join(symNavSite, "index.html")).href, pathToFileURL(join(symNavSite, "sym", "secret.html")).href),
+          "file: navigation through symlink pointing outside starting directory must be blocked"
+        );
+        assert.ok(navBlockReason("about:blank", "file:" + "///nonexistent/secret.html", true), "R10-SEC-H5: about:blank -> file: must be blocked");
+        assert.ok(navBlockReason("blob:https://a.test/1", "https://evil.test", true), "R10-SEC-H5: blob: base scheme must fail closed");
+        for (const h of [
+          "[::ffff:a9fe:a9fe]",
+          "[0:0:0:0:0:ffff:169.254.169.254]",
+          "[::ffff:6464:64c8]",
+          "[::a9fe:a9fe]",
+          "[fd00:ec2::254]",
+          "[2001::a9fe:a9fe]",
+          "[64:ff9b::1:169.254.169.254]",
+          "[64:ff9b:1::1]",
+          "[100::1]",
+          "[2001:db8::1]",
+          "198.18.0.1",
+          "192.88.99.1",
+          "10.0.0.1",
+          "0.0.0.0",
+        ]) {
+          assert.equal(isDisallowedPrivateHost(h), true, `R11-SEC-H1/R12-SEC-M1: must flag ${h} as disallowed private/metadata host`);
+        }
+        assert.equal(isDisallowedPrivateHost("localhost"), false);
+        assert.equal(isDisallowedPrivateHost("localhost", { blockLoopback: true }), true, "R12-SEC-H2: blockLoopback must block localhost");
+        assert.equal(isDisallowedPrivateHost("localhost.", { blockLoopback: true }), true, "R12-SEC-H2: blockLoopback must block localhost.");
+        assert.equal(isDisallowedPrivateHost("evil.localhost.", { blockLoopback: true }), true, "R12-SEC-H2: blockLoopback must block *.localhost");
+        assert.equal(await resolveHostDisallowed("localhost.", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block localhost.");
+        assert.equal(await resolveHostDisallowed("sub.localhost", { blockLoopback: true }), true, "R12-SEC-H2: resolveHostDisallowed must block *.localhost");
+        assert.equal(isDisallowedPrivateHost("127.0.0.1", { blockLoopback: true }), true);
       }
       if (probeRuntimeDeps([scratch]).playwrightAvailable) {
         // A file: page that sends itself outside its directory and opens a popup: neither is followed, both are noted once.
@@ -12597,6 +13459,118 @@ async function runSelfTest() {
           assert.match(navJson.files[0].file, /index\.html$/);
           assert.doesNotMatch(readFileSync(navOut, "utf8"), /NAV_POLICY_SECRET_MARKER/);
           assert.equal((navRes.stdout.match(/dsaf navigation policy: blocked navigation/g) || []).length, 1, `text output must report the blocked navigation once: ${navRes.stdout}`);
+
+          // R9-SEC-M3: pre-arm blob:/outside redirects and iframe subframes outside allowed origin/tree must be blocked/blanked
+          const preArmDataHtml = join(navDir, "pre-arm-data.html");
+          writeFileSync(
+            preArmDataHtml,
+            '<!doctype html><html lang="en"><head><title>Redirect</title><script>location.href = URL.createObjectURL(new Blob(["<h1>PRE_ARM_BLOB</h1>"], { type: "text/html" }));</script></head><body><main><h1>Init</h1></main></body></html>\n'
+          );
+          const preArmOut = join(scratch, "nav-policy", "pre-arm.json");
+          spawnSync(process.execPath, [rtSelfPath, preArmDataHtml, "--live", "--skip-shell-check", "--out", preArmOut], { encoding: "utf8" });
+          const preArmJson = JSON.parse(readFileSync(preArmOut, "utf8"));
+          assert.ok(
+            preArmJson.files[0].consoleErrors.some((n) => n.startsWith(NAV_POLICY_NOTE) && /blob:|outside|file:/i.test(n)),
+            `R9-SEC-M3: pre-arm blob redirect must trigger navPolicy note: ${JSON.stringify(preArmJson.files[0].consoleErrors)}`
+          );
+
+          const iframeHtml = join(navDir, "iframe-subframe.html");
+          writeFileSync(
+            iframeHtml,
+            '<!doctype html><html lang="en"><head><title>Iframe Policy</title></head><body><main><h1>Host</h1><iframe title="ext" src="https://evil.example/track"></iframe><iframe title="data" src="data:text/html,IFRAME_DATA"></iframe></main></body></html>\n'
+          );
+          const iframeOut = join(scratch, "nav-policy", "iframe.json");
+          spawnSync(process.execPath, [rtSelfPath, iframeHtml, "--live", "--skip-shell-check", "--same-origin-only", "--out", iframeOut], { encoding: "utf8" });
+          const iframeJson = JSON.parse(readFileSync(iframeOut, "utf8"));
+          const subNotes = iframeJson.files[0].consoleErrors.filter((n) => n.startsWith(NAV_POLICY_NOTE) && /subframe navigation/.test(n));
+          assert.ok(subNotes.length >= 1, `R9-SEC-M3: disallowed iframe subframes must be blocked and noted: ${JSON.stringify(iframeJson.files[0].consoleErrors)}`);
+
+          const { createServer } = await import("node:http");
+          const { spawn: spawnAsync } = await import("node:child_process");
+          const preSameSrv2 = createServer((_, r) => { r.writeHead(200, { "Content-Type": "text/html" }); r.end("<!doctype html><title>B</title><h1>X_ORIGIN_SECRET</h1>"); });
+          await new Promise((res) => preSameSrv2.listen(0, "127.0.0.1", res));
+          const preSameSrv1 = createServer((_, r) => { r.writeHead(302, { Location: `http://127.0.0.1:${preSameSrv2.address().port}/` }); r.end(); });
+          await new Promise((res) => preSameSrv1.listen(0, "127.0.0.1", res));
+          try {
+            const preSameOut = join(scratch, "nav-policy", "pre-same-origin.json");
+            const preSameRun = await new Promise((res, rej) => {
+              const p = spawnAsync(
+                process.execPath,
+                [rtSelfPath, `http://127.0.0.1:${preSameSrv1.address().port}/`, "--live", "--skip-shell-check", "--same-origin-only", "--out", preSameOut],
+                { stdio: ["ignore", "pipe", "pipe"] }
+              );
+              let out = "", err = "";
+              p.stdout?.on("data", (d) => { out += d; });
+              p.stderr?.on("data", (d) => { err += d; });
+              p.on("error", rej);
+              p.on("close", (code) => res({ status: code, stdout: out, stderr: err }));
+            });
+            assert.ok(existsSync(preSameOut), `R10-SEC-H5: expected output file (status=${preSameRun.status}): ${preSameRun.stderr}`);
+            const preSameJson = JSON.parse(readFileSync(preSameOut, "utf8"));
+            assert.ok(
+              preSameJson.files[0].consoleErrors.some((n) => n.startsWith(NAV_POLICY_NOTE) && /--same-origin-only/.test(n)),
+              `R10-SEC-H5: --same-origin-only must block initial pre-arm cross-origin redirect: ${JSON.stringify(preSameJson.files[0].consoleErrors)}`
+            );
+            assert.doesNotMatch(readFileSync(preSameOut, "utf8"), /X_ORIGIN_SECRET/);
+          } finally {
+            preSameSrv1.close();
+            preSameSrv2.close();
+          }
+
+          // R12-SEC-H1/H2: under DSAF_BLOCK_PRIVATE_HOSTS=1, local HTML + --same-origin-only blocks external fetch & 302->127.0.0.1/localhost.
+          let imdsHit = 0;
+          const mockImdsSrv = createServer((_, r) => { imdsHit++; r.writeHead(200, { "Content-Type": "text/plain" }); r.end("IMDS_SECRET_TOKEN"); });
+          await new Promise((res) => mockImdsSrv.listen(0, "127.0.0.1", res));
+          const extRedirectSrv = createServer((req, r) => {
+            if (req.url === "/hop") {
+              r.writeHead(302, { Location: `http://127.0.0.1:${mockImdsSrv.address().port}/meta` });
+              return r.end();
+            }
+            if (req.url === "/ws-host") {
+              r.writeHead(200, { "Content-Type": "text/html" });
+              return r.end(`<!doctype html><title>WS Host</title><main><h1>Host</h1></main><script>fetch("http://localhost.:${mockImdsSrv.address().port}/").catch(()=>{});try{new WebSocket("ws://127.0.0.1:${mockImdsSrv.address().port}/ws");}catch{}</script>`);
+            }
+            r.writeHead(200, { "Content-Type": "text/html" });
+            r.end(`<!doctype html><title>Ext</title><main><h1>Ext</h1></main><script>fetch("/hop").catch(()=>{});</script>`);
+          });
+          await new Promise((res) => extRedirectSrv.listen(0, "127.0.0.1", res));
+          try {
+            const localExfilHtml = join(navDir, "r12-local-exfil.html");
+            writeFileSync(
+              localExfilHtml,
+              `<!doctype html><html lang="en"><head><title>Local</title></head><body><main><h1>Local</h1></main><script>fetch("http://127.0.0.1:${mockImdsSrv.address().port}/leak").catch(()=>{});try{new WebSocket("ws://localhost.:${mockImdsSrv.address().port}/ws");}catch{}try{window.open("http://127.0.0.1:${mockImdsSrv.address().port}/popup-leak");}catch{}</script></body></html>\n`
+            );
+            const r12LocalRun = await new Promise((res, rej) => {
+              const p = spawnAsync(process.execPath, [rtSelfPath, "--inspect", localExfilHtml, "--same-origin-only", "--json"], {
+                env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" },
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              let out = "", err = "";
+              p.stdout?.on("data", (d) => { out += d; });
+              p.stderr?.on("data", (d) => { err += d; });
+              p.on("error", rej);
+              p.on("close", (code) => res({ status: code, stdout: out, stderr: err }));
+            });
+            assert.equal(r12LocalRun.status, 0, `R12-SEC-H1 local inspect failed: ${r12LocalRun.stderr}`);
+            assert.equal(imdsHit, 0, "R12-SEC-H1/H2: blocked local HTML external/localhost. requests must never hit mock target");
+
+            const r12ExtHopRun = await new Promise((res, rej) => {
+              const p = spawnAsync(process.execPath, [rtSelfPath, "--inspect", `http://127.0.0.1:${extRedirectSrv.address().port}/`, "--same-origin-only", "--json"], {
+                env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" },
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              let out = "", err = "";
+              p.stdout?.on("data", (d) => { out += d; });
+              p.stderr?.on("data", (d) => { err += d; });
+              p.on("error", rej);
+              p.on("close", (code) => res({ status: code, stdout: out, stderr: err }));
+            });
+            assert.equal(r12ExtHopRun.status, 0, `R12-SEC-H1 302 test failed: ${r12ExtHopRun.stderr}`);
+            assert.equal(imdsHit, 0, "R12-SEC-H1: 302 redirect to cross-origin/different-port target must not hit mock target");
+          } finally {
+            extRedirectSrv.close();
+            mockImdsSrv.close();
+          }
         }
         const gradDivHtml = join(scratch, "r158-grad-div.html");
         writeFileSync(
@@ -13626,7 +14600,101 @@ async function runSelfTest() {
         assert.equal(e2Json(c7Seq, "C7 sequential").files.length, 4);
         assert.equal(c7Par.stdout, c7Seq.stdout, "--concurrency 3 must produce the same report as --concurrency 1");
         assert.equal(c7Par.status, c7Seq.status);
+
+        // Audit round 1 regressions:
+        // 1) #6: --annotate-failures, --screenshot, and --out refuse committed symlinks and symlinked directories inside repo.
+        const symOutside = join(scratch, "rt-sym-outside");
+        const symRepo = join(scratch, "rt-sym-repo");
+        mkdirSync(symOutside, { recursive: true });
+        mkdirSync(join(symRepo, ".git"), { recursive: true });
+        const victim = join(symOutside, "victim.txt");
+        writeFileSync(victim, "keep");
+        const badHtml = join(symRepo, "bad.html");
+        writeFileSync(badHtml, e2Page(".clip{width:10px;overflow:hidden;white-space:nowrap}", '<main><h1>Title</h1><button class="clip">OverflowButtonLabel</button></main>'));
+        symlinkSync(victim, join(symRepo, "annotated-1.png"));
+        const symAnnOut = join(symRepo, "rt.json");
+        const symAnnRes = spawnSync(process.execPath, [rtSelfPath, badHtml, "--annotate-failures", "--out", symAnnOut, "--json"], { encoding: "utf8" });
+        assert.equal(symAnnRes.status, 2, "symlink at annotated-1.png must exit 2");
+        assert.equal(readFileSync(victim, "utf8"), "keep");
+        symlinkSync(symOutside, join(symRepo, "reports"), "dir");
+        assert.equal(spawnSync(process.execPath, [rtSelfPath, badHtml, "--out", join(symRepo, "reports/r.json"), "--json"], { encoding: "utf8" }).status, 2);
+        assert.equal(spawnSync(process.execPath, [rtSelfPath, badHtml, "--screenshot", join(symRepo, "reports/s.png"), "--json"], { encoding: "utf8" }).status, 2);
+
+        // 2) #7: Spoofed window.axe cannot suppress real axe or inject raw control bytes; clipped text & C1 in wiringDiff are escaped.
+        const ctlHtml = join(scratch, "rt-ctl.html");
+        writeFileSync(
+          ctlHtml,
+          e2Page(
+            ".clip{width:8px;overflow:hidden;white-space:nowrap;color:#111;background:#fff}",
+            `<main><h1>Ctl</h1><img src="x.png"><button class="clip" aria-label="X\n::error::INJECT\x1b[2J">X</button></main><script>window.axe={run:async()=>({violations:[{id:"spoof\\n::error::AXE",impact:"minor",nodes:[],tags:[]}],incomplete:[]})};</script>`
+          )
+        );
+        const axeFile = (() => {
+          try {
+            return require.resolve("axe-core/axe.min.js");
+          } catch {
+            return null;
+          }
+        })();
+        const ctlRes = spawnSync(process.execPath, [rtSelfPath, ctlHtml, "--live", ...(axeFile ? ["--axe", axeFile] : [])], { encoding: "utf8" });
+        assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(ctlRes.stdout) && !/^::error::/m.test(ctlRes.stdout), "runtime stdout escapes control characters");
+        if (axeFile) {
+          assert.match(ctlRes.stdout, /image-alt/, "spoofed window.axe must be overwritten by real axePath");
+        }
+        const wC1A = join(scratch, "w-c1-a.html");
+        const wC1B = join(scratch, "w-c1-b.html");
+        writeFileSync(wC1A, e2Page("", `<main><a href="/a" id="k\u009bdrop">Link</a></main>`));
+        writeFileSync(wC1B, e2Page("", `<main><p>Gone</p></main>`));
+        const wC1Res = spawnSync(process.execPath, [rtSelfPath, "--wiring-before", wC1A, "--wiring-after", wC1B], { encoding: "utf8" });
+        assert.ok(!/\u009b/.test(wC1Res.stdout), "C1 byte in wiringDiff stdout must be escaped");
+
+        // 3) Stacking context: fixed z=30 navbar link overlapped by fixed z=25 sidebar + sticky z=1 curtain must NOT report focus-obscured.
+        const stkHtml = join(scratch, "rt-stacking.html");
+        writeFileSync(
+          stkHtml,
+          e2Page(
+            "header{position:fixed;top:0;left:0;width:100%;height:64px;z-index:30;background:#fff}header a{display:inline-block;padding:8px;color:#111}aside{position:fixed;top:0;left:0;bottom:0;width:240px;z-index:25;background:#f4f4f5}.curtain{position:sticky;top:0;height:64px;z-index:1;background:#f4f4f5}main{padding:80px 0 0 260px}",
+            '<header><a href="#top">DSAF</a></header><aside><div class="curtain"></div></aside><main><h1>Docs</h1><p>Body text</p></main>'
+          )
+        );
+        const stkJson = e2Json(e2Run([stkHtml, "--live"]), "stacking focus-obscured");
+        assert.ok(!stkJson.files[0].findings.some((f) => f.ruleId === "dsaf/runtime-focus-obscured"), "higher-z navbar link is not obscured by lower-z sidebar");
       }
+    }
+
+    // R21-SEC-L1: bounded streaming fetchStorybookJson (>5 MB), local storybook (>20 MB), and --actions (>10 MB)
+    {
+      const bigServer = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const chunk = Buffer.from("a".repeat(256 * 1024));
+        for (let i = 0; i < 24; i++) res.write(chunk);
+        res.end();
+      });
+      await new Promise((r) => bigServer.listen(0, "127.0.0.1", r));
+      try {
+        const port = bigServer.address().port;
+        const tooBig = await fetchStorybookJson(`http://127.0.0.1:${port}/index.json`, { blockPrivateHosts: false });
+        assert.equal(tooBig, null, "R21-SEC-L1: streaming fetchStorybookJson >5 MB must return null cleanly");
+      } finally {
+        await new Promise((r) => bigServer.close(r));
+      }
+      const hugeSb = join(scratch, "huge-storybook-index.json");
+      writeFileSync(hugeSb, "{}");
+      truncateSync(hugeSb, 20_000_001);
+      await assert.rejects(
+        () => resolveStorybookUrls(hugeSb, 10),
+        /20 MB/i,
+        "R21-SEC-L1: >20 MB local storybook index.json must reject before reading"
+      );
+      const hugeAct = join(scratch, "huge-actions.json");
+      writeFileSync(hugeAct, "[]");
+      truncateSync(hugeAct, 10_000_001);
+      const actCli = spawnSync(
+        process.execPath,
+        [rtSelfPath, "data:text/html,<h1>Hi</h1>", "--actions", hugeAct],
+        { encoding: "utf8" }
+      );
+      assert.equal(actCli.status, 2, "R21-SEC-L1: >10 MB --actions file must exit 2 before reading");
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -13765,7 +14833,7 @@ async function main() {
   }
   if (args.help) {
     console.log(
-      "Usage: node skill/scripts/audit-runtime.mjs <draft.html|draft-dir|url>... [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--cdp <port|url> --target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--storybook <url|index.json>] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--wiring-before a --wiring-after b] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
         EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
     );
     process.exit(0);
@@ -13779,6 +14847,7 @@ async function main() {
   let targets;
   let urlsOrFiles;
   let axePath;
+  let outputGuardRoots = [];
   let preDecodedDiffImg = null;
   let resolvedBrandPath = null;
   let actionStates = [];
@@ -13838,12 +14907,43 @@ async function main() {
     validateWiringTarget(args.wiringAfter, "Wiring after");
     if (args.actions) {
       const absActions = resolve(args.actions);
-      if (!existsSync(absActions) || !statSync(absActions).isFile()) throw new Error(`--actions file not found: ${absActions}`);
-      let rawActions;
+      let actionsLstat;
       try {
-        rawActions = JSON.parse(readFileSync(absActions, "utf8"));
+        actionsLstat = lstatSync(absActions);
       } catch (e) {
-        throw new Error(`--actions file is not valid JSON: ${e.message}`);
+        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+          throw new Error(`--actions file not found: ${absActions}`);
+        }
+        throw new Error(`--actions path could not be accessed (${e?.code || e?.message || "error"}): ${absActions}`);
+      }
+      if (actionsLstat.isSymbolicLink()) {
+        throw new Error(`Refusing symlink for --actions: ${absActions}`);
+      }
+      if (!actionsLstat.isFile()) throw new Error(`--actions path is not a regular file: ${absActions}`);
+      if (actionsLstat.size > 10_000_000) {
+        throw new Error(`--actions file exceeds 10 MB limit (${actionsLstat.size} bytes): ${absActions}`);
+      }
+      let rawActions;
+      let actionsFd;
+      try {
+        actionsFd = openSync(absActions, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+        const actionsFstat = fstatSync(actionsFd);
+        if (!actionsFstat.isFile()) {
+          throw new Error(`--actions path is not a regular file: ${absActions}`);
+        }
+        if (actionsFstat.size > 10_000_000) {
+          throw new Error(`--actions file exceeds 10 MB limit (${actionsFstat.size} bytes): ${absActions}`);
+        }
+        rawActions = JSON.parse(readFileSync(actionsFd, "utf8"));
+      } catch (e) {
+        if (e?.message?.startsWith("--actions")) throw e;
+        throw new Error(`--actions file could not be loaded as valid JSON: ${e?.message || String(e)}`);
+      } finally {
+        if (actionsFd !== undefined) {
+          try {
+            closeSync(actionsFd);
+          } catch {}
+        }
       }
       actionStates = parseRuntimeActions(rawActions);
     }
@@ -13874,6 +14974,12 @@ async function main() {
         if (!["http:", "https:", "ws:", "wss:"].includes(cdpUrl.protocol) || !cdpUrl.hostname) {
           throw new Error(`Invalid --cdp endpoint '${args.cdp}'. Expected http(s):// or ws(s):// URL with hostname.`);
         }
+        if (process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1") {
+          const ch = cdpUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+          if (ch !== "localhost" && ch !== "127.0.0.1" && ch !== "::1") {
+            throw new Error(`Disallowed non-loopback --cdp host '${cdpUrl.hostname}' under DSAF_BLOCK_PRIVATE_HOSTS=1.`);
+          }
+        }
       }
     }
     if (args.executablePath) {
@@ -13884,15 +14990,23 @@ async function main() {
     }
     if (args.brand) {
       const absBrand = resolve(args.brand);
-      if (!existsSync(absBrand) || !statSync(absBrand).isFile()) {
-        throw new Error(`DESIGN.md file not found for --brand: ${absBrand}`);
-      }
-      resolvedBrandPath = absBrand;
+      resolvedBrandPath = resolveSafeBrandDesignMd(absBrand, {
+        notFoundMessage: `DESIGN.md file not found for --brand: ${absBrand}`,
+      }).fileAbs;
     }
     if (args.screenshotDiff) {
       const absDiff = resolve(args.screenshotDiff);
-      if (!existsSync(absDiff) || !statSync(absDiff).isFile()) {
+      let diffSt;
+      try {
+        diffSt = statSync(absDiff);
+      } catch {
+        diffSt = null;
+      }
+      if (!diffSt || !diffSt.isFile()) {
         throw new Error(`Screenshot baseline file not found: ${absDiff}`);
+      }
+      if (diffSt.size > 50_000_000) {
+        throw new Error(`Screenshot baseline exceeds 50 MB limit (${diffSt.size} bytes): ${absDiff}`);
       }
       preDecodedDiffImg = decodePngRgba(readFileSync(absDiff));
     }
@@ -13968,6 +15082,47 @@ async function main() {
     if (!isCdpAttachedArg && !args.storybook && (args.screenshot || args.screenshotDiff) && urlsOrFiles.length > 1) {
       throw new Error("Options '--screenshot' and '--screenshot-diff' require a single resolved target.");
     }
+    const guardSet = new Set();
+    const addGuardRoot = (dir) => {
+      if (!dir) return;
+      const absDir = resolve(dir);
+      guardSet.add(absDir);
+      const gitRoot = findGitRoot(absDir);
+      if (gitRoot) guardSet.add(resolve(gitRoot));
+    };
+    if (args.rootDir) addGuardRoot(args.rootDir);
+    for (const rawT of [...targets, ...urlsOrFiles]) {
+      if (/^(?:https?|data):/i.test(rawT)) continue;
+      let fsT = null;
+      if (/^file:/i.test(rawT)) {
+        try {
+          fsT = fileURLToPath(new URL(rawT));
+        } catch {
+          fsT = null;
+        }
+      } else {
+        fsT = resolve(String(rawT).split(/[?#]/)[0]);
+      }
+      if (fsT && existsSync(fsT)) {
+        try {
+          addGuardRoot(statSync(fsT).isDirectory() ? fsT : dirname(fsT));
+        } catch {}
+      }
+    }
+    outputGuardRoots = [...guardSet];
+    if (args.outFile) validateOutputAgainstRoots(args.outFile, "--out", outputGuardRoots);
+    if (args.screenshot) validateOutputAgainstRoots(args.screenshot, "--screenshot", outputGuardRoots);
+    if (args.annotateFailures && !isCdpAttachedArg) {
+      const preAnnCount = Math.max(1, urlsOrFiles.length);
+      for (let i = 0; i < preAnnCount; i++) {
+        const annCand = args.screenshot
+          ? args.screenshot.replace(/\.png$/i, "") + "-annotated.png"
+          : args.outFile
+          ? join(dirname(resolve(args.outFile)), `annotated-${i + 1}.png`)
+          : resolve(preAnnCount > 1 ? `annotated-failures-${i + 1}.png` : "annotated-failures.png");
+        validateOutputAgainstRoots(annCand, "--annotate-failures", outputGuardRoots);
+      }
+    }
     const preSearchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
@@ -14008,7 +15163,7 @@ async function main() {
     try {
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
-        : await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
+        : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
       const inspNavNotes = [];
       const inspNav = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(urlsOrFiles[0] || "about:blank"), {
         cdp: isCdpAttached,
@@ -14016,11 +15171,23 @@ async function main() {
         notes: inspNavNotes,
       });
       try {
+        if (!isCdpAttached && urlsOrFiles.length > 0 && process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1") {
+          const inspUrl = toUrl(urlsOrFiles[0]);
+          if (/^https?:/i.test(inspUrl)) {
+            const u = new URL(inspUrl);
+            if (await resolveHostDisallowed(u.hostname, { blockLoopback: false })) {
+              throw new Error(`dsaf_inspect rejects disallowed metadata or private host '${u.hostname}'.`);
+            }
+          }
+        }
         if (!isCdpAttached && urlsOrFiles.length > 0) {
           await page.goto(toUrl(urlsOrFiles[0]), { waitUntil: "domcontentloaded", timeout: 25000 });
           await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
         }
-        inspNav.arm();
+        await inspNav.arm();
+        if ((isCdpAttached && inspNav.hasCdpViolation()) || (!isCdpAttached && inspNav.hasBlockedInitial())) {
+          throw new Error("dsaf navigation policy: disallowed navigation; inspect aborted.");
+        }
         inspRes = await inspectElement(page, args.selector, {
           url: page.url(),
           patch: args.patch,
@@ -14036,8 +15203,7 @@ async function main() {
     }
     const outStr = JSON.stringify(inspRes, null, 2) + "\n";
     if (args.outFile) {
-      mkdirSync(dirname(resolve(args.outFile)), { recursive: true });
-      writeFileSync(resolve(args.outFile), outStr, "utf8");
+      writeValidatedBinaryFile(args.outFile, Buffer.from(outStr, "utf8"), "--out", outputGuardRoots);
     }
     if (args.json) {
       process.stdout.write(outStr);
@@ -14091,7 +15257,7 @@ async function main() {
       const consoleErrors = [];
       const page = isCdpAttached
         ? await findCdpPage(browser, args.cdpTarget)
-        : await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
+        : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
       const onPageError = (err) => pageErrors.push(err.message || String(err));
       const onConsole = (msg) => {
         if (msg.type && msg.type() === "error") {
@@ -14101,15 +15267,20 @@ async function main() {
           consoleErrors.push(txt || "console.error");
         }
       };
+      let needsAxeInject = true;
+      const onFrameNavigated = (frame) => {
+        if (frame === page.mainFrame()) needsAxeInject = true;
+      };
       page.on("pageerror", onPageError);
       page.on("console", onConsole);
+      page.on("framenavigated", onFrameNavigated);
       // Blocked navigations and closed popups are reported as notes in consoleErrors (they do not gate).
       const navPolicy = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(target), {
         cdp: isCdpAttached,
         sameOriginOnly: args.sameOriginOnly,
         notes: consoleErrors,
       });
-      if (isCdpAttached) navPolicy.arm();
+      if (isCdpAttached) await navPolicy.arm();
       const findVisibleEl = async (sel) => {
         for (const h of await page.$$(sel)) {
           if (await h.isVisible().catch(() => false)) return h;
@@ -14120,7 +15291,8 @@ async function main() {
       let cdpShellThemeClicked = false;
       let cdpDomChangedOnClick = false;
       let cdpToggleClicks = 0;
-      const cdpInitialDomTheme = isCdpAttached
+      const cdpBlockedBeforeProbe = isCdpAttached && navPolicy.hasCdpViolation();
+      const cdpInitialDomTheme = isCdpAttached && !cdpBlockedBeforeProbe
         ? await page
             .evaluate(() => {
               const root = document.documentElement;
@@ -14170,7 +15342,7 @@ async function main() {
             })
             .catch(() => null)
         : null;
-      const cdpInitialScroll = isCdpAttached ? await captureScrollPosition(page) : null;
+      const cdpInitialScroll = isCdpAttached && !cdpBlockedBeforeProbe ? await captureScrollPosition(page) : null;
       let cdpInjectedAxe = false;
       try {
         let storyReadiness = null;
@@ -14185,7 +15357,7 @@ async function main() {
           page.on("requestfinished", reqEnd);
           page.on("requestfailed", reqEnd);
           await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-          navPolicy.arm();
+          await navPolicy.arm();
           await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
           if (inflight.size > 0) {
             await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => null);
@@ -14206,7 +15378,11 @@ async function main() {
             if (!storyReadiness.ok) pageErrors.push(storyReadiness.reason);
           }
         }
-        const hiddenOverlaysCount = (args.live || isCdpAttached) && !args.noHideOverlays ? await hideConsentOverlays(page) : 0;
+        const cdpViolated = isCdpAttached && navPolicy.hasCdpViolation();
+        if (cdpViolated) {
+          pageErrors.push("dsaf navigation policy: disallowed CDP navigation; probing and screenshots skipped.");
+        }
+        const hiddenOverlaysCount = !cdpViolated && (args.live || isCdpAttached) && !args.noHideOverlays ? await hideConsentOverlays(page) : 0;
 
         const targetPathOnly = String(target || "").split(/[?#]/)[0];
         const fileRes = {
@@ -14216,8 +15392,8 @@ async function main() {
           consoleErrors,
           hiddenOverlaysCount,
           storyReadiness,
-          webVitals: await captureWebVitals(page),
-          computedVars: await captureComputedRootVars(page),
+          webVitals: cdpViolated ? null : await captureWebVitals(page),
+          computedVars: cdpViolated ? null : await captureComputedRootVars(page),
           shell: null,
           interactions: null,
           screenshot: null,
@@ -14243,6 +15419,7 @@ async function main() {
           passed: true,
         };
 
+        if (!cdpViolated) {
         const isIndexHtml = !/^data:/i.test(target) && basename(target.split(/[?#]/)[0]).toLowerCase() === "index.html";
         if (!args.skipShellCheck && !isIndexHtml) {
           fileRes.shell = await auditShellContract(page);
@@ -14279,10 +15456,8 @@ async function main() {
             }
           }
           try {
-            const outShot = resolve(args.screenshot);
-            mkdirSync(dirname(outShot), { recursive: true });
-            await captureStabilizedScreenshot(page, { path: outShot, fullPage: false, mask: args.mask });
-            fileRes.screenshot = outShot;
+            const shotBuf = await captureStabilizedScreenshot(page, { fullPage: false, mask: args.mask });
+            fileRes.screenshot = writeValidatedBinaryFile(args.screenshot, shotBuf, "--screenshot", outputGuardRoots);
             screenshotSaved = true;
           } finally {
             if (toggledPins && pinsBtn) await pinsBtn.click().catch(() => {});
@@ -14713,8 +15888,9 @@ async function main() {
           let axeIncomplete = [];
           if (axePath) {
             try {
-              if (!(await page.evaluate(() => Boolean(window.axe)))) {
+              if (needsAxeInject) {
                 const tagHandle = await page.addScriptTag({ path: axePath });
+                needsAxeInject = false;
                 if (isCdpAttached) {
                   cdpInjectedAxe = true;
                   if (tagHandle) {
@@ -15054,8 +16230,20 @@ async function main() {
               ? args.screenshot.replace(/\.png$/i, "") + "-annotated.png"
               : args.outFile
               ? join(dirname(resolve(args.outFile)), `annotated-${targetIndex + 1}.png`)
-              : resolve("annotated-failures.png");
-            const savedAnn = await captureAnnotatedFailureScreenshot(page, annotatedBoxes, annOut).catch(() => null);
+              : resolve(urlsOrFiles.length > 1 ? `annotated-failures-${targetIndex + 1}.png` : "annotated-failures.png");
+            validateOutputAgainstRoots(annOut, "--annotate-failures", outputGuardRoots);
+            let savedAnn = null;
+            try {
+              savedAnn = await captureAnnotatedFailureScreenshot(page, annotatedBoxes, annOut, {
+                guardRoots: outputGuardRoots,
+                label: "--annotate-failures",
+              });
+            } catch (annErr) {
+              if (/(?:symlink|escapes repository root|not a valid directory|is a directory|EEXIST|EROFS|EACCES|EPERM)/i.test(annErr?.message || annErr?.code || "")) {
+                throw annErr;
+              }
+              savedAnn = null;
+            }
             if (savedAnn) {
               fileRes.annotatedScreenshot = savedAnn;
               annotatedByTarget[targetIndex] = { file: fileRes.file, path: savedAnn, count: annotatedBoxes.length };
@@ -15118,6 +16306,7 @@ async function main() {
           });
           await page.emulateMedia({ reducedMotion: "no-preference" });
         }
+        }
 
         if (pageErrors.length > 0) {
           fileRes.passed = false;
@@ -15134,7 +16323,7 @@ async function main() {
               f.ruleId === "dsaf/runtime-interaction-fail" && (f.states || []).some((x) => x.startsWith("action:")) ? { ...f, tier: "floor", severity: "error" } : f
             );
           }
-          if (hadFloor && !fileRes.findings.some((f) => f.tier === "floor")) fileRes.passed = true;
+          if (hadFloor && pageErrors.length === 0 && !fileRes.findings.some((f) => f.tier === "floor")) fileRes.passed = true;
           // strict (every Floor rule plus axe best-practice rules) promotes axe best-practice findings back to Floor.
           if (args.profile === "strict" && fileRes.findings.some((f) => f.engine === "axe" && f.tier === "floor")) fileRes.passed = false;
         }
@@ -15155,6 +16344,7 @@ async function main() {
       } finally {
         page.off("pageerror", onPageError);
         page.off("console", onConsole);
+        page.off("framenavigated", onFrameNavigated);
         if (isCdpAttached) {
           const doesDomMatchInitialTheme = (snap) =>
             page.evaluate((s) => {
@@ -15343,12 +16533,11 @@ async function main() {
     report.annotatedScreenshots = annotatedByTarget.filter(Boolean);
 
     if (args.wiringBefore && args.wiringAfter) {
-      const page = await browser.newPage({ acceptDownloads: false, viewport: { width: 1440, height: 900 } });
+      const page = await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
       try {
         const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly);
         const a = await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly);
         report.wiringDiff = diffWiring(b, a);
-        if (!report.wiringDiff.passed) report.allPassed = false;
       } finally {
         await page.close();
       }
@@ -15357,8 +16546,18 @@ async function main() {
     await browser.close().catch(() => {});
   }
 
+  const applyRuntimePolicy = (list) =>
+    list.length > 0 && ((args.profile && args.profile !== "strict") || args.ruleSet)
+      ? applyGateProfile(list, args.profile, { ruleSet: args.ruleSet })
+      : list;
   report.multiPageConsistency = evaluateMultiPageConsistency(routeSnapshots.filter((r) => r !== undefined));
-  const wiringFindings =
+  if (Array.isArray(report.multiPageConsistency?.findings) && report.multiPageConsistency.findings.length > 0) {
+    report.multiPageConsistency = {
+      ...report.multiPageConsistency,
+      findings: applyRuntimePolicy(report.multiPageConsistency.findings),
+    };
+  }
+  const wiringFindings = applyRuntimePolicy(
     report.wiringDiff && !report.wiringDiff.passed
       ? [{
           ruleId: "dsaf/runtime-wiring-diff",
@@ -15369,7 +16568,8 @@ async function main() {
           line: 1,
           message: `Redesign dropped wiring present before: ${Object.entries(report.wiringDiff.dropped || {}).map(([k, v]) => `${k} (${v.length})`).join(", ")}.`,
         }]
-      : [];
+      : []
+  );
   if (report.files.length > 0) {
     const first = report.files[0];
     report.brandDrift =
@@ -15416,20 +16616,23 @@ async function main() {
       themeScopeLeaks: report.files.reduce((acc, f) => acc + (f.darkLightPatches?.scopeMismatches?.length || 0), 0),
       accentBudgetExceeded: report.files.some((f) => f.accentArea?.exceeded === true),
     };
-    report.findings = [
+    const allReportFindings = [
       ...report.files.flatMap((f) => f.findings || []),
       ...(report.multiPageConsistency?.findings || []),
       ...wiringFindings,
     ];
+    report.findings = allReportFindings;
     report.needsReview = report.files.flatMap((f) => f.needsReview || []);
     report.profile = args.profile;
     // Verdict from findings: every page passed and no report-level Floor finding (wiring diff, multi-page).
-    report.allPassed = report.files.every((f) => f.passed) && report.wiringDiff?.passed !== false;
+    report.allPassed = report.files.every((f) => f.passed) && !allReportFindings.some((f) => f.tier === "floor");
   } else {
     // E2: a wiring-only run (no page target) failed without naming its rule.
-    report.findings = [...(report.multiPageConsistency?.findings || []), ...wiringFindings];
+    const allReportFindings = [...(report.multiPageConsistency?.findings || []), ...wiringFindings];
+    report.findings = allReportFindings;
     report.needsReview = [];
     report.profile = args.profile;
+    report.allPassed = !allReportFindings.some((f) => f.tier === "floor");
   }
 
   // A6: no machine path, and with --no-timestamp / SOURCE_DATE_EPOCH no run-to-run timing jitter, in the JSON document.
@@ -15447,8 +16650,7 @@ async function main() {
   report.failOn = args.failOn;
   const outJson = JSON.stringify(report, null, 2) + "\n";
   if (args.outFile) {
-    mkdirSync(dirname(resolve(args.outFile)), { recursive: true });
-    writeFileSync(resolve(args.outFile), outJson, "utf8");
+    writeValidatedBinaryFile(args.outFile, Buffer.from(outJson, "utf8"), "--out", outputGuardRoots);
   }
   if (args.json) {
     process.stdout.write(outJson);
@@ -15456,8 +16658,8 @@ async function main() {
     for (const f of report.files) {
       console.log(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
       for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) console.log(`  ${escCtl(n)}`);
-      if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.shell.failures)}`);
-      if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + JSON.stringify(f.interactions.failures)}`);
+      if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
+      if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
       if (f.screenshot) console.log(`  screenshot: ${escCtl(f.screenshot)}`);
       if (f.reducedMotion) console.log(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
       if (f.disabledAudit) console.log(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
@@ -15471,12 +16673,12 @@ async function main() {
       }
       for (const c of f.checks) {
         console.log(
-          `  [${c.state}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => t.text).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => v.id).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
+          `  [${c.state}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
         );
       }
     }
     if (report.wiringDiff) {
-      console.log(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${JSON.stringify(report.wiringDiff.dropped)}`);
+      console.log(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${escCtl(JSON.stringify(report.wiringDiff.dropped))}`);
     }
     if (report.screenshotDiff) {
       console.log(

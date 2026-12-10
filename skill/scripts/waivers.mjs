@@ -7,12 +7,13 @@
  * Read-only. Exit 0; 2 when the file is malformed. JSON: `dsaf-waivers-list/1`.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { loadWaivers, waiverToday } from "./ci-report.mjs";
+import { isDirectCliEntry, loadWaivers, waiverToday } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 /** One text line of `waivers list`. Every value comes from the repository's waiver file, so control characters are made visible. */
@@ -51,6 +52,11 @@ function runSelfTest() {
     const nl = String.fromCharCode(10);
     const evil = waiverLine({ state: "active", rule: "axe/x" + nl + "::notice::R", files: ["a" + nl + "b"], owner: "o" + String.fromCharCode(27) + "[2J", ticket: "T" + nl + "::error::T" });
     assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(evil) && evil.includes("axe/x\\x0a::notice::R"), "waiver strings cannot start a log line or carry a terminal sequence");
+    const selfPath = fileURLToPath(import.meta.url);
+    for (const badDays of ["", "   "]) {
+      const badRes = spawnSync(process.execPath, [selfPath, "list", root, "--days", badDays], { encoding: "utf8" });
+      assert.equal(badRes.status, 2, `R18-ENG-L2: --days ${JSON.stringify(badDays)} must exit 2`);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -58,18 +64,22 @@ function runSelfTest() {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectCliEntry(import.meta.url)) {
   if (process.argv.includes("--self-test")) process.exit(runSelfTest());
   try {
     const { values, positionals } = parseArgs({
       allowPositionals: true,
       options: { expiring: { type: "boolean", default: false }, days: { type: "string" }, json: { type: "boolean", default: false }, help: { type: "boolean", short: "h", default: false } },
     });
-    if (values.help || positionals[0] !== "list" || positionals.length > 2) {
+    if (values.help) {
       console.log("Usage: dsaf waivers list [target] [--expiring] [--days <n>] [--json]\nExit codes: 0 listed, 2 usage error or malformed .dsaf/waivers.json");
-      process.exit(values.help ? 0 : 2);
+      process.exit(0);
     }
-    const days = values.days === undefined ? 30 : Number(values.days);
+    if (positionals[0] !== "list" || positionals.length > 2) {
+      console.error("Error: Usage: dsaf waivers list [target] [--expiring] [--days <n>] [--json]");
+      process.exit(2);
+    }
+    const days = values.days === undefined ? 30 : String(values.days).trim() === "" ? Number.NaN : Number(values.days);
     if (!Number.isInteger(days) || days < 0) throw new Error(`Invalid --days '${values.days}'. Expected a whole number of days.`);
     const res = listWaivers(positionals[1] || ".", { days, expiringOnly: values.expiring });
     if (values.json) console.log(JSON.stringify(res, null, 2));

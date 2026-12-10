@@ -58,39 +58,13 @@
       "required": [
         "before"
       ],
-      "additionalProperties": {
-        "type": "object",
-        "required": [
-          "pillars",
-          "scored_weight_sum",
-          "total",
-          "hard_floor_blockers",
-          "grade",
-          "criterion_unit_points"
-        ],
-        "properties": {
-          "pillars": {
-            "type": "array"
-          },
-          "scored_weight_sum": {
-            "type": "number"
-          },
-          "total": {
-            "type": "number"
-          },
-          "hard_floor_blockers": {
-            "type": "array"
-          },
-          "grade": {
-            "type": "string"
-          },
-          "criterion_unit_points": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object"
-            }
-          }
+      "properties": {
+        "before": {
+          "$ref": "#/$defs/phase"
         }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/phase"
       }
     },
     "deltas": {
@@ -101,6 +75,45 @@
     },
     "criteria": {
       "type": "object"
+    }
+  },
+  "$defs": {
+    "phase": {
+      "type": "object",
+      "required": [
+        "pillars",
+        "scored_weight_sum",
+        "total",
+        "hard_floor_blockers",
+        "grade",
+        "criterion_unit_points"
+      ],
+      "properties": {
+        "pillars": {
+          "type": "array"
+        },
+        "scored_weight_sum": {
+          "type": "number"
+        },
+        "total": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "hard_floor_blockers": {
+          "type": "array"
+        },
+        "grade": {
+          "type": "string"
+        },
+        "criterion_unit_points": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object"
+          }
+        }
+      }
     }
   },
   "additionalProperties": true

@@ -59,7 +59,7 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_rules_for` | Route only the rules, token prefixes, and `DESIGN.md` constraints matching touched paths | `target` (`paths` or `diffBase`) |
 | `dsaf_classify_diff` | Classify a Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` | `target` or `diffText` |
 | `dsaf_inspect` | Inspect a live DOM element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA) | `target`, `cdp`, or `sample` |
-| `dsaf_doctor` | 10-point diagnostic for guardrails, tokens, hooks, receipts, and runtime prerequisites | `target` |
+| `dsaf_doctor` | Workspace health diagnostic for guardrails, tokens, hooks, receipts, and runtime prerequisites | `target` |
 
 To register only the Model Context Protocol entry without copying skill files:
 
@@ -115,7 +115,7 @@ npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
 The generated bundle contains:
 - `plugin.json` manifest
 - `skills/<name>-design/SKILL.md` agent skill instructions
-- Contrast-verified `DESIGN.md` and `tokens.css`
+- Contrast-verified `skills/<name>-design/references/DESIGN.md` and `skills/<name>-design/references/tokens.css`
 - Standalone zero-dependency `scripts/check-design-discipline.mjs` guardrail check
 
 You can also generate standalone `llms.txt` and `llms-full.txt` agent indexes via `dsaf guardrails . --llms-txt --llms-full`.

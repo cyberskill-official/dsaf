@@ -8,11 +8,11 @@
 // Needs `npm ci` in this directory and Playwright's Chromium (`npx playwright install chromium`). See README.md.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { arch, cpus, platform, release, tmpdir } from "node:os";
-import { delimiter, dirname, join, normalize, sep } from "node:path";
+import { delimiter, dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACT_ASSETS, ACT_COMMIT, ACT_REPO, REPO, dsafVersion, fetchCorpus } from "../accuracy/lib.mjs";
 
@@ -170,16 +170,33 @@ const readCases = () => JSON.parse(readFileSync(CASES, "utf8")).cases;
 /** Static server on 127.0.0.1: /forensic/* is the vendored forensic directory; /WAI/* is the ACT cache, at the path the cases have on w3.org, so the images and frames they reference resolve. */
 async function serve() {
   const roots = { forensic: FORENSIC, WAI: fetchCorpus() };
-  const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png" };
+  const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg" };
   const server = createServer((req, res) => {
-    const [, root, ...rest] = decodeURIComponent(new URL(req.url, "http://x").pathname).split("/");
-    const base = roots[root];
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url || "/", "http://x").pathname);
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain" }).end("bad request");
+      return;
+    }
+    const [, root, ...rest] = pathname.split("/");
+    const base = Object.hasOwn(roots, root) ? roots[root] : null;
     const file = base && normalize(join(base, ...rest));
     if (!file || !file.startsWith(base + sep) || !existsSync(file)) {
       res.writeHead(404, { "content-type": "text/plain" }).end("not found");
       return;
     }
-    res.writeHead(200, { "content-type": types[file.slice(file.lastIndexOf("."))] || "application/octet-stream" }).end(readFileSync(file));
+    try {
+      const baseReal = realpathSync(base);
+      const fileReal = realpathSync(file);
+      if (!fileReal.startsWith(baseReal + sep) || !statSync(fileReal).isFile()) {
+        res.writeHead(404, { "content-type": "text/plain" }).end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": types[extname(fileReal).toLowerCase()] || "application/octet-stream" }).end(readFileSync(fileReal));
+    } catch {
+      res.writeHead(500, { "content-type": "text/plain" }).end("read error");
+    }
   });
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -200,11 +217,23 @@ function run(cmd, args, opts = {}) {
     let err = "";
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
-    const timer = setTimeout(() => p.kill("SIGKILL"), 180_000);
-    p.on("error", reject);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        p.kill("SIGTERM");
+        const k = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} }, 3000);
+        if (typeof k.unref === "function") k.unref();
+      } catch {}
+    }, 180_000);
+    if (typeof timer.unref === "function") timer.unref();
+    p.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     p.on("close", (status) => {
       clearTimeout(timer);
-      resolve({ status, out, err });
+      resolve({ status, timedOut, out, err });
     });
   });
 }
@@ -220,11 +249,17 @@ const TOOLS = {
       const outcomes = await ctx.each(cases, async (c, url) => {
         // Same flags as benchmarks/accuracy/run-forensic-runtime.mjs.
         const r = await run(process.execPath, [join(REPO, "bin", "dsaf.mjs"), "runtime", url, "--json", "--profile", "strict"], { env, cwd: tmpdir() });
+        if (r.status !== 0 && r.status !== 1) {
+          throw new Error(`dsaf runtime exited ${r.timedOut ? "timeout" : String(r.status)}: ${(r.err || r.out || "").trim().split("\n").pop()}`);
+        }
         let j;
         try {
           j = JSON.parse(r.out);
         } catch {
-          throw new Error(`exit ${r.status} without JSON: ${r.err.trim().split("\n").pop()}`);
+          throw new Error(`exit ${r.status} without JSON: ${(r.err || "").trim().split("\n").pop()}`);
+        }
+        if (!j || j.schema !== "dsaf-runtime/2") {
+          throw new Error(`unexpected dsaf runtime schema '${j?.schema || "none"}'`);
         }
         if (j.axeLoaded !== true) throw new Error("dsaf ran without axe-core");
         review[c.id] = [...new Set((j.needsReview || []).map((f) => f.ruleId))].sort();
@@ -294,6 +329,7 @@ const TOOLS = {
     },
   },
 
+  // `potentialviolation` includes manual review checks and `recommendation` includes advisory checks; both land in `loose`.
   ibm: {
     name: "IBM accessibility-checker",
     async run(cases, ctx) {
@@ -340,6 +376,7 @@ const TOOLS = {
           const o = bucket();
           // Only the ACT rules module is strict. A failed WCAG technique (for example "no skip link", G1) means one
           // sufficient technique is absent, which is not a failure of the criterion; those and best practices are loose.
+          // Both unmapped/technique failures and `warning` outcomes (potential failures needing confirmation) go to `loose`.
           for (const [name, mod] of Object.entries(report.modules)) {
             for (const [code, a] of Object.entries(mod.assertions || {})) {
               const outcome = a.metadata?.outcome;
@@ -421,7 +458,9 @@ const IBM_ARCHIVE = "13July2026";
 // ---------------------------------------------------------------------------------------------------------------
 
 async function runTools(only) {
-  for (const flag of ["--only"]) if (process.argv.includes(flag) && !TOOLS[only]) throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
+  if (only !== undefined && only !== null && !Object.hasOwn(TOOLS, only)) {
+    throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
+  }
   if (!existsSync(join(MODULES, "playwright"))) throw new Error("benchmarks/comparison/node_modules is missing. Run `npm ci` in benchmarks/comparison first.");
   const { chromium } = require("playwright");
   const cases = readCases();
@@ -445,7 +484,7 @@ async function runTools(only) {
     },
   };
   const previous = existsSync(RESULTS) ? JSON.parse(readFileSync(RESULTS, "utf8")) : { tools: {} };
-  const tools = only ? previous.tools : {};
+  const tools = only && previous?.tools && typeof previous.tools === "object" ? previous.tools : {};
   try {
     for (const [id, tool] of Object.entries(TOOLS)) {
       if (only && id !== only) continue;
@@ -492,83 +531,108 @@ const SET_TITLES = { forensic: "forensic", act: "act", controls: "controls" };
 
 function writeMd() {
   const r = JSON.parse(readFileSync(RESULTS, "utf8"));
-  const ran = Object.values(r.tools).filter((t) => t.status === "ran");
-  const notRun = Object.values(r.tools).filter((t) => t.status !== "ran");
-  const num = (x) => (x === null ? "n/a" : x.toFixed(3));
-  const label = (t) => `${t.name} ${t.version}`;
-  const byF1 = (variant, pick) => [...ran].sort((a, b) => (pick(b.scores[variant]).f1 ?? -1) - (pick(a.scores[variant]).f1 ?? -1) || pick(a.scores[variant]).fp - pick(b.scores[variant]).fp || (a.name < b.name ? -1 : 1));
-  const notRunRows = (cols) => notRun.map((t) => `| ${t.name} | not run: ${t.reason} |${" |".repeat(cols - 2)}`);
+  const toolsMap = r.tools && typeof r.tools === "object" ? r.tools : {};
+  const cases = Array.isArray(r.cases) ? r.cases : [];
+  const toolList = Object.values(toolsMap).filter(Boolean);
+  const ran = toolList.filter((t) => t.status === "ran");
+  const notRun = toolList.filter((t) => t.status !== "ran");
+  if (ran.length === 0) throw new Error("results.json has no completed tool runs");
+  const zeroMetric = { cases: 0, tp: 0, fp: 0, fn: 0, tn: 0, errors: 0, recall: null, precision: null, f1: null };
+  const metricOf = (t, variant, pick) => pick(t?.scores?.[variant]) || zeroMetric;
+  const num = (x) => (x == null ? "n/a" : Number(x).toFixed(3));
+  const label = (t) => `${t.name || "unknown"}${t.version ? ` ${t.version}` : ""}`;
+  const byF1 = (variant, pick) => [...ran].sort((a, b) => (metricOf(b, variant, pick).f1 ?? -1) - (metricOf(a, variant, pick).f1 ?? -1) || metricOf(a, variant, pick).fp - metricOf(b, variant, pick).fp || (String(a.name) < String(b.name) ? -1 : 1));
+  const notRunRows = (cols) => notRun.map((t) => `| ${t.name || "unknown"} | not run: ${t.reason || "unknown"} |${" |".repeat(cols - 2)}`);
   const full = (variant, pick) => {
-    const errors = ran.some((t) => pick(t.scores[variant]).errors > 0);
+    const errors = ran.some((t) => metricOf(t, variant, pick).errors > 0);
     return [
       `| Tool | TP | FP | FN | TN |${errors ? " Not scored |" : ""} Recall | Precision | F1 |`,
       `|---|---|---|---|---|${errors ? "---|" : ""}---|---|---|`,
       ...byF1(variant, pick).map((t) => {
-        const s = pick(t.scores[variant]);
+        const s = metricOf(t, variant, pick);
         return `| ${label(t)} | ${s.tp} | ${s.fp} | ${s.fn} | ${s.tn} |${errors ? ` ${s.errors} |` : ""} ${num(s.recall)} | ${num(s.precision)} | ${num(s.f1)} |`;
       }),
       ...notRunRows(errors ? 9 : 8),
     ].join("\n");
   };
-  const overall = (s) => s.overall;
-  const any = ran[0].scores.strict;
-  const defects = any.overall.cases - r.cases.filter((c) => c.expected === "clean").length;
-  const clean = any.overall.cases - defects;
+  const overall = (s) => s?.overall;
+  const any = ran[0]?.scores?.strict || { overall: zeroMetric, sets: { forensic: zeroMetric, act: zeroMetric, controls: zeroMetric } };
+  const defects = (any.overall?.cases ?? cases.length) - cases.filter((c) => c.expected === "clean").length;
+  const clean = (any.overall?.cases ?? cases.length) - defects;
+  const machine = r.machine || {};
 
   const blocks = {
-    run: `Run of ${r.date} on ${r.machine.os} (${r.machine.arch}, ${r.machine.cores} cores, ${r.machine.cpu}), Node ${r.machine.node}, ${r.browser}. ${any.overall.cases} pages: ${defects} with a labelled defect, ${clean} without.`,
+    run: `Run of ${r.date || "unknown"} on ${machine.os || "unknown"} (${machine.arch || "unknown"}, ${machine.cores ?? "?"} cores, ${machine.cpu || "unknown"}), Node ${machine.node || "unknown"}, ${r.browser || "unknown"}. ${any.overall?.cases ?? cases.length} pages: ${defects} with a labelled defect, ${clean} without.`,
     topline: [
       `| Tool | Defects found (of ${defects}) | Reports on clean pages (of ${clean}) | F1 |`,
       "|---|---|---|---|",
-      ...byF1("strict", overall).map((t) => `| ${label(t)} | ${t.scores.strict.overall.tp} | ${t.scores.strict.overall.fp} | ${num(t.scores.strict.overall.f1)} |`),
+      ...byF1("strict", overall).map((t) => {
+        const s = metricOf(t, "strict", overall);
+        const title = s.errors > 0 ? `${label(t)}, ${s.errors} ${s.errors === 1 ? "page" : "pages"} not scored` : label(t);
+        return `| ${title} | ${s.tp} | ${s.fp} | ${num(s.f1)} |`;
+      }),
       ...notRunRows(4),
     ].join("\n"),
     overall: full("strict", overall),
-    forensic: full("strict", (s) => s.sets[SET_TITLES.forensic]),
-    act: full("strict", (s) => s.sets[SET_TITLES.act]),
-    controls: ["| Tool | Reports on the " + any.sets.controls.cases + " pages | Rules reported |", "|---|---|---|", ...[...ran].sort((a, b) => a.scores.strict.sets.controls.fp - b.scores.strict.sets.controls.fp || (a.name < b.name ? -1 : 1)).map((t) => {
-      const rules = [...new Set(r.cases.filter((c) => c.set === "controls").flatMap((c) => t.outcomes[c.id]?.strict || []))].sort();
-      return `| ${label(t)} | ${t.scores.strict.sets.controls.fp} | ${rules.map((x) => "`" + x + "`").join(", ")} |`;
+    forensic: full("strict", (s) => s?.sets?.[SET_TITLES.forensic]),
+    act: full("strict", (s) => s?.sets?.[SET_TITLES.act]),
+    controls: ["| Tool | Reports on the " + (any.sets?.controls?.cases ?? 0) + " pages | Rules reported |", "|---|---|---|", ...[...ran].sort((a, b) => metricOf(a, "strict", (s) => s?.sets?.controls).fp - metricOf(b, "strict", (s) => s?.sets?.controls).fp || (String(a.name) < String(b.name) ? -1 : 1)).map((t) => {
+      const rules = [...new Set(cases.filter((c) => c.set === "controls").flatMap((c) => t.outcomes?.[c.id]?.strict || []))].sort();
+      return `| ${label(t)} | ${metricOf(t, "strict", (s) => s?.sets?.controls).fp} | ${rules.map((x) => "`" + x + "`").join(", ")} |`;
     })].join("\n"),
     loose: [
       "| Tool | Strict: found | Strict: on clean | Strict F1 | Loose: found | Loose: on clean | Loose F1 |",
       "|---|---|---|---|---|---|---|",
-      ...byF1("strict", overall).map((t) => `| ${label(t)} | ${t.scores.strict.overall.tp} | ${t.scores.strict.overall.fp} | ${num(t.scores.strict.overall.f1)} | ${t.scores.loose.overall.tp} | ${t.scores.loose.overall.fp} | ${num(t.scores.loose.overall.f1)} |`),
+      ...byF1("strict", overall).map((t) => {
+        const st = metricOf(t, "strict", overall);
+        const ls = metricOf(t, "loose", overall);
+        return `| ${label(t)} | ${st.tp} | ${st.fp} | ${num(st.f1)} | ${ls.tp} | ${ls.fp} | ${num(ls.f1)} |`;
+      }),
     ].join("\n"),
-    tools: ["| Tool | Version | How it was run |", "|---|---|---|", ...Object.values(r.tools).map((t) => (t.status === "ran" ? `| ${t.name} | ${t.version} | ${t.detail} |` : `| ${t.name} | not run | ${t.reason} |`))].join("\n"),
+    tools: ["| Tool | Version | How it was run |", "|---|---|---|", ...toolList.map((t) => (t.status === "ran" ? `| ${t.name} | ${t.version || "unknown"} | ${t.detail || ""} |` : `| ${t.name} | not run | ${t.reason || "unknown"} |`))].join("\n"),
   };
   // Sentences with numbers are generated too, so a re-run cannot leave them stale.
   const rank = (pick) => {
     const order = byF1("strict", pick);
-    const d = pick(r.tools.dsaf.scores.strict);
-    const place = order.filter((t) => (pick(t.scores.strict).f1 ?? -1) > (d.f1 ?? -1)).length + 1;
-    const other = order.find((t) => t !== r.tools.dsaf && (place === 1 || (pick(t.scores.strict).f1 ?? -1) > (d.f1 ?? -1)));
-    const o = pick(other.scores.strict);
-    return { d, place, text: `${place === 1 ? "the highest" : `place ${place} of ${order.length} by`} F1, ${num(d.f1)} (${d.tp} of ${d.tp + d.fn} defects found, reports on ${d.fp} of ${d.fp + d.tn} clean pages). ${place === 1 ? "Next" : "First"} is ${other.name} with ${num(o.f1)} (${o.tp} found, ${o.fp} on clean pages${o.errors ? `, ${o.errors} pages not scored` : ""}).` };
+    const d = metricOf(toolsMap.dsaf, "strict", pick);
+    const place = order.filter((t) => (metricOf(t, "strict", pick).f1 ?? -1) > (d.f1 ?? -1)).length + 1;
+    const other = order.find((t) => t !== toolsMap.dsaf && (place === 1 || (metricOf(t, "strict", pick).f1 ?? -1) > (d.f1 ?? -1)));
+    const o = metricOf(other, "strict", pick);
+    const tail = other
+      ? `${place === 1 ? "Next" : "First"} is ${other.name} with ${num(o.f1)} (${o.tp} found, ${o.fp} on clean pages${o.errors ? `, ${o.errors} pages not scored` : ""}).`
+      : "";
+    return { d, place, text: `${place === 1 ? "the highest" : `place ${place} of ${order.length} by`} F1, ${num(d.f1)} (${d.tp} of ${d.tp + d.fn} defects found, reports on ${d.fp} of ${d.fp + d.tn} clean pages).${tail ? " " + tail : ""}` };
   };
-  const fewest = Math.min(...ran.map((t) => t.scores.strict.overall.fp));
-  const cleanest = ran.filter((t) => t.scores.strict.overall.fp === fewest);
-  const d = r.tools.dsaf;
-  const only = (rule) => r.cases.filter((c) => d.outcomes[c.id]?.strict.length === 1 && d.outcomes[c.id].strict[0] === rule);
+  const fewest = Math.min(...ran.map((t) => metricOf(t, "strict", overall).fp));
+  const cleanest = ran.filter((t) => metricOf(t, "strict", overall).fp === fewest);
+  const d = toolsMap.dsaf;
+  const only = (rule) => cases.filter((c) => d?.outcomes?.[c.id]?.strict?.length === 1 && d.outcomes[c.id].strict[0] === rule);
   const contrast = only("dsaf/runtime-contrast");
-  const unscored = ran.filter((t) => t.scores.strict.overall.errors > 0);
-  const qw = r.tools.qualweb?.outcomes;
-  blocks.summary = [
-    `- On all ${any.overall.cases} pages dsaf has ${rank(overall).text}`,
-    `- On the ${any.sets.forensic.cases} forensic pages dsaf has ${rank((s) => s.sets.forensic).text}`,
-    `- On the ${any.sets.act.cases} ACT pages dsaf has ${rank((s) => s.sets.act).text}`,
-    `- Fewest reports on the ${clean} clean pages: ${cleanest.map((t) => t.name).join(", ")} with ${fewest}. dsaf reports on ${d.scores.strict.overall.fp}.`,
-  ].join("\n");
+  const unscored = ran.filter((t) => metricOf(t, "strict", overall).errors > 0);
+  const qw = toolsMap.qualweb?.outcomes;
+  const dFp = metricOf(d, "strict", overall).fp;
+  blocks.summary = toolsMap.dsaf?.status === "ran"
+    ? [
+        `- On all ${any.overall?.cases ?? cases.length} pages dsaf has ${rank(overall).text}`,
+        `- On the ${any.sets?.forensic?.cases ?? 0} forensic pages dsaf has ${rank((s) => s?.sets?.forensic).text}`,
+        `- On the ${any.sets?.act?.cases ?? 0} ACT pages dsaf has ${rank((s) => s?.sets?.act).text}`,
+        `- Fewest reports on the ${clean} clean pages: ${cleanest.map((t) => t.name).join(", ")} with ${fewest}. dsaf reports on ${dFp}.`,
+      ].join("\n")
+    : `- Fewest reports on the ${clean} clean pages: ${cleanest.map((t) => t.name).join(", ")} with ${fewest}.`;
   const ids = (list) => list.map((c) => "`" + c.id + "`").join(", ");
-  const withContrast = r.cases.filter((c) => d.outcomes[c.id]?.strict.includes("dsaf/runtime-contrast"));
-  const qwAlt = (expected) => r.cases.filter((c) => c.expected === expected && [...qw[c.id].strict, ...qw[c.id].loose].some((x) => /^QW-(ACT-R|WCAG-T)\d+$/.test(x))).length;
-  const axe = r.tools["axe-core"]?.outcomes;
-  const actClean = r.cases.filter((c) => c.set === "act" && c.expected === "clean");
+  const withContrast = cases.filter((c) => d?.outcomes?.[c.id]?.strict?.includes("dsaf/runtime-contrast"));
+  const qwAlt = (expected) => cases.filter((c) => c.expected === expected && [...(qw?.[c.id]?.strict || []), ...(qw?.[c.id]?.loose || [])].some((x) => /^QW-(ACT-R|WCAG-T)\d+$/.test(x))).length;
+  const axe = toolsMap["axe-core"]?.outcomes;
+  const actClean = cases.filter((c) => c.set === "act" && c.expected === "clean");
+  const lhAct = metricOf(toolsMap.lighthouse, "strict", (s) => s?.sets?.act);
+  const actTotal = cases.filter((c) => c.set === "act").length;
   blocks.notes = [
-    `- dsaf: \`dsaf/runtime-contrast\` is among the counted rules on ${withContrast.length} pages${withContrast.length ? " (" + ids(withContrast) + ")" : ""} and is the only counted rule on ${contrast.length}${contrast.length ? " (" + ids(contrast) + ")" : ""}.`,
-    ...unscored.map((t) => `- ${t.name}: ${t.scores.strict.overall.errors} page(s) not scored because the tool failed on them (${[...new Set(Object.values(t.outcomes).filter((o) => o.error).map((o) => o.error.replace(/^.*?: /, "")))].join("; ")}).`),
+    ...(toolsMap.dsaf?.status === "ran" ? [`- dsaf: \`dsaf/runtime-contrast\` is among the counted rules on ${withContrast.length} pages${withContrast.length ? " (" + ids(withContrast) + ")" : ""} and is the only counted rule on ${contrast.length}${contrast.length ? " (" + ids(contrast) + ")" : ""}.`] : []),
+    ...unscored.map((t) => `- ${t.name}: ${metricOf(t, "strict", overall).errors} page(s) not scored because the tool failed on them (${[...new Set(Object.values(t.outcomes || {}).filter((o) => o?.error).map((o) => o.error.replace(/^.*?: /, "")))].join("; ")}).`),
+    ...(toolsMap.lighthouse?.status === "ran" && lhAct.errors > 0 ? [`- Lighthouse ACT denominator: ${lhAct.tp + lhAct.fp + lhAct.fn + lhAct.tn} of ${actTotal} ACT pages were scored (${lhAct.errors} skipped due to NO_FCP on non-painting snippets).`] : []),
+    `- Loose adapter buckets include IBM \`potentialviolation\` and \`recommendation\` findings, plus QualWeb failed techniques and \`warning\` outcomes (potential failures needing confirmation).`,
     ...(qw ? [`- QualWeb: counting failed WCAG techniques (\`QW-WCAG-T*\`) as well as failed ACT rules would make it report on ${qwAlt("defect")} of ${defects} pages with a defect and ${qwAlt("clean")} of ${clean} clean pages.`] : []),
-    ...(axe ? [`- ACT pages labelled clean on which axe-core reports \`html-has-lang\` or \`document-title\`: ${actClean.filter((c) => axe[c.id].strict.some((x) => x === "html-has-lang" || x === "document-title")).length} of ${actClean.length}.`] : []),
+    ...(axe ? [`- ACT pages labelled clean on which axe-core reports \`html-has-lang\` or \`document-title\`: ${actClean.filter((c) => axe[c.id]?.strict?.some((x) => x === "html-has-lang" || x === "document-title")).length} of ${actClean.length}.`] : []),
   ].join("\n");
   let md = readFileSync(COMPARISON_MD, "utf8");
   for (const [name, body] of Object.entries(blocks)) md = replaceBlock(md, name, body);
@@ -576,11 +640,53 @@ function writeMd() {
   console.log("Wrote the generated tables in benchmarks/accuracy/COMPARISON.md");
 }
 
-const args = process.argv.slice(2);
-if (args.includes("--self-test")) selfTest();
-else if (args.includes("--cases")) buildCases();
-else if (args.includes("--write-md")) writeMd();
-else {
-  await runTools(args.includes("--only") ? args[args.indexOf("--only") + 1] : null);
-  writeMd();
+function parseCliArgs(argv) {
+  let mode = "run";
+  let only = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") {
+      return { mode: "help", only: null };
+    } else if (a === "--self-test" || a === "--cases" || a === "--write-md") {
+      if (mode !== "run" || only !== null) throw new Error(`Conflicting flag: ${a}`);
+      mode = a.slice(2);
+    } else if (a === "--only") {
+      if (mode !== "run" || only !== null) throw new Error("Duplicate or conflicting --only flag");
+      const next = argv[++i];
+      if (!next || next.startsWith("-")) throw new Error(`--only requires one of: ${Object.keys(TOOLS).join(", ")}`);
+      if (!Object.hasOwn(TOOLS, next)) throw new Error(`--only needs one of: ${Object.keys(TOOLS).join(", ")}`);
+      only = next;
+    } else {
+      throw new Error(`Unknown CLI argument: ${a}`);
+    }
+  }
+  return { mode, only };
+}
+
+const isEntrypoint = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+if (isEntrypoint) {
+  let parsed;
+  try {
+    parsed = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+
+  if (parsed.mode === "help") {
+    console.log(
+      [
+        "DSAF Benchmark Comparison Runner",
+        "Usage: node benchmarks/comparison/run.mjs [--only <tool>] [--cases] [--write-md] [--self-test] [--help|-h]",
+        `Tools: ${Object.keys(TOOLS).join(", ")}`,
+      ].join("\n")
+    );
+    process.exit(0);
+  } else if (parsed.mode === "self-test") selfTest();
+  else if (parsed.mode === "cases") buildCases();
+  else if (parsed.mode === "write-md") writeMd();
+  else {
+    await runTools(parsed.only);
+    writeMd();
+  }
 }

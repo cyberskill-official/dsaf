@@ -8,11 +8,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { emitErrorJsonAndExit } from "./command-manifest.mjs";
 
 export const UPDATE_CHECK_VERSION = "2026.12.4";
 export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest";
@@ -168,6 +169,19 @@ export function readCachedUpdate(
     };
   }
   try {
+    const cacheSt = statSync(cachePath);
+    if (!cacheSt.isFile() || cacheSt.size > 1_000_000) {
+      return {
+        ok: false,
+        currentVersion,
+        latestVersion: null,
+        outdated: false,
+        fromCache: false,
+        stale: false,
+        checkedAt: null,
+        reason: !cacheSt.isFile() ? "cache_invalid" : "cache_too_large",
+      };
+    }
     const raw = JSON.parse(readFileSync(cachePath, "utf8"));
     const latestVersion = typeof raw?.latestVersion === "string" && parseSemver(raw.latestVersion) ? raw.latestVersion : null;
     const checkedMs = raw?.checkedAt ? Date.parse(raw.checkedAt) : 0;
@@ -516,6 +530,18 @@ async function runSelfTest() {
     assert.equal(proxyWouldBeBypassed(proxyUrl, { HTTPS_PROXY: "http://p:1", NODE_USE_ENV_PROXY: "1" }, []), !/^(22\.(2[1-9]|[3-9]\d)|2[4-9]|[3-9]\d)\./.test(process.versions.node));
     const proxyRes = await checkLatestVersion({ currentVersion: UPDATE_CHECK_VERSION, cachePath: null, env: { HTTPS_PROXY: "http://127.0.0.1:9" } });
     assert.match(proxyRes.reason, /^proxy_set_but_node_env_proxy_off/);
+    const bogusCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--bogus-flag", "--json"], { encoding: "utf8" });
+    assert.equal(bogusCli.status, 2, "update-check --bogus-flag must exit 2");
+    assert.equal(JSON.parse(bogusCli.stdout).error?.code, "usage_or_input_error");
+
+    const hugeCache = join(scratch, "huge-update-cache.json");
+    writeFileSync(hugeCache, `{"latestVersion":"9.9.9","checkedAt":${Date.now()},"pad":"${"x".repeat(1_100_000)}"}`);
+    const hugeCacheRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: hugeCache,
+      env: { DSAF_OFFLINE: "1" },
+    });
+    assert.equal(hugeCacheRes.reason, "offline_cache_miss", "R21-SEC-L1: >1 MB update cache file must fail open without reading");
 
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;
@@ -565,7 +591,12 @@ if (isEntry) {
       console.log(`Update check skipped/unavailable: ${res.reason || "offline"} (installed=v${res.currentVersion})`);
     }
   } catch (err) {
-    console.error("ERROR:", err instanceof Error ? err.message : String(err));
-    process.exit(2);
+    const code =
+      typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS_")
+        ? 2
+        : err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError
+        ? 3
+        : 2;
+    emitErrorJsonAndExit(code, err instanceof Error ? err.message : String(err), process.argv.slice(2));
   }
 }

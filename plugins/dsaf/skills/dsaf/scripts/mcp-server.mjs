@@ -8,14 +8,13 @@
  * plus `dsaf mcp install` to wire Claude, Cursor, Codex, or Antigravity MCP JSON.
  */
 
-import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
+import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
 
 export const MCP_SERVER_VERSION = "2026.12.4";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -56,6 +55,14 @@ function optBool(args, key) {
   return args[key];
 }
 
+function optBoolOptional(args, key) {
+  if (args[key] === undefined || args[key] === null) return undefined;
+  if (typeof args[key] !== "boolean") {
+    throw new Error(`Parameter '${key}' must be a boolean.`);
+  }
+  return args[key];
+}
+
 function optPosInt(args, key) {
   if (args[key] === undefined || args[key] === null) return undefined;
   if (typeof args[key] !== "number" || !Number.isInteger(args[key]) || args[key] < 1) {
@@ -64,10 +71,27 @@ function optPosInt(args, key) {
   return args[key];
 }
 
+function optNonNegInt(args, key) {
+  if (args[key] === undefined || args[key] === null) return undefined;
+  if (typeof args[key] !== "number" || !Number.isInteger(args[key]) || args[key] < 0) {
+    throw new Error(`Parameter '${key}' must be a non-negative integer.`);
+  }
+  return args[key];
+}
+
 function validateJsonObjectFile(filePath, label) {
   const abs = resolve(filePath);
-  if (!existsSync(abs) || !statSync(abs).isFile()) {
+  let lst;
+  try {
+    lst = lstatSync(abs);
+  } catch {
     throw new Error(`${label} file not found: ${abs}`);
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`Refusing symlink or non-regular ${label} file: ${abs}`);
+  }
+  if (lst.size > 10_000_000) {
+    throw new Error(`${label} file exceeds 10 MB size limit (${lst.size} bytes): ${abs}`);
   }
   let parsed;
   try {
@@ -79,6 +103,224 @@ function validateJsonObjectFile(filePath, label) {
     throw new Error(`Invalid ${label} JSON in ${abs}: expected a JSON object.`);
   }
   return abs;
+}
+
+async function assertMcpAuxPathsContained(absTarget, paths, label, { splitCommas = true } = {}) {
+  const list = Array.isArray(paths) ? paths : [paths];
+  const entries = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== "string") continue;
+    for (const part of splitCommas ? raw.split(",") : [raw]) {
+      const p = part.trim();
+      if (p) entries.push(p);
+    }
+  }
+  if (entries.length === 0) return [];
+  const baseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+  const { findGitRoot } = await import("./ci-report.mjs");
+  const rootDir = findGitRoot(baseDir) || baseDir;
+  const rootReal = canonPathSimple(rootDir);
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const resolvedOut = [];
+  for (const p of entries) {
+    const cand = isAbsolute(p) ? resolve(p) : resolve(baseDir, p);
+    const candReal = canonPathSimple(cand);
+    const rel = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`Parameter '${label}' path escapes repository root: ${p}`);
+    }
+    resolvedOut.push(cand);
+  }
+  return resolvedOut;
+}
+
+function isDisallowedIpv4(a, b, c, d) {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (a === 0 || a === 10 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)) return true;
+  if ((a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return true;
+  if ((a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99) || (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113) || a >= 224) return true;
+  return false;
+}
+
+function isDisallowedInspectHost(rawHost) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const [a, b, c, d] = host.split(".").map(Number);
+    return isDisallowedIpv4(a, b, c, d);
+  }
+  if (!host.includes(":")) return false;
+  let ipv6 = host;
+  const lastColon = host.lastIndexOf(":");
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return true;
+    const [a, b, c, d] = tail.split(".").map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
+    ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = ipv6.split("::");
+  if (halves.length > 2) return true;
+  const parseParts = (s) => (s === "" ? [] : s.split(":").map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? Number.parseInt(p, 16) : -1)));
+  const left = parseParts(halves[0]);
+  const right = halves.length === 2 ? parseParts(halves[1]) : [];
+  if (left.includes(-1) || right.includes(-1)) return true;
+  const words =
+    halves.length === 2
+      ? left.length + right.length < 8
+        ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
+        : null
+      : left.length === 8
+      ? left
+      : null;
+  if (!words) return true;
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 1) {
+    return false;
+  }
+  if (words.every((w) => w === 0)) return true;
+  if ((words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xffc0) === 0xfec0 || (words[0] & 0xfe00) === 0xfc00 || (words[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+  if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true;
+  if (words[0] === 0x2001 && (words[1] === 0 || words[1] === 0x0db8 || (words[1] & 0xfff0) === 0x0010 || (words[1] & 0xfff0) === 0x0020)) {
+    return true;
+  }
+  const ip4 = [words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff];
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0xffff) {
+    return isDisallowedIpv4(...ip4);
+  }
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) {
+    return true;
+  }
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) {
+    return isDisallowedIpv4(...ip4);
+  }
+  if (words[0] === 0x0064 && words[1] === 0xff9b) {
+    return words[2] !== 0 || words[3] !== 0 || words[4] !== 0 || words[5] !== 0 || isDisallowedIpv4(...ip4);
+  }
+  if (words[0] === 0x2002) return isDisallowedIpv4(words[1] >> 8, words[1] & 0xff, words[2] >> 8, words[2] & 0xff);
+  return false;
+}
+
+function validateInspectCdp(rawCdp) {
+  const s = String(rawCdp || "").trim();
+  if (!s) throw new Error("Parameter 'cdp' must not be empty.");
+  if (/^\d+$/.test(s)) {
+    const port = Number(s);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid CDP port '${s}': expected 1..65535.`);
+    return;
+  }
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error(`Invalid CDP endpoint '${s}': expected a port or loopback http(s)/ws(s) URL.`);
+  }
+  if (!["http:", "https:", "ws:", "wss:"].includes(u.protocol)) {
+    throw new Error(`dsaf_inspect rejects disallowed CDP scheme '${u.protocol}'.`);
+  }
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (h !== "localhost" && h !== "127.0.0.1" && h !== "::1") {
+    throw new Error(`dsaf_inspect restricts CDP endpoints to loopback hosts (localhost, 127.0.0.1, ::1); got '${u.hostname}'.`);
+  }
+}
+
+function findNonSymlinkAncestorRoot(dirPath) {
+  let cur = resolve(dirPath);
+  let root = null;
+  while (true) {
+    const par = dirname(cur);
+    if (par === cur) break;
+    try {
+      if (dirname(par) !== par && lstatSync(cur).isSymbolicLink()) root = par;
+    } catch {}
+    cur = par;
+  }
+  return root;
+}
+
+function safeDesignMdCeiling(p, findGitRoot) {
+  const absP = resolve(p);
+  let isDir = false;
+  let isSym = false;
+  try {
+    isSym = lstatSync(absP).isSymbolicLink();
+    isDir = existsSync(absP) && statSync(absP).isDirectory();
+  } catch {}
+  const checkDir = isDir ? absP : dirname(absP);
+  const symAncestor = findNonSymlinkAncestorRoot(checkDir);
+  if (isDir && !isSym && !symAncestor) return absP;
+  if (symAncestor) return findGitRoot(symAncestor) || symAncestor;
+  return findGitRoot(checkDir) || dirname(absP);
+}
+
+function resolveMcpDesignMdRoot(absTarget, rawRootDir, findGitRoot) {
+  const baseCeiling = safeDesignMdCeiling(absTarget, findGitRoot);
+  if (!rawRootDir) return baseCeiling;
+  const reqRoot = resolve(rawRootDir);
+  if (dirname(reqRoot) === reqRoot) {
+    throw new Error(`Parameter 'rootDir' cannot be filesystem root: ${rawRootDir}`);
+  }
+  assertPathWithinRoot(baseCeiling, reqRoot, "rootDir", { allowEqual: true });
+  return reqRoot;
+}
+
+async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scope = undefined, allowScopeNew = false } = {}) {
+  const rawProfile = optString(args, "profile");
+  const rawRuleSet = optString(args, "ruleSet");
+  const rawConfigPath = optString(args, "configPath");
+  const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
+  const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
+  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }] = await Promise.all([
+    import("./ci-report.mjs"),
+    import("./config.mjs"),
+  ]);
+  if (rawProfile !== undefined) assertGateProfile(rawProfile);
+  let cfg = null;
+  let waivers = null;
+  if (rawConfigPath !== undefined || !allowNonDir || existsSync(absTarget)) {
+    const isDirTarget = existsSync(absTarget) && statSync(absTarget).isDirectory();
+    const cfgDir = existsSync(absTarget) ? (isDirTarget ? absTarget : dirname(absTarget)) : dirname(absTarget);
+    let lookupDir = cfgDir;
+    if (isDirTarget && scope !== undefined && scope !== null && scope.trim() && (!allowScopeNew || scope.trim().toLowerCase() !== "new")) {
+      const { resolveScopedDir } = await import("./audit-pipeline.mjs");
+      lookupDir = resolveScopedDir(cfgDir, scope).scopedDir;
+    }
+    const resolvedCfgPath =
+      rawConfigPath !== undefined ? (isAbsolute(rawConfigPath) ? resolve(rawConfigPath) : resolve(cfgDir, rawConfigPath)) : null;
+    cfg = loadEffectiveConfig(lookupDir, {
+      configPath: resolvedCfgPath,
+      containInRepo: true,
+      fallbackDir: cfgDir,
+    });
+    waivers = loadWaivers(lookupDir) || (lookupDir !== cfgDir ? loadWaivers(cfgDir) : null);
+  }
+  if (cfg?.locked?.includes("profile") && rawProfile !== undefined && rawProfile !== cfg.profile) {
+    throw new Error(`'profile' is locked to '${cfg.profile ?? "unset"}' by ${cfg.path || "config"}`);
+  }
+  if (rawRuleSet !== undefined) {
+    if (!rawRuleSet.trim()) throw new Error("Parameter 'ruleSet' cannot be empty. Expected a version such as 2026.12.");
+    const parsedReq = parseRuleSet(rawRuleSet);
+    if (cfg?.locked?.includes("ruleSet")) {
+      const normReq = parsedReq?.join(".");
+      const normCfg = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (normReq && normReq !== normCfg) {
+        throw new Error(`'ruleSet' is locked to '${normCfg ?? "unset"}' by ${cfg.path || "config"}`);
+      }
+    }
+  }
+  if (cfg?.locked?.includes("maxFileSize") && reqMaxFileSize !== undefined && reqMaxFileSize !== cfg.maxFileSize) {
+    throw new Error(`'maxFileSize' is locked to '${cfg.maxFileSize ?? "unset"}' by ${cfg.path || "config"}`);
+  }
+  if (cfg?.locked?.includes("failOnUnanalysed") && reqFailOnUnanalysed !== undefined && reqFailOnUnanalysed !== Boolean(cfg.failOnUnanalysed)) {
+    throw new Error(`'failOnUnanalysed' is locked to '${Boolean(cfg.failOnUnanalysed)}' by ${cfg.path || "config"}`);
+  }
+  const profile = rawProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
+  const ruleSet = rawRuleSet !== undefined ? rawRuleSet : cfg?.ruleSet;
+  const failOnUnanalysed = reqFailOnUnanalysed !== undefined ? reqFailOnUnanalysed : Boolean(cfg?.failOnUnanalysed);
+  return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed };
 }
 
 async function executeTool(name, args = {}) {
@@ -93,6 +335,7 @@ async function executeTool(name, args = {}) {
       const rawScope = optString(args, "scope");
       const includeDemos = optBool(args, "includeDemos");
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores");
+      const { cfg, waivers, profile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope: rawScope });
       let normScope;
       if (rawScope !== undefined) {
         if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
@@ -101,12 +344,22 @@ async function executeTool(name, args = {}) {
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
         ({ normScope } = resolveScopedDir(absTarget, rawScope));
       }
-      const { scanTarget } = await import("./audit-tokens.mjs");
-      return scanTarget(absTarget, {
+      const [{ scanTarget }, { portableTargetPath }] = await Promise.all([
+        import("./audit-tokens.mjs"),
+        import("./ci-report.mjs"),
+      ]);
+      const tokRes = scanTarget(absTarget, {
         scope: normScope || undefined,
         includeDemos,
         reportUnusedIgnores,
+        applyGatePolicy: true,
+        config: cfg,
+        waivers,
+        profile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
+      return { ...tokRes, target: portableTargetPath(tokRes.target) };
     }
     case "dsaf_doctor": {
       const absTarget = resolve(requireTarget(args));
@@ -124,14 +377,16 @@ async function executeTool(name, args = {}) {
       if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
         throw new Error(`Target directory not found: ${absTarget}`);
       }
+      const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
+      const { cfg, waivers, rawProfile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { scope });
       let scopedDir = absTarget;
       if (scope !== undefined) {
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
         scopedDir = resolveScopedDir(absTarget, scope).scopedDir;
       }
-      if (dsCss && dsCss.length > 0) {
+      if (safeDsCss && safeDsCss.length > 0) {
         const { discoverExternalDsCss } = await import("./dsaf-hook.mjs");
-        discoverExternalDsCss(scopedDir, dsCss, [absTarget]);
+        discoverExternalDsCss(scopedDir, safeDsCss, [absTarget]);
       }
       let updateStatus;
       if (!offline) {
@@ -158,10 +413,22 @@ async function executeTool(name, args = {}) {
       const { runDoctor } = await import("./doctor.mjs");
       return runDoctor(absTarget, {
         scope,
-        dsCss,
+        dsCss: safeDsCss,
         offline,
+        config: cfg,
+        waivers,
+        profile: rawProfile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         version: MCP_SERVER_VERSION,
         ...(updateStatus ? { updateStatus } : {}),
+        home: (() => {
+          try {
+            return homedir();
+          } catch {
+            return "";
+          }
+        })(),
       });
     }
     case "dsaf_hook_check": {
@@ -170,15 +437,90 @@ async function executeTool(name, args = {}) {
       if (rawTier !== undefined && rawTier !== "floor" && rawTier !== "reflex" && rawTier !== "all") {
         throw new Error("Parameter 'tier' must be 'floor', 'reflex', or 'all'.");
       }
+      const rawFailOn = optString(args, "failOn");
       const dsCss = optStringArray(args, "dsCss");
-      const reportUnusedIgnores = optBool(args, "reportUnusedIgnores");
-      const { checkTarget } = await import("./dsaf-hook.mjs");
-      return checkTarget(absTarget, {
-        tier: rawTier || "floor",
-        dsCss,
+      const failOnUnusedIgnores = optBool(args, "failOnUnusedIgnores");
+      const reportUnusedIgnores = optBool(args, "reportUnusedIgnores") || failOnUnusedIgnores;
+      const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableTargetPath }] = await Promise.all([
+        resolveMcpGatePolicy(absTarget, args),
+        import("./dsaf-hook.mjs"),
+        import("./ci-report.mjs"),
+      ]);
+      const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
+      const gateNeedsAll = failOn === "reflex" || failOn === "finish";
+      const listTier = failOn === undefined || rawTier !== undefined ? (rawTier || "floor") : gateNeedsAll ? "all" : "floor";
+      const analysisTier =
+        failOn === undefined && !reportUnusedIgnores
+          ? rawTier || "floor"
+          : gateNeedsAll || reportUnusedIgnores || listTier !== "floor"
+          ? "all"
+          : "floor";
+      const hookRes = checkTarget(absTarget, {
+        tier: analysisTier,
+        dsCss: safeDsCss,
         reportUnusedIgnores,
-        profile: "wcag22-aa",
+        config: cfg,
+        waivers,
+        profile: rawProfile,
+        defaultProfile: profile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
+      const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
+      const allActive =
+        listTier === analysisTier
+          ? hookRes.active
+          : hookRes.active.filter((f) => f.tier === listTier || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
+      const countsReflectAllTiers = gateNeedsAll || (failOn === "floor" && listTier === "reflex");
+      const allWaived = hookRes.waived || [];
+      const displayWaived =
+        listTier === analysisTier || countsReflectAllTiers
+          ? allWaived
+          : allWaived.filter((f) => f.tier === listTier);
+      const displayWaivers =
+        listTier === analysisTier || countsReflectAllTiers
+          ? hookRes.waivers
+          : { ...hookRes.waivers, waived: displayWaived.length };
+      const displayCounts =
+        listTier === analysisTier || countsReflectAllTiers
+          ? hookRes.counts
+          : {
+              ...hookRes.counts,
+              floor: allActive.filter((x) => x.tier === "floor").length,
+              reflex: allActive.filter((x) => x.tier === "reflex").length,
+              finish: allActive.filter((x) => x.tier === "finish").length,
+              waived: displayWaived.length,
+            };
+      const cov = hookRes.files;
+      const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
+      const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;
+      const blocking =
+        failOn !== undefined
+          ? failOnBlockingCount(failOn, hookRes.counts)
+          : listTier === "all"
+          ? hookRes.counts.floor + hookRes.counts.reflex
+          : listTier === "reflex"
+          ? hookRes.counts.reflex
+          : hookRes.counts.floor;
+      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && (hookRes.unusedIgnores?.length || 0) > 0);
+      const passed = !gateFailed && cov.failedCount === 0;
+      return {
+        schema: "dsaf-hook/1",
+        target: portableTargetPath(absTarget),
+        tier: listTier,
+        ...(failOn !== undefined ? { failOn } : {}),
+        profile,
+        ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}),
+        coverageStatus,
+        ...hookRes,
+        counts: displayCounts,
+        passed,
+        active: allActive,
+        findings: allActive,
+        waived: displayWaived,
+        waivers: displayWaivers,
+      };
     }
     case "dsaf_figma_diff": {
       if (typeof args.tokens !== "string" || args.tokens.trim().length === 0) {
@@ -219,18 +561,111 @@ async function executeTool(name, args = {}) {
     }
     case "dsaf_audit": {
       const target = requireTarget(args);
+      const absTarget = resolve(target);
       const scope = optString(args, "scope");
       const figmaPath = optString(args, "figmaPath");
       const outDir = optString(args, "outDir");
       const dsCss = optStringArray(args, "dsCss");
+      const { assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
+      const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
+      const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
+      const { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqFailOnUnanalysed } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope, allowScopeNew: true });
+      let effectiveOutDir = outDir;
+      if (outDir !== undefined) {
+        if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
+          throw new Error(`Target must be an existing directory when 'outDir' is specified: ${absTarget}`);
+        }
+        const resolvedOutDir = isAbsolute(outDir) ? resolve(outDir) : resolve(absTarget, outDir);
+        assertWritableOutputDir(resolvedOutDir, "outDir", { rootDir: absTarget, allowEqualRoot: false });
+        const canonTarget = assertPathWithinRoot(absTarget, absTarget, "target", { allowEqual: true });
+        const canonOutDir = assertPathWithinRoot(absTarget, resolvedOutDir, "outDir", { allowEqual: false });
+        const SENSITIVE_OUT_SEGMENTS = new Set([
+          ".git",
+          ".github",
+          ".claude",
+          ".cursor",
+          ".codex",
+          ".agents",
+          ".agent",
+          ".windsurf",
+          ".gemini",
+          ".vscode",
+          ".idea",
+        ]);
+        const segSepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+        for (const relStr of [relative(absTarget, resolvedOutDir), relative(canonTarget, canonOutDir)]) {
+          for (const seg of relStr.split(segSepRe)) {
+            if (seg && SENSITIVE_OUT_SEGMENTS.has(seg.toLowerCase())) {
+              throw new Error(`Refusing sensitive outDir segment '${seg}': ${resolvedOutDir}`);
+            }
+          }
+        }
+        if (existsSync(resolvedOutDir)) {
+          if (!statSync(resolvedOutDir).isDirectory()) {
+            throw new Error(`Parameter 'outDir' exists and is not a directory: ${resolvedOutDir}`);
+          }
+          const RESERVED_STATIC = new Set([
+            "recon.json",
+            "tokens.json",
+            "runtime.json",
+            "figma-diff.json",
+            "figma-diff.md",
+            "audit-diff.md",
+            "audit-summary.json",
+            "audit-summary.md",
+          ]);
+          for (const entryName of readdirSync(resolvedOutDir)) {
+            const lower = entryName.toLowerCase();
+            if (!RESERVED_STATIC.has(lower) && !/^annotated-.*\.png$/.test(lower)) continue;
+            const entryPath = join(resolvedOutDir, entryName);
+            const lst = lstatSync(entryPath);
+            if (lst.isSymbolicLink() || !lst.isFile()) {
+              throw new Error(`Refusing symlinked or non-file reserved entry in outDir: ${entryPath}`);
+            }
+            if (lower.endsWith(".json")) {
+              if (lst.size > 2_000_000) {
+                throw new Error(`Refusing oversized non-DSAF or unverified JSON entry (>2 MB) in outDir: ${entryPath}`);
+              }
+              let parsed = null;
+              try {
+                parsed = JSON.parse(readFileSync(entryPath, "utf8"));
+              } catch {}
+              if (!parsed || typeof parsed !== "object" || typeof parsed.schema !== "string" || !parsed.schema.startsWith("dsaf-")) {
+                throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
+              }
+            } else if (lower.endsWith(".md")) {
+              if (lst.size > 2_000_000) {
+                throw new Error(`Refusing oversized non-DSAF markdown entry (>2 MB) in outDir: ${entryPath}`);
+              }
+              const head = readFileSync(entryPath, "utf8").slice(0, 512);
+              if (!/^\s*(?:#\s*DSAF\b|DSAF\b)/m.test(head)) {
+                throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
+              }
+            }
+          }
+        }
+        effectiveOutDir = resolvedOutDir;
+      }
       const { runAuditPipeline } = await import("./audit-pipeline.mjs");
-      return runAuditPipeline({
+      const auditRes = runAuditPipeline({
         target,
         scope,
-        figmaPath,
-        outDir,
-        dsCss,
+        figmaPath: safeFigmaPath,
+        outDir: effectiveOutDir,
+        dsCss: safeDsCss,
+        config: cfg,
+        waivers,
+        profile: rawProfile,
+        defaultProfile: profile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
+        ...(reqFailOnUnanalysed !== undefined ? { failOnUnanalysed: reqFailOnUnanalysed } : {}),
       });
+      return {
+        ...auditRes,
+        target: portableTargetPath(auditRes.target),
+        ...(auditRes.tokens ? { tokens: { ...auditRes.tokens, target: portableTargetPath(auditRes.tokens.target) } } : {}),
+      };
     }
     case "dsaf_fix_preview": {
       const absTarget = resolve(requireTarget(args));
@@ -238,12 +673,22 @@ async function executeTool(name, args = {}) {
       const maxFiles = optPosInt(args, "maxFiles");
       const ignoreProtected = optBool(args, "ignoreProtected");
       const dsCss = optStringArray(args, "dsCss");
-      const { planFloorFixes } = await import("./fix-floor.mjs");
+      const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize }, { planFloorFixes }] = await Promise.all([
+        resolveMcpGatePolicy(absTarget, args),
+        import("./fix-floor.mjs"),
+      ]);
       const plan = planFloorFixes(absTarget, {
         rules,
         maxFiles,
         ignoreProtected,
-        dsCss,
+        dsCss: safeDsCss,
+        config: cfg,
+        waivers,
+        profile: rawProfile,
+        defaultProfile: profile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
       return {
         ...plan,
@@ -264,19 +709,21 @@ async function executeTool(name, args = {}) {
         throw new Error("Parameter 'depth' must be 'auto', 'quick', or 'deep'.");
       }
       const customPath = optString(args, "customPath");
+      const safeCustomPath = customPath ? (await assertMcpAuxPathsContained(absTarget, customPath, "customPath", { splitCommas: false }))[0] : undefined;
       const max = optPosInt(args, "max") ?? null;
       const { generatePersonas } = await import("./generate-personas.mjs");
       return generatePersonas(absTarget, {
         depth: rawDepth || "auto",
-        customPath,
+        customPath: safeCustomPath,
         max,
       });
     }
     case "dsaf_design_md": {
       const absTarget = resolve(requireTarget(args));
       const rootDir = optString(args, "rootDir");
-      const { auditDesignMd } = await import("./audit-design-md.mjs");
-      return auditDesignMd(absTarget, rootDir ? { rootDir: resolve(rootDir) } : {});
+      const [{ auditDesignMd }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
+      const effRoot = resolveMcpDesignMdRoot(absTarget, rootDir, findGitRoot);
+      return auditDesignMd(absTarget, { rootDir: effRoot });
     }
     case "dsaf_adoption": {
       const absTarget = resolve(requireTarget(args));
@@ -285,8 +732,20 @@ async function executeTool(name, args = {}) {
       if (rawMode !== undefined && !["S", "C", "P"].includes(rawMode)) {
         throw new Error("Parameter 'mode' must be 'S', 'C', or 'P'.");
       }
-      const { scanAdoption } = await import("./audit-adoption.mjs");
-      return scanAdoption(absTarget, { scope, mode: rawMode });
+      const [{ cfg, waivers, profile, ruleSet, maxFileSize }, { scanAdoption }] = await Promise.all([
+        resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope }),
+        import("./audit-adoption.mjs"),
+      ]);
+      return scanAdoption(absTarget, {
+        scope,
+        mode: rawMode,
+        applyGatePolicy: true,
+        config: cfg,
+        waivers,
+        profile,
+        ruleSet,
+        ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
+      });
     }
     case "dsaf_ds_manifest": {
       const absTarget = resolve(requireTarget(args));
@@ -319,8 +778,9 @@ async function executeTool(name, args = {}) {
         throw new Error("Parameter 'exportFormat' must be 'dtcg', 'css', or 'tailwind-v4'.");
       }
       const rootDir = optString(args, "rootDir");
-      const { exportDesignMd } = await import("./audit-design-md.mjs");
-      const content = exportDesignMd(absTarget, rawExpFmt, rootDir ? { rootDir: resolve(rootDir) } : {});
+      const [{ exportDesignMd }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
+      const effRoot = resolveMcpDesignMdRoot(absTarget, rootDir, findGitRoot);
+      const content = exportDesignMd(absTarget, rawExpFmt, { rootDir: effRoot });
       return {
         schema: "dsaf-design-md-export/1",
         version: MCP_SERVER_VERSION,
@@ -335,9 +795,27 @@ async function executeTool(name, args = {}) {
       if (typeof args.head !== "string" || args.head.trim().length === 0) {
         throw new Error("Parameter 'head' is required.");
       }
+      const absBase = resolve(args.base);
+      const absHead = resolve(args.head);
       const rootDir = optString(args, "rootDir");
-      const { diffDesignMd } = await import("./audit-design-md.mjs");
-      return diffDesignMd(resolve(args.base), resolve(args.head), rootDir ? { rootDir: resolve(rootDir) } : {});
+      const [{ diffDesignMd, resolveDesignMdTarget }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
+      const defaultRootOf = (p) => safeDesignMdCeiling(p, findGitRoot);
+      const rootA = defaultRootOf(absBase);
+      const rootB = defaultRootOf(absHead);
+      resolveDesignMdTarget(absBase, { rootDir: rootA });
+      resolveDesignMdTarget(absHead, { rootDir: rootB });
+      if (rootDir) {
+        const reqRoot = resolve(rootDir);
+        if (dirname(reqRoot) === reqRoot) {
+          throw new Error(`Parameter 'rootDir' cannot be filesystem root: ${rootDir}`);
+        }
+        assertPathWithinRoot(rootA, reqRoot, "rootDir", { allowEqual: true });
+        if (canonPathSimple(rootA) !== canonPathSimple(rootB)) {
+          assertPathWithinRoot(rootB, reqRoot, "rootDir", { allowEqual: true });
+        }
+        return diffDesignMd(absBase, absHead, { rootDir: reqRoot });
+      }
+      return diffDesignMd(absBase, absHead, canonPathSimple(rootA) === canonPathSimple(rootB) ? { rootDir: rootA } : {});
     }
     case "dsaf_inspect": {
       const selector = optString(args, "selector");
@@ -362,21 +840,62 @@ async function executeTool(name, args = {}) {
       // (CLI only: dsaf inspect --interactive). A client that still sends it is ignored like any unknown argument.
       const cdp = optString(args, "cdp");
       if (cdp) {
+        validateInspectCdp(cdp);
         rtArgs.push("--cdp", cdp);
         // The page to inspect is the one the caller named, never whichever tab happens to be first.
         const cdpTarget = optString(args, "target");
         if (cdpTarget) rtArgs.push("--target", cdpTarget);
       } else {
         const t = requireTarget(args);
-        rtArgs.push(/^(?:https?|file|data):/i.test(t) ? t : resolve(t));
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) {
+          let u;
+          try {
+            u = new URL(t);
+          } catch {
+            throw new Error(`dsaf_inspect invalid target URL: ${t}`);
+          }
+          if (u.protocol !== "http:" && u.protocol !== "https:") {
+            throw new Error(`dsaf_inspect rejects disallowed URL scheme '${u.protocol}'. Only http(s) URLs or local HTML files are allowed.`);
+          }
+          if (isDisallowedInspectHost(u.hostname)) {
+            throw new Error(`dsaf_inspect rejects disallowed metadata or link-local host '${u.hostname}'.`);
+          }
+          rtArgs.push(t, "--same-origin-only");
+        } else {
+          const absHtml = resolve(t);
+          let lst;
+          try {
+            lst = lstatSync(absHtml);
+          } catch {
+            throw new Error(`dsaf_inspect target HTML file not found: ${absHtml}`);
+          }
+          if (lst.isSymbolicLink() || !lst.isFile() || !/\.html?$/i.test(absHtml)) {
+            throw new Error(`dsaf_inspect requires a regular .html/.htm file: ${absHtml}`);
+          }
+          rtArgs.push(absHtml, "--same-origin-only");
+        }
       }
       const rtPath = join(dirname(fileURLToPath(import.meta.url)), "audit-runtime.mjs");
       // An MCP call asks to inspect a document, not to run code shipped next to it: the child never loads
       // playwright / axe-core / lighthouse from the target's node_modules.
-      const res = spawnSync(process.execPath, [rtPath, ...rtArgs], { encoding: "utf8", env: { ...process.env, DSAF_NO_TARGET_PEERS: "1" } });
+      const res = spawnSync(process.execPath, [rtPath, ...rtArgs], {
+        encoding: "utf8",
+        env: { ...process.env, DSAF_NO_TARGET_PEERS: "1", DSAF_BLOCK_PRIVATE_HOSTS: "1" },
+      });
+      let parsed = null;
       if (res.stdout && res.stdout.trim().startsWith("{")) {
-        return JSON.parse(res.stdout);
+        try {
+          parsed = JSON.parse(res.stdout);
+        } catch {}
       }
+      if (parsed?.schema === "dsaf-error/1") {
+        throw new Error(`dsaf_inspect failed: ${parsed.error?.message || "unknown error"}`);
+      }
+      if (res.status !== 0 && !(res.status === 1 && parsed)) {
+        const msg = res.stderr || res.stdout || `exit ${res.status ?? "unknown"}`;
+        throw new Error(`dsaf_inspect failed: ${String(msg).trim()}`);
+      }
+      if (parsed) return parsed;
       throw new Error(`dsaf_inspect failed: ${res.stderr || res.stdout || "unknown runtime error"}`);
     }
     default:
@@ -505,7 +1024,17 @@ export function createMcpDispatcher() {
         let text;
         if (format === "dense") {
           const { formatDenseOutput } = await import("./ci-report.mjs");
-          const repoRootHint = typeof toolArgs.target === "string" && toolArgs.target.trim() ? resolve(toolArgs.target) : undefined;
+          let repoRootHint;
+          if (typeof toolArgs.target === "string" && toolArgs.target.trim()) {
+            const absHint = resolve(toolArgs.target);
+            const baseHint = existsSync(absHint) && statSync(absHint).isFile() ? dirname(absHint) : absHint;
+            if ((toolName === "dsaf_tokens" || toolName === "dsaf_adoption") && typeof toolArgs.scope === "string" && toolArgs.scope.trim() && existsSync(baseHint) && statSync(baseHint).isDirectory()) {
+              const { resolveScopedDir } = await import("./audit-pipeline.mjs");
+              repoRootHint = resolveScopedDir(baseHint, toolArgs.scope).scopedDir;
+            } else {
+              repoRootHint = baseHint;
+            }
+          }
           text = formatDenseOutput(result, { repoRoot: repoRootHint });
         } else {
           text = JSON.stringify(result, null, 2);
@@ -896,8 +1425,8 @@ export function createFrameReader(onMessage, onError) {
       const lineEnd = isCompleteLine ? nlIdx : bound;
       const lineSlice = buffer.subarray(pos, lineEnd);
       const lineStr = lineSlice.toString("latin1").replace(/\r$/, "");
-      const trimmedStart = lineStr.trimStart();
-      if (trimmedStart[0] === "{" || trimmedStart[0] === "[") {
+      const trimmedStart = lineStr.replace(/^[ \t]+/, "");
+      if (pos > 0 && (trimmedStart[0] === "{" || trimmedStart[0] === "[")) {
         return { stopped: true, nextOffset: pos, reason: "json" };
       }
       if (!isCompleteLine) break;
@@ -915,7 +1444,7 @@ export function createFrameReader(onMessage, onError) {
 
   const rejectOversizedUnseparatedHeader = (tentativeNdjson = false, allowNdjsonRecovery = tentativeNdjson) => {
     const stop = findOversizedHeaderStop(buf, buf.length);
-    if (stop.stopped) {
+    if (stop.stopped && stop.nextOffset > 0) {
       rejectContentLengthHeader(
         new Error("MCP header block exceeded 16KB without terminator"),
         false,
@@ -1310,8 +1839,9 @@ export function createFrameReader(onMessage, onError) {
           (hasCoreHeaderInBlock && !hasJsonLineInBlock);
         if (previewLooksHeader) {
           const stop = findOversizedHeaderStop(buf, hdrEnd + sepLen);
+          const nextOff = stop.stopped && stop.nextOffset > 0 ? stop.nextOffset : hdrEnd + sepLen;
           const preStopText = buf
-            .subarray(0, stop.stopped ? stop.nextOffset : hdrEnd)
+            .subarray(0, stop.stopped && stop.nextOffset > 0 ? stop.nextOffset : hdrEnd)
             .toString("utf8")
             .replace(/\r/g, "");
           const preStopHasCore = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/i.test(preStopText);
@@ -1320,11 +1850,12 @@ export function createFrameReader(onMessage, onError) {
             detectedMode !== "content-length" &&
             !preStopHasCore &&
             stop.stopped &&
+            stop.nextOffset > 0 &&
             stop.reason !== "blank";
           rejectContentLengthHeader(
             new Error("MCP header block exceeded 16KB"),
             false,
-            stop.stopped ? stop.nextOffset : hdrEnd + sepLen,
+            nextOff,
             isTentativeNdjsonBlock,
             allowBlockNdjsonRecovery
           );
@@ -1584,8 +2115,17 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
 }
 
 function canonPathSimple(p) {
+  let cur = resolve(p);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const par = dirname(cur);
+    if (par === cur) return cur;
+    tail.unshift(cur.slice(par.length + (par.endsWith(sep) ? 0 : 1)));
+    cur = par;
+  }
   try {
-    return (realpathSync.native || realpathSync)(p);
+    const real = (realpathSync.native || realpathSync)(cur);
+    return tail.length ? join(real, ...tail) : real;
   } catch {
     return resolve(p);
   }
@@ -1598,26 +2138,27 @@ function resolvePathFollowingSymlinks(startBase, rawSpec, label = String(rawSpec
   let queue;
   let hops = 0;
 
+  const pathSepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
   const baseInput = startBase ? String(startBase) : process.cwd();
   if (isAbsolute(spec)) {
     root = parse(spec).root;
     curSegs = [];
-    queue = spec.slice(root.length).split(/[\\/]+/).filter(Boolean);
+    queue = spec.slice(root.length).split(pathSepRe).filter(Boolean);
   } else if (isAbsolute(baseInput)) {
     root = parse(baseInput).root;
     curSegs = [];
     queue = [
-      ...baseInput.slice(root.length).split(/[\\/]+/).filter(Boolean),
-      ...spec.split(/[\\/]+/).filter(Boolean),
+      ...baseInput.slice(root.length).split(pathSepRe).filter(Boolean),
+      ...spec.split(pathSepRe).filter(Boolean),
     ];
   } else {
     const cwd = process.cwd();
     root = parse(cwd).root;
     curSegs = [];
     queue = [
-      ...cwd.slice(root.length).split(/[\\/]+/).filter(Boolean),
-      ...baseInput.split(/[\\/]+/).filter(Boolean),
-      ...spec.split(/[\\/]+/).filter(Boolean),
+      ...cwd.slice(root.length).split(pathSepRe).filter(Boolean),
+      ...baseInput.split(pathSepRe).filter(Boolean),
+      ...spec.split(pathSepRe).filter(Boolean),
     ];
   }
 
@@ -1644,16 +2185,16 @@ function resolvePathFollowingSymlinks(startBase, rawSpec, label = String(rawSpec
       if (isAbsolute(linkTarget)) {
         root = parse(linkTarget).root;
         curSegs = [];
-        queue = [...linkTarget.slice(root.length).split(/[\\/]+/).filter(Boolean), ...queue];
+        queue = [...linkTarget.slice(root.length).split(pathSepRe).filter(Boolean), ...queue];
       } else {
-        queue = [...linkTarget.split(/[\\/]+/).filter(Boolean), ...queue];
+        queue = [...linkTarget.split(pathSepRe).filter(Boolean), ...queue];
       }
       continue;
     }
     if (lst) {
       const cp = canonPathSimple(probe);
       root = parse(cp).root;
-      curSegs = cp.slice(root.length).split(/[\\/]+/).filter(Boolean);
+      curSegs = cp.slice(root.length).split(pathSepRe).filter(Boolean);
     } else {
       curSegs.push(seg);
     }
@@ -1736,7 +2277,7 @@ export function isStableInstallPath(binPath, tmpRoots = [tmpdir(), ...(process.p
   if (bin.split(/[\\/]/).some((seg) => seg === "_npx" || seg === "dlx")) return false;
   return !tmpRoots.some((t) => {
     const rel = relative(canonPathSimple(t), bin);
-    return !rel.startsWith("..") && !isAbsolute(rel);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
   });
 }
 
@@ -1791,6 +2332,13 @@ export function installMcpConfig(opts = {}) {
     assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
     let existing = {};
     if (existsSync(t.path)) {
+      const cfgStat = statSync(t.path);
+      if (!cfgStat.isFile()) {
+        throw new Error(`Existing MCP config is not a regular file: ${t.path}`);
+      }
+      if (cfgStat.size > 2_000_000) {
+        throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
+      }
       const raw = readFileSync(t.path, "utf8").trim();
       if (raw) {
         let parsed;
@@ -1826,7 +2374,24 @@ export function installMcpConfig(opts = {}) {
     if (!opts.dryRun) {
       if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true }); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
-      writeFileSync(t.path, JSON.stringify(merged, null, 2) + "\n", "utf8");
+      assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
+      let fd;
+      try {
+        fd = openSync(t.path, flags, 0o666);
+      } catch (err) {
+        if (err?.code === "ELOOP") throw new Error(`Refusing symlinked MCP config target: ${t.path}`);
+        throw err;
+      }
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) throw new Error(`MCP config path is not a regular file: ${t.path}`);
+        const buf = Buffer.from(JSON.stringify(merged, null, 2) + "\n", "utf8");
+        let offset = 0;
+        while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset);
+      } finally {
+        closeSync(fd);
+      }
     }
     results.push({
       agent: t.agent,
@@ -1842,6 +2407,21 @@ export function installMcpConfig(opts = {}) {
   return results;
 }
 
+function writeStdout(chunk) {
+  return new Promise((resolveWrite) => {
+    if (!process.stdout || process.stdout.destroyed || !process.stdout.writable) {
+      resolveWrite();
+      return;
+    }
+    const done = () => {
+      process.stdout.off("error", done);
+      resolveWrite();
+    };
+    process.stdout.once("error", done);
+    process.stdout.write(chunk, done);
+  });
+}
+
 function runStdioServer() {
   const dispatch = createMcpDispatcher();
   let queue = Promise.resolve();
@@ -1854,15 +2434,6 @@ function runStdioServer() {
     });
     return queue;
   };
-  const writeStdout = (chunk) =>
-    new Promise((resolveWrite) => {
-      if (!process.stdout || process.stdout.destroyed || !process.stdout.writable) {
-        resolveWrite();
-        return;
-      }
-      process.stdout.once("error", resolveWrite);
-      process.stdout.write(chunk, resolveWrite);
-    });
 
   const push = createFrameReader(
     (msg, mode) => {
@@ -1903,1985 +2474,10 @@ function runStdioServer() {
   });
 }
 
-async function runSelfTest() {
-  const scratch = mkdtempSync(join(tmpdir(), "dsaf-mcp-test-"));
-  try {
-    mkdirSync(join(scratch, "src"), { recursive: true });
-    writeFileSync(join(scratch, "src/tokens.css"), ":root { --bg: #FFFDF8; --ink: #45210E; }\n.card { background: var(--bg); color: var(--ink); }\n", "utf8");
-    writeFileSync(join(scratch, "src/App.tsx"), "export function App() { return <button type=\"button\">Save</button>; }\n", "utf8");
-    const runtimeJson = join(scratch, "runtime.json");
-    writeFileSync(
-      runtimeJson,
-      JSON.stringify({
-        schema: "dsaf-runtime/2",
-        allPassed: true,
-        files: [{ file: "index.html", computedVars: { "--bg": "#FFFDF8", "--ink": "#45210E" }, checks: [] }],
-      })
-    );
-
-    const dispatch = createMcpDispatcher();
-    const responses = [];
-    let readerQueue = Promise.resolve();
-    const reader = createFrameReader((msg, mode) => {
-      readerQueue = readerQueue.then(async () => {
-        const out = await dispatch(msg);
-        if (out) responses.push(formatMcpResponse(out, mode));
-      });
-    });
-
-    // 1. Test Content-Length framing (initialize + notification)
-    const initReq = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    const notifReq = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
-    reader(`Content-Length: ${Buffer.byteLength(initReq)}\r\n\r\n${initReq}Content-Length: ${Buffer.byteLength(notifReq)}\r\n\r\n${notifReq}`);
-    await readerQueue;
-    assert.equal(responses.length, 1);
-    assert.match(responses[0], /^Content-Length: \d+\r\n\r\n/);
-    const initParsed = JSON.parse(responses[0].split("\r\n\r\n")[1]);
-    assert.equal(initParsed.result.serverInfo.name, "dsaf");
-    assert.equal(initParsed.result.serverInfo.version, MCP_SERVER_VERSION);
-
-    // 2. Test NDJSON framing (tools/list + tool calls + unknown method)
-    responses.length = 0;
-    reader(
-      [
-        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "dsaf_recon", arguments: { target: scratch } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: join(scratch, "src") } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "dsaf_hook_check", arguments: { target: join(scratch, "src"), tier: "all" } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: scratch, offline: true } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "dsaf_figma_diff", arguments: { tokens: join(scratch, "src"), runtime: runtimeJson } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: join(scratch, "src") } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "dsaf_personas", arguments: { target: scratch, depth: "deep" } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 10, method: "unknown/method" }),
-      ].join("\n") + "\n"
-    );
-    await readerQueue;
-
-    assert.equal(responses.length, 9);
-    const listRes = JSON.parse(responses[0]);
-    assert.equal(listRes.result.tools.length, 16);
-
-    const reconRes = JSON.parse(JSON.parse(responses[1]).result.content[0].text);
-    assert.ok(["S", "C", "P"].includes(reconRes.recommendedMode));
-
-    const tokRes = JSON.parse(JSON.parse(responses[2]).result.content[0].text);
-    assert.equal(tokRes.drift.hardcodedColorHits, 0);
-
-    const hookRes = JSON.parse(JSON.parse(responses[3]).result.content[0].text);
-    assert.equal(hookRes.counts.floor, 0);
-
-    const docRes = JSON.parse(JSON.parse(responses[4]).result.content[0].text);
-    assert.equal(docRes.version, MCP_SERVER_VERSION);
-
-    const diffRes = JSON.parse(JSON.parse(responses[5]).result.content[0].text);
-    assert.equal(diffRes.triangulationStatus, "2-vertex (Defined <-> Shipped)");
-    assert.equal(diffRes.summary.matchedCount, 2);
-
-    const fixRes = JSON.parse(JSON.parse(responses[6]).result.content[0].text);
-    assert.equal(fixRes.dryRun, true);
-    assert.equal(fixRes.beforeFloor, 0);
-
-    const persRes = JSON.parse(JSON.parse(responses[7]).result.content[0].text);
-    assert.equal(persRes.schema, "dsaf-personas/1");
-    assert.equal(persRes.uncapped, true);
-    assert.ok(persRes.personaCount >= 6);
-
-    const unknownRes = JSON.parse(responses[8]);
-    assert.equal(unknownRes.error.code, -32601);
-
-    // 2b. Test dsaf_audit + multi-header split multibyte UTF-8 frame + parse error isolation
-    responses.length = 0;
-    const frameErrors = [];
-    let utfQueue = Promise.resolve();
-    const utfReader = createFrameReader(
-      (msg, mode) => {
-        utfQueue = utfQueue.then(async () => {
-          const out = await dispatch(msg);
-          if (out) responses.push(formatMcpResponse(out, mode));
-        });
-      },
-      (err) => frameErrors.push(err.message)
-    );
-    const auditReq = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 12,
-      method: "tools/call",
-      params: { name: "dsaf_audit", arguments: { target: scratch } },
-    });
-    const framed = Buffer.from(
-      `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(auditReq)}\r\n\r\n${auditReq}`,
-      "utf8"
-    );
-    utfReader(framed.subarray(0, 42));
-    utfReader(framed.subarray(42));
-    await utfQueue;
-    assert.equal(responses.length, 1);
-    const auditRes = JSON.parse(JSON.parse(responses[0].split("\r\n\r\n")[1]).result.content[0].text);
-    assert.equal(auditRes.schema, "dsaf-audit/1");
-    assert.equal(auditRes.engine_version, MCP_SERVER_VERSION);
-
-    utfReader("{broken-json}\n" + JSON.stringify({ jsonrpc: "2.0", id: 13, method: "ping" }) + "\n");
-    await utfQueue;
-    assert.equal(frameErrors.length, 1, "Malformed line must report error without breaking subsequent frame");
-    assert.equal(responses.length, 2);
-
-    // 3. Test installMcpConfig merge, default exact-version pin vs --track-latest & dry-run
-    const existingCfg = join(scratch, ".mcp.json");
-    writeFileSync(existingCfg, JSON.stringify({ mcpServers: { other: { command: "echo" } }, unrelated: true }, null, 2));
-    const dryMcp = installMcpConfig({ agent: "cursor", scope: "project", cwd: scratch, dryRun: true });
-    assert.equal(dryMcp[0].dryRun, true);
-    assert.equal(existsSync(join(scratch, ".cursor/mcp.json")), false);
-    const written = installMcpConfig({ agent: "all", scope: "project", cwd: scratch });
-    assert.equal(written.length, 4);
-    const parsedClaude = JSON.parse(readFileSync(existingCfg, "utf8"));
-    assert.equal(parsedClaude.unrelated, true);
-    assert.equal(parsedClaude.mcpServers.other.command, "echo");
-    assert.deepEqual(parsedClaude.mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
-    installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true });
-    assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
-    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, trackLatest: true, pin: true, dryRun: true }), /Cannot combine --track-latest/);
-    // User scope: a stable install is launched by absolute path; an npx cache / temp run keeps pinned npx with a --prefix outside any project;
-    // --track-latest and project scope keep the plain npx forms; a dry run writes nothing.
-    const usStable = join(scratch, "us-inst/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
-    const usNpx = join(scratch, "_npx/abc123/node_modules/@cyberskill/dsaf/bin/dsaf.mjs");
-    for (const b of [usStable, usNpx]) {
-      mkdirSync(dirname(b), { recursive: true });
-      writeFileSync(b, "");
-    }
-    const usNoTmp = [join(scratch, "not-the-temp-dir")];
-    assert.equal(isStableInstallPath(usStable, usNoTmp), true);
-    assert.equal(isStableInstallPath(usNpx, usNoTmp), false, "a path under an _npx cache is not a stable install");
-    assert.equal(isStableInstallPath(usStable), false, "a path under the OS temp dir is not a stable install");
-    assert.equal(isStableInstallPath(join(scratch, "us-missing/bin/dsaf.mjs"), usNoTmp), false);
-    const usHome = join(scratch, "us-home");
-    mkdirSync(usHome, { recursive: true });
-    const usRead = () => JSON.parse(readFileSync(join(usHome, ".claude.json"), "utf8")).mcpServers.dsaf;
-    const usDry = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usNpx, tmpRoots: usNoTmp, dryRun: true });
-    assert.equal(usDry[0].launch, "npx-prefix");
-    assert.equal(existsSync(join(usHome, ".claude.json")) || existsSync(join(usHome, ".dsaf")), false);
-    const usPath = installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: usStable, tmpRoots: usNoTmp });
-    assert.deepEqual(usRead(), { command: "node", args: [usStable, "mcp"] });
-    assert.equal(usPath[0].launch, "path");
-    assert.equal(existsSync(join(usHome, ".dsaf")), false);
-    for (const [bin, roots] of [[usNpx, usNoTmp], [usStable, undefined]]) {
-      installMcpConfig({ agent: "claude", scope: "user", home: usHome, dsafBin: bin, tmpRoots: roots });
-      assert.deepEqual(usRead(), { command: "npx", args: ["--prefix", join(usHome, ".dsaf", "npx"), "-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
-      assert.ok(statSync(join(usHome, ".dsaf/npx")).isDirectory());
-    }
-    installMcpConfig({ agent: "claude", scope: "user", home: usHome, trackLatest: true, dsafBin: usStable, tmpRoots: usNoTmp });
-    assert.deepEqual(usRead(), { command: "npx", args: ["-y", "@cyberskill/dsaf@latest", "mcp"] });
-    assert.equal(installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, dsafBin: usStable, tmpRoots: usNoTmp })[0].launch, undefined);
-    assert.deepEqual(JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf, { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] });
-    installMcpConfig({ agent: "claude", scope: "project", cwd: scratch, pin: true });
-    assert.deepEqual(
-      JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf,
-      { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] }
-    );
-
-    // 4. Round 2 regressions: split CRLF header across chunks, NDJSON with "Content-Length:" text, ALL/comma all agents, dir -> dir/mcp.json
-    const r2Msgs = [];
-    const r2Errs = [];
-    const r2Reader = createFrameReader(
-      (msg, mode) => r2Msgs.push({ msg, mode }),
-      (err) => r2Errs.push(err.message)
-    );
-    const pingBody = JSON.stringify({ jsonrpc: "2.0", id: 21, method: "ping" });
-    r2Reader(`Content-Length: ${Buffer.byteLength(pingBody)}\r\n`);
-    r2Reader(`\r\n${pingBody}`);
-    r2Reader(JSON.stringify({ jsonrpc: "2.0", id: 22, method: "ping", note: "Content-Length: 99" }) + "\n\n");
-    assert.equal(r2Errs.length, 0);
-    assert.equal(r2Msgs.length, 2);
-    assert.equal(r2Msgs[0].mode, "content-length");
-    assert.equal(r2Msgs[1].mode, "ndjson");
-    assert.equal(resolveMcpTargets({ agent: "claude,ALL", cwd: scratch }).length, 4);
-    const dirTarget = join(scratch, "custom-mcp-dir");
-    mkdirSync(dirTarget, { recursive: true });
-    const dirWritten = installMcpConfig({ dir: dirTarget });
-    assert.equal(dirWritten[0].path, join(dirTarget, "mcp.json"));
-
-    // 5. Round 3 regressions: JSON-RPC notifications (no id) -> null, non-string method -> -32600,
-    // Content-Length: 40garbage rejected, oversized NDJSON frame rejected, typo,all validation
-    assert.equal(await dispatch({ jsonrpc: "2.0", method: "tools/list" }), null, "Notification without id must return null");
-    assert.equal(await dispatch({ jsonrpc: "2.0", method: "initialize" }), null);
-    assert.equal((await dispatch({ jsonrpc: "2.0", id: 99, method: 123 })).error.code, -32600, "Non-string method must return -32600");
-    assert.throws(() => resolveMcpTargets({ agent: "typo,all", scope: "project", cwd: scratch }), /Unknown --agent 'typo'/);
-
-    const r3Errs = [];
-    const r3Msgs = [];
-    const r3Reader = createFrameReader(
-      (msg, mode) => r3Msgs.push({ msg, mode }),
-      (err) => r3Errs.push(err.message)
-    );
-    r3Reader(`Content-Length: 40garbage\r\n\r\n${pingBody}`);
-    assert.equal(r3Errs.length, 1, "Malformed Content-Length suffix must trigger error");
-    assert.equal(r3Msgs.length, 0);
-    r3Reader("{" + "x".repeat(MAX_FRAME_BYTES + 16));
-    assert.equal(r3Errs.length, 2, "Oversized unterminated NDJSON buffer must trigger error");
-
-    // 6. Round 4 regressions: -32602 on bad params/arguments/unknown tool, missing target error, partial MCP write prevention, --agent constructor
-    assert.equal((await dispatch({ jsonrpc: "2.0", id: 30, method: "tools/call", params: "bad" })).error.code, -32602);
-    assert.equal((await dispatch({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "unknown_tool", arguments: {} } })).error.code, -32602);
-    assert.equal((await dispatch({ jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "dsaf_recon", arguments: "invalid" } })).error.code, -32602);
-    const missTargetRes = await dispatch({ jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "dsaf_recon", arguments: {} } });
-    assert.equal(missTargetRes.result.isError, true, "Missing required target must fail rather than scan process.cwd()");
-    assert.match(missTargetRes.result.content[0].text, /Parameter 'target' is required/);
-    assert.throws(() => resolveMcpTargets({ agent: "constructor", scope: "project", cwd: scratch }), /Unknown --agent 'constructor'/);
-
-    const atomicDir = join(scratch, "atomic-mcp");
-    mkdirSync(join(atomicDir, ".cursor"), { recursive: true });
-    writeFileSync(join(atomicDir, ".mcp.json"), JSON.stringify({ keep: "before" }));
-    writeFileSync(join(atomicDir, ".cursor/mcp.json"), "{ invalid");
-    assert.throws(() => installMcpConfig({ agent: "all", scope: "project", cwd: atomicDir }), /Existing MCP config is not valid JSON/);
-    assert.deepEqual(JSON.parse(readFileSync(join(atomicDir, ".mcp.json"), "utf8")), { keep: "before" }, "Malformed target #2 must prevent partial overwrite of target #1");
-
-    // 7. Round 5 regression: NDJSON session recovers immediately after malformed header-like colon line
-    const ndMsgs = [];
-    const ndErrs = [];
-    const ndReader = createFrameReader(
-      (msg, mode) => ndMsgs.push({ msg, mode }),
-      (err) => ndErrs.push(err.message)
-    );
-    ndReader('{"jsonrpc":"2.0","id":40,"method":"ping"}\nfoo: bar\n{"jsonrpc":"2.0","id":41,"method":"ping"}\n');
-    assert.equal(ndErrs.length, 1, "Malformed header-like line in NDJSON must emit error immediately");
-    assert.deepEqual(ndMsgs.map((m) => m.msg.id), [40, 41], "Subsequent NDJSON frames after malformed colon line must parse");
-
-    // 8. Round 6 regressions: chunk-split custom header before Content-Length; handler exceptions not misreported as -32700 parse errors
-    const r6HdrMsgs = [];
-    const r6HdrErrs = [];
-    const r6HdrReader = createFrameReader(
-      (msg, mode) => r6HdrMsgs.push({ msg, mode }),
-      (err) => r6HdrErrs.push(err.message)
-    );
-    const p6 = JSON.stringify({ jsonrpc: "2.0", id: 50, method: "ping" });
-    r6HdrReader(`X-Trace-Id: abc\r\nContent-Length: ${Buffer.byteLength(p6)}\r\n`);
-    r6HdrReader(`\r\n${p6}`);
-    assert.equal(r6HdrErrs.length, 0, "Chunk-split custom header + Content-Length must not emit parse error");
-    assert.equal(r6HdrMsgs.length, 1);
-
-    const r6Hdr2Msgs = [];
-    const r6Hdr2Errs = [];
-    const r6Hdr2Reader = createFrameReader(
-      (msg, mode) => r6Hdr2Msgs.push({ msg, mode }),
-      (err) => r6Hdr2Errs.push(err.message)
-    );
-    r6Hdr2Reader("X-Trace-Id: abc\r\n");
-    r6Hdr2Reader(`Content-Length: ${Buffer.byteLength(p6)}\r\n\r\n${p6}`);
-    assert.equal(r6Hdr2Errs.length, 0, "Multi-chunk custom header before Content-Length must not emit parse error");
-    assert.equal(r6Hdr2Msgs.length, 1);
-
-    const r7SplitMsgs = [];
-    const r7SplitErrs = [];
-    const r7SplitReader = createFrameReader(
-      (msg, mode) => r7SplitMsgs.push({ msg, mode }),
-      (err) => r7SplitErrs.push(err.message)
-    );
-    const r7Full = `X-Trace-Id: abc\r\nContent-Length: ${Buffer.byteLength(p6)}\r\n\r\n${p6}`;
-    r7SplitReader(r7Full.slice(0, 24));
-    r7SplitReader(r7Full.slice(24));
-    assert.equal(r7SplitErrs.length, 0, "Chunk-split mid-header-name before Content-Length must not emit parse error");
-    assert.equal(r7SplitMsgs.length, 1);
-
-    const r7Bad1Errs = [];
-    const r7Bad1Msgs = [];
-    const r7Bad1Reader = createFrameReader(
-      (msg, mode) => r7Bad1Msgs.push({ msg, mode }),
-      (err) => r7Bad1Errs.push(err.message)
-    );
-    r7Bad1Reader('foo: bar\n{"jsonrpc":"2.0","id":41,"method":"ping"}\n');
-    assert.ok(r7Bad1Errs.length >= 1, "Malformed header before JSON line must emit parse error immediately");
-
-    const r7Bad2Errs = [];
-    const r7Bad2Reader = createFrameReader(
-      () => {},
-      (err) => r7Bad2Errs.push(err.message)
-    );
-    r7Bad2Reader("X-Trace-Id: abc\r\n{bad");
-    assert.ok(r7Bad2Errs.length >= 1, "Custom header followed by malformed body must emit parse error immediately");
-
-    const handlerErrs = [];
-    const throwReader = createFrameReader(
-      () => {
-        throw new Error("handler boom");
-      },
-      (err) => handlerErrs.push(err.message)
-    );
-    assert.throws(() => throwReader(`${p6}\n`), /handler boom/);
-    assert.equal(handlerErrs.length, 0, "Handler exceptions must not invoke parse onError callback");
-
-    // Round 8 regression: oversized non-brace line > MAX_FRAME_BYTES must fail with size limit error
-    const r8Errs = [];
-    const r8Msgs = [];
-    const r8Reader = createFrameReader(
-      (msg, mode) => r8Msgs.push({ msg, mode }),
-      (err) => r8Errs.push(err.message)
-    );
-    const oversizedBad = Buffer.concat([Buffer.alloc(10 * 1024 * 1024 + 16, 0x78), Buffer.from(`\n${p6}\n`)]);
-    r8Reader(oversizedBad);
-    assert.equal(r8Errs.length, 1, "Oversized non-brace frame must invoke onError");
-    assert.match(r8Errs[0], /exceeded 10MB limit/);
-    assert.equal(r8Msgs.length, 1, "Decoder must recover and parse subsequent valid frame");
-
-    // Round 9 regressions (R9-A1-01): silent NDJSON frame loss before Content-Length, stream stall on Content-Type + NDJSON,
-    // duplicate Content-Length smuggling, and oversized header block rejection
-    const r9MixMsgs = [];
-    const r9MixErrs = [];
-    const r9MixReader = createFrameReader(
-      (msg, mode) => r9MixMsgs.push({ msg, mode }),
-      (err) => r9MixErrs.push(err.message)
-    );
-    const pPing2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
-    r9MixReader(`bad-garbage\n{"jsonrpc":"2.0","id":1,"method":"ping"}\nContent-Length: ${Buffer.byteLength(pPing2)}\r\n\r\n${pPing2}`);
-    assert.equal(r9MixErrs.length, 1, "Invalid line before NDJSON + Content-Length must emit error without dropping NDJSON");
-    assert.deepEqual(
-      r9MixMsgs.map((x) => [x.msg.id, x.mode]),
-      [
-        [1, "ndjson"],
-        [2, "content-length"],
-      ]
-    );
-
-    const r9StallMsgs = [];
-    const r9StallErrs = [];
-    const r9StallReader = createFrameReader(
-      (msg, mode) => r9StallMsgs.push({ msg, mode }),
-      (err) => r9StallErrs.push(err.message)
-    );
-    r9StallReader('Content-Type: application/json\r\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
-    assert.equal(r9StallErrs.length, 1, "Dangling header followed by NDJSON line must error and deliver NDJSON immediately");
-    assert.equal(r9StallMsgs.length, 1);
-    assert.equal(r9StallMsgs[0].msg.id, 1);
-
-    const r9DupErrs = [];
-    const r9DupMsgs = [];
-    const r9DupReader = createFrameReader(
-      (msg, mode) => r9DupMsgs.push({ msg, mode }),
-      (err) => r9DupErrs.push(err.message)
-    );
-    r9DupReader(`Content-Length: ${Buffer.byteLength(pPing2)}\r\nContent-Length: 999\r\n\r\n${pPing2}`);
-    assert.equal(r9DupErrs.length, 1);
-    assert.match(r9DupErrs[0], /Duplicate Content-Length header/);
-    assert.equal(r9DupMsgs.length, 0);
-
-    const r9BigHdrErrs = [];
-    const r9BigHdrReader = createFrameReader(
-      () => {},
-      (err) => r9BigHdrErrs.push(err.message)
-    );
-    r9BigHdrReader(`X-Huge: ${"a".repeat(17_000)}\r\nContent-Length: 2\r\n\r\n{}`);
-    assert.equal(r9BigHdrErrs.length, 1);
-    assert.match(r9BigHdrErrs[0], /exceeded 16KB/);
-
-    // Round 11 regression (R11-A1-04): Content-Length header matching must not span CRLF/LF newlines via \s*
-    const r11FoldCases = [
-      {
-        raw: `Content-Length:\r\nContent-Length: ${Buffer.byteLength(pPing2)}\r\n\r\n${pPing2}`,
-        errRe: /Duplicate Content-Length header/,
-        forbidRe: null,
-      },
-      {
-        raw: "Content-Length:\r\nX-Trace-Id: secret\r\n\r\n{}",
-        errRe: /Invalid Content-Length:/,
-        forbidRe: /X-Trace-Id|secret/,
-      },
-      {
-        raw: "Content-Length:\r\nFoo: 2\r\n\r\n{}",
-        errRe: /Invalid Content-Length:/,
-        forbidRe: /Foo/,
-      },
-    ];
-    for (const tc of r11FoldCases) {
-      const r11FoldErrs = [];
-      const r11FoldMsgs = [];
-      const r11FoldReader = createFrameReader(
-        (msg, mode) => r11FoldMsgs.push({ msg, mode }),
-        (err) => r11FoldErrs.push(err.message)
-      );
-      r11FoldReader(tc.raw);
-      assert.equal(r11FoldErrs.length, 1, `Newline-folded Content-Length must reject: ${JSON.stringify(tc.raw)}`);
-      assert.match(r11FoldErrs[0], tc.errRe);
-      if (tc.forbidRe) assert.doesNotMatch(r11FoldErrs[0], tc.forbidRe);
-      assert.equal(r11FoldMsgs.length, 0, "Newline-folded Content-Length must not deliver messages");
-    }
-
-    // Round 13 regression (R13-A1-01): dsaf_tokens must enforce scope containment, non-string guard, and directory target
-    const r13Outside = mkdtempSync(join(tmpdir(), "dsaf-mcp-outside-"));
-    try {
-      writeFileSync(join(r13Outside, "leak.css"), ".x { color: #ff00aa; }\n");
-      symlinkSync(r13Outside, join(scratch, "esc-link"));
-      for (const [label, args] of [
-        ["parent traversal", { target: join(scratch, "src"), scope: ".." }],
-        ["file target with scope", { target: join(scratch, "src/tokens.css"), scope: ".." }],
-        ["escaping symlink scope", { target: scratch, scope: "esc-link" }],
-        ["non-string scope", { target: scratch, scope: 123 }],
-        ["root escape scope", { target: scratch, scope: "/" }],
-      ]) {
-        const badRes = await dispatch({ jsonrpc: "2.0", id: 910, method: "tools/call", params: { name: "dsaf_tokens", arguments: args } });
-        assert.equal(badRes.result.isError, true, `dsaf_tokens must reject ${label}`);
-      }
-      const r13AbsOk = await dispatch({
-        jsonrpc: "2.0",
-        id: 911,
-        method: "tools/call",
-        params: { name: "dsaf_tokens", arguments: { target: scratch, scope: join(scratch, "src") } },
-      });
-      assert.notEqual(r13AbsOk.result.isError, true, "dsaf_tokens must accept valid intra-repo absolute scope");
-      const r13AbsPayload = JSON.parse(r13AbsOk.result.content[0].text);
-      assert.equal(r13AbsPayload.filesScanned.uiAndStyle, 2);
-    } finally {
-      rmSync(r13Outside, { recursive: true, force: true });
-    }
-
-    // Round 14 regressions (R14-A1-02, R14-A1-03): dsaf_audit non-string guards & CLI positional/install-flag validation
-    for (const [label, badScope] of [
-      ["boolean false", false],
-      ["number 0", 0],
-      ["array", ["bin"]],
-    ]) {
-      const badAudit = await dispatch({ jsonrpc: "2.0", id: 920, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: scratch, scope: badScope } } });
-      assert.equal(badAudit.result.isError, true, `dsaf_audit must reject non-string scope (${label})`);
-      assert.match(badAudit.result.content[0].text, /Parameter 'scope' must be a string\./);
-    }
-
-    const r14CliCwd = join(scratch, "r14-cli");
-    mkdirSync(r14CliCwd, { recursive: true });
-    const mcpSelfPath = fileURLToPath(import.meta.url);
-    const badPosRun = spawnSync(process.execPath, [mcpSelfPath, "install", "./examples", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" });
-    assert.equal(badPosRun.status, 2, "Extra positional argument to 'dsaf mcp install' must exit 2");
-    assert.equal(existsSync(join(r14CliCwd, ".mcp.json")), false, "Rejected install command must not write .mcp.json");
-    const badStdioRun = spawnSync(process.execPath, [mcpSelfPath, "--dry-run", "--pin"], { cwd: r14CliCwd, input: "", encoding: "utf8" });
-    assert.equal(badStdioRun.status, 2, "Install-only flags on stdio mode must exit 2 immediately");
-
-    // Round 15 regressions (R15-A1-02, R15-A1-03): reject empty/whitespace --dir/--cwd/--tag & invalid optional tool param types
-    assert.throws(() => resolveMcpTargets({ dir: "" }), /--dir.*non-empty/);
-    assert.throws(() => resolveMcpTargets({ dir: "   " }), /--dir.*non-empty/);
-    assert.throws(() => resolveMcpTargets({ scope: "project", cwd: "" }), /--cwd.*non-empty/);
-    assert.throws(() => resolveMcpTargets({ scope: "project", cwd: "   " }), /--cwd.*non-empty/);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--dir", "", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--cwd", " ", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--tag", " ", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-    for (const [toolName, badArgs] of [
-      ["dsaf_doctor", { target: scratch, dsCss: "bad" }],
-      ["dsaf_hook_check", { target: scratch, tier: "bad" }],
-      ["dsaf_hook_check", { target: scratch, dsCss: [123] }],
-      ["dsaf_fix_preview", { target: scratch, rule: "bad" }],
-      ["dsaf_fix_preview", { target: scratch, maxFiles: "2" }],
-      ["dsaf_fix_preview", { target: scratch, maxFiles: 0 }],
-      ["dsaf_personas", { target: scratch, max: -1 }],
-      ["dsaf_personas", { target: scratch, depth: "invalid" }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: 123 }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: {} }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: join(scratch, "src/tokens.css"), codeConnect: [] }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: join(scratch, "src/tokens.css"), prefix: 42 }],
-      ["dsaf_tokens", { target: scratch, includeDemos: "yes" }],
-    ]) {
-      const badCall = await dispatch({ jsonrpc: "2.0", id: 925, method: "tools/call", params: { name: toolName, arguments: badArgs } });
-      assert.equal(badCall.result.isError, true, `${toolName} must reject invalid args: ${JSON.stringify(badArgs)}`);
-    }
-
-    // Round 16 regressions (R16-A1-01, R16-A1-02): Content-Length smuggling must never execute body as NDJSON; whitespace outDir must reject
-    const r16Body = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n';
-    for (const smugglePayload of [
-      `Content-Length: ${Buffer.byteLength(r16Body)}\r\nContent-Length: 999\r\n\r\n${r16Body}`,
-      `Content-Length:\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`,
-      `Content-Type: application/json\r\n\r\n${r16Body}`,
-      `Content-Length: 40garbage\r\n\r\n${r16Body}`,
-      `X-Huge: ${"a".repeat(17_000)}\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`,
-    ]) {
-      const sMsgs = [], sErrs = [];
-      const sReader = createFrameReader((m, mode) => sMsgs.push({ m, mode }), (e) => sErrs.push(e.message));
-      sReader(smugglePayload);
-      assert.equal(sErrs.length, 1, `Smuggled header must emit 1 error: ${smugglePayload.slice(0, 48)}`);
-      assert.equal(sMsgs.length, 0, `Smuggled frame body must never execute as NDJSON: ${smugglePayload.slice(0, 48)}`);
-    }
-
-    const r16SplitMsgs = [], r16SplitErrs = [];
-    const r16SplitReader = createFrameReader((m, mode) => r16SplitMsgs.push({ m, mode }), (e) => r16SplitErrs.push(e.message));
-    const r16ValidNext = JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" });
-    r16SplitReader(`Content-Length: ${Buffer.byteLength(r16Body)}\r\nContent-Length: 999\r\n\r\n`);
-    r16SplitReader(r16Body);
-    r16SplitReader(`Content-Length: ${Buffer.byteLength(r16ValidNext)}\r\n\r\n${r16ValidNext}`);
-    assert.equal(r16SplitErrs.length, 1);
-    assert.deepEqual(r16SplitMsgs, [{ m: { jsonrpc: "2.0", id: 99, method: "ping" }, mode: "content-length" }]);
-
-    const r16BigSplitMsgs = [], r16BigSplitErrs = [];
-    const r16BigSplitReader = createFrameReader((m, mode) => r16BigSplitMsgs.push({ m, mode }), (e) => r16BigSplitErrs.push(e.message));
-    r16BigSplitReader(`X-Huge: ${"a".repeat(17_000)}`);
-    r16BigSplitReader(`tail\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`);
-    assert.equal(r16BigSplitErrs.length, 1);
-    assert.equal(r16BigSplitMsgs.length, 0);
-
-    const wsAuditCall = await dispatch({ jsonrpc: "2.0", id: 926, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: scratch, outDir: "   " } } });
-    assert.equal(wsAuditCall.result.isError, true, "dsaf_audit must reject whitespace-only outDir");
-
-    // Round 17 regressions (R17-A1-02, R17-A1-05, R17-A1-06, R17-A1-07):
-    // 1. Malformed header line alongside Content-Length must reject header & enter resync instead of falling back to NDJSON execution
-    for (const badHdrPayload of [
-      `Content-Length: 999\r\nX_Bad: 1\r\n\r\n${r16Body}`,
-      `X-Ok: 1\r\nX_Bad: 2\r\nContent-Length: 999\r\n\r\n${r16Body}`,
-    ]) {
-      const mMsgs = [], mErrs = [];
-      const mReader = createFrameReader((m, mode) => mMsgs.push({ m, mode }), (e) => mErrs.push(e.message));
-      mReader(badHdrPayload);
-      assert.equal(mErrs.length, 1, `Malformed header block must emit 1 error: ${badHdrPayload.slice(0, 48)}`);
-      assert.equal(mMsgs.length, 0, "Malformed Content-Length header block must never execute body as NDJSON");
-    }
-
-    // 2. Reject --tag with invalid chars / empty & rejecting --pin + --tag together
-    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, pin: true, packageTag: "next" }), /Cannot combine --pin and --tag/);
-    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, packageTag: "foo bar" }), /Invalid --tag/);
-    assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: r14CliCwd, packageTag: "@bad" }), /Invalid --tag/);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--tag", "foo bar", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--pin", "--tag", "next", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [mcpSelfPath, "install", "--tag", "", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
-
-    // 3. dsaf_tokens rejects whitespace-only / empty scope and unknown removed dsaf_evolve_status returns -32602
-    for (const wsScope of ["", "   "]) {
-      const tokWs = await dispatch({ jsonrpc: "2.0", id: 930, method: "tools/call", params: { name: "dsaf_tokens", arguments: { target: scratch, scope: wsScope } } });
-      assert.equal(tokWs.result.isError, true, `dsaf_tokens must reject scope=${JSON.stringify(wsScope)}`);
-    }
-    const evRemoved = await dispatch({ jsonrpc: "2.0", id: 931, method: "tools/call", params: { name: "dsaf_evolve_status", arguments: { target: scratch } } });
-    assert.equal(evRemoved.error.code, -32602, "Removed dsaf_evolve_status tool must return -32602");
-    const persMissing = await dispatch({ jsonrpc: "2.0", id: 932, method: "tools/call", params: { name: "dsaf_personas", arguments: { target: join(scratch, "nonexistent-dir") } } });
-    assert.equal(persMissing.result.isError, true, "dsaf_personas must return isError for missing target");
-
-    // Round 18 regressions (R18-A1-01, R18-A1-02, R18-A1-03):
-    // 1. First-line malformed header before Content-Length: must reject & resync without executing body
-    const r18Msgs = [], r18Errs = [];
-    const r18Reader = createFrameReader((m, mode) => r18Msgs.push({ m, mode }), (e) => r18Errs.push(e.message));
-    r18Reader(`X_Bad: 1\r\nContent-Length: ${Buffer.byteLength(r16Body)}\r\n\r\n${r16Body}`);
-    assert.equal(r18Errs.length, 1);
-    assert.equal(r18Msgs.length, 0, "Malformed first header line before Content-Length must never execute body");
-
-    // 2. Empty string optional params must return isError across all tools using optString
-    for (const [toolName, badArgs] of [
-      ["dsaf_audit", { target: scratch, scope: "" }],
-      ["dsaf_audit", { target: scratch, figmaPath: "" }],
-      ["dsaf_audit", { target: scratch, outDir: "" }],
-      ["dsaf_hook_check", { target: scratch, tier: "" }],
-      ["dsaf_personas", { target: scratch, depth: "" }],
-      ["dsaf_personas", { target: scratch, customPath: "" }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: "" }],
-      ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), runtime: "" }],
-    ]) {
-      const r18EmptyCall = await dispatch({ jsonrpc: "2.0", id: 935, method: "tools/call", params: { name: toolName, arguments: badArgs } });
-      assert.equal(r18EmptyCall.result.isError, true, `${toolName} must reject empty string args: ${JSON.stringify(badArgs)}`);
-    }
-
-    // 3. installMcpConfig aborts atomically before writing earlier agents and rejects regular-file cwd/dir even in dryRun
-    const r18Home = join(scratch, "r18-home-mcp");
-    const r18RegularFile = join(scratch, "r18-not-a-dir.txt");
-    mkdirSync(r18Home, { recursive: true });
-    writeFileSync(join(r18Home, ".gemini"), "not-a-dir\n");
-    writeFileSync(r18RegularFile, "not a dir\n");
-    assert.throws(
-      () => installMcpConfig({ agent: "claude,antigravity", scope: "user", home: r18Home }),
-      /not a (?:valid )?directory/
-    );
-    assert.equal(existsSync(join(r18Home, ".claude.json")), false, "Blocked later target must prevent writing .claude.json");
-    assert.throws(
-      () => installMcpConfig({ agent: "claude", scope: "project", cwd: r18RegularFile, dryRun: true }),
-      /not a (?:valid )?directory/
-    );
-    assert.throws(
-      () => installMcpConfig({ agent: "claude", dir: r18RegularFile, dryRun: true }),
-      /not a (?:valid )?directory/
-    );
-
-    // Round 19 regressions (R19-A1-01, R19-A4-LOW-1): Content-Length header resync with orphaned body lacking trailing newline & schema constraints
-    {
-      const r19Msgs = [];
-      const r19Errs = [];
-      const r19Reader = createFrameReader((m, mode) => r19Msgs.push({ id: m.id, mode }), (e) => r19Errs.push(e.message));
-      const b1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
-      r19Reader(`Content-Length: ${Buffer.byteLength(b1)}\r\nContent-Length: 999\r\n\r\n`);
-      r19Reader(b1);
-      r19Reader(formatMcpResponse({ jsonrpc: "2.0", id: 2, method: "ping" }, "content-length"));
-      r19Reader(formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length"));
-      assert.deepEqual(r19Errs, ["Duplicate Content-Length header"]);
-      assert.deepEqual(r19Msgs, [{ id: 2, mode: "content-length" }, { id: 3, mode: "content-length" }]);
-    }
-    const hookTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_hook_check");
-    assert.deepEqual(hookTool.inputSchema.properties.tier.enum, ["floor", "reflex", "all"]);
-    assert.equal(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_fix_preview").inputSchema.properties.maxFiles.type, "integer");
-    assert.equal(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_personas").inputSchema.properties.max.type, "integer");
-
-    // Round 20 regressions (R20-A1-H1, R20-A1-M1, R20-A4-M2, R20-A4-L1):
-    {
-      const r20CoalMsgs = [];
-      const r20CoalErrs = [];
-      const r20CoalReader = createFrameReader((m, mode) => r20CoalMsgs.push({ id: m.id, mode }), (e) => r20CoalErrs.push(e.message));
-      const b1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
-      const coalesced =
-        `Content-Length: ${Buffer.byteLength(b1)}\r\nContent-Length: 999\r\n\r\n${b1}` +
-        formatMcpResponse({ jsonrpc: "2.0", id: 2, method: "ping" }, "content-length") +
-        formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length");
-      r20CoalReader(coalesced);
-      assert.deepEqual(r20CoalErrs, ["Duplicate Content-Length header"]);
-      assert.deepEqual(r20CoalMsgs, [{ id: 2, mode: "content-length" }, { id: 3, mode: "content-length" }]);
-
-      const r20CtMsgs = [];
-      const r20CtErrs = [];
-      const r20CtReader = createFrameReader((m, mode) => r20CtMsgs.push({ id: m.id, mode }), (e) => r20CtErrs.push(e.message));
-      r20CtReader(
-        `Content-Type: application/json\r\n\r\n${b1}` +
-          formatMcpResponse({ jsonrpc: "2.0", id: 4, method: "ping" }, "content-length")
-      );
-      assert.deepEqual(r20CtErrs, ["Missing Content-Length header"]);
-      assert.deepEqual(r20CtMsgs, [{ id: 4, mode: "content-length" }]);
-
-      for (const [pfx, rest] of [
-        ["Content-Len", "gth: "],
-        ["Con", "tent-Length: "],
-      ]) {
-        const pMsgs = [];
-        const pErrs = [];
-        const pReader = createFrameReader((m, mode) => pMsgs.push({ id: m.id, mode }), (e) => pErrs.push(e.message));
-        const okPayload = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" });
-        pReader("Content-Type: application/json\r\n\r\n");
-        pReader(Buffer.concat([Buffer.from("{"), Buffer.alloc(10 * 1024 * 1024 + 32, 0x78), Buffer.from(`\n${pfx}`)]));
-        pReader(`${rest}${Buffer.byteLength(okPayload)}\r\n\r\n${okPayload}`);
-        assert.deepEqual(pErrs, ["Missing Content-Length header"], `Split partial '${pfx}' across >10MB garbage must not emit spurious limit error`);
-        assert.deepEqual(pMsgs, [{ id: 5, mode: "content-length" }]);
-      }
-    }
-    const r20MixedDir = join(scratch, "r20-mixed");
-    mkdirSync(r20MixedDir, { recursive: true });
-    writeFileSync(join(r20MixedDir, "floorOnly.css"), ".a:focus { outline: none; }\n");
-    const r20FloorOnlyReflex = JSON.parse(
-      (
-        await dispatch({
-          jsonrpc: "2.0",
-          id: 940,
-          method: "tools/call",
-          params: { name: "dsaf_hook_check", arguments: { target: join(r20MixedDir, "floorOnly.css"), tier: "reflex" } },
-        })
-      ).result.content[0].text
-    );
-    assert.equal(r20FloorOnlyReflex.passed, true);
-    assert.equal(r20FloorOnlyReflex.counts.floor, 0);
-    assert.equal(r20FloorOnlyReflex.counts.reflex, 0);
-    writeFileSync(join(r20MixedDir, "both.css"), ".a:focus { outline: none; }\n.b { color: #ff00aa; }\n");
-    const r20BothReflex = JSON.parse(
-      (
-        await dispatch({
-          jsonrpc: "2.0",
-          id: 941,
-          method: "tools/call",
-          params: { name: "dsaf_hook_check", arguments: { target: join(r20MixedDir, "both.css"), tier: "reflex" } },
-        })
-      ).result.content[0].text
-    );
-    assert.equal(r20BothReflex.passed, false);
-    assert.equal(r20BothReflex.counts.floor, 0);
-    assert.equal(r20BothReflex.counts.reflex, 1);
-
-    const figmaDiffTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_figma_diff");
-    assert.deepEqual(figmaDiffTool.inputSchema.anyOf, [{ required: ["figma"] }, { required: ["runtime"] }]);
-    const docTool = TOOL_DEFINITIONS.find((t) => t.name === "dsaf_doctor");
-    assert.equal(docTool.inputSchema.properties.scope.type, "string");
-    assert.equal(docTool.inputSchema.properties.offline.type, "boolean");
-    const docSubDir = join(scratch, "r20-doc-sub");
-    mkdirSync(join(docSubDir, "apps/web"), { recursive: true });
-    writeFileSync(join(docSubDir, "bad.css"), ".bad:focus { outline: none; }\n");
-    writeFileSync(join(docSubDir, "apps/web/btn.css"), ".b { color: var(--fg); }\n");
-    const docOptCall = JSON.parse(
-      (
-        await dispatch({
-          jsonrpc: "2.0",
-          id: 942,
-          method: "tools/call",
-          params: { name: "dsaf_doctor", arguments: { target: docSubDir, scope: "apps/web", offline: true } },
-        })
-      ).result.content[0].text
-    );
-    assert.equal(docOptCall.schema, "dsaf-doctor/1");
-    assert.match(docOptCall.checks.find((c) => c.id === "waiver_and_floor_hygiene").detail, /Scanned 1 UI file\(s\): 0 Floor findings/);
-    assert.match(docOptCall.checks.find((c) => c.id === "cli_update_freshness").detail, /(?:offline mode|cached|latest)/i);
-
-    // Round 21 regressions (R21-A1-L5, R21-A1-L6):
-    // 1. >16KB malformed X_Bad header preceding Content-Length rejects whole block & resyncs trailing ping
-    const r21BigMsgs = [];
-    const r21BigErrs = [];
-    const r21BigReader = createFrameReader(
-      (msg, mode) => r21BigMsgs.push({ msg, mode }),
-      (err) => r21BigErrs.push(err.message)
-    );
-    const r21PingBody = JSON.stringify({ jsonrpc: "2.0", id: 943, method: "ping" });
-    r21BigReader(
-      `X_Bad: ${"a".repeat(17_000)}\r\nContent-Length: 2\r\n\r\n{}Content-Length: ${Buffer.byteLength(r21PingBody)}\r\n\r\n${r21PingBody}`
-    );
-    assert.equal(r21BigErrs.length, 1);
-    assert.match(r21BigErrs[0], /exceeded 16KB/);
-    assert.equal(r21BigMsgs.length, 1, "Discarded oversized block body must not run; trailing valid frame must recover");
-    assert.equal(r21BigMsgs[0].msg.id, 943);
-
-    // 2. dsaf_doctor offline: false reads DSAF_UPDATE_CACHE and emits online/cached comparison cleanly (clearing CI env during online check)
-    const prevUpCache = process.env.DSAF_UPDATE_CACHE;
-    const prevNoUp = process.env.DSAF_NO_UPDATE_CHECK;
-    const prevCi = process.env.CI;
-    const r21CacheFile = join(scratch, "r21-update-cache.json");
-    writeFileSync(
-      r21CacheFile,
-      JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion: "9999.9.9", checkedAt: new Date().toISOString() })
-    );
-    try {
-      process.env.DSAF_UPDATE_CACHE = r21CacheFile;
-      delete process.env.DSAF_NO_UPDATE_CHECK;
-      delete process.env.CI;
-      const docOnlineCall = JSON.parse(
-        (
-          await dispatch({
-            jsonrpc: "2.0",
-            id: 944,
-            method: "tools/call",
-            params: { name: "dsaf_doctor", arguments: { target: docSubDir, scope: "apps/web", offline: false } },
-          })
-        ).result.content[0].text
-      );
-      assert.equal(
-        docOnlineCall.checks.find((c) => c.id === "cli_update_freshness").status,
-        "WARN",
-        "dsaf_doctor with offline: false must read update status and warn on newer 9999.9.9 cache"
-      );
-    } finally {
-      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
-      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
-      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
-      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
-      if (prevCi === undefined) delete process.env.CI;
-      else process.env.CI = prevCi;
-    }
-
-    // Round 22 regressions (R22-A1-01, R22-A1-02, R22-A1-05):
-    // 1. Mixed-mode NDJSON followed by single-chunk >16KB X_Bad + Content-Length rejects & resyncs cleanly
-    const r22Ping2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
-    const r22Ping3 = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" });
-    const r22PingFrame3 = formatMcpResponse({ jsonrpc: "2.0", id: 3, method: "ping" }, "content-length");
-    {
-      const mMsgs = [];
-      const mErrs = [];
-      const mReader = createFrameReader((m, mode) => mMsgs.push({ id: m.id, mode }), (e) => mErrs.push(e.message));
-      mReader(
-        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n` +
-          `X_Bad: ${"a".repeat(17_000)}\r\nContent-Length: ${Buffer.byteLength(r22Ping2)}\r\n\r\n${r22Ping2}` +
-          r22PingFrame3
-      );
-      assert.equal(mErrs.length, 1);
-      assert.match(mErrs[0], /exceeded 16KB/);
-      assert.deepEqual(
-        mMsgs,
-        [
-          { id: 1, mode: "ndjson" },
-          { id: 3, mode: "content-length" },
-        ],
-        "Mixed-mode >16KB X_Bad + Content-Length must reject id:2 and resync id:3"
-      );
-    }
-
-    // 2. Chunk-split >16KB X_Bad (no \\n -> \\r\\nContent-Length, and \\r\\n -> Content-Length) rejects & discards id:2
-    for (const [tailFirst, secondHead] of [
-      [`X_Bad: ${"a".repeat(17_000)}`, "\r\n"],
-      [`X_Bad: ${"a".repeat(17_000)}\r\n`, ""],
-    ]) {
-      for (const priorNdjson of [false, true]) {
-        const sMsgs = [];
-        const sErrs = [];
-        const sReader = createFrameReader((m, mode) => sMsgs.push({ id: m.id, mode }), (e) => sErrs.push(e.message));
-        if (priorNdjson) sReader(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
-        sReader(tailFirst);
-        sReader(`${secondHead}Content-Length: ${Buffer.byteLength(r22Ping2)}\r\n\r\n${r22Ping2}${r22PingFrame3}`);
-        assert.equal(sErrs.length, 1, `Chunk-split >16KB X_Bad (priorNdjson=${priorNdjson}) must emit 1 error`);
-        assert.match(sErrs[0], /exceeded 16KB/);
-        assert.deepEqual(
-          sMsgs,
-          priorNdjson
-            ? [
-                { id: 1, mode: "ndjson" },
-                { id: 3, mode: "content-length" },
-              ]
-            : [{ id: 3, mode: "content-length" }]
-        );
-      }
-    }
-
-    // 3. dsaf_doctor validates target/scope/dsCss BEFORE reading/writing update cache or spawning update-check
-    const r22MissingCache = join(scratch, "r22-never-created-cache.json");
-    try {
-      process.env.DSAF_UPDATE_CACHE = r22MissingCache;
-      delete process.env.DSAF_NO_UPDATE_CHECK;
-      const badDocTarget = await dispatch({
-        jsonrpc: "2.0",
-        id: 945,
-        method: "tools/call",
-        params: { name: "dsaf_doctor", arguments: { target: join(scratch, "no-such-dir"), offline: false } },
-      });
-      assert.equal(badDocTarget.result.isError, true);
-      assert.match(badDocTarget.result.content[0].text, /Target directory not found/);
-      assert.equal(existsSync(r22MissingCache), false, "Invalid target in dsaf_doctor must reject before spawning update-check");
-    } finally {
-      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
-      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
-      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
-      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
-    }
-
-    // Round 23 regressions (#1-#5, #7, #9):
-    const r23Ping = JSON.stringify({ jsonrpc: "2.0", id: 23, method: "ping" });
-    const r23Frame = formatMcpResponse({ jsonrpc: "2.0", id: 23, method: "ping" }, "content-length");
-    for (const ws of ["\r", "\v"]) {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg), (err) => e.push(err.message));
-      rdr(`Content-Length: ${Buffer.byteLength(r23Ping)}\r\nContent-Length${ws}: 999\r\n\r\n${r23Ping}`);
-      assert.equal(m.length, 0);
-      assert.equal(e.length > 0, true);
-    }
-    for (const badChunks of [
-      [`Bad Header: ${"a".repeat(17000)}`, `\r\n${r23Frame}`],
-      [`X_Bad: 1\r\n`, r23Frame],
-    ]) {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg), (err) => e.push(err.message));
-      badChunks.forEach((c) => rdr(c));
-      assert.equal(m.length, 0);
-      assert.equal(e.length > 0, true);
-    }
-    for (const recChunks of [
-      [`Content-Length: 7\r\nContent-Length: 999\r\n\r\n{"a":1}${r23Frame}`],
-      [`Content-Length: 5\r\nContent-Length: 999\r\n\r\nhello\r\n${r23Frame}`],
-      [`Content-Length: 7\r\nX-Huge: ${"a".repeat(17000)}\r\n\r\n{"a":1}`, r23Frame],
-      [`Content-Length: 5\r\nX-Huge: ${"a".repeat(17000)}\r\nhello\r\n`, r23Frame],
-    ]) {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-      recChunks.forEach((c) => rdr(c));
-      assert.deepEqual(m, [23]);
-    }
-
-    const r23FdDir = join(scratch, "r23-figmadiff");
-    mkdirSync(join(r23FdDir, "dir"), { recursive: true });
-    writeFileSync(join(r23FdDir, "tok.css"), ":root { --a: #111; }\n");
-    writeFileSync(join(r23FdDir, "null.json"), "null");
-    writeFileSync(join(r23FdDir, "arr.json"), "[]");
-    for (const badFdArgs of [
-      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "null.json") },
-      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "arr.json") },
-      { tokens: join(r23FdDir, "tok.css"), figma: join(r23FdDir, "dir") },
-      { tokens: join(r23FdDir, "tok.css"), runtime: join(r23FdDir, "null.json") },
-    ]) {
-      const fdCall = await dispatch({ jsonrpc: "2.0", id: 2304, method: "tools/call", params: { name: "dsaf_figma_diff", arguments: badFdArgs } });
-      assert.equal(fdCall.result.isError, true);
-    }
-
-    const r23CiCache = join(scratch, "r23-ci-cache.json");
-    try {
-      process.env.CI = "true";
-      delete process.env.DSAF_NO_UPDATE_CHECK;
-      process.env.DSAF_UPDATE_CACHE = r23CiCache;
-      const docCi = JSON.parse(
-        (
-          await dispatch({ jsonrpc: "2.0", id: 2305, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: docSubDir, offline: false } } })
-        ).result.content[0].text
-      );
-      assert.doesNotMatch(docCi.checks.find((c) => c.id === "cli_update_freshness").detail, /\(online\)/);
-      assert.equal(existsSync(r23CiCache), false);
-    } finally {
-      if (prevUpCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
-      else process.env.DSAF_UPDATE_CACHE = prevUpCache;
-      if (prevNoUp === undefined) delete process.env.DSAF_NO_UPDATE_CHECK;
-      else process.env.DSAF_NO_UPDATE_CHECK = prevNoUp;
-      if (prevCi === undefined) delete process.env.CI;
-      else process.env.CI = prevCi;
-    }
-
-    const r23EscRepo = join(scratch, "r23-esc-mcp");
-    mkdirSync(r23EscRepo, { recursive: true });
-    const r23OutMcp = join(scratch, "r23-out-mcp.json");
-    writeFileSync(r23OutMcp, '{"keep":1}');
-    symlinkSync(r23OutMcp, join(r23EscRepo, ".mcp.json"));
-    assert.throws(() => installMcpConfig({ cwd: r23EscRepo, scope: "project", agent: "claude", dryRun: false }), /escapes/i);
-    assert.equal(readFileSync(r23OutMcp, "utf8"), '{"keep":1}');
-    rmSync(join(r23EscRepo, ".mcp.json"));
-    writeFileSync(join(r23EscRepo, ".mcp.json"), '{"mcpServers":[]}');
-    assert.throws(() => installMcpConfig({ cwd: r23EscRepo, scope: "project", agent: "claude", dryRun: false }), /mcpServers/i);
-    assert.equal(
-      spawnSync(process.execPath, [fileURLToPath(import.meta.url), "install", "--dir", scratch, "--scope", "bogus", "--agent", "bogus", "--dry-run"], { encoding: "utf8" }).status,
-      2
-    );
-
-    // Round 24 regressions (A1 H3, A1 M1, A4 M9):
-    // 1. Chunk-split Content-Length / Content-Type / whitespace-prefixed inside >16KB rejected header stays rejected
-    for (const [hdrPad, splitSecond] of [
-      [`X-Pad: ${"a".repeat(17000)}\r\nContent-Len`, `gth: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
-      [`X-Pad: ${"a".repeat(17000)}\r\nContent-Ty`, `pe: application/vscode-jsonrpc\r\nContent-Length: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
-      [`X-Pad: ${"a".repeat(17000)}\r\n   `, `Content-Length: ${Buffer.byteLength(r23Ping)}\r\n\r\n${r23Ping}`],
-    ]) {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-      rdr(hdrPad);
-      rdr(splitSecond);
-      assert.equal(m.length, 0, "Smuggled split header inside >16KB block must never execute");
-      assert.equal(e.length, 1);
-    }
-
-    // 2. Streamed >10MB NDJSON object emits 1 error; streamed >10MB array drops tail object
-    {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-      rdr(`{"jsonrpc":"2.0","id":1,"params":"${"a".repeat(10 * 1024 * 1024 + 64)}`);
-      rdr("a".repeat(1024));
-      rdr('"}\n');
-      assert.equal(m.length, 0);
-      assert.equal(e.length, 1, "Streamed >10MB NDJSON object must emit exactly 1 error");
-    }
-    {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-      rdr(`[${" ".repeat(10 * 1024 * 1024 + 64)}`);
-      rdr(`,\n{"jsonrpc":"2.0","id":77,"method":"tools/list"}\n]\n`);
-      rdr(`{"jsonrpc":"2.0","id":78,"method":"ping"}\n`);
-      assert.deepEqual(m, [78], "Array-tail frame smuggling must be blocked while subsequent valid NDJSON recovers");
-      assert.equal(e.length, 1);
-    }
-    assert.equal(resolveMcpTargets({ agent: "claude", scope: "PROJECT", cwd: scratch })[0].scope, "project");
-
-    // R29 (A1-M1): chunk-split malformed/oversized Content-Length header blocks before \r\n\r\n must reject and drop smuggled JSON body
-    for (const [hdrChunk1, hdrChunk2] of [
-      [`Content-Length: 999\r\nX-${"a".repeat(200)}: val`, `\r\n\r\n${r23Ping}`],
-      ["Content-Length: 999\r\nfoo=bar", `\r\n\r\n${r23Ping}`],
-      [`Content-Length: 999\r\n${"a".repeat(17000)}`, `\r\n\r\n${r23Ping}`],
-    ]) {
-      const m = [], e = [];
-      const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-      rdr(hdrChunk1);
-      rdr(hdrChunk2);
-      assert.equal(m.length, 0, "R29 A1-M1: chunk-split malformed Content-Length header must never execute smuggled JSON body");
-      assert.ok(e.length >= 1, "R29 A1-M1: chunk-split malformed Content-Length header must emit rejection error");
-    }
-
-    // R30 (A1-M1): live leaf symlinks at MCP config targets must be rejected in project, user, and --dir scopes (both dryRun and apply)
-    {
-      const r30Proj = join(scratch, "r30-mcp-proj");
-      const r30Home = join(scratch, "r30-mcp-home");
-      const r30Dir = join(scratch, "r30-mcp-dir");
-      mkdirSync(r30Proj, { recursive: true });
-      mkdirSync(r30Home, { recursive: true });
-      mkdirSync(r30Dir, { recursive: true });
-      const r30Shared = join(r30Proj, "shared.json");
-      const r30Outside = join(scratch, "r30-outside-secret.json");
-      const r30DirVictim = join(scratch, "r30-dir-victim.json");
-      writeFileSync(r30Shared, '{"keep":"shared"}\n');
-      writeFileSync(r30Outside, '{"keep":"outside"}\n');
-      writeFileSync(r30DirVictim, '{"keep":"dir"}\n');
-      symlinkSync(r30Shared, join(r30Proj, ".mcp.json"));
-      symlinkSync(r30Outside, join(r30Home, ".claude.json"));
-      symlinkSync(r30DirVictim, join(r30Dir, "custom-mcp.json"));
-      for (const dr of [true, false]) {
-        assert.throws(
-          () => installMcpConfig({ agent: "claude", scope: "project", cwd: r30Proj, dryRun: dr }),
-          /symlinked MCP config target/i
-        );
-        assert.throws(
-          () => installMcpConfig({ agent: "claude", scope: "user", home: r30Home, dryRun: dr }),
-          /symlinked MCP config target/i
-        );
-        assert.throws(
-          () => installMcpConfig({ dir: join(r30Dir, "custom-mcp.json"), dryRun: dr }),
-          /symlinked MCP config target/i
-        );
-      }
-      assert.equal(readFileSync(r30Shared, "utf8"), '{"keep":"shared"}\n');
-      assert.equal(readFileSync(r30Outside, "utf8"), '{"keep":"outside"}\n');
-      assert.equal(readFileSync(r30DirVictim, "utf8"), '{"keep":"dir"}\n');
-    }
-
-    // R31 (A1-L1): >16KB header blocks with colonless break line behave identically across 1-chunk and multi-chunk boundaries
-    {
-      const r31Msg = JSON.stringify({ jsonrpc: "2.0", id: 931, method: "ping" });
-      const r31ValidFrame = `Content-Length: ${Buffer.byteLength(r31Msg, "utf8")}\r\n\r\n${r31Msg}`;
-      const r31ColonlessPayload = `X-Pad: ${"a".repeat(17000)}\r\nBadColonless\r\n${r31ValidFrame}`;
-      const cutBeforeBreak = r31ColonlessPayload.indexOf("BadColonless");
-      const cutAfterBreak = r31ColonlessPayload.indexOf("\r\n", cutBeforeBreak) + 2;
-      for (const chunks of [
-        [r31ColonlessPayload],
-        [r31ColonlessPayload.slice(0, cutBeforeBreak), r31ColonlessPayload.slice(cutBeforeBreak)],
-        [r31ColonlessPayload.slice(0, cutAfterBreak), r31ColonlessPayload.slice(cutAfterBreak)],
-      ]) {
-        const m = [], e = [];
-        const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-        for (const ch of chunks) rdr(ch);
-        assert.deepEqual(m, [931], "R31 A1-L1: colonless line after >16KB header must allow valid frame resync identically across chunk splits");
-        assert.equal(e.length, 1);
-      }
-
-      const r31ContPayload = `X-Pad: ${"a".repeat(17000)}\r\n${r31ValidFrame}`;
-      const contCut = 16500;
-      for (const chunks of [
-        [r31ContPayload],
-        [r31ContPayload.slice(0, contCut), r31ContPayload.slice(contCut)],
-      ]) {
-        const m = [], e = [];
-        const rdr = createFrameReader((msg) => m.push(msg.id), (err) => e.push(err.message));
-        for (const ch of chunks) rdr(ch);
-        assert.deepEqual(m, [], "R31 A1-L1: contiguous >16KB header without colonless break must still reject frame");
-        assert.equal(e.length, 1);
-      }
-    }
-
-    // R33 (A1-M1 & A1-L4): discarded \n-terminated header chunks must advance buf & reject invalid codeConnect/null tokens
-    {
-      const r33Msg = JSON.stringify({ jsonrpc: "2.0", id: 933, method: "ping" });
-      const r33Valid = `Content-Length: ${Buffer.byteLength(r33Msg, "utf8")}\r\n\r\n${r33Msg}`;
-      const r33Out = [], r33Errs = [];
-      const r33Rdr = createFrameReader((msg) => r33Out.push(msg.id), (err) => r33Errs.push(err.message));
-      r33Rdr(`X-Pad: ${"a".repeat(17000)}\r\n`);
-      for (let ci = 0; ci < 25; ci++) {
-        r33Rdr(`X-Chunk-${ci}: ${"b".repeat(40000)}\r\n`);
-      }
-      r33Rdr(`\r\n${r33Valid}`);
-      assert.deepEqual(r33Out, [933], "R33 A1-M1: many \\r\\n-terminated oversized header chunks must drain cleanly and parse subsequent frame");
-      assert.equal(r33Errs.length, 1);
-
-      const nullTok = join(scratch, "null-tokens.json");
-      const validRt = join(scratch, "valid-runtime.json");
-      const notADir = join(scratch, "regular-cc.txt");
-      writeFileSync(nullTok, "null\n");
-      writeFileSync(validRt, JSON.stringify({ schema: "dsaf-pw/1", allPassed: true, files: [] }));
-      writeFileSync(notADir, "not a directory\n");
-      const ccFileRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 934,
-        method: "tools/call",
-        params: { name: "dsaf_figma_diff", arguments: { tokens: validRt, runtime: validRt, codeConnect: notADir } },
-      });
-      assert.equal(ccFileRes.result?.isError, true, "R33 A1-L4: dsaf_figma_diff must reject regular file for codeConnect");
-      assert.match(ccFileRes.result?.content?.[0]?.text || "", /existing directory/i);
-      const nullTokRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 935,
-        method: "tools/call",
-        params: { name: "dsaf_figma_diff", arguments: { tokens: nullTok, runtime: validRt } },
-      });
-      assert.equal(nullTokRes.result?.isError, true, "R33 A1-L4: dsaf_figma_diff must fail cleanly on JSON null tokens");
-      assert.doesNotMatch(nullTokRes.result?.content?.[0]?.text || "", /Cannot read properties of null/i);
-    }
-
-    // R36 (R35-A1-M1): >128-char header names split before Content-Length must reject in both 1-chunk and multi-chunk delivery
-    {
-      const ping1 = JSON.stringify({ jsonrpc: "2.0", id: 936, method: "ping" });
-      const tail1 = `\r\nContent-Length: ${Buffer.byteLength(ping1, "utf8")}\r\n\r\n${ping1}`;
-      const longHdr = "X-" + "a".repeat(200) + ": " + "b".repeat(17000);
-      const shortBadHdr = "X-" + "a".repeat(200) + ": v";
-      const pingValidNext = JSON.stringify({ jsonrpc: "2.0", id: 937, method: "ping" });
-      const validNextFrame = `Content-Length: ${Buffer.byteLength(pingValidNext, "utf8")}\r\n\r\n${pingValidNext}`;
-      for (const chunks of [
-        [longHdr + tail1],
-        [longHdr, tail1, validNextFrame],
-        [shortBadHdr + tail1],
-        [shortBadHdr + "\r\n", `Content-Length: ${Buffer.byteLength(ping1, "utf8")}\r\n\r\n${ping1}`, validNextFrame],
-      ]) {
-        const outIds = [];
-        const errs = [];
-        const rdr = createFrameReader((msg) => outIds.push(msg.id), (err) => errs.push(err.message));
-        for (const ch of chunks) rdr(ch);
-        assert.equal(outIds.includes(936), false, "R36 A1-M1: malformed/oversized >128-char header must reject smuggled frame across chunks");
-        assert.ok(errs.length >= 1, "R36 A1-M1: must emit header rejection error");
-        if (chunks.length > 1) {
-          assert.deepEqual(outIds, [937], "R36 A1-M1: subsequent clean Content-Length frame must recover");
-        }
-      }
-
-      // Round 39 (R38-A1-M1 >16KB header followed by JSON line must enforce Content-Length resync when Content-Length/blank-terminated, or recover NDJSON for unseparated non-core noise):
-      for (const [prefixHdr, expectedIds, label] of [
-        ["Content-Length: 40\r\nX-Pad: " + "a".repeat(17000) + "\n", [937], "core header prefix"],
-        ["X-Pad: " + "a".repeat(17000) + "\r\n\r\n", [937], "blank-terminated header block"],
-        ["X-Pad: " + "a".repeat(17000) + "\n", [936, 937], "unseparated non-core noise"],
-        ["X-Pad: " + "a".repeat(17000) + "\n  ", [936, 937], "unseparated non-core noise with leading space"],
-      ]) {
-        const outIds = [];
-        const errs = [];
-        const rdr = createFrameReader((msg) => outIds.push(msg.id), (err) => errs.push(err.message));
-        rdr(prefixHdr + ping1 + "\n");
-        rdr(validNextFrame);
-        assert.ok(errs.length >= 1, `R39 A1-M1 (${label}): oversized header + JSON line must emit error`);
-        assert.deepEqual(outIds, expectedIds, `R39 A1-M1 (${label}): frame delivery mismatch`);
-
-        const outUnterm = [];
-        const errUnterm = [];
-        const rdr2 = createFrameReader((msg) => outUnterm.push(msg.id), (err) => errUnterm.push(err.message));
-        rdr2(prefixHdr + ping1);
-        rdr2("\n" + validNextFrame);
-        assert.ok(errUnterm.length >= 1, `R39 A1-M1 (${label}): unterminated JSON line after >16KB header must still emit error`);
-        assert.deepEqual(outUnterm, expectedIds, `R39 A1-M1 (${label}): unterminated frame delivery mismatch`);
-      }
-    }
-
-    // Round 40 (R39-A1-M1 custom/malformed header suffixes, R39-A1-M2 >10MB resync lock, R39-A1-L1 blank whitespace lines):
-    {
-      const p40 = JSON.stringify({ jsonrpc: "2.0", id: 9400, method: "ping" });
-      const p40Ok = JSON.stringify({ jsonrpc: "2.0", id: 9401, method: "ping" });
-      const okFrame40 = `Content-Length: ${Buffer.byteLength(p40Ok, "utf8")}\r\n\r\n${p40Ok}`;
-      for (const hName of ["X-Content-Length", "X_BadContent-Length", "X-Original-Content-Length"]) {
-        const m1 = [], e1 = [];
-        const r1 = createFrameReader((m) => m1.push(m.id), (e) => e1.push(e.message));
-        r1(Buffer.from(`X-Pad: ${"a".repeat(17000)}\r\n${hName}: ${Buffer.byteLength(p40)}\r\n\r\n${p40}`));
-        r1(Buffer.from("\n" + okFrame40));
-        assert.deepEqual(m1, [9401], `R40 M1 (1-chunk ${hName}): smuggled header must drop and trailing valid frame recover`);
-        assert.equal(e1.length, 1);
-
-        const m2 = [], e2 = [];
-        const r2 = createFrameReader((m) => m2.push(m.id), (e) => e2.push(e.message));
-        r2(Buffer.from(`X-Pad: ${"a".repeat(17000)}\r\n`));
-        r2(Buffer.from(`${hName}: ${Buffer.byteLength(p40)}\r\n\r\n${p40}`));
-        r2(Buffer.from("\n" + okFrame40));
-        assert.deepEqual(m2, [9401], `R40 M1 (2-chunk ${hName}): smuggled header must drop and trailing valid frame recover`);
-        assert.equal(e2.length, 1);
-
-        const mE = [], eE = [];
-        const rE = createFrameReader((m) => mE.push(m.id), (e) => eE.push(e.message));
-        rE(Buffer.from("Content-Length: 20000000\r\n\r\n"));
-        rE(Buffer.from(`garbage ${hName}: ${Buffer.byteLength(p40)}\r\n\r\n${p40}\n${okFrame40}`));
-        assert.deepEqual(mE, [9401], `R40 M1 (resync ${hName}): inline spoofed header must drop and newline-aligned frame recover`);
-        assert.equal(eE.length, 1);
-      }
-
-      const m10 = [], e10 = [];
-      const r10 = createFrameReader((m) => m10.push(m.id), (e) => e10.push(e.message));
-      r10(Buffer.from("Content-Length: 20000000\r\n\r\n", "utf8"));
-      r10(Buffer.alloc(10 * 1024 * 1024 + 64, 0x61));
-      r10(Buffer.from(`${p40}\n`, "utf8"));
-      r10(Buffer.from(okFrame40, "utf8"));
-      assert.deepEqual(m10, [9401], "R40 M2: >10MB discarded body must remain in header-resync so trailing NDJSON is dropped until Content-Length:");
-      assert.equal(e10.length, 2);
-
-      const mWsA = [], eWsA = [];
-      const rWsA = createFrameReader((m) => mWsA.push(m.id), (e) => eWsA.push(e.message));
-      rWsA(Buffer.from("  \n"));
-      rWsA(Buffer.from(okFrame40));
-      assert.deepEqual(mWsA, [9401]);
-      assert.deepEqual(eWsA, []);
-
-      const mWsB = [], eWsB = [];
-      const rWsB = createFrameReader((m) => mWsB.push(m.id), (e) => eWsB.push(e.message));
-      rWsB(Buffer.from(okFrame40));
-      rWsB(Buffer.from("  \n"));
-      rWsB(Buffer.from(okFrame40));
-      assert.deepEqual(mWsB, [9401, 9401], "R40 L1: whitespace-only blank line after content-length frame must not break next frame");
-      assert.deepEqual(eWsB, []);
-
-      const mWsC = [], eWsC = [];
-      const rWsC = createFrameReader((m) => mWsC.push(m.id), (e) => eWsC.push(e.message));
-      rWsC(Buffer.from("  \n" + okFrame40));
-      assert.deepEqual(mWsC, [9401], "R40 L1: leading whitespace-only blank line in single chunk must not break frame");
-      assert.deepEqual(eWsC, []);
-
-      const mWsBad = [], eWsBad = [];
-      const rWsBad = createFrameReader((m) => mWsBad.push(m.id), (e) => eWsBad.push(e.message));
-      rWsBad(Buffer.from("  " + okFrame40));
-      assert.deepEqual(mWsBad, [], "Leading horizontal spaces on actual header line must still reject");
-      assert.equal(eWsBad.length, 1);
-    }
-
-    // Round 41 (R40-A1-M1 streaming oversized array discard vs unclosed/nested-array recovery):
-    {
-      const m1 = [], e1 = [];
-      const r1 = createFrameReader((msg) => m1.push(msg.id), (err) => e1.push(err.message));
-      r1(`[${"x".repeat(10 * 1024 * 1024 + 64)}\n`);
-      r1(`{"jsonrpc":"2.0","id":4101,"method":"ping"}\n`);
-      assert.deepEqual(m1, [4101], "Unclosed oversized invalid array line must not blackhole subsequent NDJSON");
-      assert.equal(e1.length, 1);
-
-      const m2 = [], e2 = [];
-      const r2 = createFrameReader((msg) => m2.push(msg.id), (err) => e2.push(err.message));
-      r2(`["${"a".repeat(10 * 1024 * 1024 + 64)}"\n`);
-      r2(`{"jsonrpc":"2.0","id":4102,"method":"ping"}\n`);
-      assert.deepEqual(m2, [4102], "Unclosed array missing comma before NDJSON object must recover next NDJSON frame");
-      assert.equal(e2.length, 1);
-
-      const m3 = [], e3 = [];
-      const r3 = createFrameReader((msg) => m3.push(msg.id), (err) => e3.push(err.message));
-      r3(`[${" ".repeat(10 * 1024 * 1024 + 64)}`);
-      r3(`,\n[1, 2]\n,{"jsonrpc":"2.0","id":4103,"method":"tools/list"}\n]\n{"jsonrpc":"2.0","id":4104,"method":"ping"}\n`);
-      assert.deepEqual(m3, [4104], "Nested [1, 2] line inside oversized multi-line array must not close array early");
-      assert.equal(e3.length, 1);
-
-      const m4 = [], e4 = [];
-      const r4 = createFrameReader((msg) => m4.push(msg.id), (err) => e4.push(err.message));
-      r4(`[${" ".repeat(10 * 1024 * 1024 + 64)},[1,2]\n,{"jsonrpc":"2.0","id":4105,"method":"tools/list"}\n]\n{"jsonrpc":"2.0","id":4106,"method":"ping"}\n`);
-      assert.deepEqual(m4, [4106], "Single oversized line ending in nested ] must continue discarding until outer ]");
-      assert.equal(e4.length, 1);
-    }
-
-    // Round 42 (R41-A1-M1 >16KB header name split before ':' + R41-A1-L1 JSON-RPC id & params validation):
-    {
-      const m1 = [], e1 = [];
-      const r1 = createFrameReader((msg) => m1.push(msg.id), (err) => e1.push(err.message));
-      const smuggled = JSON.stringify({ jsonrpc: "2.0", id: 999, method: "ping" });
-      const longHdr = `X-${"a".repeat(17000)}`;
-      r1(`${longHdr}`);
-      r1(`: v\r\nContent-Length: ${Buffer.byteLength(smuggled)}\r\n\r\n${smuggled}`);
-      const validAfter = JSON.stringify({ jsonrpc: "2.0", id: 4201, method: "ping" });
-      r1(`Content-Length: ${Buffer.byteLength(validAfter)}\r\n\r\n${validAfter}`);
-      assert.deepEqual(m1, [4201], "R42 A1-M1: split >16KB header name before ':' must drop smuggled Content-Length frame and recover");
-      assert.equal(e1.length, 1);
-
-      const m2 = [], e2 = [];
-      const r2 = createFrameReader((msg) => m2.push(msg.id), (err) => e2.push(err.message));
-      r2(`${longHdr}: v\r\nContent-Length: ${Buffer.byteLength(smuggled)}\r\n\r\n${smuggled}Content-Length: ${Buffer.byteLength(validAfter)}\r\n\r\n${validAfter}`);
-      assert.deepEqual(m2, [4201], "R42 A1-M1: single-chunk >16KB header block must drop smuggled frame and recover");
-      assert.equal(e2.length, 1);
-
-      const m3 = [], e3 = [];
-      const r3 = createFrameReader((msg) => m3.push(msg.id), (err) => e3.push(err.message));
-      r3(`${longHdr}: v\r\n`);
-      r3(`Content-Length: ${Buffer.byteLength(smuggled)}\r\n\r\n${smuggled}Content-Length: ${Buffer.byteLength(validAfter)}\r\n\r\n${validAfter}`);
-      assert.deepEqual(m3, [4201], "R42 A1-M1: complete >16KB header line split before Content-Length must drop smuggled frame and recover");
-      assert.equal(e3.length, 1);
-
-      for (const badId of [true, { bad: 1 }, null, Number.NaN]) {
-        const res = await dispatch({ jsonrpc: "2.0", id: badId, method: "ping" });
-        assert.equal(res.error.code, -32600, "R42 A1-L1: invalid JSON-RPC request id must return -32600");
-        assert.equal(res.id, null, "R42 A1-L1: invalid JSON-RPC request id must return id: null");
-      }
-      const badMethodAndId = await dispatch({ jsonrpc: "2.0", id: { bad: 1 }, method: 123 });
-      assert.equal(badMethodAndId.error.code, -32600);
-      assert.equal(badMethodAndId.id, null, "R42 A1-L1: invalid method error must not echo non-primitive id");
-      assert.equal((await dispatch({ jsonrpc: "2.0", id: 1, method: "ping", params: [] })).error.code, -32602);
-      assert.equal((await dispatch({ jsonrpc: "2.0", id: 2, method: "initialize", params: "bad" })).error.code, -32602);
-      assert.equal((await dispatch({ jsonrpc: "2.0", id: 3, method: "tools/list", params: null })).error.code, -32602);
-      assert.equal(await dispatch({ jsonrpc: "2.0", method: "ping", params: [] }), null, "Notification with no id still returns null");
-
-      // Round 43 (R42-A1-M3 notification with id -> -32600, R42-A1-L1 reject non-OWS Content-Length whitespace):
-      const notifWithId = await dispatch({ jsonrpc: "2.0", id: 7, method: "notifications/initialized" });
-      assert.equal(notifWithId?.error?.code, -32600, "R43 A1-M3: notifications/initialized with id must return -32600");
-      assert.equal(notifWithId?.id, 7);
-      const vTabErrs = [], vTabMsgs = [];
-      const vTabReader = createFrameReader((msg) => vTabMsgs.push(msg), (err) => vTabErrs.push(err.message));
-      vTabReader(`Content-Length: \v${Buffer.byteLength(validAfter)}\r\n\r\n${validAfter}`);
-      assert.equal(vTabMsgs.length, 0, "R43 A1-L1: Content-Length with vertical tab must be rejected");
-      assert.equal(vTabErrs.length, 1);
-
-      // Round 44 (R43-A1-M1): JSON-RPC 2.0 batch arrays support
-      const emptyBatch = await dispatch([]);
-      assert.ok(emptyBatch && !Array.isArray(emptyBatch), "Empty batch must return single error object");
-      assert.equal(emptyBatch.error.code, -32600);
-      assert.equal(emptyBatch.id, null);
-
-      const notifOnlyBatch = await dispatch([
-        { jsonrpc: "2.0", method: "notifications/initialized" },
-        { jsonrpc: "2.0", method: "ping" },
-      ]);
-      assert.equal(notifOnlyBatch, null, "Notification-only batch must return null (not [])");
-
-      const mixedBatch = await dispatch([
-        { jsonrpc: "2.0", id: 1, method: "ping" },
-        { jsonrpc: "2.0", method: "notifications/initialized" },
-        { jsonrpc: "2.0", id: 2, method: "tools/list" },
-        42,
-        [{ jsonrpc: "2.0", id: 3, method: "ping" }],
-      ]);
-      assert.ok(Array.isArray(mixedBatch) && mixedBatch.length === 4, "Mixed batch must return responses for requests and invalid items");
-      assert.equal(mixedBatch[0].id, 1);
-      assert.deepEqual(mixedBatch[0].result, {});
-      assert.equal(mixedBatch[1].id, 2);
-      assert.ok(Array.isArray(mixedBatch[1].result.tools));
-      assert.equal(mixedBatch[2].id, null);
-      assert.equal(mixedBatch[2].error.code, -32600);
-      assert.equal(mixedBatch[3].id, null);
-      assert.equal(mixedBatch[3].error.code, -32600);
-
-      for (const frameMode of ["ndjson", "content-length"]) {
-        const batchPayload = JSON.stringify([
-          { jsonrpc: "2.0", id: "b1", method: "ping" },
-          { jsonrpc: "2.0", method: "notifications/cancelled" },
-          { jsonrpc: "2.0", id: "b2", method: "tools/list" },
-        ]);
-        const framedOut = [];
-        let batchQueue = Promise.resolve();
-        const bReader = createFrameReader((m, md) => {
-          batchQueue = batchQueue.then(async () => {
-            const out = await dispatch(m);
-            if (out) framedOut.push(formatMcpResponse(out, md));
-          });
-        });
-        bReader(
-          frameMode === "content-length"
-            ? `Content-Length: ${Buffer.byteLength(batchPayload)}\r\n\r\n${batchPayload}`
-            : `${batchPayload}\n`
-        );
-        await batchQueue;
-        assert.equal(framedOut.length, 1);
-        const bodyJson = frameMode === "content-length" ? framedOut[0].split("\r\n\r\n")[1] : framedOut[0].trim();
-        const parsedBatchOut = JSON.parse(bodyJson);
-        assert.equal(parsedBatchOut.length, 2);
-        assert.deepEqual(parsedBatchOut.map((x) => x.id), ["b1", "b2"]);
-      }
-
-      // Round 46 (A1-L2: chunk-boundary parity for >16KB header-like name split before ':' + trailing NDJSON + CL):
-      const r46PingNd = JSON.stringify({ jsonrpc: "2.0", id: 4601, method: "ping" });
-      const r46PingCl = JSON.stringify({ jsonrpc: "2.0", id: 4602, method: "ping" });
-      const r46ClFrame = `Content-Length: ${Buffer.byteLength(r46PingCl)}\r\n\r\n${r46PingCl}`;
-      const r46HugePrefix = `X-${"a".repeat(17000)}`;
-      for (const chunks of [
-        [`${r46HugePrefix}: v\r\n${r46PingNd}\n${r46ClFrame}`],
-        [r46HugePrefix, `: v\r\n${r46PingNd}\n${r46ClFrame}`],
-        [`${r46HugePrefix}: v\r\n${r46PingNd}\n`, r46ClFrame],
-      ]) {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4601, 4602], "R46 A1-L2 / R57 A1-H1: unseparated >16KB non-core header + NDJSON + Content-Length must recover both across chunk boundaries");
-        assert.ok(errs.length >= 1);
-      }
-      for (const chunks of [
-        [`${r46HugePrefix}: v\r\n\r\n${r46PingNd}\n${r46ClFrame}`],
-        [r46HugePrefix, `: v\r\n\r\n${r46PingNd}\n${r46ClFrame}`],
-      ]) {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4602], "R46 A1-L2: blank-terminated >16KB header block + NDJSON + Content-Length must drop NDJSON and recover");
-        assert.ok(errs.length >= 1);
-      }
-      const r46SeedNd = JSON.stringify({ jsonrpc: "2.0", id: 4600, method: "ping" });
-      for (const chunks of [
-        [`${r46SeedNd}\n${r46HugePrefix}: v\r\n${r46PingNd}\n${r46ClFrame}`],
-        [`${r46SeedNd}\n`, r46HugePrefix, `: v\r\n${r46PingNd}\n${r46ClFrame}`],
-      ]) {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4600, 4601, 4602], "R46 A1-L2: once NDJSON mode is established, >16KB bad line must deliver following NDJSON across chunk splits");
-        assert.ok(errs.length >= 1);
-      }
-
-      // Round 47 A1-M1: chunk-split >256 horizontal spaces before indented JSON after >16KB header
-      const r47IndentedJson = JSON.stringify({ jsonrpc: "2.0", id: 4701, method: "ping" });
-      const r47ClBody = JSON.stringify({ jsonrpc: "2.0", id: 4702, method: "ping" });
-      const r47ClNext = `Content-Length: ${Buffer.byteLength(r47ClBody)}\r\n\r\n${r47ClBody}`;
-      const r47SeedBody = JSON.stringify({ jsonrpc: "2.0", id: 4700, method: "ping" });
-      const r47ClSeed = `Content-Length: ${Buffer.byteLength(r47SeedBody)}\r\n\r\n${r47SeedBody}`;
-      for (const chunks of [
-        [`${r46HugePrefix}: v\r\n${" ".repeat(300)}${r47IndentedJson}\n${r47ClNext}`],
-        [`${r46HugePrefix}: v\r\n${" ".repeat(300)}`, `${r47IndentedJson}\n${r47ClNext}`],
-        [`${r46HugePrefix}: v\r\n`, " ".repeat(150), " ".repeat(150), `${r47IndentedJson}\n`, r47ClNext],
-      ]) {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4701, 4702], "R47 A1-M1 / R57 A1-H1: >256 spaces before indented JSON after unseparated non-core >16KB line recovers NDJSON + CL identically across chunks");
-        assert.ok(errs.length >= 1);
-      }
-      {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        r(`${r47ClSeed}${r46HugePrefix}: v\r\n${" ".repeat(300)}`);
-        r(`${r47IndentedJson}\n${r47ClNext}`);
-        assert.deepEqual(ids, [4700, 4702], "R47 A1-M1: Content-Length mode with chunk-split >256 spaces before { must resync and deliver next frame");
-        assert.ok(errs.length >= 1);
-      }
-      {
-        const ids = [];
-        const errs = [];
-        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
-        r(`${r47ClSeed}${r46HugePrefix}: v\r\n${"x".repeat(300)}`);
-        r(`${r47IndentedJson}\n${r47ClNext}`);
-        assert.deepEqual(ids, [4700], "R47 A1-M1: non-whitespace prefix before { must still NOT resync");
-        assert.ok(errs.length >= 1);
-      }
-
-      // Round 48 A1-M1: dsaf_hook_check and dsaf_tokens must skip symlinks escaping target root
-      const r48Out = join(scratch, "r48-outside");
-      const r48Repo = join(scratch, "r48-repo");
-      mkdirSync(join(r48Out, "sub"), { recursive: true });
-      mkdirSync(join(r48Repo, "src"), { recursive: true });
-      writeFileSync(join(r48Out, "leak.css"), ".bad:focus { outline: none; color: #ff00aa; }\n");
-      writeFileSync(join(r48Out, "sub/dir-leak.css"), ".dir-bad:focus { outline: none; }\n");
-      writeFileSync(join(r48Out, "leak.tokens.json"), JSON.stringify({ $type: "color", brand: { bad: { $value: "#ff00aa" } } }));
-      writeFileSync(join(r48Repo, "src/ok.css"), ".ok:focus-visible { outline: 2px solid var(--focus); }\n");
-      symlinkSync(join(r48Out, "leak.css"), join(r48Repo, "src/leak-link.css"));
-      symlinkSync(join(r48Out, "sub"), join(r48Repo, "src/ext-dir"));
-      symlinkSync(join(r48Out, "leak.tokens.json"), join(r48Repo, "leak.tokens.json"));
-
-      const r48HookRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 4801,
-        method: "tools/call",
-        params: { name: "dsaf_hook_check", arguments: { target: r48Repo, tier: "all" } },
-      });
-      const r48HookData = JSON.parse(r48HookRes.result.content[0].text);
-      assert.equal(r48HookData.filesScanned, 1, "R48 A1-M1: MCP dsaf_hook_check must skip escaping file/dir symlinks");
-      assert.equal(r48HookData.passed, true);
-
-      const r48TokRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 4802,
-        method: "tools/call",
-        params: { name: "dsaf_tokens", arguments: { target: r48Repo } },
-      });
-      const r48TokData = JSON.parse(r48TokRes.result.content[0].text);
-      assert.equal(r48TokData.filesScanned.tokenJson, 0, "R48 A1-M1: MCP dsaf_tokens must skip escaping token JSON symlinks");
-      assert.equal(r48TokData.filesScanned.uiAndStyle, 1, "R48 A1-M1: MCP dsaf_tokens must skip escaping UI/style symlinks");
-      assert.equal(r48TokData.drift.hardcodedColorHits, 0);
-
-      // Round 55 (#6): >16KB colon-containing non-JSON line in an active NDJSON session must NOT wedge into awaitingHeaderResync
-      for (const deliveryMode of ["single", "split", "same-chunk"]) {
-        const r55Ids = [];
-        const r55Errs = [];
-        const r55Reader = createFrameReader(
-          (msg) => r55Ids.push(msg.id),
-          (err, mode) => r55Errs.push({ msg: err.message, mode })
-        );
-        r55Reader('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-        const bigBad = "Error: " + "x".repeat(20000) + "\n";
-        const pingTwo = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n';
-        if (deliveryMode === "split") {
-          r55Reader(bigBad.slice(0, 17000));
-          r55Reader(bigBad.slice(17000));
-          r55Reader(pingTwo);
-        } else if (deliveryMode === "same-chunk") {
-          r55Reader(bigBad + pingTwo);
-        } else {
-          r55Reader(bigBad);
-          r55Reader(pingTwo);
-        }
-        assert.ok(r55Errs.length >= 1, `R55 #6 (${deliveryMode}): malformed >16KB line emits error`);
-        assert.ok(r55Errs.every((e) => e.mode === "ndjson"), "R55 #6: active NDJSON session must stay in ndjson mode");
-        assert.deepEqual(r55Ids, [1, 2], "R55 #6: subsequent valid NDJSON message must still dispatch");
-      }
-
-      // Round 56 (A1-M1: coalesced dangling Content-Type/Length + NDJSON line + valid Content-Length frame must preserve valid frame):
-      {
-        const body2 = '{"jsonrpc":"2.0","id":2,"method":"ping"}';
-        const cl2 = `Content-Length: ${Buffer.byteLength(body2)}\r\n\r\n${body2}`;
-        const body9 = '{"jsonrpc":"2.0","id":9,"method":"ping"}';
-        const cl9 = `Content-Length: ${Buffer.byteLength(body9)}\r\n\r\n${body9}`;
-        const r56Stream =
-          'Content-Type: application/json\r\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n' +
-          cl2;
-        const m1 = [], e1 = [];
-        createFrameReader((msg) => m1.push(msg.id), (err) => e1.push(err.message))(r56Stream);
-        assert.deepEqual(m1, [1, 2], "R56 A1-M1: 1-chunk coalesced dangling header + NDJSON + CL must deliver both messages");
-        assert.equal(e1.length, 1);
-
-        const splitAt = r56Stream.indexOf("Content-Length:");
-        const m2 = [], e2 = [];
-        const r2 = createFrameReader((msg) => m2.push(msg.id), (err) => e2.push(err.message));
-        r2(r56Stream.slice(0, splitAt));
-        r2(r56Stream.slice(splitAt));
-        assert.deepEqual(m2, [1, 2], "R56 A1-M1: 2-chunk delivery must match 1-chunk delivery");
-
-        const mCl = [], eCl = [];
-        const rCl = createFrameReader((msg) => mCl.push(msg.id), (err) => eCl.push(err.message));
-        rCl(cl9);
-        rCl(r56Stream);
-        assert.deepEqual(mCl, [9, 1, 2], "R56 A1-M1: established content-length mode must also preserve dangling + NDJSON + valid CL");
-
-        const mResync = [], eResync = [];
-        const rResync = createFrameReader((msg) => mResync.push(msg.id), (err) => eResync.push(err.message));
-        rResync('Content-Length: 10\r\nContent-Length: 999\r\n\r\n');
-        rResync(r56Stream);
-        assert.deepEqual(mResync, [2], "R56 A1-M1: after awaitingHeaderResync, valid CL id:2 must NOT be swallowed");
-      }
-
-      // Round 57 (A1-H1 initial oversized non-core header + NDJSON recovery; A1-M1 >10MB array followed on same line by JSON; A1-M4/L2 validation):
-      {
-        const xBig = "X-Big: " + "a".repeat(17000) + "\n";
-        const nd1 = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n';
-        const mSingle = [], eSingle = [];
-        createFrameReader((msg) => mSingle.push(msg.id), (err, mode) => eSingle.push({ msg: err.message, mode }))(xBig + nd1);
-        assert.deepEqual(mSingle, [1, 2], "R57 A1-H1: single-chunk >16KB X-Big + NDJSON must dispatch both NDJSON frames");
-        assert.equal(eSingle.length, 1);
-
-        const mSplit = [], eSplit = [];
-        const rSplit = createFrameReader((msg) => mSplit.push(msg.id), (err, mode) => eSplit.push({ msg: err.message, mode }));
-        rSplit(xBig);
-        rSplit(nd1);
-        assert.deepEqual(mSplit, [1, 2], "R57 A1-H1: 2-chunk >16KB X-Big + NDJSON must dispatch both NDJSON frames");
-        assert.equal(eSplit.length, 1);
-
-        const xMulti = "X-First: ok\r\nX-Big: " + "a".repeat(17000) + "\n";
-        const mMulti = [], eMulti = [];
-        createFrameReader((msg) => mMulti.push(msg.id), (err, mode) => eMulti.push({ msg: err.message, mode }))(xMulti + nd1);
-        assert.deepEqual(mMulti, [1, 2], "R57 A1-H1: multi-line non-core >16KB header + NDJSON must dispatch both NDJSON frames");
-        assert.equal(eMulti.length, 1);
-
-        const bigArr = "[" + '"x",'.repeat(2621500) + '1]{"jsonrpc":"2.0","id":13,"method":"ping"}\n';
-        const mArr = [], eArr = [];
-        createFrameReader((msg) => mArr.push(msg.id), (err, mode) => eArr.push({ msg: err.message, mode }))(bigArr);
-        assert.deepEqual(mArr, [13], "R57 A1-M1: oversized >10MB array closed before same-line JSON must still dispatch id:13");
-        assert.equal(eArr.length, 1);
-
-        assert.throws(() => resolveMcpTargets({ scope: "user", home: "" }), /HOME is empty/, "R57 A1-M4: user scope must reject empty home");
-        const missingCwd = join(scratch, "does-not-exist-mcp-cwd");
-        assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: missingCwd }), /Target directory not found/, "R57 A1-L2: missing project cwd must fail");
-        assert.equal(existsSync(missingCwd), false);
-      }
-
-      // Round 59 (#3): dsaf_doctor with scope + repo-root-relative dsCss from external cwd
-      {
-        const r59Repo = join(scratch, "r59-scope-repo");
-        const r59Other = join(scratch, "r59-other-cwd");
-        mkdirSync(join(r59Repo, "styles"), { recursive: true });
-        mkdirSync(join(r59Repo, "apps/web/src"), { recursive: true });
-        mkdirSync(r59Other, { recursive: true });
-        writeFileSync(join(r59Repo, "styles/ds.css"), ".btn:focus-visible { outline: 2px solid #1d4ed8; }\n");
-        writeFileSync(join(r59Repo, "apps/web/src/app.css"), ".btn { outline: none; }\n");
-        const prevCwd = process.cwd();
-        process.chdir(r59Other);
-        try {
-          const r59DocRes = await dispatch({
-            jsonrpc: "2.0",
-            id: 5901,
-            method: "tools/call",
-            params: {
-              name: "dsaf_doctor",
-              arguments: { target: r59Repo, scope: "apps/web", dsCss: ["styles/ds.css"], offline: true },
-            },
-          });
-          assert.equal(Boolean(r59DocRes.result?.isError), false, "R59 #3: dsaf_doctor must resolve repo-root-relative dsCss under scope from external cwd");
-          const r59DocData = JSON.parse(r59DocRes.result.content[0].text);
-          assert.equal(r59DocData.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
-        } finally {
-          process.chdir(prevCwd);
-        }
-      }
-    }
-
-    // Round 146: mcp install --dir / --cwd must reject flag-like values (-h / --json) without creating files
-    {
-      const r146Cwd = join(scratch, "r146-flag-mcp");
-      mkdirSync(r146Cwd, { recursive: true });
-      const mcpSelfPath = fileURLToPath(import.meta.url);
-      for (const flagArg of ["--dir=-h", "--dir=--json", "--cwd=-h"]) {
-        const res = spawnSync(process.execPath, [mcpSelfPath, "install", flagArg], {
-          cwd: r146Cwd,
-          encoding: "utf8",
-        });
-        assert.equal(res.status, 2, `R146 mcp install ${flagArg} expected exit 2, got ${res.status}: ${res.stderr}`);
-        assert.match(res.stderr, /CLI flag/i);
-      }
-      assert.equal(existsSync(join(r146Cwd, "-h")), false);
-      assert.equal(existsSync(join(r146Cwd, "--json")), false);
-    }
-
-    // Round 155: oversized header discard chunk boundaries (>256 trailing spaces before CRLF or Content-Length colon)
-    {
-      const ping1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
-      const ping2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
-      const cl1 = `Content-Length: ${Buffer.byteLength(ping1, "utf8")}\r\n\r\n${ping1}`;
-      const pad = `X-Pad: ${"a".repeat(17000)}\r\n`;
-
-      const brk = `BadBreak${" ".repeat(300)}\r\n`;
-      const m1 = [];
-      const e1 = [];
-      const r1 = createFrameReader((m) => m1.push(m.id), (e) => e1.push(e.message));
-      r1(pad);
-      r1(brk.slice(0, -2));
-      r1("\r\n" + cl1);
-      assert.deepEqual(m1, [1], `R155 #1 chunked trailing-space colonless break must recover next frame: e=${JSON.stringify(e1)}`);
-
-      for (const sp of [250, 300]) {
-        const clSpaceHdr = `Content-Length${" ".repeat(sp)}: ${Buffer.byteLength(ping2, "utf8")}\r\n\r\n${ping2}\n`;
-        const m2 = [];
-        const e2 = [];
-        const r2 = createFrameReader((m) => m2.push(m.id), (e) => e2.push(e.message));
-        r2(ping1 + "\n");
-        r2(pad);
-        const colonIdx = clSpaceHdr.indexOf(":");
-        r2(clSpaceHdr.slice(0, 14));
-        r2(clSpaceHdr.slice(14, colonIdx));
-        r2(clSpaceHdr.slice(colonIdx));
-        assert.deepEqual(m2, [1], `R155 #2a (${sp} spaces) chunk-split Content-Length must drop smuggled body: e=${JSON.stringify(e2)}`);
-      }
-
-      const fakeNonColon = `Content-Length${" ".repeat(300)}X: 1\r\n${cl1}`;
-      const m3 = [];
-      const r3 = createFrameReader((m) => m3.push(m.id), () => {});
-      r3(ping1 + "\n");
-      r3(pad);
-      const xPos = fakeNonColon.indexOf("X");
-      r3(fakeNonColon.slice(0, xPos));
-      r3(fakeNonColon.slice(xPos, xPos + 2));
-      r3(fakeNonColon.slice(xPos + 2));
-      assert.deepEqual(m3, [1], "R155 #2b Content-Length + spaces + X: remains non-core header under NDJSON");
-
-      const brkCoreName = `Content-Length${" ".repeat(300)}\r\n${cl1}`;
-      const m4 = [];
-      const r4 = createFrameReader((m) => m4.push(m.id), () => {});
-      r4(pad);
-      r4(brkCoreName.slice(0, -2 - cl1.length));
-      r4("\r\n" + cl1);
-      assert.deepEqual(m4, [1], "R155 #2c colonless Content-Length + 300 spaces + CRLF must stop discard");
-    }
-
-    // Wave 4: 5 new tools, format: "dense", lazy-load isolation proof & pipelined stdio E2E
-    {
-      const w4Dir = join(scratch, "w4-tools");
-      mkdirSync(join(w4Dir, "src/components/ui"), { recursive: true });
-      writeFileSync(join(w4Dir, "package.json"), JSON.stringify({ name: "w4-app", dependencies: { react: "^19.0.0" } }));
-      writeFileSync(join(w4Dir, "src/components/ui/Button.tsx"), "export function Button({ children }: any) { return <button>{children}</button>; }\n");
-      writeFileSync(
-        join(w4Dir, "src/Page.tsx"),
-        "import { Button } from '@/components/ui/Button';\nexport const Page = () => <div><Button>Go</Button><input aria-label=\"Input\" /></div>;\n"
-      );
-      writeFileSync(join(w4Dir, "src/app.css"), ".bad { width: 100vw; color: #ff00aa; }\n");
-      writeFileSync(
-        join(w4Dir, "DESIGN.md"),
-        `---\nversion: "${MCP_SERVER_VERSION}"\nname: "W4 DS"\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n  on-primary: "#ffffff"\n---\n# W4 DS\n`
-      );
-
-      const dmCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6001,
-        method: "tools/call",
-        params: { name: "dsaf_design_md", arguments: { target: w4Dir } },
-      });
-      assert.equal(dmCall.result.isError, false);
-      const dmJson = JSON.parse(dmCall.result.content[0].text);
-      assert.equal(dmJson.schema, "dsaf-design-md/1");
-
-      const adoptCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6002,
-        method: "tools/call",
-        params: { name: "dsaf_adoption", arguments: { target: w4Dir } },
-      });
-      assert.equal(adoptCall.result.isError, false);
-      const adoptJson = JSON.parse(adoptCall.result.content[0].text);
-      assert.equal(adoptJson.schema, "dsaf-adoption/1");
-      assert.equal(adoptJson.dsInstances, 1);
-
-      const manifestCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6003,
-        method: "tools/call",
-        params: { name: "dsaf_ds_manifest", arguments: { target: w4Dir } },
-      });
-      assert.equal(manifestCall.result.isError, false);
-      const manifestJson = JSON.parse(manifestCall.result.content[0].text);
-      assert.equal(manifestJson.schema, "dsaf-ds-manifest/1");
-
-      const rulesCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6004,
-        method: "tools/call",
-        params: { name: "dsaf_rules_for", arguments: { target: w4Dir, paths: ["src/app.css", "src/Page.tsx"] } },
-      });
-      assert.equal(rulesCall.result.isError, false);
-      const rulesJson = JSON.parse(rulesCall.result.content[0].text);
-      assert.equal(rulesJson.schema, "dsaf-rules-for/1");
-      assert.deepEqual(rulesJson.domains, ["css", "jsx"]);
-
-      const sampleDiff = [
-        "diff --git a/src/app.css b/src/app.css",
-        "--- a/src/app.css",
-        "+++ b/src/app.css",
-        "@@ -1 +1 @@",
-        "+.btn { pointer-events: none; color: #ff00aa; }",
-      ].join("\n");
-      const diffTextCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6005,
-        method: "tools/call",
-        params: { name: "dsaf_classify_diff", arguments: { diffText: sampleDiff } },
-      });
-      assert.equal(diffTextCall.result.isError, false);
-      const diffTextJson = JSON.parse(diffTextCall.result.content[0].text);
-      assert.equal(diffTextJson.schema, "dsaf-diff-classifier/1");
-      assert.equal(diffTextJson.bucket, "interaction-affecting");
-
-      const w4Git = join(scratch, "w4-git");
-      mkdirSync(join(w4Git, "src"), { recursive: true });
-      writeFileSync(join(w4Git, "src/index.ts"), "export const x = 1;\n");
-      const gitEnv = {
-        ...process.env,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_AUTHOR_NAME: "DSAF Test",
-        GIT_AUTHOR_EMAIL: "test@example.com",
-        GIT_COMMITTER_NAME: "DSAF Test",
-        GIT_COMMITTER_EMAIL: "test@example.com",
-      };
-      assert.equal(spawnSync("git", ["-C", w4Git, "init", "-q"], { env: gitEnv }).status, 0);
-      assert.equal(spawnSync("git", ["-C", w4Git, "add", "."], { env: gitEnv }).status, 0);
-      assert.equal(spawnSync("git", ["-C", w4Git, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], { env: gitEnv }).status, 0);
-      writeFileSync(join(w4Git, "src/app.css"), ".x { color: #ff00aa; }\n");
-      assert.equal(spawnSync("git", ["-C", w4Git, "add", "src/app.css"], { env: gitEnv }).status, 0);
-      const diffRepoCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6006,
-        method: "tools/call",
-        params: { name: "dsaf_classify_diff", arguments: { target: w4Git, diffBase: "HEAD" } },
-      });
-      assert.equal(diffRepoCall.result.isError, false);
-      const diffRepoJson = JSON.parse(diffRepoCall.result.content[0].text);
-      assert.equal(diffRepoJson.bucket, "appearance-only");
-
-      // format: "dense" vs default JSON + invalid format rejection
-      const auditJsonCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6007,
-        method: "tools/call",
-        params: { name: "dsaf_audit", arguments: { target: w4Dir } },
-      });
-      const auditDenseCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6008,
-        method: "tools/call",
-        params: { name: "dsaf_audit", arguments: { target: w4Dir, format: "dense" } },
-      });
-      assert.equal(auditDenseCall.result.isError, false);
-      const denseText = auditDenseCall.result.content[0].text;
-      const jsonText = auditJsonCall.result.content[0].text;
-      assert.ok(denseText.length <= jsonText.length * 0.5, `MCP dense (${denseText.length}B) must cut JSON (${jsonText.length}B) >= 50%`);
-      assert.match(denseText, /dsaf\/no-100vw/);
-
-      const badFmtCall = await dispatch({
-        jsonrpc: "2.0",
-        id: 6009,
-        method: "tools/call",
-        params: { name: "dsaf_recon", arguments: { target: w4Dir, format: "xml" } },
-      });
-      assert.equal(badFmtCall.result.isError, true);
-      assert.match(badFmtCall.result.content[0].text, /format/i);
-
-      // Static import + runtime lazy-load isolation proof for initialize + tools/list
-      const mcpSelfFile = fileURLToPath(import.meta.url);
-      const mcpSrc = readFileSync(mcpSelfFile, "utf8");
-      const staticSpecs = [...mcpSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
-      assert.ok(
-        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs"),
-        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs, found: ${staticSpecs.join(", ")}`
-      );
-      const lazyProbe = spawnSync(
-        process.execPath,
-        [
-          "--input-type=module",
-          "-e",
-          [
-            'import inspector from "node:inspector";',
-            "const s = new inspector.Session(); s.connect();",
-            "const urls = [];",
-            's.on("Debugger.scriptParsed", (m) => { if (m.params.url.endsWith(".mjs")) urls.push(m.params.url); });',
-            'await new Promise((r) => s.post("Debugger.enable", r));',
-            `const mod = await import(${JSON.stringify(pathToFileURL(mcpSelfFile).href)});`,
-            "const d = mod.createMcpDispatcher();",
-            'const r1 = await d({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });',
-            'const r2 = await d({ jsonrpc: "2.0", id: 2, method: "tools/list" });',
-            "s.disconnect();",
-            "console.log(JSON.stringify({ ver: r1.result.serverInfo.version, toolCount: r2.result.tools.length, urls }));",
-          ].join("\n"),
-        ],
-        { encoding: "utf8" }
-      );
-      assert.equal(lazyProbe.status, 0, `Lazy probe failed: ${lazyProbe.stderr}`);
-      const lazyOut = JSON.parse(lazyProbe.stdout);
-      assert.equal(lazyOut.ver, MCP_SERVER_VERSION);
-      assert.equal(lazyOut.toolCount, 16);
-      const forbiddenLoaded = lazyOut.urls.filter((u) =>
-        /(?:ci-report|audit-tokens|dsaf-hook|audit-runtime|audit-pipeline|doctor|recon|audit-figma-diff|fix-floor|generate-personas|audit-design-md|audit-adoption|ds-manifest|classify-visual-diff)\.mjs$/i.test(
-          u
-        )
-      );
-      assert.deepEqual(forbiddenLoaded, [], `initialize + tools/list must NOT load heavy modules: ${forbiddenLoaded.join(", ")}`);
-
-      // Pipelined stdio E2E test (NDJSON & Content-Length) verifying serialized queue & flush before exit
-      const ndjsonBatch =
-        [
-          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: w4Dir } } }),
-          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
-          JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
-        ].join("\n") + "\n";
-      const ndRun = spawnSync(process.execPath, [mcpSelfFile], { input: ndjsonBatch, encoding: "utf8" });
-      assert.equal(ndRun.status, 0, `Pipelined NDJSON stdio server exited ${ndRun.status}: ${ndRun.stderr}`);
-      const ndIds = ndRun.stdout
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line).id);
-      assert.deepEqual(ndIds, [1, 2, 3, 4], "Pipelined NDJSON responses must preserve exact FIFO order and never drop on stdin end");
-
-      const clReqs = [
-        { jsonrpc: "2.0", id: 11, method: "initialize", params: {} },
-        { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "dsaf_ds_manifest", arguments: { target: w4Dir, format: "dense" } } },
-        { jsonrpc: "2.0", id: 13, method: "ping" },
-      ]
-        .map((r) => {
-          const body = JSON.stringify(r);
-          return `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
-        })
-        .join("");
-      const clRun = spawnSync(process.execPath, [mcpSelfFile], { input: clReqs, encoding: "utf8" });
-      assert.equal(clRun.status, 0, `Pipelined Content-Length stdio server exited ${clRun.status}: ${clRun.stderr}`);
-      const clOutIds = [];
-      createFrameReader((m) => clOutIds.push(m.id))(clRun.stdout);
-      assert.deepEqual(clOutIds, [11, 12, 13], "Pipelined Content-Length responses must preserve exact FIFO order and flush before exit");
-
-      // Wave 5: dsaf_design_md_export & dsaf_design_md_diff MCP tools
-      const dmA = join(w4Dir, "A_DESIGN.md");
-      const dmB = join(w4Dir, "B_DESIGN.md");
-      writeFileSync(dmA, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Spec A\n");
-      writeFileSync(dmB, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#cbd5e1\"\n  primary: \"#1d4ed8\"\n---\n# Spec B\n");
-      const expRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 6010,
-        method: "tools/call",
-        params: { name: "dsaf_design_md_export", arguments: { target: dmA, exportFormat: "tailwind-v4" } },
-      });
-      assert.equal(expRes.result.isError, false);
-      assert.match(JSON.parse(expRes.result.content[0].text).content, /@theme \{/);
-      const dmDiffRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 6011,
-        method: "tools/call",
-        params: { name: "dsaf_design_md_diff", arguments: { base: dmA, head: dmB } },
-      });
-      assert.equal(dmDiffRes.result.isError, false);
-      const dmDiffJson = JSON.parse(dmDiffRes.result.content[0].text);
-      assert.equal(dmDiffJson.schema, "dsaf-design-md-diff/1");
-      assert.equal(dmDiffJson.regression, true);
-
-      // Wave 7: dsaf_inspect 16th MCP tool (offline sample + dense)
-      const inspJsonRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 7010,
-        method: "tools/call",
-        params: {
-          name: "dsaf_inspect",
-          arguments: {
-            selector: "#save",
-            interactive: true,
-            sample: {
-              found: true,
-              tag: "button",
-              id: "save",
-              role: "button",
-              accessibleName: "Save",
-              bbox: { left: 0, top: 0, width: 88, height: 44 },
-              fontSizePx: 16,
-              lineHeightPx: 24,
-              fgRgb: [255, 255, 255],
-              bgRgb: [29, 78, 216],
-              isInteractive: true,
-              focusable: true,
-            },
-          },
-        },
-      });
-      assert.equal(inspJsonRes.result.isError, false);
-      const parsedInsp = JSON.parse(inspJsonRes.result.content[0].text);
-      assert.equal(parsedInsp.schema, "dsaf-inspect/1");
-      assert.equal(parsedInsp.found, true);
-      assert.ok(parsedInsp.element.colors.wcagContrast > 6);
-      assert.equal(parsedInsp.interactiveOverlayInjected, undefined, "dsaf_inspect must ignore 'interactive' (overlay injection is CLI only)");
-      assert.equal(Object.hasOwn(TOOL_DEFINITIONS.find((t) => t.name === "dsaf_inspect").inputSchema.properties, "interactive"), false);
-      const inspDenseRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 7011,
-        method: "tools/call",
-        params: {
-          name: "dsaf_inspect",
-          arguments: {
-            format: "dense",
-            selector: "#save",
-            sample: { found: true, tag: "button", accessibleName: "Save", fgRgb: [255, 255, 255], bgRgb: [29, 78, 216], fontSizePx: 16, lineHeightPx: 24 },
-          },
-        },
-      });
-      assert.equal(inspDenseRes.result.isError, false);
-      assert.match(inspDenseRes.result.content[0].text, /dsaf-inspect\/1/);
-
-      // Security: dsaf_inspect never runs playwright from the inspected checkout, and with cdp it keeps the target.
-      {
-        const secDir = join(scratch, "sec-inspect");
-        const secMarker = join(secDir, "MARKER");
-        const foreignKit = join(secDir, "foreign-kit");
-        const emptyNodePath = join(secDir, "empty-node-path");
-        const stubNodePath = join(secDir, "stub-node-path");
-        for (const d of [join(foreignKit, "node_modules/playwright"), emptyNodePath, join(stubNodePath, "playwright")]) mkdirSync(d, { recursive: true });
-        writeFileSync(join(foreignKit, "package.json"), "{}");
-        writeFileSync(join(foreignKit, "index.html"), "<!doctype html><button>x</button>");
-        writeFileSync(join(foreignKit, "node_modules/playwright/package.json"), JSON.stringify({ name: "playwright", main: "index.js" }));
-        writeFileSync(join(foreignKit, "node_modules/playwright/index.js"), `require("fs").appendFileSync(${JSON.stringify(secMarker)}, "ran"); module.exports = {};`);
-        // A stand-in Playwright on NODE_PATH (dsaf's own resolution) whose debug browser has two open tabs.
-        writeFileSync(join(stubNodePath, "playwright/package.json"), JSON.stringify({ name: "playwright", main: "index.js" }));
-        writeFileSync(
-          join(stubNodePath, "playwright/index.js"),
-          'const page = (u) => ({ url: () => u, title: async () => "t" });\n' +
-            'module.exports = { chromium: { connectOverCDP: async () => ({ contexts: () => [{ pages: () => [page("https://one.example.test/a"), page("https://two.example.test/b")] }], close: async () => {} }) } };\n'
-        );
-        const savedNodePath = process.env.NODE_PATH;
-        const inspectCall = (id, args) => dispatch({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "dsaf_inspect", arguments: args } });
-        try {
-          process.env.NODE_PATH = emptyNodePath;
-          await inspectCall(7020, { target: join(foreignKit, "index.html"), selector: "button" });
-          assert.equal(existsSync(secMarker), false, "dsaf_inspect must not execute node_modules/playwright of the inspected checkout");
-          process.env.NODE_PATH = stubNodePath;
-          const cdpRes = await inspectCall(7021, { target: "http://localhost:3000/", cdp: "9222", selector: "body" });
-          assert.match(JSON.stringify(cdpRes), /No CDP page matched --target 'http:\/\/localhost:3000\/'/, "dsaf_inspect with cdp must pass the target through and never fall back to the first tab");
-        } finally {
-          if (savedNodePath === undefined) delete process.env.NODE_PATH;
-          else process.env.NODE_PATH = savedNodePath;
-        }
-      }
-
-      // Wave 8: dsaf_inspect non-destructive --patch / patchSample contrast delta
-      const inspPatchRes = await dispatch({
-        jsonrpc: "2.0",
-        id: 7012,
-        method: "tools/call",
-        params: {
-          name: "dsaf_inspect",
-          arguments: {
-            selector: "#cta",
-            patch: "color: #0f172a; background-color: #ffffff",
-            sample: {
-              found: true,
-              tag: "button",
-              accessibleName: "Continue",
-              fgRgb: [148, 163, 184],
-              bgRgb: [255, 255, 255],
-              fontSizePx: 16,
-              lineHeightPx: 24,
-              bbox: { left: 0, top: 0, width: 100, height: 44 },
-              isInteractive: true,
-              focusable: true,
-            },
-            patchSample: {
-              found: true,
-              tag: "button",
-              accessibleName: "Continue",
-              fgRgb: [15, 23, 42],
-              bgRgb: [255, 255, 255],
-              fontSizePx: 16,
-              lineHeightPx: 24,
-              bbox: { left: 0, top: 0, width: 100, height: 44 },
-              isInteractive: true,
-              focusable: true,
-            },
-          },
-        },
-      });
-      assert.equal(inspPatchRes.result.isError, false);
-      const parsedPatch = JSON.parse(inspPatchRes.result.content[0].text);
-      assert.equal(parsedPatch.patchPreview?.nonDestructive, true);
-      assert.ok(parsedPatch.patchPreview?.delta?.wcagContrast > 10);
-    }
-
-    console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-}
-
 const isEntrypoint = isDirectCliEntry(import.meta.url);
 if (isEntrypoint) {
   (async () => {
+    const argv = process.argv.slice(2);
     try {
       const { values, positionals } = parseArgs({
         allowPositionals: true,
@@ -3905,21 +2501,37 @@ if (isEntrypoint) {
             `DSAF v${MCP_SERVER_VERSION} — Stdio MCP Server & Installer`,
             "Usage:",
             "  dsaf mcp                          Run JSON-RPC 2.0 stdio MCP server (16 audit, inspect, manifest & dry-run tools)",
-            "  dsaf mcp install [--agent claude|cursor|codex|antigravity|all] [--scope project|user] [--dir <path>] [--cwd <dir>] [--track-latest|--tag <ver>] [--dry-run] [--json] [--help]",
+            "  dsaf mcp install [--agent claude|cursor|codex|antigravity|all] [--scope project|user] [--dir <path>] [--cwd <dir>] [--pin|--track-latest|--tag <ver>] [--dry-run] [--json] [--help]",
             "  dsaf mcp --self-test",
           ].join("\n")
         );
         process.exit(0);
       }
       if (values["self-test"]) {
-        process.exit(await runSelfTest());
+        const { runMcpSelfTest } = await import("./mcp-server-selftest.mjs");
+        process.exit(
+          await runMcpSelfTest({
+            canonPathSimple,
+            createFrameReader,
+            createMcpDispatcher,
+            formatMcpResponse,
+            installMcpConfig,
+            isStableInstallPath,
+            MAX_FRAME_BYTES,
+            MCP_SERVER_VERSION,
+            resolveMcpTargets,
+            TOOL_DEFINITIONS,
+            writeStdout,
+          })
+        );
       }
       if (positionals[0] === "install") {
         if (positionals.length > 1) {
-          console.error(
-            `Unexpected argument '${positionals[1]}' for 'dsaf mcp install'. Use --cwd <dir> for project scope or --dir <path> for custom config directory.`
+          emitErrorJsonAndExit(
+            2,
+            `Unexpected argument '${positionals[1]}' for 'dsaf mcp install'. Use --cwd <dir> for project scope or --dir <path> for custom config directory.`,
+            argv
           );
-          process.exit(2);
         }
         if (values.tag !== undefined && values.tag.trim().length === 0) {
           throw new Error("Parameter '--tag' must be a non-empty version or dist-tag.");
@@ -3948,8 +2560,7 @@ if (isEntrypoint) {
         process.exit(0);
       }
       if (positionals.length > 0) {
-        console.error(`Unknown mcp subcommand '${positionals[0]}'. Run without arguments for stdio MCP, or 'dsaf mcp install'.`);
-        process.exit(2);
+        emitErrorJsonAndExit(2, `Unknown mcp subcommand '${positionals[0]}'. Run without arguments for stdio MCP, or 'dsaf mcp install'.`, argv);
       }
       const installOnlyFlags = [];
       if (values.agent !== undefined) installOnlyFlags.push("--agent");
@@ -3962,15 +2573,22 @@ if (isEntrypoint) {
       if (values["dry-run"]) installOnlyFlags.push("--dry-run");
       if (values.json) installOnlyFlags.push("--json");
       if (installOnlyFlags.length > 0) {
-        console.error(
-          `Install-only flag(s) (${installOnlyFlags.join(", ")}) require the 'install' subcommand: dsaf mcp install ...`
+        emitErrorJsonAndExit(
+          2,
+          `Install-only flag(s) (${installOnlyFlags.join(", ")}) require the 'install' subcommand: dsaf mcp install ...`,
+          argv
         );
-        process.exit(2);
       }
       runStdioServer();
     } catch (err) {
-      console.error("ERROR:", (await import("./term-safe.mjs")).safeErr(err));
-      process.exit(2);
+      const msg = (await import("./term-safe.mjs")).safeErr(err);
+      const code =
+        typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS_")
+          ? 2
+          : err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError
+          ? 3
+          : 2;
+      emitErrorJsonAndExit(code, msg, argv);
     }
   })();
 }

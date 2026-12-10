@@ -1,37 +1,49 @@
 #!/usr/bin/env node
 /**
  * DSAF v2026.12.4 — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
- * Deterministically patches verified Floor defects (`dsaf/no-transition-all`,
- * `dsaf/no-100vw`, `dsaf/no-outline-none-naked`, `dsaf/no-autoplay-unmuted`)
- * while respecting `.dsaf/rules.json` protectedFiles and dry-run previews.
+ * Deterministically patches verified Floor/auto-remediable defects
+ * (`dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`,
+ * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
+ * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
+ * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang`)
+ * while respecting `.dsaf/rules.json` protectedFiles, config/profile locks, and dry-run previews.
  * Zero external dependencies.
  */
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
+import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
+  applyCentralWaivers,
+  applyGateProfile,
+  assertGateProfile,
   cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
+  DEFAULT_GATE_PROFILE,
+  errorExitCode,
   exitAfterStdoutFlush,
   extractRealStyleBlocks,
   findBalancedDelimEndSimple,
   findStyleJsxSingleLineStringSpans,
   isDirectCliEntry,
+  loadWaivers,
   maskCssUrlsPreservingLines,
   maskRangePreservingLines,
   normalizeJsCssQuoteEscapesPreservingOffsets,
   offsetToLine,
+  parseRuleSet,
   scanMarkupContexts,
   splitTopLevelCommas,
   stripCommentsPreservingLines,
   stripCssCommentsInTemplatePreservingLines,
+  writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
   DATA_FOCUS_ATTR_GLOBAL_RE,
@@ -99,19 +111,48 @@ const ALLOWED_FIXED_RULES = new Set([
   "dsaf/a11y-html-has-lang",
 ]);
 
-function findRulesContexts(startDir) {
+function findRulesContexts(startDir, boundaryDir = null) {
   const contexts = [];
   const seen = new Set();
   let cur = resolve(startDir || ".");
+  let insideGitRepo = false;
+  for (let probe = cur; ; probe = dirname(probe)) {
+    if (existsSync(join(probe, ".git"))) {
+      insideGitRepo = true;
+      break;
+    }
+    if (dirname(probe) === probe) break;
+  }
+  const boundaryReal = !insideGitRepo ? canonPathSimple(boundaryDir || cur) : null;
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const samePath = (a, b) => (ciFs ? a.toLowerCase() === b.toLowerCase() : a === b);
   while (true) {
-    const candidate = join(cur, ".dsaf", "rules.json");
+    const realCur = canonPathSimple(cur);
+    if (boundaryReal && !isWithinRootDir(boundaryReal, realCur)) break;
+    const dsafDir = join(cur, ".dsaf");
+    const candidate = join(dsafDir, "rules.json");
     if (existsSync(candidate) && !seen.has(cur)) {
+      let dsafSym = false;
+      try {
+        dsafSym = lstatSync(dsafDir).isSymbolicLink() || lstatSync(candidate).isSymbolicLink();
+      } catch {
+        dsafSym = true;
+      }
+      if (dsafSym || !isWithinRootDir(cur, candidate)) {
+        throw new Error(`Refusing external or symlinked rules context: ${candidate}`);
+      }
       seen.add(cur);
       let parsed;
       try {
+        const candSt = statSync(candidate);
+        if (!candSt.isFile() || candSt.size > 2_000_000) {
+          throw new Error(`Refusing oversized or non-regular .dsaf/rules.json (> 2 MB): ${candidate}`);
+        }
         parsed = JSON.parse(readFileSync(candidate, "utf8"));
       } catch (err) {
-        throw new Error(`Invalid JSON in ${candidate}: ${err.message}`);
+        throw new Error(
+          err?.message?.includes("2 MB") ? err.message : `Invalid JSON in ${candidate}: ${escCtl(err?.message || err)}`
+        );
       }
       if (parsed && Object.prototype.hasOwnProperty.call(parsed, "protectedFiles")) {
         if (!Array.isArray(parsed.protectedFiles) || parsed.protectedFiles.some((x) => typeof x !== "string")) {
@@ -121,6 +162,7 @@ function findRulesContexts(startDir) {
       contexts.push({ rootDir: cur, rules: parsed });
     }
     if (existsSync(join(cur, ".git"))) break;
+    if (boundaryReal && samePath(realCur, boundaryReal)) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -128,18 +170,9 @@ function findRulesContexts(startDir) {
   return contexts;
 }
 
-function globToRegex(pattern) {
-  const norm = String(pattern || "").replace(/\\/g, "/").replace(/^\.\//, "");
-  const esc = norm
-    .replace(/\?/g, "__QMARK__")
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*\//g, "__DBLSTARSLASH__")
-    .replace(/\*\*/g, "__DBLSTAR__")
-    .replace(/\*/g, "[^/]*")
-    .replace(/__DBLSTARSLASH__/g, "(?:.*/)?")
-    .replace(/__DBLSTAR__/g, ".*")
-    .replace(/__QMARK__/g, "[^/]");
-  return new RegExp(`^${esc}$`, "i");
+function globToMatcher(pattern) {
+  const norm = String(pattern || "").replace(/\\/g, "/");
+  return compileLinearGlob(norm, { exact: true, caseInsensitive: true });
 }
 
 function canonPathSimple(p) {
@@ -175,8 +208,8 @@ function isProtectedPath(absFile, rulesCtx) {
       const relCmp = isCiFs ? relFromRoot.toLowerCase() : relFromRoot;
       const patCmp = isCiFs ? cleanPat.toLowerCase() : cleanPat;
       if (relCmp === patCmp || relCmp.startsWith(`${patCmp.replace(/\/+$/, "")}/`)) return true;
-      if (globToRegex(cleanPat).test(relFromRoot)) return true;
-      if (!cleanPat.includes("/") && (base.toLowerCase() === cleanPat.toLowerCase() || globToRegex(cleanPat).test(base))) return true;
+      if (globToMatcher(cleanPat)(relFromRoot)) return true;
+      if (!cleanPat.includes("/") && (base.toLowerCase() === cleanPat.toLowerCase() || globToMatcher(cleanPat)(base))) return true;
     }
   }
   return false;
@@ -1803,7 +1836,10 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
   return [attrStart, wsRightEnd];
 }
 
-function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = []) {
+function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000) {
+  const fileCap = typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
+  const fileSt = statSync(absFile);
+  if (!fileSt.isFile() || fileSt.size > fileCap) return null;
   const raw = readFileSync(absFile, "utf8");
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss";
@@ -3369,11 +3405,11 @@ function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
 export function planFloorFixes(target = ".", options = {}) {
   const absTarget = resolve(target);
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
-  const rootContexts = options.ignoreProtected ? [] : findRulesContexts(startDir);
+  const rootContexts = options.ignoreProtected ? [] : findRulesContexts(startDir, startDir);
   const dirRulesCache = new Map();
   const getRulesContextsForDir = (dir) => {
     if (dirRulesCache.has(dir)) return dirRulesCache.get(dir);
-    const ctxs = findRulesContexts(dir);
+    const ctxs = findRulesContexts(dir, startDir);
     dirRulesCache.set(dir, ctxs);
     return ctxs;
   };
@@ -3400,17 +3436,36 @@ export function planFloorFixes(target = ".", options = {}) {
     maxFiles = options.maxFiles;
   }
 
+  const rawEnvMax = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
+  const envMax = rawEnvMax !== "" && Number.isFinite(Number(rawEnvMax)) && Number(rawEnvMax) >= 0 ? Number(rawEnvMax) : undefined;
+  const reqMaxFileBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null ? options.maxFileBytes : options.config?.maxFileSize ?? envMax;
   const externalCssBlocks = options.dsCss === false ? [] : discoverExternalDsCss(startDir, options.dsCss ?? []);
-  const baseline = checkTarget(target, { tier: "all", dsCss: options.dsCss });
+  const baseline = checkTarget(target, {
+    tier: "all",
+    dsCss: options.dsCss,
+    config: options.config,
+    waivers: options.waivers,
+    profile: options.profile,
+    defaultProfile: options.defaultProfile,
+    ruleSet: options.ruleSet,
+    ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
+  });
   const uiFiles = collectUiFiles(target);
   const absByRel = new Map(uiFiles.map((f) => [f.rel, f.full]));
 
   const floorFiles = new Set();
   const findingsByFile = new Map();
+  const isCentralWaiverFile = (p) => {
+    const n = String(p || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
   for (const f of baseline.active) {
+    if (isCentralWaiverFile(f.file)) continue;
     if (f.tier === "floor") floorFiles.add(f.file);
+    const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
     const keepForFix =
-      f.tier === "floor" || (ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
+      f.tier === "floor" ||
+      (!f.demotedBy && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
     if (!keepForFix) continue;
     if (!findingsByFile.has(f.file)) findingsByFile.set(f.file, []);
     findingsByFile.get(f.file).push(f);
@@ -3452,7 +3507,7 @@ export function planFloorFixes(target = ".", options = {}) {
       protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
       continue;
     }
-    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks);
+    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes);
     if (!plan) continue;
     if (plan.skipped.length > 0) {
       const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
@@ -3479,14 +3534,26 @@ export function planFloorFixes(target = ".", options = {}) {
   }
 
   // Optional DESIGN.md section-order deterministic auto-fix
-  if (!ruleFilter || ruleFilter.has("dsaf/design-md-section-order")) {
+  const dmRuleOff = options.config?.rules?.["dsaf/design-md-section-order"] === "off";
+  const dmIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
+  const dmCfgDir = options.config?.path ? dirname(options.config.path) : startDir;
+  if (!dmRuleOff && (!ruleFilter || ruleFilter.has("dsaf/design-md-section-order"))) {
     const dmCandidates = targetIsDir
       ? [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")]
-      : /(?:^|\/)design\.md$/i.test(absTarget)
+      : /(?:^|[\\/])design\.md$/i.test(absTarget)
       ? [absTarget]
       : [];
+    const seenDmCanon = new Set();
+    const dmCi = process.platform === "darwin" || process.platform === "win32";
     for (const dmAbs of dmCandidates) {
       if (!existsSync(dmAbs) || !statSync(dmAbs).isFile()) continue;
+      const dmKey = dmCi ? canonPathSimple(dmAbs).toLowerCase() : canonPathSimple(dmAbs);
+      if (seenDmCanon.has(dmKey)) continue;
+      seenDmCanon.add(dmKey);
+      if (dmIgnorePred) {
+        const relCfg = relative(dmCfgDir, dmAbs).replace(/\\/g, "/");
+        if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && dmIgnorePred(relCfg)) continue;
+      }
       const dmLst = lstatSync(dmAbs);
       const dmReal = canonPathSimple(dmAbs);
       const dmRel = targetIsDir ? relative(absTarget, dmAbs).replace(/\\/g, "/") : basename(dmAbs);
@@ -3499,12 +3566,48 @@ export function planFloorFixes(target = ".", options = {}) {
         protectedSkipped.push({ file: dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
         break;
       }
+      if (dmLst.size > (typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000)) {
+        manualSkipped.push({
+          file: dmRel,
+          ruleId: "size",
+          line: 0,
+          reason: `exceeded maxFileBytes=${typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000}`,
+        });
+        continue;
+      }
       const origDm = readFileSync(dmAbs, "utf8");
       let dmReport = null;
       try {
         dmReport = auditDesignMd(dmAbs, { ...(targetIsDir ? { rootDir: absTarget } : {}), skipExternalRefs: true });
       } catch {}
-      const orderFindings = (dmReport?.findings || []).filter((f) => f.ruleId === "dsaf/design-md-section-order");
+      let orderFindings = (dmReport?.findings || []).filter((f) => f.ruleId === "dsaf/design-md-section-order");
+      const dmProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
+      const dmRuleSet =
+        options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
+      if (dmProfile !== "strict" || dmRuleSet) {
+        orderFindings = applyGateProfile(orderFindings, dmProfile, { ruleSet: dmRuleSet });
+      }
+      if (options.config) {
+        orderFindings = applyConfigRules(orderFindings, options.config);
+      }
+      if (options.waivers) {
+        orderFindings = applyCentralWaivers(orderFindings, options.waivers, {
+          allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+          profile: dmProfile,
+          ruleSet: dmRuleSet,
+          config: options.config,
+          reportRoot: dmCfgDir,
+          absPath: () => dmAbs,
+        }).active;
+      }
+      orderFindings = orderFindings.filter((f) => {
+        if (f.ruleId !== "dsaf/design-md-section-order") return false;
+        const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+        return (
+          f.tier === "floor" ||
+          (!f.demotedBy && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)))
+        );
+      });
       if (orderFindings.length > 0) {
         const fixedDm = fixSectionOrder(origDm);
         if (fixedDm !== origDm) {
@@ -3563,7 +3666,7 @@ export function applyFloorFixes(target = ".", options = {}) {
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
   for (const fp of plan.files) {
-    if (lstatSync(fp.file).isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file))) {
+    if (lstatSync(fp.file).isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
       throw new Error(`Refusing to overwrite symlinked file: ${fp.file}`);
     }
     if (options.backup) {
@@ -3576,10 +3679,19 @@ export function applyFloorFixes(target = ".", options = {}) {
           n++;
         } while (pathExistsAnyType(bakPath));
       }
-      writeFileSync(bakPath, readFileSync(fp.file), { flag: "wx" });
+      let origBuf;
+      const bFd = openSync(fp.file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+      try {
+        const bSt = fstatSync(bFd);
+        if (!bSt.isFile()) throw new Error(`Refusing non-regular file for backup: ${fp.file}`);
+        origBuf = readFileSync(bFd);
+      } finally {
+        closeSync(bFd);
+      }
+      writeFileSync(bakPath, origBuf, { flag: "wx" });
       backups.push(bakPath);
     }
-    writeFileSync(fp.file, fp.newContent, "utf8");
+    writeValidatedOutputFile(fp.file, fp.newContent, { label: fp.rel, rootDir: rootCheckBase });
     modified.push({ file: fp.rel, patchesApplied: fp.patchCount, patches: fp.patches });
   }
 
@@ -3590,7 +3702,16 @@ export function applyFloorFixes(target = ".", options = {}) {
     line: modifiedSet.has(m.file) ? m[postLineSym] ?? m.line : m.line,
   }));
 
-  const post = checkTarget(target, { tier: "floor", dsCss: options.dsCss });
+  const post = checkTarget(target, {
+    tier: "floor",
+    dsCss: options.dsCss,
+    config: options.config,
+    waivers: options.waivers,
+    profile: options.profile,
+    defaultProfile: options.defaultProfile,
+    ruleSet: options.ruleSet,
+    ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+  });
   return {
     version: FIX_VERSION,
     target: plan.target,
@@ -3666,6 +3787,7 @@ function runSelfTest() {
     // transition: all !important valid, --rule bare prefix, TSX <video> playsInline, --max-files 0, deep protected path
     const regFix = join(scratch, "reg-fix");
     mkdirSync(join(regFix, "a/b/c/d/e/f/tokens"), { recursive: true });
+    mkdirSync(join(regFix, ".git"), { recursive: true });
     mkdirSync(join(regFix, ".dsaf"), { recursive: true });
     writeFileSync(
       join(regFix, ".dsaf/rules.json"),
@@ -6614,6 +6736,45 @@ function runSelfTest() {
       assert.equal(dmApply.filesModified, 1);
       const dmAfter = readFileSync(dmPath, "utf8");
       assert.ok(dmAfter.indexOf("## Colors") < dmAfter.indexOf("## Known Gaps"), "Colors must reorder ahead of Known Gaps");
+
+      // R9-ENG-M8 & R9-ENG-M7: DESIGN.md ordering respects central waivers, config warn/rules, and ..bad filename safety
+      const dmWaivedDir = join(scratch, "r9-dm-waived");
+      mkdirSync(join(dmWaivedDir, ".dsaf"), { recursive: true });
+      const dmWaivedPath = join(dmWaivedDir, "DESIGN.md");
+      const dmUnsorted = [
+        "# Spec",
+        "",
+        "## Known Gaps",
+        "Pending dark tokens.",
+        "",
+        "## Colors",
+        "- **Canvas**: #ffffff",
+        "- **Ink**: #111827",
+        "",
+      ].join("\n");
+      writeFileSync(dmWaivedPath, dmUnsorted, "utf8");
+      writeFileSync(
+        join(dmWaivedDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/design-md-section-order",
+              files: ["DESIGN.md"],
+              owner: "team-docs",
+              reason: "Intentional narrative ordering requested for this specification",
+            },
+          ],
+        })
+      );
+      const dmWaivedPlan = planFloorFixes(dmWaivedDir, { rules: ["design-md-section-order"], waivers: loadWaivers(dmWaivedDir) });
+      assert.equal(dmWaivedPlan.filesPlanned, 0, "R9-ENG-M8: centrally waived dsaf/design-md-section-order must not rewrite DESIGN.md");
+      const dmWarnPlan = planFloorFixes(dmWaivedDir, { config: { rules: { "dsaf/design-md-section-order": "warn" } }, waivers: null });
+      assert.equal(dmWarnPlan.filesPlanned, 0, "R9-ENG-M8: config warn downgrade on design-md-section-order skips implicit fix");
+      const dotBadDir = join(scratch, "r9-dotbad-fix");
+      mkdirSync(dotBadDir, { recursive: true });
+      writeFileSync(join(dotBadDir, "..bad.css"), ".a { transition: all 0.2s; }\n");
+      const dotBadPlan = planFloorFixes(dotBadDir, { config: { ignores: ["ignored/**"] } });
+      assert.equal(dotBadPlan.filesPlanned, 1, "R9-ENG-M7: ..bad.css inside target must not be skipped by ignore check");
     }
 
     // R4.4: Plain CSS no-hover-on-disabled + HTML/JSX a11y Floor auto-fixes (autofocus, positive-tabindex, html-has-lang)
@@ -6847,10 +7008,98 @@ function runSelfTest() {
       writeFileSync(join(ctlRules, "a.css"), "a { color: red; }\n", "utf8");
       writeFileSync(join(ctlRules, ".dsaf", "rules.json"), `\n::add-mask::X${String.fromCharCode(27)}`, "utf8");
       const ctlFatal = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ctlRules], { encoding: "utf8" });
-      assert.equal(ctlFatal.status, 1);
+      assert.equal(ctlFatal.status, 2);
+      const ctlFatalJson = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ctlRules, "--json"], { encoding: "utf8" });
+      assert.equal(ctlFatalJson.status, 2);
+      assert.equal(JSON.parse(ctlFatalJson.stdout).schema, "dsaf-error/1");
       assert.match(ctlFatal.stderr, /Invalid JSON in /);
       assert.doesNotMatch(ctlFatal.stderr.trimEnd(), ctlRe, "fatal printer must escape control characters");
       assert.equal(ctlFatal.stderr.trimEnd().split("\n").length, 1, "fatal error must stay on one line");
+    }
+
+    // R10-ENG-M4 & R10-SEC-M9: --max-file-size & --rule warn/demotion lock respect in fix-floor
+    {
+      const r10Fix = join(scratch, "r10-fix");
+      mkdirSync(r10Fix, { recursive: true });
+      writeFileSync(
+        join(r10Fix, "DESIGN.md"),
+        "# Spec\n\n## Known Gaps\nNone.\n\n## Colors\n- **Canvas**: #ffffff\n",
+        "utf8"
+      );
+      const sizeSkipPlan = planFloorFixes(r10Fix, { rules: ["design-md-section-order"], maxFileBytes: 5 });
+      assert.equal(sizeSkipPlan.filesPlanned, 0, "R10-SEC-M9: maxFileBytes=5 must skip larger DESIGN.md");
+      const warnDemotePlan = planFloorFixes(r10Fix, {
+        rules: ["design-md-section-order"],
+        config: { rules: { "dsaf/design-md-section-order": "warn" } },
+      });
+      assert.equal(warnDemotePlan.filesPlanned, 0, "R10-ENG-M4: --rule must not bypass config warn demotion");
+
+      const extParentRules = join(scratch, "r10-nogit-parent");
+      mkdirSync(join(extParentRules, ".dsaf"), { recursive: true });
+      mkdirSync(join(extParentRules, "child"), { recursive: true });
+      writeFileSync(join(extParentRules, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["app.css"] }));
+      writeFileSync(join(extParentRules, "child/app.css"), ".x { transition: all 200ms; }\n");
+      const noGitChildPlan = planFloorFixes(join(extParentRules, "child"));
+      assert.equal(noGitChildPlan.protectedSkipped.length, 0, "R10-SEC-M9: non-git target must not read .dsaf/rules.json from unenclosed parent");
+      assert.equal(noGitChildPlan.filesPlanned, 1);
+
+      // R11-ENG-H1 & R11-ENG-L8: explicit --config lock rejection & non-numeric --max-file-size error order
+      const r11Fix = join(scratch, "r11-fix");
+      mkdirSync(r11Fix, { recursive: true });
+      writeFileSync(join(r11Fix, "a.css"), ".a { width: 100vw; }\n");
+      writeFileSync(join(r11Fix, "dsaf.config.json"), JSON.stringify({ profile: "strict", maxFileSize: 50000, locked: ["profile", "maxFileSize"] }));
+      writeFileSync(join(r11Fix, "lax.json"), JSON.stringify({ profile: "wcag22-aa", maxFileSize: 50000 }));
+      const fixLockCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Fix, "--config", join(r11Fix, "lax.json"), "--json"], { encoding: "utf8" });
+      assert.equal(fixLockCli.status, 2, "R11-ENG-H1: dsaf fix --config must reject locked profile bypass");
+      const fixBadSizeCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Fix, "--max-file-size", "abc", "--json"], { encoding: "utf8" });
+      assert.equal(fixBadSizeCli.status, 2);
+      assert.match(fixBadSizeCli.stderr, /Invalid --max-file-size 'abc'/, "R11-ENG-L8: invalid --max-file-size must fail before lock check without NaN");
+
+      // R12-ENG-H3 & R12-ENG-L10: applyFloorFixes forwards maxFileBytes & DESIGN.md/design.md dedupes on case-insensitive FS
+      const r12FixDir = join(scratch, "r12-fix");
+      mkdirSync(r12FixDir, { recursive: true });
+      writeFileSync(join(r12FixDir, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n## 5. Layout\n\n## 1. Visual\n\n");
+      writeFileSync(join(r12FixDir, "a.css"), ".a { width: 100vw; }\n");
+      writeFileSync(join(r12FixDir, "huge.css"), `.b { outline: none; }\n${" ".repeat(2000)}`);
+      const dmPlan = planFloorFixes(r12FixDir, { maxFiles: 10, maxFileBytes: 50 });
+      assert.equal(dmPlan.manualSkipped.filter((m) => m.ruleId === "size").length, 1, "R12-ENG-L10: DESIGN.md > maxFileBytes must not be listed twice on case-insensitive FS");
+      const appliedWithLimit = applyFloorFixes(r12FixDir, { dryRun: false, maxFileBytes: 50, rules: ["dsaf/no-100vw"] });
+      assert.equal(appliedWithLimit.afterFloor, 0, "R12-ENG-H3: post-fix checkTarget must respect maxFileBytes");
+
+      // R15-ENG-L1: single-file DESIGN.md inline ignore & central floor waiver rejection isolation
+      const r15FixDir = join(scratch, "r15-fix");
+      mkdirSync(join(r15FixDir, ".git"), { recursive: true });
+      mkdirSync(join(r15FixDir, ".dsaf"), { recursive: true });
+      const r15Dm = join(r15FixDir, "DESIGN.md");
+      writeFileSync(r15Dm, "# Spec\n\n## Known Gaps\nNone.\n\n## Colors\n- **Canvas**: #ffffff\n", "utf8");
+      writeFileSync(join(r15FixDir, "a.css"), ".a { width: 100vw; }\n");
+      const r15IgnPlan = planFloorFixes(r15Dm, { rules: ["design-md-section-order"], config: { ignores: ["DESIGN.md"] } });
+      assert.equal(r15IgnPlan.filesPlanned, 0, "R15-ENG-L1: single-file DESIGN.md with inline config.ignores must be skipped");
+      writeFileSync(
+        join(r15FixDir, ".dsaf", "waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/design-md-section-order", files: ["DESIGN.md"], owner: "design", reason: "Attempt central floor waiver on DESIGN.md" },
+            { rule: "dsaf/no-100vw", files: ["a.css"], owner: "design", reason: "Attempt central floor waiver on CSS" },
+          ],
+        })
+      );
+      const r15LoadedWaivers = loadWaivers(r15FixDir);
+      const r15WaiverPlan = planFloorFixes(r15FixDir, {
+        config: { rules: { "dsaf/design-md-section-order": "error" } },
+        waivers: r15LoadedWaivers,
+      });
+      const r15DmEntry = r15WaiverPlan.files.find((f) => f.rel === "DESIGN.md");
+      assert.ok(r15DmEntry, "R15-ENG-L1: DESIGN.md must still be planned when central floor waiver is rejected");
+      assert.equal(r15DmEntry.patchCount, 1, "R15-ENG-L1: rejected central floor waiver must not inflate DESIGN.md patchCount");
+      assert.equal(r15WaiverPlan.protectedSkipped.some((s) => String(s.file).includes("waivers.json")), false, "R15-ENG-L1: central waiver file must not appear in protectedSkipped");
+
+      // R21-SEC-L1: >2 MB .dsaf/rules.json throws cleanly without unbounded read
+      const r21RulesDir = join(scratch, "r21-huge-rules");
+      mkdirSync(join(r21RulesDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21RulesDir, "a.css"), ".a { width: 100vw; }\n");
+      writeFileSync(join(r21RulesDir, ".dsaf/rules.json"), `{"protectedFiles":[${'"x",'.repeat(600_000)}"z"]}`);
+      assert.throws(() => planFloorFixes(r21RulesDir), /2 MB/i, "R21-SEC-L1: >2 MB .dsaf/rules.json must throw 2 MB limit error");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
@@ -6874,6 +7123,10 @@ if (isDirectCliEntry(import.meta.url)) {
         "max-files": { type: "string" },
         "ignore-protected": { type: "boolean", default: false },
         "ds-css": { type: "string", multiple: true, default: [] },
+        profile: { type: "string" },
+        "rule-set": { type: "string" },
+        "max-file-size": { type: "string" },
+        config: { type: "string" },
         json: { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -6889,7 +7142,7 @@ if (isDirectCliEntry(import.meta.url)) {
       [
         `DSAF v${FIX_VERSION} — Safe Floor Auto-Remediator`,
         "Usage:",
-        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--max-files <n>] [--ignore-protected] [--ds-css <path>] [--json] [--help]",
+        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
         "  dsaf fix --self-test",
       ].join("\n")
     );
@@ -6925,7 +7178,7 @@ if (isDirectCliEntry(import.meta.url)) {
       const dsBase = statSync(absCliTarget).isDirectory() ? absCliTarget : dirname(absCliTarget);
       discoverExternalDsCss(dsBase, values["ds-css"]);
     } catch (err) {
-      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`ERROR: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -6947,6 +7200,37 @@ if (isDirectCliEntry(import.meta.url)) {
   }
 
   try {
+    if (values.profile !== undefined) assertGateProfile(values.profile);
+    if (values["rule-set"] !== undefined) {
+      if (!values["rule-set"].trim()) throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+      parseRuleSet(values["rule-set"]);
+    }
+    if (values.config !== undefined && (!values.config.trim() || values.config.trim().startsWith("--") || values.config.trim() === "-h")) {
+      throw new Error(`Invalid --config value '${values.config}'.`);
+    }
+    const cfg = loadEffectiveConfig(absCliTarget, values.config !== undefined ? { configPath: resolve(values.config) } : undefined);
+    if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
+      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path}`);
+    }
+    if (cfg?.locked?.includes("ruleSet") && values["rule-set"] !== undefined) {
+      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs && reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+      }
+    }
+    let reqMaxFileBytes;
+    if (values["max-file-size"] !== undefined) {
+      if (!/^\d+$/.test(values["max-file-size"].trim())) {
+        throw new Error(`Invalid --max-file-size '${values["max-file-size"]}'. Expected a non-negative integer.`);
+      }
+      reqMaxFileBytes = Number.parseInt(values["max-file-size"].trim(), 10);
+      if (cfg?.locked?.includes("maxFileSize") && reqMaxFileBytes !== cfg.maxFileSize) {
+        throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+      }
+    }
+    const waivers = loadWaivers(absCliTarget);
+    const cliRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     const doApply = Boolean(values.apply) && !values["dry-run"];
 
     const out = doApply
@@ -6955,14 +7239,26 @@ if (isDirectCliEntry(import.meta.url)) {
           backup: values.backup,
           rules: values.rule,
           maxFiles,
+          ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],
           dsCss: values["ds-css"],
+          config: cfg,
+          waivers,
+          profile: values.profile,
+          defaultProfile: DEFAULT_GATE_PROFILE,
+          ruleSet: cliRuleSet,
         })
       : planFloorFixes(target, {
           rules: values.rule,
           maxFiles,
+          ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],
           dsCss: values["ds-css"],
+          config: cfg,
+          waivers,
+          profile: values.profile,
+          defaultProfile: DEFAULT_GATE_PROFILE,
+          ruleSet: cliRuleSet,
         });
 
     if (values.json) {
@@ -6979,6 +7275,6 @@ if (isDirectCliEntry(import.meta.url)) {
     exitAfterStdoutFlush(out.dryRun || out.afterFloor === 0 ? 0 : 1);
   } catch (err) {
     console.error(`ERROR: ${safeErr(err)}`);
-    process.exit(1);
+    process.exit(errorExitCode(err));
   }
 }

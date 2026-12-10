@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, escMdCell, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
@@ -402,6 +402,11 @@ function loadCustomPersonas(absTarget, customPath) {
   const customList = [];
   for (const file of candidates) {
     if (!existsSync(file)) throw new Error(`Custom personas file not found: ${file}`);
+    const customSt = statSync(file);
+    if (!customSt.isFile()) throw new Error(`Custom personas path is not a regular file: ${file}`);
+    if (customSt.size > 2_000_000) {
+      throw new Error(`Custom personas file exceeds 2 MB safety limit (${customSt.size} bytes): ${file}`);
+    }
     let parsed;
     try {
       parsed = JSON.parse(readFileSync(file, "utf8"));
@@ -534,7 +539,7 @@ export function generatePersonas(targetDir = ".", options = {}) {
 
 export function formatPersonasMarkdown(report) {
   const lines = [
-    `# DSAF Multi-Axis Persona Matrix — ${report.repository}`,
+    `# DSAF Multi-Axis Persona Matrix — ${escMdProseInline(report.repository)}`,
     "",
     `- **Engine:** v${report.version} | **Depth:** ${report.depth} (${report.personaCount} personas, ${report.uncapped ? "uncapped signal-driven" : `capped at ${report.maxCap}`})`,
     `- **Detected Mode / Surface:** \`Mode ${report.recommendedMode}\` / \`${report.surfaceMode}\` | **T2-Mock:** ${report.t2MockRequired} | **Custom Personas Merged:** ${report.customPersonaCount || 0}`,
@@ -546,11 +551,11 @@ export function formatPersonasMarkdown(report) {
   ];
   for (const p of report.personas) {
     lines.push(
-      `| ${formatMdCodeSpan(p.id, true)} | **${escMdCell(p.name)}** | ${escMdCell(p.axis)} | ${formatMdCodeSpan(p.source || "signal", true)} | ${escMdCell(p.viewport)} (${escMdCell(p.network)}) | ${escMdCell(p.goal)} |`
+      `| ${formatMdCodeSpan(p.id, true)} | **${escMdProseCell(p.name)}** | ${escMdProseCell(p.axis)} | ${formatMdCodeSpan(p.source || "signal", true)} | ${escMdProseCell(p.viewport)} (${escMdProseCell(p.network)}) | ${escMdProseCell(p.goal)} |`
     );
   }
   lines.push("", "## Seeded Evaluation Journeys", "");
-  for (const j of report.seededJourneys) lines.push(`- ${j}`);
+  for (const j of report.seededJourneys) lines.push(`- ${escMdProseInline(j)}`);
   lines.push("", "## 5 Cognitive Walkthrough Questions", "");
   report.cognitiveWalkthroughQuestions.forEach((q, idx) => lines.push(`${idx + 1}. ${q}`));
   lines.push("", "## Custom Personas Override", "");
@@ -805,6 +810,23 @@ function runSelfTest() {
       assert.equal(ctlRunB.status, 2);
       assert.match(ctlRunB.stderr, /Invalid JSON in custom personas file/);
       assert.doesNotMatch(ctlRunB.stderr.trimEnd(), ctlRe, "personas fatal printer must escape control characters");
+
+      const mdEscaped = formatPersonasMarkdown({
+        repository: `repo\n## Bad Heading ${String.fromCharCode(27)}[31m`,
+        version: PERSONAS_VERSION,
+        depth: "auto",
+        personaCount: 0,
+        uncapped: true,
+        recommendedMode: "P",
+        surfaceMode: "operate",
+        t2MockRequired: false,
+        customPersonaCount: 0,
+        personas: [],
+        seededJourneys: [`Route inspection: app/evil\n[phish](https://evil.example)${String.fromCharCode(27)}[2J/page.tsx`],
+        cognitiveWalkthroughQuestions: [],
+      });
+      assert.equal(mdEscaped.includes(String.fromCharCode(27)), false);
+      assert.equal(/^## Bad Heading|^- Route inspection:.*\n\[phish\]/m.test(mdEscaped), false);
     }
 
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
@@ -900,12 +922,10 @@ if (isDirectCliEntry(import.meta.url)) {
     const jsonStr = JSON.stringify(report, null, 2) + "\n";
 
     if (outPath) {
-      mkdirSync(dirname(outPath), { recursive: true });
-      writeFileSync(outPath, jsonStr, "utf8");
+      writeValidatedOutputFile(outPath, jsonStr, { label: "--out", rootDir: absTargetRoot });
     }
     if (mdPath) {
-      mkdirSync(dirname(mdPath), { recursive: true });
-      writeFileSync(mdPath, formatPersonasMarkdown(report), "utf8");
+      writeValidatedOutputFile(mdPath, formatPersonasMarkdown(report), { label: "--markdown", rootDir: absTargetRoot });
     }
 
     if (values.json) {

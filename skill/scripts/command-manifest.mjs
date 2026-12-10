@@ -125,7 +125,7 @@ export const CLI_COMMANDS = {
   },
   diff: {
     script: "skill/scripts/audit-diff.mjs",
-    desc: "Compare two audit scorecards and fail on regressions; overrides are logged",
+    desc: "Compare two scorecards (dsaf-scores/2) or diff findings against a finding baseline and fail on regressions; overrides are logged",
   },
   guardrails: {
     script: "skill/scripts/generate-guardrails.mjs",
@@ -200,7 +200,38 @@ export const CHECK_VALUE_FLAGS = new Set([
   "--finding-baseline",
   "--ratchet-tolerance",
   "--changed",
+  "--profile",
+  "--rule-set",
+  "--max-file-size",
+  "--config",
 ]);
+
+export function wantsJsonError(argv = []) {
+  const args = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < args.length; i++) {
+    const low = String(args[i] ?? "").toLowerCase();
+    if (low === "--json" || low === "--format=json") return true;
+    if (low === "--format" && String(args[i + 1] ?? "").toLowerCase() === "json") return true;
+  }
+  return false;
+}
+
+export function emitErrorJsonAndExit(code, message, argv = []) {
+  const cleanMsg = String(message ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim() || "unknown error";
+  console.error(`ERROR: ${cleanMsg}`);
+  if (wantsJsonError(argv)) {
+    const payload = {
+      schema: "dsaf-error/1",
+      error: {
+        code: code === 3 ? "internal_error" : "usage_or_input_error",
+        message: cleanMsg.replace(/^error:\s*/i, "").trim() || "unknown error",
+        exitCode: code,
+      },
+    };
+    process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+  }
+  process.exit(code);
+}
 
 const FORMAT_SCHEMA_PROP = {
   type: "string",
@@ -231,6 +262,10 @@ export const MCP_TOOL_DEFINITIONS = [
         scope: { type: "string", description: "Optional scope subpath." },
         includeDemos: { type: "boolean", description: "Include demo files." },
         reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -246,6 +281,10 @@ export const MCP_TOOL_DEFINITIONS = [
         scope: { type: "string", description: "Optional subdirectory scope." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         offline: { type: "boolean", description: "Skip remote npm registry check (default: false)." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -260,7 +299,14 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Target directory or file path." },
         tier: { type: "string", enum: ["floor", "reflex", "all"], description: "Severity gate tier ('floor', 'reflex', or 'all')." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
+        failOn: { type: "string", enum: ["floor", "reflex", "finish", "none"], description: "Highest severity tier that fails the gate ('floor', 'reflex', 'finish', or 'none')." },
+        failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
+        failOnUnusedIgnores: { type: "boolean", description: "Fail when unused dsaf-ignore annotations are present (implies reportUnusedIgnores)." },
         reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -294,6 +340,11 @@ export const MCP_TOOL_DEFINITIONS = [
         figmaPath: { type: "string", description: "Optional Figma variables JSON path." },
         outDir: { type: "string", description: "Optional output directory." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -310,6 +361,10 @@ export const MCP_TOOL_DEFINITIONS = [
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -352,6 +407,10 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Target directory or file path." },
         scope: { type: "string", description: "Optional subdirectory scope." },
         mode: { type: "string", enum: ["S", "C", "P"], description: "Optional DSAF mode override ('S', 'C', or 'P')." },
+        profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
+        ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
+        configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
+        maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -435,9 +494,10 @@ export const MCP_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        target: { type: "string", description: "HTML file path or URL to inspect." },
+        target: { type: "string", description: "HTML file path, URL to inspect, or browser tab URL substring filter when 'cdp' is set." },
         selector: { type: "string", description: "CSS selector to inspect (pierces open Shadow DOM)." },
         cdp: { type: "string", description: "Optional Chrome DevTools Protocol port or WebSocket/HTTP endpoint." },
+        url: { type: "string", description: "Optional source URL metadata when inspecting an offline 'sample'." },
         patch: { type: "string", description: "Optional non-destructive CSS declarations preview (for example 'color: #0f172a; background-color: #ffffff')." },
         patchSample: { type: "object", description: "Optional post-patch element sample object for offline patch-delta inspection." },
         sample: { type: "object", description: "Optional pre-captured element sample object (pure offline inspection)." },
@@ -547,10 +607,12 @@ function runSelfTest() {
 
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(scriptDir, "../..");
-  const hasRepoScriptsDir = existsSync(join(repoRoot, "scripts"));
+  const hasRepoScriptsDir = existsSync(join(repoRoot, "bin/dsaf.mjs")) && existsSync(join(repoRoot, "scripts"));
   for (const [name, info] of Object.entries(CLI_COMMANDS)) {
     if (name === "verify" && !hasRepoScriptsDir) continue;
-    const absScript = join(repoRoot, info.script);
+    const absScript = info.script.startsWith("skill/scripts/")
+      ? join(scriptDir, info.script.slice("skill/scripts/".length))
+      : join(repoRoot, info.script);
     assert.equal(existsSync(absScript), true, `CLI command '${name}' target missing: ${info.script}`);
   }
 
@@ -563,6 +625,13 @@ function runSelfTest() {
   assert.ok(manifest.cli.checkValueFlags.includes("--ratchet-tolerance"));
   assert.ok(manifest.cli.checkValueFlags.includes("--max-accent-area"));
   assert.ok(manifest.cli.checkValueFlags.includes("--changed"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--profile"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--rule-set"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--config"));
+  assert.equal(wantsJsonError(["--json"]), true);
+  assert.equal(wantsJsonError(["--format", "json"]), true);
+  assert.equal(wantsJsonError(["--format=json"]), true);
+  assert.equal(wantsJsonError(["--format", "dense"]), false);
 
   const helpText = renderCliHelp(MANIFEST_VERSION);
   assert.match(helpText, new RegExp(`DSAF v${MANIFEST_VERSION.replace(/\./g, "\\.")}`));
@@ -600,8 +669,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, err instanceof Error ? err.message : String(err), process.argv.slice(2));
   }
   if (values.help) {
     console.log(
@@ -617,8 +685,7 @@ function main() {
     process.exit(runSelfTest());
   }
   if (positionals.length > 0) {
-    console.error(`Error: unexpected argument '${positionals[0]}'.`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, `unexpected argument '${positionals[0]}'.`, process.argv.slice(2));
   }
   const manifest = getManifest(MANIFEST_VERSION);
   if (values.json) {

@@ -31,7 +31,11 @@ export function resolveJobs(value) {
  * A task that throws makes `collect()` throw the same message; so does a thread that ends without answering.
  */
 export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
+  if (!Number.isInteger(jobs) || jobs < 1) {
+    throw new Error(`Invalid worker pool jobs count '${jobs}'. Expected integer >= 1.`);
+  }
   const signal = new Int32Array(new SharedArrayBuffer(4));
+  activeSignals.add(signal);
   const ports = [];
   // C3: batches that overlap in time (the hook phase and the token scan of one `check`) share the same threads, one
   // task after the other per thread, instead of doubling the thread count and the loaded script copies.
@@ -39,6 +43,13 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
     if (!supervisor) {
       const { port1, port2 } = new MessageChannel();
       const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false });
+      worker.on("exit", () => {
+        for (const w of liveWorkers) Atomics.store(w.gone, 0, 1);
+        for (const sig of activeSignals) {
+          Atomics.add(sig, 0, 1);
+          Atomics.notify(sig, 0);
+        }
+      });
       worker.unref();
       supervisor = { worker, control: port1 };
     }
@@ -56,44 +67,49 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
   }
   return {
     collect() {
-      const out = new Array(jobs);
-      let got = 0;
-      while (got < jobs) {
-        const seen = Atomics.load(signal, 0);
-        for (let i = 0; i < jobs; i++) {
-          if (out[i]) continue;
-          let msg = receiveMessageOnPort(ports[i]);
-          // A thread that ended (heap limit, process.exit in a task) is seen here within the 1 s wait below. The port
-          // is read once more first: an answer posted just before the thread ended still counts.
-          if (!msg && Atomics.load(mine[i].gone, 0)) {
-            msg = receiveMessageOnPort(ports[i]) || {
-              message: { ok: false, ended: true, error: `thread ended without an answer (each worker heap is limited to ${WORKER_HEAP_MB} MB; --jobs 1 runs without that limit)` },
-            };
+      try {
+        const out = new Array(jobs);
+        let got = 0;
+        while (got < jobs) {
+          const seen = Atomics.load(signal, 0);
+          for (let i = 0; i < jobs; i++) {
+            if (out[i]) continue;
+            let msg = receiveMessageOnPort(ports[i]);
+            // A thread that ended (heap limit, process.exit in a task) is seen here within the 1 s wait below. The port
+            // is read once more first: an answer posted just before the thread ended still counts.
+            if (!msg && Atomics.load(mine[i].gone, 0)) {
+              msg = receiveMessageOnPort(ports[i]) || {
+                message: { ok: false, ended: true, error: `thread ended without an answer (each worker heap is limited to ${WORKER_HEAP_MB} MB; --jobs 1 runs without that limit)` },
+              };
+            }
+            if (msg) {
+              out[i] = msg.message;
+              got++;
+            }
           }
-          if (msg) {
-            out[i] = msg.message;
-            got++;
-          }
+          if (got < jobs) Atomics.wait(signal, 0, seen, 1000);
         }
-        if (got < jobs) Atomics.wait(signal, 0, seen, 1000);
+        for (const p of ports) p.close();
+        // ponytail: a batch that is started and never collected keeps the threads until the process exits; a thread
+        // that ended stays in the pool (and fails its tasks) until the last open batch is collected.
+        if (--openBatches === 0) {
+          liveWorkers.length = 0;
+          supervisor?.worker.terminate(); // ends the task threads with it
+          supervisor = null;
+        }
+        const bad = out.find((m) => !m.ok);
+        // The code lets a CLI report a lost thread as "tool could not finish" (exit 3) instead of bad input.
+        if (bad) throw Object.assign(new Error(`worker failed: ${bad.error}`), bad.ended ? { code: "DSAF_WORKER_LOST" } : {});
+        return out.map((m) => m.result);
+      } finally {
+        activeSignals.delete(signal);
       }
-      for (const p of ports) p.close();
-      // ponytail: a batch that is started and never collected keeps the threads until the process exits; a thread
-      // that ended stays in the pool (and fails its tasks) until the last open batch is collected.
-      if (--openBatches === 0) {
-        liveWorkers.length = 0;
-        supervisor?.worker.terminate(); // ends the task threads with it
-        supervisor = null;
-      }
-      const bad = out.find((m) => !m.ok);
-      // The code lets a CLI report a lost thread as "tool could not finish" (exit 3) instead of bad input.
-      if (bad) throw Object.assign(new Error(`worker failed: ${bad.error}`), bad.ended ? { code: "DSAF_WORKER_LOST" } : {});
-      return out.map((m) => m.result);
     },
   };
 }
 
 const liveWorkers = [];
+const activeSignals = new Set();
 let openBatches = 0;
 // C3: V8 lets a thread's heap float to several hundred MB of garbage when its ceiling is the 4 GB default; with this
 // ceiling a thread stays at 200-300 MB on a 20k-file scan (65 MB live). A thread that hits it ends alone, and the
@@ -141,6 +157,10 @@ function runSelfTest() {
   assert.equal(resolveJobs("4"), 4);
   assert.ok(resolveJobs("auto") >= 1);
   for (const bad of ["0", "-1", "1.5", "many", ""]) assert.throws(() => resolveJobs(bad), /Invalid --jobs/);
+  for (const badPool of [0, -1, 1.5, "2", NaN]) {
+    assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: badPool, payload: {} }), /Invalid worker pool jobs count/);
+  }
+  assert.equal(openBatches, 0, "Invalid jobs must not leak openBatches");
 
   const run = (failAt) =>
     startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: 3, payload: { next: new SharedArrayBuffer(4), count: 500, failAt } }).collect();

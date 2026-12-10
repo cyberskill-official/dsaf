@@ -17,20 +17,31 @@ import { parseArgs } from "node:util";
 import { safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
 import {
+  applyCentralWaivers,
+  applyGateProfile,
   applyIgnores,
+  assertGateProfile,
   assertWritableOutputFile,
-  escMdCell,
-  escMdInline,
+  DEFAULT_GATE_PROFILE,
+  errorExitCode,
+  escMdProseCell,
+  escMdProseInline,
   exitAfterStdoutFlush,
   findBalancedDelimEndSimple,
   findScriptCloseRaw,
   formatMdCodeSpan,
   isDirectCliEntry,
+  loadWaivers,
+  matchStarWildcard,
   offsetToLine,
+  parseRuleSet,
   quotedEscLen,
   scanMarkupContexts,
+  scanStaticImportsLinear,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
+  waiverSnippetHash,
+  writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
   maskTailwindQuotedContentPreservingLines,
@@ -38,6 +49,7 @@ import {
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, isDesignSystemLibraryName } from "./recon.mjs";
+import { applyConfigRules, compileLinearGlob, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 
 export const ADOPTION_VERSION = "2026.12.4";
 
@@ -142,7 +154,7 @@ function isPlainObject(v) {
 function safeReadText(absPath, maxBytes = 1_000_000) {
   try {
     const st = statSync(absPath);
-    if (!st.isFile() || st.size > maxBytes) return null;
+    if (!st.isFile() || (maxBytes > 0 && st.size > maxBytes)) return null;
     return readFileSync(absPath, "utf8");
   } catch {
     return null;
@@ -151,7 +163,7 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
 
 function readTextWithCache(absPath, readTextOpt, maxBytes = 1_000_000) {
   if (typeof readTextOpt === "function") {
-    const res = readTextOpt(absPath, maxBytes);
+    const res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
     if (res !== undefined) return res;
   }
   return safeReadText(absPath, maxBytes);
@@ -222,7 +234,7 @@ export function resolveScopedTarget(targetPath, scope) {
     throw new Error(`Audit --scope escapes target root: ${scope}`);
   }
   const canonicalRel = toPosix(relative(realRoot, realScoped));
-  const normScope = canonicalRel && canonicalRel !== "." && !canonicalRel.startsWith("..") ? canonicalRel : "";
+  const normScope = canonicalRel && canonicalRel !== "." && canonicalRel !== ".." && !canonicalRel.startsWith("../") ? canonicalRel : "";
   return {
     absRoot,
     scanRoot: normScope ? join(absRoot, normScope) : absRoot,
@@ -231,18 +243,16 @@ export function resolveScopedTarget(targetPath, scope) {
   };
 }
 
+const GLOB_MATCHER_CACHE = new Map();
 function globToRegex(pattern) {
   const norm = toPosix(pattern).replace(/^\.\//, "");
-  const esc = norm
-    .replace(/\?/g, "__QMARK__")
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*\//g, "__DBLSTARSLASH__")
-    .replace(/\*\*/g, "__DBLSTAR__")
-    .replace(/\*/g, "[^/]*")
-    .replace(/__DBLSTARSLASH__/g, "(?:.*/)?")
-    .replace(/__DBLSTAR__/g, ".*")
-    .replace(/__QMARK__/g, "[^/]");
-  return new RegExp(`^${esc}$`, "i");
+  let cached = GLOB_MATCHER_CACHE.get(norm);
+  if (!cached) {
+    const pred = compileLinearGlob(norm, { exact: true, caseInsensitive: true });
+    cached = { test: (input) => pred(toPosix(input)) };
+    if (GLOB_MATCHER_CACHE.size < 2048) GLOB_MATCHER_CACHE.set(norm, cached);
+  }
+  return cached;
 }
 
 function isProtectedFile(absFile, protectedContexts) {
@@ -298,12 +308,23 @@ function loadRulesHierarchy(startDir, opts = {}) {
   const seen = new Set();
   let cur = resolve(startDir);
   if (existsSync(cur) && statSync(cur).isFile()) cur = dirname(cur);
+  let insideGitRepo = false;
+  for (let probe = cur, i = 0; i < 14; i++, probe = dirname(probe)) {
+    if (existsSync(join(probe, ".git"))) {
+      insideGitRepo = true;
+      break;
+    }
+    if (dirname(probe) === probe) break;
+  }
+  const boundaryReal = !insideGitRepo ? canonSimple(opts.boundaryDir || cur) : null;
   for (let i = 0; i < 14; i++) {
     const realCur = canonSimple(cur);
+    if (boundaryReal && !isWithinDir(boundaryReal, realCur)) break;
     if (seen.has(normCmp(realCur))) break;
     seen.add(normCmp(realCur));
     dirs.push(cur);
     if (existsSync(join(cur, ".git"))) break;
+    if (boundaryReal && normCmp(realCur) === normCmp(boundaryReal)) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -333,6 +354,18 @@ function loadRulesHierarchy(startDir, opts = {}) {
       }
     } catch (err) {
       if (err instanceof Error && err.message.startsWith("Refusing ")) throw err;
+    }
+    let rulesStat;
+    try {
+      rulesStat = statSync(rulesFile);
+    } catch (err) {
+      throw new Error(`Cannot inspect ${rulesFile}: ${safeErr(err)}`);
+    }
+    if (!rulesStat.isFile()) {
+      throw new Error(`Refusing non-regular .dsaf/rules.json: ${rulesFile}`);
+    }
+    if (rulesStat.size > 2_000_000) {
+      throw new Error(`Invalid .dsaf/rules.json in ${rulesFile}: exceeds 2 MB safety limit (${rulesStat.size} bytes).`);
     }
     let parsed;
     try {
@@ -387,8 +420,18 @@ function loadRulesHierarchy(startDir, opts = {}) {
 
 /** Safely collect workspace files under scanRoot with symlink root containment. */
 function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
+  const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
+  const fallbackBase = isSingleFile ? dirname(resolve(scanRoot)) : scanRoot;
+  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : fallbackBase;
+  const isConfigIgnoredAbs = (absPath) => {
+    if (!cfgIgnorePred || !absPath) return false;
+    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
+  };
+
   if (isSingleFile) {
     const absFile = resolve(scanRoot);
+    if (isConfigIgnoredAbs(absFile)) return [];
     const parentReal = canonSimple(dirname(absFile));
     const fileReal = safeReal(absFile);
     if (!fileReal || !isWithinDir(parentReal, fileReal)) return [];
@@ -412,6 +455,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       if (dirSegs.some((seg) => seg.startsWith(".") && seg !== ".storybook")) continue;
       const realFile = (typeof item === "object" && item?.real) || safeReal(abs);
       if (!realFile || !isWithinDir(rootReal, realFile)) continue;
+      if (isConfigIgnoredAbs(abs) || isConfigIgnoredAbs(realFile)) continue;
       const realRel = toPosix(relative(rootReal, realFile));
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const fKey = normCmp(realFile);
@@ -487,6 +531,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       if (!isFile) continue;
       const realFile = resolvedEntry || safeReal(full);
       if (!isWithinDir(rootReal, realFile)) continue;
+      if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
       const realRel = toPosix(relative(rootReal, realFile));
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const rel = toPosix(relative(scanRoot, full));
@@ -555,8 +600,7 @@ function matchImportSourcePattern(spec, pattern) {
     return src === base || src.startsWith(`${base}/`);
   }
   if (p.includes("*")) {
-    const esc = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    return new RegExp(`^${esc}$`).test(src);
+    return matchStarWildcard(p, src);
   }
   return src === p || src.startsWith(p.endsWith("/") ? p : `${p}/`);
 }
@@ -651,16 +695,13 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
   const slices = extractScriptSlices(cleanComments, ext, markupCtx);
   for (const sl of slices) {
     const s = sl.text;
-    const importRe = /(?:^|[;\n}])\s*import\s+(?!type(?:\s*\{|\s+[A-Za-z_$]))([\s\S]*?)\s+from\s+["']([^"'\n]+)["']/g;
-    for (const m of s.matchAll(importRe)) {
-      const absIdx = sl.baseOffset + m.index;
+    for (const hit of scanStaticImportsLinear(s, { allowSideEffect: false })) {
+      const absIdx = sl.baseOffset + hit.index;
       if (isBlockedPos(absIdx)) continue;
-      const clause = m[1].trim();
-      if (!clause) continue;
-      const source = m[2].trim();
-      imports.push({ source, ...parseImportClause(clause) });
+      if (!hit.clause) continue;
+      imports.push({ source: hit.source, ...parseImportClause(hit.clause) });
     }
-    const cjsRe = /(?:^|[;\n}])\s*(?:const|let|var)\s+(\{[^}]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
+    const cjsRe = /(?:^|[;\r\n}])[ \t]*(?:const|let|var)\s+(\{[^}\n;]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
     for (const m of s.matchAll(cjsRe)) {
       const absIdx = sl.baseOffset + m.index;
       if (isBlockedPos(absIdx)) continue;
@@ -685,10 +726,10 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
   const names = new Set();
   const reExports = [];
 
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*)\s*(?:<|\()/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:async\s+)?function\s+([A-Z][A-Za-z0-9_$]*)\s*(?:<|\()/g)) {
     if (!isBlocked(m.index)) names.add(m[1]);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*([^\n;]+)/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*([^\n;]+)/g)) {
     if (isBlocked(m.index)) continue;
     const id = m[1];
     const rhs = m[2].trim();
@@ -696,27 +737,49 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
     if (/^(?:cva|tv|createContext|keyframes|styled\s*\.\s*create|stylex\.create)\b/.test(rhs)) continue;
     names.add(id);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+class\s+([A-Z][A-Za-z0-9_$]*)\b/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+class\s+([A-Z][A-Za-z0-9_$]*)\b/g)) {
     if (!isBlocked(m.index)) names.add(m[1]);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+default\s+(?:async\s+)?function\s*([A-Z][A-Za-z0-9_$]*)?/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+default\s+(?:async\s+)?function\s*([A-Z][A-Za-z0-9_$]*)?/g)) {
     if (isBlocked(m.index)) continue;
     const defName = m[1] || componentNameFromFile(relPath);
     if (defName && /^[A-Z]/.test(defName)) names.add(defName);
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+default\s+(?:(?:React\.)?(?:memo|forwardRef)\s*\(\s*)?([A-Z][A-Za-z0-9_$]*)/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+default\s+(?:(?:React\.)?(?:memo|forwardRef)\s*\(\s*)?([A-Z][A-Za-z0-9_$]*)/g)) {
     if (isBlocked(m.index)) continue;
     if (!/^[A-Z0-9_]+$/.test(m[1])) names.add(m[1]);
   }
-  if (/(?:^|[;\n}])\s*export\s+default\s*\(/.test(cleanComments)) {
+  if (/(?:^|[;\r\n}])[ \t]*export\s+default\s*\(/.test(cleanComments)) {
     const defName = componentNameFromFile(relPath);
     if (defName) names.add(defName);
   }
 
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+(?!type\b)\{([^}]*)\}(?:\s*from\s*["']([^"'\n]+)["'])?/g)) {
+  let namedExpScanUntil = 0;
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+(?!type\b)\{/g)) {
+    if (m.index < namedExpScanUntil) continue;
+    const openBrace = m.index + m[0].length - 1;
+    const closeBrace = cleanComments.indexOf("}", openBrace + 1);
+    if (closeBrace === -1) break;
     if (isBlocked(m.index)) continue;
-    const items = m[1].split(",");
-    const fromSpec = m[2] ? m[2].trim() : null;
+    namedExpScanUntil = closeBrace + 1;
+    const insideBraces = cleanComments.slice(openBrace + 1, closeBrace);
+    let p = closeBrace + 1;
+    while (p < cleanComments.length && /\s/.test(cleanComments[p])) p++;
+    let fromSpec = null;
+    if (cleanComments.startsWith("from", p) && /\s/.test(cleanComments[p + 4] || "")) {
+      let qPos = p + 4;
+      while (qPos < cleanComments.length && /\s/.test(cleanComments[qPos])) qPos++;
+      const qt = cleanComments[qPos];
+      if (qt === '"' || qt === "'") {
+        const endQ = cleanComments.indexOf(qt, qPos + 1);
+        const nlIdx = cleanComments.indexOf("\n", qPos + 1);
+        if (endQ !== -1 && (nlIdx === -1 || endQ < nlIdx)) {
+          fromSpec = cleanComments.slice(qPos + 1, endQ).trim();
+          namedExpScanUntil = endQ + 1;
+        }
+      }
+    }
+    const items = insideBraces.split(",");
     for (const item of items) {
       const clean = item.trim();
       if (!clean || /^type\s+/.test(clean)) continue;
@@ -734,7 +797,7 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
       else names.add(exp);
     }
   }
-  for (const m of cleanComments.matchAll(/(?:^|[;\n}])\s*export\s+\*\s+from\s+["']([^"'\n]+)["']/g)) {
+  for (const m of cleanComments.matchAll(/(?:^|[;\r\n}])[ \t]*export\s+\*\s+from\s+["']([^"'\n]+)["']/g)) {
     if (!isBlocked(m.index)) reExports.push({ exported: "*", imported: "*", fromSpec: m[1].trim() });
   }
 
@@ -1001,13 +1064,20 @@ function isNonEmptyStyleValue(attr, ext) {
 export function scanAdoption(targetPath, opts = {}) {
   const { absRoot, scanRoot, normScope, isSingleFile } = resolveScopedTarget(targetPath, opts.scope);
   const readTextFn = typeof opts.readText === "function" ? opts.readText : null;
-  const rules = loadRulesHierarchy(scanRoot, opts);
-  const allFiles = collectWorkspaceFiles(scanRoot, isSingleFile, opts);
+  const effectiveMaxFileBytes =
+    typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
+      ? opts.maxFileBytes
+      : typeof opts.config?.maxFileSize === "number" && Number.isFinite(opts.config.maxFileSize) && opts.config.maxFileSize >= 0
+      ? opts.config.maxFileSize
+      : 1_000_000;
+  const scopedOpts = { ...opts, configBaseDir: opts.configBaseDir || absRoot, boundaryDir: absRoot };
+  const rules = loadRulesHierarchy(scanRoot, scopedOpts);
+  const allFiles = collectWorkspaceFiles(scanRoot, isSingleFile, scopedOpts);
   const existingRelSet = new Set(allFiles.map((f) => f.rel));
   const pkgsMeta = discoverPackagesMetadata(allFiles, readTextFn);
 
   // Also collect repo-root files when --scope is set so DS package imports & stories resolve cleanly.
-  const repoFiles = normScope ? collectWorkspaceFiles(absRoot, false, opts) : allFiles;
+  const repoFiles = normScope ? collectWorkspaceFiles(absRoot, false, scopedOpts) : allFiles;
   const repoExistingRelSet = normScope ? new Set(repoFiles.map((f) => f.rel)) : existingRelSet;
   const repoPkgsMeta = normScope ? discoverPackagesMetadata(repoFiles, readTextFn) : pkgsMeta;
 
@@ -1108,7 +1178,7 @@ export function scanAdoption(targetPath, opts = {}) {
 
   for (const f of codeFiles) {
     if (!isUnderDsDirectory(f.rel) && !isModeSComponentCandidate(f.rel)) continue;
-    const raw = readTextWithCache(f.abs, readTextFn);
+    const raw = readTextWithCache(f.abs, readTextFn, effectiveMaxFileBytes);
     if (raw === null) continue;
     const ext = extname(f.rel).toLowerCase();
     const sfcOpts =
@@ -1209,7 +1279,7 @@ export function scanAdoption(targetPath, opts = {}) {
     }
 
     for (const sf of storyFiles) {
-      const raw = readTextWithCache(sf.abs, readTextFn);
+      const raw = readTextWithCache(sf.abs, readTextFn, effectiveMaxFileBytes);
       if (raw === null) continue;
       const ext = extname(sf.rel).toLowerCase();
       const sfcOpts = { filePath: sf.rel, allowJsx: ext === ".jsx" || ext === ".tsx" || ext === ".mdx" };
@@ -1322,6 +1392,7 @@ export function scanAdoption(targetPath, opts = {}) {
   const overrideDetails = [];
   const allActiveFindings = [];
   const allWaivedFindings = [];
+  const allUnusedIgnores = [];
 
   const getComponentEntry = (compName) => {
     let entry = componentBreakdownMap.get(compName);
@@ -1353,6 +1424,16 @@ export function scanAdoption(targetPath, opts = {}) {
     return out;
   };
 
+  const effRuleSetRaw = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet;
+  const effRuleSet = effRuleSetRaw !== undefined && effRuleSetRaw !== null ? parseRuleSet(effRuleSetRaw) : null;
+  const shouldApplyPolicy = Boolean(
+    opts.applyGatePolicy || opts.profile !== undefined || opts.defaultProfile !== undefined || effRuleSet || opts.config || opts.waivers
+  );
+  const effProfile = opts.profile
+    ? assertGateProfile(String(opts.profile))
+    : opts.config?.profile ||
+      (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
+
   for (const f of codeFiles) {
     const ext = extname(f.rel).toLowerCase();
     if (!CODE_EXTS.has(ext)) continue;
@@ -1362,7 +1443,7 @@ export function scanAdoption(targetPath, opts = {}) {
     const isDsImplFile = !isConsumerRouteOrPage && (isUnderDsDirectory(f.rel) || (storyCoverageApplicable && dsComponentFilesSet.has(f.rel)));
     if (isDsImplFile) continue;
 
-    const raw = readTextWithCache(f.abs, readTextFn);
+    const raw = readTextWithCache(f.abs, readTextFn, effectiveMaxFileBytes);
     if (raw === null) continue;
     consumerFilesScanned++;
 
@@ -1551,12 +1632,17 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
 
-    if (fileDeprecatedFindings.length > 0) {
+    if (fileDeprecatedFindings.length > 0 || raw.includes("dsaf-ignore")) {
       const applied = applyIgnores(fileDeprecatedFindings, raw, f.rel, {
         evaluatedRules: ["dsaf/deprecated-prop-used"],
+        reportUnusedIgnores: Boolean(opts?.reportUnusedIgnores),
+        profile: effProfile,
+        ruleSet: effRuleSet,
+        config: opts?.config,
       });
       allActiveFindings.push(...applied.active);
       allWaivedFindings.push(...applied.waived);
+      if (applied.unusedIgnores?.length) allUnusedIgnores.push(...applied.unusedIgnores);
     }
   }
 
@@ -1648,13 +1734,66 @@ export function scanAdoption(targetPath, opts = {}) {
     explicitMode ||
     (reconResult?.recommendedMode ? detectedMode : classifyDesignSystemMode({ dsDepCount: dsInstances > 0 ? 1 : 0 }).mode);
 
-  const engineeringDiscipline = auditModeSEngineeringDiscipline(absRoot, {
+  const engineeringDiscipline = auditModeSEngineeringDiscipline(normScope ? scanRoot : absRoot, {
     mode: finalMode,
     precollectedFiles: opts.precollectedFiles,
     readText: readTextFn,
+    config: opts.config,
+    configBaseDir: opts.configBaseDir || absRoot,
+    maxFileBytes: effectiveMaxFileBytes,
   });
   if (engineeringDiscipline.findings.length > 0) {
     allActiveFindings.push(...engineeringDiscipline.findings);
+  }
+
+  if (shouldApplyPolicy) {
+    let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
+    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
+    if (opts.config) {
+      gated = applyConfigRules(gated, opts.config);
+      gatedWaived = applyConfigRules(gatedWaived, opts.config);
+    }
+    if (opts.waivers) {
+      const waiverReportBase = isSingleFile ? dirname(scanRoot) : scanRoot;
+      const cw = applyCentralWaivers(gated, opts.waivers, {
+        allowFloorWaivers: Boolean(opts.config?.allowFloorWaivers),
+        profile: effProfile,
+        ruleSet: effRuleSet,
+        config: opts.config,
+        reportRoot: waiverReportBase,
+        absPath: (f) => {
+          const ff = String(f?.file || "");
+          if (!ff) return isSingleFile ? scanRoot : waiverReportBase;
+          if (isSingleFile) return ff === basename(scanRoot) ? scanRoot : resolve(waiverReportBase, ff);
+          if (normScope && (ff === normScope || ff === ".")) return resolve(absRoot, ff);
+          return resolve(scanRoot, ff);
+        },
+      });
+      gated = cw.active;
+      if (cw.waived.length > 0) gatedWaived.push(...cw.waived);
+    }
+    allActiveFindings.length = 0;
+    allActiveFindings.push(...gated);
+    allWaivedFindings.length = 0;
+    allWaivedFindings.push(...gatedWaived);
+  }
+  const unusedOff = opts.config?.rules?.["dsaf/unused-ignore"] === "off";
+  const malformedOff = opts.config?.rules?.["dsaf/waiver-malformed"] === "off";
+  if (unusedOff || malformedOff) {
+    for (let i = allUnusedIgnores.length - 1; i >= 0; i--) {
+      const rid = allUnusedIgnores[i]?.ruleId;
+      if ((unusedOff && rid === "dsaf/unused-ignore") || (malformedOff && rid === "dsaf/waiver-malformed")) {
+        allUnusedIgnores.splice(i, 1);
+      }
+    }
+    if (!shouldApplyPolicy) {
+      for (let i = allActiveFindings.length - 1; i >= 0; i--) {
+        const rid = allActiveFindings[i]?.ruleId;
+        if ((unusedOff && rid === "dsaf/unused-ignore") || (malformedOff && rid === "dsaf/waiver-malformed")) {
+          allActiveFindings.splice(i, 1);
+        }
+      }
+    }
   }
 
   const findings = [...allActiveFindings].sort((a, b) => {
@@ -1748,6 +1887,7 @@ export function scanAdoption(targetPath, opts = {}) {
     },
     findings,
     waivedFindings: allWaivedFindings,
+    ...(opts?.reportUnusedIgnores ? { unusedIgnores: allUnusedIgnores } : {}),
   };
 }
 
@@ -1763,25 +1903,47 @@ export function validateRegistryJson(rootDir, opts = {}) {
     rootReal = absRoot;
   }
   const candPath = opts.registryPath ? resolve(opts.registryPath) : join(absRoot, "registry.json");
-  if (!existsSync(candPath)) {
+  let st;
+  try {
+    st = lstatSync(candPath);
+  } catch {
     return { present: false, valid: true, itemCount: 0, errors: [], findings: [] };
   }
   const relFile = toPosix(relative(absRoot, candPath)) || "registry.json";
   const errors = [];
   let parsed = null;
-  try {
-    const st = lstatSync(candPath);
+  const parentReal = safeReal(dirname(candPath));
+  const targetReal = safeReal(candPath);
+  if (!parentReal || !isWithinDir(rootReal, parentReal) || st.isSymbolicLink() || !targetReal || !isWithinDir(rootReal, targetReal)) {
+    if (!parentReal || !isWithinDir(rootReal, parentReal) || !targetReal || !isWithinDir(rootReal, targetReal)) {
+      errors.push("registry.json symlink escapes repository root");
+    }
+  }
+  if (errors.length === 0) {
+    let targetSt = st;
     if (st.isSymbolicLink()) {
-      const targetReal = (realpathSync.native || realpathSync)(candPath);
-      const r = relative(rootReal, targetReal);
-      if (r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r)) {
-        errors.push("registry.json symlink escapes repository root");
+      try {
+        targetSt = statSync(candPath);
+      } catch {
+        errors.push("registry.json symlink target could not be inspected");
       }
     }
-    const rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
-    parsed = JSON.parse(rawReg !== undefined ? (rawReg ?? "") : readFileSync(candPath, "utf8"));
-  } catch (err) {
-    errors.push(`Invalid JSON in registry.json: ${err instanceof Error ? err.message : String(err)}`);
+    if (errors.length === 0 && !targetSt.isFile()) {
+      errors.push("registry.json is not a regular file");
+    } else if (errors.length === 0 && targetSt.size > 2_000_000) {
+      errors.push(`registry.json exceeds 2 MB size limit (${targetSt.size} bytes)`);
+    } else if (errors.length === 0) {
+      try {
+        const rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
+        if (rawReg === null) {
+          errors.push("registry.json exceeds 2 MB size limit or could not be read");
+        } else {
+          parsed = JSON.parse(rawReg !== undefined ? rawReg : readFileSync(candPath, "utf8"));
+        }
+      } catch (err) {
+        errors.push(`Invalid JSON in registry.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   let itemCount = 0;
@@ -1863,11 +2025,27 @@ const ANIMATION_LIB_FAMILIES = [
 export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   const absRoot = resolve(rootDir || ".");
   const isModeS = opts.mode === "S" || opts.force === true;
+  const effectiveMaxFileBytes =
+    typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
+      ? opts.maxFileBytes
+      : typeof opts.config?.maxFileSize === "number" && Number.isFinite(opts.config.maxFileSize) && opts.config.maxFileSize >= 0
+      ? opts.config.maxFileSize
+      : 1_000_000;
+  const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
+  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : absRoot;
+  const isConfigIgnoredAbs = (absPath) => {
+    if (!cfgIgnorePred || !absPath) return false;
+    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
+  };
   const maxCssGzipBytes =
     typeof opts.maxCssGzipBytes === "number" && Number.isFinite(opts.maxCssGzipBytes) ? opts.maxCssGzipBytes : 30 * 1024;
   const maxJsGzipBytes =
     typeof opts.maxJsGzipBytes === "number" && Number.isFinite(opts.maxJsGzipBytes) ? opts.maxJsGzipBytes : 150 * 1024;
-  const registry = validateRegistryJson(absRoot, opts);
+  const regAbs = opts.registryPath ? resolve(opts.registryPath) : join(absRoot, "registry.json");
+  const registry = isConfigIgnoredAbs(regAbs)
+    ? { present: false, valid: true, itemCount: 0, errors: [], findings: [] }
+    : validateRegistryJson(absRoot, opts);
 
   if (!isModeS || !existsSync(absRoot)) {
     return {
@@ -1938,10 +2116,10 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       if (!real) continue;
       const relCheck = relative(rootReal, real);
       if (relCheck === ".." || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
-      nonBuildFiles.push(abs);
+      if (!isConfigIgnoredAbs(abs)) nonBuildFiles.push(abs);
     }
   } else {
-    nonBuildFiles = walk(absRoot, 0, true);
+    nonBuildFiles = walk(absRoot, 0, true).filter((p) => !isConfigIgnoredAbs(p));
   }
 
   // 1. Package inspection (animation libraries & optional peers)
@@ -2009,13 +2187,62 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       .replace(/^\s*import\s+type\b[^\n;]*;?/gm, " ")
       .replace(/^\s*export\s+type\b[^\n;]*;?/gm, " ");
     const specs = [];
-    for (const m of runtimeOnly.matchAll(/(?:^|[;\n])\s*import\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g)) {
-      specs.push(m[1]);
+    for (const hit of scanStaticImportsLinear(runtimeOnly, { allowSideEffect: true })) {
+      specs.push(hit.source);
     }
-    for (const m of runtimeOnly.matchAll(/(?:^|[;\n])\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["']([^"']+)["']/g)) {
-      specs.push(m[1]);
+    const expRe = /(?:^|[;\r\n}])[ \t]*export\s+(?=\*|\{)/g;
+    let expScanUntil = 0;
+    for (const m of runtimeOnly.matchAll(expRe)) {
+      if (m.index < expScanUntil) continue;
+      let p = m.index + m[0].length;
+      if (runtimeOnly[p] === "*") {
+        p++;
+      } else if (runtimeOnly[p] === "{") {
+        let q = null;
+        p++;
+        while (p < runtimeOnly.length && runtimeOnly[p] !== "}" && runtimeOnly[p] !== ";") {
+          if (q) {
+            if (runtimeOnly[p] === "\\" && p + 1 < runtimeOnly.length) {
+              p += 2;
+              continue;
+            }
+            if (runtimeOnly[p] === q || runtimeOnly[p] === "\n") q = null;
+          } else if (runtimeOnly[p] === '"' || runtimeOnly[p] === "'") q = runtimeOnly[p];
+          else if (runtimeOnly[p] === "\n") {
+            let np = p + 1;
+            while (np < runtimeOnly.length && (runtimeOnly[np] === " " || runtimeOnly[np] === "\t")) np++;
+            if (/^(?:import|export|const|let|var|function|class)\b/.test(runtimeOnly.slice(np, np + 12))) {
+              expScanUntil = p;
+              p = -1;
+              break;
+            }
+          }
+          p++;
+        }
+        if (p < 0 || runtimeOnly[p] !== "}") {
+          if (p >= 0) expScanUntil = p;
+          continue;
+        }
+        p++;
+      }
+      while (p < runtimeOnly.length && /\s/.test(runtimeOnly[p])) p++;
+      if (runtimeOnly.startsWith("from", p) && /\s/.test(runtimeOnly[p + 4] || "")) {
+        let qPos = p + 4;
+        while (qPos < runtimeOnly.length && /\s/.test(runtimeOnly[qPos])) qPos++;
+        const qt = runtimeOnly[qPos];
+        if (qt === '"' || qt === "'") {
+          const endQ = runtimeOnly.indexOf(qt, qPos + 1);
+          const nlIdx = runtimeOnly.indexOf("\n", qPos + 1);
+          if (endQ !== -1 && (nlIdx === -1 || endQ < nlIdx)) {
+            specs.push(runtimeOnly.slice(qPos + 1, endQ));
+            expScanUntil = endQ + 1;
+            continue;
+          }
+        }
+      }
+      expScanUntil = p;
     }
-    for (const m of runtimeOnly.matchAll(/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+    for (const m of runtimeOnly.matchAll(/\brequire\s*\(\s*["']([^"'\n]+)["']\s*\)/g)) {
       specs.push(m[1]);
     }
     return specs;
@@ -2027,7 +2254,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     const isIndex = /^index\.(?:[cm]?[jt]sx?)$/.test(base);
     let raw = "";
     try {
-      const loaded = readTextWithCache(sf, opts.readText, 1_000_000);
+      const loaded = readTextWithCache(sf, opts.readText, effectiveMaxFileBytes);
       if (loaded === null) continue;
       raw = loaded;
     } catch {
@@ -2038,7 +2265,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
 
     const trimmedStart = raw.replace(/^\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/, "");
     if (isIndex && /^["']use client["']\s*;?/.test(trimmedStart)) {
-      const reExportCount = (clean.match(/\bexport\b(?:\s+\*|\s+\{[^}]+\})\s+from\s+["'][^"']+["']/g) || []).length;
+      const reExportCount = (clean.match(/\bexport\b(?:\s+\*|\s+\{[^};]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
       if (reExportCount >= 2) {
         rscBarrelViolations.push({ file: rel, reExports: reExportCount });
         findings.push({
@@ -2104,10 +2331,13 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     const outDir = join(absRoot, outSub);
     if (!existsSync(outDir)) continue;
     for (const asset of walk(outDir, 0, false)) {
+      if (isConfigIgnoredAbs(asset)) continue;
       const ext = extname(asset).toLowerCase();
       if (ext !== ".css" && ext !== ".js" && ext !== ".mjs") continue;
       let buf;
       try {
+        const ast = statSync(asset);
+        if (!ast.isFile() || ast.size > 20_000_000) continue;
         buf = readFileSync(asset);
       } catch {
         continue;
@@ -2151,7 +2381,7 @@ export function renderAdoptionMarkdown(report) {
     "",
     `- **Target:** ${formatMdCodeSpan(report.target, false)}`,
     ...(report.scope ? [`- **Scope:** ${formatMdCodeSpan(report.scope, false)}`] : []),
-    `- **Detected Mode:** \`Mode ${escMdInline(report.mode || "P")}\``,
+    `- **Detected Mode:** ${formatMdCodeSpan(`Mode ${report.mode || "P"}`, false)}`,
     `- **Component Adoption:** **${adoptStr}** (${report.dsInstances} DS instances / ${report.totalOpportunities} opportunities; ${report.rawHtmlInstances} raw HTML elements)`,
     `- **Override & Prop Census:** \`{...props}\` spreads=${report.propsSpreadCount} · inline \`style\` overrides=${report.inlineStyleOverrides} · \`className\` color/spacing overrides=${report.classNameColorSpacingOverrides} · deprecated prop hits=${report.deprecatedPropHits}`,
     `- **Story Coverage (Mode S):** **${storyStr}** (${report.coveredComponentsCount}/${report.exportedComponentsCount} exported components)`,
@@ -2173,7 +2403,7 @@ export function renderAdoptionMarkdown(report) {
         .map(([k, v]) => `${k}(${v})`)
         .join(", ") || "-";
       lines.push(
-        `| ${escMdCell(c.name)} | ${c.count} | ${c.files.length} | ${escMdCell(topProps)} | ${c.propsSpreadCount} | ${c.inlineStyleOverrides} | ${c.classNameColorSpacingOverrides} | ${c.deprecatedPropHits} |`
+        `| ${escMdProseCell(c.name)} | ${c.count} | ${c.files.length} | ${escMdProseCell(topProps)} | ${c.propsSpreadCount} | ${c.inlineStyleOverrides} | ${c.classNameColorSpacingOverrides} | ${c.deprecatedPropHits} |`
       );
     }
     lines.push("");
@@ -2184,7 +2414,7 @@ export function renderAdoptionMarkdown(report) {
     lines.push("| Element | Count | Files |", "|---|---:|---|");
     for (const r of report.rawHtmlBreakdown) {
       const fList = r.files.slice(0, 4).join(", ") + (r.files.length > 4 ? ` (+${r.files.length - 4})` : "");
-      lines.push(`| \`<${escMdCell(r.tag)}>\` | ${r.count} | ${escMdCell(fList)} |`);
+      lines.push(`| ${formatMdCodeSpan(`<${r.tag}>`, true)} | ${r.count} | ${escMdProseCell(fList)} |`);
     }
     lines.push("");
   }
@@ -2192,7 +2422,7 @@ export function renderAdoptionMarkdown(report) {
   if (report.storyCoverage?.applicable) {
     lines.push("## Mode S Story Coverage", "");
     if (report.missingStories && report.missingStories.length > 0) {
-      lines.push(`- **Missing Stories (${report.missingStories.length}):** ${report.missingStories.map((m) => `\`${escMdInline(m)}\``).join(", ")}`, "");
+      lines.push(`- **Missing Stories (${report.missingStories.length}):** ${report.missingStories.map((m) => formatMdCodeSpan(m, false)).join(", ")}`, "");
     } else if (report.exportedComponentsCount > 0) {
       lines.push("- All exported UI components have matching Storybook stories.", "");
     } else {
@@ -2203,7 +2433,7 @@ export function renderAdoptionMarkdown(report) {
   if (report.findings && report.findings.length > 0) {
     lines.push("## Findings", "");
     for (const f of report.findings) {
-      lines.push(`- **[${String(f.tier || "finish").toUpperCase()}]** \`${escMdInline(f.ruleId)}\` (${escMdInline(f.file)}:${f.line || 1}): ${escMdInline(f.message)}`);
+      lines.push(`- **[${String(f.tier || "finish").toUpperCase()}]** ${formatMdCodeSpan(f.ruleId, false)} (${formatMdCodeSpan(`${f.file}:${f.line || 1}`, false)}): ${escMdProseInline(f.message)}`);
     }
     lines.push("");
   }
@@ -2626,6 +2856,294 @@ function runSelfTest() {
       mkdirSync(join(escDir, ".dsaf"), { recursive: true });
       writeFileSync(join(escDir, ".dsaf", "rules.json"), "x" + String.fromCharCode(10) + "::error::R" + String.fromCharCode(27) + "[2J");
       assert.throws(() => scanAdoption(escDir), (err) => /Invalid JSON in .*rules\.json/.test(err.message) && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message));
+
+      // Round 4 ReDoS regression: pathological protectedFiles & componentSources globs complete linearly
+      const redosDir = join(scratch, "r4-redos-adopt");
+      mkdirSync(join(redosDir, ".dsaf"), { recursive: true });
+      mkdirSync(join(redosDir, "src"), { recursive: true });
+      writeFileSync(
+        join(redosDir, ".dsaf/rules.json"),
+        JSON.stringify({ componentSources: ["************x"], protectedFiles: ["****a****b****c****d"] })
+      );
+      writeFileSync(
+        join(redosDir, "src/App.tsx"),
+        `import { Button } from "${"a".repeat(28)}";\nexport function App() { return <Button />; }\n`
+      );
+      const t0 = Date.now();
+      scanAdoption(redosDir);
+      assert.ok(Date.now() - t0 < 5000, "adoption globs must execute in linear time without ReDoS");
+
+      // R7-SEC-M3: escaping symlinked registry.json must NEVER be read or parsed
+      const regOutside = join(scratch, "r7-reg-outside.json");
+      writeFileSync(regOutside, JSON.stringify({ name: "leaked-external-name", items: [] }));
+      const regRepo = join(scratch, "r7-reg-repo");
+      mkdirSync(regRepo, { recursive: true });
+      let regSymOk = true;
+      try {
+        symlinkSync(regOutside, join(regRepo, "registry.json"));
+      } catch {
+        regSymOk = false;
+      }
+      if (regSymOk) {
+        const regRes = validateRegistryJson(regRepo);
+        assert.equal(regRes.valid, false);
+        assert.deepEqual(regRes.errors, ["registry.json symlink escapes repository root"]);
+      }
+
+      // R9-ENG-M1 & R9-ENG-M7: scoped Mode S engineering discipline + dist/ ignores + maxFileSize + ..bad filename safety
+      const sRoot = join(scratch, "r9-scoped-mode-s");
+      mkdirSync(join(sRoot, "dist"), { recursive: true });
+      mkdirSync(join(sRoot, "packages/ds/src"), { recursive: true });
+      mkdirSync(join(sRoot, "packages/ds/dist"), { recursive: true });
+      writeFileSync(join(sRoot, "dist/root-oversize.js"), Array.from({ length: 8000 }, (_, i) => `export const v${i} = ${i};`).join("\n"));
+      writeFileSync(join(sRoot, "packages/ds/registry.json"), JSON.stringify({ items: [] }));
+      writeFileSync(join(sRoot, "packages/ds/dist/bundle.js"), Array.from({ length: 8000 }, (_, i) => `export const x${i} = "${i}_${(i * 7919).toString(36)}";`).join("\n"));
+      writeFileSync(join(sRoot, "packages/ds/src/Button.tsx"), "export function Button() { return <button>ok</button>; }\n");
+      const scopedRep = scanAdoption(sRoot, { scope: "packages/ds", mode: "S" });
+      assert.ok(scopedRep.findings.some((f) => f.ruleId === "dsaf/registry-schema-invalid" && f.file === "registry.json"));
+      assert.ok(!scopedRep.findings.some((f) => String(f.file).includes("root-oversize")));
+      const ignoredRep = scanAdoption(sRoot, {
+        scope: "packages/ds",
+        mode: "S",
+        config: { ignores: ["packages/ds/dist/**", "packages/ds/registry.json"] },
+      });
+      assert.ok(!ignoredRep.findings.some((f) => f.ruleId === "dsaf/bundle-gzip-budget"));
+      assert.ok(!ignoredRep.findings.some((f) => f.ruleId === "dsaf/registry-schema-invalid"));
+      // maxFileSize & ..bad filename must still be processed normally when not ignored
+      const sizeRepo = join(scratch, "r9-size-dotdot");
+      mkdirSync(join(sizeRepo, "src"), { recursive: true });
+      writeFileSync(join(sizeRepo, "src/..bad.tsx"), "export function App() { return <button>raw</button>; }\n");
+      const badNameRep = scanAdoption(sizeRepo, { config: { ignores: ["ignored/**"], maxFileSize: 2048 } });
+      assert.equal(badNameRep.rawHtmlInstances, 1, "..bad.tsx inside target must not be skipped as parent traversal");
+      const smallLimitRep = scanAdoption(sizeRepo, { config: { maxFileSize: 16 } });
+      assert.equal(smallLimitRep.rawHtmlInstances, 0, "files exceeding config.maxFileSize must be skipped");
+
+      // R10-ENG-H3/L1 & R10-SEC-M8/M9: --scope ..sub, maxFileBytes: 0, linear import scanner, >20MB dist skip, CLI policy/waivers
+      const r10Adopt = join(scratch, "r10-adopt");
+      mkdirSync(join(r10Adopt, "..sub"), { recursive: true });
+      mkdirSync(join(r10Adopt, "src"), { recursive: true });
+      mkdirSync(join(r10Adopt, ".dsaf"), { recursive: true });
+      writeFileSync(join(r10Adopt, "..sub/Comp.tsx"), "export function Comp() { return <button>raw</button>; }\n");
+      const dotScopeRep = scanAdoption(r10Adopt, { scope: "..sub" });
+      assert.equal(dotScopeRep.scope, "..sub", "R10-ENG-H6: --scope ..sub must not be stripped as traversal");
+      assert.equal(dotScopeRep.rawHtmlInstances, 1);
+
+      writeFileSync(join(r10Adopt, "src/big.tsx"), `${"// pad\n".repeat(180_000)}export function Big() { return <button>big</button>; }\n`);
+      const tBig0 = Date.now();
+      const unlimRep = scanAdoption(r10Adopt, { scope: "src", maxFileBytes: 0 });
+      assert.ok(Date.now() - tBig0 < 5000, "R12-SEC: 180k comment-line file must scan linearly in <5000ms");
+      assert.equal(unlimRep.rawHtmlInstances, 1, "R10-ENG-L1: maxFileBytes: 0 must scan files larger than 1MB");
+
+      const tImp0 = performance.now();
+      parseScriptImports("import x\n".repeat(20_000), ".tsx", { proseSpans: [], jsStringSpans: [] });
+      assert.ok(performance.now() - tImp0 < 2500, "R10-SEC-M8: 20k incomplete imports must scan in <2500ms");
+      const r10ModeSLib = join(scratch, "r10-mode-s-imp");
+      mkdirSync(join(r10ModeSLib, "src"), { recursive: true });
+      writeFileSync(join(r10ModeSLib, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+      writeFileSync(join(r10ModeSLib, "src/index.ts"), `${"import x\n".repeat(20_000)}export const ok = 1;\n`);
+      const tExp0 = performance.now();
+      scanAdoption(r10ModeSLib, { mode: "S" });
+      assert.ok(performance.now() - tExp0 < 5000, "R10-SEC-M8: extractRuntimeSpecifiers on 20k unclosed imports must finish in <5000ms");
+
+      const r10CliReg = join(scratch, "r10-adopt-cli");
+      mkdirSync(join(r10CliReg, "src"), { recursive: true });
+      writeFileSync(join(r10CliReg, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+      writeFileSync(join(r10CliReg, "registry.json"), JSON.stringify({ items: [] }));
+      writeFileSync(join(r10CliReg, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/registry-schema-invalid": "off" } }));
+      const cliOffReg = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r10CliReg, "--json"], { encoding: "utf8" });
+      assert.equal(cliOffReg.status, 0, `R10-ENG-H3: adoption CLI must honor config.rules=off: ${cliOffReg.stderr}`);
+      assert.equal(JSON.parse(cliOffReg.stdout).passed, true);
+    }
+
+    // R11-ENG-H2, R11-ENG-H1, R11-ENG-L9: scoped Mode S waivers, explicit --config lock rejection, single-file ignores
+    {
+      const r11Ad = join(scratch, "r11-ad");
+      mkdirSync(join(r11Ad, ".git"), { recursive: true });
+      mkdirSync(join(r11Ad, "packages/web/.dsaf"), { recursive: true });
+      mkdirSync(join(r11Ad, "packages/web/src"), { recursive: true });
+      writeFileSync(join(r11Ad, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] }));
+      writeFileSync(join(r11Ad, "packages/web/package.json"), JSON.stringify({ name: "@acme/web", exports: "./src/index.ts" }));
+      writeFileSync(join(r11Ad, "packages/web/registry.json"), JSON.stringify({ items: [] }));
+      writeFileSync(join(r11Ad, "packages/web/src/Page.tsx"), "export function Page(){ return <button>Hi</button>; }\n");
+      writeFileSync(
+        join(r11Ad, "packages/web/dsaf.config.json"),
+        JSON.stringify({ profile: "strict", allowFloorWaivers: true, locked: ["profile"] })
+      );
+      writeFileSync(
+        join(r11Ad, "packages/web/.dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [{
+            rule: "dsaf/registry-schema-invalid",
+            files: ["registry.json"],
+            owner: "team-ui",
+            approvedBy: "lead",
+            expires: "2099-01-01",
+            reason: "Approved legacy Mode S registry exception",
+          }],
+        })
+      );
+      const scopedAdRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Ad, "--scope", "packages/web", "--json"], { encoding: "utf8" });
+      assert.equal(scopedAdRes.status, 0, `R11-ENG-H2: scoped Mode S waiver should pass: ${scopedAdRes.stdout}\n${scopedAdRes.stderr}`);
+      assert.equal(JSON.parse(scopedAdRes.stdout).waivedFindings.length >= 1, true, "R11-ENG-H2: scoped registry waiver must be applied");
+
+      writeFileSync(join(r11Ad, "lax.json"), JSON.stringify({ profile: "wcag22-aa" }));
+      const lockAdRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Ad, "--scope", "packages/web", "--config", join(r11Ad, "lax.json"), "--json"], { encoding: "utf8" });
+      assert.equal(lockAdRes.status, 2, "R11-ENG-H1: explicit --config must not bypass locked package config");
+
+      writeFileSync(join(r11Ad, "dsaf.config.json"), JSON.stringify({ ignores: ["packages/web/src/**"] }));
+      const ignSingleAd = scanAdoption(join(r11Ad, "packages/web/src/Page.tsx"), { config: loadConfig(r11Ad) });
+      assert.equal(ignSingleAd.filesScanned.consumerFiles, 0, "R11-ENG-L9: single-file scanAdoption must honor config.ignores");
+      assert.equal(ignSingleAd.filesScanned.total, 0, "R11-ENG-L9: ignored single file must not be counted in filesScanned.total");
+
+      // R14-ENG-M1: single-file scanAdoption must match central file+snippetHash and glob waivers cleanly
+      const r14SingleDir = join(scratch, "r14-ad-single");
+      mkdirSync(join(r14SingleDir, ".git"), { recursive: true });
+      mkdirSync(join(r14SingleDir, "src"), { recursive: true });
+      mkdirSync(join(r14SingleDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r14SingleDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "1.0.0" } }));
+      writeFileSync(join(r14SingleDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: [{ prop: "legacy", replacement: "variant" }] } }));
+      const r14SingleFile = join(r14SingleDir, "src/Single.tsx");
+      const r14BadLine = "export const Single = () => <Button legacy />;";
+      writeFileSync(r14SingleFile, `import { Button } from "@acme/ui";\n${r14BadLine}\n`);
+      const r14PreScan = scanAdoption(r14SingleFile);
+      assert.equal(r14PreScan.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), true, "R14-ENG-M1: fixture must emit deprecated-prop-used");
+      const r14Hash = waiverSnippetHash(r14BadLine);
+      writeFileSync(
+        join(r14SingleDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/deprecated-prop-used", file: "src/Single.tsx", snippetHash: r14Hash, owner: "ui", reason: "Waive deprecated prop via snippetHash on single file target" },
+          ],
+        })
+      );
+      const r14WaivedHash = scanAdoption(r14SingleFile, { applyGatePolicy: true, waivers: loadWaivers(r14SingleDir) });
+      assert.equal(r14WaivedHash.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), false, "R14-ENG-M1: single-file scanAdoption must apply central file+snippetHash waiver");
+      assert.equal(r14WaivedHash.waivedFindings.length, 1, "R14-ENG-M1: file+snippetHash waiver must appear in waivedFindings");
+      writeFileSync(
+        join(r14SingleDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/deprecated-prop-used", files: ["src/*.tsx"], owner: "ui", reason: "Waive deprecated prop via src/*.tsx glob on single file target" },
+          ],
+        })
+      );
+      const r14WaivedGlob = scanAdoption(r14SingleFile, { applyGatePolicy: true, waivers: loadWaivers(r14SingleDir) });
+      assert.equal(r14WaivedGlob.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), false, "R14-ENG-M1: single-file scanAdoption must apply central src/*.tsx glob waiver");
+
+      // R16-ENG-L1: defaultProfile applies when profile & config.profile omitted, and is overridden by config.profile & profile
+      const r16ProfDir = join(scratch, "r16-default-profile");
+      mkdirSync(join(r16ProfDir, "src/components"), { recursive: true });
+      writeFileSync(join(r16ProfDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "1.0.0" } }));
+      writeFileSync(join(r16ProfDir, "src/components/index.ts"), '"use client";\nexport * from "./A";\nexport * from "./B";\n');
+      const r16DefWcag = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa" });
+      const r16RscDef = r16DefWcag.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscDef?.tier, "reflex", "R16-ENG-L1: defaultProfile='wcag22-aa' must demote design-system rule");
+      const r16CfgDs = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "design-system" } });
+      const r16RscCfg = r16CfgDs.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscCfg?.tier, "floor", "R16-ENG-L1: config.profile must override defaultProfile");
+      const r16ExplicitStrict = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "wcag21-aa" }, profile: "design-system" });
+      const r16RscExp = r16ExplicitStrict.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscExp?.tier, "floor", "R16-ENG-L1: explicit profile must override config.profile and defaultProfile");
+
+      // R17-SEC-L1: validateRegistryJson checks symlink target size via statSync, not lstatSync link length
+      const r17RegDir = join(scratch, "r17-reg-sym");
+      mkdirSync(join(r17RegDir, "data"), { recursive: true });
+      const bigTarget = join(r17RegDir, "data/huge-reg.json");
+      writeFileSync(bigTarget, `{"items":[${'"a",'.repeat(600_000)}"z"]}`);
+      let regSymMade = false;
+      try {
+        symlinkSync(bigTarget, join(r17RegDir, "registry.json"));
+        regSymMade = true;
+      } catch {}
+      if (regSymMade) {
+        const regRes = validateRegistryJson(r17RegDir);
+        assert.equal(regRes.valid, false, "R17-SEC-L1: oversized symlinked registry.json inside repo must fail validation");
+        assert.ok(
+          (regRes.errors || []).some((e) => /2 MB/i.test(e)),
+          `R17-SEC-L1: expected 2 MB size error, got ${JSON.stringify(regRes.errors)}`
+        );
+      }
+
+      // R20-ENG-M2: stale dsaf-ignore dsaf/deprecated-prop-used reported when reportUnusedIgnores=true and suppressed by rule "off"
+      const r20StaleDir = join(scratch, "r20-stale-deprecated-ignore");
+      mkdirSync(join(r20StaleDir, "src"), { recursive: true });
+      writeFileSync(join(r20StaleDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(join(r20StaleDir, "src/Clean.tsx"), "// dsaf-ignore dsaf/deprecated-prop-used -- legacy prop\nexport const Clean = () => <div />;\n");
+      const r20Stale = scanAdoption(r20StaleDir, { reportUnusedIgnores: true });
+      assert.equal(
+        r20Stale.findings.some((f) => f.ruleId === "dsaf/unused-ignore" && f.targetRuleId === "dsaf/deprecated-prop-used"),
+        true,
+        "R20-ENG-M2: stale deprecated-prop-used ignore must emit dsaf/unused-ignore"
+      );
+      assert.equal((r20Stale.unusedIgnores || []).length, 1, "R20-ENG-M2: unusedIgnores list populated when reportUnusedIgnores=true");
+      const r20StaleOff = scanAdoption(r20StaleDir, { reportUnusedIgnores: true, config: { rules: { "dsaf/unused-ignore": "off" } } });
+      assert.equal(r20StaleOff.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R20-ENG-M2: config.rules 'off' must suppress unused-ignore");
+      assert.equal((r20StaleOff.unusedIgnores || []).length, 0, "R20-ENG-M2: config.rules 'off' clears unusedIgnores");
+
+      // R21-ENG-M1 & R21-ENG-L3: central waiver meta-findings obey policy gating, and malformed ignore emits even without deprecated findings
+      const r21AdpDir = join(scratch, "r21-central-waiver-policy");
+      mkdirSync(join(r21AdpDir, ".dsaf"), { recursive: true });
+      mkdirSync(join(r21AdpDir, "src"), { recursive: true });
+      writeFileSync(join(r21AdpDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(join(r21AdpDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: ["legacyKind"] } }));
+      writeFileSync(
+        join(r21AdpDir, "src/Btn.tsx"),
+        'import { Button } from "@acme/ui";\nexport const Btn = () => <Button legacyKind="primary">Hi</Button>;\n'
+      );
+      writeFileSync(
+        join(r21AdpDir, "src/CleanMal.tsx"),
+        "// dsaf-ignore dsaf/no-such-rule -- typo\nexport const CleanMal = () => <div />;\n"
+      );
+      writeFileSync(
+        join(r21AdpDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/deprecated-prop-used", files: ["src/Btn.tsx"], owner: "eng", reason: "Attempt floor waiver" },
+            { rule: "dsaf/deprecated-prop-used", files: ["src/CleanMal.tsx"], owner: "eng", reason: "Expired waiver", expires: "2020-01-01" },
+          ],
+        })
+      );
+      const r21LoadedWaivers = loadWaivers(r21AdpDir);
+      const r21Base = scanAdoption(r21AdpDir, {
+        applyGatePolicy: true,
+        waivers: r21LoadedWaivers,
+        config: { rules: { "dsaf/deprecated-prop-used": "error" } },
+      });
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "R21-ENG-M1: baseline central floor waiver in adoption must emit dsaf/floor-waiver-rejected"
+      );
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-expired"),
+        true,
+        "R21-ENG-M1: baseline expired central waiver in adoption must emit dsaf/waiver-expired"
+      );
+      assert.equal(
+        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-malformed"),
+        true,
+        "R21-ENG-L3: malformed dsaf-ignore must emit dsaf/waiver-malformed even without reportUnusedIgnores or deprecated findings in that file"
+      );
+      const r21GatedOff = scanAdoption(r21AdpDir, {
+        applyGatePolicy: true,
+        waivers: r21LoadedWaivers,
+        config: { rules: { "dsaf/deprecated-prop-used": "error", "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } },
+      });
+      assert.equal(
+        r21GatedOff.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"),
+        false,
+        "R21-ENG-M1: config rules 'off' must suppress central waiver meta-findings in adoption"
+      );
+
+      // R19-SEC-L1: oversized > 2 MB .dsaf/rules.json must throw cleanly without unbounded read
+      const r19RulesDir = join(scratch, "r19-huge-rules");
+      mkdirSync(join(r19RulesDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r19RulesDir, ".dsaf/rules.json"), `{"componentSources":[${'"x",'.repeat(600_000)}"z"]}`);
+      assert.throws(
+        () => scanAdoption(r19RulesDir),
+        /2 MB/i,
+        "R19-SEC-L1: > 2 MB .dsaf/rules.json must throw 2 MB safety limit error"
+      );
     }
 
     console.log(
@@ -2648,6 +3166,10 @@ function main() {
         json: { type: "boolean", default: false },
         out: { type: "string" },
         scope: { type: "string" },
+        config: { type: "string" },
+        profile: { type: "string" },
+        "rule-set": { type: "string" },
+        "max-file-size": { type: "string" },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -2658,7 +3180,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--self-test] [--help|-h]");
+    console.log("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]");
     process.exit(0);
   }
   if (values["self-test"]) {
@@ -2683,6 +3205,10 @@ function main() {
   assertNotFlagValue(positionals[0], "<target>");
   if (values.out !== undefined) assertNotFlagValue(values.out, "--out");
   if (values.scope !== undefined) assertNotFlagValue(values.scope, "--scope");
+  if (values.config !== undefined) assertNotFlagValue(values.config, "--config");
+  if (values.profile !== undefined) assertNotFlagValue(values.profile, "--profile");
+  if (values["rule-set"] !== undefined) assertNotFlagValue(values["rule-set"], "--rule-set");
+  if (values["max-file-size"] !== undefined) assertNotFlagValue(values["max-file-size"], "--max-file-size");
 
   const absTarget = resolve(positionals[0]);
   if (!existsSync(absTarget)) {
@@ -2710,17 +3236,59 @@ function main() {
 
   let report;
   try {
-    report = scanAdoption(positionals[0], { scope: values.scope });
+    const reqMaxBytes = values["max-file-size"] !== undefined ? (() => {
+      const s = String(values["max-file-size"]).trim();
+      if (!/^\d+$/.test(s)) throw new Error(`Invalid --max-file-size '${values["max-file-size"]}'. Expected a non-negative integer.`);
+      return Number(s);
+    })() : undefined;
+    if (values.profile !== undefined) assertGateProfile(String(values.profile));
+    if (values["rule-set"] !== undefined) {
+      if (!String(values["rule-set"]).trim()) throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+      parseRuleSet(values["rule-set"]);
+    }
+    const cfgBaseDir = values.scope ? (realpathSync.native || realpathSync)(resolve(rootDir, values.scope)) : rootDir;
+    const cfg = loadEffectiveConfig(cfgBaseDir, {
+      configPath: values.config !== undefined ? resolve(values.config) : null,
+      fallbackDir: rootDir,
+    });
+    if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
+      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+    if (cfg?.locked?.includes("ruleSet") && values["rule-set"] !== undefined) {
+      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+      }
+    }
+    if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
+      throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
+    const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== rootDir ? loadWaivers(rootDir) : null);
+    const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
+    const effRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
+    report = scanAdoption(positionals[0], {
+      scope: values.scope,
+      applyGatePolicy: true,
+      config: cfg,
+      waivers,
+      profile: effProfile,
+      ruleSet: effRuleSet,
+      ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
+    });
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
-    process.exit(1);
+    process.exit(errorExitCode(err));
   }
 
   const output = values.json ? JSON.stringify(report, null, 2) + "\n" : renderAdoptionMarkdown(report);
   if (values.out) {
-    const outAbs = resolve(values.out);
-    mkdirSync(dirname(outAbs), { recursive: true });
-    writeFileSync(outAbs, output, "utf8");
+    try {
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(output);
   return exitAfterStdoutFlush(report.passed ? 0 : 1);

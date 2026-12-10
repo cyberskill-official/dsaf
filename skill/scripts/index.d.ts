@@ -1,10 +1,10 @@
 /**
- * Types for the DSAF public API (skill/scripts/index.mjs, docs/api.md). Hand-written; semver applies from 0.19.
+ * Types for the DSAF public API (skill/scripts/index.mjs, docs/api.md). Hand-written; semver applies from 2026.12.1.
  * Fields typed `unknown` exist at runtime but are not part of the promise yet.
  */
 
 export type Tier = "floor" | "reflex" | "finish";
-export type Severity = "error" | "warning" | "note";
+export type Severity = "error" | "warning" | "note" | "info";
 export type GateProfile = "wcag22-aa" | "wcag21-aa" | "design-system" | "strict";
 export type FailOn = Tier | "none";
 
@@ -95,12 +95,20 @@ export interface Config {
   hash: string;
   profile?: GateProfile;
   ruleSet?: string;
-  rules: Record<string, "off" | "note" | "warning" | "error" | (string & {})>;
+  rules: Record<string, "off" | "warn" | "error" | (string & {})>;
   ignores: string[];
   failOnUnanalysed?: boolean;
   maxFileSize?: number;
   allowFloorWaivers?: boolean;
   locked: string[];
+}
+
+export type InlineConfig = Partial<Config>;
+
+export interface Waivers {
+  file?: string;
+  dir: string;
+  entries: unknown[];
 }
 
 export interface AuditOptions {
@@ -111,19 +119,19 @@ export interface AuditOptions {
   failOnUnanalysed?: boolean;
   /** Path to a dsaf.config.json; default is discovery upward from the target. */
   configPath?: string;
-  /** A loaded config, or null to run without one. */
-  config?: Config | null;
+  /** A loaded config (or inline Partial<Config>), or null to run without one. */
+  config?: Config | InlineConfig | null;
   /** Loaded waivers, or null to run without the central waiver file. */
-  waivers?: object | null;
+  waivers?: Waivers | null;
   /** Only rules that existed in this DSAF version gate. */
-  ruleSet?: string;
+  ruleSet?: string | [number, number] | [number, number, number];
   /** Sub-directory of the target to audit. */
   scope?: string;
   dsCss?: string | string[];
   includeDemos?: boolean;
   reportUnusedIgnores?: boolean;
   rtl?: boolean;
-  /** Files to write. Nothing is written unless one of these is set. */
+  /** Files or cache directories to write/use (`outDir`, report files, `findingsNdjsonPath`, `cacheDir`). Nothing is written unless set. */
   outDir?: string;
   sarifPath?: string;
   junitPath?: string;
@@ -131,12 +139,25 @@ export interface AuditOptions {
   metricsPath?: string;
   wcagSummaryPath?: string;
   htmlPath?: string;
+  findingsNdjsonPath?: string;
+  cacheDir?: string;
   sarifMaxResults?: number;
   designMdPath?: string;
   figmaPath?: string;
   /** Runtime (browser) checks; needs Playwright installed by the caller. */
   url?: string;
   routes?: string;
+  jobs?: number | "auto";
+  maxFileSize?: number;
+  maxFileBytes?: number;
+  allowSoftSkip?: boolean;
+  failOnNew?: boolean;
+  failOnSoftSkip?: boolean;
+  failOnUnusedIgnores?: boolean;
+  findingBaselinePath?: string;
+  changed?: string;
+  ratchetTolerance?: number;
+  crossOsRatchet?: boolean;
   /** Other `dsaf audit` flags in camelCase; accepted, not yet part of the promise. */
   [key: string]: unknown;
 }

@@ -19,10 +19,12 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const CONFIG_VERSION = "2026.12.4";
@@ -35,8 +37,7 @@ const fail = (file, msg) => {
   throw new Error(escCtl(`${file}: ${msg}`)); // keys, rule ids, extends specs and JSON.parse snippets come from the file: no control character reaches a log
 };
 
-/** Nearest config from startDir up to (and including) the repository root; never above it. */
-export function findConfig(startDir) {
+function resolveRepoChain(startDir) {
   let dir = resolve(startDir);
   if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
   const chain = [];
@@ -49,14 +50,78 @@ export function findConfig(startDir) {
       break;
     }
   }
+  return { chain, repoRoot: chain[chain.length - 1] };
+}
+
+function canonClosestRealpath(targetPath) {
+  let cur = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return cur;
+    tail.unshift(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+    cur = parent;
+  }
+  try {
+    return join(realpathSync(cur), ...tail);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function sameCanonPath(a, b) {
+  return process.platform === "darwin" || process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isWithinBoundary(boundaryReal, targetPath) {
+  const targetReal = canonClosestRealpath(targetPath);
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const b = ci ? boundaryReal.toLowerCase() : boundaryReal;
+  const t = ci ? targetReal.toLowerCase() : targetReal;
+  const rel = relative(b, t);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** Nearest config from startDir up to (and including) the repository root; never above it. */
+export function findConfig(startDir) {
+  const { chain, repoRoot } = resolveRepoChain(startDir);
+  let repoReal;
+  try {
+    repoReal = realpathSync(repoRoot);
+  } catch {
+    repoReal = resolve(repoRoot);
+  }
   for (const d of chain) {
     const p = join(d, CONFIG_FILE);
-    if (existsSync(p)) return p;
+    let st = null;
+    try {
+      st = lstatSync(p);
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        fail(p, `cannot be accessed (${err?.code || err?.message || "error"})`);
+      }
+    }
+    if (!st) continue;
+    if (!isWithinBoundary(repoReal, p)) {
+      fail(p, `config resolves outside repository root (${repoRoot})`);
+    }
+    if (!existsSync(p)) {
+      fail(p, "config is a broken symlink or unreadable");
+    }
+    return p;
   }
   return null;
 }
 
 function readOne(file) {
+  let st;
+  try {
+    st = statSync(file);
+  } catch (err) {
+    fail(file, `cannot be read (${err.message})`);
+  }
+  if (!st.isFile()) fail(file, "must be a regular file");
+  if (st.size > 262_144) fail(file, `exceeds 256 KiB size limit (${st.size} bytes)`);
   let json;
   try {
     json = JSON.parse(readFileSync(file, "utf8"));
@@ -80,16 +145,29 @@ function readOne(file) {
   return json;
 }
 
-function resolveExtends(spec, fromFile) {
+function resolveExtends(spec, fromFile, boundaryReal = null) {
+  if (spec.includes("\0")) fail(fromFile, `invalid "extends" specifier`);
   const base = dirname(fromFile);
   if (spec.startsWith(".") || isAbsolute(spec)) {
     const p = resolve(base, spec);
-    return existsSync(p) && statSync(p).isDirectory() ? join(p, CONFIG_FILE) : p;
+    const resolved = existsSync(p) && statSync(p).isDirectory() ? join(p, CONFIG_FILE) : p;
+    if (boundaryReal && !isWithinBoundary(boundaryReal, resolved)) {
+      fail(fromFile, `"extends" target "${spec}" escapes repository root`);
+    }
+    return resolved;
   }
   // Bare specifier: an installed package that ships a dsaf.config.json (or the file path inside one).
   for (let cur = base; ; cur = dirname(cur)) {
+    if (boundaryReal && !isWithinBoundary(boundaryReal, cur)) break;
     const p = join(cur, "node_modules", spec);
-    if (existsSync(p)) return statSync(p).isDirectory() ? join(p, CONFIG_FILE) : p;
+    if (existsSync(p)) {
+      const resolved = statSync(p).isDirectory() ? join(p, CONFIG_FILE) : p;
+      if (boundaryReal && !isWithinBoundary(boundaryReal, resolved)) {
+        fail(fromFile, `"extends" package "${spec}" resolves outside repository root`);
+      }
+      return resolved;
+    }
+    if (boundaryReal && sameCanonPath(canonClosestRealpath(cur), boundaryReal)) break;
     if (dirname(cur) === cur) break;
   }
   return fail(fromFile, `cannot resolve "extends": "${spec}" (not a path and not found in node_modules)`);
@@ -100,13 +178,45 @@ const RANK = { off: 0, warn: 1, error: 2 };
 /** A locked name may only be kept or strengthened: `cand` (the values a config brings) is checked against `base` (what was merged before it, with its locks). */
 function assertLocks(cand, base, file) {
   for (const name of base.locked) {
-    const by = base.lockedBy[name];
+    const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
     for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
-    if (cand.rules && cand.rules[name] !== undefined && RANK[cand.rules[name]] < RANK[base.rules[name] ?? "error"]) {
-      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${cand.rules[name]}"`);
+    const candRuleVal = cand.rules && Object.prototype.hasOwnProperty.call(cand.rules, name) ? cand.rules[name] : undefined;
+    const baseRuleVal = Object.prototype.hasOwnProperty.call(base.rules, name) ? base.rules[name] : undefined;
+    if (candRuleVal !== undefined && RANK[candRuleVal] < RANK[baseRuleVal ?? "error"]) {
+      fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${candRuleVal}"`);
+    }
+  }
+}
+
+/** Verify a standalone config object does not weaken or drop any setting locked by a workspace config. */
+export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "config") {
+  if (!lockedBaseCfg || !Array.isArray(lockedBaseCfg.locked) || lockedBaseCfg.locked.length === 0) return;
+  if (!candidateCfg || typeof candidateCfg !== "object") return;
+  const by = lockedBaseCfg.path || "workspace config";
+  const baseRules = lockedBaseCfg.rules || {};
+  const candRules = candidateCfg.rules || {};
+  for (const name of lockedBaseCfg.locked) {
+    if (name === "profile") {
+      if (candidateCfg.profile !== lockedBaseCfg.profile) {
+        fail(label, `"profile" is locked to ${lockedBaseCfg.profile === undefined ? "unset" : `"${lockedBaseCfg.profile}"`} by ${by}`);
+      }
+      continue;
+    }
+    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"].includes(name)) {
+      const valOf = (obj) => (name === "ignores" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
+      if (JSON.stringify(valOf(candidateCfg)) !== JSON.stringify(valOf(lockedBaseCfg))) {
+        fail(label, `"${name}" is locked by ${by}`);
+      }
+      continue;
+    }
+    const hasBaseRule = Object.prototype.hasOwnProperty.call(baseRules, name) && baseRules[name] !== undefined;
+    const baseLvl = hasBaseRule ? baseRules[name] : "error";
+    const candLvl = Object.prototype.hasOwnProperty.call(candRules, name) ? candRules[name] : undefined;
+    if (hasBaseRule ? candLvl === undefined || RANK[candLvl] < RANK[baseLvl] : candLvl !== undefined && RANK[candLvl] < RANK[baseLvl]) {
+      fail(label, `rule "${name}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
     }
   }
 }
@@ -121,31 +231,58 @@ function siblingView(a, b) {
   };
 }
 
-function loadChain(file, seen = []) {
-  if (seen.includes(file)) fail(file, `"extends" cycle: ${[...seen, file].join(" -> ")}`);
+const appendUnique = (arr, extra) => {
+  const seen = new Set(arr);
+  const out = [...arr];
+  for (const x of extra) {
+    if (!seen.has(x)) {
+      seen.add(x);
+      out.push(x);
+    }
+  }
+  return out;
+};
+
+function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map(), budget: { visits: 0, limit: 256 } }) {
+  const canon = canonClosestRealpath(file);
+  if (boundaryReal && !isWithinBoundary(boundaryReal, file)) {
+    fail(seen[seen.length - 1] || file, `config path resolves outside repository root: ${file}`);
+  }
+  if (seen.some((s) => sameCanonPath(canonClosestRealpath(s), canon))) fail(file, `"extends" cycle: ${[...seen, file].join(" -> ")}`);
   if (seen.length > 8) fail(file, `"extends" chain is deeper than 8`);
+  ctx.budget.visits++;
+  if (ctx.budget.visits > ctx.budget.limit) fail(file, `"extends" DAG expansion exceeded ${ctx.budget.limit} visits`);
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const memoKey = ciFs ? canon.toLowerCase() : canon;
+  if (ctx.memo.has(memoKey)) {
+    const cached = ctx.memo.get(memoKey);
+    if (seen.length + cached.maxSubDepth > 8) fail(file, `"extends" chain is deeper than 8`);
+    return cached;
+  }
   if (!existsSync(file)) fail(seen[seen.length - 1] || file, `extended config not found: ${file}`);
   const own = readOne(file);
   const parents = own.extends === undefined ? [] : Array.isArray(own.extends) ? own.extends : [own.extends];
   let merged = { rules: {}, ignores: [], locked: [], lockedBy: {}, sources: [] };
+  let maxSubDepth = 0;
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
-    const parent = loadChain(resolveExtends(spec, file), [...seen, file]);
+    const parent = loadChain(resolveExtends(spec, file, boundaryReal), [...seen, file], boundaryReal, ctx);
+    maxSubDepth = Math.max(maxSubDepth, 1 + (parent.maxSubDepth || 0));
     // Locks hold between sibling parents too: a later parent may not lower what an earlier one locked, and a value an
     // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
     for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"]) if (parent[k] !== undefined) delete survives[k];
-    survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => parent.rules[id] === undefined));
+    survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     merged = {
       ...merged,
       ...parent,
       rules: { ...merged.rules, ...parent.rules },
-      ignores: [...merged.ignores, ...parent.ignores],
-      locked: [...merged.locked, ...parent.locked],
+      ignores: appendUnique(merged.ignores, parent.ignores),
+      locked: appendUnique(merged.locked, parent.locked),
       lockedBy: { ...merged.lockedBy, ...parent.lockedBy },
-      sources: [...merged.sources, ...parent.sources],
+      sources: appendUnique(merged.sources, parent.sources),
     };
   }
   // A locked name may only be kept or strengthened by a config that extends the one that locked it.
@@ -154,20 +291,41 @@ function loadChain(file, seen = []) {
     ...merged,
     ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
-    ignores: [...merged.ignores, ...(own.ignores || [])],
-    locked: [...new Set([...merged.locked, ...(own.locked || [])])],
+    ignores: appendUnique(merged.ignores, own.ignores || []),
+    locked: appendUnique(merged.locked, own.locked || []),
     lockedBy: { ...Object.fromEntries((own.locked || []).map((n) => [n, file])), ...merged.lockedBy },
-    sources: [...merged.sources, file],
+    sources: appendUnique(merged.sources, [file]),
+    maxSubDepth,
   };
+  ctx.memo.set(memoKey, out);
   return out;
 }
 
 /** Load the effective config for a target, or null when there is none. Throws on any invalid config. */
-export function loadConfig(startDir, { configPath = null } = {}) {
-  const file = configPath ? resolve(configPath) : findConfig(startDir);
+export function loadConfig(startDir, opts = {}) {
+  const { configPath = null, containInRepo = false } = opts ?? {};
+  if (configPath !== undefined && configPath !== null) {
+    if (typeof configPath !== "string" || !configPath.trim()) {
+      throw new Error("Config path must be a non-empty string.");
+    }
+  }
+  const hasExplicit = typeof configPath === "string" && configPath.trim().length > 0;
+  const file = hasExplicit ? resolve(configPath) : findConfig(startDir);
   if (!file) return null;
   if (!existsSync(file)) throw new Error(`Config not found: ${file}`);
-  const c = loadChain(file);
+  let boundaryReal = null;
+  if (!hasExplicit || containInRepo) {
+    const { repoRoot } = resolveRepoChain(startDir);
+    try {
+      boundaryReal = realpathSync(repoRoot);
+    } catch {
+      boundaryReal = resolve(repoRoot);
+    }
+    if (hasExplicit && !isWithinBoundary(boundaryReal, file)) {
+      fail(file, `config path resolves outside repository root (${repoRoot})`);
+    }
+  }
+  const c = loadChain(file, [], boundaryReal);
   const effective = {
     ...(c.profile !== undefined ? { profile: c.profile } : {}),
     ...(c.ruleSet !== undefined ? { ruleSet: String(c.ruleSet) } : {}),
@@ -182,22 +340,151 @@ export function loadConfig(startDir, { configPath = null } = {}) {
   return { path: file, sources: c.sources, hash, ...effective };
 }
 
+/** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
+export function loadEffectiveConfig(startDir, opts = {}) {
+  const { configPath = null, containInRepo = false, fallbackDir = null } = opts ?? {};
+  const workspaceCfg = loadConfig(startDir) || (fallbackDir && fallbackDir !== startDir ? loadConfig(fallbackDir) : null);
+  if (configPath !== undefined && configPath !== null) {
+    if (typeof configPath !== "string" || !configPath.trim()) {
+      throw new Error("Config path must be a non-empty string.");
+    }
+    const explicitCfg = loadConfig(startDir, { configPath, containInRepo });
+    if (workspaceCfg) {
+      assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(configPath));
+      const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
+      if (mergedLocked.length > (explicitCfg.locked?.length || 0)) {
+        return { ...explicitCfg, locked: mergedLocked };
+      }
+    }
+    return explicitCfg;
+  }
+  return workspaceCfg;
+}
+
+/** Compile a glob matcher (`** /`, `**`, `*`, `?`) running in guaranteed linear O(|P|*|S|) time (ReDoS-free). */
+export function compileLinearGlob(pattern, opts = {}) {
+  if (pattern === null || pattern === undefined) return () => false;
+  const { unanchored = false, dirPrefix = false, dirOnly = false, exact = false, noTailOnStar = false, caseInsensitive = false } = opts;
+  const rawPat = String(pattern);
+  let norm = rawPat.replace(/^(?:\.\/)+/, "");
+  if (dirOnly && norm.endsWith("/")) norm = norm.slice(0, -1);
+  if (unanchored && norm.startsWith("/")) norm = norm.slice(1);
+  if (!exact && (norm === "" || norm === "/" || norm === ".")) return () => false;
+  const ops = [];
+  if (unanchored) ops.push({ op: "dirEntry" }, { op: "dirLoop" });
+  for (let i = 0; i < norm.length; ) {
+    if (norm.startsWith("**/", i)) {
+      if (ops.length < 2 || ops[ops.length - 1].op !== "dirLoop") ops.push({ op: "dirEntry" }, { op: "dirLoop" });
+      i += 3;
+    } else if (norm.startsWith("**", i)) {
+      if (ops.length === 0 || ops[ops.length - 1].op !== "dbl") ops.push({ op: "dbl" });
+      i += 2;
+    } else if (norm[i] === "*") {
+      if (ops.length === 0 || ops[ops.length - 1].op !== "star") ops.push({ op: "star" });
+      i += 1;
+    } else if (norm[i] === "?") {
+      ops.push({ op: "qmark" });
+      i += 1;
+    } else {
+      const c = caseInsensitive ? norm[i].toLowerCase() : norm[i];
+      ops.push({ op: "lit", ch: c });
+      i += 1;
+    }
+  }
+  const hasDirSlashTail = !exact && (dirOnly || (dirPrefix && norm.endsWith("/")));
+  const endsWithStar = norm.endsWith("*");
+  const hasOptSlashTail = !exact && !dirOnly && !hasDirSlashTail && !(noTailOnStar && endsWithStar);
+  if (dirOnly) {
+    ops.push({ op: "lit", ch: "/" });
+    ops.push({ op: "dbl" });
+  } else if (hasDirSlashTail || (exact && norm.endsWith("**/"))) {
+    ops.push({ op: "dbl" });
+  }
+  const tailBase = ops.length;
+  const totalStates = hasOptSlashTail ? tailBase + 3 : tailBase + 1;
+  const acceptState = totalStates - 1;
+
+  const epsStep = (states) => {
+    const seen = new Uint8Array(totalStates);
+    const q = [];
+    for (const s of states) {
+      if (!seen[s]) {
+        seen[s] = 1;
+        q.push(s);
+      }
+    }
+    for (let head = 0; head < q.length; head++) {
+      const s = q[head];
+      if (s < tailBase) {
+        const op = ops[s].op;
+        if (op === "dirEntry") {
+          if (!seen[s + 2]) {
+            seen[s + 2] = 1;
+            q.push(s + 2);
+          }
+        } else if ((op === "dbl" || op === "star") && !seen[s + 1]) {
+          seen[s + 1] = 1;
+          q.push(s + 1);
+        }
+      } else if (hasOptSlashTail) {
+        if (s === tailBase && !seen[acceptState]) {
+          seen[acceptState] = 1;
+          q.push(acceptState);
+        } else if (s === tailBase + 1 && !seen[acceptState]) {
+          seen[acceptState] = 1;
+          q.push(acceptState);
+        }
+      }
+    }
+    return q;
+  };
+
+  return (input) => {
+    const raw = String(input ?? "");
+    if (exact && raw === "" && norm !== "") return false;
+    const str = caseInsensitive ? raw.toLowerCase() : raw;
+    let active = epsStep([0]);
+    for (let idx = 0; idx < str.length; idx++) {
+      const ch = str[idx];
+      const next = [];
+      for (const s of active) {
+        if (s < tailBase) {
+          const t = ops[s];
+          if (t.op === "dirEntry") {
+            next.push(s + 1);
+            if (ch === "/") next.push(s + 2);
+          } else if (t.op === "dirLoop") {
+            next.push(s);
+            if (ch === "/") next.push(s + 1);
+          } else if (t.op === "dbl") {
+            next.push(s);
+          } else if (t.op === "star") {
+            if (ch !== "/") next.push(s);
+          } else if (t.op === "qmark") {
+            if (ch !== "/") next.push(s + 1);
+          } else if (ch === t.ch) {
+            next.push(s + 1);
+          }
+        } else if (hasOptSlashTail) {
+          if (s === tailBase && ch === "/") next.push(tailBase + 1);
+          else if (s === tailBase + 1) next.push(tailBase + 1);
+        }
+      }
+      if (next.length === 0) return false;
+      active = epsStep(next);
+    }
+    return active.includes(acceptState);
+  };
+}
+
 /** `ignores` globs (`*`, `**`, `?`) against a posix path relative to the config's directory. */
 export function ignoreMatcher(config) {
   if (!config || !config.ignores || config.ignores.length === 0) return () => false;
-  const res = config.ignores.map((g) => {
-    const body = g
-      .replace(/^\.\//, "")
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replace(/\*\*\//g, "\u0000")
-      .replace(/\*\*/g, "\u0001")
-      .replace(/\*/g, "[^/]*")
-      .replace(/\?/g, "[^/]")
-      .replace(/\u0000/g, "(?:.*/)?")
-      .replace(/\u0001/g, ".*");
-    return new RegExp(`^${body}${g.endsWith("/") ? ".*" : "(?:/.*)?"}$`);
-  });
-  return (relPath) => res.some((re) => re.test(String(relPath).replace(/\\/g, "/")));
+  const matchers = config.ignores.map((g) => compileLinearGlob(g, { dirPrefix: true }));
+  return (relPath) => {
+    const p = String(relPath).replace(/\\/g, "/");
+    return matchers.some((fn) => fn(p));
+  };
 }
 
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
@@ -205,12 +492,15 @@ export function applyConfigRules(findings, config) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
   const out = [];
   for (const f of findings) {
-    const lvl = f && config.rules[f.ruleId];
+    const lvl =
+      f && typeof f.ruleId === "string" && Object.prototype.hasOwnProperty.call(config.rules, f.ruleId)
+        ? config.rules[f.ruleId]
+        : undefined;
     if (lvl === "off") continue;
-    if (lvl === "warn" && f.tier !== "reflex") out.push({ ...f, tier: "reflex", severity: "warning", demotedBy: `profile:config ${config.hash}` });
+    if (lvl === "warn" && f.tier !== "reflex") out.push({ ...f, tier: "reflex", severity: "warning", demotedBy: `profile:config ${config.hash || "inline"}` });
     else if (lvl === "error" && f.tier !== "floor") {
       const { demotedBy: _dropped, ...rest } = f;
-      out.push({ ...rest, tier: "floor", severity: "error", raisedBy: `config ${config.hash}` });
+      out.push({ ...rest, tier: "floor", severity: "error", raisedBy: `config ${config.hash || "inline"}` });
     } else out.push(f);
   }
   return out;
@@ -225,61 +515,88 @@ function runSelfTest() {
     };
     mkdirSync(join(root, "repo", ".git"), { recursive: true });
     w("dsaf.config.json", { profile: "strict" }); // above the repository root: must never be read
-    w("org/dsaf.config.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error", "dsaf/hardcoded-color": "warn" }, locked: ["profile", "dsaf/a11y-image-alt"] });
-    w("repo/dsaf.config.json", { extends: "../org", rules: { "dsaf/hardcoded-color": "off", "dsaf/craft-tiny-text": "error" }, ignores: ["legacy/**", "**/*.gen.css"] });
-    mkdirSync(join(root, "repo", "packages", "web"), { recursive: true });
+    w("outside-org/dsaf.config.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" } });
+    w("node_modules/@evil/pkg/dsaf.config.json", { profile: "strict" });
+    w("repo/org/dsaf.config.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error", "dsaf/hardcoded-color": "warn" }, locked: ["profile", "dsaf/a11y-image-alt"] });
+    w("repo/packages/web/dsaf.config.json", { extends: "../../org", rules: { "dsaf/hardcoded-color": "off", "dsaf/craft-tiny-text": "error" }, ignores: ["legacy/**", "**/*.gen.css"] });
+    mkdirSync(join(root, "repo", "packages", "web", "src"), { recursive: true });
 
-    const cfg = loadConfig(join(root, "repo", "packages", "web"));
-    assert.equal(cfg.path, join(root, "repo", "dsaf.config.json"), "nearest config up to the repo root");
+    const cfg = loadConfig(join(root, "repo", "packages", "web", "src"), null);
+    assert.equal(cfg.path, join(root, "repo", "packages", "web", "dsaf.config.json"), "nearest config up to the repo root");
     assert.equal(cfg.profile, "wcag22-aa");
     assert.deepEqual(cfg.rules, { "dsaf/a11y-image-alt": "error", "dsaf/craft-tiny-text": "error", "dsaf/hardcoded-color": "off" });
     assert.match(cfg.hash, /^[0-9a-f]{12}$/);
-    assert.equal(loadConfig(join(root, "repo")).hash, cfg.hash, "hash depends on content, not on where it is loaded from");
+    assert.equal(loadConfig(join(root, "repo", "packages", "web")).hash, cfg.hash, "hash depends on content, not on where it is loaded from");
+    assert.throws(() => loadConfig(join(root, "repo"), { configPath: "   " }), /non-empty string/);
 
-    rmSync(join(root, "repo", "dsaf.config.json"));
-    assert.equal(loadConfig(join(root, "repo", "packages", "web")), null, "a config above the repository root is not used");
+    rmSync(join(root, "repo", "packages", "web", "dsaf.config.json"));
+    assert.equal(loadConfig(join(root, "repo", "packages", "web", "src")), null, "a config above the repository root is not used");
 
-    w("repo/dsaf.config.json", { extends: "../org", rules: { "dsaf/a11y-image-alt": "off" } });
-    assert.throws(() => loadConfig(join(root, "repo")), /locked by .*org/);
-    w("repo/dsaf.config.json", { extends: "../org", profile: "strict" });
-    assert.throws(() => loadConfig(join(root, "repo")), /"profile" is locked/);
+    w("repo/packages/web/dsaf.config.json", { extends: "../../org", rules: { "dsaf/a11y-image-alt": "off" } });
+    assert.throws(() => loadConfig(join(root, "repo", "packages", "web")), /locked by .*org/);
+    w("repo/packages/web/dsaf.config.json", { extends: "../../org", profile: "strict" });
+    assert.throws(() => loadConfig(join(root, "repo", "packages", "web")), /"profile" is locked/);
     w("repo/dsaf.config.json", { rulez: {} });
     assert.throws(() => loadConfig(join(root, "repo")), /unknown key "rulez"/);
     w("repo/dsaf.config.json", { allowFloorWaivers: "yes" });
     assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" must be true or false/);
     w("repo/dsaf.config.json", { allowFloorWaivers: true });
     assert.equal(loadConfig(join(root, "repo")).allowFloorWaivers, true, "D5: Floor exceptions via .dsaf/waivers.json are opt-in");
-    w("org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
-    w("repo/dsaf.config.json", { extends: "../org", allowFloorWaivers: true });
+    w("repo/org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
+    w("repo/dsaf.config.json", { extends: "./org", allowFloorWaivers: true });
     assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" is locked/);
     // A second parent may not weaken what the first one locked, in either order; a harmless second parent is fine.
-    w("org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, locked: ["profile", "dsaf/a11y-image-alt", "allowFloorWaivers"], allowFloorWaivers: false });
+    w("repo/org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, locked: ["profile", "dsaf/a11y-image-alt", "allowFloorWaivers"], allowFloorWaivers: false });
     for (const [weak, re] of [[{ profile: "design-system" }, /"profile" is locked by .*org/], [{ rules: { "dsaf/a11y-image-alt": "off" } }, /rule "dsaf\/a11y-image-alt" is locked by .*org/], [{ allowFloorWaivers: true }, /"allowFloorWaivers" is locked by .*org/]]) {
       w("repo/weak.json", weak);
-      w("repo/dsaf.config.json", { extends: ["../org", "./weak.json"] });
+      w("repo/dsaf.config.json", { extends: ["./org", "./weak.json"] });
       assert.throws(() => loadConfig(join(root, "repo")), re, "a later sibling parent cannot weaken a lock");
     }
-    w("org/dsaf.config.json", { locked: ["allowFloorWaivers", "dsaf/a11y-image-alt"] });
+    w("repo/org/dsaf.config.json", { locked: ["allowFloorWaivers", "dsaf/a11y-image-alt"] });
     w("repo/weak.json", { allowFloorWaivers: true });
-    w("repo/dsaf.config.json", { extends: ["./weak.json", "../org"] });
+    w("repo/dsaf.config.json", { extends: ["./weak.json", "./org"] });
     assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" is locked by .*org/, "an earlier sibling's value does not survive a lock that leaves the name unset");
-    w("org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "warn" }, ignores: ["vendor/**"], locked: ["profile", "dsaf/a11y-image-alt", "ignores"] });
-    w("repo/weak.json", { extends: "../org", rules: { "dsaf/a11y-image-alt": "error", "dsaf/hardcoded-color": "off" } });
-    w("repo/dsaf.config.json", { extends: ["../org", "./weak.json"] });
+    w("repo/org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "warn" }, ignores: ["vendor/**"], locked: ["profile", "dsaf/a11y-image-alt", "ignores"] });
+    w("repo/weak.json", { extends: "./org", rules: { "dsaf/a11y-image-alt": "error", "dsaf/hardcoded-color": "off" } });
+    w("repo/dsaf.config.json", { extends: ["./org", "./weak.json"] });
     assert.deepEqual([loadConfig(join(root, "repo")).profile, loadConfig(join(root, "repo")).rules["dsaf/a11y-image-alt"]], ["strict", "error"], "a second parent that keeps or raises locked names loads");
     w("repo/dsaf.config.json", { ["bad" + String.fromCharCode(10) + "::error::x" + String.fromCharCode(27)]: 1 });
     assert.throws(() => loadConfig(join(root, "repo")), (err) => !/[\u0000-\u001f\u007f-\u009f]/.test(err.message) && err.message.includes("bad\\x0a::error::x\\x1b"), "config error text carries no control character");
-    w("org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
+    w("repo/org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
     w("repo/dsaf.config.json", "{ not json");
     assert.throws(() => loadConfig(join(root, "repo")), /cannot be read as JSON/);
     w("repo/dsaf.config.json", { extends: "./dsaf.config.json" });
     assert.throws(() => loadConfig(join(root, "repo")), /cycle/);
+
+    // Boundary confinement tests for auto-discovered configs vs explicit --config
+    w("repo/dsaf.config.json", { extends: "../outside-org" });
+    assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "auto-discovered extends ../outside must be rejected");
+    w("repo/dsaf.config.json", { extends: join(root, "outside-org/dsaf.config.json") });
+    assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "auto-discovered absolute extends outside repo must be rejected");
+    w("repo/dsaf.config.json", { extends: "@evil/pkg" });
+    assert.throws(() => loadConfig(join(root, "repo")), /cannot resolve "extends"/, "node_modules walk stops at repository root");
+    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/sym-ext.json"));
+    w("repo/dsaf.config.json", { extends: "./sym-ext.json" });
+    assert.throws(() => loadConfig(join(root, "repo")), /escapes repository root/, "symlinked extends escaping repo must be rejected");
+    w("repo/huge.json", JSON.stringify({ ignores: ["a/".repeat(300000)] }));
+    w("repo/dsaf.config.json", { extends: "./huge.json" });
+    assert.throws(() => loadConfig(join(root, "repo")), /256 KiB/, "oversized config must be rejected");
+    w("repo/dsaf.config.json", { extends: "../outside-org" });
+    const explicitCfg = loadConfig(join(root, "repo"), { configPath: join(root, "repo/dsaf.config.json") });
+    assert.equal(explicitCfg.profile, "wcag22-aa", "explicit --config may extend outside repository root");
+    rmSync(join(root, "repo/dsaf.config.json"));
+    symlinkSync(join(root, "outside-org/dsaf.config.json"), join(root, "repo/dsaf.config.json"));
+    assert.throws(() => loadConfig(join(root, "repo")), /outside repository root/, "symlinked dsaf.config.json escaping repo must be rejected");
 
     const m = ignoreMatcher({ ignores: ["legacy/**", "**/*.gen.css", "docs/"] });
     assert.deepEqual(
       ["legacy/a.css", "src/legacy/a.css", "src/x.gen.css", "x.gen.css", "docs/a/b.html", "src/a.css"].map(m),
       [true, false, true, true, true, false]
     );
+    const redosMatcher = ignoreMatcher({ ignores: ["**/**/*/**/**/*/**/target.css"] });
+    const t0 = Date.now();
+    assert.equal(redosMatcher("a/".repeat(40) + "miss.css"), false);
+    assert.ok(Date.now() - t0 < 5000, "pathological **/* glob must finish without catastrophic backtracking");
 
     const applied = applyConfigRules(
       [
@@ -290,6 +607,149 @@ function runSelfTest() {
       { hash: "abc", rules: { "dsaf/hardcoded-color": "off", "dsaf/craft-tiny-text": "error", "dsaf/a11y-label": "warn" } }
     );
     assert.deepEqual(applied.map((f) => `${f.ruleId}:${f.tier}`), ["dsaf/craft-tiny-text:floor", "dsaf/a11y-label:reflex"]);
+    const inlineRaised = applyConfigRules([{ ruleId: "dsaf/craft-tiny-text", tier: "reflex" }], { rules: { "dsaf/craft-tiny-text": "error" } });
+    assert.equal(inlineRaised[0].raisedBy, "config inline", "R8-ENG-M2: inline config without hash must emit 'config inline', not 'config undefined'");
+    // R9-ENG-H1: **/ must enforce directory boundary and must not match arbitrary substring suffixes
+    const mBtn = compileLinearGlob("**/button.tsx", { dirPrefix: true });
+    assert.equal(mBtn("button.tsx"), true);
+    assert.equal(mBtn("src/button.tsx"), true);
+    assert.equal(mBtn("src/ui/button.tsx"), true);
+    assert.equal(mBtn("src/my-button.tsx"), false);
+    assert.equal(mBtn("my-button.tsx"), false);
+    const mDist = compileLinearGlob("**/dist/**", { dirPrefix: true });
+    assert.equal(mDist("dist/a.css"), true);
+    assert.equal(mDist("packages/ui/dist/a.css"), true);
+    assert.equal(mDist("src/redist/a.css"), false);
+    assert.equal(mDist("distributable/a.css"), false);
+    const mMid = compileLinearGlob("a/**/b", { exact: true });
+    assert.equal(mMid("a/b"), true);
+    assert.equal(mMid("a/x/b"), true);
+    assert.equal(mMid("a/x/y/b"), true);
+    assert.equal(mMid("a/xb"), false);
+    assert.equal(mMid("a/x/yb"), false);
+    const mUnanc = compileLinearGlob("button.tsx", { unanchored: true, exact: true });
+    assert.equal(mUnanc("button.tsx"), true);
+    assert.equal(mUnanc("src/button.tsx"), true);
+    assert.equal(mUnanc("src/my-button.tsx"), false);
+
+    // R10-SEC-H1 & R10-ENG-H1: DAG extends memoization/budget, containInRepo, assertConfigRespectsLocks, and "./"/null/exact globs
+    for (let li = 0; li <= 8; li++) {
+      const obj = li === 8
+        ? { profile: "strict" }
+        : { extends: Array.from({ length: 5 }, () => `./c${li + 1}.json`) };
+      w(`repo/dag/c${li}.json`, obj);
+    }
+    const tDag0 = performance.now();
+    const dagCfg = loadConfig(join(root, "repo/dag"), { configPath: join(root, "repo/dag/c0.json") });
+    assert.equal(dagCfg.profile, "strict");
+    assert.ok(performance.now() - tDag0 < 2500, "R10-SEC-H1: 9-layer fan-out 5 diamond extends DAG must memoize in <2500ms");
+    const wideExt = { extends: Array.from({ length: 300 }, () => "./c8.json") };
+    w("repo/dag/wide.json", wideExt);
+    assert.throws(() => loadConfig(join(root, "repo/dag"), { configPath: join(root, "repo/dag/wide.json") }), /budget|visits/i);
+    assert.throws(
+      () => loadConfig(join(root, "repo"), { configPath: join(root, "outside-org/dsaf.config.json"), containInRepo: true }),
+      /outside repository root/
+    );
+    w("repo/lock-base/dsaf.config.json", {
+      profile: "wcag22-aa",
+      rules: { "dsaf/a11y-image-alt": "error" },
+      maxFileSize: 500000,
+      allowFloorWaivers: false,
+      locked: ["profile", "dsaf/a11y-image-alt", "maxFileSize", "allowFloorWaivers"],
+    });
+    const repoLockCfg = loadConfig(join(root, "repo/lock-base"));
+    assert.throws(
+      () => assertConfigRespectsLocks({ profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false }, repoLockCfg, "lax.json"),
+      /locked/
+    );
+    assert.throws(
+      () => assertConfigRespectsLocks({ profile: "wcag22-aa", rules: {}, maxFileSize: 500000, allowFloorWaivers: false }, repoLockCfg, "omitted-rule.json"),
+      /locked/
+    );
+    assert.throws(
+      () => assertConfigRespectsLocks({ profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 100000, allowFloorWaivers: false }, repoLockCfg, "changed-size.json"),
+      /locked/
+    );
+    assert.doesNotThrow(
+      () => assertConfigRespectsLocks({ profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false }, repoLockCfg, "matching.json")
+    );
+    const orgLockCfg = loadConfig(join(root, "repo/org"));
+    assert.throws(
+      () => assertConfigRespectsLocks({ allowFloorWaivers: true }, orgLockCfg, "org-waiver.json"),
+      /locked/
+    );
+    w("repo/lock-base/lax.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false });
+    assert.throws(
+      () => loadEffectiveConfig(join(root, "repo/lock-base"), { configPath: join(root, "repo/lock-base/lax.json") }),
+      /locked/,
+      "R11-ENG-H1: loadEffectiveConfig must reject explicit configPath weakening locked workspace config"
+    );
+    w("repo/lock-base/strict-ok.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false });
+    const okEff = loadEffectiveConfig(join(root, "repo/lock-base"), { configPath: join(root, "repo/lock-base/strict-ok.json") });
+    assert.equal(okEff.profile, "wcag22-aa");
+    assert.deepEqual(
+      okEff.locked,
+      ["allowFloorWaivers", "dsaf/a11y-image-alt", "maxFileSize", "profile"],
+      "R12-SEC-H3: explicit configPath must inherit workspaceCfg.locked so downstream gates stay locked"
+    );
+    w("repo/lock-implicit/dsaf.config.json", { locked: ["dsaf/a11y-image-alt"] });
+    assert.equal(
+      loadEffectiveConfig(join(root, "repo/lock-implicit"), { configPath: join(root, "repo/lock-implicit/dsaf.config.json") }).locked[0],
+      "dsaf/a11y-image-alt",
+      "R12-ENG-H2: passing workspace own configPath with locked implicit rule must not throw"
+    );
+    assert.equal(ignoreMatcher({ ignores: ["./", "././", ".", ""] })("a.css"), false, "R10-ENG-H1: ./ and empty ignores must not match files");
+    assert.equal(compileLinearGlob(null, { dirPrefix: true })("a.css"), false, "R10-ENG-H1: null pattern must not crash");
+    assert.equal(compileLinearGlob(null, { exact: true })(""), false, "R10-ENG-H1: exact null pattern must not match empty string");
+    assert.equal(ignoreMatcher({ ignores: [""] })("/a.css"), false, "R10-ENG-H1: empty ignore must match nothing");
+    assert.equal(compileLinearGlob("**/", { exact: true })(""), false, "R10-ENG-H1: exact **/ must not match empty string");
+    assert.equal(compileLinearGlob("a/**/", { exact: true })("a/b"), true, "R10-ENG-H1: exact a/**/ must match files inside a/");
+    assert.doesNotThrow(
+      () => assertConfigRespectsLocks({ rules: {} }, { locked: ["toString", "constructor"], rules: {}, path: "locked.json" }),
+      "R17-SEC-L3: Object.prototype property names in locked rules must not crash"
+    );
+    w("repo/lock-proto-base/dsaf.config.json", { locked: ["toString", "constructor"] });
+    w("repo/lock-proto-child/dsaf.config.json", { extends: "../lock-proto-base/dsaf.config.json", rules: {} });
+    assert.deepEqual(
+      loadConfig(join(root, "repo/lock-proto-child")).locked,
+      ["constructor", "toString"],
+      "R17-SEC-L3: extends inheritance with prototype property names in locked must use own-property lookup"
+    );
+    w("repo/sib-proto-a/dsaf.config.json", { rules: { toString: "warn" } });
+    w("repo/sib-proto-b/dsaf.config.json", { locked: ["toString"] });
+    w("repo/sib-proto-child/dsaf.config.json", { extends: ["../sib-proto-a/dsaf.config.json", "../sib-proto-b/dsaf.config.json"] });
+    assert.throws(
+      () => loadConfig(join(root, "repo/sib-proto-child")),
+      /locked/i,
+      "R18-SEC-L1: sibling extends surviving rules check must use own-property lookup"
+    );
+
+    // R19-ENG-H2: applyConfigRules must ignore Object.prototype keys like toString / constructor
+    const r19Out = applyConfigRules(
+      [
+        { ruleId: "toString", tier: "reflex", severity: "warning" },
+        { ruleId: "constructor", tier: "floor", severity: "error" },
+      ],
+      { rules: { "dsaf/hardcoded-color": "off" }, hash: "test19" }
+    );
+    assert.deepEqual(
+      r19Out.map((f) => f.ruleId),
+      ["toString", "constructor"],
+      "R19-ENG-H2: applyConfigRules must not treat Object.prototype methods as rule configs"
+    );
+
+    if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+      const eaccesDir = join(root, "repo", "eacces-cfg");
+      const eaccesSub = join(eaccesDir, "sub");
+      mkdirSync(eaccesSub, { recursive: true });
+      writeFileSync(join(eaccesDir, "dsaf.config.json"), JSON.stringify({ profile: "strict" }));
+      chmodSync(eaccesDir, 0o000);
+      try {
+        assert.throws(() => findConfig(eaccesSub), /cannot be accessed/, "R24-SEC-L5: non-ENOENT lstatSync errors must fail closed");
+      } finally {
+        chmodSync(eaccesDir, 0o755);
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -297,17 +757,36 @@ function runSelfTest() {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.includes("--self-test")) process.exit(runSelfTest());
-  if (process.argv.includes("--help") || process.argv.includes("-h")) {
-    console.log("Usage: dsaf config [dir]\nPrints the effective dsaf.config.json for <dir> (default: current directory) as JSON, with `extends` resolved; prints null when no config applies. Exit 2 on an invalid config.");
+if (isDirectCliEntry(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: true,
+      options: {
+        "self-test": { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (err) {
+    emitErrorJsonAndExit(2, safeErr(err), argv);
+  }
+  if (values["self-test"]) process.exit(runSelfTest());
+  if (values.help) {
+    console.log("Usage: dsaf config [dir] [--json]\nPrints the effective dsaf.config.json for <dir> (default: current directory) as JSON, with `extends` resolved; prints null when no config applies. Exit 2 on an invalid config.");
     process.exit(0);
   }
+  if (positionals.length > 1) {
+    emitErrorJsonAndExit(2, `Unexpected positional argument '${positionals[1]}'. Pass a single [dir].`, argv);
+  }
   try {
-    const cfg = loadConfig(process.argv[2] || ".");
+    const cfg = loadConfig(positionals[0] || ".");
     console.log(JSON.stringify(cfg, null, 2));
   } catch (err) {
-    console.error(`ERROR: ${safeErr(err)}`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, safeErr(err), argv);
   }
 }

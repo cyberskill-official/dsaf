@@ -7,11 +7,30 @@ import { ACT_ASSETS as ASSETS, ACT_COMMIT, ACT_REPO, HERE, dsafVersion, fetchCor
 
 
 const args = process.argv.slice(2);
-const check = args.includes("--check");
-const actDirArg = args.includes("--act-dir") ? args[args.indexOf("--act-dir") + 1] : null;
-if (args.includes("--act-dir") && !actDirArg) {
-  console.error("--act-dir needs a path");
-  process.exit(2);
+let check = false;
+let actDirArg = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "--help" || a === "-h") {
+    console.log("Usage: node benchmarks/accuracy/run-act.mjs [--act-dir <wcag-act-rules checkout>] [--check] [--help]");
+    process.exit(0);
+  } else if (a === "--check") {
+    check = true;
+  } else if (a === "--act-dir") {
+    if (actDirArg !== null) {
+      console.error("Duplicate --act-dir flag");
+      process.exit(2);
+    }
+    const next = args[++i];
+    if (!next || next.startsWith("-")) {
+      console.error("--act-dir needs a directory path");
+      process.exit(2);
+    }
+    actDirArg = next;
+  } else {
+    console.error(`Unknown argument: ${a}`);
+    process.exit(2);
+  }
 }
 
 const actDir = actDirArg || fetchCorpus();
@@ -82,7 +101,7 @@ const act = {
   gate: {
     cleanPages: cleanPages.length,
     cleanPagesPassing,
-    cleanPassShare: +(cleanPagesPassing / cleanPages.length).toFixed(4),
+    cleanPassShare: cleanPages.length > 0 ? +(cleanPagesPassing / cleanPages.length).toFixed(4) : 0,
     allPagesPassing: all.filter((c) => c.passed).length,
     topBlockers: [...blockers].map(([rule, pages]) => ({ rule, pages })).sort((a, b) => b.pages - a.pages || (a.rule < b.rule ? -1 : 1)).slice(0, 5),
   },
@@ -101,15 +120,46 @@ if (!check) {
   console.log("Wrote benchmarks/accuracy/scorecard.json and SCORECARD.md");
 } else {
   const old = readScorecard().act;
-  if (!old) {
-    console.error("--check: scorecard.json has no committed ACT section. Run without --check first.");
+  if (
+    !old ||
+    !Array.isArray(old.rules) ||
+    !Number.isFinite(old.totals?.consistent) ||
+    !Number.isFinite(old.totals?.partial) ||
+    !Number.isFinite(old.totals?.inconsistent) ||
+    !Number.isFinite(old.totals?.inconsistentGating) ||
+    !Number.isFinite(old.totals?.none) ||
+    !Number.isFinite(old.totals?.failedDetected) ||
+    !Number.isFinite(old.totals?.failedTotal) ||
+    old.totals.failedTotal <= 0 ||
+    !Number.isFinite(old.gate?.cleanPagesPassing) ||
+    !Number.isFinite(old.gate?.cleanPages) ||
+    old.gate.cleanPages <= 0 ||
+    !Number.isFinite(old.gate?.cleanPassShare)
+  ) {
+    console.error("--check: scorecard.json has missing or invalid 'act' section fields. Run without --check first.");
     process.exit(1);
   }
   console.log(`committed: ${line(old)}`);
   console.log(`now:       ${line(act)}`);
+  if (cleanPages.length <= 0) {
+    console.error("--check: ACT corpus produced 0 non-failing clean pages; cannot evaluate clean-page pass share.");
+    process.exit(1);
+  }
   const worse = [];
-  if (act.totals.inconsistentGating > (old.totals.inconsistentGating ?? 0)) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating ?? 0} -> ${act.totals.inconsistentGating}`);
+  if (act.totals.inconsistentGating > old.totals.inconsistentGating) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating} -> ${act.totals.inconsistentGating}`);
   if (act.totals.inconsistent > old.totals.inconsistent) worse.push(`inconsistent rules ${old.totals.inconsistent} -> ${act.totals.inconsistent}`);
+  if (act.totals.failedDetected < old.totals.failedDetected) worse.push(`detected failed cases ${old.totals.failedDetected} -> ${act.totals.failedDetected}`);
+  if (
+    Number.isFinite(old.totals.failedTotal) &&
+    old.totals.failedTotal > 0 &&
+    Number.isFinite(act.totals.failedTotal) &&
+    act.totals.failedTotal > 0 &&
+    act.totals.failedDetected / act.totals.failedTotal < old.totals.failedDetected / old.totals.failedTotal
+  ) {
+    worse.push(
+      `failed detection rate ${old.totals.failedDetected}/${old.totals.failedTotal} -> ${act.totals.failedDetected}/${act.totals.failedTotal}`
+    );
+  }
   if (act.gate.cleanPassShare < old.gate.cleanPassShare) worse.push(`clean-page pass share ${old.gate.cleanPassShare} -> ${act.gate.cleanPassShare}`);
   if (worse.length) {
     console.error(`ACCURACY REGRESSION: ${worse.join("; ")}`);

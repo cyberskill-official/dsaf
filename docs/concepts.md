@@ -36,7 +36,7 @@ Every one of DSAF's 141 rules belongs to an operational tier ([Rule Reference](r
 `--profile <name>` (or `DSAF_PROFILE` / `"profile"` in `dsaf.config.json`) determines which Floor rules are enforced as blockers in a given environment. Demoted Floor findings remain visible at `Reflex` with a `demotedBy` metadata tag.
 
 - **`wcag22-aa` (default):** Enforces Web Content Accessibility Guidelines 2.2 Level A and AA Floor rules plus tool-integrity rules (rejected waivers, scorecard regressions).
-- **`wcag21-aa`:** Same baseline as `wcag22-aa`, excluding criteria introduced specifically in WCAG 2.2 (such as Focus Not Obscured `2.4.11`, Pointer Cancellation `2.5.2`, and Label in Name `2.5.3` checks where mapped).
+- **`wcag21-aa`:** Same baseline as `wcag22-aa`, excluding criteria introduced specifically in WCAG 2.2 (such as Focus Not Obscured (Minimum) `2.4.11` and Target Size (Minimum) `2.5.8` checks where mapped).
 - **`design-system`:** Enforces everything in `wcag22-aa` plus design system governance, token contrast, React Server Component barrel safety, and engineering hygiene rules.
 - **`strict`:** Enforces every Floor rule across the entire catalog alongside `axe-core` best-practice rules.
 
@@ -80,6 +80,6 @@ In **Design System Mode (`Mode S`)**, `dsaf scorecard` enforces a **three-band a
 
 ## 7. Churn-proof baselines and cryptographic receipts
 
-- **Finding Baselines (`dsaf baseline write`):** Legacy findings are keyed by normalized file path, rule identifier, and normalized source snippet (`relPath::ruleId::normalizedValue`), or by route and story identifier for browser checks — never by raw line numbers. Refactoring or reformatting unrelated code never triggers false regressions when gating with `--finding-baseline <file> --scope new --fail-on-new`. Resolved entries are reported automatically for pruning (`dsaf baseline prune`).
+- **Finding Baselines (`dsaf baseline write`):** Legacy findings in `dsaf-finding-baseline/2` documents are keyed by structured object fields (`ruleId`, `tier`, `file`, `snippetHash`, and `occurrence` index), or by route and story identifier for browser checks — never by raw line numbers. Refactoring or reformatting unrelated code never triggers false regressions when gating with `--finding-baseline <file> --scope-new --fail-on-new`. Resolved entries are reported automatically for pruning (`dsaf baseline prune`).
 - **SHA-256 Receipts (`dsaf doctor --refresh-receipts`):** Waivers and `N/A` justifications can attach cryptographic `sha256:<64-hex>` file hashes in `evidence`. `dsaf doctor` and `dsaf check` detect modified or deleted evidence files as `dsaf/waiver-receipt-drift`.
 - **Visual-Impact Diff Classification (`dsaf classify-diff`):** Classifies unified Git diffs into `logic-only`, `appearance-only`, or `interaction-affecting` buckets so Continuous Integration workflows can route full browser and keyboard verification strictly when interaction or layout behavior changes.

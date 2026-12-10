@@ -50,7 +50,7 @@ W3C ACT cases are fetched from `w3c/wcag-act-rules` (commit pinned in `../accura
 
 ## Scoring methodology
 
-- **Strict rule (headline metrics):** A page counts as reported if the tool emits at least one violation- or error-level finding mapped to a Web Content Accessibility Guidelines (WCAG) Level A or AA requirement. Advisory, best-practice, `needsReview`, `cantTell`, `incomplete`, `warning`, and `notice` results are excluded. A reported defect page counts as a true positive; a reported clean page counts as a false positive.
+- **Strict rule (headline metrics):** For the seven other tools (and for `axe/*` findings emitted by DSAF), a page counts as reported if the tool emits at least one violation- or error-level finding mapped to a Web Content Accessibility Guidelines (WCAG) Level A or AA requirement. Advisory, best-practice, `needsReview`, `cantTell`, `incomplete`, `warning`, and `notice` results do not count. For DSAF's own rules, every `Floor` and `Reflex` finding counts (some enforce visual craft or design-system engineering beyond WCAG Level A or AA). A reported defect page counts as a true positive; a reported clean page counts as a false positive.
 - **Loose variant (sensitivity check in `results.json`):** Counts any error- or warning-level finding regardless of WCAG A/AA mapping (still excluding `needsReview`, `cantTell`, `incomplete`, and `notice`).
 
 | Tool | Strict inclusion | Loose variant adds |

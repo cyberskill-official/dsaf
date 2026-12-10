@@ -47,7 +47,7 @@ jobs:
 
 Run `dsaf setup --with-ci` to generate `.github/workflows/dsaf-gate.yml` pinned to the exact installed release (pass `--track-latest` to use the floating `@v2026` tag instead). Outputs `audit-summary.json` and `audit-summary.md` are placed in `out-dir` (default `dsaf-audit-output`), and the SARIF report is written to `sarif-file` (default `dsaf.sarif`).
 
-Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`.
+Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. Fatal failures (`audit-exit` or `doctor-exit` `>= 2`, or a missing `audit-summary.json` / `doctor.json`) fail immediately with exit code `2` or `3` before SARIF upload, pull request comment, or the final Floor gate step. With `fail-on-floor: "true"`, the final gate step exits `1` when the audit (or `doctor`, with `run-doctor`) exited `1` or reported a Floor finding; the audit's own exit code appears in the error message.
 
 ### Direct command-line workflow (custom report uploads)
 

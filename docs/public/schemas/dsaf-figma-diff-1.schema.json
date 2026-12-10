@@ -14,8 +14,7 @@
     "designOnlyTokens",
     "codeOnlyTokens",
     "codeConnect",
-    "shippedSummary",
-    "designMdDrift"
+    "shippedSummary"
   ],
   "properties": {
     "schema": {
@@ -64,7 +63,10 @@
           "minimum": 0
         },
         "triangulationCoveragePct": {
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         }
       }
     },
@@ -91,9 +93,7 @@
       "items": {
         "type": "object",
         "required": [
-          "key",
-          "figmaValue",
-          "definedValue"
+          "key"
         ],
         "properties": {
           "key": {
@@ -103,6 +103,9 @@
             "type": "string"
           },
           "definedValue": {
+            "type": "string"
+          },
+          "shippedValue": {
             "type": "string"
           }
         }
@@ -131,14 +134,16 @@
       "items": {
         "type": "object",
         "required": [
-          "key",
-          "definedValue"
+          "key"
         ],
         "properties": {
           "key": {
             "type": "string"
           },
           "definedValue": {
+            "type": "string"
+          },
+          "shippedValue": {
             "type": "string"
           }
         }

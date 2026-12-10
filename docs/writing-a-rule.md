@@ -41,7 +41,7 @@ export default defineRule({
 
 | Handler | When invoked | Node fields |
 |---|---|---|
-| `element(node)` | Once per markup element across HTML, JSX/TSX, Vue, and Svelte templates in document order (raw `<script>` contents skipped). | `node.tag` (lowercase for native HTML tags), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative`, `node.hasSpread` (whether JSX spread props exist), `node.notRendered`. |
+| `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, and Svelte templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`. |
 
 `context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error; dedicated CSS declaration and token visitors are not yet exposed via `defineRule` and live inside the token and hook scanners.
 

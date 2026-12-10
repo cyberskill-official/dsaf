@@ -59,7 +59,10 @@
       ]
     },
     "dtcg": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "required": [
         "tokenCount",
         "typedCount",
@@ -104,7 +107,10 @@
       }
     },
     "dtcgModes": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "required": [
         "parity",
         "contrast"
@@ -324,7 +330,10 @@
           "type": "number"
         },
         "tokenCompliancePct": {
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "scaleClassification": {
           "type": "object",
@@ -419,7 +428,10 @@
               "type": "number"
             },
             "opportunityWeightedCompliancePct": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             }
           }
         },

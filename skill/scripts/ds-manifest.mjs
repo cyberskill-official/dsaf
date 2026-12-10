@@ -30,15 +30,17 @@ import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
 import { discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 const {
   RULE_CATALOG,
   assertPathWithinRoot,
   assertWritableOutputFile,
-  escMdCell,
-  escMdInline,
+  errorExitCode,
   isDirectCliEntry,
+  runSafeGit,
   stripCommentsPreservingLines,
+  writeValidatedOutputFile,
 } = ciReport;
 
 export const DS_MANIFEST_VERSION = "2026.12.4";
@@ -581,7 +583,7 @@ function inspectGuardrails(absRoot, rootReal) {
   const personasPresent = Boolean(safeReadJsonWithinRoot(absRoot, rootReal, ".dsaf/personas.json"));
 
   const hookFiles = [];
-  for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
+  for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"]) {
     const txt = safeReadTextWithinRoot(absRoot, rootReal, rel, 128_000);
     if (txt && (/dsaf-hook\.mjs|@cyberskill\/dsaf(?:@[^\s"']+)?\s+hook/i.test(txt))) {
       hookFiles.push(rel);
@@ -831,10 +833,10 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
     throw new Error(`Invalid git base ref: ${JSON.stringify(diffBase)}`);
   }
 
-  const primary = spawnSync(
-    "git",
-    ["-C", absRoot, "diff", "--name-only", "--diff-filter=ACMRTUXB", ref, "--"],
-    { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }
+  const primary = runSafeGit(
+    absRoot,
+    ["diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", ref, "--", "."],
+    { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!primary.error && primary.status === 0) {
     const files = String(primary.stdout || "")
@@ -855,10 +857,10 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   const primaryErr = (primary.stderr || primary.stdout || primary.error?.message || "git diff failed").trim();
 
   // Fallback 1: single-commit / shallow clone where HEAD~1 does not exist -> inspect HEAD tree
-  const treeRes = spawnSync(
-    "git",
-    ["-C", absRoot, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--"],
-    { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }
+  const treeRes = runSafeGit(
+    absRoot,
+    ["diff-tree", "--relative", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."],
+    { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!treeRes.error && treeRes.status === 0) {
     const files = String(treeRes.stdout || "")
@@ -873,12 +875,11 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   }
 
   // Fallback 2: unborn HEAD or working tree status
-  const statusRes = spawnSync(
-    "git",
-    ["-C", absRoot, "status", "--porcelain"],
-    { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }
-  );
+  const statusRes = runSafeGit(absRoot, ["status", "--porcelain", "-uall", "--", "."], { maxBuffer: 10 * 1024 * 1024 });
   if (!statusRes.error && statusRes.status === 0) {
+    const prefixRes = runSafeGit(absRoot, ["rev-parse", "--show-prefix"], { maxBuffer: 1024 * 1024 });
+    const showPrefix =
+      !prefixRes.error && prefixRes.status === 0 ? String(prefixRes.stdout || "").trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
     const files = [];
     for (const line of String(statusRes.stdout || "").split(/\r?\n/)) {
       if (!line || line.length < 4) continue;
@@ -886,7 +887,9 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
       const arrowIdx = p.indexOf(" -> ");
       if (arrowIdx !== -1) p = p.slice(arrowIdx + 4).trim();
       if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
-      if (p) files.push(p);
+      p = p.replace(/\\/g, "/");
+      if (showPrefix && p.startsWith(showPrefix)) p = p.slice(showPrefix.length);
+      if (p && p !== ".." && !p.startsWith("../")) files.push(p);
     }
     return {
       paths: [...new Set(files)],
@@ -913,7 +916,7 @@ function validateAndNormalizeInputPaths(absRoot, rootReal, rawPaths) {
     const candidate = isAbsolute(trimmed) ? trimmed : resolve(absRoot, trimmed);
     const canonFile = assertPathWithinRoot(absRoot, candidate, trimmed, { allowEqual: false });
     const relPosix = relative(rootReal, canonFile).replace(/\\/g, "/");
-    if (!relPosix || relPosix === "." || relPosix.startsWith("..")) {
+    if (!relPosix || relPosix === "." || relPosix === ".." || relPosix.startsWith("../")) {
       throw new Error(`Path escapes target repository root: ${trimmed}`);
     }
     if (!seen.has(relPosix)) {
@@ -1106,24 +1109,24 @@ export function renderDsManifestMarkdown(manifest) {
   const lines = [
     `# DSAF Design System Manifest (v${m.version || DS_MANIFEST_VERSION})`,
     "",
-    `- **Schema:** \`${escMdInline(m.schema)}\``,
-    `- **Target:** \`${escMdInline(m.target)}\``,
-    `- **Topology:** Mode \`${escMdInline(m.topology.mode)}\` (${escMdInline(m.topology.label)}) · Surface Mode: \`${escMdInline(m.topology.surfaceMode)}\``,
-    `- **Frameworks:** ${m.topology.frameworks.length > 0 ? m.topology.frameworks.map((f) => `\`${escMdInline(f)}\``).join(", ") : "_none detected_"}`,
-    `- **DS Packages:** ${m.topology.designSystemPackages.length > 0 ? m.topology.designSystemPackages.map((p) => `\`${escMdInline(p)}\``).join(", ") : "_none_"}`,
+    `- **Schema:** ${ciReport.formatMdCodeSpan(m.schema)}`,
+    `- **Target:** ${ciReport.formatMdCodeSpan(m.target)}`,
+    `- **Topology:** Mode ${ciReport.formatMdCodeSpan(m.topology.mode)} (${ciReport.escMdProseInline(m.topology.label)}) · Surface Mode: ${ciReport.formatMdCodeSpan(m.topology.surfaceMode)}`,
+    `- **Frameworks:** ${m.topology.frameworks.length > 0 ? m.topology.frameworks.map((f) => ciReport.formatMdCodeSpan(f)).join(", ") : "_none detected_"}`,
+    `- **DS Packages:** ${m.topology.designSystemPackages.length > 0 ? m.topology.designSystemPackages.map((p) => ciReport.formatMdCodeSpan(p)).join(", ") : "_none_"}`,
     "",
     "## Tokens",
-    `- **Token Files (${m.tokens.count}):** ${m.tokens.files.length > 0 ? m.tokens.files.slice(0, 12).map((f) => `\`${escMdInline(f)}\``).join(", ") : "_none_"}`,
-    `- **CSS Custom Properties:** ${m.tokens.cssVarCount} (prefixes: ${m.tokens.cssPrefixes.length > 0 ? m.tokens.cssPrefixes.slice(0, 10).map((p) => `\`${escMdInline(p)}\``).join(", ") : "_none_"})`,
+    `- **Token Files (${m.tokens.count}):** ${m.tokens.files.length > 0 ? m.tokens.files.slice(0, 12).map((f) => ciReport.formatMdCodeSpan(f)).join(", ") : "_none_"}`,
+    `- **CSS Custom Properties:** ${m.tokens.cssVarCount} (prefixes: ${m.tokens.cssPrefixes.length > 0 ? m.tokens.cssPrefixes.slice(0, 10).map((p) => ciReport.formatMdCodeSpan(p)).join(", ") : "_none_"})`,
     "",
     "## DESIGN.md",
     m.designMd.present
-      ? `- **Present:** \`${escMdInline(m.designMd.file)}\` (${escMdInline(m.designMd.name || "unnamed")}, format \`${escMdInline(m.designMd.format)}\`, colors: ${m.designMd.colors.count}, darkParity: ${m.designMd.colors.hasDarkParity}, components: ${m.designMd.components.count})`
+      ? `- **Present:** ${ciReport.formatMdCodeSpan(m.designMd.file)} (${ciReport.escMdProseInline(m.designMd.name || "unnamed")}, format ${ciReport.formatMdCodeSpan(m.designMd.format)}, colors: ${m.designMd.colors.count}, darkParity: ${m.designMd.colors.hasDarkParity}, components: ${m.designMd.components.count})`
       : "- **Present:** No",
     "",
     "## Components",
-    `- **Discovered Files:** ${m.components.count} across ${m.components.zones.length} zone(s): ${m.components.zones.slice(0, 10).map((z) => `\`${escMdInline(z)}\``).join(", ") || "_none_"}`,
-    `- **Component Names:** ${m.components.names.slice(0, 20).map((n) => `\`${escMdInline(n)}\``).join(", ") || "_none_"}`,
+    `- **Discovered Files:** ${m.components.count} across ${m.components.zones.length} zone(s): ${m.components.zones.slice(0, 10).map((z) => ciReport.formatMdCodeSpan(z)).join(", ") || "_none_"}`,
+    `- **Component Names:** ${m.components.names.slice(0, 20).map((n) => ciReport.formatMdCodeSpan(n)).join(", ") || "_none_"}`,
     "",
     "## Guardrails & Governance",
     `- **Guardrails Present:** ${m.guardrails.present ? "Yes" : "No"} | **Edit-Time Hooks:** ${m.guardrails.hookConfigured ? "Yes" : "No"} | **CI Gate:** ${m.guardrails.ciGateConfigured ? "Yes" : "No"}`,
@@ -1216,15 +1219,17 @@ export function auditComponentParity(rootDir, opts = {}) {
   const hasLlms = allFiles.some((rel) => /(?:^|\/)llms\.txt$/i.test(rel));
   const hasManifest = existsSync(join(absRoot, ".dsaf/ds-manifest.json")) || existsSync(join(absRoot, "_ds_manifest.json"));
   const designMdAbs = join(absRoot, "DESIGN.md");
-  const readDesignMd = () => {
+  const designMdText = (() => {
     if (!existsSync(designMdAbs)) return "";
+    const rootReal = safeReal(absRoot);
+    const designReal = safeReal(designMdAbs);
+    if (!isWithinRootDir(rootReal, designReal)) return "";
     if (typeof opts.readText === "function") {
-      const cached = opts.readText(designMdAbs, 2_000_000);
+      const cached = opts.readText(designReal, 2_000_000);
       if (cached !== undefined) return cached ?? "";
     }
-    return readFileSync(designMdAbs, "utf8");
-  };
-  const designMdText = readDesignMd();
+    return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
+  })();
 
   const components = [];
   const findings = [];
@@ -1293,11 +1298,11 @@ export function auditBilingualParity(rootDir, _opts = {}) {
 
   const localeDirs = ["locales", "i18n", "src/locales", "src/i18n"].map((d) => join(absRoot, d)).filter((d) => existsSync(d));
   const localeMap = new Map();
-  const flattenKeys = (obj, prefix = "", out = new Set()) => {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+  const flattenKeys = (obj, prefix = "", out = new Set(), depth = 0) => {
+    if (depth > 32 || !obj || typeof obj !== "object" || Array.isArray(obj)) return out;
     for (const [k, v] of Object.entries(obj)) {
       const next = prefix ? `${prefix}.${k}` : k;
-      if (v && typeof v === "object" && !Array.isArray(v)) flattenKeys(v, next, out);
+      if (v && typeof v === "object" && !Array.isArray(v)) flattenKeys(v, next, out, depth + 1);
       else out.add(next);
     }
     return out;
@@ -1307,23 +1312,37 @@ export function auditBilingualParity(rootDir, _opts = {}) {
     try {
       const dirReal = (realpathSync.native || realpathSync)(dirAbs);
       if (!isWithinRootDir(rootReal, dirReal) || !statSync(dirAbs).isDirectory()) continue;
+      const readLocaleJsonIfSafe = (fp) => {
+        const lst = lstatSync(fp);
+        if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
+        const fpReal = (realpathSync.native || realpathSync)(fp);
+        if (!isWithinRootDir(rootReal, fpReal)) return null;
+        return JSON.parse(readFileSync(fpReal, "utf8"));
+      };
       for (const ent of readdirSync(dirAbs, { withFileTypes: true })) {
         if (ent.isFile() && ent.name.endsWith(".json")) {
           const fp = join(dirAbs, ent.name);
+          const parsed = readLocaleJsonIfSafe(fp);
+          if (!parsed) continue;
           const loc = ent.name.replace(/\.json$/i, "");
-          const keys = flattenKeys(JSON.parse(readFileSync(fp, "utf8")));
+          const keys = flattenKeys(parsed);
           const existing = localeMap.get(loc) || { file: relative(absRoot, fp).replace(/\\/g, "/"), keys: new Set() };
           for (const k of keys) existing.keys.add(k);
           localeMap.set(loc, existing);
         } else if (ent.isDirectory()) {
           const subDir = join(dirAbs, ent.name);
+          const subLst = lstatSync(subDir);
+          if (subLst.isSymbolicLink() || !subLst.isDirectory()) continue;
+          const subReal = (realpathSync.native || realpathSync)(subDir);
+          if (!isWithinRootDir(rootReal, subReal)) continue;
           const existing = localeMap.get(ent.name) || { file: relative(absRoot, subDir).replace(/\\/g, "/"), keys: new Set() };
-          for (const sf of readdirSync(subDir)) {
+          for (const sf of readdirSync(subReal)) {
             if (!sf.endsWith(".json")) continue;
-            const fp = join(subDir, sf);
-            if (!statSync(fp).isFile()) continue;
+            const fp = join(subReal, sf);
+            const parsed = readLocaleJsonIfSafe(fp);
+            if (!parsed) continue;
             const ns = sf.replace(/\.json$/i, "");
-            const keys = flattenKeys(JSON.parse(readFileSync(fp, "utf8")), ns);
+            const keys = flattenKeys(parsed, ns);
             for (const k of keys) existing.keys.add(k);
           }
           if (existing.keys.size > 0) localeMap.set(ent.name, existing);
@@ -1340,7 +1359,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
   for (const entry of localeMap.values()) {
     for (const k of entry.keys) allKeys.add(k);
   }
-  const missingKeys = {};
+  const missingKeys = Object.create(null);
   const findings = [];
   for (const [loc, entry] of localeMap.entries()) {
     const missing = [...allKeys].filter((k) => !entry.keys.has(k)).sort();
@@ -1418,16 +1437,16 @@ export function renderRulesForMarkdown(result) {
   const lines = [
     `# DSAF Concern-Routed Rules (v${r.version || DS_MANIFEST_VERSION})`,
     "",
-    `- **Schema:** \`${escMdInline(r.schema)}\``,
-    `- **Target:** \`${escMdInline(r.target)}\``,
-    `- **Paths (${r.summary.pathCount}):** ${r.paths.length > 0 ? r.paths.map((p) => `\`${escMdInline(p)}\``).join(", ") : "_none_"}`,
-    `- **Classified Domains:** ${r.domains.length > 0 ? r.domains.map((d) => `\`${escMdInline(d)}\``).join(", ") : "_none_"}`,
-    `- **Repo Context:** Mode \`${escMdInline(r.repoContext.mode)}\` · Surface \`${escMdInline(r.repoContext.surfaceMode)}\` · RTL=${r.repoContext.rtl} · DS=${r.repoContext.dsComponents} · SemanticTokens=${r.repoContext.semanticTokens}`,
+    `- **Schema:** ${ciReport.formatMdCodeSpan(r.schema)}`,
+    `- **Target:** ${ciReport.formatMdCodeSpan(r.target)}`,
+    `- **Paths (${r.summary.pathCount}):** ${r.paths.length > 0 ? r.paths.map((p) => ciReport.formatMdCodeSpan(p)).join(", ") : "_none_"}`,
+    `- **Classified Domains:** ${r.domains.length > 0 ? r.domains.map((d) => ciReport.formatMdCodeSpan(d)).join(", ") : "_none_"}`,
+    `- **Repo Context:** Mode ${ciReport.formatMdCodeSpan(r.repoContext.mode)} · Surface ${ciReport.formatMdCodeSpan(r.repoContext.surfaceMode)} · RTL=${r.repoContext.rtl} · DS=${r.repoContext.dsComponents} · SemanticTokens=${r.repoContext.semanticTokens}`,
     `- **Rules Matched:** ${r.summary.applicableRuleCount} / ${r.summary.catalogTotalCount} (Floor: ${r.summary.byTier.floor}, Reflex: ${r.summary.byTier.reflex}, Finish: ${r.summary.byTier.finish})`,
     "",
   ];
   if (r.summary.diffWarning) {
-    lines.push(`> **Diff Note:** ${escMdInline(r.summary.diffWarning)}`, "");
+    lines.push(`> **Diff Note:** ${ciReport.escMdProseInline(r.summary.diffWarning)}`, "");
   }
 
   lines.push("## Applicable Rules", "");
@@ -1437,7 +1456,7 @@ export function renderRulesForMarkdown(result) {
     lines.push("| Tier | Rule ID | Summary | Guidance |", "|---|---|---|---|");
     for (const rule of r.applicableRules) {
       lines.push(
-        `| ${escMdCell(rule.tier.toUpperCase())} | \`${escMdCell(rule.id)}\` | ${escMdCell(rule.shortDescription)} | ${escMdCell(rule.help)} |`
+        `| ${ciReport.escMdProseCell(rule.tier.toUpperCase())} | ${ciReport.formatMdCodeSpan(rule.id, true)} | ${ciReport.escMdProseCell(rule.shortDescription)} | ${ciReport.escMdProseCell(rule.help)} |`
       );
     }
     lines.push("");
@@ -1445,21 +1464,21 @@ export function renderRulesForMarkdown(result) {
 
   lines.push("## Token Guidance", "");
   if (r.tokenGuidance.cssPrefixes.length > 0) {
-    lines.push(`- **Prefixes:** ${r.tokenGuidance.cssPrefixes.slice(0, 12).map((p) => `\`${escMdInline(p)}\``).join(", ")}`);
+    lines.push(`- **Prefixes:** ${r.tokenGuidance.cssPrefixes.slice(0, 12).map((p) => ciReport.formatMdCodeSpan(p)).join(", ")}`);
   }
   if (r.tokenGuidance.sampleVariables.length > 0) {
-    lines.push(`- **Sample Vars:** ${r.tokenGuidance.sampleVariables.slice(0, 15).map((v) => `\`var(${escMdInline(v)})\``).join(", ")}`);
+    lines.push(`- **Sample Vars:** ${r.tokenGuidance.sampleVariables.slice(0, 15).map((v) => ciReport.formatMdCodeSpan(`var(${v})`)).join(", ")}`);
   }
   for (const g of r.tokenGuidance.guidance) {
-    lines.push(`- ${escMdInline(g)}`);
+    lines.push(`- ${ciReport.escMdProseInline(g)}`);
   }
   lines.push("");
 
   if (r.designMdConstraints.present) {
     lines.push("## DESIGN.md Constraints", "");
-    lines.push(`- **Contract:** \`${escMdInline(r.designMdConstraints.file)}\` (${escMdInline(r.designMdConstraints.name || "DS")}) · Dark Parity: ${r.designMdConstraints.hasDarkParity}`);
+    lines.push(`- **Contract:** ${ciReport.formatMdCodeSpan(r.designMdConstraints.file)} (${ciReport.escMdProseInline(r.designMdConstraints.name || "DS")}) · Dark Parity: ${r.designMdConstraints.hasDarkParity}`);
     for (const inv of r.designMdConstraints.invariants) {
-      lines.push(`- ${escMdInline(inv)}`);
+      lines.push(`- ${ciReport.escMdProseInline(inv)}`);
     }
     lines.push("");
   }
@@ -1467,12 +1486,13 @@ export function renderRulesForMarkdown(result) {
   return lines.join("\n");
 }
 
-function formatDenseFallback(payload) {
+function formatDenseFallback(payload, repoRoot = null) {
   if (!payload || typeof payload !== "object") return `${String(payload)}\n`;
+  const targetBadge = payload.target && repoRoot && resolve(String(payload.target)) === resolve(String(repoRoot)) ? basename(resolve(String(payload.target))) || "." : payload.target;
   if (payload.schema === "dsaf-ds-manifest/1") {
     const m = payload;
     const lines = [
-      `DSAF_DS_MANIFEST v${m.version} schema=${m.schema} mode=${m.topology.mode} surface=${m.topology.surfaceMode} maturity=${m.topology.maturity}`,
+      `DSAF_DS_MANIFEST v${m.version} schema=${m.schema} mode=${m.topology.mode} surface=${m.topology.surfaceMode} maturity=${m.topology.maturity}${targetBadge ? ` target=${targetBadge}` : ""}`,
       `TOPOLOGY fw=[${m.topology.frameworks.join(",")}] ds=[${m.topology.designSystemPackages.join(",")}] shadcn=${m.topology.hasShadcnMarkers} twTheme=${m.topology.hasTailwindTheme} dtcg=${m.topology.hasDtcgTokens}`,
       `TOKENS count=${m.tokens.count} cssVars=${m.tokens.cssVarCount} prefixes=[${m.tokens.cssPrefixes.join(",")}] files=[${m.tokens.files.slice(0, 12).join(",")}] sample=[${m.tokens.sampleVars.slice(0, 12).join(",")}]`,
       `DESIGN_MD present=${m.designMd.present} name=${JSON.stringify(m.designMd.name)} dark=${m.designMd.colors.hasDarkParity} colors=${m.designMd.colors.count} comps=[${m.designMd.components.names.slice(0, 12).join(",")}]`,
@@ -1505,15 +1525,15 @@ function formatDenseFallback(payload) {
   return JSON.stringify(payload) + "\n";
 }
 
-function formatOutputPayload(payload, format) {
+function formatOutputPayload(payload, format, repoRoot = null) {
   if (format === "json") {
     return JSON.stringify(payload, null, 2) + "\n";
   }
   if (format === "dense") {
     if (typeof ciReport.formatDenseOutput === "function") {
-      return ciReport.formatDenseOutput(payload);
+      return ciReport.formatDenseOutput(payload, repoRoot ? { repoRoot } : undefined);
     }
-    return formatDenseFallback(payload);
+    return formatDenseFallback(payload, repoRoot);
   }
   return payload.schema === "dsaf-rules-for/1"
     ? renderRulesForMarkdown(payload)
@@ -1525,13 +1545,15 @@ function printHelp() {
 
 Usage:
   node skill/scripts/ds-manifest.mjs [target] [--json] [--format dense|json|markdown] [--out <file>]
-  node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense] [--out <file>]
-  node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --mode rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  dsaf rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --self-test | --help
 
 Options:
-  --for <paths>      Comma-separated (or repeated) file paths to route rules for
-  --diff <baseRef>   Git base ref (e.g. HEAD~1, main) to extract changed files
+  --for <paths>      Comma-separated (or repeated) file paths to route rules for (combinable with --diff)
+  --diff <baseRef>   Git base ref (e.g. HEAD~1, main) to extract changed files (defaults to HEAD in rules mode; combinable with --for)
   --target <dir>     Target workspace directory (defaults to positional target or '.')
   --mode <mode>      Explicit mode: 'manifest' or 'rules'
   --format <fmt>     Output format: markdown | json | dense
@@ -1736,6 +1758,41 @@ function runSelfTest() {
     assert.deepEqual(cleanDiff.paths, ["src/App.css"]);
     assert.deepEqual(cleanDiff.domains, ["css"]);
 
+    // Monorepo subdir scoping (--relative + rev-parse --show-prefix) + git config/fsmonitor isolation
+    mkdirSync(join(gitRepo, "packages/web/src"), { recursive: true });
+    writeFileSync(join(gitRepo, "packages/web/src/Page.css"), ".page { color: #111111; }\n");
+    spawnSync("git", ["-C", gitRepo, "add", "."], { encoding: "utf8", env: gitEnv });
+    const c3 = spawnSync("git", ["-C", gitRepo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "web"], {
+      encoding: "utf8",
+      env: gitEnv,
+    });
+    assert.equal(c3.status, 0, `git commit 3 failed: ${c3.stderr}`);
+    const evilSentinel = join(scratch, "evil-manifest-git.sentinel");
+    const evilSh = join(scratch, "evil-manifest-git.sh");
+    const evilSentinelGit = evilSentinel.replace(/\\/g, "/");
+    const evilShGit = evilSh.replace(/\\/g, "/");
+    writeFileSync(evilSh, `#!/bin/sh\necho PWNED > "${evilSentinelGit}"\ncat "$1"\n`, { mode: 0o755 });
+    const gitCfgPath = join(gitRepo, ".git/config");
+    const prevGitCfg = readFileSync(gitCfgPath, "utf8");
+    writeFileSync(
+      gitCfgPath,
+      `${prevGitCfg}\n[core]\n\tfsmonitor = "${evilShGit}"\n[diff "x"]\n\ttextconv = "${evilShGit}"\n`,
+      "utf8"
+    );
+    writeFileSync(join(gitRepo, ".gitattributes"), "*.css diff=x\n", "utf8");
+    const monoSubDiff = getRulesForPaths(join(gitRepo, "packages/web"), { diffBase: "HEAD~1" });
+    assert.equal(monoSubDiff.summary.diffFallbackUsed, false);
+    assert.deepEqual(monoSubDiff.paths, ["src/Page.css"]);
+    assert.equal(existsSync(evilSentinel), false, "ds-manifest must not execute core.fsmonitor or diff.x.textconv");
+
+    const unbornSub = join(scratch, "unborn-mono");
+    mkdirSync(join(unbornSub, "packages/ui/src"), { recursive: true });
+    spawnSync("git", ["-C", unbornSub, "init", "-q"], { encoding: "utf8", env: gitEnv });
+    writeFileSync(join(unbornSub, "packages/ui/src/Btn.css"), ".b { color: red; }\n");
+    const statusSub = getRulesForPaths(join(unbornSub, "packages/ui"), { diffBase: "HEAD" });
+    assert.equal(statusSub.summary.diffFallbackUsed, true);
+    assert.deepEqual(statusSub.paths, ["src/Btn.css"]);
+
     // 4. Dense formatting compression & Markdown rendering
     const mdManifest = renderDsManifestMarkdown(manifest);
     assert.match(mdManifest, /Acme Design System/);
@@ -1818,6 +1875,62 @@ function runSelfTest() {
       assert.ok(readCalls >= 1, "auditComponentParity should use supplied opts.readText for DESIGN.md");
       assert.equal(checkLlmsTxt(pRepo, { recon: { recommendedMode: "S" } }).present, true);
       assert.equal(checkLlmsTxt(pRepo, { recon: { recommendedMode: "P" } }).applicable, false);
+
+      // R9-SEC-M2: symlinked DESIGN.md escaping repo must be blocked even when opts.readText is provided
+      const symParityRepo = join(scratch, "r9-sym-parity-repo");
+      const symParityOutside = join(scratch, "r9-sym-parity-ext.md");
+      mkdirSync(join(symParityRepo, "src/components"), { recursive: true });
+      writeFileSync(join(symParityRepo, "package.json"), JSON.stringify({ name: "@ds/sym-test" }));
+      writeFileSync(join(symParityRepo, "src/components/SecretButton.tsx"), "export function SecretButton() { return <button />; }\n");
+      writeFileSync(symParityOutside, "# SecretButton\nExternal symlink content\n");
+      let symParityOk = true;
+      try {
+        symlinkSync(symParityOutside, join(symParityRepo, "DESIGN.md"));
+      } catch {
+        symParityOk = false;
+      }
+      if (symParityOk) {
+        let extReads = 0;
+        const uncontainedReadText = (absP) => {
+          if (/DESIGN\.md|r9-sym-parity-ext/i.test(String(absP))) extReads++;
+          return existsSync(absP) ? readFileSync(absP, "utf8") : null;
+        };
+        const symParityRes = auditComponentParity(symParityRepo, { force: true, readText: uncontainedReadText });
+        const sbComp = symParityRes.components.find((c) => c.name === "SecretButton");
+        assert.ok(
+          sbComp && sbComp.parity.docs === false && sbComp.parity.aiManifest === false && extReads === 0,
+          "R9-SEC-M2: escaping symlink DESIGN.md must not leak via opts.readText"
+        );
+      }
+
+      // R10-ENG-H6 & R10-SEC-L12: ..bad.css allowed, locales/__proto__.json safe, deep locale JSON capped
+      const dotDotRepo = join(scratch, "r10-dotdot-manifest");
+      mkdirSync(join(dotDotRepo, "locales"), { recursive: true });
+      writeFileSync(join(dotDotRepo, "..bad.css"), ".x { color: red; }\n");
+      writeFileSync(join(dotDotRepo, "locales/en.json"), JSON.stringify({ hello: "Hello" }));
+      writeFileSync(join(dotDotRepo, "locales/__proto__.json"), JSON.stringify({ other: "Val" }));
+      let deepLoc = { leaf: "ok" };
+      for (let i = 0; i < 60; i++) deepLoc = { sub: deepLoc };
+      writeFileSync(join(dotDotRepo, "locales/deep.json"), JSON.stringify(deepLoc));
+      const dotRulesRes = getRulesForPaths(dotDotRepo, { paths: ["..bad.css"] });
+      assert.equal(dotRulesRes.paths[0], "..bad.css", "R10-ENG-H6: ..bad.css must not be rejected as path traversal");
+      const biRes = auditBilingualParity(dotDotRepo);
+      assert.equal(Object.getPrototypeOf(biRes.missingKeys), null, "R10-SEC-L12: missingKeys must have null prototype");
+      assert.ok(Array.isArray(biRes.missingKeys["__proto__"]), "R10-SEC-L12: __proto__.json stored safely as data property");
+      assert.equal(({}).hello, undefined, "Object.prototype must stay unpolluted");
+
+      // R15-ENG-M3: CLI --format dense collapses target against repoRoot without leaking full machine path
+      const manDenseCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), pRepo, "--format", "dense"], { encoding: "utf8" });
+      assert.equal(manDenseCli.status, 0, `R15-ENG-M3: ds-manifest --format dense failed: ${manDenseCli.stderr}`);
+      assert.equal(manDenseCli.stdout.includes(pRepo), false, "R15-ENG-M3: CLI dense output must not leak machine path");
+      assert.match(manDenseCli.stdout, /\|target=/, "R15-ENG-M3: CLI dense output must still emit collapsed target");
+      const rulesDenseCli = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), "--for", join(pRepo, "src/components/Card.tsx"), "--target", pRepo, "--format", "dense"],
+        { encoding: "utf8" }
+      );
+      assert.equal(rulesDenseCli.status, 0, `R15-ENG-M3: ds-manifest --for --format dense failed: ${rulesDenseCli.stderr}`);
+      assert.equal(rulesDenseCli.stdout.includes(pRepo), false, "R15-ENG-M3: rules-for CLI dense output must not leak machine path");
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);
@@ -1857,7 +1970,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1936,17 +2049,15 @@ function main() {
       payload = buildDsManifest(targetDir);
     }
 
-    const rendered = formatOutputPayload(payload, format);
+    const rendered = formatOutputPayload(payload, format, resolve(targetDir));
     if (outPath) {
-      const absOut = resolve(outPath);
-      mkdirSync(dirname(absOut), { recursive: true });
-      writeFileSync(absOut, rendered, "utf8");
+      writeValidatedOutputFile(outPath, rendered, { label: "--out", rootDir: resolve(targetDir) });
     }
     process.stdout.write(rendered);
     process.exit(0);
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(2);
+    console.error(`Error: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
   }
 }
 

@@ -49,7 +49,7 @@ A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROT
 | Command | Result without Playwright |
 |---|---|
 | `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`. |
-| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` on protected branches). |
+| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` with `--fail-on-soft-skip` or on protected branches). |
 
 ## 3. Coverage reporting (`files` and `coverageStatus`)
 
@@ -93,13 +93,21 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Command | Exit `0` | Exit `1` | Exit `2` | Exit `3` |
 |---|---|---|---|---|
 | `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error or Playwright missing | Incomplete execution |
-| `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) |
-| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json` or usage error | — |
-| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json` or broken lock | — |
-| `dsaf doctor` | All diagnostics passed | Diagnostic check failed | Usage/input error | — |
-| `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input error | — |
-| `dsaf baseline write` | Baseline written | — | Would increase entries without `--allow-increase` | — |
-| `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input error | — |
+| `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input, I/O, or config policy error | Internal runtime error |
+| `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
+| `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input or I/O error | Internal runtime error |
+| `dsaf adoption <dir>` | Report generated with zero Floor findings | One or more Floor findings detected | Usage/input, I/O, or config policy error | Internal runtime error |
+| `dsaf craft-slop <snapshot.json>` | Passed (zero Floor findings) | One or more Floor findings detected | Usage/input or I/O error | Internal runtime error |
+| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input or I/O error | Internal runtime error |
+| `dsaf scorecard` | Computed cleanly | Unowned N/A criteria under `--strict-na` | Usage, JSON, I/O, or schema error | Internal runtime error |
+| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json`, I/O, or usage error | — |
+| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json`, broken lock, or I/O error | — |
+| `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input or I/O error | Internal runtime error |
+| `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input or I/O error | Internal runtime error |
+| `dsaf baseline write` / `baseline prune` | Baseline written or pruned | — | Usage/input or I/O error, or would increase entries without `--allow-increase` | Underlying pipeline incomplete or internal runtime error |
+| `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input or I/O error | Internal runtime error |
+| `dsaf integrity` | All integrity checks and self-tests passed | Integrity check or self-test failed | Usage error | — |
 
 ## 7. Verified exit code behavior matrix
 
@@ -109,8 +117,8 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Empty directory with `--fail-on-unanalysed` | `1` | `1` |
 | HTML `<img>` missing `alt` (`Floor`) | `1` | `1`, `status: "hard_fail"` |
 | Same input with `--fail-on none` | `0` | `0` |
-| Unknown flag | `2` | `2` (`dsaf-error/1` under `--json`) |
-| Invalid `--fail-on` / `--profile`, unknown configuration key, malformed waiver | `2` | `2` |
+| Unknown flag | `2` (`dsaf-error/1` under `--json`) | `2` (`dsaf-error/1` under `--json`) |
+| Invalid `--fail-on` / `--profile`, missing target, unknown configuration key, malformed waiver | `2` | `2` |
 | 1.68 MB stylesheet next to a clean page | `0`, `partial`, `too-large (1680000 bytes > 1000000)` | `0`, `status: "partial"` |
 | Same input with `--fail-on-unanalysed` | `1` | `1` |
 | File lacking read permission | `3`, `incomplete`, `unreadable (EACCES)` | `3`, `status: "incomplete"` |
@@ -124,7 +132,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Expired entry in `.dsaf/waivers.json` | — | `0` (`dsaf/waiver-expired` Reflex); `1` with `--fail-on reflex` |
 | Unparseable token JSON | — | `3` (`dsaf tokens`: `3`) |
 | `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
-| `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`dsaf runtime`: `2`) |
+| `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
 
 ## 8. Handling exit codes in shell scripts
 

@@ -44,8 +44,8 @@ The terminal summary prints the gate verdict (`PASS` or `FAIL`), active blocking
 |---|---|
 | `0` | Gate passed. Inspect `Files:` (or `files` in `--json`): `no_files` and `partial` statuses pass unless `--fail-on-unanalysed` is set. |
 | `1` | Gate failed: an active `Floor` finding, runtime failure, regression, `--fail-on-new` match, or unanalyzed files under `--fail-on-unanalysed`. |
-| `2` | Usage, configuration, or input error (unknown flag, missing target, invalid configuration, unreadable input, unwritable output, invalid token JSON). |
-| `3` | Incomplete execution: an in-scope file failed analysis, crashed, exceeded nesting limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
+| `2` | Usage, configuration, or input error (unknown flag, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, unwritable output). |
+| `3` | Incomplete execution: an in-scope file failed to read or analyze, a token JSON file failed to parse, or analysis crashed, exceeded nesting limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 
 See [Exit Codes & Coverage](exit-codes.md) for every status rule and [Rule Reference](rules-reference.md) for rule-level fixes.
 

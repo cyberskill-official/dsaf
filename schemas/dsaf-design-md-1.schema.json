@@ -57,13 +57,22 @@
       ],
       "properties": {
         "name": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "version": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "description": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -80,48 +89,27 @@
       "properties": {
         "colors": {
           "type": "object",
-          "additionalProperties": {
-            "type": [
-              "object",
-              "string"
-            ],
-            "additionalProperties": {
-              "type": [
-                "object",
-                "string"
-              ],
-              "additionalProperties": {
-                "type": "string"
-              }
-            }
-          }
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         },
         "typography": {
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         },
         "rounded": {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         },
         "spacing": {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         },
         "components": {
           "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            }
-          }
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         },
         "flat": {
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "additionalProperties": { "$ref": "#/$defs/tokenValue" }
         }
       }
     },
@@ -374,6 +362,35 @@
     },
     "passed": {
       "type": "boolean"
+    }
+  },
+  "$defs": {
+    "tokenScalar": {
+      "type": [
+        "string",
+        "number",
+        "boolean",
+        "null"
+      ]
+    },
+    "tokenValue": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/tokenScalar"
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/tokenValue"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tokenValue"
+          }
+        }
+      ]
     }
   },
   "additionalProperties": true

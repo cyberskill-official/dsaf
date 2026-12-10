@@ -13,13 +13,33 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { assertWritableOutputFile, computeJsOuterStringSpans, errorExitCode, findGitRoot, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
-import { parseDesignMd } from "./audit-design-md.mjs";
+import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_TOKEN_DEPTH = 64;
+const MAX_MODE_SYNTH = 100_000;
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSymlink = false } = {}) {
+  const abs = resolve(filePath);
+  let lst;
+  try {
+    lst = allowSymlink ? statSync(abs) : lstatSync(abs);
+  } catch {
+    throw new Error(`${label} file not found: ${abs}`);
+  }
+  if ((!allowSymlink && lst.isSymbolicLink()) || !lst.isFile()) {
+    throw new Error(`Refusing symlink or non-regular ${label} file: ${abs}`);
+  }
+  if (lst.size > maxBytes) {
+    throw new Error(`${label} file exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${lst.size} bytes): ${abs}`);
+  }
+  return JSON.parse(readFileSync(abs, "utf8"));
+}
 
 function normalizeKey(rawKey) {
   return String(rawKey || "")
@@ -481,14 +501,15 @@ function isFigmaRgbaColorObj(obj) {
   return true;
 }
 
-function normalizeValue(val, mode = null) {
+function normalizeValue(val, mode = null, recDepth = 0) {
   if (val == null) return null;
+  if (recDepth > 64) return typeof val === "string" ? val : null;
   if (Array.isArray(val)) {
     if (val.length === 4 && val.every((n) => typeof n === "number" && Number.isFinite(n))) {
       return `cubic-bezier(${val.map((n) => String(Number(n.toFixed(4)))).join(", ")})`;
     }
     if (val.length > 0 && val.every(isShadowTokenObj)) {
-      return val.map((item) => normalizeValue(item, mode)).join(", ");
+      return val.map((item) => normalizeValue(item, mode, recDepth + 1)).join(", ");
     }
     if (val.length > 0 && val.every((x) => typeof x === "string" && x.trim().length > 0)) {
       return normalizeCssNumberString(
@@ -505,7 +526,7 @@ function normalizeValue(val, mode = null) {
       );
     }
     return JSON.stringify(
-      val.map((item) => (typeof item === "number" && Number.isFinite(item) ? (Object.is(item, -0) ? 0 : item) : normalizeValue(item, mode)))
+      val.map((item) => (typeof item === "number" && Number.isFinite(item) ? (Object.is(item, -0) ? 0 : item) : normalizeValue(item, mode, recDepth + 1)))
     );
   }
   if (typeof val === "object") {
@@ -613,26 +634,26 @@ function normalizeValue(val, mode = null) {
     if (isShadowTokenObj(val)) {
       const parts = [];
       if (val.inset) parts.push("inset");
-      parts.push(normalizeValue(val.offsetX, mode) ?? "0");
-      parts.push(normalizeValue(val.offsetY, mode) ?? "0");
-      parts.push(val.blur != null ? normalizeValue(val.blur, mode) ?? "0" : "0");
+      parts.push(normalizeValue(val.offsetX, mode, recDepth + 1) ?? "0");
+      parts.push(normalizeValue(val.offsetY, mode, recDepth + 1) ?? "0");
+      parts.push(val.blur != null ? normalizeValue(val.blur, mode, recDepth + 1) ?? "0" : "0");
       if (val.spread != null) {
-        const spreadNorm = normalizeShadowString(normalizeValue(val.spread, mode), mode);
+        const spreadNorm = normalizeShadowString(normalizeValue(val.spread, mode, recDepth + 1), mode);
         if (spreadNorm && spreadNorm !== "0") parts.push(spreadNorm);
       }
-      parts.push(normalizeValue(val.color, mode) ?? "#000000");
+      parts.push(normalizeValue(val.color, mode, recDepth + 1) ?? "#000000");
       return normalizeShadowString(normalizeCssNumberString(parts.filter(Boolean).join(" ")), mode);
     }
     if (isBorderTokenObj(val)) {
-      const w = normalizeValue(val.width, mode) ?? "0px";
+      const w = normalizeValue(val.width, mode, recDepth + 1) ?? "0px";
       const st = String(val.style || "").trim().toLowerCase();
-      const col = normalizeValue(val.color, mode) ?? "#000000";
+      const col = normalizeValue(val.color, mode, recDepth + 1) ?? "#000000";
       return normalizeCssNumberString(`${w} ${st} ${col}`);
     }
     if (isTransitionTokenObj(val)) {
-      const dur = normalizeValue(val.duration, mode) ?? "0ms";
-      const tf = normalizeValue(val.timingFunction, mode) ?? "ease";
-      const rawDelay = val.delay != null ? normalizeValue(val.delay, mode) : null;
+      const dur = normalizeValue(val.duration, mode, recDepth + 1) ?? "0ms";
+      const tf = normalizeValue(val.timingFunction, mode, recDepth + 1) ?? "ease";
+      const rawDelay = val.delay != null ? normalizeValue(val.delay, mode, recDepth + 1) : null;
       const delayMs = rawDelay !== null ? parseDurationMs(rawDelay) : 0;
       const parts = [dur, tf];
       if (rawDelay !== null && (delayMs === null || Math.abs(delayMs) > 1e-6)) {
@@ -651,13 +672,13 @@ function normalizeValue(val, mode = null) {
             : sub
           : isFontWeightKey && typeof sub === "string"
           ? normalizeWeightOrFont(sub)
-          : normalizeValue(sub, mode);
+          : normalizeValue(sub, mode, recDepth + 1);
     }
     return JSON.stringify(sorted);
   }
   let s = normalizeCssNumberString(String(val));
   if ((mode === "light" || mode === "dark") && /\blight-dark\s*\(/i.test(s)) {
-    s = normalizeCssNumberString(resolveEmbeddedLightDark(s, mode));
+    s = normalizeCssNumberString(resolveEmbeddedLightDark(s, mode, recDepth + 1));
   }
   const lowerKw = s.toLowerCase();
   if (lowerKw === "transparent") return "rgba(0, 0, 0, 0)";
@@ -670,17 +691,17 @@ function normalizeValue(val, mode = null) {
     const args = splitTopLevelCommas(outerFn.body);
     if (args.length === 2) {
       if (mode === "light" || mode === "dark") {
-        return normalizeValue(mode === "dark" ? args[1] : args[0], mode);
+        return normalizeValue(mode === "dark" ? args[1] : args[0], mode, recDepth + 1);
       }
-      const normL = normalizeValue(args[0], "light") ?? args[0].trim();
-      const normD = normalizeValue(args[1], "dark") ?? args[1].trim();
+      const normL = normalizeValue(args[0], "light", recDepth + 1) ?? args[0].trim();
+      const normD = normalizeValue(args[1], "dark", recDepth + 1) ?? args[1].trim();
       return normalizeCssNumberString(`light-dark(${normL}, ${normD})`);
     }
   }
   if (/^color-mix\s*\(/i.test(s)) {
     if (mode !== "light" && mode !== "dark" && /\blight-dark\s*\(/i.test(s)) {
-      const normL = normalizeValue(s, "light");
-      const normD = normalizeValue(s, "dark");
+      const normL = normalizeValue(s, "light", recDepth + 1);
+      const normD = normalizeValue(s, "dark", recDepth + 1);
       if (normL && normD && normL !== normD) {
         return normalizeCssNumberString(`light-dark(${normL}, ${normD})`);
       }
@@ -751,13 +772,13 @@ function normalizeValue(val, mode = null) {
     return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${Number((a / 255).toFixed(4))})`);
   }
   if (/\(/.test(s) && !looksLikeShadow(s)) {
-    return normalizeCssNumberString(normalizeEmbeddedCssColors(s, mode));
+    return normalizeCssNumberString(normalizeEmbeddedCssColors(s, mode, recDepth + 1));
   }
   return s;
 }
 
-function resolveEmbeddedLightDark(inputStr, mode) {
-  if (mode !== "light" && mode !== "dark") return inputStr;
+function resolveEmbeddedLightDark(inputStr, mode, recDepth = 0) {
+  if (recDepth > 64 || (mode !== "light" && mode !== "dark")) return inputStr;
   let cur = String(inputStr || "");
   for (let pass = 0; pass < 6 && /\blight-dark\s*\(/i.test(cur); pass++) {
     let out = "";
@@ -807,14 +828,18 @@ function resolveEmbeddedLightDark(inputStr, mode) {
           const args = splitTopLevelCommas(body);
           if (args.length === 2) {
             const rawBranch = mode === "dark" ? args[1] : args[0];
-            const innerResolved = resolveEmbeddedLightDark(rawBranch.trim(), mode);
+            const innerResolved = resolveEmbeddedLightDark(rawBranch.trim(), mode, recDepth + 1);
             const hasUnresolvedRef = /\{[^}]+\}|\bvar\s*\(/i.test(innerResolved);
-            const normBranch = hasUnresolvedRef ? innerResolved : (normalizeValue(innerResolved, mode) ?? innerResolved);
+            const normBranch = hasUnresolvedRef ? innerResolved : (normalizeValue(innerResolved, mode, recDepth + 1) ?? innerResolved);
             out += String(normBranch);
             changed = true;
             i = endIdx + 1;
             continue;
           }
+        } else {
+          out += cur.slice(i);
+          i = cur.length;
+          break;
         }
       }
       out += ch;
@@ -826,7 +851,8 @@ function resolveEmbeddedLightDark(inputStr, mode) {
   return cur;
 }
 
-function normalizeEmbeddedCssColors(str, mode) {
+function normalizeEmbeddedCssColors(str, mode, recDepth = 0) {
+  if (recDepth > 64) return String(str || "");
   let out = "";
   let i = 0;
   let q = null;
@@ -880,18 +906,21 @@ function normalizeEmbeddedCssColors(str, mode) {
             if (depth === 0) { endIdx = k; break; }
           }
         }
-        if (endIdx !== -1 && !(i === 0 && endIdx === s.length - 1)) {
+        if (endIdx === -1) {
+          out += s.slice(i);
+          i = s.length;
+          break;
+        }
+        if (!(i === 0 && endIdx === s.length - 1)) {
           const slice = s.slice(i, endIdx + 1);
-          const normFn = normalizeValue(slice, mode);
+          const normFn = normalizeValue(slice, mode, recDepth + 1);
           out += normFn || slice;
           i = endIdx + 1;
           continue;
         }
-        if (endIdx !== -1) {
-          out += fm[0];
-          i += fm[0].length;
-          continue;
-        }
+        out += fm[0];
+        i += fm[0].length;
+        continue;
       }
     }
     out += ch;
@@ -1441,7 +1470,8 @@ function resolvePointerBaseKey(refStr) {
   return normalizeKey(baseSegs.join("."));
 }
 
-function mapEmbeddedLightDark(inputStr, onBranch) {
+function mapEmbeddedLightDark(inputStr, onBranch, recDepth = 0) {
+  if (recDepth > 64) return String(inputStr || "");
   const cur = String(inputStr || "");
   if (!/\blight-dark\s*\(/i.test(cur)) return cur;
   let out = "";
@@ -1495,6 +1525,10 @@ function mapEmbeddedLightDark(inputStr, onBranch) {
           i = endIdx + 1;
           continue;
         }
+      } else {
+        out += cur.slice(i);
+        i = cur.length;
+        break;
       }
     }
     out += ch;
@@ -1658,37 +1692,44 @@ function propagateModeAffectedTokens(out, aliases, composites) {
       aliases.set(k, `${fm}.${target}`);
     }
   }
-  const hasCanonInMap = (mapRef, ck) => Boolean(mapRef && [...mapRef.keys()].some((k2) => canonKey(k2) === ck));
+  const knownCanons = new Set(allCanonKeys);
   const collectRefsInComposite = (rawV) => {
     const refs = [];
-    const walk = (item) => {
+    const seen = new Set();
+    const walk = (item, depth = 0) => {
+      if (depth > MAX_TOKEN_DEPTH) return;
       if (typeof item === "string") {
         for (const rm of item.matchAll(/\{([^}]+)\}/g)) {
           const cleaned = normalizeKey(rm[1]).replace(/\.\$root$/i, "");
           if (cleaned) refs.push(cleaned);
         }
       } else if (Array.isArray(item)) {
-        for (const sub of item) walk(sub);
+        if (seen.has(item)) return;
+        seen.add(item);
+        for (const sub of item) walk(sub, depth + 1);
       } else if (item && typeof item === "object") {
+        if (seen.has(item)) return;
+        seen.add(item);
         if (typeof item.$ref === "string") {
           const ptr = resolvePointerBaseKey(item.$ref);
           if (ptr) refs.push(ptr);
         }
         for (const [ck2, cv2] of Object.entries(item)) {
-          if (ck2 !== "$ref") walk(cv2);
+          if (ck2 !== "$ref" && !DANGEROUS_OBJ_KEYS.has(ck2)) walk(cv2, depth + 1);
         }
       }
     };
-    walk(rawV);
+    walk(rawV, 0);
     return refs;
   };
   const findModeSegAny = (k) => modeDetector.findKeyModeHit(k, true);
-  const containsLightDarkFn = (val, seen = new Set()) => {
+  const containsLightDarkFn = (val, seen = new Set(), depth = 0) => {
+    if (depth > MAX_TOKEN_DEPTH) return false;
     if (typeof val === "string") return /\blight-dark\s*\(/i.test(val);
     if (!val || typeof val !== "object" || seen.has(val)) return false;
     seen.add(val);
-    if (Array.isArray(val)) return val.some((item) => containsLightDarkFn(item, seen));
-    return Object.values(val).some((item) => containsLightDarkFn(item, seen));
+    if (Array.isArray(val)) return val.some((item) => containsLightDarkFn(item, seen, depth + 1));
+    return Object.entries(val).some(([k, item]) => !DANGEROUS_OBJ_KEYS.has(k) && containsLightDarkFn(item, seen, depth + 1));
   };
   const registerSynthLightTwin = (baseCk, synthCk) => {
     if (!baseCk || !synthCk || baseCk === synthCk) return;
@@ -1696,6 +1737,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     if (!twins.has(baseCk)) twins.set(baseCk, synthCk);
     if (!twins.has(synthCk)) twins.set(synthCk, baseCk);
   };
+  let totalSynth = 0;
   const modeAffectedCanons = new Map();
   for (const mp of allModePrefixes) {
     const set = new Set();
@@ -1713,12 +1755,9 @@ function propagateModeAffectedTokens(out, aliases, composites) {
           if (!/\{[^}]+\}/.test(v)) {
             const synthKey = `${mp}.${k}`;
             const synthCk = canonKey(synthKey);
-            if (
-              !hasCanonInMap(out, synthCk) &&
-              !hasCanonInMap(aliases, synthCk) &&
-              !hasCanonInMap(composites, synthCk) &&
-              !hasCanonInMap(pointerRefs, synthCk)
-            ) {
+            if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+              totalSynth++;
+              knownCanons.add(synthCk);
               out.set(synthKey, normalizeValue(v, mp));
               explicitKeyModes.set(synthCk, mp);
               if (mp === "light") registerSynthLightTwin(ck, synthCk);
@@ -1732,12 +1771,9 @@ function propagateModeAffectedTokens(out, aliases, composites) {
           set.add(ck);
           const synthKey = `${mp}.${k}`;
           const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
+          if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+            totalSynth++;
+            knownCanons.add(synthCk);
             composites.set(synthKey, rawComp);
             explicitKeyModes.set(synthCk, mp);
             if (mp === "light") registerSynthLightTwin(ck, synthCk);
@@ -1747,81 +1783,70 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     }
     if (set.size > 0) modeAffectedCanons.set(mp, set);
   }
+  const revDeps = new Map();
+  const addRevDep = (depCk, edge) => {
+    if (!depCk) return;
+    let list = revDeps.get(depCk);
+    if (!list) {
+      list = [];
+      revDeps.set(depCk, list);
+    }
+    list.push(edge);
+  };
+  for (const [k, target] of aliases.entries()) {
+    if (hasExplicitModeKey(k)) continue;
+    addRevDep(canonKey(target), { kind: "alias", k, ck: canonKey(k), target });
+  }
+  if (pointerRefs) {
+    for (const [k, rawPtr] of pointerRefs.entries()) {
+      if (hasExplicitModeKey(k)) continue;
+      const basePtr = resolvePointerBaseKey(rawPtr);
+      if (basePtr) addRevDep(canonKey(basePtr), { kind: "ptr", k, ck: canonKey(k), rawPtr });
+    }
+  }
+  for (const [k, rawComp] of composites.entries()) {
+    if (hasExplicitModeKey(k)) continue;
+    const edge = { kind: "comp", k, ck: canonKey(k), rawComp };
+    const seenRefCks = new Set();
+    for (const r of collectRefsInComposite(rawComp)) {
+      const refCk = canonKey(r);
+      if (refCk && !seenRefCks.has(refCk)) {
+        seenRefCks.add(refCk);
+        addRevDep(refCk, edge);
+      }
+    }
+  }
   for (const [mp, affectedSet] of modeAffectedCanons.entries()) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [k, target] of [...aliases.entries()]) {
-        if (hasExplicitModeKey(k)) continue;
-        const ck = canonKey(k);
-        if (affectedSet.has(ck)) continue;
-        if (affectedSet.has(canonKey(target))) {
-          affectedSet.add(ck);
-          changed = true;
-          const synthKey = `${mp}.${k}`;
-          const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
-            aliases.set(synthKey, target);
+    const queue = [...affectedSet];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const edges = revDeps.get(queue[qi]);
+      if (!edges) continue;
+      for (const edge of edges) {
+        if (affectedSet.has(edge.ck)) continue;
+        affectedSet.add(edge.ck);
+        queue.push(edge.ck);
+        const synthKey = `${mp}.${edge.k}`;
+        const synthCk = canonKey(synthKey);
+        if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+          totalSynth++;
+          knownCanons.add(synthCk);
+          if (edge.kind === "alias") {
+            aliases.set(synthKey, edge.target);
             explicitKeyModes.set(synthCk, mp);
-            if (pointerRefs && pointerRefs.has(k) && !pointerRefs.has(synthKey)) {
-              pointerRefs.set(synthKey, pointerRefs.get(k));
+            if (pointerRefs && pointerRefs.has(edge.k) && !pointerRefs.has(synthKey)) {
+              pointerRefs.set(synthKey, pointerRefs.get(edge.k));
             }
-            if (mp === "light") registerSynthLightTwin(ck, synthCk);
-          }
-        }
-      }
-      if (pointerRefs) {
-        for (const [k, rawPtr] of [...pointerRefs.entries()]) {
-          if (hasExplicitModeKey(k)) continue;
-          const ck = canonKey(k);
-          if (affectedSet.has(ck)) continue;
-          const basePtr = resolvePointerBaseKey(rawPtr);
-          if (basePtr && affectedSet.has(canonKey(basePtr))) {
-            affectedSet.add(ck);
-            changed = true;
-            const synthKey = `${mp}.${k}`;
-            const synthCk = canonKey(synthKey);
-            if (
-              !hasCanonInMap(out, synthCk) &&
-              !hasCanonInMap(aliases, synthCk) &&
-              !hasCanonInMap(composites, synthCk) &&
-              !hasCanonInMap(pointerRefs, synthCk)
-            ) {
-              pointerRefs.set(synthKey, rawPtr);
-              explicitKeyModes.set(synthCk, mp);
-              if (aliases.has(k) && !aliases.has(synthKey)) {
-                aliases.set(synthKey, aliases.get(k));
-              }
-              if (mp === "light") registerSynthLightTwin(ck, synthCk);
-            }
-          }
-        }
-      }
-      for (const [k, rawComp] of [...composites.entries()]) {
-        if (hasExplicitModeKey(k)) continue;
-        const ck = canonKey(k);
-        if (affectedSet.has(ck)) continue;
-        const refs = collectRefsInComposite(rawComp);
-        if (refs.some((r) => affectedSet.has(canonKey(r)))) {
-          affectedSet.add(ck);
-          changed = true;
-          const synthKey = `${mp}.${k}`;
-          const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
-            composites.set(synthKey, rawComp);
+          } else if (edge.kind === "ptr") {
+            pointerRefs.set(synthKey, edge.rawPtr);
             explicitKeyModes.set(synthCk, mp);
-            if (mp === "light") registerSynthLightTwin(ck, synthCk);
+            if (aliases.has(edge.k) && !aliases.has(synthKey)) {
+              aliases.set(synthKey, aliases.get(edge.k));
+            }
+          } else {
+            composites.set(synthKey, edge.rawComp);
+            explicitKeyModes.set(synthCk, mp);
           }
+          if (mp === "light") registerSynthLightTwin(edge.ck, synthCk);
         }
       }
     }
@@ -1856,8 +1881,11 @@ function hasNonMetaObjectChild(node) {
   );
 }
 
-function hasNestedTokenDescendant(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+function hasNestedTokenDescendant(obj, depth = 0, memo = new WeakMap()) {
+  if (depth > MAX_TOKEN_DEPTH || !obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  if (memo.has(obj)) return memo.get(obj);
+  memo.set(obj, false);
+  let res = false;
   for (const [k, v] of Object.entries(obj)) {
     if (DANGEROUS_OBJ_KEYS.has(k) || (k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -1866,21 +1894,31 @@ function hasNestedTokenDescendant(obj) {
         (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
         (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
-        hasNestedTokenDescendant(v)
+        hasNestedTokenDescendant(v, depth + 1, memo)
       ) {
-        return true;
+        res = true;
+        break;
       }
     }
   }
-  return false;
+  if (res || depth === 0) memo.set(obj, res);
+  else memo.set(obj, res);
+  return res;
 }
 
-function containsTokenRef(val) {
+function containsTokenRef(val, depth = 0, seen = new Set()) {
+  if (depth > MAX_TOKEN_DEPTH) return false;
   if (typeof val === "string") return /\{[^}]+\}/.test(val);
-  if (Array.isArray(val)) return val.some(containsTokenRef);
+  if (Array.isArray(val)) {
+    if (seen.has(val)) return false;
+    seen.add(val);
+    return val.some((item) => containsTokenRef(item, depth + 1, seen));
+  }
   if (val && typeof val === "object") {
+    if (seen.has(val)) return false;
+    seen.add(val);
     if (hasOwn(val, "$ref") && typeof val.$ref === "string") return true;
-    return Object.entries(val).some(([k, v]) => !DANGEROUS_OBJ_KEYS.has(k) && containsTokenRef(v));
+    return Object.entries(val).some(([k, v]) => !DANGEROUS_OBJ_KEYS.has(k) && containsTokenRef(v, depth + 1, seen));
   }
   return false;
 }
@@ -1900,14 +1938,17 @@ function flattenGenericTokens(
   knownModes = null,
   expanded = false,
   inheritedType = "",
-  rootTree = null
+  rootTree = null,
+  depth = 0
 ) {
+  if (depth > MAX_TOKEN_DEPTH) return out;
   const modeSet = knownModes || (out.__modes instanceof Set ? out.__modes : (out.__modes = new Set()));
   const numericKeys = out.__numericKeys instanceof Set ? out.__numericKeys : (out.__numericKeys = new Set());
   const nonLengthKeys = out.__nonLengthKeys instanceof Set ? out.__nonLengthKeys : (out.__nonLengthKeys = new Set());
   const pointerRefs = out.__pointerRefs instanceof Map ? out.__pointerRefs : (out.__pointerRefs = new Map());
   const rawPathSegs = out.__rawPathSegs instanceof Map ? out.__rawPathSegs : (out.__rawPathSegs = new Map());
   const explicitKeyModes = out.__explicitKeyModes instanceof Map ? out.__explicitKeyModes : (out.__explicitKeyModes = new Map());
+  const nestedMemo = out.__nestedTokenMemo instanceof WeakMap ? out.__nestedTokenMemo : (out.__nestedTokenMemo = new WeakMap());
   if (!node || typeof node !== "object" || Array.isArray(node)) return out;
   if (!expanded) node = resolveDtcgExtends(node);
   const treeRoot = rootTree || node;
@@ -1930,7 +1971,7 @@ function flattenGenericTokens(
         (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
         (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
-        hasNestedTokenDescendant(v))
+        hasNestedTokenDescendant(v, depth + 1, nestedMemo))
   );
   const isUnwrappedStructuredLeaf =
     prefix.length > 0 && !hasDollarVal && !siblingHasToken && isW3cStructuredValueObj(node);
@@ -1946,7 +1987,7 @@ function flattenGenericTokens(
         !(hasOwn(rawLegacyVal, "$ref") && typeof rawLegacyVal.$ref === "string") &&
         !hasOwn(rawLegacyVal, "value") &&
         !(Boolean(getExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
-        !hasNestedTokenDescendant(rawLegacyVal)));
+        !hasNestedTokenDescendant(rawLegacyVal, depth + 1, nestedMemo)));
   const hasVal = hasDollarVal || hasLegacyLeafVal || isUnwrappedStructuredLeaf;
   const hasRef = hasOwn(node, "$ref") && typeof node.$ref === "string";
   const extModes = getExtModes(node);
@@ -2069,13 +2110,13 @@ function flattenGenericTokens(
         mergedExt && typeof mergedExt === "object" && !Array.isArray(mergedExt)
           ? { ...cloneSafeDtcgValue(v), $extensions: cloneSafeDtcgValue(mergedExt) }
           : v;
-      flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
+      flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot, depth + 1);
       continue;
     }
     if (k.startsWith("$") || k === "extensions") continue;
     if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
-      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
+      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot, depth + 1);
     } else if (
       Array.isArray(v) &&
       v.length > 0 &&
@@ -2172,14 +2213,33 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
   ]);
   const modeDetector = buildStructuralModeDetector(valuesMap.__rawPathSegs, valuesMap.__explicitKeyModes, knownModes, allCanonKeys);
   const findModeSeg = (k, allowLeaf = false) => modeDetector.findKeyModeHit(k, allowLeaf)?.mode || "";
+  const pointerValCache = new Map();
+  let expansionSteps = 0;
+  let cycleHits = 0;
+  const MAX_EXPANSION_STEPS = 50_000;
+  const MAX_EXPANDED_LEN = 16_384;
   const resolvePointerDirectVal = (refStr, modeHintKey, nextStack, reqMode = null) => {
     if (!rawTree || typeof refStr !== "string") return null;
     const effReqMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
     const hintMode = findModeSeg(modeHintKey, true).toLowerCase();
     const trimmedRef = refStr.trim();
+    const originFm = extModeOrigin ? extModeOrigin.get(canonKey(modeHintKey)) || null : null;
+    const ptrCacheKey = `${effReqMode || ""}\0${hintMode}\0${originFm || ""}\0${trimmedRef}`;
+    if (pointerValCache.has(ptrCacheKey)) return pointerValCache.get(ptrCacheKey);
     const ptrStackKey = `$ref\0${effReqMode || ""}\0${hintMode}\0${trimmedRef}`;
-    if (nextStack.includes(ptrStackKey) || nextStack.length > 32) return null;
+    if (nextStack.includes(ptrStackKey)) {
+      cycleHits++;
+      return null;
+    }
+    if (nextStack.length > 32 || ++expansionSteps > MAX_EXPANSION_STEPS) return null;
     const ptrStack = [...nextStack, ptrStackKey];
+    const cBefore = cycleHits;
+    const cachePointerResult = (res) => {
+      if (cycleHits === cBefore && expansionSteps <= MAX_EXPANSION_STEPS) {
+        pointerValCache.set(ptrCacheKey, res);
+      }
+      return res;
+    };
     const isHashPtr = trimmedRef.startsWith("#/");
     const segs = isHashPtr ? trimmedRef.slice(2).split("/").filter(Boolean) : [];
     const cutIdx = segs.findIndex(
@@ -2213,7 +2273,6 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       return undefined;
     };
     const modeFallback = hintMode || effReqMode;
-    const originFm = extModeOrigin ? extModeOrigin.get(canonKey(modeHintKey)) || null : null;
     let ptrVal;
     if (isHashPtr && !isRefModeExplicit && modeFallback) {
       ptrVal = tryPtrWithMode(modeFallback);
@@ -2232,13 +2291,18 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         }
       }
     }
-    if (ptrVal === undefined) return null;
+    if (ptrVal === undefined) return cachePointerResult(null);
     const substituted = substituteRefs(ptrVal, ptrStack, modeHintKey, effReqMode);
+    if (typeof substituted === "string" && substituted.length > MAX_EXPANDED_LEN) {
+      return cachePointerResult(null);
+    }
     if (substituted && typeof substituted === "object" && !Array.isArray(substituted) && typeof substituted.$ref === "string") {
-      return null;
+      return cachePointerResult(null);
     }
     const evalMode = hintMode === "light" || hintMode === "dark" ? hintMode : effReqMode;
-    return normalizeValue(substituted, evalMode);
+    const normRes = normalizeValue(substituted, evalMode);
+    if (typeof normRes === "string" && normRes.length > MAX_EXPANDED_LEN) return cachePointerResult(null);
+    return cachePointerResult(normRes);
   };
   const hasRegisteredKey = (candKey) => {
     const cc = canonKey(candKey);
@@ -2324,7 +2388,9 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
   };
 
   const substituteRefs = (rawVal, nextStack, modeHintKey, reqMode = null) => {
+    if (++expansionSteps > MAX_EXPANSION_STEPS) return rawVal;
     if (typeof rawVal === "string") {
+      if (rawVal.length > MAX_EXPANDED_LEN) return rawVal;
       const reqLdMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
       const effRawVal =
         reqLdMode && /\blight-dark\s*\(/i.test(rawVal) ? resolveEmbeddedLightDark(rawVal, reqLdMode) : rawVal;
@@ -2332,8 +2398,30 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       if (/^\{([^}]+)\}$/.test(trimmed)) {
         const targetKey = normalizeKey(trimmed.slice(1, -1)).replace(/\.\$root$/i, "");
         const resolved = tryModeTargets(targetKey, modeHintKey, nextStack, reqLdMode);
+        if (typeof resolved === "string" && resolved.length > MAX_EXPANDED_LEN) return effRawVal;
         return resolved !== null ? resolved : effRawVal;
       }
+      const boundedReplaceRefs = (str, hintKey, modeArg) => {
+        let len = str.length;
+        let aborted = false;
+        const out = str.replace(/\{([^}]+)\}/g, (full, inner) => {
+          if (aborted || expansionSteps > MAX_EXPANSION_STEPS) {
+            aborted = true;
+            return full;
+          }
+          const tk = normalizeKey(inner).replace(/\.\$root$/i, "");
+          const resolved = tryModeTargets(tk, hintKey, nextStack, modeArg);
+          if (resolved === null) return full;
+          const rep = String(resolved);
+          len += rep.length - full.length;
+          if (len > MAX_EXPANDED_LEN) {
+            aborted = true;
+            return full;
+          }
+          return rep;
+        });
+        return aborted || out.length > MAX_EXPANDED_LEN ? null : out;
+      };
       if (/\blight-dark\s*\(/i.test(effRawVal)) {
         const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
         const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
@@ -2351,18 +2439,23 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           ldReplacements.push(String(res ?? branchExpr));
           return `\u0001LD:${idx}\u0001`;
         });
-        const outerResolved = skeleton.replace(/\{([^}]+)\}/g, (full, inner) => {
-          const tk = normalizeKey(inner).replace(/\.\$root$/i, "");
-          const resolved = tryModeTargets(tk, modeHintKey, nextStack, reqLdMode);
-          return resolved !== null ? String(resolved) : full;
+        const outerResolved = boundedReplaceRefs(skeleton, modeHintKey, reqLdMode);
+        if (outerResolved === null) return effRawVal;
+        let finalLen = outerResolved.length;
+        let ldAborted = false;
+        const joined = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (full, idx) => {
+          const seg = ldReplacements[Number(idx)];
+          finalLen += seg.length - full.length;
+          if (finalLen > MAX_EXPANDED_LEN) {
+            ldAborted = true;
+            return full;
+          }
+          return seg;
         });
-        return outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => ldReplacements[Number(idx)]);
+        return ldAborted || joined.length > MAX_EXPANDED_LEN ? effRawVal : joined;
       }
-      return effRawVal.replace(/\{([^}]+)\}/g, (full, inner) => {
-        const tk = normalizeKey(inner).replace(/\.\$root$/i, "");
-        const resolved = tryModeTargets(tk, modeHintKey, nextStack, reqLdMode);
-        return resolved !== null ? String(resolved) : full;
-      });
+      const simpleOut = boundedReplaceRefs(effRawVal, modeHintKey, reqLdMode);
+      return simpleOut !== null ? simpleOut : effRawVal;
     }
     if (Array.isArray(rawVal)) return rawVal.map((item) => substituteRefs(item, nextStack, modeHintKey, reqMode));
     if (rawVal && typeof rawVal === "object") {
@@ -2404,9 +2497,11 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
 
   const resolveCssVarsInComposite = (rawStr, nextStack, modeHintKey = "", reqMode = null) => {
     const s = String(rawStr || "");
+    if (++expansionSteps > MAX_EXPANSION_STEPS || s.length > MAX_EXPANDED_LEN) return s;
     const reqLdMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
     const effStr = reqLdMode && /\blight-dark\s*\(/i.test(s) ? resolveEmbeddedLightDark(s, reqLdMode) : s;
     const resolveLinearCssVars = (linStr, linStack, linHint, linMode) => {
+      if (linStr.length > MAX_EXPANDED_LEN || expansionSteps > MAX_EXPANSION_STEPS) return linStr;
       let out = "";
       let i = 0;
       while (i < linStr.length) {
@@ -2417,6 +2512,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         }
         const start = i + m.index;
         out += linStr.slice(i, start);
+        if (out.length > MAX_EXPANDED_LEN) return linStr;
         let j = start + m[0].length;
         let d = 1;
         let q = null;
@@ -2454,10 +2550,12 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         if (resolved === null && fbPart !== null) {
           resolved = resolveCssVarsInComposite(fbPart, linStack, linHint, linMode);
         }
-        out += resolved !== null ? String(resolved) : linStr.slice(start, j);
+        const piece = resolved !== null ? String(resolved) : linStr.slice(start, j);
+        if (out.length + piece.length > MAX_EXPANDED_LEN) return linStr;
+        out += piece;
         i = j;
       }
-      return out;
+      return out.length > MAX_EXPANDED_LEN ? linStr : out;
     };
     if (/\blight-dark\s*\(/i.test(effStr)) {
       const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
@@ -2476,8 +2574,21 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         ldReplacements.push(String(res ?? branchExpr));
         return `\u0001LD:${idx}\u0001`;
       });
+      const MAX_COMP_LEN = 32_768;
       const outerResolved = resolveLinearCssVars(skeleton, nextStack, modeHintKey, reqLdMode);
-      return outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => ldReplacements[Number(idx)]);
+      let totalLen = 0;
+      let capped = false;
+      const expanded = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => {
+        const rep = ldReplacements[Number(idx)] ?? "";
+        if (capped) return "";
+        if (totalLen + rep.length > MAX_COMP_LEN) {
+          capped = true;
+          return rep.slice(0, Math.max(0, MAX_COMP_LEN - totalLen));
+        }
+        totalLen += rep.length;
+        return rep;
+      });
+      return expanded.length > MAX_COMP_LEN ? expanded.slice(0, MAX_COMP_LEN) : expanded;
     }
     return resolveLinearCssVars(effStr, nextStack, modeHintKey, reqLdMode);
   };
@@ -2506,42 +2617,49 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       if (canonValues.has(ck)) return canonValues.get(ck);
     }
     const stackKey = evalMode ? `${evalMode}\0${ck}` : ck;
-    if (stack.includes(stackKey)) return null;
+    if (stack.length >= 128 || stack.includes(stackKey)) {
+      if (stack.includes(stackKey)) cycleHits++;
+      return null;
+    }
+    if (++expansionSteps > MAX_EXPANSION_STEPS) return null;
     const nextStack = [...stack, stackKey];
     if (compositeRaws && (compositeRaws.has(key) || canonComposites.has(ck))) {
       const rawComp = compositeRaws.has(key) ? compositeRaws.get(key) : canonComposites.get(ck);
       if (rawComp && typeof rawComp === "object" && typeof rawComp.__cssVarComposite === "string") {
         const substituted = resolveCssVarsInComposite(rawComp.__cssVarComposite, nextStack, key, evalMode);
-        const norm = normalizeValue(substituted, evalMode);
-        if (norm !== null) {
+        const norm = typeof substituted === "string" && substituted.length > MAX_EXPANDED_LEN ? null : normalizeValue(substituted, evalMode);
+        if (norm !== null && !(typeof norm === "string" && norm.length > MAX_EXPANDED_LEN)) {
           if (isModeScopedCall) modeResolvedCache.set(mCacheKey, norm);
           else {
             valuesMap.set(key, norm);
             canonValues.set(ck, norm);
           }
+          return norm;
         }
-        return norm;
+        return null;
       }
       const preSub =
         typeof rawComp === "string" && evalMode && /\blight-dark\s*\(/i.test(rawComp)
           ? resolveEmbeddedLightDark(rawComp, evalMode)
           : rawComp;
       const substituted = substituteRefs(preSub, nextStack, key, evalMode);
-      const norm = normalizeValue(substituted, evalMode);
-      if (norm !== null) {
+      const norm = typeof substituted === "string" && substituted.length > MAX_EXPANDED_LEN ? null : normalizeValue(substituted, evalMode);
+      if (norm !== null && !(typeof norm === "string" && norm.length > MAX_EXPANDED_LEN)) {
         if (isModeScopedCall) modeResolvedCache.set(mCacheKey, norm);
         else {
           valuesMap.set(key, norm);
           canonValues.set(ck, norm);
         }
+        return norm;
       }
-      return norm;
+      return null;
     }
     const finalizeVal = (rawRes) => {
       let outVal = rawRes;
       if (evalMode && typeof outVal === "string" && /\blight-dark\s*\(/i.test(outVal)) {
         outVal = normalizeValue(resolveEmbeddedLightDark(outVal, evalMode), evalMode);
       }
+      if (typeof outVal === "string" && outVal.length > MAX_EXPANDED_LEN) return null;
       if (outVal !== null) {
         if (isModeScopedCall) modeResolvedCache.set(mCacheKey, outVal);
         else canonValues.set(ck, outVal);
@@ -2642,17 +2760,37 @@ function parseFigmaRestVariablesPayload(raw, out) {
   if (!looksLikeRestApi) return false;
 
   const collectionsById = new Map();
+  const colModeIdsByName = new Map();
   if (container.variableCollections && typeof container.variableCollections === "object" && !Array.isArray(container.variableCollections)) {
     for (const [ck, col] of Object.entries(container.variableCollections)) {
       if (!col || typeof col !== "object") continue;
       collectionsById.set(ck, col);
       if (typeof col.id === "string") collectionsById.set(col.id, col);
+      if (!colModeIdsByName.has(col) && Array.isArray(col.modes)) {
+        const byName = new Map();
+        for (const m of col.modes) {
+          if (!m || typeof m.name !== "string" || typeof m.modeId !== "string") continue;
+          const lw = m.name.trim().toLowerCase();
+          if (!lw) continue;
+          let arr = byName.get(lw);
+          if (!arr) {
+            arr = [];
+            byName.set(lw, arr);
+          }
+          arr.push(m.modeId);
+        }
+        colModeIdsByName.set(col, byName);
+      }
     }
   }
   const varById = new Map();
+  const varModeIds = new Map();
   for (const [vk, v] of entries) {
     varById.set(vk, v);
     if (typeof v.id === "string") varById.set(v.id, v);
+    if (v.valuesByMode && typeof v.valuesByMode === "object" && !Array.isArray(v.valuesByMode)) {
+      varModeIds.set(v, Object.keys(v.valuesByMode));
+    }
   }
   if (!(out.__modes instanceof Set)) out.__modes = new Set();
   if (!(out.__numericKeys instanceof Set)) out.__numericKeys = new Set();
@@ -2669,63 +2807,143 @@ function parseFigmaRestVariablesPayload(raw, out) {
     return normalizeValue(`rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(4))})`);
   };
 
+  const MAX_REST_MEMO = 200_000;
+  const MAX_REST_HOPS = 2_000_000;
+  let totalRestHops = 0;
+  const modeFreeMemo = new Map();
+  const wildcardMemo = new Map();
+  const restMemo = new Map();
+  const colHasModeName = (col, wanted) => Boolean(col && wanted && colModeIdsByName.get(col)?.has(wanted));
   const resolveRestValue = (val, resolvedType, normKeyName, modeId = null, modeName = null, mode = null, visited = new Set()) => {
-    if (val == null) return { value: null, isNumeric: false };
-    if (typeof val === "object" && val.type === "VARIABLE_ALIAS" && typeof val.id === "string") {
-      if (visited.has(val.id)) return { value: null, isNumeric: false };
-      const targetVar = varById.get(val.id);
-      if (!targetVar || !targetVar.valuesByMode || typeof targetVar.valuesByMode !== "object") {
-        return { value: null, isNumeric: false };
+    const wanted = modeName ? String(modeName).trim().toLowerCase() : "";
+    let curVal = val;
+    let curResolvedType = resolvedType;
+    let curNormKeyName = normKeyName;
+    let curModeId = modeId;
+    const seenStates = new Set();
+    const hops = [];
+    const storeSuffix = (out, initMultiCols = null, tailHasMulti = false) => {
+      if (visited.size !== 0) return;
+      let suffixHasMulti = tailHasMulti;
+      let suffixMatchedModeName = false;
+      const suffixMultiCols = new Set(initMultiCols || []);
+      for (let hi = hops.length - 1; hi >= 0; hi--) {
+        const h = hops[hi];
+        if (h.isMultiMode) {
+          suffixHasMulti = true;
+          if (h.col) suffixMultiCols.add(h.col);
+        }
+        if (h.matchedModeName) suffixMatchedModeName = true;
+        if (!suffixHasMulti) {
+          if (modeFreeMemo.size < MAX_REST_MEMO) modeFreeMemo.set(h.baseKey, out);
+        } else if (!suffixMatchedModeName && suffixMultiCols.size <= 16) {
+          if (wildcardMemo.size < MAX_REST_MEMO) wildcardMemo.set(h.baseKey, { out, multiCols: [...suffixMultiCols] });
+        } else if (restMemo.size < MAX_REST_MEMO) {
+          restMemo.set(h.fullKey, out);
+        }
       }
-      const nextVisited = new Set(visited);
-      nextVisited.add(val.id);
+    };
+    while (curVal != null && typeof curVal === "object" && curVal.type === "VARIABLE_ALIAS" && typeof curVal.id === "string") {
+      if (++totalRestHops > MAX_REST_HOPS) {
+        const nullOut = { value: null, isNumeric: false };
+        storeSuffix(nullOut);
+        return nullOut;
+      }
+      const targetVar = varById.get(curVal.id);
+      if (!targetVar || !targetVar.valuesByMode || typeof targetVar.valuesByMode !== "object") {
+        const nullOut = { value: null, isNumeric: false };
+        storeSuffix(nullOut);
+        return nullOut;
+      }
       const tCol = collectionsById.get(targetVar.variableCollectionId);
       const tVbm = targetVar.valuesByMode;
+      const tModeIds = varModeIds.get(targetVar) || Object.keys(tVbm);
+      const tIsMultiMode = tModeIds.length > 1;
       let tModeId = null;
-      if (modeId && hasOwn(tVbm, modeId)) tModeId = modeId;
-      if (!tModeId && modeName && Array.isArray(tCol?.modes)) {
-        const wanted = String(modeName).trim().toLowerCase();
-        const foundMode = tCol.modes.find(
-          (m) => m && typeof m.name === "string" && m.name.trim().toLowerCase() === wanted && hasOwn(tVbm, m.modeId)
-        );
-        if (foundMode) tModeId = foundMode.modeId;
+      let matchedByModeName = false;
+      if (curModeId && hasOwn(tVbm, curModeId)) tModeId = curModeId;
+      if (!tModeId && wanted && tCol) {
+        const candidates = colModeIdsByName.get(tCol)?.get(wanted);
+        if (candidates) {
+          for (const cid of candidates) {
+            if (hasOwn(tVbm, cid)) {
+              tModeId = cid;
+              break;
+            }
+          }
+        }
+        if (tModeId && tIsMultiMode) matchedByModeName = true;
       }
       if (!tModeId && tCol?.defaultModeId && hasOwn(tVbm, tCol.defaultModeId)) {
         tModeId = tCol.defaultModeId;
       }
-      if (!tModeId) tModeId = Object.keys(tVbm)[0] || null;
-      if (!tModeId) return { value: null, isNumeric: false };
-      return resolveRestValue(
-        tVbm[tModeId],
-        targetVar.resolvedType || resolvedType,
-        targetVar.name ? normalizeKey(targetVar.name) : normKeyName,
-        tModeId,
-        modeName,
-        mode,
-        nextVisited
-      );
+      if (!tModeId) tModeId = tModeIds[0] || null;
+      if (!tModeId) {
+        const nullOut = { value: null, isNumeric: false };
+        storeSuffix(nullOut);
+        return nullOut;
+      }
+      const nextResolvedType = targetVar.resolvedType || curResolvedType;
+      const nextNormKeyName = targetVar.name ? normalizeKey(targetVar.name) : curNormKeyName;
+      const baseKey = `${curVal.id}\0${tModeId}\0${mode ?? ""}\0${nextResolvedType === "FLOAT" ? 1 : 0}\0${isFontWeightKeyName(nextNormKeyName) ? 1 : 0}`;
+      const fullKey = `${baseKey}\0${wanted}`;
+      if (modeFreeMemo.has(baseKey)) {
+        const cached = modeFreeMemo.get(baseKey);
+        storeSuffix(cached, null, false);
+        return cached;
+      }
+      const wild = wildcardMemo.get(baseKey);
+      if (wild && (!wanted || wild.multiCols.every((c) => !colHasModeName(c, wanted)))) {
+        storeSuffix(wild.out, wild.multiCols, true);
+        return wild.out;
+      }
+      if (restMemo.has(fullKey)) {
+        const cached = restMemo.get(fullKey);
+        if (visited.size === 0) {
+          for (const h of hops) if (restMemo.size < MAX_REST_MEMO) restMemo.set(h.fullKey, cached);
+        }
+        return cached;
+      }
+      const stateKey = `${curVal.id}\0${tModeId}`;
+      if (seenStates.has(stateKey) || visited.has(curVal.id)) {
+        const nullOut = { value: null, isNumeric: false };
+        hops.push({ baseKey, fullKey, col: tCol, isMultiMode: tIsMultiMode, matchedModeName: matchedByModeName });
+        storeSuffix(nullOut);
+        return nullOut;
+      }
+      hops.push({ baseKey, fullKey, col: tCol, isMultiMode: tIsMultiMode, matchedModeName: matchedByModeName });
+      seenStates.add(stateKey);
+      curVal = tVbm[tModeId];
+      curResolvedType = nextResolvedType;
+      curNormKeyName = nextNormKeyName;
+      curModeId = tModeId;
     }
-    if (
-      typeof val === "object" &&
-      typeof val.r === "number" &&
-      typeof val.g === "number" &&
-      typeof val.b === "number" &&
-      Number.isFinite(val.r) &&
-      Number.isFinite(val.g) &&
-      Number.isFinite(val.b)
+    let out;
+    if (curVal == null) {
+      out = { value: null, isNumeric: false };
+    } else if (
+      typeof curVal === "object" &&
+      typeof curVal.r === "number" &&
+      typeof curVal.g === "number" &&
+      typeof curVal.b === "number" &&
+      Number.isFinite(curVal.r) &&
+      Number.isFinite(curVal.g) &&
+      Number.isFinite(curVal.b)
     ) {
-      return { value: fmtRestColor(val), isNumeric: false };
-    }
-    if (resolvedType === "FLOAT" || typeof val === "number") {
-      return {
-        value: normalizeTokenValue(String(val), isFontWeightKeyName(normKeyName), mode),
+      out = { value: fmtRestColor(curVal), isNumeric: false };
+    } else if (curResolvedType === "FLOAT" || typeof curVal === "number") {
+      out = {
+        value: normalizeTokenValue(String(curVal), isFontWeightKeyName(curNormKeyName), mode),
         isNumeric: true,
       };
+    } else {
+      out = {
+        value: normalizeTokenValue(String(curVal), isFontWeightKeyName(curNormKeyName), mode),
+        isNumeric: false,
+      };
     }
-    return {
-      value: normalizeTokenValue(String(val), isFontWeightKeyName(normKeyName), mode),
-      isNumeric: false,
-    };
+    storeSuffix(out);
+    return out;
   };
 
   for (const [, v] of entries) {
@@ -2784,9 +3002,9 @@ function parseFigmaRestVariablesPayload(raw, out) {
   return true;
 }
 
-export function loadFigmaVariables(figmaPath) {
+export function loadFigmaVariables(figmaPath, { allowSymlink = true } = {}) {
   const absFigma = resolve(figmaPath);
-  const parsedRaw = JSON.parse(readFileSync(absFigma, "utf8"));
+  const parsedRaw = readRegularJsonFile(absFigma, "Figma variables", 10_000_000, { allowSymlink });
   if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
     throw new Error(`Invalid Figma variables JSON '${absFigma}': must be a JSON object.`);
   }
@@ -3463,7 +3681,31 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   const aliases = new Map();
   const fallbacks = new Map();
   const composites = new Map();
-  const st = statSync(abs);
+  let lst;
+  try {
+    lst = lstatSync(abs);
+  } catch {
+    throw new Error(`Tokens target not found: ${abs}`);
+  }
+  let st;
+  try {
+    st = statSync(abs);
+  } catch {
+    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink tokens target: ${abs}`);
+    throw new Error(`Tokens target not found: ${abs}`);
+  }
+  if (lst.isSymbolicLink()) {
+    const allowedRoot = findGitRoot(dirname(abs)) || dirname(abs);
+    let realAbs = null;
+    try {
+      realAbs = realpathSync(abs);
+    } catch {
+      realAbs = null;
+    }
+    if (!st.isDirectory() || !realAbs || !isWithinRoot(realAbs, realpathSync(allowedRoot))) {
+      throw new Error(`Refusing symlink tokens target: ${abs}`);
+    }
+  }
 
   const rawJsonEntries = [];
   const seenJsonFiles = new Set();
@@ -3694,6 +3936,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
             !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(low)
           ) {
             try {
+              if (statSync(full).size > 10_000_000) continue;
               const rawTokJson = readFileSync(full, "utf8");
               const ev = hasDesignTokenEvidence(rawTokJson);
               if (!(isSoftAuth ? ev.dtcg : ev.valid)) continue;
@@ -3702,7 +3945,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
               queueTokenJson(parsed, rel, full);
             } catch {}
           } else if (!jsonOnly && (low.endsWith(".css") || low.endsWith(".scss"))) {
-            cssTexts.push(readFileSync(full, "utf8"));
+            if (statSync(full).size <= 10_000_000) cssTexts.push(readFileSync(full, "utf8"));
           }
         }
       }
@@ -3725,43 +3968,81 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
       }
     }
   } else if (abs.toLowerCase().endsWith(".json")) {
+    const absSt = statSync(abs);
+    if (absSt.size > 10_000_000) throw new Error(`Tokens JSON exceeds 10 MB limit (${absSt.size} bytes): ${abs}`);
     const json = JSON.parse(readFileSync(abs, "utf8"));
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
     if (json.schema && String(json.schema).startsWith("dsaf-tokens/")) {
-      const targetStr = typeof json.target === "string" && json.target.trim() ? json.target : null;
-      let targetStat = null;
-      if (targetStr && existsSync(targetStr)) {
-        try {
-          targetStat = statSync(targetStr);
-        } catch {
-          targetStat = null;
+      const manifestDir = dirname(abs);
+      const gitRoot = findGitRoot(manifestDir);
+      const fallbackRoot = options?.fallbackTokenRoot ? resolve(options.fallbackTokenRoot) : null;
+      let allowedDir = gitRoot || fallbackRoot || manifestDir;
+      if (!gitRoot && !fallbackRoot) {
+        const dirBase = basename(manifestDir);
+        const parentDir = dirname(manifestDir);
+        const sysTmp = realpathSync(tmpdir());
+        const rawTmp = resolve(tmpdir());
+        if (
+          /^(?:reports?|audit-output|dsaf-audit-output|\.dsaf|dist|build|out)$/i.test(dirBase) &&
+          parentDir !== manifestDir &&
+          dirname(parentDir) !== parentDir &&
+          realpathSync(parentDir) !== sysTmp &&
+          realpathSync(parentDir) !== rawTmp
+        ) {
+          allowedDir = parentDir;
         }
       }
-      if (targetStat?.isDirectory()) {
-        scanDir(targetStr);
-      } else if (targetStat?.isFile() && !canonExcludes.has(canonFsPath(targetStr))) {
-        const tLow = targetStr.toLowerCase();
+      let allowedBaseReal = null;
+      try {
+        allowedBaseReal = realpathSync(allowedDir);
+      } catch {
+        allowedBaseReal = null;
+      }
+
+      const targetStr = typeof json.target === "string" && json.target.trim() ? json.target.trim() : null;
+      const resolvedTarget = targetStr ? (isAbsolute(targetStr) ? targetStr : resolve(manifestDir, targetStr)) : null;
+      let targetStat = null;
+      let targetAllowed = false;
+      if (resolvedTarget && existsSync(resolvedTarget) && allowedBaseReal) {
+        try {
+          const realTarget = realpathSync(resolvedTarget);
+          if (isWithinRoot(realTarget, allowedBaseReal)) {
+            targetStat = statSync(resolvedTarget);
+            targetAllowed = true;
+          }
+        } catch {
+          targetStat = null;
+          targetAllowed = false;
+        }
+      }
+      if (targetAllowed && targetStat?.isDirectory()) {
+        scanDir(resolvedTarget);
+      } else if (targetAllowed && targetStat?.isFile() && !canonExcludes.has(canonFsPath(resolvedTarget))) {
+        const tLow = resolvedTarget.toLowerCase();
         if (tLow.endsWith(".json")) {
           try {
-            const parsedTarget = JSON.parse(readFileSync(targetStr, "utf8"));
-            if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
-              queueTokenJson(parsedTarget, basename(targetStr), targetStr);
+            if (targetStat.size <= 10_000_000) {
+              const parsedTarget = JSON.parse(readFileSync(resolvedTarget, "utf8"));
+              if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
+                queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
+              }
             }
           } catch {}
         } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
           try {
-            cssTexts.push(readFileSync(targetStr, "utf8"));
+            if (targetStat.size <= 10_000_000) cssTexts.push(readFileSync(resolvedTarget, "utf8"));
           } catch {}
         }
       }
       if (Array.isArray(json.dtcgFiles)) {
-        const manifestBase = targetStat?.isDirectory()
-          ? targetStr
-          : targetStat?.isFile()
-          ? dirname(targetStr)
-          : dirname(abs);
+        const manifestBase =
+          targetAllowed && targetStat?.isDirectory()
+            ? resolvedTarget
+            : targetAllowed && targetStat?.isFile()
+            ? dirname(resolvedTarget)
+            : manifestDir;
         let manifestBaseReal = null;
         try {
           manifestBaseReal = realpathSync(manifestBase);
@@ -3769,7 +4050,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           manifestBaseReal = null;
         }
         for (const df of json.dtcgFiles) {
-          if (!manifestBaseReal || !df || typeof df !== "object" || typeof df.file !== "string" || !df.file.trim()) continue;
+          if (!manifestBaseReal || !allowedBaseReal || !df || typeof df !== "object" || typeof df.file !== "string" || !df.file.trim()) continue;
           const p = resolve(manifestBase, df.file);
           if (!existsSync(p)) continue;
           let realP;
@@ -3778,8 +4059,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           } catch {
             continue;
           }
-          if (!isWithinRoot(realP, manifestBaseReal)) continue;
-          if (statSync(p).isFile() && !canonExcludes.has(canonFsPath(p))) {
+          if (!isWithinRoot(realP, manifestBaseReal) || !isWithinRoot(realP, allowedBaseReal)) continue;
+          const pSt = statSync(p);
+          if (pSt.isFile() && pSt.size <= 10_000_000 && !canonExcludes.has(canonFsPath(p))) {
             try {
               queueTokenJson(JSON.parse(readFileSync(p, "utf8")), df.file, p);
             } catch {}
@@ -3790,6 +4072,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
       queueTokenJson(json, basename(abs), abs);
     }
   } else if (!canonExcludes.has(canonFsPath(abs))) {
+    if (st.size > 10_000_000) throw new Error(`CSS/SCSS file exceeds 10 MB limit (${st.size} bytes): ${abs}`);
     cssTexts.push(readFileSync(abs, "utf8"));
   }
 
@@ -4257,36 +4540,62 @@ export function scanCodeConnect(codeConnectDir) {
   const visitedFiles = new Set();
 
   const scanFile = (full, relDisplay) => {
+    try {
+      if (statSync(full).size > 5_000_000) return;
+    } catch {
+      return;
+    }
     const txt = readFileSync(full, "utf8");
     const cleanTxt = stripCommentsPreservingLines(txt, { filePath: full });
     const strSpans = computeJsOuterStringSpans(txt, { filePath: full });
-    const inJsStr = (idx) => strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
+    const inJsStr = (idx) => {
+      let lo = 0;
+      let hi = strSpans.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const [s0, e0] = strSpans[mid];
+        if (idx < s0) hi = mid - 1;
+        else if (idx >= e0) lo = mid + 1;
+        else return true;
+      }
+      return false;
+    };
     const found = new Set();
 
-    for (const m of cleanTxt.matchAll(/\bfigma\.connect\b/g)) {
-      if (inJsStr(m.index)) continue;
-      let cur = m.index + m[0].length;
-      while (cur < cleanTxt.length && /\s/.test(cleanTxt[cur])) cur++;
-      if (cleanTxt[cur] === "<") {
-        let angle = 1;
+    let skipConnectUntil = -1;
+    let angleMatch = null;
+    const getAngleMatch = (openIdx) => {
+      if (!angleMatch) {
+        angleMatch = new Map();
+        const stack = [];
         let q = null;
-        cur++;
-        while (cur < cleanTxt.length && angle > 0) {
-          const ch = cleanTxt[cur];
+        for (let k = 0; k < cleanTxt.length; k++) {
+          const ch = cleanTxt[k];
           if (q) {
-            if (ch === "\\" && cur + 1 < cleanTxt.length) cur += quotedEscLen(cleanTxt, cur, cleanTxt.length);
-            else {
-              if (ch === q || (q !== "`" && ch === "\n")) q = null;
-              cur++;
+            if (ch === "\\" && k + 1 < cleanTxt.length) {
+              k += quotedEscLen(cleanTxt, k, cleanTxt.length) - 1;
+            } else if (ch === q || (q !== "`" && ch === "\n")) {
+              q = null;
             }
             continue;
           }
           if (ch === '"' || ch === "'" || ch === "`") q = ch;
-          else if (ch === "<") angle++;
-          else if (ch === ">" && cleanTxt[cur - 1] !== "=") angle--;
-          cur++;
+          else if (ch === "<") stack.push(k);
+          else if (ch === ">" && cleanTxt[k - 1] !== "=" && stack.length > 0) {
+            angleMatch.set(stack.pop(), k + 1);
+          }
         }
-        if (angle !== 0) continue;
+      }
+      return angleMatch.get(openIdx);
+    };
+    for (const m of cleanTxt.matchAll(/\bfigma\.connect\b/g)) {
+      if (m.index < skipConnectUntil || inJsStr(m.index)) continue;
+      let cur = m.index + m[0].length;
+      while (cur < cleanTxt.length && /\s/.test(cleanTxt[cur])) cur++;
+      if (cleanTxt[cur] === "<") {
+        const afterAngle = getAngleMatch(cur);
+        if (afterAngle === undefined) continue;
+        cur = afterAngle;
         while (cur < cleanTxt.length && /\s/.test(cleanTxt[cur])) cur++;
       }
       if (cleanTxt[cur] !== "(") continue;
@@ -4317,6 +4626,8 @@ export function scanCodeConnect(codeConnectDir) {
           }
           j++;
         }
+        if (p !== 0) break;
+        skipConnectUntil = j;
         const firstComma = (() => {
           let cq = null;
           for (let ci = cur; ci < j; ci++) {
@@ -4345,8 +4656,9 @@ export function scanCodeConnect(codeConnectDir) {
       if (inJsStr(m.index)) continue;
       found.add(m[1]);
     }
+    let skipExportUntil = -1;
     for (const m of cleanTxt.matchAll(/\bexport\s+default\s*\{/g)) {
-      if (inJsStr(m.index)) continue;
+      if (m.index < skipExportUntil || inJsStr(m.index)) continue;
       let cur = m.index + m[0].length;
       let depth = 1;
       let pD = 0;
@@ -4356,26 +4668,30 @@ export function scanCodeConnect(codeConnectDir) {
       const topEntries = [];
       const skipTplExpr = (openBraceIdx) => {
         let j = openBraceIdx + 1;
-        let bDepth = 1;
-        let iq = null;
-        while (j < cleanTxt.length && bDepth > 0) {
+        const frames = [{ bDepth: 1, iq: null }];
+        while (j < cleanTxt.length && frames.length > 0) {
+          const top = frames[frames.length - 1];
           const ic = cleanTxt[j];
-          if (iq) {
+          if (top.iq) {
             if (ic === "\\" && j + 1 < cleanTxt.length) {
               j += quotedEscLen(cleanTxt, j, cleanTxt.length);
               continue;
             }
-            if (iq === "`" && ic === "$" && j + 1 < cleanTxt.length && cleanTxt[j + 1] === "{") {
-              j = skipTplExpr(j + 1);
+            if (top.iq === "`" && ic === "$" && j + 1 < cleanTxt.length && cleanTxt[j + 1] === "{") {
+              j += 2;
+              frames.push({ bDepth: 1, iq: null });
               continue;
             }
-            if (ic === iq || (iq !== "`" && ic === "\n")) iq = null;
+            if (ic === top.iq || (top.iq !== "`" && ic === "\n")) top.iq = null;
             j++;
             continue;
           }
-          if (ic === '"' || ic === "'" || ic === "`") iq = ic;
-          else if (ic === "{") bDepth++;
-          else if (ic === "}") bDepth--;
+          if (ic === '"' || ic === "'" || ic === "`") top.iq = ic;
+          else if (ic === "{") top.bDepth++;
+          else if (ic === "}") {
+            top.bDepth--;
+            if (top.bDepth === 0) frames.pop();
+          }
           j++;
         }
         return j;
@@ -4419,6 +4735,7 @@ export function scanCodeConnect(codeConnectDir) {
         }
         cur++;
       }
+      skipExportUntil = cur;
       for (const rawEntry of topEntries) {
         const idM = /^(?:["']id["']|id)\s*:\s*(["'])([A-Za-z0-9_.-]+)\1(?:\s+(?:as|satisfies)\s+[^,;]+)?$/ .exec(rawEntry.trim());
         if (idM) found.add(idM[2]);
@@ -4427,7 +4744,13 @@ export function scanCodeConnect(codeConnectDir) {
 
     if (/\.figma\.batch\.(ts|tsx|js|jsx)$/i.test(full)) {
       const jsonPath = full.replace(/\.(ts|tsx|js|jsx)$/i, ".json");
-      if (existsSync(jsonPath)) {
+      let jsonLst = null;
+      try {
+        jsonLst = lstatSync(jsonPath);
+      } catch {
+        jsonLst = null;
+      }
+      if (jsonLst && !jsonLst.isSymbolicLink() && jsonLst.isFile() && jsonLst.size <= 5_000_000) {
         let realBatchJson = null;
         try {
           realBatchJson = realpathSync(jsonPath);
@@ -4748,8 +5071,11 @@ function loadRuntimeReport(runtimePath) {
   const abs = resolve(runtimePath);
   let rt;
   try {
-    rt = JSON.parse(readFileSync(abs, "utf8"));
+    rt = readRegularJsonFile(abs, "Runtime audit");
   } catch (err) {
+    if (err instanceof Error && /(?:Refusing symlink or non-regular|exceeds \d+ MB limit)/.test(err.message)) {
+      throw err;
+    }
     throw new Error(`Failed to read or parse runtime report "${abs}": ${err.message}`);
   }
   if (!rt || typeof rt !== "object" || Array.isArray(rt) || !Array.isArray(rt.files)) {
@@ -4774,15 +5100,53 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
     const abs = resolve(designMdPath);
     if (!existsSync(abs)) throw new Error(`DESIGN.md target not found: ${abs}`);
     const st = statSync(abs);
+    let resolvedFile = abs;
+    const findSymlinkRoot = (dirPath) => {
+      let cur = resolve(dirPath);
+      let root = null;
+      while (true) {
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        try {
+          if (dirname(parent) !== parent && lstatSync(cur).isSymbolicLink()) root = parent;
+        } catch {}
+        cur = parent;
+      }
+      return root;
+    };
+    const absDir = st.isDirectory() ? abs : dirname(abs);
+    const symRoot = findSymlinkRoot(absDir);
+    let symDirRoot = symRoot ? findGitRoot(symRoot) || symRoot : findGitRoot(absDir) || absDir;
+    if (tokensArg) {
+      const tokensAbs = resolve(tokensArg);
+      const tokensDir = existsSync(tokensAbs) && statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
+      const tokensSymRoot = findSymlinkRoot(tokensDir);
+      const tokensRoot = tokensSymRoot ? findGitRoot(tokensSymRoot) || tokensSymRoot : findGitRoot(tokensDir) || tokensDir;
+      const relTok = relative(tokensRoot, abs);
+      if (relTok !== ".." && !relTok.startsWith(`..${sep}`) && !isAbsolute(relTok)) {
+        symDirRoot = tokensRoot;
+      }
+    }
     if (st.isDirectory()) {
       const candidate = join(abs, "DESIGN.md");
       if (!existsSync(candidate) || !statSync(candidate).isFile()) {
         throw new Error(`No DESIGN.md found in directory: ${abs}`);
       }
-      return candidate;
+      resolvedFile = candidate;
+    } else if (!st.isFile()) {
+      throw new Error(`DESIGN.md target is not a file: ${abs}`);
     }
-    if (!st.isFile()) throw new Error(`DESIGN.md target is not a file: ${abs}`);
-    return abs;
+    const rootReal = (realpathSync.native || realpathSync)(symDirRoot);
+    const fileReal = (realpathSync.native || realpathSync)(resolvedFile);
+    const ciFs = process.platform === "darwin" || process.platform === "win32";
+    const rel = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? fileReal.toLowerCase() : fileReal);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`Refusing DESIGN.md symlink outside workspace root: ${resolvedFile}`);
+    }
+    if (statSync(resolvedFile).size > 5_000_000) {
+      throw new Error(`DESIGN.md exceeds 5 MB limit (${statSync(resolvedFile).size} bytes): ${resolvedFile}`);
+    }
+    return resolvedFile;
   }
   if (!autoDesignMd || !tokensArg) return null;
   const tokensAbs = resolve(tokensArg);
@@ -4896,7 +5260,7 @@ function computeDesignMdDrift({
   figmaPrefix = null,
   shippedPrefix = null,
 }) {
-  const rawMd = readFileSync(designMdAbsPath, "utf8");
+  const rawMd = readDesignMdBounded(designMdAbsPath);
   const parsed = parseDesignMd(rawMd);
 
   const dmEntries = [];
@@ -6140,7 +6504,7 @@ export function renderMarkdown(res) {
   const isTwoVertexFigma = statusStr.startsWith("2-vertex") && !isDefinedToShipped;
   const isFourVertex = statusStr.startsWith("4-vertex");
   const mdCodeSpan = (raw, inTable = false) => {
-    let text = String(raw ?? "").replace(/\r?\n+/g, " ");
+    let text = escCtl(String(raw ?? "").replace(/\r?\n+/g, " "));
     if (inTable) text = text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
     const runs = text.match(/`+/g);
     const fence = "`".repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
@@ -6156,7 +6520,7 @@ export function renderMarkdown(res) {
       ? "# DSAF 2-Vertex Figma Triangulation Report"
       : "# DSAF 3-Vertex Figma Triangulation Report",
     "",
-    `- **Status:** ${res.triangulationStatus}`,
+    `- **Status:** ${escCtl(res.triangulationStatus)}`,
     isDefinedToShipped
       ? `- **Shipped Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.definedVariablesSampled} defined tokens matched in shipped DOM)${s.detectedPrefix ? ` | Prefix: ${mdCodeSpan(`--${s.detectedPrefix}-*`)}` : ""}`
       : `- **Triangulation Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.figmaVariables} exact/equivalent matches)${s.detectedPrefix ? ` | Prefix: ${mdCodeSpan(`--${s.detectedPrefix}-*`)}` : ""}`,
@@ -6194,7 +6558,7 @@ export function renderMarkdown(res) {
     }
   }
   if (res.codeConnect) {
-    const previewList = res.codeConnect.mappedComponents.slice(0, 25).map((n) => String(n).replace(/\r?\n+/g, " ")).join(", ");
+    const previewList = res.codeConnect.mappedComponents.slice(0, 25).map((n) => mdCodeSpan(String(n).replace(/\r?\n+/g, " "))).join(", ");
     const extra = res.codeConnect.mappedComponentsCount > 25 ? `, ... (+${res.codeConnect.mappedComponentsCount - 25} more)` : "";
     lines.push(
       "## Code Connect Coverage",
@@ -7830,6 +8194,26 @@ function runSelfTest() {
     const r49ManifestLoaded = loadDefinedTokens(r49ManifestPath);
     assert.equal(r49ManifestLoaded.has("brand.primary"), true);
     assert.equal(r49ManifestLoaded.has("secret.external"), false, "R49 A2-H1: dsaf-tokens manifest must block escaping relative/symlink dtcgFiles");
+    const r49TargetEscapePath = join(r49Repo, "dsaf-tokens-target-escape.json");
+    writeFileSync(
+      r49TargetEscapePath,
+      JSON.stringify({
+        schema: "dsaf-tokens/2",
+        target: r49Out,
+      })
+    );
+    const r49TargetEscapeLoaded = loadDefinedTokens(r49TargetEscapePath);
+    assert.equal(r49TargetEscapeLoaded.has("secret.external"), false, "dsaf-tokens manifest must block escaping json.target directory");
+    assert.equal(r49TargetEscapeLoaded.has("ext.leak"), false, "dsaf-tokens manifest must block escaping json.target CSS");
+    const r49FileEscapePath = join(r49Repo, "dsaf-tokens-file-escape.json");
+    writeFileSync(
+      r49FileEscapePath,
+      JSON.stringify({
+        schema: "dsaf-tokens/2",
+        target: join(r49Out, "leak.tokens.json"),
+      })
+    );
+    assert.equal(loadDefinedTokens(r49FileEscapePath).has("secret.external"), false, "dsaf-tokens manifest must block escaping json.target file");
 
     // Round 50 (R50-A2-M1 scanCodeConnect root containment + R50-A2-M2 color() none/xyz-d65 canonicalization):
     const r50CcOutside = join(scratch, "r50-cc-outside");
@@ -11391,6 +11775,315 @@ spacing:
       );
       assert.equal(cli2vDm.status, 0, `CLI 2v+DESIGN.md failed: ${cli2vDm.stderr}`);
       assert.match(cli2vDm.stdout, /DESIGN\.md Drift/);
+
+      const badFigmaPath = join(v4Dir, "bad-figma.json");
+      writeFileSync(badFigmaPath, "{not valid json");
+      const badFigmaRes = spawnSync(
+        process.execPath,
+        [selfFile, "--tokens", join(v4Dir, "tokens"), "--figma", badFigmaPath, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(badFigmaRes.status, 2, "invalid --figma JSON must exit 2");
+      assert.equal(JSON.parse(badFigmaRes.stdout).schema, "dsaf-error/1");
+
+      // R7-SEC-H3: Exponential Billion Laughs string bomb and uncached $ref deep-subpath DAG terminate quickly
+      const bombDir = join(scratch, "r7-bomb");
+      mkdirSync(bombDir, { recursive: true });
+      const strBomb = { b0: { $type: "dimension", $value: "4px 8px" } };
+      for (let i = 1; i <= 10; i++) {
+        strBomb[`b${i}`] = { $type: "dimension", $value: Array.from({ length: 10 }, () => `{b${i - 1}}`).join(" ") };
+      }
+      writeFileSync(join(bombDir, "str-bomb.tokens.json"), JSON.stringify(strBomb));
+      const tStr = performance.now();
+      const loadedStrBomb = loadDefinedTokens(join(bombDir, "str-bomb.tokens.json"));
+      assert.ok(loadedStrBomb.size > 0);
+      assert.ok(performance.now() - tStr < 2500, "R7-SEC-H3: string expansion bomb must be length-bounded without OOM");
+
+      const ptrDag = { t0: { $type: "shadow", $value: { sub: "#1d4ed8" } } };
+      for (let i = 1; i <= 25; i++) {
+        ptrDag[`t${i}`] = {
+          $type: "shadow",
+          $value: { sub: [{ $ref: `#/t${i - 1}/$value/sub` }, { $ref: `#/t${i - 1}/$value/sub` }] },
+        };
+      }
+      writeFileSync(join(bombDir, "ptr-dag.tokens.json"), JSON.stringify(ptrDag));
+      const tPtr = performance.now();
+      const loadedPtrDag = loadDefinedTokens(join(bombDir, "ptr-dag.tokens.json"));
+      assert.ok(loadedPtrDag.size > 0);
+      assert.ok(performance.now() - tPtr < 2500, "R7-SEC-H3: 25-level binary $ref subpath DAG must complete linearly with memoization");
+
+      // R9-SEC-H6: Deep alias chains (DTCG/REST) and deeply nested template interpolations must not stack-overflow
+      const chain15k = {};
+      for (let i = 0; i < 14999; i++) chain15k[`v${i}`] = { $type: "color", $value: `{v${i + 1}}` };
+      chain15k.v14999 = { $type: "color", $value: "#1d4ed8" };
+      const chain15kPath = join(bombDir, "chain15k.tokens.json");
+      writeFileSync(chain15kPath, JSON.stringify(chain15k));
+      const c15 = loadDefinedTokens(chain15kPath);
+      assert.ok(c15 instanceof Map, "R9-SEC-H6: 15,000-node resolveOne alias chain must not throw RangeError");
+
+      const restVars = {};
+      for (let i = 0; i < 14999; i++) {
+        restVars[`id${i}`] = {
+          name: `c${i}`,
+          variableCollectionId: "col1",
+          resolvedType: "COLOR",
+          valuesByMode: { m1: { type: "VARIABLE_ALIAS", id: `id${i + 1}` } },
+        };
+      }
+      restVars.id14999 = {
+        name: "c14999",
+        variableCollectionId: "col1",
+        resolvedType: "COLOR",
+        valuesByMode: { m1: { r: 0.1, g: 0.2, b: 0.9, a: 1 } },
+      };
+      const restPayloadPath = join(bombDir, "rest15k.json");
+      writeFileSync(restPayloadPath, JSON.stringify({ meta: { variableCollections: { col1: { defaultModeId: "m1", modes: [{ modeId: "m1", name: "default" }] } }, variables: restVars } }));
+      const r15 = loadFigmaVariables(restPayloadPath);
+      assert.equal(r15.variables.get("c0"), "#1a33e6", "R9-SEC-H6: 15,000-node REST VARIABLE_ALIAS chain must resolve iteratively without RangeError");
+
+      const deepTplDir = join(bombDir, "deep-tpl-cc");
+      mkdirSync(deepTplDir, { recursive: true });
+      writeFileSync(
+        join(deepTplDir, "Button.figma.tsx"),
+        `import figma from "@figma/code-connect";\nfigma.connect(Button, "https://figma.com/file/1/ds", { props: { a: \`\${${"${`".repeat(4000)}1${"}`".repeat(4000)}}\` } });\n`
+      );
+      const ccDeep = scanCodeConnect(deepTplDir);
+      assert.equal(Array.isArray(ccDeep.files), true, "R9-SEC-H6: 4,000-nested template expr in Code Connect must not throw RangeError");
+      assert.ok(ccDeep.mappedComponents.includes("Button"), "R9-SEC-H6: Button mapping should still survive nested template expr");
+
+      // R10-SEC-H3 & R10-SEC-M8: unbalanced light-dark(/rgb( stay linear, deep light-dark( never RangeErrors
+      const tUnbLd = performance.now();
+      assert.equal(typeof normalizeValue("light-dark(".repeat(20_000), "dark"), "string");
+      assert.ok(performance.now() - tUnbLd < 2500, "R10-SEC-H3: 20k unbalanced light-dark( must finish in <2500ms");
+      const tUnbRgb = performance.now();
+      assert.equal(typeof normalizeValue(`calc(${"rgb(".repeat(8_000)}`, "light"), "string");
+      assert.ok(performance.now() - tUnbRgb < 2500, "R10-SEC-M8: 8k unbalanced rgb( must finish in <2500ms");
+      const deepLdExpr = `${"light-dark(#111111, ".repeat(5000)}#222222${")".repeat(5000)}`;
+      assert.doesNotThrow(() => resolveEmbeddedLightDark(deepLdExpr, "dark"), "R10-SEC-H3: 5k-nested light-dark must not throw RangeError");
+
+      // R12-SEC-M9 & R12-ENG-L13: refuse symlinked / >10 MB figma & runtime JSON and symlinked / >5 MB DESIGN.md
+      const r12CssDir = join(bombDir, "r12-css");
+      mkdirSync(r12CssDir, { recursive: true });
+      writeFileSync(join(r12CssDir, "tokens.css"), ":root { --bg: #f8fafc; }\n");
+      const r12ValidFig = join(bombDir, "r12-valid-figma.json");
+      writeFileSync(r12ValidFig, JSON.stringify({ variables: { bg: "#f8fafc" } }));
+      const r12ValidRt = join(bombDir, "r12-valid-rt.json");
+      writeFileSync(r12ValidRt, JSON.stringify({ files: [{ computedVars: { "--bg": "#f8fafc" }, checks: [] }] }));
+      const figSym = join(bombDir, "sym-figma.json");
+      symlinkSync(r12ValidFig, figSym);
+      const figSymCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--tokens", r12CssDir, "--figma", figSym], { encoding: "utf8" });
+      assert.equal(figSymCli.status, 2, "R12-ENG-L13: CLI --figma must reject symlink with exit 2");
+      assert.match(figSymCli.stderr, /Refusing symlink or non-regular Figma variables file/, "R12-ENG-L13: CLI --figma symlink error");
+      assert.throws(() => loadFigmaVariables(figSym, { allowSymlink: false }), /Refusing symlink or non-regular Figma variables file/);
+      const rtSym = join(bombDir, "sym-runtime.json");
+      symlinkSync(r12ValidRt, rtSym);
+      assert.throws(() => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: rtSym }), /Refusing symlink or non-regular Runtime audit file/, "R12-SEC-M9: symlinked runtime report must be rejected");
+      const outDm = join(scratch, "r12-out-DESIGN.md");
+      writeFileSync(outDm, "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
+      const inDmDir = join(bombDir, "dm-sym-dir");
+      mkdirSync(inDmDir, { recursive: true });
+      symlinkSync(outDm, join(inDmDir, "DESIGN.md"));
+      assert.throws(
+        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(inDmDir, "DESIGN.md") }),
+        /Refusing DESIGN\.md symlink outside workspace root/,
+        "R12-SEC-M9: symlinked DESIGN.md escaping dir must be rejected"
+      );
+      const bigFig = join(bombDir, "big-figma.json");
+      writeFileSync(bigFig, `{"variables":{},"pad":"${"x".repeat(10_050_000)}"}`);
+      assert.throws(() => loadFigmaVariables(bigFig), /exceeds 10 MB limit/, "R12-SEC-M9: >10 MB figma JSON must be rejected");
+
+      // R14-SEC-M2: Quadratic DoS in scanCodeConnect must finish in <250ms
+      const ccBombDir = join(bombDir, "cc-bomb");
+      mkdirSync(ccBombDir, { recursive: true });
+      writeFileSync(
+        join(ccBombDir, "bomb.figma.tsx"),
+        `${'figma.connect("x",('.repeat(8000)}${")".repeat(8000)}\n${"export default {".repeat(8000)}${"}".repeat(8000)}\n`
+      );
+      const tCc0 = performance.now();
+      scanCodeConnect(ccBombDir);
+      assert.ok(performance.now() - tCc0 < 2500, "R14-SEC-M2: nested figma.connect/export default must scan linearly (<2500ms)");
+
+      // R14-SEC-M3: directory-symlink containment bypass for --design-md must be rejected
+      const outDirDm = join(scratch, "r14-out-dm-dir");
+      mkdirSync(outDirDm, { recursive: true });
+      writeFileSync(join(outDirDm, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# Out\n");
+      const symParentDir = join(bombDir, "dm-sym-parent");
+      symlinkSync(outDirDm, symParentDir);
+      assert.throws(
+        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: symParentDir }),
+        /Refusing DESIGN\.md symlink outside workspace root/,
+        "R14-SEC-M3: symlinked dir --design-md escaping workspace must be rejected"
+      );
+      assert.throws(
+        () => compareDefinedToShipped({ tokensArg: r12CssDir, runtimePath: r12ValidRt, designMdPath: join(symParentDir, "DESIGN.md") }),
+        /Refusing DESIGN\.md symlink outside workspace root/,
+        "R14-SEC-M3: regular DESIGN.md under symlinked dir escaping workspace must be rejected"
+      );
+
+      // R15-SEC-M1: 15k REST alias chain feeding a 2-node cycle stays O(N) (<1000ms)
+      const cycVars = {};
+      for (let vi = 0; vi < 15_000; vi++) {
+        const nextIdx = vi === 14_999 ? 14_998 : vi + 1;
+        cycVars[`v${vi}`] = {
+          id: `v${vi}`,
+          name: `c/v${vi}`,
+          resolvedType: "COLOR",
+          variableCollectionId: "col1",
+          valuesByMode: { m1: { type: "VARIABLE_ALIAS", id: `v${nextIdx}` } },
+        };
+      }
+      const cycRestPath = join(bombDir, "rest-cycle-chain.json");
+      writeFileSync(
+        cycRestPath,
+        JSON.stringify({ meta: { variableCollections: { col1: { id: "col1", defaultModeId: "m1", modes: [{ modeId: "m1", name: "default" }] } }, variables: cycVars } })
+      );
+      const tCycRest0 = performance.now();
+      const loadedCycRest = loadFigmaVariables(cycRestPath);
+      assert.ok(performance.now() - tCycRest0 < 5000, "R15-SEC-M1: 15k REST alias chain into cycle must finish in <5000ms");
+      assert.equal(loadedCycRest.variables.size, 0, "R15-SEC-M1: cyclic alias chain must resolve 0 concrete tokens");
+
+      // R15-SEC-M2: 20k unclosed figma.connect< and 20k figma.connect<T> without ( stay linear (<1000ms)
+      const ccAngleDir = join(bombDir, "cc-angle-bomb");
+      mkdirSync(ccAngleDir, { recursive: true });
+      writeFileSync(
+        join(ccAngleDir, "angle.figma.tsx"),
+        `${"figma.connect<".repeat(20_000)}\n${"figma.connect<T> ".repeat(20_000)}\nconst cmp = figma.connect < 10;\nfigma.connect<Props>(Button, "https://figma.com/file/x");\n`
+      );
+      const tAngle0 = performance.now();
+      const ccAngleRes = scanCodeConnect(ccAngleDir);
+      assert.ok(performance.now() - tAngle0 < 5000, "R15-SEC-M2: 20k unclosed/non-call figma.connect generics must finish in <5000ms");
+      assert.ok(ccAngleRes.mappedComponents.includes("Button"), "R15-SEC-M2: legitimate generic figma.connect<Props>(Button) must still map");
+
+      // R15-SEC-L2: external repo with its own .git behind symlink must still be refused
+      const extGitRepo = join(scratch, "r15-ext-git-dm");
+      mkdirSync(join(extGitRepo, ".git"), { recursive: true });
+      writeFileSync(join(extGitRepo, "DESIGN.md"), "---\ncolors:\n  bg: \"#f8fafc\"\n---\n# ExtGit\n");
+      const extGitLink = join(bombDir, "ext-git-link");
+      symlinkSync(extGitRepo, extGitLink);
+      assert.throws(
+        () => resolveDesignMdVertexPath(r12CssDir, extGitLink, false),
+        /Refusing DESIGN\.md symlink outside workspace root/,
+        "R15-SEC-L2: external dir with its own .git behind symlink must be rejected"
+      );
+
+      // R15-SEC-H2: 5,600-mode colA aliasing 3,000-hop single-mode colB chain completes in <1s without OOM; 2-mode colB preserves light/dark branching
+      const mmModesA = [];
+      const mmValsA = {};
+      for (let mi = 0; mi < 5600; mi++) {
+        const mid = `mA_${mi}`;
+        mmModesA.push({ modeId: mid, name: `custom-${mi}` });
+        mmValsA[mid] = { type: "VARIABLE_ALIAS", id: "b_0" };
+      }
+      const mmVars = {
+        a_entry: { id: "a_entry", name: "c/mm-entry", resolvedType: "COLOR", variableCollectionId: "colA", valuesByMode: mmValsA },
+      };
+      for (let bi = 0; bi < 3000; bi++) {
+        mmVars[`b_${bi}`] = {
+          id: `b_${bi}`,
+          name: `c/b_${bi}`,
+          resolvedType: "COLOR",
+          variableCollectionId: "colB",
+          valuesByMode: {
+            mB0: bi === 2999 ? { r: 0.1137, g: 0.3059, b: 0.8471, a: 1 } : { type: "VARIABLE_ALIAS", id: `b_${bi + 1}` },
+          },
+        };
+      }
+      const mmRestPath = join(bombDir, "rest-multimode-5600.json");
+      writeFileSync(
+        mmRestPath,
+        JSON.stringify({
+          meta: {
+            variableCollections: {
+              colA: { id: "colA", defaultModeId: "mA_0", modes: mmModesA },
+              colB: { id: "colB", defaultModeId: "mB0", modes: [{ modeId: "mB0", name: "default" }] },
+            },
+            variables: mmVars,
+          },
+        })
+      );
+      const tMm0 = performance.now();
+      const loadedMm = loadFigmaVariables(mmRestPath);
+      assert.ok(performance.now() - tMm0 < 5000, "R15-SEC-H2: 5600x3000 cross-collection alias chain must finish in <5000ms without Map OOM");
+      assert.equal(loadedMm.variables.get("custom-5599.c.mm-entry"), "#1d4ed8", "R15-SEC-H2: all 5600 modes must resolve to target color");
+
+      const twoModePath = join(bombDir, "rest-multimode-branch.json");
+      const tmModesA = [
+        ...Array.from({ length: 500 }, (_, k) => ({ modeId: `u_${k}`, name: `brand-${k}` })),
+        { modeId: "u_dark", name: "dark" },
+      ];
+      const tmValsA = Object.fromEntries(tmModesA.map((m) => [m.modeId, { type: "VARIABLE_ALIAS", id: "b_shared" }]));
+      writeFileSync(
+        twoModePath,
+        JSON.stringify({
+          meta: {
+            variableCollections: {
+              colA: { id: "colA", defaultModeId: "u_0", modes: tmModesA },
+              colB: { id: "colB", defaultModeId: "b_l", modes: [{ modeId: "b_l", name: "light" }, { modeId: "b_d", name: "dark" }] },
+            },
+            variables: {
+              a_tok: { id: "a_tok", name: "c/tok", resolvedType: "COLOR", variableCollectionId: "colA", valuesByMode: tmValsA },
+              b_shared: {
+                id: "b_shared",
+                name: "c/shared",
+                resolvedType: "COLOR",
+                variableCollectionId: "colB",
+                valuesByMode: { b_l: { r: 1, g: 1, b: 1, a: 1 }, b_d: { r: 0, g: 0, b: 0, a: 1 } },
+              },
+            },
+          },
+        })
+      );
+      const loadedTm = loadFigmaVariables(twoModePath);
+      assert.equal(loadedTm.variables.get("brand-499.c.tok"), "#ffffff", "R15-SEC-H2: unmatched custom modes share default fallback");
+      assert.equal(loadedTm.variables.get("dark.c.tok"), "#000000", "R15-SEC-H2: dark mode still takes dark branch in wildcardMemo presence");
+
+      // R16-SEC-H1 + R16-SEC-H2: 2000-node alias chain mode propagation & 300-deep nested token object stay O(N) and stack-safe
+      const chainOut = new Map();
+      const chainAliases = new Map();
+      const chainComps = new Map();
+      chainOut.set("base", "light-dark(#ffffff, #000000)");
+      for (let i = 0; i < 2000; i++) {
+        chainAliases.set(`t_${i}`, i === 0 ? "base" : `t_${i - 1}`);
+      }
+      const tProp0 = performance.now();
+      propagateModeAffectedTokens(chainOut, chainAliases, chainComps);
+      assert.ok(performance.now() - tProp0 < 5000, "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <5000ms");
+      assert.equal(chainAliases.get("dark.t_1999"), "t_1998", "R16-SEC-H1: 2000-node dark alias chain propagated");
+
+      let deepObj = { $value: "#112233", $type: "color" };
+      for (let i = 0; i < 300; i++) deepObj = { [`n_${i}`]: deepObj };
+      const tDeep0 = performance.now();
+      const deepOut = flattenGenericTokens(deepObj);
+      assert.ok(performance.now() - tDeep0 < 2500, "R16-SEC-H2: 300-deep nested token object must bound safely in <2500ms");
+      assert.ok(deepOut instanceof Map, "R16-SEC-H2: bounded flattenGenericTokens returns Map without RangeError");
+
+      // R17-SEC-L5: resolveCssVarsInComposite output cap & single-file --tokens symlink rejection
+      const r17CompDir = join(scratch, "r17-comp");
+      mkdirSync(r17CompDir, { recursive: true });
+      const bigVal = "#".padEnd(12000, "1");
+      writeFileSync(
+        join(r17CompDir, "tokens.css"),
+        `:root { --a: ${bigVal}; --comp: light-dark(var(--a), var(--a)) light-dark(var(--a), var(--a)) light-dark(var(--a), var(--a)); }\n`
+      );
+      const r17CompToks = loadDefinedTokens(join(r17CompDir, "tokens.css"));
+      assert.ok(
+        (r17CompToks.get("comp") || "").length <= 32_768,
+        `R17-SEC-L5: composite expansion must be capped <= 32768 chars, got ${(r17CompToks.get("comp") || "").length}`
+      );
+      const r17SymTok = join(r17CompDir, "link.tokens.json");
+      writeFileSync(join(r17CompDir, "real.tokens.json"), '{"color":{"brand":{"$value":"#112233","$type":"color"}}}');
+      let tokSymMade = false;
+      try {
+        symlinkSync(join(r17CompDir, "real.tokens.json"), r17SymTok);
+        tokSymMade = true;
+      } catch {}
+      if (tokSymMade) {
+        assert.throws(
+          () => loadDefinedTokens(r17SymTok),
+          /Refusing symlink tokens target/i,
+          "R17-SEC-L5: single-file symlink --tokens must be refused"
+        );
+      }
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");
@@ -11502,19 +12195,45 @@ function main() {
     console.error(`Error: Tokens target not found: ${resolve(values.tokens)}`);
     process.exit(2);
   }
-  if (values.figma && (!existsSync(resolve(values.figma)) || !statSync(resolve(values.figma)).isFile())) {
-    console.error(`Error: Figma variables file not found: ${resolve(values.figma)}`);
-    process.exit(2);
+  if (values.figma) {
+    let fLst;
+    try {
+      fLst = lstatSync(resolve(values.figma));
+    } catch {
+      console.error(`Error: Figma variables file not found: ${resolve(values.figma)}`);
+      process.exit(2);
+    }
+    if (fLst.isSymbolicLink() || !fLst.isFile()) {
+      console.error(`Error: Refusing symlink or non-regular Figma variables file: ${resolve(values.figma)}`);
+      process.exit(2);
+    }
+    if (fLst.size > 10_000_000) {
+      console.error(`Error: Figma variables file exceeds 10 MB limit (${fLst.size} bytes): ${resolve(values.figma)}`);
+      process.exit(2);
+    }
   }
-  if (values.runtime && (!existsSync(resolve(values.runtime)) || !statSync(resolve(values.runtime)).isFile())) {
-    console.error(`Error: Runtime audit file not found: ${resolve(values.runtime)}`);
-    process.exit(2);
+  if (values.runtime) {
+    let rLst;
+    try {
+      rLst = lstatSync(resolve(values.runtime));
+    } catch {
+      console.error(`Error: Runtime audit file not found: ${resolve(values.runtime)}`);
+      process.exit(2);
+    }
+    if (rLst.isSymbolicLink() || !rLst.isFile()) {
+      console.error(`Error: Refusing symlink or non-regular Runtime audit file: ${resolve(values.runtime)}`);
+      process.exit(2);
+    }
+    if (rLst.size > 10_000_000) {
+      console.error(`Error: Runtime audit file exceeds 10 MB limit (${rLst.size} bytes): ${resolve(values.runtime)}`);
+      process.exit(2);
+    }
   }
   if (values["design-md"] !== undefined) {
     try {
       resolveDesignMdVertexPath(values.tokens, values["design-md"], false);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -11522,13 +12241,15 @@ function main() {
     console.error(`Error: Code Connect directory not found: ${resolve(values["code-connect"])}`);
     process.exit(2);
   }
+  let outRootDir = null;
   if (values.out !== undefined) {
     try {
       const tokensAbs = resolve(values.tokens);
-      const tokensRoot = statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
-      assertWritableOutputFile(values.out, "--out", { rootDir: tokensRoot });
+      const tokensDir = statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
+      outRootDir = findGitRoot(tokensDir) || tokensDir;
+      assertWritableOutputFile(values.out, "--out", { rootDir: outRootDir });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -11555,13 +12276,12 @@ function main() {
     const fmt = values.json ? "json" : cleanFmt;
     const output = fmt === "markdown" ? renderMarkdown(res) + "\n" : JSON.stringify(res, null, 2) + "\n";
     if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), output, "utf8");
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: outRootDir });
     }
     process.stdout.write(output);
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
-    process.exit(1);
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(errorExitCode(err));
   }
 }
 

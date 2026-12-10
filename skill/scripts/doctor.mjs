@@ -3,13 +3,15 @@
  * DSAF v2026.12.4 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
  * Zero external dependencies. Checks:
  * 1. CLI & generated guardrail version parity
- * 2. Token files & DESIGN/AGENTS doc mtime freshness
+ * 2. Token files, DESIGN.md & AGENTS/llms doc mtime freshness
  * 3. Edit-time agent hook configuration
  * 4. CI regression gate workflow presence
  * 5. Optional Chromium/Playwright & axe-core discoverability
  * 6. Active Floor defects & stale `dsaf-ignore` waivers across UI files
  * 7. Cryptographic SHA-256 waiver & N/A evidence receipt drift
- * 8. CLI & npm update freshness (cached 24h / `--offline` safe)
+ * 8. Build artifact provenance SHA-256 verification
+ * 9. DS manifest component coverage
+ * 10. CLI & npm update freshness (cached 24h / `--offline` safe)
  */
 
 import assert from "node:assert/strict";
@@ -23,7 +25,8 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, applyCentralWaivers, applyGateProfile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { collectMcpTargets, stripYamlComments } from "./update.mjs";
@@ -416,6 +419,16 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
 
     let parsed;
     try {
+      const fst = statSync(cand.absPath);
+      if (fst.size > 5_000_000) {
+        malformed.push({
+          source: cand.displayRel,
+          entry: "json",
+          path: cand.displayRel,
+          reason: `Exceeds 5 MB receipt file limit (${fst.size} bytes).`,
+        });
+        continue;
+      }
       parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
     } catch (err) {
       malformed.push({
@@ -492,8 +505,10 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     if (!isPlainObj(evidenceMap)) {
       throw new Error(`${sourceRel} (${label}): 'evidence' must be a plain object.`);
     }
-    const nextMap = {};
+    const nextMap = Object.create(null);
+    const badReceiptKeys = new Set(["__proto__", "constructor", "prototype"]);
     for (const [relPath, oldReceipt] of Object.entries(evidenceMap)) {
+      if (badReceiptKeys.has(relPath)) continue;
       const fresh = computeFileReceipt(root, relPath);
       if (fresh === null) {
         missingFiles.push({ source: sourceRel, entry: label, path: relPath });
@@ -522,6 +537,15 @@ export function refreshReceipts(targetDir = ".", options = {}) {
       throw new Error(`${cand.displayRel}: expected regular JSON file.`);
     }
 
+    let fst;
+    try {
+      fst = statSync(cand.absPath);
+    } catch (err) {
+      throw new Error(`${cand.displayRel}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (fst.size > 5_000_000) {
+      throw new Error(`${cand.displayRel}: exceeds 5 MB receipt file limit (${fst.size} bytes).`);
+    }
     let parsed;
     try {
       parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
@@ -548,7 +572,11 @@ export function refreshReceipts(targetDir = ".", options = {}) {
       throw new Error(`${cand.displayRel}: expected JSON object or array.`);
     }
 
-    const nextObj = { ...parsed };
+    const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+    const nextObj = Object.create(null);
+    for (const [pk, pv] of Object.entries(parsed)) {
+      if (!DANGEROUS_OBJ_KEYS.has(pk)) nextObj[pk] = pv;
+    }
     let matchedKnown = false;
     if (Object.prototype.hasOwnProperty.call(parsed, "waivers") && parsed.waivers !== undefined && parsed.waivers !== null) {
       matchedKnown = true;
@@ -572,8 +600,9 @@ export function refreshReceipts(targetDir = ".", options = {}) {
       if (!isPlainObj(parsed.na_justifications)) {
         throw new Error(`${cand.displayRel}: 'na_justifications' must be an object.`);
       }
-      const nextNa = {};
+      const nextNa = Object.create(null);
       for (const [cid, nj] of Object.entries(parsed.na_justifications)) {
+        if (DANGEROUS_OBJ_KEYS.has(cid)) continue;
         if (!isPlainObj(nj)) throw new Error(`${cand.displayRel}: na_justifications.${cid} must be an object.`);
         const nextEntry = { ...nj };
         if (nj.evidence !== undefined && nj.evidence !== null) {
@@ -591,6 +620,7 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
     if (cand.isWaiversFile && !matchedKnown) {
       for (const [k, val] of Object.entries(parsed)) {
+        if (DANGEROUS_OBJ_KEYS.has(k)) continue;
         if (isPlainObj(val) && val.evidence !== undefined && val.evidence !== null) {
           const nextEntry = { ...val, evidence: refreshEvidenceMap(val.evidence, cand.displayRel, k) };
           nextObj[k] = nextEntry;
@@ -646,6 +676,12 @@ export function runDoctor(targetDir = ".", options = {}) {
       return false;
     }
   };
+  const readBoundedUtf8 = (p, maxBytes = 2_000_000) => {
+    if (!isRegularFile(p)) return null;
+    const st = statSync(p);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(p, "utf8");
+  };
 
   // 1. CLI & guardrail parity
   const guardrailPaths = [
@@ -666,7 +702,15 @@ export function runDoctor(targetDir = ".", options = {}) {
     const versions = new Set();
     for (const gp of guardrailPaths) {
       try {
-        const m = readFileSync(join(root, gp), "utf8").match(/DSAF[^\n]*?\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i);
+        const rawGr = readBoundedUtf8(join(root, gp));
+        if (rawGr === null) continue;
+        let m = null;
+        for (const ln of rawGr.split(/\r?\n/)) {
+          const idx = ln.search(/DSAF/i);
+          if (idx === -1) continue;
+          m = /\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i.exec(ln.slice(idx + 4));
+          if (m) break;
+        }
         if (m) versions.add(m[1]);
       } catch {}
     }
@@ -768,7 +812,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       tokCheck.detail = `${tokCheck.detail} | ${dmNote}`;
       if (designMdSummary.contrastFailures > 0 || designMdSummary.unresolvedAliases > 0) {
         tokCheck.status = "ACTION";
-        tokCheck.fix = "Fix failing DESIGN.md contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run node skill/scripts/audit-design-md.mjs DESIGN.md";
+        tokCheck.fix = "Fix failing DESIGN.md contrast pairs (>= 4.5:1 WCAG 2.2 AA) and run npx @cyberskill/dsaf design-md DESIGN.md";
         if (designMdSummary.failingPairs.length > 0) {
           tokCheck.samples = designMdSummary.failingPairs.slice(0, 4);
         }
@@ -784,8 +828,8 @@ export function runDoctor(targetDir = ".", options = {}) {
     const abs = join(root, hc);
     if (!isRegularFile(abs)) continue;
     try {
-      const raw = readFileSync(abs, "utf8");
-      if (/dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+hook\b/i.test(raw)) {
+      const raw = readBoundedUtf8(abs);
+      if (raw !== null && /dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+hook\b/i.test(raw)) {
         installedHooks.push(hc);
       }
     } catch {}
@@ -841,7 +885,8 @@ export function runDoctor(targetDir = ".", options = {}) {
   } catch {}
   const dsafWorkflow = wfFiles.find((wf) => {
     try {
-      const raw = readFileSync(join(root, wf), "utf8");
+      const raw = readBoundedUtf8(join(root, wf));
+      if (raw === null) return false;
       const active = stripYamlComments(raw);
       return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`]+)?)\s+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
     } catch {
@@ -883,23 +928,124 @@ export function runDoctor(targetDir = ".", options = {}) {
   );
 
   // 6. Waiver & Floor hygiene via shared dsaf-hook checkTarget + audit-tokens reconciliation
-  const relHookFile = (f) => relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+  let explicitConfigPath = null;
+  if (options.configPath !== undefined && options.configPath !== null) {
+    const trimmedCfgPath = typeof options.configPath === "string" ? options.configPath.trim() : "";
+    if (!trimmedCfgPath) throw new Error("Option 'configPath' must be a non-empty file path when provided.");
+    explicitConfigPath = resolve(trimmedCfgPath);
+  }
+  const cfg =
+    options.config !== undefined
+      ? options.config
+      : loadEffectiveConfig(scopedRoot, {
+          configPath: explicitConfigPath,
+          fallbackDir: root,
+        });
+  let waivers = null;
+  let waiversError = null;
+  let waiversErrorPath = cleanScope ? `${cleanScope}/.dsaf/waivers.json` : ".dsaf/waivers.json";
+  if (options.waivers !== undefined) {
+    waivers = options.waivers;
+  } else {
+    let curWaiverDir = scopedRoot;
+    try {
+      waivers = loadWaivers(scopedRoot);
+      if (!waivers && scopedRoot !== root) {
+        curWaiverDir = root;
+        waivers = loadWaivers(root);
+      }
+    } catch (err) {
+      waiversError = err instanceof Error ? safeErr(err) : escCtl(String(err));
+      waivers = null;
+      const failedWaiverAbs = typeof err?.waiverFile === "string" ? err.waiverFile : join(curWaiverDir, ".dsaf", "waivers.json");
+      waiversErrorPath = relative(root, failedWaiverAbs).replace(/\\/g, "/") || ".dsaf/waivers.json";
+    }
+  }
+  const reqProfile = options.profile ? assertGateProfile(String(options.profile)) : undefined;
+  const reqRuleSet = options.ruleSet ? parseRuleSet(options.ruleSet) : null;
+  const reqMaxFileBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null ? options.maxFileBytes : undefined;
+  if (cfg?.locked?.includes("profile") && reqProfile !== undefined && reqProfile !== cfg.profile) {
+    throw new Error(`--profile ${reqProfile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
+  }
+  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
+    const reqRs = reqRuleSet.join(".");
+    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    }
+  }
+  if (cfg?.locked?.includes("maxFileSize") && reqMaxFileBytes !== undefined && reqMaxFileBytes !== cfg.maxFileSize) {
+    throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+  }
+  const profile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
+  const ruleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
+  const effMaxFileBytes = reqMaxFileBytes !== undefined ? reqMaxFileBytes : cfg?.maxFileSize;
+  const isRootWaiverFile = (f) => {
+    const n = String(f || "").replace(/\\/g, "/");
+    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+  };
+  const relFromScoped = (f) =>
+    isRootWaiverFile(f)
+      ? (relative(root, resolve(waivers?.dir || root, ".dsaf/waivers.json")).replace(/\\/g, "/") || ".dsaf/waivers.json")
+      : relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
     dsCss: rawDsCss,
     dsCssBaseDir: root,
+    configBaseDir: root,
     reportUnusedIgnores: true,
+    config: cfg,
+    waivers,
+    profile: reqProfile,
+    defaultProfile: profile,
+    ruleSet,
+    ...(effMaxFileBytes !== undefined ? { maxFileBytes: effMaxFileBytes } : {}),
   });
   const tokRes = scanTarget(root, {
     ...(cleanScope ? { scope: cleanScope } : {}),
     reportUnusedIgnores: true,
+    config: cfg,
+    waivers,
+    profile,
+    ruleSet,
+    ...(effMaxFileBytes !== undefined ? { maxFileBytes: effMaxFileBytes } : {}),
   });
-  const tokActive = (tokRes.ciFindings?.active || []).map((f) => ({ ...f, file: relHookFile(f.file) }));
-  const tokWaived = (tokRes.ciFindings?.waived || []).map((w) => ({ ...w, file: relHookFile(w.file) }));
-  const tokUnused = (tokRes.ciFindings?.unusedIgnores || []).map((u) => ({ ...u, file: relHookFile(u.file) }));
-  const hookActive = (hookRes.active || []).map((f) => ({ ...f, file: relHookFile(f.file) }));
-  const hookWaived = (hookRes.waived || []).map((w) => ({ ...w, file: relHookFile(w.file) }));
-  const hookUnused = (hookRes.unusedIgnores || []).map((u) => ({ ...u, file: relHookFile(u.file) }));
+  let tokActive = tokRes.ciFindings?.active || [];
+  let tokUnused = (tokRes.ciFindings?.unusedIgnores || []).filter(
+    (u) => !(cfg?.rules?.["dsaf/unused-ignore"] === "off" && u?.ruleId === "dsaf/unused-ignore")
+  );
+  let tokRawWaived = tokRes.ciFindings?.waived || [];
+  if (cfg && cfg.ignores && cfg.ignores.length > 0) {
+    const isIgnoredTok = ignoreMatcher(cfg);
+    const cfgDir = cfg.path ? dirname(cfg.path) : root;
+    const keepTok = (item) => {
+      if (isRootWaiverFile(item?.file)) return true;
+      const relFromCfg = relative(cfgDir, resolve(scopedRoot, String(item?.file || ""))).replace(/\\/g, "/");
+      return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnoredTok(relFromCfg));
+    };
+    tokActive = tokActive.filter(keepTok);
+    tokUnused = tokUnused.filter(keepTok);
+    tokRawWaived = tokRawWaived.filter(keepTok);
+  }
+  tokActive = tokActive.map((f) => ({ ...f, file: relFromScoped(f.file) }));
+  if (profile !== "strict" || ruleSet) {
+    tokActive = applyGateProfile(tokActive, profile, { ruleSet });
+  }
+  if (cfg) tokActive = applyConfigRules(tokActive, cfg);
+  const tokCentral = applyCentralWaivers(tokActive, waivers, {
+    allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
+    profile,
+    ruleSet,
+    config: cfg,
+    reportRoot: root,
+    absPath: (f) => resolve(root, String(f.file || "")),
+  });
+  tokActive = tokCentral.active;
+  const tokWaived = [...tokRawWaived.map((w) => ({ ...w, file: relFromScoped(w.file) })), ...(tokCentral.waived || [])];
+  tokUnused = tokUnused.map((u) => ({ ...u, file: relFromScoped(u.file) }));
+  const hookActive = (hookRes.active || []).map((f) => ({ ...f, file: relFromScoped(f.file) }));
+  const hookWaived = (hookRes.waived || []).map((w) => ({ ...w, file: relFromScoped(w.file) }));
+  const hookUnused = (hookRes.unusedIgnores || []).map((u) => ({ ...u, file: relFromScoped(u.file) }));
   const REJECTED_WAIVER_RULES = new Set(["dsaf/floor-waiver-rejected", "dsaf/waiver-reason-weak"]);
   const rejectedTarget = (f) => f.targetRuleId || f.message?.match(/'(dsaf\/[^']+)'/)?.[1] || "";
 
@@ -920,9 +1066,12 @@ export function runDoctor(targetDir = ".", options = {}) {
   let rejectedWaivers = 0;
 
   for (const f of hookActive) {
-    if (f.ruleId === "dsaf/unused-ignore") continue;
-    const key = `${f.file}:${f.line}:${f.ruleId}`;
-    if (f.ruleId === "dsaf/floor-waiver-rejected") {
+    if (f.ruleId === "dsaf/unused-ignore" && f.tier !== "floor") continue;
+    const key =
+      f.ruleId === "dsaf/floor-waiver-rejected"
+        ? `${f.file}:${f.line}:${f.ruleId}:${rejectedTarget(f)}`
+        : `${f.file}:${f.line}:${f.ruleId}`;
+    if (f.ruleId === "dsaf/floor-waiver-rejected" && f.tier === "floor") {
       rejectedWaivers++;
       hookRejectedKeys.add(key);
       sampleSet.add(`${f.file}:${f.line} ${f.ruleId}`);
@@ -933,9 +1082,12 @@ export function runDoctor(targetDir = ".", options = {}) {
     }
   }
   for (const f of tokActive) {
-    if (f.ruleId === "dsaf/unused-ignore") continue;
-    const key = `${f.file}:${f.line}:${f.ruleId}`;
-    if (f.ruleId === "dsaf/floor-waiver-rejected") {
+    if (f.ruleId === "dsaf/unused-ignore" && f.tier !== "floor") continue;
+    const key =
+      f.ruleId === "dsaf/floor-waiver-rejected"
+        ? `${f.file}:${f.line}:${f.ruleId}:${rejectedTarget(f)}`
+        : `${f.file}:${f.line}:${f.ruleId}`;
+    if (f.ruleId === "dsaf/floor-waiver-rejected" && f.tier === "floor") {
       if (hookRejectedKeys.has(key)) continue;
       rejectedWaivers++;
       sampleSet.add(`${f.file}:${f.line} ${f.ruleId}`);
@@ -958,7 +1110,15 @@ export function runDoctor(targetDir = ".", options = {}) {
   const unusedIgnores = unusedSeen.size;
   const sampleIssues = [...sampleSet].slice(0, 8);
   const totalScanned = Math.max(hookRes.filesScanned, tokRes.filesScanned?.uiAndStyle || 0);
-  if (floorHits > 0 || rejectedWaivers > 0) {
+  if (waiversError) {
+    checks.push({
+      id: "waiver_and_floor_hygiene",
+      status: "ACTION",
+      detail: `Scanned ${totalScanned} UI file(s), but ${waiversErrorPath} could not be loaded (${waiversError}); ${floorHits} Floor finding(s).`,
+      samples: [waiversErrorPath, ...sampleIssues].slice(0, 8),
+      fix: `Fix syntax/schema errors in ${waiversErrorPath} and re-run dsaf doctor`,
+    });
+  } else if (floorHits > 0 || rejectedWaivers > 0) {
     checks.push({
       id: "waiver_and_floor_hygiene",
       status: "ACTION",
@@ -983,8 +1143,17 @@ export function runDoctor(targetDir = ".", options = {}) {
     });
   }
 
-  // 7. Cryptographic SHA-256 waiver & N/A receipt verification
-  const receiptCheck = inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal, isWithinRoot);
+  // 7 & 7b & 7c. Evidence receipt drift (config/scope filtered) + Artifact Provenance + DS Manifest Coverage
+  const rawReceiptCheck = inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal, isWithinRoot);
+  const { provCheck, covCheck, receipts: receiptCheck } = collectScopedIntegrity(
+    root,
+    scopedRoot,
+    cleanScope,
+    cfg,
+    isRegularFile,
+    isWithinRoot,
+    rawReceiptCheck
+  );
   const receiptHasDrift =
     receiptCheck.changed.length > 0 || receiptCheck.missing.length > 0 || receiptCheck.malformed.length > 0;
   const receiptSamples = [
@@ -1007,9 +1176,6 @@ export function runDoctor(targetDir = ".", options = {}) {
     ...(receiptSamples.length > 0 ? { samples: receiptSamples } : {}),
     fix: receiptHasDrift ? "Review changed evidence files and run: npx @cyberskill/dsaf doctor . --refresh-receipts" : null,
   });
-
-  // 7b. Build Artifact Provenance & Bundle Freshness (tokens/provenance.json + bundle headers)
-  const provCheck = checkArtifactProvenance(root, isRegularFile);
   if (provCheck.checked === 0 && provCheck.malformed.length === 0) {
     checks.push({
       id: "artifact_provenance",
@@ -1041,12 +1207,25 @@ export function runDoctor(targetDir = ".", options = {}) {
   }
 
   // 7c. 100% DS Manifest Coverage Check (_ds_manifest.json / .dsaf/ds-manifest.json)
-  const covCheck = checkManifestCoverage(root, isRegularFile, isWithinRoot);
   if (!covCheck.manifestFound) {
     checks.push({
       id: "manifest_coverage",
       status: "OK",
       detail: "No _ds_manifest.json / .dsaf/ds-manifest.json manifest found.",
+      fix: null,
+    });
+  } else if (covCheck.parseError) {
+    checks.push({
+      id: "manifest_coverage",
+      status: "ACTION",
+      detail: `Manifest ${covCheck.manifestFile} could not be parsed as JSON (${covCheck.parseError}).`,
+      fix: `Fix JSON syntax in ${covCheck.manifestFile}.`,
+    });
+  } else if (!covCheck.declaresFiles) {
+    checks.push({
+      id: "manifest_coverage",
+      status: "OK",
+      detail: `Manifest ${covCheck.manifestFile} declares no component/template lists (coverage check skipped).`,
       fix: null,
     });
   } else {
@@ -1123,7 +1302,7 @@ export function renderDoctorText(report) {
   return lines.join("\n") + "\n";
 }
 
-export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
+export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterOpts = null) {
   const isReg =
     isRegularFileFn ||
     ((p) => {
@@ -1133,12 +1312,16 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
         return false;
       }
     });
+  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const isSafeSubRel = (p) => typeof p === "string" && p.length > 0 && !isAbsolute(p) && !p.split(/[\\/]/).includes("..");
+  const withBase = (p) => (baseRel && isSafeSubRel(p) ? `${baseRel}/${p.replace(/^\.\//, "")}` : p);
   let checked = 0;
   const changed = [];
   const missing = [];
   const malformed = [];
 
   const verifySourceHash = (artifactRel, srcRel, expectedRaw) => {
+    if (filterOpts?.isEntryExcluded?.(artifactRel, srcRel, baseRel)) return;
     checked++;
     const rawStr = typeof expectedRaw === "string" ? expectedRaw.trim() : "";
     const normExpected = /^[0-9a-f]{64}$/i.test(rawStr)
@@ -1146,8 +1329,10 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
       : /^sha256:[0-9a-f]{64}$/i.test(rawStr)
       ? rawStr.toLowerCase()
       : null;
+    const outArt = withBase(artifactRel);
+    const outSrc = withBase(srcRel);
     if (!normExpected) {
-      malformed.push({ artifact: artifactRel, source: srcRel, reason: "Expected 64-hex SHA-256 digest." });
+      malformed.push({ artifact: outArt, source: outSrc, reason: "Expected 64-hex SHA-256 digest." });
       return;
     }
     let actual = null;
@@ -1155,24 +1340,31 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
       actual = computeFileReceipt(rootAbs, srcRel);
     } catch (err) {
       malformed.push({
-        artifact: artifactRel,
-        source: srcRel,
+        artifact: outArt,
+        source: outSrc,
         reason: err instanceof Error ? err.message : String(err),
       });
       return;
     }
-    if (actual === null) missing.push({ artifact: artifactRel, source: srcRel, expected: normExpected });
-    else if (actual !== normExpected) changed.push({ artifact: artifactRel, source: srcRel, expected: normExpected, actual });
+    if (actual === null) missing.push({ artifact: outArt, source: outSrc, expected: normExpected });
+    else if (actual !== normExpected) changed.push({ artifact: outArt, source: outSrc, expected: normExpected, actual });
   };
 
   for (const provRel of ["tokens/provenance.json", ".dsaf/provenance.json"]) {
+    if (filterOpts?.skipManifestFile?.(provRel, baseRel)) continue;
     const abs = join(rootAbs, provRel);
     if (!isReg(abs)) continue;
     let doc;
     try {
+      if (statSync(abs).size > 5_000_000) {
+        malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Provenance file exceeds 5 MB limit." });
+        continue;
+      }
       doc = JSON.parse(readFileSync(abs, "utf8"));
     } catch (err) {
-      malformed.push({ artifact: provRel, source: provRel, reason: `Invalid JSON: ${err.message}` });
+      if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
+        malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: `Invalid JSON: ${err.message}` });
+      }
       continue;
     }
     if (doc && typeof doc.source === "string" && typeof doc.sourceSha256 === "string") {
@@ -1192,21 +1384,42 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
   }
 
   for (const bundleRel of ["_ds_bundle.js", "dist/tokens.css", "build/tokens.css", "tokens/tokens.css"]) {
+    if (filterOpts?.isBundleIgnored?.(bundleRel, baseRel)) continue;
     const abs = join(rootAbs, bundleRel);
     if (!isReg(abs)) continue;
     try {
-      const firstLine = readFileSync(abs, "utf8").split(/\r?\n/, 1)[0] || "";
-      const hm = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*(\{[\s\S]*?\})\s*\*\//.exec(firstLine);
-      if (!hm) continue;
-      const meta = JSON.parse(hm[1]);
+      const fd = openSync(abs, "r");
+      let firstLine = "";
+      try {
+        const hdrBuf = Buffer.alloc(16_400);
+        const bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
+        firstLine = hdrBuf.toString("utf8", 0, bytesRead).split(/\r?\n/, 1)[0] || "";
+      } finally {
+        closeSync(fd);
+      }
+      if (firstLine.length > 16_384) {
+        malformed.push({
+          artifact: withBase(bundleRel),
+          source: withBase(bundleRel),
+          reason: "Invalid provenance comment header: first line exceeds 16384 characters.",
+        });
+        continue;
+      }
+      const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
+      if (!hmStart) continue;
+      const closeIdx = firstLine.indexOf("*/", hmStart.index + hmStart[0].length);
+      if (closeIdx === -1) continue;
+      const bodyStr = firstLine.slice(hmStart.index + hmStart[0].length, closeIdx).trim();
+      if (!(bodyStr.startsWith("{") && bodyStr.endsWith("}"))) continue;
+      const meta = JSON.parse(bodyStr);
       const srcMap = meta?.sources || meta?.sourceHashes || meta;
       if (srcMap && typeof srcMap === "object" && !Array.isArray(srcMap)) {
         for (const [srcRel, exp] of Object.entries(srcMap)) verifySourceHash(bundleRel, srcRel, exp);
       }
     } catch (err) {
       malformed.push({
-        artifact: bundleRel,
-        source: bundleRel,
+        artifact: withBase(bundleRel),
+        source: withBase(bundleRel),
         reason: `Invalid provenance comment header: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
@@ -1215,7 +1428,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null) {
   return { checked, changed, missing, malformed };
 }
 
-export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinRootFn = null) {
+export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinRootFn = null, filterOpts = null) {
   const isReg =
     isRegularFileFn ||
     ((p) => {
@@ -1225,15 +1438,31 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         return false;
       }
     });
-  const manifestRel = ["_ds_manifest.json", ".dsaf/ds-manifest.json"].find((rel) => isReg(join(rootAbs, rel)));
+  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const withBase = (rel) => (baseRel ? `${baseRel}/${rel}` : rel);
+  const manifestRel = ["_ds_manifest.json", ".dsaf/ds-manifest.json"].find(
+    (rel) => isReg(join(rootAbs, rel)) && !filterOpts?.isIgnoredRel?.(withBase(rel))
+  );
   if (!manifestRel) {
     return { manifestFound: false, manifestFile: null, totalShipped: 0, uncovered: [] };
   }
+  const reportedManifest = withBase(manifestRel);
   let manifestDoc;
   try {
-    manifestDoc = JSON.parse(readFileSync(join(rootAbs, manifestRel), "utf8"));
-  } catch {
-    return { manifestFound: true, manifestFile: manifestRel, totalShipped: 0, uncovered: [manifestRel] };
+    const manifestAbs = join(rootAbs, manifestRel);
+    if (statSync(manifestAbs).size > 5_000_000) {
+      throw new Error(`Manifest file exceeds 5 MB limit: ${reportedManifest}`);
+    }
+    manifestDoc = JSON.parse(readFileSync(manifestAbs, "utf8"));
+  } catch (err) {
+    return {
+      manifestFound: true,
+      manifestFile: reportedManifest,
+      parseError: safeErr(err),
+      totalShipped: 0,
+      uncovered: [],
+      declaresFiles: false,
+    };
   }
   const registered = new Set();
   const collectPaths = (list) => {
@@ -1242,8 +1471,13 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
       if (typeof p === "string" && p.trim()) registered.add(p.trim().replace(/\\/g, "/").replace(/^\.\//, ""));
     }
   };
+  const compList = Array.isArray(manifestDoc?.components)
+    ? manifestDoc.components
+    : Array.isArray(manifestDoc?.components?.files)
+    ? manifestDoc.components.files
+    : null;
   collectPaths(manifestDoc?.entries);
-  collectPaths(manifestDoc?.components);
+  collectPaths(compList);
   collectPaths(manifestDoc?.templates);
   collectPaths(manifestDoc?.allowlist);
 
@@ -1260,15 +1494,111 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         if (/^index\./i.test(e.name)) continue;
         const full = join(dirAbs, e.name);
         if (isWithinRootFn && !isWithinRootFn(safeRealpath(full))) continue;
-        shipped.push(relative(rootAbs, full).replace(/\\/g, "/"));
+        const relLocal = relative(rootAbs, full).replace(/\\/g, "/");
+        if (filterOpts?.isShippedExcluded?.(withBase(relLocal), relLocal)) continue;
+        shipped.push(relLocal);
       }
     } catch {}
   }
 
-  const uncovered = shipped.filter((p) => !registered.has(p));
-  // A generated `dsaf-ds-manifest/1` summary lists no files; `dsaf check` only reports gaps against a manifest that does.
-  const declaresFiles = ["entries", "components", "templates", "allowlist"].some((k) => Array.isArray(manifestDoc?.[k]));
-  return { manifestFound: true, manifestFile: manifestRel, totalShipped: shipped.length, uncovered, declaresFiles };
+  const uncovered = shipped.filter((p) => !registered.has(p)).map((p) => withBase(p));
+  // A generated `dsaf-ds-manifest/1` summary lists no files unless `components.files` is populated (`files.length > 0`); `dsaf check` only reports gaps against a manifest that declares files.
+  const hasNestedComponentFiles =
+    Array.isArray(manifestDoc?.components?.files) && manifestDoc.components.files.length > 0;
+  const declaresFiles =
+    ["entries", "components", "templates", "allowlist"].some((k) => Array.isArray(manifestDoc?.[k])) ||
+    hasNestedComponentFiles;
+  return { manifestFound: true, manifestFile: reportedManifest, totalShipped: shipped.length, uncovered, declaresFiles };
+}
+
+function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularFile, isWithinRoot, rawReceipts = null) {
+  const cfgIgnored = config?.ignores?.length ? ignoreMatcher(config) : null;
+  const cfgDir = config?.path ? dirname(config.path) : root;
+  const isIgnoredRootRel = (relPath) => {
+    if (!cfgIgnored || !relPath) return false;
+    const raw = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!raw || isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) return false;
+    const relCfg = relative(cfgDir, resolve(root, raw)).replace(/\\/g, "/");
+    return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
+  };
+  const inScopeRel = (relPath) => {
+    if (!cleanScope) return true;
+    const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+    return norm === cleanScope || norm.startsWith(`${cleanScope}/`);
+  };
+  const filterReceiptList = (list) =>
+    (list || []).filter((item) => {
+      const src = item?.source && !isAbsolute(item.source) && !item.source.split(/[\\/]/).includes("..") ? item.source : ".dsaf/waivers.json";
+      if (isIgnoredRootRel(src) || (item?.path && isIgnoredRootRel(item.path))) return false;
+      if (cleanScope && !inScopeRel(src) && (!item?.path || !inScopeRel(item.path))) return false;
+      return true;
+    });
+  const receipts = rawReceipts
+    ? {
+        ...rawReceipts,
+        changed: filterReceiptList(rawReceipts.changed),
+        missing: filterReceiptList(rawReceipts.missing),
+        malformed: filterReceiptList(rawReceipts.malformed),
+      }
+    : null;
+  const scopeIsDir = Boolean(cleanScope && scopedRoot !== root && existsSync(scopedRoot) && statSync(scopedRoot).isDirectory());
+
+  const provRoot = checkArtifactProvenance(root, isRegularFile, {
+    baseRel: "",
+    isEntryExcluded: (art, src) => (cleanScope && !inScopeRel(src) && !inScopeRel(art)) || isIgnoredRootRel(src) || isIgnoredRootRel(art),
+    skipManifestFile: (rel) => isIgnoredRootRel(rel),
+    skipMalformedManifest: (rel) => Boolean(cleanScope && !inScopeRel(rel)),
+    isBundleIgnored: (rel) => (cleanScope && !inScopeRel(rel)) || isIgnoredRootRel(rel),
+  });
+  let provCheck = provRoot;
+  if (scopeIsDir) {
+    const provScoped = checkArtifactProvenance(scopedRoot, isRegularFile, {
+      baseRel: cleanScope,
+      isEntryExcluded: (art, src, b) => isIgnoredRootRel(`${b}/${src}`) || isIgnoredRootRel(`${b}/${art}`),
+      skipManifestFile: (rel, b) => isIgnoredRootRel(`${b}/${rel}`),
+      isBundleIgnored: (rel, b) => isIgnoredRootRel(`${b}/${rel}`),
+    });
+    const mergeUniq = (a, b) => {
+      const seen = new Set();
+      const res = [];
+      for (const item of [...a, ...b]) {
+        const k = `${item.artifact || ""}\0${item.source || ""}\0${item.reason || ""}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        res.push(item);
+      }
+      return res;
+    };
+    provCheck = {
+      checked: provRoot.checked + provScoped.checked,
+      changed: mergeUniq(provRoot.changed, provScoped.changed),
+      missing: mergeUniq(provRoot.missing, provScoped.missing),
+      malformed: mergeUniq(provRoot.malformed, provScoped.malformed),
+    };
+  }
+
+  const covRoot = checkManifestCoverage(root, isRegularFile, isWithinRoot, {
+    baseRel: "",
+    isIgnoredRel: isIgnoredRootRel,
+    isShippedExcluded: (relFull) => isIgnoredRootRel(relFull) || (cleanScope && !inScopeRel(relFull)),
+  });
+  const covScoped = scopeIsDir
+    ? checkManifestCoverage(scopedRoot, isRegularFile, isWithinRoot, {
+        baseRel: cleanScope,
+        isIgnoredRel: isIgnoredRootRel,
+        isShippedExcluded: (relFull) => isIgnoredRootRel(relFull),
+      })
+    : null;
+  const covList = [];
+  if (covScoped?.declaresFiles) covList.push(covScoped);
+  if (covRoot.declaresFiles && (!cleanScope || covRoot.totalShipped > 0)) covList.push(covRoot);
+  const covCheck = covScoped?.manifestFound
+    ? covScoped
+    : cleanScope && (!covRoot.manifestFound || (!covRoot.parseError && covRoot.totalShipped === 0) || (covRoot.parseError && !inScopeRel(covRoot.manifestFile)))
+    ? { manifestFound: false, manifestFile: null, totalShipped: 0, uncovered: [] }
+    : covRoot;
+
+  return { isIgnoredRootRel, inScopeRel, provCheck, covCheck, covList, receipts };
 }
 
 /**
@@ -1286,31 +1616,60 @@ export function integrityFindings(targetDir, options = {}) {
       return false;
     }
   };
+  const readBoundedUtf8 = (p, maxBytes = 2_000_000) => {
+    if (!isRegularFile(p)) return null;
+    const st = statSync(p);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(p, "utf8");
+  };
   const { cleanScope, scopedRoot } = resolveDoctorScope(root, options.scope);
   const out = [];
   const reflex = (ruleId, file, message) => out.push({ ruleId, tier: "reflex", severity: "warning", file, line: 1, message });
+  const rawReceipts = inspectEvidenceReceipts(root, scopedRoot, cleanScope, {}, rootReal, isWithinRoot);
+  const { isIgnoredRootRel, provCheck: prov, covList, receipts } = collectScopedIntegrity(
+    root,
+    scopedRoot,
+    cleanScope,
+    options.config || null,
+    isRegularFile,
+    isWithinRoot,
+    rawReceipts
+  );
 
-  const receipts = inspectEvidenceReceipts(root, scopedRoot, cleanScope, {}, rootReal, isWithinRoot);
   for (const c of receipts.changed) {
     reflex("dsaf/waiver-receipt-drift", c.source, `Evidence receipt of '${c.path}' (${c.entry}) no longer matches the file bytes. Re-verify it, then run: dsaf doctor --refresh-receipts`);
   }
   for (const m of receipts.missing) {
     reflex("dsaf/waiver-receipt-drift", m.source, `Evidence file '${m.path}' (${m.entry}) has a receipt but no longer exists. Re-verify it, then run: dsaf doctor --refresh-receipts`);
   }
+  for (const bad of receipts.malformed) {
+    const loc = bad.source && !isAbsolute(bad.source) && !bad.source.split(/[\\/]/).includes("..") ? bad.source : ".dsaf/waivers.json";
+    reflex("dsaf/waiver-receipt-drift", loc, `Malformed evidence receipt${bad.path ? ` ('${bad.path}')` : ""}: ${bad.reason}`);
+  }
 
-  const prov = checkArtifactProvenance(root, isRegularFile);
   // `artifacts[].output` is free text in provenance.json: only a path inside the target becomes the finding's file.
   const provFile = (a) => (isAbsolute(a) || a.split(/[\\/]/).includes("..") ? "." : a);
   for (const c of prov.changed) {
-    reflex("dsaf/provenance-stale", provFile(c.artifact), `Source '${c.source}' changed after ${c.artifact} recorded its SHA-256. Rebuild the token outputs and refresh the provenance hashes.`);
+    const pf = provFile(c.artifact);
+    if (isIgnoredRootRel(pf) || isIgnoredRootRel(c.source)) continue;
+    reflex("dsaf/provenance-stale", pf, `Source '${c.source}' changed after ${c.artifact} recorded its SHA-256. Rebuild the token outputs and refresh the provenance hashes.`);
   }
   for (const m of prov.missing) {
-    reflex("dsaf/provenance-stale", provFile(m.artifact), `Source '${m.source}' recorded in ${m.artifact} no longer exists. Rebuild the token outputs and refresh the provenance hashes.`);
+    const pf = provFile(m.artifact);
+    if (isIgnoredRootRel(pf) || isIgnoredRootRel(m.source)) continue;
+    reflex("dsaf/provenance-stale", pf, `Source '${m.source}' recorded in ${m.artifact} no longer exists. Rebuild the token outputs and refresh the provenance hashes.`);
+  }
+  for (const bad of prov.malformed) {
+    const pf = provFile(bad.artifact || ".dsaf/provenance.json");
+    if (isIgnoredRootRel(pf) || (bad.source && isIgnoredRootRel(bad.source))) continue;
+    reflex("dsaf/provenance-stale", pf, `Malformed provenance entry for '${bad.source || bad.artifact}': ${bad.reason}`);
   }
 
-  const cov = checkManifestCoverage(root, isRegularFile, isWithinRoot);
-  if (cov.declaresFiles) {
+  const seenUncovered = new Set();
+  for (const cov of covList) {
     for (const file of cov.uncovered) {
+      if (isIgnoredRootRel(file) || seenUncovered.has(file)) continue;
+      seenUncovered.add(file);
       out.push({
         ruleId: "dsaf/manifest-coverage-gap",
         tier: "finish",
@@ -1491,6 +1850,21 @@ function runSelfTest() {
       );
       writeFileSync(join(provDir, "_ds_manifest.json"), JSON.stringify({ schema: "dsaf-ds-manifest/1", components: { count: 2 } }));
       assert.equal(integrityFindings(provDir).some((f) => f.ruleId === "dsaf/manifest-coverage-gap"), false, "a manifest without file lists is not a coverage list");
+      assert.equal(runDoctor(provDir, { offline: true }).checks.find((c) => c.id === "manifest_coverage").status, "OK");
+
+      writeFileSync(join(provDir, "_ds_manifest.json"), JSON.stringify({ schema: "dsaf-ds-manifest/1", components: { count: 1, files: [] } }));
+      assert.equal(integrityFindings(provDir).some((f) => f.ruleId === "dsaf/manifest-coverage-gap"), false, "empty components.files summary must not emit manifest-coverage-gap");
+      assert.equal(runDoctor(provDir, { offline: true }).checks.find((c) => c.id === "manifest_coverage").status, "OK");
+
+      writeFileSync(join(provDir, "_ds_manifest.json"), JSON.stringify({ schema: "dsaf-ds-manifest/1", components: { count: 1, files: ["src/components/Button.tsx"] } }));
+      const dsFilesCov = runDoctor(provDir, { offline: true }).checks.find((c) => c.id === "manifest_coverage");
+      assert.equal(dsFilesCov.status, "WARN", "dsaf-ds-manifest/1 with components.files must flag unregistered Badge.tsx");
+      assert.deepEqual(dsFilesCov.samples, ["src/components/Badge.tsx"]);
+
+      writeFileSync(join(provDir, "_ds_manifest.json"), "{bad-json");
+      const parseErrCov = runDoctor(provDir, { offline: true }).checks.find((c) => c.id === "manifest_coverage");
+      assert.equal(parseErrCov.status, "ACTION", "Malformed manifest must report ACTION parse error");
+      assert.match(parseErrCov.detail, /could not be parsed as JSON/);
     }
 
     // 5. Round 4 regressions: --scope path normalization between audit-tokens and dsaf-hook
@@ -2274,6 +2648,28 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.equal(missMalChk?.missing.length, 1);
       assert.equal(missMalChk?.malformed.length, 2);
       assert.match(renderDoctorText(missMalRes), /receipt_drift/);
+      const missMalInt = integrityFindings(missMalRepo);
+      assert.ok(
+        missMalInt.some((f) => f.ruleId === "dsaf/waiver-receipt-drift" && /Malformed evidence receipt/i.test(f.message)),
+        "integrityFindings must report malformed evidence receipts"
+      );
+
+      const malProvRepo = join(scratch, "w3b-mal-prov");
+      mkdirSync(join(malProvRepo, ".dsaf"), { recursive: true });
+      writeFileSync(join(malProvRepo, ".dsaf/provenance.json"), "{not-valid-json");
+      const malProvInt = integrityFindings(malProvRepo);
+      assert.ok(
+        malProvInt.some((f) => f.ruleId === "dsaf/provenance-stale" && /Malformed provenance/i.test(f.message)),
+        "integrityFindings must report malformed provenance"
+      );
+
+      // Config + waiver hygiene parity in runDoctor
+      const cfgHygieneRepo = join(scratch, "doc-cfg-hygiene");
+      mkdirSync(join(cfgHygieneRepo, "src"), { recursive: true });
+      writeFileSync(join(cfgHygieneRepo, "src/bad.css"), ".bad { transition: all 200ms; }\n");
+      writeFileSync(join(cfgHygieneRepo, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-transition-all": "warn" } }));
+      const cfgHygieneDoc = runDoctor(cfgHygieneRepo, { cachePath: cacheUp, offline: true });
+      assert.equal(cfgHygieneDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
 
       // 6. --refresh-receipts --out writes safely and rejects symlinked --out
       const refreshOut = join(rcRepo, ".dsaf/refreshed-out.json");
@@ -2317,6 +2713,15 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       writeFileSync(join(pwRepo, "node_modules/playwright/index.js"), `require("fs").appendFileSync(${JSON.stringify(pwMarker)}, "ran"); module.exports = {};`);
       runDoctor(pwRepo, { cachePath: cacheUp, offline: true });
       assert.equal(existsSync(pwMarker), false, "doctor must not execute playwright from the audited repository");
+
+      // Security R7-SEC-M2: guardrail version scan & bundle provenance parser run in linear time without ReDoS
+      const docDosRepo = join(scratch, "sec-doc-redos");
+      mkdirSync(join(docDosRepo, ".dsaf-guardrails"), { recursive: true });
+      writeFileSync(join(docDosRepo, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), `${"DSAF ".repeat(40000)}\n`);
+      writeFileSync(join(docDosRepo, "_ds_bundle.js"), `/* @ds-bundle: {${" ".repeat(50000)}\n`);
+      const tDocDos = performance.now();
+      runDoctor(docDosRepo, { cachePath: cacheUp, offline: true });
+      assert.ok(performance.now() - tDocDos < 2500, "R7-SEC-M2: doctor regexes must execute in linear time without ReDoS");
     }
 
     // mcp_entry: a path-based user-scope MCP entry is current / outdated / broken; no check when there is none (npx form included)
@@ -2349,6 +2754,229 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     assert.match(meGone.detail, /broken \(no dsaf install at /);
     assert.equal(meGone.fix, "dsaf setup");
 
+    // Round 2 regression: doctor Check 6 honors config.ignores on scanTarget token findings
+    const r2DocIgn = join(scratch, "r2-doc-ign");
+    mkdirSync(join(r2DocIgn, "ignored"), { recursive: true });
+    writeFileSync(join(r2DocIgn, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"], rules: { "dsaf/hardcoded-color": "error" } }));
+    writeFileSync(join(r2DocIgn, "ignored/legacy.css"), ".old { color: #ff00aa; }\n");
+    const r2DocRes = runDoctor(r2DocIgn, { offline: true });
+    assert.equal(r2DocRes.passed, true);
+    assert.equal(r2DocRes.checks.find((c) => c.id === "waiver_and_floor_hygiene").status, "OK");
+
+    // Round 4 regression: doctor --scope does not double-count rejected Floor waivers or corrupt .dsaf/waivers.json paths
+    {
+      const r4DocScope = join(scratch, "r4-doc-scope");
+      mkdirSync(join(r4DocScope, "packages/app/src"), { recursive: true });
+      mkdirSync(join(r4DocScope, ".dsaf"), { recursive: true });
+      writeFileSync(join(r4DocScope, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/hardcoded-color": "error" } }));
+      writeFileSync(join(r4DocScope, "packages/app/src/a.css"), ".a { color: #ff00aa; }\n");
+      writeFileSync(
+        join(r4DocScope, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/hardcoded-color", files: ["packages/app/**"], owner: "team-ui", expires: "2099-01-01", reason: "Wait for design tokens migration" }] })
+      );
+      const r4ScopedRes = runDoctor(r4DocScope, { scope: "packages/app", offline: true });
+      const r4ScopedHygiene = r4ScopedRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r4ScopedHygiene.status, "ACTION");
+      assert.match(r4ScopedHygiene.detail, /1 Floor finding\(s\), 1 rejected Floor waiver\(s\)/);
+      assert.ok(r4ScopedHygiene.samples.includes(".dsaf/waivers.json:1 dsaf/floor-waiver-rejected"));
+      assert.equal(r4ScopedHygiene.samples.some((s) => s.includes("packages/app/.dsaf/waivers.json")), false);
+
+      writeFileSync(join(r4DocScope, ".dsaf/waivers.json"), "{broken");
+      const r4BadWaiver = runDoctor(r4DocScope, { scope: "packages/app", offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r4BadWaiver.status, "ACTION");
+      assert.match(r4BadWaiver.detail, /waivers\.json could not be loaded/);
+
+      // R9-ENG-M5: two rejected Floor waivers on the same line/file must both count, and ..bad.css must not bypass ignoreMatcher
+      const multiRejRepo = join(scratch, "r9-multi-reject");
+      mkdirSync(join(multiRejRepo, "src"), { recursive: true });
+      writeFileSync(
+        join(multiRejRepo, "src/..bad.css"),
+        ".a { transition: all 1s; color: #ff00aa; } /* dsaf-ignore dsaf/no-transition-all -- waive a */ /* dsaf-ignore dsaf/hardcoded-color -- waive b */\n"
+      );
+      const multiRejRes = runDoctor(multiRejRepo, {
+        offline: true,
+        config: { ignores: ["ignored/**"], rules: { "dsaf/hardcoded-color": "error" } },
+      });
+      const multiHyg = multiRejRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.match(multiHyg.detail, /2 Floor finding\(s\), 2 rejected Floor waiver\(s\)/, "two distinct rejected Floor rules on one line must both count");
+
+      // R9-ENG-M2: scoped & config-ignored provenance + manifest coverage in integrityFindings and runDoctor
+      const r9IntRepo = join(scratch, "r9-int-scope");
+      mkdirSync(join(r9IntRepo, "components"), { recursive: true });
+      mkdirSync(join(r9IntRepo, "packages/sub/components"), { recursive: true });
+      mkdirSync(join(r9IntRepo, "packages/sub/.dsaf"), { recursive: true });
+      mkdirSync(join(r9IntRepo, ".dsaf"), { recursive: true });
+      writeFileSync(join(r9IntRepo, "components/RootUnlisted.tsx"), "export function RootUnlisted() { return <div />; }\n");
+      writeFileSync(join(r9IntRepo, "_ds_manifest.json"), JSON.stringify({ components: [] }));
+      writeFileSync(join(r9IntRepo, ".dsaf/provenance.json"), JSON.stringify({ source: "components/MissingRoot.tsx", sourceSha256: "a".repeat(64) }));
+      writeFileSync(join(r9IntRepo, "packages/sub/components/SubUnlisted.tsx"), "export function SubUnlisted() { return <div />; }\n");
+      writeFileSync(join(r9IntRepo, "packages/sub/_ds_manifest.json"), JSON.stringify({ components: [] }));
+      writeFileSync(join(r9IntRepo, "packages/sub/.dsaf/provenance.json"), JSON.stringify({ source: "components/MissingSub.tsx", sourceSha256: "b".repeat(64) }));
+      const scopedInt = integrityFindings(r9IntRepo, { scope: "packages/sub" });
+      assert.ok(scopedInt.some((f) => f.ruleId === "dsaf/manifest-coverage-gap" && f.file === "packages/sub/components/SubUnlisted.tsx"));
+      assert.ok(!scopedInt.some((f) => f.file === "components/RootUnlisted.tsx"), "root manifest gaps outside --scope must be excluded");
+      assert.ok(scopedInt.some((f) => f.ruleId === "dsaf/provenance-stale" && f.file === "packages/sub/.dsaf/provenance.json"));
+      assert.ok(!scopedInt.some((f) => f.file === ".dsaf/provenance.json"), "root provenance outside --scope must be excluded");
+      const ignInt = integrityFindings(r9IntRepo, { scope: "packages/sub", config: { ignores: ["packages/sub/**"] } });
+      assert.equal(ignInt.length, 0, "config.ignores must suppress matching scoped integrity findings");
+      const docScoped = runDoctor(r9IntRepo, { scope: "packages/sub", offline: true });
+      assert.equal(docScoped.checks.find((c) => c.id === "artifact_provenance").missing[0].source, "packages/sub/components/MissingSub.tsx");
+      assert.equal(docScoped.checks.find((c) => c.id === "manifest_coverage").samples[0], "packages/sub/components/SubUnlisted.tsx");
+
+      // R10-ENG-M5/L2: ignored & out-of-scope receipts filtered in BOTH runDoctor and integrityFindings + locked profile rejected
+      const r10Doc = join(scratch, "r10-doc-receipt");
+      mkdirSync(join(r10Doc, ".dsaf"), { recursive: true });
+      mkdirSync(join(r10Doc, "ignored"), { recursive: true });
+      mkdirSync(join(r10Doc, "sub"), { recursive: true });
+      writeFileSync(join(r10Doc, "ignored/waived.css"), ".a {}\n");
+      writeFileSync(
+        join(r10Doc, ".dsaf/waivers.json"),
+        JSON.stringify({
+          evidence: {
+            "ignored/waived.css": "0".repeat(64),
+          },
+          waivers: [],
+        })
+      );
+      const ignCfg = { ignores: ["ignored/**"], locked: ["profile"], profile: "strict" };
+      writeFileSync(join(r10Doc, "dsaf.config.json"), JSON.stringify(ignCfg));
+      const ignDocRes = runDoctor(r10Doc, { offline: true, scope: "sub" });
+      assert.equal(ignDocRes.checks.find((c) => c.id === "receipt_drift").status, "OK", "R10-ENG-M5: runDoctor must suppress ignored/out-of-scope receipt drift");
+      assert.equal(integrityFindings(r10Doc, { scope: "sub", config: ignCfg }).length, 0, "R10-ENG-M5: integrityFindings must match runDoctor receipt filtering");
+      assert.throws(() => runDoctor(r10Doc, { offline: true, profile: "wcag22-aa" }), /locked/, "R10-ENG-M5: runDoctor must reject --profile overriding locked config");
+      const cliLockDoc = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r10Doc, "--offline", "--profile", "wcag22-aa", "--json"], { encoding: "utf8" });
+      assert.equal(cliLockDoc.status, 2, `doctor CLI must reject locked profile: ${cliLockDoc.stderr}`);
+
+      // R11-ENG-M4 & R11-ENG-H1/M3: refreshReceipts >5 MB error (no ReferenceError) + explicit --config lock rejection
+      const laxDocCfg = join(r10Doc, "lax.config.json");
+      writeFileSync(laxDocCfg, JSON.stringify({ profile: "wcag22-aa" }));
+      assert.throws(() => runDoctor(r10Doc, { offline: true, configPath: laxDocCfg }), /locked/, "R11-ENG-H1: explicit --config must not bypass locked workspace config in doctor");
+      const r11BigDir = join(scratch, "r11-big-receipt");
+      mkdirSync(join(r11BigDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r11BigDir, "scores.json"), `{"schema":"dsaf-scores/2","padding":"${"a".repeat(5_050_000)}"}`);
+      assert.throws(() => refreshReceipts(r11BigDir), /exceeds 5 MB receipt file limit/, "R11-ENG-M4: oversized receipt must throw size error without ReferenceError");
+
+      // R12-ENG-L8: scoped malformed .dsaf/waivers.json reports packages/web/.dsaf/waivers.json
+      const r12ScopedBadW = join(scratch, "r12-doc-scoped-badw");
+      mkdirSync(join(r12ScopedBadW, "packages/web/.dsaf"), { recursive: true });
+      writeFileSync(join(r12ScopedBadW, "packages/web/.dsaf/waivers.json"), "{ invalid-json");
+      const docScopedErrRes = runDoctor(r12ScopedBadW, { offline: true, scope: "packages/web" });
+      const wc = docScopedErrRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(wc && wc.detail.includes("packages/web/.dsaf/waivers.json"), "R12-ENG-L8: scoped malformed waiver check must report scoped path");
+
+      // R14-ENG-M2/M3/M4: malformed root waiver in git --scope reports .dsaf/waivers.json; shared rejected central waiver counts once; dsaf/unused-ignore off suppresses doctor WARN
+      const r14DocGit = join(scratch, "r14-doc-git");
+      mkdirSync(join(r14DocGit, ".git"), { recursive: true });
+      mkdirSync(join(r14DocGit, ".dsaf"), { recursive: true });
+      mkdirSync(join(r14DocGit, "packages/web/src"), { recursive: true });
+      writeFileSync(join(r14DocGit, "packages/web/src/a.css"), "/* dsaf-ignore dsaf/no-100vw -- unused ignore */\n.a { color: #112233 !important; }\n");
+      writeFileSync(join(r14DocGit, ".dsaf/waivers.json"), "{ bad-root-json");
+      const r14RootErrDoc = runDoctor(r14DocGit, { offline: true, scope: "packages/web" });
+      const r14RootErrChk = r14RootErrDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(
+        r14RootErrChk && r14RootErrChk.detail.includes(".dsaf/waivers.json") && !r14RootErrChk.detail.includes("packages/web/.dsaf/waivers.json"),
+        `R14-ENG-M2: malformed root waiver under --scope must report .dsaf/waivers.json, got: ${r14RootErrChk?.detail}`
+      );
+      writeFileSync(join(r14DocGit, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/important-override": "error", "dsaf/unused-ignore": "off" } }));
+      writeFileSync(
+        join(r14DocGit, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "dsaf/important-override", files: ["packages/web/**"], owner: "ui", reason: "Shared rule central rejection test" }] })
+      );
+      const r14SharedDoc = runDoctor(r14DocGit, { offline: true, scope: "packages/web" });
+      const r14SharedChk = r14SharedDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r14SharedChk && /1 rejected Floor waiver\(s\)/.test(r14SharedChk.detail), `R14-ENG-M3: shared rule rejected central waiver must not double-count: ${r14SharedChk?.detail}`);
+      writeFileSync(join(r14DocGit, "packages/web/src/a.css"), "/* dsaf-ignore dsaf/no-100vw -- unused ignore */\n.a { color: var(--brand); }\n");
+      writeFileSync(join(r14DocGit, ".dsaf/waivers.json"), JSON.stringify({ waivers: [] }));
+      const r14UnusedOffDoc = runDoctor(r14DocGit, { offline: true, scope: "packages/web" });
+      const r14UnusedOffChk = r14UnusedOffDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r14UnusedOffChk?.status, "OK", `R14-ENG-M4: dsaf/unused-ignore: off must produce OK, got: ${r14UnusedOffChk?.detail}`);
+
+      // R15-ENG-M1 & M2: dsaf/unused-ignore off keeps dsaf/waiver-malformed in WARN; locked unset profile allows default runDoctor
+      writeFileSync(join(r14DocGit, "packages/web/src/a.css"), "/* dsaf-ignore dsaf/no-such-rule -- bogus rule */\n.a { color: var(--brand); }\n");
+      const r15MixedDoc = runDoctor(r14DocGit, { offline: true, scope: "packages/web" });
+      assert.equal(r15MixedDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "WARN", "R15-ENG-M1: malformed ignore must still warn when dsaf/unused-ignore is off");
+      writeFileSync(join(r14DocGit, "dsaf.config.json"), JSON.stringify({ locked: ["profile"] }));
+      assert.doesNotThrow(() => runDoctor(r14DocGit, { offline: true }), "R15-ENG-M2: runDoctor default must work when profile is locked unset");
+
+      // R16-SEC-L3: custom waivers file containing __proto__ must not pollute Object.prototype
+      const r16ProtoDir = join(scratch, "r16-proto-waivers");
+      mkdirSync(join(r16ProtoDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r16ProtoDir, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(
+        join(r16ProtoDir, ".dsaf/waivers.json"),
+        '{"__proto__":{"evidence":{"ok.css":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}'
+      );
+      const r16Refreshed = refreshReceipts(r16ProtoDir);
+      assert.equal(({}).polluted, undefined);
+      assert.equal(Object.prototype.hasOwnProperty.call(r16Refreshed.sources?.[0]?.data || {}, "__proto__"), false, "R16-SEC-L3: __proto__ key must be skipped in custom waivers refresh");
+
+      // R17-SEC-L2: oversized (>2 MB) guardrail/hook/workflow files are bounded and skipped without crashing
+      const r17DocDir = join(scratch, "r17-doc-big");
+      mkdirSync(join(r17DocDir, ".dsaf-guardrails"), { recursive: true });
+      mkdirSync(join(r17DocDir, ".claude"), { recursive: true });
+      mkdirSync(join(r17DocDir, ".github/workflows"), { recursive: true });
+      const bigPad = "x".repeat(2_050_000);
+      writeFileSync(join(r17DocDir, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), bigPad);
+      writeFileSync(join(r17DocDir, ".claude/settings.json"), bigPad);
+      writeFileSync(join(r17DocDir, ".github/workflows/ci.yml"), bigPad);
+      const r17DocRes = runDoctor(r17DocDir, { offline: true });
+      assert.equal(r17DocRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "R17-SEC-L2: >2 MB hook config must be safely skipped");
+      assert.equal(r17DocRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", "R17-SEC-L2: >2 MB workflow must be safely skipped");
+
+      // R19-ENG-L1: empty/whitespace --config / options.configPath must be rejected cleanly
+      for (const badCfg of ["", "   "]) {
+        assert.throws(
+          () => runDoctor(r17DocDir, { offline: true, configPath: badCfg }),
+          /non-empty/i,
+          `R19-ENG-L1: options.configPath=${JSON.stringify(badCfg)} must throw`
+        );
+        const badCfgCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), r17DocDir, "--offline", "--config", badCfg],
+          { encoding: "utf8" }
+        );
+        assert.equal(badCfgCli.status, 2, `R19-ENG-L1: CLI --config ${JSON.stringify(badCfg)} must exit 2`);
+      }
+
+      // R21-ENG-M1: doctor tokCentral central waiver meta-findings obey config rules 'off'
+      const r21DocDir = join(scratch, "r21-doc-waiver-policy");
+      mkdirSync(join(r21DocDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r21DocDir, "app.css"), ".hero { width: 100vw; }\n");
+      writeFileSync(
+        join(r21DocDir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "dsaf/no-100vw", files: ["app.css"], owner: "eng", reason: "Attempt floor waiver" },
+          ],
+        })
+      );
+      const r21DocBase = runDoctor(r21DocDir, { offline: true });
+      const r21HygBase = r21DocBase.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r21HygBase, "R21-ENG-M1: doctor checks must include waiver_and_floor_hygiene");
+      assert.equal(r21HygBase.status, "ACTION", "R21-ENG-M1: baseline rejected central floor waiver must trigger ACTION");
+      assert.match(r21HygBase.detail, /1 rejected Floor waiver\(s\)/, "R21-ENG-M1: baseline must count 1 rejected Floor waiver");
+      writeFileSync(join(r21DocDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/floor-waiver-rejected": "off" } }));
+      const r21DocOff = runDoctor(r21DocDir, { offline: true });
+      const r21HygOff = r21DocOff.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.ok(r21HygOff, "R21-ENG-M1: doctor checks must include waiver_and_floor_hygiene");
+      assert.match(r21HygOff.detail, /0 rejected Floor waiver\(s\)/, "R21-ENG-M1: config rules 'off' must suppress central dsaf/floor-waiver-rejected");
+      assert.equal(
+        (r21HygOff.samples || []).some((s) => s.includes("dsaf/floor-waiver-rejected")),
+        false,
+        "R21-ENG-M1: samples must not list dsaf/floor-waiver-rejected when disabled"
+      );
+
+      // R22-ENG-L3: promoted dsaf/unused-ignore ('error') counts as Floor in doctor
+      const r22DocUnusedDir = join(scratch, "r22-doc-unused-floor");
+      mkdirSync(r22DocUnusedDir, { recursive: true });
+      writeFileSync(join(r22DocUnusedDir, "clean.css"), "/* dsaf-ignore dsaf/important-override -- stale ignore test */\n.a { color: inherit; }\n");
+      writeFileSync(join(r22DocUnusedDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/unused-ignore": "error" } }));
+      const r22DocUnused = runDoctor(r22DocUnusedDir, { offline: true });
+      const r22UnusedChk = r22DocUnused.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r22UnusedChk?.status, "ACTION", "R22-ENG-L3: error-promoted dsaf/unused-ignore must trigger ACTION in doctor");
+      assert.match(r22UnusedChk?.detail || "", /1 Floor finding\(s\)/, "R22-ENG-L3: error-promoted dsaf/unused-ignore must count as 1 Floor finding");
+    }
+
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
     return 0;
   } finally {
@@ -2363,6 +2991,10 @@ async function main() {
       json: { type: "boolean", default: false },
       out: { type: "string" },
       scope: { type: "string" },
+      config: { type: "string" },
+      profile: { type: "string" },
+      "rule-set": { type: "string" },
+      "max-file-size": { type: "string" },
       "ds-css": { type: "string", multiple: true, default: [] },
       "refresh-receipts": { type: "boolean", default: false },
       offline: { type: "boolean", default: false },
@@ -2371,7 +3003,7 @@ async function main() {
     },
   });
   if (values.help) {
-    console.log("Usage: node skill/scripts/doctor.mjs [target-dir] [--scope <subdir>] [--ds-css <path>] [--refresh-receipts] [--offline] [--json] [--out <file>] [--self-test] [--help]");
+    console.log("Usage: node skill/scripts/doctor.mjs [target-dir] [--scope <subdir>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--ds-css <path>] [--refresh-receipts] [--offline] [--json] [--out <file>] [--self-test] [--help]");
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());
@@ -2391,6 +3023,23 @@ async function main() {
   if (positionals.length > 0) assertNotFlagValue(positionals[0], "<target-dir>");
   if (values.scope !== undefined) assertNotFlagValue(values.scope, "--scope");
   if (values.out !== undefined) assertNotFlagValue(values.out, "--out");
+  if (values.config !== undefined) {
+    assertNotFlagValue(values.config, "--config");
+    if (!String(values.config).trim()) throw new Error("Option '--config' must be a non-empty file path.");
+  }
+  if (values.profile !== undefined) assertNotFlagValue(values.profile, "--profile");
+  if (values["rule-set"] !== undefined) assertNotFlagValue(values["rule-set"], "--rule-set");
+  if (values["max-file-size"] !== undefined) assertNotFlagValue(values["max-file-size"], "--max-file-size");
+  if (values.profile !== undefined) assertGateProfile(String(values.profile));
+  if (values["rule-set"] !== undefined) {
+    if (!String(values["rule-set"]).trim()) throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+    parseRuleSet(values["rule-set"]);
+  }
+  const cliMaxFileBytes = values["max-file-size"] !== undefined ? (() => {
+    const s = String(values["max-file-size"]).trim();
+    if (!/^\d+$/.test(s)) throw new Error(`Invalid --max-file-size '${values["max-file-size"]}'. Expected a non-negative integer.`);
+    return Number(s);
+  })() : undefined;
   const target = positionals.length > 0 ? positionals[0] : ".";
   const absRoot = resolve(target);
   if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
@@ -2414,8 +3063,7 @@ async function main() {
     });
     const refreshJson = JSON.stringify(refreshed, null, 2) + "\n";
     if (values.out) {
-      mkdirSync(dirname(resolve(values.out)), { recursive: true });
-      writeFileSync(resolve(values.out), refreshJson, "utf8");
+      writeValidatedOutputFile(values.out, refreshJson, { label: "--out", rootDir: absRoot });
     }
     process.stdout.write(refreshJson);
     return exitAfterStdoutFlush(0);
@@ -2433,6 +3081,10 @@ async function main() {
   });
   const report = runDoctor(target, {
     scope: values.scope,
+    ...(values.config !== undefined ? { configPath: values.config } : {}),
+    ...(values.profile !== undefined ? { profile: values.profile } : {}),
+    ...(values["rule-set"] !== undefined ? { ruleSet: values["rule-set"] } : {}),
+    ...(cliMaxFileBytes !== undefined ? { maxFileBytes: cliMaxFileBytes } : {}),
     dsCss: values["ds-css"],
     offline: noUpdateCheck,
     updateStatus,
@@ -2446,8 +3098,7 @@ async function main() {
   });
   const jsonStr = JSON.stringify(report, null, 2) + "\n";
   if (values.out) {
-    mkdirSync(dirname(resolve(values.out)), { recursive: true });
-    writeFileSync(resolve(values.out), jsonStr, "utf8");
+    writeValidatedOutputFile(values.out, jsonStr, { label: "--out", rootDir: absRoot });
   }
   process.stdout.write(values.json ? jsonStr : renderDoctorText(report));
   return exitAfterStdoutFlush(report.passed ? 0 : 1);
@@ -2458,6 +3109,6 @@ if (isDirectCliEntry(import.meta.url)) {
     await main();
   } catch (err) {
     console.error("ERROR:", safeErr(err));
-    process.exit(2);
+    process.exit(errorExitCode(err));
   }
 }

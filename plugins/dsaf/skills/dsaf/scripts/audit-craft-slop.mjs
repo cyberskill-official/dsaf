@@ -7,14 +7,15 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
-import { parseDesignMd } from "./audit-design-md.mjs";
+import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { safeErr } from "./term-safe.mjs";
 
 export const CRAFT_SLOP_VERSION = "2026.12.4";
 
@@ -1565,6 +1566,39 @@ function splitFontStackTokens(raw) {
     .filter(Boolean);
 }
 
+function findBrandSymlinkRoot(dirPath) {
+  let cur = resolve(dirPath);
+  let symRoot = null;
+  while (true) {
+    const par = dirname(cur);
+    if (par === cur) break;
+    try {
+      if (dirname(par) !== par && lstatSync(cur).isSymbolicLink()) symRoot = par;
+    } catch {}
+    cur = par;
+  }
+  return symRoot;
+}
+
+export function resolveSafeBrandDesignMd(rawPath, opts = {}) {
+  const abs = resolve(rawPath);
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    throw new Error(opts.notFoundMessage || `DESIGN.md file not found: ${abs}`);
+  }
+  let lst = null;
+  try {
+    lst = lstatSync(abs);
+  } catch {}
+  const parentSymRoot = findBrandSymlinkRoot(dirname(abs));
+  if (lst?.isSymbolicLink() || parentSymRoot) {
+    const containmentRoot = parentSymRoot
+      ? findGitRoot(parentSymRoot) || parentSymRoot
+      : findGitRoot(dirname(abs)) || dirname(abs);
+    resolveDesignMdTarget(abs, { containmentRoot });
+  }
+  return { fileAbs: abs, markdownText: readDesignMdBounded(abs) };
+}
+
 /**
  * Parses `DESIGN.md` via `parseDesignMd` + `parseCssColorToRgba` and diffs live rendered
  * colors, fonts, and border-radii against declared `DESIGN.md` tokens.
@@ -1581,7 +1615,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
       if (!statSync(abs).isFile()) {
         throw new Error(`DESIGN.md target is not a file: ${abs}`);
       }
-      markdownText = readFileSync(abs, "utf8");
+      markdownText = resolveSafeBrandDesignMd(abs).markdownText;
     } else if (/\.md$/i.test(rawInput)) {
       throw new Error(`DESIGN.md file not found: ${abs}`);
     }
@@ -2128,6 +2162,59 @@ rounded:
         cards: [sharedCard, { ...sharedCard }],
       });
       assert.equal(dedupRes.counts.crampedPadding, 1, "Duplicate container/card entries must emit crampedPadding only once");
+
+      // Round 5: non-object snapshots (null, array, primitive) exit 2 with dsaf-error/1 instead of TypeError exit 3 or silent exit 0
+      for (const badBody of ["null", "[]", "123", '"hello"']) {
+        const badSnap = join(scratch, `bad-snap-${badBody.length}.json`);
+        writeFileSync(badSnap, badBody);
+        const badRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), badSnap, "--json"], { encoding: "utf8" });
+        assert.equal(badRes.status, 2, `snapshot ${badBody} must exit 2`);
+        assert.equal(JSON.parse(badRes.stdout).error?.code, "usage_or_input_error");
+      }
+      // R16-ENG-L2: evaluateBrandAgainstDesignMd enforces symlink containment and 5 MB bounded read
+      const r16BrandHost = join(scratch, "r16-brand-host");
+      const r16BrandOut = join(scratch, "r16-brand-out");
+      mkdirSync(r16BrandHost, { recursive: true });
+      mkdirSync(r16BrandOut, { recursive: true });
+      const r16BrandExtFile = join(r16BrandOut, "ext.md");
+      writeFileSync(r16BrandExtFile, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Ext\n");
+      const r16BrandSymFile = join(r16BrandHost, "sym-brand.md");
+      let r16MadeSym = false;
+      try {
+        symlinkSync(r16BrandExtFile, r16BrandSymFile);
+        r16MadeSym = true;
+      } catch {}
+      if (r16MadeSym) {
+        assert.throws(
+          () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandSymFile),
+          /Refusing DESIGN\.md outside workspace root/i,
+          "R16-ENG-L2: escaping symlinked --brand must be rejected"
+        );
+      }
+      const r16BrandHuge = join(r16BrandHost, "huge-brand.md");
+      writeFileSync(r16BrandHuge, "# Huge\n" + "x".repeat(5_100_000));
+      assert.throws(
+        () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandHuge),
+        /exceeds 5 MB/i,
+        "R16-ENG-L2: >5 MB --brand file must be rejected"
+      );
+
+      const r22HugeSnap = join(scratch, "huge-snap.json");
+      writeFileSync(r22HugeSnap, "{}");
+      truncateSync(r22HugeSnap, 50_000_001);
+      const r22HugeCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22HugeSnap], { encoding: "utf8" });
+      assert.equal(r22HugeCli.status, 2, "R22-SEC-L2: >50 MB snapshot JSON must exit 2 without reading");
+      const r22BrokenSnap = join(scratch, "broken-snap.json");
+      let r22BrokenMade = false;
+      try {
+        symlinkSync(join(scratch, "missing-snap-target.json"), r22BrokenSnap);
+        r22BrokenMade = true;
+      } catch {}
+      if (r22BrokenMade) {
+        const r22BrokenCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22BrokenSnap], { encoding: "utf8" });
+        assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
+        assert.match(r22BrokenCli.stderr, /broken symlink/i);
+      }
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);
@@ -2160,7 +2247,10 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-craft-slop.mjs [<snapshot.json>] [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]");
+    console.log(
+      "Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]\n" +
+        "Exit codes: 0 pass, 1 active Floor findings, 2 usage/input/I/O error, 3 internal error."
+    );
     process.exit(0);
   }
   if (values["self-test"]) {
@@ -2188,15 +2278,35 @@ function main() {
   if (values.out !== undefined) assertNotFlagValue(values.out, "--out");
 
   const snapPath = resolve(positionals[0]);
-  if (!existsSync(snapPath) || !statSync(snapPath).isFile()) {
-    console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
+  let snapLst = null;
+  try {
+    snapLst = lstatSync(snapPath);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
+      process.exit(2);
+    }
+    throw err;
+  }
+  if (snapLst.isSymbolicLink() && !existsSync(snapPath)) {
+    console.error(`Error: Snapshot JSON file is a broken symlink: ${snapPath}`);
     process.exit(2);
   }
+  const snapSt = statSync(snapPath);
+  if (!snapSt.isFile()) {
+    console.error(`Error: Snapshot path is not a regular file: ${snapPath}`);
+    process.exit(2);
+  }
+  if (snapSt.size > 50_000_000) {
+    console.error(`Error: Snapshot JSON exceeds 50 MB limit (${snapSt.size} bytes): ${snapPath}`);
+    process.exit(2);
+  }
+  const snapRootDir = findGitRoot(dirname(snapPath)) || dirname(snapPath);
   if (values.out) {
     try {
-      assertWritableOutputFile(values.out, "--out");
+      assertWritableOutputFile(values.out, "--out", { rootDir: snapRootDir });
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2205,7 +2315,11 @@ function main() {
   try {
     snap = JSON.parse(readFileSync(snapPath, "utf8"));
   } catch (err) {
-    console.error(`Error: Invalid JSON in ${snapPath}: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: Invalid JSON in ${snapPath}: ${safeErr(err)}`);
+    process.exit(2);
+  }
+  if (!snap || typeof snap !== "object" || Array.isArray(snap)) {
+    console.error(`Error: Invalid snapshot JSON in ${snapPath}: expected a JSON object.`);
     process.exit(2);
   }
 
@@ -2220,7 +2334,7 @@ function main() {
     try {
       brandDrift = evaluateBrandAgainstDesignMd(snap, values.brand);
     } catch (err) {
-      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
   }
@@ -2254,9 +2368,12 @@ function main() {
     : `DSAF Craft & Slop (v${CRAFT_SLOP_VERSION}): ${report.passed ? "PASS" : "FAIL"} | craftFindings=${typographyCraft.counts.total} slopScore=${aiSlop.slopScore} (${aiSlop.grade})${brandDrift ? ` brand=${brandDrift.passed ? "PASS" : "FAIL"} (${brandDrift.brandScore})` : ""}\n`;
 
   if (values.out) {
-    const outAbs = resolve(values.out);
-    mkdirSync(dirname(outAbs), { recursive: true });
-    writeFileSync(outAbs, outStr, "utf8");
+    try {
+      writeValidatedOutputFile(values.out, outStr, { label: "--out", rootDir: snapRootDir });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(outStr);
   process.exit(report.passed ? 0 : 1);
