@@ -2230,7 +2230,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-craft-slop.mjs [<snapshot.json>] [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]");
+    console.log("Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]");
     process.exit(0);
   }
   if (values["self-test"]) {

@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,14 +85,58 @@ function findHtmlCommentClose(str, openIdx) {
   return endStd <= endBang ? endStd + 3 : endBang + 4;
 }
 
+function mergeSortedSpansLocal(spans) {
+  if (!Array.isArray(spans) || spans.length === 0) return [];
+  const pairs = [];
+  for (const sp of spans) {
+    if (!sp) continue;
+    const s = Array.isArray(sp) ? sp[0] : sp.start;
+    const e = Array.isArray(sp) ? sp[1] : sp.end;
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) pairs.push([s, e]);
+  }
+  if (pairs.length <= 1) return pairs;
+  let sorted = true;
+  for (let k = 1; k < pairs.length; k++) {
+    if (pairs[k][0] < pairs[k - 1][1] || (pairs[k][0] === pairs[k - 1][0] && pairs[k][1] < pairs[k - 1][1])) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [[pairs[0][0], pairs[0][1]]];
+  for (let k = 1; k < pairs.length; k++) {
+    const last = merged[merged.length - 1];
+    if (pairs[k][0] <= last[1]) {
+      if (pairs[k][1] > last[1]) last[1] = pairs[k][1];
+    } else {
+      merged.push([pairs[k][0], pairs[k][1]]);
+    }
+  }
+  return merged;
+}
+
+function hasSpanAtLocal(sortedSpans, idx) {
+  let lo = 0;
+  let hi = sortedSpans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const sp = sortedSpans[mid];
+    if (idx < sp[0]) hi = mid - 1;
+    else if (idx >= sp[1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
 function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
   const s = String(src || "");
   const BT = String.fromCharCode(96);
   const ranges = [];
   const regions = computeMarkupRegions(s, isMarkupSfc, ext);
-  const strSpans = regions.strSpans;
-  const inJsStr = (idx) => strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-  const inProse = (idx) => regions.proseSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
+  const strSpansMerged = mergeSortedSpansLocal(regions.strSpans);
+  const proseSpansMerged = mergeSortedSpansLocal(regions.proseSpans);
+  const inJsStr = (idx) => hasSpanAtLocal(strSpansMerged, idx);
+  const inProse = (idx) => hasSpanAtLocal(proseSpansMerged, idx);
   const lowerExtSvg = String(ext || "").toLowerCase();
   const allowSvgBraceExpr = !isMarkupSfc || lowerExtSvg === ".astro" || lowerExtSvg === ".svelte";
   const allowSvgMustache = lowerExtSvg === ".vue";
@@ -4351,7 +4395,8 @@ function unwrapStaticJsPropKey(rawKey) {
   return k;
 }
 
-function isStaticallyFalsySvelteExpr(rawExpr) {
+function isStaticallyFalsySvelteExpr(rawExpr, depth = 0) {
+  if (depth > 48) return false;
   const BT = String.fromCharCode(96);
   const s0 = String(rawExpr || "").trim();
   const trimWs = (a, b) => {
@@ -4387,12 +4432,12 @@ function isStaticallyFalsySvelteExpr(rawExpr) {
   let lastSig = "";
   let orStart = 0;
   let partStart = 0;
-  for (let k = 0; k < s0.length; k++) {
-    const c = s0[k];
+  for (let k = 0; k < e0.length; k++) {
+    const c = e0[k];
     if (q) {
-      if (c === "\\\\" && k + 1 < s0.length) { k++; continue; }
-      if (q === BT && c === "$" && k + 1 < s0.length && s0[k + 1] === "{") {
-        const se = findBalancedDelimEnd(s0, k + 1, "{", "}", false);
+      if (c === "\\\\" && k + 1 < e0.length) { k++; continue; }
+      if (q === BT && c === "$" && k + 1 < e0.length && e0[k + 1] === "{") {
+        const se = findBalancedDelimEnd(e0, k + 1, "{", "}", false);
         if (se === -1) break;
         k = se;
         continue;
@@ -4400,7 +4445,7 @@ function isStaticallyFalsySvelteExpr(rawExpr) {
       if (c === q || (q !== BT && c === "\\n")) { q = null; lastSig = c; }
       continue;
     }
-    const reEnd = skipJsRegexLiteral(s0, k, lastSig, 0);
+    const reEnd = skipJsRegexLiteral(e0, k, lastSig, 0);
     if (reEnd !== -1) { k = reEnd - 1; lastSig = "/"; continue; }
     if (c === '"' || c === "'" || c === BT) q = c;
     else if (c === "(") { p++; lastSig = c; }
@@ -4410,14 +4455,14 @@ function isStaticallyFalsySvelteExpr(rawExpr) {
     else if (c === "{") { br++; lastSig = c; }
     else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
     else if (p === 0 && b === 0 && br === 0) {
-      if (c === "?" && s0[k + 1] !== "?" && s0[k + 1] !== ".") { if (qPos === -1) qPos = k; td++; }
+      if (c === "?" && e0[k + 1] !== "?" && e0[k + 1] !== ".") { if (qPos === -1) qPos = k; td++; }
       else if (c === ":" && td > 0) { td--; if (td === 0) colPos = k; }
-      else if (((c === "|" && s0[k + 1] === "|") || (c === "?" && s0[k + 1] === "?")) && td === 0) {
-        topOrs.push(s0.slice(orStart, k));
+      else if (((c === "|" && e0[k + 1] === "|") || (c === "?" && e0[k + 1] === "?")) && td === 0) {
+        topOrs.push(e0.slice(orStart, k));
         orStart = k + 2;
         k++;
-      } else if (c === "&" && s0[k + 1] === "&" && td === 0) {
-        topAnds.push(s0.slice(partStart, k));
+      } else if (c === "&" && e0[k + 1] === "&" && td === 0) {
+        topAnds.push(e0.slice(partStart, k));
         partStart = k + 2;
         k++;
       }
@@ -4427,15 +4472,15 @@ function isStaticallyFalsySvelteExpr(rawExpr) {
     }
   }
   if (qPos !== -1 && colPos !== -1) {
-    return isStaticallyFalsySvelteExpr(s0.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(s0.slice(colPos + 1));
+    return isStaticallyFalsySvelteExpr(e0.slice(qPos + 1, colPos), depth + 1) && isStaticallyFalsySvelteExpr(e0.slice(colPos + 1), depth + 1);
   }
   if (topOrs.length > 0) {
-    topOrs.push(s0.slice(orStart));
-    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg));
+    topOrs.push(e0.slice(orStart));
+    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   if (topAnds.length > 0) {
-    topAnds.push(s0.slice(partStart));
-    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
+    topAnds.push(e0.slice(partStart));
+    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   return false;
 }
@@ -7770,7 +7815,8 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         }
         return ret;
       };
-      const visit = (s0, e0) => {
+      const visit = (s0, e0, depth = 0) => {
+        if (depth > 64) return;
         const [l, r] = trimSpan(s0, e0);
         if (l >= r) return;
         const arr = findArrow(l, r);
@@ -7790,9 +7836,9 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             break;
           }
           if (!bodyWrapped && bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}", allowJsx) === br - 1) {
-            for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
+            for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re, depth + 1);
           } else {
-            visit(bl, br);
+            visit(bl, br, depth + 1);
           }
           return;
         }
@@ -7811,8 +7857,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           }
           return;
         }
-        let p = 0, b = 0, br = 0, q = null, ls = "", qPos = -1, cPos = -1, qd = 0;
+        let p = 0, b = 0, br = 0, q = null, ls = "", qPos = -1, qd = 0;
         const pStack = [];
+        const tArms = [];
+        let curT = l;
         const splits = [];
         for (let k = l; k < r; k++) {
           const kc = src[k];
@@ -7841,19 +7889,29 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           else if (p === 0 && b === 0 && br === 0) {
             if (kc === "?" && src[k + 1] === "?" && k + 1 < r) { splits.push(k); k++; ls = "?"; }
             else if (kc === "?" && src[k + 1] !== "?" && src[k + 1] !== ".") { if (qPos === -1) qPos = k; qd++; ls = "?"; }
-            else if (kc === ":" && qd > 0) { qd--; if (qd === 0) { cPos = k; break; } ls = ":"; }
+            else if (kc === ":" && qd > 0) {
+              qd--;
+              if (qd === 0 && qPos !== -1) {
+                tArms.push([qPos + 1, k]);
+                curT = k + 1;
+                qPos = -1;
+              }
+              ls = ":";
+            }
             else if (((kc === "&" && src[k + 1] === "&") || (kc === "|" && src[k + 1] === "|")) && k + 1 < r) { splits.push(k); k++; ls = kc; }
             else if (!/\\s/.test(kc)) ls = kc;
           } else if (!/\\s/.test(kc)) ls = kc;
         }
-        if (qPos !== -1 && cPos !== -1) { visit(qPos + 1, cPos); visit(cPos + 1, r); }
-        else if (splits.length > 0) {
+        if (tArms.length > 0) {
+          tArms.push([curT, r]);
+          for (const [ts, te] of tArms) visit(ts, te, depth + 1);
+        } else if (splits.length > 0) {
           let cs = l;
-          for (const op of splits) { visit(cs, op); cs = op + 2; }
-          visit(cs, r);
+          for (const op of splits) { visit(cs, op, depth + 1); cs = op + 2; }
+          visit(cs, r, depth + 1);
         }
       };
-      for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0);
+      for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0, 0);
       return spans;
     };
     const chainCallSpans = [];
@@ -8916,8 +8974,10 @@ function maskTwHashVariants(src) {
 function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupSfc = false, ext = "", extraTwSlices = []) {
   const s = String(remainder || "");
   const regions = computeMarkupRegions(s, isMarkupSfc, ext);
-  const inProse = (idx) => regions.proseSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-  const inJsStr = (idx) => regions.strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
+  const proseMerged = mergeSortedSpansLocal(regions.proseSpans);
+  const strMerged = mergeSortedSpansLocal(regions.strSpans);
+  const inProse = (idx) => hasSpanAtLocal(proseMerged, idx);
+  const inJsStr = (idx) => hasSpanAtLocal(strMerged, idx);
   const lowerExt = String(ext || "").toLowerCase();
   const isSvelte = lowerExt === ".svelte";
   const isHtmlOnly = lowerExt === ".html" || lowerExt === ".htm";
@@ -9372,9 +9432,12 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
 
   for (const t of regions.openTags) {
     const tagSlice = s.slice(t.start, t.end);
+    const tAttrMerged = mergeSortedSpansLocal(t.attrStrSpans);
+    const tExprMerged = mergeSortedSpansLocal(t.exprSpans);
+    const tAttrByStart = new Map(t.attrStrSpans.map((sp) => [sp[0], sp]));
     const inTop = (absIdx) =>
-      !t.attrStrSpans.some(([as, ae]) => absIdx >= as && absIdx < ae) &&
-      !t.exprSpans.some(([es, ee]) => absIdx >= es && absIdx < ee);
+      !hasSpanAtLocal(tAttrMerged, absIdx) &&
+      !hasSpanAtLocal(tExprMerged, absIdx);
 
     const classAttrRe = isHtmlOnly
       ? /(?<=[\\s}"'\\/])(className|class|:class|v-bind:class|class:list)\\s*=\\s*/gi
@@ -9385,7 +9448,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       const attrName = m[1];
       const attrLower = attrName.toLowerCase();
       const valPos = absIdx + m[0].length;
-      const sp = t.attrStrSpans.find(([as]) => as === valPos);
+      const sp = tAttrByStart.get(valPos);
       if (sp) {
         const inner = s.slice(sp[0] + 1, sp[1] - 1);
         const isJsAttrSpan = attrLower === ":class" || attrLower === "v-bind:class" || (isSvelte && inner.includes("{"));
@@ -11244,7 +11307,20 @@ export function compileLlmsFullTxt(opts = {}) {
         const realDm = (realpathSync.native || realpathSync)(dmAbs);
         const relDm = relative(realRoot, realDm);
         if (relDm && relDm !== ".." && !relDm.startsWith(`..${sep}`) && !isAbsolute(relDm)) {
-          inlineDesignMd = escCtlKeepNewlines(readFileSync(realDm, "utf8").slice(0, 24_000).trim());
+          const dmFd = openSync(realDm, "r");
+          try {
+            const cap = Math.min(fstatSync(dmFd).size, 98_304);
+            const buf = Buffer.allocUnsafe(cap);
+            let off = 0;
+            while (off < cap) {
+              const n = readSync(dmFd, buf, off, cap - off, off);
+              if (n <= 0) break;
+              off += n;
+            }
+            inlineDesignMd = escCtlKeepNewlines(buf.toString("utf8", 0, off).replace(/\uFFFD+$/, "").slice(0, 24_000).trim());
+          } finally {
+            closeSync(dmFd);
+          }
         }
       }
     } catch {}
@@ -17132,6 +17208,26 @@ export const Logo = () => (
       const r19GenOut = spawnSync(process.execPath, [checkerPath, r19GenDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR19Gen < 1200, "R19-SEC-H2/M2/M3: generated checker finishes interleaved Svelte casts, 4k helpers, deep ops & unclosed /* in <1200ms");
       assert.equal(r19GenOut.status, 0, `R19-SEC/ENG-M3: expected pass on clean R19 perf fixtures, got ${r19GenOut.status}`);
+
+      // R20-SEC-L1 + R20-SEC-M1 + R20-SEC-M2 + R20-SEC-M5 regressions
+      const r20GenDir = join(scratch, "r20-gen-perf");
+      mkdirSync(r20GenDir, { recursive: true });
+      writeFileSync(
+        join(r20GenDir, "SvelteFalsyParen.svelte"),
+        `<div class:p-[13px]={(cond && false)} />\n<div class:hidden={${"true && (".repeat(4000)}false${")".repeat(4000)}} />\n`
+      );
+      writeFileSync(
+        join(r20GenDir, "StyledAttrs5k.tsx"),
+        `import styled from 'styled-components';\nexport const X = styled.div.attrs(${"a ? () => ({ style: {} }) : ".repeat(5000)}() => ({ style: { color: "var(--ink)" } }))\`\`;\n`
+      );
+      writeFileSync(
+        join(r20GenDir, "SvgTw3k.tsx"),
+        `${"<svg><path /></svg>\n".repeat(3000)}${'export const A = () => <div className={"p-4"} />;\n'.repeat(3000)}`
+      );
+      const tR20Gen = performance.now();
+      const r20GenOut = spawnSync(process.execPath, [checkerPath, r20GenDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR20Gen < 1200, `R20-SEC-M1/M2/M5: generated checker must finish in <1200ms, got ${Math.round(performance.now() - tR20Gen)}ms`);
+      assert.equal(r20GenOut.status, 0, `R20-SEC-L1/M1/M2/M5: expected clean pass on R20 Svelte falsy paren + perf fixtures, got ${r20GenOut.status}: ${r20GenOut.stdout}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1113,8 +1113,19 @@ export function computeFileReceipt(projectRoot, relPath) {
     if (i === parts.length - 1) {
       const st = statSync(cur);
       if (!st.isFile()) return null;
-      const digest = createHash("sha256").update(readFileSync(cur)).digest("hex");
-      return `sha256:${digest}`;
+      const hash = createHash("sha256");
+      const fd = openSync(cur, "r");
+      try {
+        const buf = Buffer.allocUnsafe(65536);
+        while (true) {
+          const bytesRead = readSync(fd, buf, 0, buf.length, null);
+          if (bytesRead === 0) break;
+          hash.update(buf.subarray(0, bytesRead));
+        }
+      } finally {
+        closeSync(fd);
+      }
+      return `sha256:${hash.digest("hex")}`;
     }
   }
   return null;
@@ -2242,6 +2253,16 @@ function runSelfTest() {
         /20 MB safety limit/i,
         "R19-SEC-L2: >20 MB findings JSON must throw safety limit error"
       );
+
+      // R20-ENG-L2: write without --findings validates --repo-root before spawning audit-pipeline
+      const r20BadRepoDir = join(d6Tmp, "r20-bad-repo-empty");
+      mkdirSync(r20BadRepoDir, { recursive: true });
+      const r20BadRepoRes = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "write", r20BadRepoDir, "--out", join(d6Tmp, "r20-out.json"), "--repo-root", join(d6Tmp, "missing-repo-root")],
+        { encoding: "utf8" }
+      );
+      assert.equal(r20BadRepoRes.status, 2, "R20-ENG-L2: invalid --repo-root must exit 2 before running pipeline");
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });
@@ -2406,6 +2427,7 @@ function main() {
         process.exit(2);
       }
       assertWritableOutputFile(outRaw, outFlag, { rootDir: absTarget });
+      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, absTarget) || absTarget;
 
       let findingsInput;
       if (values.findings !== undefined) {
@@ -2440,7 +2462,6 @@ function main() {
         }
       }
 
-      const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target, absTarget) || absTarget;
       const resolvedProfile = values.profile !== undefined ? values.profile : findingsInput?.profile;
       const resolvedRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : findingsInput?.ruleSet;
       if (isPrune) {

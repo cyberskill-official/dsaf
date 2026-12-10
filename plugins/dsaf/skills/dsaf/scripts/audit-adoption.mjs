@@ -1392,6 +1392,7 @@ export function scanAdoption(targetPath, opts = {}) {
   const overrideDetails = [];
   const allActiveFindings = [];
   const allWaivedFindings = [];
+  const allUnusedIgnores = [];
 
   const getComponentEntry = (compName) => {
     let entry = componentBreakdownMap.get(compName);
@@ -1621,15 +1622,17 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
 
-    if (fileDeprecatedFindings.length > 0) {
+    if (fileDeprecatedFindings.length > 0 || (Boolean(opts?.reportUnusedIgnores) && raw.includes("dsaf-ignore"))) {
       const applied = applyIgnores(fileDeprecatedFindings, raw, f.rel, {
         evaluatedRules: ["dsaf/deprecated-prop-used"],
+        reportUnusedIgnores: Boolean(opts?.reportUnusedIgnores),
         profile: opts?.profile,
         ruleSet: opts?.ruleSet,
         config: opts?.config,
       });
       allActiveFindings.push(...applied.active);
       allWaivedFindings.push(...applied.waived);
+      if (applied.unusedIgnores?.length) allUnusedIgnores.push(...applied.unusedIgnores);
     }
   }
 
@@ -1744,8 +1747,10 @@ export function scanAdoption(targetPath, opts = {}) {
       (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
   if (shouldApplyPolicy) {
     let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
+    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
     if (opts.config) {
       gated = applyConfigRules(gated, opts.config);
+      gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
     if (opts.waivers) {
       const waiverReportBase = isSingleFile ? dirname(scanRoot) : scanRoot;
@@ -1761,10 +1766,30 @@ export function scanAdoption(targetPath, opts = {}) {
         },
       });
       gated = cw.active;
-      if (cw.waived.length > 0) allWaivedFindings.push(...cw.waived);
+      if (cw.waived.length > 0) gatedWaived.push(...cw.waived);
     }
     allActiveFindings.length = 0;
     allActiveFindings.push(...gated);
+    allWaivedFindings.length = 0;
+    allWaivedFindings.push(...gatedWaived);
+  }
+  const unusedOff = opts.config?.rules?.["dsaf/unused-ignore"] === "off";
+  const malformedOff = opts.config?.rules?.["dsaf/waiver-malformed"] === "off";
+  if (unusedOff || malformedOff) {
+    for (let i = allUnusedIgnores.length - 1; i >= 0; i--) {
+      const rid = allUnusedIgnores[i]?.ruleId;
+      if ((unusedOff && rid === "dsaf/unused-ignore") || (malformedOff && rid === "dsaf/waiver-malformed")) {
+        allUnusedIgnores.splice(i, 1);
+      }
+    }
+    if (!shouldApplyPolicy) {
+      for (let i = allActiveFindings.length - 1; i >= 0; i--) {
+        const rid = allActiveFindings[i]?.ruleId;
+        if ((unusedOff && rid === "dsaf/unused-ignore") || (malformedOff && rid === "dsaf/waiver-malformed")) {
+          allActiveFindings.splice(i, 1);
+        }
+      }
+    }
   }
 
   const findings = [...allActiveFindings].sort((a, b) => {
@@ -1858,6 +1883,7 @@ export function scanAdoption(targetPath, opts = {}) {
     },
     findings,
     waivedFindings: allWaivedFindings,
+    ...(opts?.reportUnusedIgnores ? { unusedIgnores: allUnusedIgnores } : {}),
   };
 }
 
@@ -3033,6 +3059,22 @@ function runSelfTest() {
           `R17-SEC-L1: expected 2 MB size error, got ${JSON.stringify(regRes.errors)}`
         );
       }
+
+      // R20-ENG-M2: stale dsaf-ignore dsaf/deprecated-prop-used reported when reportUnusedIgnores=true and suppressed by rule "off"
+      const r20StaleDir = join(scratch, "r20-stale-deprecated-ignore");
+      mkdirSync(join(r20StaleDir, "src"), { recursive: true });
+      writeFileSync(join(r20StaleDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(join(r20StaleDir, "src/Clean.tsx"), "// dsaf-ignore dsaf/deprecated-prop-used -- legacy prop\nexport const Clean = () => <div />;\n");
+      const r20Stale = scanAdoption(r20StaleDir, { reportUnusedIgnores: true });
+      assert.equal(
+        r20Stale.findings.some((f) => f.ruleId === "dsaf/unused-ignore" && f.targetRuleId === "dsaf/deprecated-prop-used"),
+        true,
+        "R20-ENG-M2: stale deprecated-prop-used ignore must emit dsaf/unused-ignore"
+      );
+      assert.equal((r20Stale.unusedIgnores || []).length, 1, "R20-ENG-M2: unusedIgnores list populated when reportUnusedIgnores=true");
+      const r20StaleOff = scanAdoption(r20StaleDir, { reportUnusedIgnores: true, config: { rules: { "dsaf/unused-ignore": "off" } } });
+      assert.equal(r20StaleOff.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R20-ENG-M2: config.rules 'off' must suppress unused-ignore");
+      assert.equal((r20StaleOff.unusedIgnores || []).length, 0, "R20-ENG-M2: config.rules 'off' clears unusedIgnores");
 
       // R19-SEC-L1: oversized > 2 MB .dsaf/rules.json must throw cleanly without unbounded read
       const r19RulesDir = join(scratch, "r19-huge-rules");

@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2496,11 +2496,36 @@ function main() {
   try {
     if (values.diff !== undefined) {
       if (values.diff === "-") {
-        diffText = readFileSync(0, "utf8");
+        const chunks = [];
+        let totalBytes = 0;
+        const buf = Buffer.allocUnsafe(65536);
+        while (true) {
+          let bytesRead = 0;
+          try {
+            bytesRead = readSync(0, buf, 0, buf.length, null);
+          } catch (err) {
+            if (err?.code === "EAGAIN") continue;
+            throw err;
+          }
+          if (bytesRead === 0) break;
+          totalBytes += bytesRead;
+          if (totalBytes > 20_000_000) {
+            throw new Error("Stdin diff input exceeds 20 MB safety limit.");
+          }
+          chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+        }
+        diffText = Buffer.concat(chunks).toString("utf8");
       } else {
         const diffAbs = resolve(values.diff);
-        if (!existsSync(diffAbs) || !statSync(diffAbs).isFile()) {
+        if (!existsSync(diffAbs)) {
           throw new Error(`Diff file not found: ${diffAbs}`);
+        }
+        const diffSt = statSync(diffAbs);
+        if (!diffSt.isFile()) {
+          throw new Error(`Diff path is not a regular file: ${diffAbs}`);
+        }
+        if (diffSt.size > 20_000_000) {
+          throw new Error(`Diff file exceeds 20 MB safety limit (${diffSt.size} bytes): ${diffAbs}`);
         }
         diffText = readFileSync(diffAbs, "utf8");
       }

@@ -211,7 +211,13 @@ if (!check) {
   console.log("Wrote benchmarks/accuracy/scorecard.json and SCORECARD.md");
 } else {
   const old = readScorecard().forensicRuntime;
-  if (!old) {
+  if (
+    !old ||
+    typeof old.totals?.detected !== "number" ||
+    typeof old.totals?.cleanPassingStrict !== "number" ||
+    typeof old.totals?.cleanPassingDefault !== "number" ||
+    !Array.isArray(old.cases)
+  ) {
     console.error("--check: scorecard.json has no committed forensicRuntime section. Run without --check first.");
     process.exit(1);
   }

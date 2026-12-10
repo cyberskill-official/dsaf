@@ -1247,6 +1247,36 @@ export async function runMcpSelfTest({
       assert.equal(r19HookWaivedJson.counts.waived, 0, "R19-ENG-M2: MCP tier='floor' counts.waived must be 0");
       assert.equal(r19HookWaivedJson.waivers.waived, 0, "R19-ENG-M2: MCP tier='floor' waivers.waived must be 0");
       assert.equal(r19HookWaivedJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not appear in unusedIgnores");
+
+      // R20-ENG-M1: inline-waived dsaf/no-transition-all demoted by default wcag22-aa profile must align with reflex tier, not floor
+      const r20DemotedTransCss = join(r17McpUnusedDir, "waived-trans.css");
+      writeFileSync(
+        r20DemotedTransCss,
+        "/* dsaf-ignore dsaf/no-transition-all -- intentional smooth drawer reveal */\n.drawer { transition: all 0.2s ease; }\n"
+      );
+      const r20AtFloor = await dispatch({
+        jsonrpc: "2.0",
+        id: 7248,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r20DemotedTransCss, tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r20AtFloor.result.isError, false);
+      const r20AtFloorJson = JSON.parse(r20AtFloor.result.content[0].text);
+      assert.equal(r20AtFloorJson.waived.length, 0, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must not appear under tier='floor'");
+      assert.equal(r20AtFloorJson.counts.waived, 0, "R20-ENG-M1: counts.waived must be 0 under tier='floor'");
+      assert.equal(r20AtFloorJson.waivers.waived, 0, "R20-ENG-M1: waivers.waived must be 0 under tier='floor'");
+
+      const r20AtReflex = await dispatch({
+        jsonrpc: "2.0",
+        id: 7249,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r20DemotedTransCss, tier: "reflex", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r20AtReflex.result.isError, false);
+      const r20AtReflexJson = JSON.parse(r20AtReflex.result.content[0].text);
+      assert.equal(r20AtReflexJson.waived.length, 1, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
+      assert.equal(r20AtReflexJson.waived[0].tier, "reflex");
+      assert.equal(r20AtReflexJson.counts.waived, 1);
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

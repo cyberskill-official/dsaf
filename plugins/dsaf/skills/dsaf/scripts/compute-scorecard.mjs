@@ -1911,8 +1911,17 @@ function main() {
   }
   const cleanFmt = values.json ? "json" : rawFmt;
   const absInput = resolve(values.input);
-  if (!existsSync(absInput) || !statSync(absInput).isFile()) {
+  if (!existsSync(absInput)) {
     console.error(`Error: --input file not found: ${absInput}`);
+    process.exit(2);
+  }
+  const inputSt = statSync(absInput);
+  if (!inputSt.isFile()) {
+    console.error(`Error: --input is not a regular file: ${absInput}`);
+    process.exit(2);
+  }
+  if (inputSt.size > 20_000_000) {
+    console.error(`Error: --input exceeds 20 MB safety limit (${inputSt.size} bytes): ${absInput}`);
     process.exit(2);
   }
   try {

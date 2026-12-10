@@ -219,7 +219,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--max-findings-in-summary <n>` | `check`, `audit` | Limit inline JSON summary findings (default `1000`; `0` for unlimited). |
 | `--changed <git-ref>` | `hook check`, `check`, `audit` | On `hook check`, scans only files modified since the reference. On `check` and `audit`, scans all files and classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`). |
 | `--cache`, `--cache-dir <dir>` | `hook check`, `check`, `audit` | Reuse keyed per-file scan results from `.dsaf/cache` (add to `.gitignore`) or a custom directory. |
-| `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` | `--report-unused-ignores` lists inline `dsaf-ignore` comments that suppress nothing (`dsaf/unused-ignore`); `--fail-on-unused-ignores` implies it and fails with exit `1` when any are active. |
+| `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (plus `hook stdin`, `tokens` for `--report-unused-ignores`) | `--report-unused-ignores` lists inline `dsaf-ignore` comments that suppress nothing (`dsaf/unused-ignore`); `--fail-on-unused-ignores` implies it and fails with exit `1` when any are active. |
 | `--max-file-size <bytes>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Override the per-file byte ceiling (default `1000000`; `0` for unlimited). |
 | `--junit`, `--gitlab-codequality`, `--metrics`, `--wcag-summary <file>` | `check`, `audit` | Emit JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, or per-criterion WCAG summaries. |
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Cap SARIF results (default `5000`; `0` for unlimited) with explicit truncation metadata. |
@@ -285,7 +285,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 |---|---|
 | `dsaf runtime <target-or-url>` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
 | `dsaf inspect (<target-or-url> \| --cdp <endpoint> [--target <match>])` | Inspect a live element or primary landmark (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) via a positional target/URL or mutually exclusive `--cdp` endpoint (`--selector`, non-destructive `--patch`). |
-| `dsaf craft-slop [snapshot.json]` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
+| `dsaf craft-slop <snapshot.json>` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
 ### Governance, baselines, and diffs
 

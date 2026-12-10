@@ -37,8 +37,19 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-export const PIPELINE_VERSION = "2026.12.4";
+const PIPELINE_VERSION = "2026.12.4";
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
+
+function readBoundedUtf8(absPath, maxBytes, label) {
+  const st = statSync(absPath);
+  if (!st.isFile()) {
+    throw new Error(`${label} is not a regular file: ${absPath}`);
+  }
+  if (st.size > maxBytes) {
+    throw new Error(`${label} exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
+  }
+  return readFileSync(absPath, "utf8");
+}
 
 export function resolveScopedDir(target, rawScope) {
   if (rawScope === undefined || rawScope === null) {
@@ -297,7 +308,7 @@ function loadOrGeneratePersonas(target, recon) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(existingPath, "utf8"));
+      parsed = JSON.parse(readBoundedUtf8(existingPath, 2_000_000, ".dsaf/personas.json"));
     } catch (err) {
       throw new Error(`Invalid .dsaf/personas.json: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
@@ -645,7 +656,7 @@ export function runAuditPipeline(optsArg = {}) {
       throw new Error(`--finding-baseline file not found or not a regular file: ${absFb}`);
     }
     try {
-      findingBaselineDoc = JSON.parse(readFileSync(absFb, "utf8"));
+      findingBaselineDoc = JSON.parse(readBoundedUtf8(absFb, 50_000_000, "--finding-baseline"));
     } catch (err) {
       throw new Error(`--finding-baseline invalid JSON in ${absFb}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -694,7 +705,7 @@ export function runAuditPipeline(optsArg = {}) {
       }
       let parsedScore;
       try {
-        parsedScore = JSON.parse(readFileSync(absScore, "utf8"));
+        parsedScore = JSON.parse(readBoundedUtf8(absScore, 20_000_000, bLabel));
       } catch (err) {
         throw new Error(`${bLabel} invalid JSON in ${absScore}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -849,7 +860,7 @@ export function runAuditPipeline(optsArg = {}) {
       }
       let sbParsed;
       try {
-        sbParsed = JSON.parse(readFileSync(absSb, "utf8"));
+        sbParsed = JSON.parse(readBoundedUtf8(absSb, 20_000_000, "Storybook index"));
       } catch (err) {
         throw new Error(`Invalid Storybook JSON in ${absSb}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1164,8 +1175,9 @@ export function runAuditPipeline(optsArg = {}) {
         readText,
         config: opts.config || null,
         profile: opts.profile,
-      defaultProfile: earlyProfile,
+        defaultProfile: earlyProfile,
         ruleSet: earlyRuleSet,
+        reportUnusedIgnores: Boolean(opts.reportUnusedIgnores || opts.failOnUnusedIgnores),
         ...(reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null ? { maxFileBytes: reqMaxBytesEarly } : {}),
       });
     const tokens = scanTarget(target, {
@@ -1240,7 +1252,12 @@ export function runAuditPipeline(optsArg = {}) {
       if (rtRes.error) {
         throw Object.assign(new Error(`runtime audit failed: ${rtRes.error.message}`), { exitCode: 3 });
       }
-      const rawRt = rtPath && existsSync(rtPath) ? readFileSync(rtPath, "utf8") : rtRes.stdout;
+      let rawRt;
+      try {
+        rawRt = rtPath && existsSync(rtPath) ? readBoundedUtf8(rtPath, 50_000_000, "runtime audit output") : rtRes.stdout;
+      } catch (err) {
+        throw Object.assign(new Error(`runtime audit output unreadable: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
+      }
       // With --json the runtime script reports a failure to start as a dsaf-error/1 envelope on stdout: that is not a report.
       const rtErrorEnvelope = !runtimePassed && /^\s*\{\s*"schema":\s*"dsaf-error\/1"/.test(rawRt || "");
       if (rawRt && rawRt.trim().startsWith("{") && !rtErrorEnvelope) {
@@ -1451,6 +1468,7 @@ export function runAuditPipeline(optsArg = {}) {
       const emittedRawKeys = new Set(rawFindings.map(dedupKey));
       for (const af of adoption.findings || []) {
         if (!af || !af.ruleId) continue;
+        if (!reportUnused && af.ruleId === "dsaf/unused-ignore") continue;
         const mapped = {
           ...af,
           file: mapAdoptionFile(af.file),
@@ -4115,6 +4133,18 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         2,
         "R19-ENG-H1: two deprecated props on the same line must both appear in ciFindings"
       );
+
+      // R20-ENG-M2: stale dsaf-ignore dsaf/deprecated-prop-used in adoption surface must fail failOnUnusedIgnores
+      const r20PipeAdpDir = join(scratch, "r20-pipe-stale-adp");
+      mkdirSync(join(r20PipeAdpDir, "src"), { recursive: true });
+      writeFileSync(join(r20PipeAdpDir, "package.json"), JSON.stringify({ name: "web-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(
+        join(r20PipeAdpDir, "src/Stale.tsx"),
+        "// dsaf-ignore dsaf/deprecated-prop-used -- old prop\nexport const Stale = () => <main>ok</main>;\n"
+      );
+      const r20PipeAdpSum = runAuditPipeline({ target: r20PipeAdpDir, failOnUnusedIgnores: true });
+      assert.equal(r20PipeAdpSum.ciGate.unusedIgnores, 1, "R20-ENG-M2: stale adoption ignore must count toward ciGate.unusedIgnores");
+      assert.equal(r20PipeAdpSum.passed, false, "R20-ENG-M2: stale adoption ignore must fail failOnUnusedIgnores");
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");

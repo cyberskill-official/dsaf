@@ -4813,7 +4813,8 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     }
     return false;
   };
-  const visit = (start, end, inConcatOrTpl = false) => {
+  const visit = (start, end, inConcatOrTpl = false, depth = 0) => {
+    if (depth > 48) return;
     const [l, r] = trimExpr(start, end);
     if (l >= r) return;
     {
@@ -4911,27 +4912,26 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
                 else if (ec === ";" && ep === 0 && eb === 0 && ebr === 0) break;
                 rExprEnd++;
               }
-              visit(rExprStart, rExprEnd, inConcatOrTpl);
+              visit(rExprStart, rExprEnd, inConcatOrTpl, depth + 1);
               rk = rExprEnd;
               rLastSig = ";";
             } else if (!/\s/.test(rc)) rLastSig = rc;
           }
           return;
         }
-        visit(bl, brEnd, inConcatOrTpl);
+        visit(bl, brEnd, inConcatOrTpl, depth + 1);
         return;
       }
     }
-    let qPos = -1, colonPos = -1, tDepth = 0;
-    {
-      let p = 0, b = 0, br = 0, q = null, lastSig = "";
+    const findTopTernary = (lo, hi) => {
+      let p = 0, b = 0, br = 0, q = null, lastSig = "", qIdx = -1, colIdx = -1, tDepth = 0;
       const pStack = [];
-      for (let k = l; k < r; k++) {
+      for (let k = lo; k < hi; k++) {
         const c = expr[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k += quotedEscLen(expr, k, r) - 1; continue; }
-          if (q === "`" && c === "$" && k + 1 < r && expr[k + 1] === "{") {
-            const se = findBalLocal(expr, k + 1, "{", "}", r);
+          if (c === "\\" && k + 1 < hi) { k += quotedEscLen(expr, k, hi) - 1; continue; }
+          if (q === "`" && c === "$" && k + 1 < hi && expr[k + 1] === "{") {
+            const se = findBalLocal(expr, k + 1, "{", "}", hi);
             if (se === -1) break;
             k = se;
             lastSig = "}";
@@ -4940,10 +4940,10 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
           if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
           continue;
         }
-        const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
-        if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
+        const reEnd = skipJsRegexInExpr(expr, k, lastSig, lo);
+        if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(lo, k - 16), k))); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -4951,20 +4951,34 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
         else if (p === 0 && b === 0 && br === 0) {
           if (c === "?" && expr[k + 1] !== "?" && expr[k + 1] !== ".") {
-            if (qPos === -1) qPos = k;
+            if (qIdx === -1) qIdx = k;
             tDepth++;
             lastSig = c;
           } else if (c === ":" && tDepth > 0) {
             tDepth--;
-            if (tDepth === 0) { colonPos = k; break; }
+            if (tDepth === 0) { colIdx = k; break; }
             lastSig = c;
           } else if (!/\s/.test(c)) lastSig = c;
         } else if (!/\s/.test(c)) lastSig = c;
       }
-    }
-    if (qPos !== -1 && colonPos !== -1) {
-      visit(qPos + 1, colonPos, inConcatOrTpl);
-      visit(colonPos + 1, r, inConcatOrTpl);
+      return qIdx !== -1 && colIdx !== -1 ? [qIdx, colIdx] : null;
+    };
+    const firstTernary = findTopTernary(l, r);
+    if (firstTernary) {
+      const tArms = [[firstTernary[0] + 1, firstTernary[1]]];
+      let tCur = firstTernary[1] + 1;
+      while (tCur < r) {
+        const [al, ar] = trimExpr(tCur, r);
+        if (al >= ar) break;
+        const nextT = findTopTernary(al, ar);
+        if (!nextT) {
+          tArms.push([al, ar]);
+          break;
+        }
+        tArms.push([nextT[0] + 1, nextT[1]]);
+        tCur = nextT[1] + 1;
+      }
+      for (const [as, ae] of tArms) visit(as, ae, inConcatOrTpl, depth + 1);
       return;
     }
     const orOps = [], andOps = [];
@@ -5010,14 +5024,14 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     if (orOps.length > 0) {
       let cur = l;
       for (const [os, oe] of orOps) {
-        if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visit(cur, os, inConcatOrTpl);
+        if (!hasTopComp(cur, os) || hasTopAnd(cur, os)) visit(cur, os, inConcatOrTpl, depth + 1);
         cur = oe;
       }
-      if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visit(cur, r, inConcatOrTpl);
+      if (!hasTopComp(cur, r) || hasTopAnd(cur, r)) visit(cur, r, inConcatOrTpl, depth + 1);
       return;
     }
     if (andOps.length > 0) {
-      visit(andOps[andOps.length - 1][1], r, inConcatOrTpl);
+      visit(andOps[andOps.length - 1][1], r, inConcatOrTpl, depth + 1);
       return;
     }
     const plusParts = [];
@@ -5056,20 +5070,35 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (plusParts.length > 0) plusParts.push([partStart, r]);
     }
     if (plusParts.length > 1) {
-      const isPxLitStart = (rawPart) => {
-        let s = String(rawPart || "").trim();
-        while (s.startsWith("(") && s.endsWith(")") && findBalLocal(s, 0, "(", ")", s.length) === s.length - 1) {
-          s = s.slice(1, -1).trim();
+      const isPxLitStart = (pl, pr) => {
+        let sL = pl;
+        let sR = pr;
+        while (sL < sR) {
+          while (sL < sR && /\s/.test(expr[sL])) sL++;
+          while (sR > sL && /\s/.test(expr[sR - 1])) sR--;
+          if (sL < sR && expr[sL] === "(" && expr[sR - 1] === ")" && findBalLocal(expr, sL, "(", ")", sR) === sR - 1) {
+            sL++;
+            sR--;
+            continue;
+          }
+          break;
         }
-        return /^(?:["'`])px(?![a-zA-Z0-9_-])/i.test(s);
+        if (sR - sL < 3) return false;
+        const qC = expr[sL];
+        if (qC !== '"' && qC !== "'" && qC !== "`") return false;
+        return (
+          (expr[sL + 1] === "p" || expr[sL + 1] === "P") &&
+          (expr[sL + 2] === "x" || expr[sL + 2] === "X") &&
+          (sL + 3 >= sR || !/[a-zA-Z0-9_-]/.test(expr[sL + 3]))
+        );
       };
       for (let pi = 0; pi < plusParts.length; pi++) {
         const [ps, pe] = plusParts[pi];
         const beforeLen = out.length;
-        visit(ps, pe, true);
+        visit(ps, pe, true, depth + 1);
         if (pi + 1 < plusParts.length) {
           const [nps, npe] = plusParts[pi + 1];
-          if (isPxLitStart(expr.slice(nps, npe))) {
+          if (isPxLitStart(nps, npe)) {
             for (let oi = beforeLen; oi < out.length; oi++) {
               out[oi] = attachPxToBareNumbers(out[oi]);
             }
@@ -5092,8 +5121,13 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
           if (se !== -1) {
             if (tk > tStart) out.push(expr.slice(tStart, tk));
             const beforeLen = out.length;
-            visit(tk + 2, se, true);
-            if (/^px\b/i.test(expr.slice(se + 1, r - 1))) {
+            visit(tk + 2, se, true, depth + 1);
+            if (
+              se + 2 < r - 1 &&
+              (expr[se + 1] === "p" || expr[se + 1] === "P") &&
+              (expr[se + 2] === "x" || expr[se + 2] === "X") &&
+              (se + 3 >= r - 1 || !/[a-zA-Z0-9_]/.test(expr[se + 3]))
+            ) {
               for (let oi = beforeLen; oi < out.length; oi++) {
                 out[oi] = attachPxToBareNumbers(out[oi]);
               }
@@ -7313,6 +7347,10 @@ export function scanTarget(targetPath, options = {}) {
       : Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes >= 0
       ? envMaxCodeBytes
       : 0;
+  const explicitUnlimited =
+    options.maxFileBytes === 0 ||
+    options.config?.maxFileSize === 0 ||
+    (rawEnvMaxBytes !== "" && Number.isFinite(envMaxCodeBytes) && envMaxCodeBytes === 0);
   const effectiveMaxCodeBytes =
     typeof rawMaxCodeBytes === "number" && Number.isFinite(rawMaxCodeBytes) && rawMaxCodeBytes >= 0 ? rawMaxCodeBytes : 0;
   const readText = (absPath, maxBytes = 10_000_000) => {
@@ -7326,12 +7364,12 @@ export function scanTarget(targetPath, options = {}) {
       } catch {
         fst = null;
       }
-      if (fst && fst.size > maxBytes) return null;
+      if (fst && (!fst.isFile() || fst.size > maxBytes)) return null;
     }
     return readFileSync(absPath, "utf8");
   };
   const readCodeText = (absPath) => {
-    const limit = effectiveMaxCodeBytes > 0 ? effectiveMaxCodeBytes : typeof options.readText === "function" ? Number.MAX_SAFE_INTEGER : 0;
+    const limit = effectiveMaxCodeBytes > 0 ? effectiveMaxCodeBytes : explicitUnlimited ? 0 : 10_000_000;
     const raw = readText(absPath, limit);
     if (typeof raw !== "string") return null;
     if (effectiveMaxCodeBytes > 0 && Buffer.byteLength(raw, "utf8") > effectiveMaxCodeBytes) return null;
@@ -10024,6 +10062,7 @@ export function scanTarget(targetPath, options = {}) {
   }
 
   let finalCiActive = ciActive;
+  let finalCiWaived = ciWaived;
   if (options.applyGatePolicy) {
     const policyProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
     const policyRuleSet =
@@ -10032,9 +10071,11 @@ export function scanTarget(targetPath, options = {}) {
         : parseRuleSet(options.config?.ruleSet);
     if (policyProfile !== "strict" || policyRuleSet) {
       finalCiActive = applyGateProfile(finalCiActive, policyProfile, { ruleSet: policyRuleSet });
+      finalCiWaived = applyGateProfile(finalCiWaived, policyProfile, { ruleSet: policyRuleSet });
     }
     if (options.config) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);
+      finalCiWaived = applyConfigRules(finalCiWaived, options.config);
     }
     if (options.waivers) {
       const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
@@ -10044,7 +10085,7 @@ export function scanTarget(targetPath, options = {}) {
         absPath: (f) => resolve(baseForRel, String(f.file || "")),
       });
       finalCiActive = tokCentral.active;
-      if (tokCentral.waived?.length) ciWaived.push(...tokCentral.waived);
+      if (tokCentral.waived?.length) finalCiWaived = [...finalCiWaived, ...tokCentral.waived];
     }
   }
 
@@ -10052,7 +10093,7 @@ export function scanTarget(targetPath, options = {}) {
     floor: finalCiActive.filter((x) => x.tier === "floor").length,
     reflex: finalCiActive.filter((x) => x.tier === "reflex").length,
     finish: finalCiActive.filter((x) => x.tier === "finish").length,
-    waived: ciWaived.length,
+    waived: finalCiWaived.length,
     unusedIgnores: ciUnusedIgnores.length,
   };
 
@@ -10105,7 +10146,7 @@ export function scanTarget(targetPath, options = {}) {
     },
     ciFindings: {
       active: finalCiActive,
-      waived: ciWaived,
+      waived: finalCiWaived,
       unusedIgnores: ciUnusedIgnores,
       counts: ciCounts,
     },
@@ -17564,6 +17605,41 @@ function runSelfTest() {
         );
         assert.equal(expRej.status, 2, `R19-ENG-L2: --export ${badExtra.join(" ")} must exit 2`);
       }
+
+      // R20-SEC-M2 / R20-ENG-M1: deep ternary spacing + nested paren px concatenation + applyGatePolicy waived re-tiering
+      const r20TokDir = join(scratch, "r20-tok-perf");
+      mkdirSync(r20TokDir, { recursive: true });
+      const deepSpacingTern = Array.from({ length: 1800 }, (_, i) => `c${i} ? "${(i % 5) * 4}px"`).join(" : ") + ' : "8px"';
+      const deepParenPx = `${"(".repeat(400)}"px"${")".repeat(400)}`;
+      const tR20Tok = performance.now();
+      const extracted = extractSpacingValueBranches(`${deepSpacingTern} + (n + ${deepParenPx})`);
+      assert.ok(performance.now() - tR20Tok < 500, "R20-SEC-M2: 1800-arm ternary spacing + 400 nested parens must extract in <500ms");
+      assert.ok(extracted.includes("0px") && extracted.includes("8px"), "R20-SEC-M2: flattened ternary arms still extract spacing values");
+
+      const r20WaivedCss = join(r20TokDir, "waived-important.css");
+      writeFileSync(r20WaivedCss, "/* dsaf-ignore dsaf/important-override -- third-party reset */\n.btn { color: #ff00aa !important; }\n");
+      const r20ScanRuleSet = scanTarget(r20WaivedCss, {
+        applyGatePolicy: true,
+        ruleSet: "2020.1",
+      });
+      const r20DemotedImp = r20ScanRuleSet.ciFindings.waived.find((w) => w.ruleId === "dsaf/important-override");
+      assert.equal(r20DemotedImp?.tier, "finish", "R20-ENG-M1: applyGatePolicy ruleSet pin must stamp demoted tier on ciFindings.waived");
+      const r20ScanOff = scanTarget(r20WaivedCss, {
+        applyGatePolicy: true,
+        config: { rules: { "dsaf/important-override": "off" } },
+      });
+      assert.equal(r20ScanOff.ciFindings.waived.length, 0, "R20-ENG-M1: config rule 'off' must drop waived finding");
+      assert.equal(r20ScanOff.ciFindings.counts.waived, 0, "R20-ENG-M1: counts.waived must match ciFindings.waived");
+      const r20ScanFloor = scanTarget(r20WaivedCss, {
+        applyGatePolicy: true,
+        config: { rules: { "dsaf/important-override": "error" } },
+      });
+      assert.equal(r20ScanFloor.ciFindings.waived.length, 0, "R20-ENG-M1: promoted floor rule must reject inline waiver");
+      assert.equal(
+        r20ScanFloor.ciFindings.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "R20-ENG-M1: promoted floor rule emits dsaf/floor-waiver-rejected"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

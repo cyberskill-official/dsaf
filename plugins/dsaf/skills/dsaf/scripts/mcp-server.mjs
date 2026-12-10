@@ -623,6 +623,9 @@ async function executeTool(name, args = {}) {
               throw new Error(`Refusing symlinked or non-file reserved entry in outDir: ${entryPath}`);
             }
             if (lower.endsWith(".json")) {
+              if (lst.size > 2_000_000) {
+                throw new Error(`Refusing oversized non-DSAF or unverified JSON entry (>2 MB) in outDir: ${entryPath}`);
+              }
               let parsed = null;
               try {
                 parsed = JSON.parse(readFileSync(entryPath, "utf8"));
@@ -631,6 +634,9 @@ async function executeTool(name, args = {}) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
               }
             } else if (lower.endsWith(".md")) {
+              if (lst.size > 2_000_000) {
+                throw new Error(`Refusing oversized non-DSAF markdown entry (>2 MB) in outDir: ${entryPath}`);
+              }
               const head = readFileSync(entryPath, "utf8").slice(0, 512);
               if (!/^\s*(?:#\s*DSAF\b|DSAF\b)/m.test(head)) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
@@ -2326,6 +2332,13 @@ export function installMcpConfig(opts = {}) {
     assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
     let existing = {};
     if (existsSync(t.path)) {
+      const cfgStat = statSync(t.path);
+      if (!cfgStat.isFile()) {
+        throw new Error(`Existing MCP config is not a regular file: ${t.path}`);
+      }
+      if (cfgStat.size > 2_000_000) {
+        throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
+      }
       const raw = readFileSync(t.path, "utf8").trim();
       if (raw) {
         let parsed;

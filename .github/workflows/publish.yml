@@ -73,7 +73,6 @@ jobs:
       npm_tag: ${{ steps.release_meta.outputs.npm_tag }}
       is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
       should_update_floating: ${{ steps.release_meta.outputs.should_update_floating }}
-      skip_reason: ${{ steps.release_meta.outputs.skip_reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -147,17 +146,10 @@ jobs:
             // The tag is created by this workflow after the publish, from the package.json version.
             const ref = pkgTag;
             const pRef = pPkg;
-            let shouldUpdate = false;
-            let skipReason = "";
-            if (pRef.pre.length > 0 || npmTag !== "latest") {
-              skipReason = "is not a general-availability release";
-            } else {
-              shouldUpdate = true;
-              skipReason = "";
-            }
+            const shouldUpdate = pRef.pre.length === 0 && npmTag === "latest";
 
             const npmTagRe = /^[A-Za-z0-9._-]+$/;
-            if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major)) || /[\r\n]/.test(String(skipReason))) {
+            if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major))) {
               console.error(`Invalid release metadata for GITHUB_OUTPUT: npm_tag=${JSON.stringify(npmTag)} major=${JSON.stringify(major)}`);
               process.exit(1);
             }
@@ -167,7 +159,7 @@ jobs:
             if (outFile) {
               appendFileSync(
                 outFile,
-                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nis_prerelease=${isPrerelease ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
+                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nis_prerelease=${isPrerelease ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\n`
               );
             }
             console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} promote_latest=${promoteLatest} is_prerelease=${isPrerelease} major=${major} should_update_floating=${shouldUpdate}`);
@@ -271,7 +263,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
-          NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
           IS_PRERELEASE: ${{ needs.publish.outputs.is_prerelease }}
         run: |
           awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"

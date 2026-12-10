@@ -10199,7 +10199,8 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     }
     return ret;
   };
-  const visit = (s0, e0) => {
+  const visit = (s0, e0, depth = 0) => {
+    if (depth > 64) return;
     const [l, r] = trimSpan(s0, e0);
     if (l >= r) return;
     const arr = findArrow(l, r);
@@ -10229,9 +10230,9 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
         break;
       }
       if (!bodyWrapped && bl < br && s[bl] === "{" && findBalancedDelimEndSimple(s, bl, "{", "}", allowJsx) === br - 1) {
-        for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
+        for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re, depth + 1);
       } else {
-        visit(bl, br);
+        visit(bl, br, depth + 1);
       }
       return;
     }
@@ -10256,8 +10257,9 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     let q = null;
     let ls = "";
     let qPos = -1;
-    let cPos = -1;
     let qd = 0;
+    const tArms = [];
+    let curT = l;
     const splits = [];
     for (let k = l; k < r; k++) {
       const kc = s[k];
@@ -10286,19 +10288,29 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
       else if (p === 0 && b === 0 && br === 0) {
         if (kc === "?" && s[k + 1] === "?" && k + 1 < r) { splits.push(k); k++; ls = "?"; }
         else if (kc === "?" && s[k + 1] !== "?" && s[k + 1] !== ".") { if (qPos === -1) qPos = k; qd++; ls = "?"; }
-        else if (kc === ":" && qd > 0) { qd--; if (qd === 0) { cPos = k; break; } ls = ":"; }
+        else if (kc === ":" && qd > 0) {
+          qd--;
+          if (qd === 0 && qPos !== -1) {
+            tArms.push([qPos + 1, k]);
+            curT = k + 1;
+            qPos = -1;
+          }
+          ls = ":";
+        }
         else if (((kc === "&" && s[k + 1] === "&") || (kc === "|" && s[k + 1] === "|")) && k + 1 < r) { splits.push(k); k++; ls = kc; }
         else if (!/\s/.test(kc)) ls = kc;
       } else if (!/\s/.test(kc)) ls = kc;
     }
-    if (qPos !== -1 && cPos !== -1) { visit(qPos + 1, cPos); visit(cPos + 1, r); }
-    else if (splits.length > 0) {
+    if (tArms.length > 0) {
+      tArms.push([curT, r]);
+      for (const [ts, te] of tArms) visit(ts, te, depth + 1);
+    } else if (splits.length > 0) {
       let cs = l;
-      for (const op of splits) { visit(cs, op); cs = op + 2; }
-      visit(cs, r);
+      for (const op of splits) { visit(cs, op, depth + 1); cs = op + 2; }
+      visit(cs, r, depth + 1);
     }
   };
-  for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0);
+  for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0, 0);
   return spans;
 }
 
@@ -14073,9 +14085,15 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const extraFindings = [];
   const rejectedDirs = new Set();
 
+  const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
+  const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off";
+  const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
+  const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
+
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
-    if (effectiveConfig?.rules?.[ruleId] === "off") continue;
+    if (cfgRuleLevel(ruleId) === "off") continue;
     const meta = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
@@ -14099,15 +14117,17 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       if (!rejectedDirs.has(matchingDir)) {
         rejectedDirs.add(matchingDir);
         matchingDir.rejected = true;
-        extraFindings.push({
-          file: filePath,
-          line: matchingDir.line,
-          ruleId: "dsaf/floor-waiver-rejected",
-          tier: "floor",
-          severity: "error",
-          targetRuleId: norm.ruleId,
-          message: `Cannot waive Floor rule '${norm.ruleId}' via dsaf-ignore; fix the underlying Floor defect.`,
-        });
+        if (!floorRejectedOff) {
+          extraFindings.push({
+            file: filePath,
+            line: matchingDir.line,
+            ruleId: "dsaf/floor-waiver-rejected",
+            tier: "floor",
+            severity: "error",
+            targetRuleId: norm.ruleId,
+            message: `Cannot waive Floor rule '${norm.ruleId}' via dsaf-ignore; fix the underlying Floor defect.`,
+          });
+        }
       }
       continue;
     }
@@ -14117,26 +14137,28 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       if (!rejectedDirs.has(matchingDir)) {
         rejectedDirs.add(matchingDir);
         matchingDir.rejected = true;
-        extraFindings.push({
-          file: filePath,
-          line: matchingDir.line,
-          ruleId: "dsaf/waiver-reason-weak",
-          tier: "reflex",
-          severity: "warning",
-          targetRuleId: norm.ruleId,
-          message: `Reflex waiver for '${norm.ruleId}' requires concrete justification (-- <reason >= 12 chars>).`,
-        });
+        if (!reasonWeakOff) {
+          extraFindings.push({
+            file: filePath,
+            line: matchingDir.line,
+            ruleId: "dsaf/waiver-reason-weak",
+            tier: "reflex",
+            severity: "warning",
+            targetRuleId: norm.ruleId,
+            message: `Reflex waiver for '${norm.ruleId}' requires concrete justification (-- <reason >= 12 chars>).`,
+          });
+        }
       }
       continue;
     }
 
     matchingDir.used = true;
-    waived.push({ ...norm, waiverReason: matchingDir.reason, waiverLine: matchingDir.line });
+    const effSev = effectiveTier === "floor" ? "error" : effectiveTier === "reflex" ? "warning" : "note";
+    waived.push({ ...norm, tier: effectiveTier, severity: effSev, waiverReason: matchingDir.reason, waiverLine: matchingDir.line });
   }
 
   // D5: malformed directives and unknown rule ids are always reported (warning), with or without --report-unused-ignores,
   // unless dsaf/waiver-malformed is explicitly disabled in config.rules.
-  const malformedOff = effectiveConfig?.rules?.["dsaf/waiver-malformed"] === "off";
   if (!malformedOff) {
     for (const bad of directives.malformed || []) {
       extraFindings.push({
@@ -14153,7 +14175,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   for (const d of directives) {
     if (!d.used && !d.rejected) {
       if (
-        effectiveConfig?.rules?.[d.ruleId] === "off" ||
+        cfgRuleLevel(d.ruleId) === "off" ||
         (evaluatedRules && Object.prototype.hasOwnProperty.call(RULE_CATALOG, d.ruleId) && !evaluatedRules.has(d.ruleId))
       ) {
         continue;
@@ -22911,6 +22933,48 @@ function runSelfTest() {
       const tUnclosedJsx = performance.now();
       assert.equal(extractStyledAttrsStyleValueSpans(unclosedJsxAttrs, 0, unclosedJsxAttrs.length).length, 0);
       assert.ok(performance.now() - tUnclosedJsx < 300, "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <300ms");
+
+      // R20-SEC-M2: 5k-arm ternary chain in extractStyledAttrsStyleValueSpans without RangeError
+      const ternaryAttrs5k = "a ? {} : ".repeat(5000) + "{ style: { color: '#ff00aa' } }";
+      const tTernAttrs = performance.now();
+      assert.equal(extractStyledAttrsStyleValueSpans(ternaryAttrs5k, 0, ternaryAttrs5k.length).length, 1);
+      assert.ok(performance.now() - tTernAttrs < 300, "R20-SEC-M2: 5k ternary arms in extractStyledAttrsStyleValueSpans must finish in <300ms");
+
+      // R20-ENG-M1 + R20-ENG-L1: applyIgnores stamps post-profile/ruleSet tier on waived entries and respects off rules for waiver meta
+      const r20WaiveWcag = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }],
+        "/* dsaf-ignore dsaf/no-transition-all -- intentional smooth transition */\n.a { transition: all 0.2s; }\n",
+        "a.css",
+        { profile: "wcag22-aa" }
+      );
+      assert.equal(r20WaiveWcag.waived.length, 1);
+      assert.equal(r20WaiveWcag.waived[0].tier, "reflex", "R20-ENG-M1: demoted waived rule must carry effective reflex tier");
+      assert.equal(r20WaiveWcag.waived[0].severity, "warning");
+
+      const r20WaiveOldRs = applyIgnores(
+        [{ file: "b.css", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" }],
+        "/* dsaf-ignore dsaf/hardcoded-color -- brand swatch accent */\n.b { color: #ff00aa; }\n",
+        "b.css",
+        { profile: "strict", ruleSet: "2020.1" }
+      );
+      assert.equal(r20WaiveOldRs.waived.length, 1);
+      assert.equal(r20WaiveOldRs.waived[0].tier, "finish", "R20-ENG-M1: ruleSet-demoted waived rule must carry finish tier");
+      assert.equal(r20WaiveOldRs.waived[0].severity, "note");
+
+      const r20MetaOff = applyIgnores(
+        [
+          { file: "c.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" },
+          { file: "c.css", line: 4, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+        ],
+        "/* dsaf-ignore dsaf/no-transition-all -- ok */\n.c1 { transition: all 0.2s; }\n/* dsaf-ignore dsaf/hardcoded-color -- todo */\n.c2 { color: #112233; }\n",
+        "c.css",
+        { profile: "strict", config: { rules: { "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-reason-weak": "off" } } }
+      );
+      assert.deepEqual(
+        r20MetaOff.active.map((f) => f.ruleId),
+        ["dsaf/no-transition-all", "dsaf/hardcoded-color"],
+        "R20-ENG-L1: off config rules for waiver-reason-weak and floor-waiver-rejected must suppress meta-findings"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

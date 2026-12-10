@@ -49,7 +49,7 @@ A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROT
 | Command | Result without Playwright |
 |---|---|
 | `dsaf runtime`, `dsaf inspect` | Exits `2` with `Playwright not found`. |
-| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` on protected branches). |
+| `dsaf check` / `dsaf audit` with `--url`, `--storybook`, or `--cdp` | Exits `2` unless `--allow-soft-skip` is set, in which case static checks run and the verdict becomes `soft_skip` (exits `0`, or `1` with `--fail-on-soft-skip` or on protected branches). |
 
 ## 3. Coverage reporting (`files` and `coverageStatus`)
 
@@ -94,18 +94,18 @@ Expressions resolved only at runtime (props, component state, function calls, co
 |---|---|---|---|---|
 | `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error or Playwright missing | Incomplete execution |
 | `dsaf inspect <target>` | Element inspected cleanly | Target element not found | Usage/input error or Playwright missing | Incomplete execution |
-| `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input or config policy error | Unexpected / I/O failure |
-| `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) |
-| `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input error | Unexpected / I/O failure |
-| `dsaf adoption <dir>` | Report generated with zero Floor findings | One or more Floor findings detected | Usage/input or config policy error | Unexpected / I/O failure |
-| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input error | Incomplete execution |
-| `dsaf scorecard` | Computed cleanly | Unowned N/A criteria under `--strict-na` | Usage, JSON, or schema error | Unexpected / I/O failure |
-| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json` or usage error | — |
-| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json` or broken lock | — |
-| `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input error | — |
-| `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input error | — |
-| `dsaf baseline write` | Baseline written | — | Usage/input error or would increase entries without `--allow-increase` | Underlying pipeline incomplete |
-| `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input error | — |
+| `dsaf fix <target>` | Dry run, or Floor fixes applied with zero remaining Floor findings | Remaining Floor findings after `--apply` | Usage/input, I/O, or config policy error | Internal runtime error |
+| `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input or I/O error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) or internal runtime error |
+| `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input or I/O error | Internal runtime error |
+| `dsaf adoption <dir>` | Report generated with zero Floor findings | One or more Floor findings detected | Usage/input, I/O, or config policy error | Internal runtime error |
+| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input or I/O error | Incomplete execution |
+| `dsaf scorecard` | Computed cleanly | Unowned N/A criteria under `--strict-na` | Usage, JSON, I/O, or schema error | Internal runtime error |
+| `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json`, I/O, or usage error | Internal runtime error |
+| `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json`, broken lock, or I/O error | Internal runtime error |
+| `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input or I/O error | Internal runtime error |
+| `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input or I/O error | Internal runtime error |
+| `dsaf baseline write` / `baseline prune` | Baseline written or pruned | — | Usage/input or I/O error, or would increase entries without `--allow-increase` | Underlying pipeline incomplete or internal runtime error |
+| `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input or I/O error | Internal runtime error |
 
 ## 7. Verified exit code behavior matrix
 

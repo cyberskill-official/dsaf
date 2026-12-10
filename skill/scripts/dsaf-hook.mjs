@@ -4398,10 +4398,20 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   if (!prevSig || prevSig === "control)" || !/[A-Za-z0-9_$)\].]$/.test(prevSig)) return -1;
   const { lastGt, failSet } = getTsGenCallFailSet(str, limit);
   if (lastGt === -1 || idx >= lastGt || failSet.has(idx)) return -1;
-  const openAngles = [idx];
+  const nestedLts = [{ pos: idx, p: 0, b: 0, br: 0 }];
   const failAll = () => {
-    for (const pos of openAngles) failSet.add(pos);
+    for (const ent of nestedLts) failSet.add(ent.pos);
     return -1;
+  };
+  const dropClosedNestedLts = () => {
+    while (
+      nestedLts.length > 0 &&
+      (nestedLts[nestedLts.length - 1].p > gParen ||
+        nestedLts[nestedLts.length - 1].b > gBrack ||
+        nestedLts[nestedLts.length - 1].br > gBrace)
+    ) {
+      failSet.add(nestedLts.pop().pos);
+    }
   };
   let angle = 1;
   let gp = idx + 1;
@@ -4453,23 +4463,33 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
       gp++;
       continue;
     }
+    if (gc === "=" && str[gp + 1] === ">") {
+      gp += 2;
+      continue;
+    }
     if (gc === "(") gParen++;
     else if (gc === ")") {
       if (gParen === 0) return failAll();
       gParen--;
+      dropClosedNestedLts();
     } else if (gc === "[") gBrack++;
     else if (gc === "]") {
       if (gBrack === 0) return failAll();
       gBrack--;
+      dropClosedNestedLts();
     } else if (gc === "{") gBrace++;
     else if (gc === "}") {
       if (gBrace === 0) return failAll();
       gBrace--;
+      dropClosedNestedLts();
+    } else if (gc === "<") {
+      nestedLts.push({ pos: gp, p: gParen, b: gBrack, br: gBrace });
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle++;
+    } else if (gc === ">" && str[gp - 1] !== "=") {
+      const top = nestedLts[nestedLts.length - 1];
+      if (top && top.p === gParen && top.b === gBrack && top.br === gBrace) nestedLts.pop();
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle--;
     } else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
-      if (gc === "=" && str[gp + 1] === ">") {
-        gp += 2;
-        continue;
-      }
       if (
         gc === ";" ||
         gc === "+" ||
@@ -4484,13 +4504,6 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
         ((gc === "=" || gc === "!") && str[gp + 1] === "=")
       ) {
         return failAll();
-      }
-      if (gc === "<") {
-        angle++;
-        openAngles.push(gp);
-      } else if (gc === ">") {
-        angle--;
-        if (openAngles.length > 0) openAngles.pop();
       }
     }
     gp++;
@@ -4565,11 +4578,18 @@ export function extractClassAttributes(src, options = {}) {
   const attrRanges = [];
   let cursor = 0;
   let ctx = null;
+  let proseMerged = [];
   const openTagByStart = new Map();
   const openNonSelfClosingTagNames = new Set();
   const proseEndAt = (pos) => {
-    for (const [ps, pe] of ctx?.proseSpans || []) {
-      if (pos >= ps && pos < pe) return pe;
+    let lo = 0;
+    let hi = proseMerged.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const sp = proseMerged[mid];
+      if (pos < sp[0]) hi = mid - 1;
+      else if (pos >= sp[1]) lo = mid + 1;
+      else return sp[1];
     }
     return -1;
   };
@@ -4908,7 +4928,21 @@ export function extractClassAttributes(src, options = {}) {
     return parts;
   };
 
-  const scanFallbackLiterals = (start, end, results) => {
+  const hasPrevEq = (lo, idx) => {
+    let k = idx - 1;
+    while (k >= lo && /\s/.test(s[k])) k--;
+    return k - 1 >= lo && s[k] === "=" && (s[k - 1] === "=" || s[k - 1] === "!");
+  };
+  const hasNextEq = (idx, hi) => {
+    let k = idx;
+    while (k < hi && /\s/.test(s[k])) k++;
+    if (k + 1 >= hi || (s[k] !== "=" && s[k] !== "!") || s[k + 1] !== "=") return false;
+    const after = k + 2 < hi && s[k + 2] === "=" ? k + 3 : k + 2;
+    return after >= hi || s[after] !== "=";
+  };
+
+  const scanFallbackLiterals = (start, end, results, depth = 0) => {
+    if (depth > 64) return;
     let i = start;
     let lastSig = "";
     const parenStack = [];
@@ -4937,8 +4971,8 @@ export function extractClassAttributes(src, options = {}) {
       if (ch === '"' || ch === "'") {
         const endQ = findQuotedEnd(i);
         if (endQ === -1 || endQ >= end) break;
-        const prevEq = /(?:===|!==|==|!=)\s*$/.test(s.slice(start, i));
-        const nextEq = /^\s*(?:===|!==|==|!=)(?!=)/.test(s.slice(endQ + 1, end));
+        const prevEq = hasPrevEq(start, i);
+        const nextEq = hasNextEq(endQ + 1, end);
         if (!prevEq && !nextEq) {
           results.push({
             contentStart: i + 1,
@@ -4956,8 +4990,8 @@ export function extractClassAttributes(src, options = {}) {
       if (ch === "`") {
         const tpl = scanTemplateInfo(i);
         if (tpl.endIdx === -1 || tpl.endIdx >= end) break;
-        const prevEq = /(?:===|!==|==|!=)\s*$/.test(s.slice(start, i));
-        const nextEq = /^\s*(?:===|!==|==|!=)(?!=)/.test(s.slice(tpl.endIdx + 1, end));
+        const prevEq = hasPrevEq(start, i);
+        const nextEq = hasNextEq(tpl.endIdx + 1, end);
         if (!prevEq && !nextEq) {
           results.push({
             contentStart: i + 1,
@@ -4969,7 +5003,7 @@ export function extractClassAttributes(src, options = {}) {
           });
         }
         for (const [es, ee] of tpl.exprSpans) {
-          scanFallbackLiterals(es, ee, results);
+          scanFallbackLiterals(es, ee, results, depth + 1);
         }
         lastSig = "`";
         i = tpl.endIdx + 1;
@@ -5232,10 +5266,20 @@ export function extractClassAttributes(src, options = {}) {
     while (gp < s.length && /\s/.test(s[gp])) gp++;
     if (gp >= s.length || s[gp] !== "<") return gp;
     if (lastGtInSrc === -1 || gp >= lastGtInSrc || failedOptGenPos.has(gp)) return -1;
-    const openAngles = [gp];
+    const nestedLts = [{ pos: gp, p: 0, b: 0, br: 0 }];
     const failAll = () => {
-      for (const pos of openAngles) failedOptGenPos.add(pos);
+      for (const ent of nestedLts) failedOptGenPos.add(ent.pos);
       return -1;
+    };
+    const dropClosedNestedLts = () => {
+      while (
+        nestedLts.length > 0 &&
+        (nestedLts[nestedLts.length - 1].p > gParen ||
+          nestedLts[nestedLts.length - 1].b > gBrack ||
+          nestedLts[nestedLts.length - 1].br > gBrace)
+      ) {
+        failedOptGenPos.add(nestedLts.pop().pos);
+      }
     };
     let angle = 1;
     let gq = null;
@@ -5254,22 +5298,38 @@ export function extractClassAttributes(src, options = {}) {
         gp++;
         continue;
       }
+      if (gc === "=" && s[gp + 1] === ">") {
+        gp += 2;
+        continue;
+      }
       if (gc === '"' || gc === "'" || gc === "`") gq = gc;
       else if (gc === "(") gParen++;
-      else if (gc === ")") gParen = Math.max(0, gParen - 1);
-      else if (gc === "[") gBrack++;
-      else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
-      else if (gc === "{") gBrace++;
-      else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
-      else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
-        if (gc === "<") {
-          angle++;
-          openAngles.push(gp);
-        } else if (gc === ">" && s[gp - 1] !== "=") {
-          angle--;
-          if (openAngles.length > 0) openAngles.pop();
-        } else if (
-          gc === ";" ||
+      else if (gc === ")") {
+        if (gParen === 0) return failAll();
+        gParen--;
+        dropClosedNestedLts();
+      } else if (gc === "[") gBrack++;
+      else if (gc === "]") {
+        if (gBrack === 0) return failAll();
+        gBrack--;
+        dropClosedNestedLts();
+      } else if (gc === "{") gBrace++;
+      else if (gc === "}") {
+        if (gBrace === 0) return failAll();
+        gBrace--;
+        dropClosedNestedLts();
+      } else if (gc === "<") {
+        nestedLts.push({ pos: gp, p: gParen, b: gBrack, br: gBrace });
+        if (gParen === 0 && gBrack === 0 && gBrace === 0) angle++;
+      } else if (gc === ">" && s[gp - 1] !== "=") {
+        const top = nestedLts[nestedLts.length - 1];
+        if (top && top.p === gParen && top.b === gBrack && top.br === gBrace) nestedLts.pop();
+        if (gParen === 0 && gBrack === 0 && gBrace === 0) angle--;
+      } else if (
+        gParen === 0 &&
+        gBrack === 0 &&
+        gBrace === 0 &&
+        (gc === ";" ||
           gc === "+" ||
           gc === "*" ||
           gc === "%" ||
@@ -5279,10 +5339,9 @@ export function extractClassAttributes(src, options = {}) {
           (gc === "&" && s[gp + 1] === "&") ||
           (gc === "|" && s[gp + 1] === "|") ||
           (gc === "?" && s[gp + 1] === "?") ||
-          ((gc === "=" || gc === "!") && s[gp + 1] === "=")
-        ) {
-          return failAll();
-        }
+          ((gc === "=" || gc === "!") && s[gp + 1] === "="))
+      ) {
+        return failAll();
       }
       gp++;
     }
@@ -5739,6 +5798,7 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   ctx = options.markupCtx || scanMarkupContexts(s, options);
+  proseMerged = mergeSortedSpans(ctx.proseSpans);
   for (const t of ctx.openTags) {
     openTagByStart.set(t.start, t);
     const rawTag = s.slice(t.start, t.end);
@@ -5803,34 +5863,132 @@ export function extractClassAttributes(src, options = {}) {
   }
   const joinSibs = (...parts) => parts.filter(Boolean).join(" ").trim();
 
+  const REL_SIB_RE =
+    /(?:focus|ring|outline|border|bg-|text-|shadow|underline|decoration|dark:|hover:|active:|transition|duration|ease|delay|animate|sr-only|pointer-events|cursor|opacity|appearance|accent-|caret-|fill-|stroke-|divide-|from-|via-|to-|color|placeholder|aria-|data-|group-|peer-)/i;
+  const splitSibTokens = (txt) => {
+    const res = [];
+    let curStart = -1;
+    let q = null;
+    let br = 0;
+    for (let k = 0; k < txt.length; k++) {
+      const c = txt[k];
+      if (q) {
+        if (c === "\\" && k + 1 < txt.length) {
+          k++;
+          continue;
+        }
+        if (c === q) q = null;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") {
+        if (curStart === -1) curStart = k;
+        q = c;
+      } else if (c === "[") {
+        if (curStart === -1) curStart = k;
+        br++;
+      } else if (c === "]") {
+        if (curStart === -1) curStart = k;
+        if (br > 0) br--;
+      } else if (br === 0 && /\s/.test(c)) {
+        if (curStart !== -1) {
+          res.push(txt.slice(curStart, k));
+          curStart = -1;
+        }
+      } else if (curStart === -1) {
+        curStart = k;
+      }
+    }
+    if (curStart !== -1) res.push(txt.slice(curStart));
+    return res;
+  };
+  const buildOtherStringsForLarge = (texts, extraStr = "") => {
+    const tokFreq = new Map();
+    const uniqOrder = [];
+    const perItemToks = texts.map((txt) => {
+      const toks = [];
+      const seenItem = new Set();
+      if (txt) {
+        for (const t of splitSibTokens(String(txt))) {
+          if (!t || seenItem.has(t)) continue;
+          seenItem.add(t);
+          toks.push(t);
+          const prev = tokFreq.get(t) || 0;
+          if (prev === 0) uniqOrder.push(t);
+          tokFreq.set(t, prev + 1);
+        }
+      }
+      return toks;
+    });
+    const relPool = uniqOrder.length > 128 ? uniqOrder.filter((t) => REL_SIB_RE.test(t)).slice(0, 128) : uniqOrder;
+    const allPooled = relPool.length === 0 && uniqOrder.length > 0 ? uniqOrder.slice(0, 128) : relPool;
+    const poolSet = new Set(allPooled);
+    const allJoined = joinSibs(allPooled.join(" "), extraStr);
+    const sibCache = new Map();
+    return {
+      allJoined,
+      forIndex(idx) {
+        const toks = perItemToks[idx];
+        let exclKey = "";
+        for (const t of toks) {
+          if (tokFreq.get(t) === 1 && poolSet.has(t)) {
+            exclKey += (exclKey ? "\0" : "") + t;
+          }
+        }
+        if (!exclKey) return allJoined;
+        let cached = sibCache.get(exclKey);
+        if (cached !== undefined) return cached;
+        const exclSet = new Set(exclKey.split("\0"));
+        cached = joinSibs(allPooled.filter((t) => !exclSet.has(t)).join(" "), extraStr);
+        sibCache.set(exclKey, cached);
+        return cached;
+      },
+    };
+  };
+
   const emitExprLits = (exprLits, extraUncond = "", extraAltGroups = []) => {
     const dirSib = activeTagForEmit ? (svelteSiblingsByTag.get(activeTagForEmit) || []).join(" ") : "";
     const combinedExtra = joinSibs(extraUncond, dirSib);
     const exprAltGroups = Array.isArray(exprLits.altGroups) ? exprLits.altGroups : [];
     recordTagAttrAltGroups(activeTagForEmit, exprAltGroups);
-    const attrLevelAlts = dedupeAltGroups(exprAltGroups, extraAltGroups);
+    const attrLevelAlts = exprAltGroups.length > 0 || extraAltGroups.length > 0 ? dedupeAltGroups(exprAltGroups, extraAltGroups) : [];
     const uncond = exprLits.filter((x) => x.unconditional);
-    const uncondJoined = [
-      ...uncond.map((x) => maskedLitText(x)),
-      ...(combinedExtra ? [combinedExtra] : []),
-    ]
-      .filter(Boolean)
-      .join(" ");
+    const largeOther = uncond.length > 32 ? buildOtherStringsForLarge(uncond.map((u) => maskedLitText(u)), combinedExtra) : null;
+    const uncondIdx = largeOther ? new Map(uncond.map((u, idx) => [u, idx])) : null;
+    const uncondJoined = largeOther
+      ? largeOther.allJoined
+      : [
+          ...uncond.map((x) => maskedLitText(x)),
+          ...(combinedExtra ? [combinedExtra] : []),
+        ]
+          .filter(Boolean)
+          .join(" ");
+    const sharedAllAlts = exprAltGroups.length > 0 || extraAltGroups.length > 0 ? attrLevelAlts : [];
     for (const lit of exprLits) {
-      const siblingClasses = lit.unconditional
-        ? [
-            ...uncond.filter((u) => u !== lit).map((u) => maskedLitText(u)),
-            lit.localSiblingClasses || "",
-            ...(combinedExtra ? [combinedExtra] : []),
-          ]
-            .filter(Boolean)
-            .join(" ")
-        : [uncondJoined, lit.localSiblingClasses || ""].filter(Boolean).join(" ");
-      const sibAlts = dedupeAltGroups(
-        lit.localSiblingAltGroups,
-        exprAltGroups.filter((g) => !lit._ownAltGroups?.has(g)),
-        extraAltGroups
-      );
+      let siblingClasses;
+      if (lit.unconditional) {
+        const baseOthers = largeOther
+          ? largeOther.forIndex(uncondIdx.get(lit))
+          : [
+              ...uncond.filter((u) => u !== lit).map((u) => maskedLitText(u)),
+              ...(combinedExtra ? [combinedExtra] : []),
+            ]
+              .filter(Boolean)
+              .join(" ");
+        siblingClasses = joinSibs(baseOthers, lit.localSiblingClasses || "");
+      } else {
+        siblingClasses = joinSibs(uncondJoined, lit.localSiblingClasses || "");
+      }
+      const hasLitAlts = Array.isArray(lit.localSiblingAltGroups) && lit.localSiblingAltGroups.length > 0;
+      const sibAlts =
+        exprAltGroups.length === 0 && !hasLitAlts && extraAltGroups.length === 0
+          ? []
+          : !hasLitAlts && (!lit._ownAltGroups || lit._ownAltGroups.size === 0)
+          ? sharedAllAlts
+          : dedupeAltGroups(
+              lit.localSiblingAltGroups,
+              exprAltGroups.filter((g) => !lit._ownAltGroups?.has(g)),
+              extraAltGroups
+            );
       emitEntryToOut(activeTagForEmit, {
         contentStart: lit.contentStart,
         contentEnd: lit.contentEnd,
@@ -5850,7 +6008,6 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   const findInnermostOpenTag = (idx) => innermostOpenTagAt(ctx.openTags, idx);
-  const proseMerged = mergeSortedSpans(ctx.proseSpans);
   const jsStrMerged = mergeSortedSpans(ctx.jsStringSpans);
   const openTagAttrValMerged = mergeSortedSpans(ctx.openTags.flatMap((t) => t.attrValueSpans || []));
   const tagAttrSpanCache = new WeakMap();
@@ -6382,14 +6539,46 @@ export function extractClassAttributes(src, options = {}) {
       } else {
         const argSlice = isCva ? args.slice(0, 1) : args;
         const argGroups = argSlice.map(([ps, pe]) => collectExprLits(ps, pe));
-        for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
-          const otherArgsUncond = argGroups
-            .filter((_, idx) => idx !== gIdx)
-            .flatMap((g) => g.filter((x) => x.unconditional).map((x) => maskedLitText(x)))
-            .join(" ")
-            .trim();
-          const otherArgsAltGroups = dedupeAltGroups(...argGroups.filter((_, idx) => idx !== gIdx).map((g) => g.altGroups));
-          emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+        if (argGroups.length > 32) {
+          const perArgUncond = argGroups.map((g) =>
+            g
+              .filter((x) => x.unconditional)
+              .map((x) => maskedLitText(x))
+              .join(" ")
+              .trim()
+          );
+          const otherSibs = buildOtherStringsForLarge(perArgUncond);
+          const groupsWithAlts = [];
+          for (let i = 0; i < argGroups.length; i++) {
+            if (Array.isArray(argGroups[i].altGroups) && argGroups[i].altGroups.length > 0) groupsWithAlts.push(i);
+          }
+          const allCombinedAlts =
+            groupsWithAlts.length > 0
+              ? dedupeAltGroups(...groupsWithAlts.slice(0, 64).map((idx) => argGroups[idx].altGroups))
+              : [];
+          for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
+            const otherArgsUncond = otherSibs.forIndex(gIdx);
+            let otherArgsAltGroups = [];
+            if (groupsWithAlts.length > 0) {
+              const ownHas = Array.isArray(argGroups[gIdx].altGroups) && argGroups[gIdx].altGroups.length > 0;
+              otherArgsAltGroups = !ownHas
+                ? allCombinedAlts
+                : groupsWithAlts.length <= 32
+                ? dedupeAltGroups(...groupsWithAlts.filter((idx) => idx !== gIdx).map((idx) => argGroups[idx].altGroups))
+                : allCombinedAlts;
+            }
+            emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+          }
+        } else {
+          for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
+            const otherArgsUncond = argGroups
+              .filter((_, idx) => idx !== gIdx)
+              .flatMap((g) => g.filter((x) => x.unconditional).map((x) => maskedLitText(x)))
+              .join(" ")
+              .trim();
+            const otherArgsAltGroups = dedupeAltGroups(...argGroups.filter((_, idx) => idx !== gIdx).map((g) => g.altGroups));
+            emitExprLits(argGroups[gIdx], otherArgsUncond, otherArgsAltGroups);
+          }
         }
       }
       helperCursor = closeP + 1;
@@ -6403,76 +6592,11 @@ export function extractTailwindClassSpans(src, options = {}) {
 }
 
 function findBalancedSvelteExprEnd(srcStr, openIdx, openCh, closeCh) {
-  let depth = 1;
-  let q = null;
-  let lastSig = openCh;
-  const parenStack = [];
-  for (let k = openIdx + 1; k < srcStr.length; k++) {
-    const c = srcStr[k];
-    if (q) {
-      if (c === "\\" && k + 1 < srcStr.length) {
-        k += quotedEscLen(srcStr, k, srcStr.length) - 1;
-        continue;
-      }
-      if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
-        const se = findBalancedSvelteExprEnd(srcStr, k + 1, "{", "}");
-        if (se === -1) return -1;
-        k = se;
-        lastSig = "}";
-        continue;
-      }
-      if (c === q || (q !== "`" && c === "\n")) {
-        q = null;
-        lastSig = c;
-      }
-      continue;
-    }
-    if (c === "/" && srcStr[k + 1] === "*") {
-      const ce = srcStr.indexOf("*/", k + 2);
-      if (ce === -1) return -1;
-      k = ce + 1;
-      continue;
-    }
-    if (c === "/" && srcStr[k + 1] === "/") {
-      const nl = srcStr.indexOf("\n", k + 2);
-      if (nl === -1) return -1;
-      k = nl;
-      lastSig = "";
-      continue;
-    }
-    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, openIdx + 1);
-    if (reEnd !== -1) {
-      k = reEnd - 1;
-      lastSig = "/";
-      continue;
-    }
-    if (c === '"' || c === "'" || c === "`") q = c;
-    else if (c === "(") {
-      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(0, k - 16), k)));
-      if (openCh === "(") depth++;
-      lastSig = "(";
-    } else if (c === ")") {
-      const isCtrl = parenStack.length > 0 && parenStack.pop();
-      if (closeCh === ")") {
-        depth--;
-        if (depth === 0) return k;
-      }
-      lastSig = isCtrl ? "control)" : ")";
-    } else if (c === openCh) {
-      depth++;
-      lastSig = c;
-    } else if (c === closeCh) {
-      depth--;
-      if (depth === 0) return k;
-      lastSig = c;
-    } else if (!/\s/.test(c)) {
-      lastSig = c;
-    }
-  }
-  return -1;
+  return findBalancedDelimEndSimple(srcStr, openIdx, openCh, closeCh, false);
 }
 
-export function isStaticallyFalsySvelteExpr(rawExpr) {
+export function isStaticallyFalsySvelteExpr(rawExpr, depth = 0) {
+  if (depth > 48) return false;
   const stripOuter = (str) => {
     const raw = String(str || "").trim();
     let l = 0;
@@ -6518,7 +6642,7 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
         continue;
       }
       if (q === "`" && c === "$" && e[k + 1] === "{") {
-        const se = findBalancedSvelteExprEnd(e, k + 1, "{", "}");
+        const se = findBalancedDelimEndSimple(e, k + 1, "{", "}", false);
         if (se === -1) break;
         k = se;
         continue;
@@ -6574,15 +6698,18 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
     } else if (!/\s/.test(c)) lastSig = c;
   }
   if (qPos !== -1 && colPos !== -1) {
-    return isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(e.slice(colPos + 1));
+    return (
+      isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos), depth + 1) &&
+      isStaticallyFalsySvelteExpr(e.slice(colPos + 1), depth + 1)
+    );
   }
   if (topOrs.length > 0) {
     topOrs.push(e.slice(orStart));
-    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg));
+    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   if (topAnds.length > 0) {
     topAnds.push(e.slice(partStart));
-    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
+    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg, depth + 1));
   }
   return false;
 }
@@ -10772,12 +10899,15 @@ export function discoverRepoHookContext(startDir, options = {}) {
     if (existsSync(rulesPath)) {
       try {
         if (!lstatSync(dsafDir).isSymbolicLink() && !lstatSync(rulesPath).isSymbolicLink() && isWithinReal(realCur, rulesPath)) {
-          const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            if (parsed.rtl === true) rtlFromRepo = true;
-            if (Array.isArray(parsed.componentSources)) {
-              for (const s of parsed.componentSources) {
-                if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+          const rulesSt = statSync(rulesPath);
+          if (rulesSt.isFile() && rulesSt.size <= 2_000_000) {
+            const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              if (parsed.rtl === true) rtlFromRepo = true;
+              if (Array.isArray(parsed.componentSources)) {
+                for (const s of parsed.componentSources) {
+                  if (typeof s === "string" && s.trim()) componentSources.add(s.trim());
+                }
               }
             }
           }
@@ -10792,10 +10922,15 @@ export function discoverRepoHookContext(startDir, options = {}) {
     const pkgPath = join(cur, "package.json");
     if (existsSync(pkgPath) && isWithinReal(realCur, pkgPath)) {
       try {
-        const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-        const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
-        for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
-          if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
+        if (!lstatSync(pkgPath).isSymbolicLink()) {
+          const pkgSt = statSync(pkgPath);
+          if (pkgSt.isFile() && pkgSt.size <= 2_000_000) {
+            const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+            const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
+            for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
+              if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
+            }
+          }
         }
       } catch {}
     }
@@ -18039,6 +18174,59 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return foundObj;
       };
+      const findTopLevelTernarySpan = (str, lo, hi) => {
+        let p = 0, b = 0, br = 0, td = 0, q = null, lastSig = "";
+        let qPos = -1, colPos = -1;
+        const parenStack = [];
+        for (let k = lo; k < hi; k++) {
+          const c = str[k];
+          if (q) {
+            if (c === "\\" && k + 1 < hi) { k++; continue; }
+            if (q === "`" && c === "$" && k + 1 < hi && str[k + 1] === "{") {
+              const se = findBal(str, k + 1, "{", "}");
+              if (se === -1 || se >= hi) break;
+              k = se;
+              lastSig = "}";
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+            continue;
+          }
+          const reEnd = skipJsRegexInExpr(str, k, lastSig, lo);
+          if (reEnd !== -1 && reEnd <= hi) { k = reEnd - 1; lastSig = "/"; continue; }
+          if (c === '"' || c === "'" || c === "`") q = c;
+          else if (c === "(") {
+            parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(str.slice(Math.max(lo, k - 16), k)));
+            p++;
+            lastSig = "(";
+          } else if (c === ")") {
+            lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+            p = Math.max(0, p - 1);
+          } else if (c === "[") { b++; lastSig = c; }
+          else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
+          else if (c === "{") { br++; lastSig = c; }
+          else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
+          else if (p === 0 && b === 0 && br === 0) {
+            if (c === "?" && str[k + 1] !== "?" && str[k + 1] !== ".") {
+              if (qPos === -1) qPos = k;
+              td++;
+              lastSig = c;
+            } else if (c === ":" && td > 0) {
+              td--;
+              if (td === 0 && colPos === -1) {
+                colPos = k;
+                return { qPos, colPos };
+              }
+              lastSig = c;
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          } else if (!/\s/.test(c)) {
+            lastSig = c;
+          }
+        }
+        return null;
+      };
       const splitTopLevelExprBranches = (str, sStart, sEnd) => {
         let p = 0, b = 0, br = 0, td = 0, q = null, lastSig = "";
         let qPos = -1, colPos = -1;
@@ -18093,7 +18281,20 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
         }
         if (qPos !== -1 && colPos !== -1) {
-          return [[qPos + 1, colPos], [colPos + 1, sEnd]];
+          const tArms = [[qPos + 1, colPos]];
+          let tCur = colPos + 1;
+          while (tCur < sEnd) {
+            while (tCur < sEnd && /\s/.test(str[tCur])) tCur++;
+            if (tCur >= sEnd) break;
+            const nextT = findTopLevelTernarySpan(str, tCur, sEnd);
+            if (!nextT) {
+              tArms.push([tCur, sEnd]);
+              break;
+            }
+            tArms.push([nextT.qPos + 1, nextT.colPos]);
+            tCur = nextT.colPos + 1;
+          }
+          return tArms;
         }
         if (logicSplits.length > 0) {
           const segs = [];
@@ -18144,11 +18345,13 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return -1;
       };
-      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true, scanOpts = {}) => {
+      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true, scanOpts = {}, depth = 0) => {
+        if (depth > 64) return scanOpts.emitFindings === false ? [] : undefined;
         const items = [];
         const subScopes = [];
         const fallbackStyledCalls = [];
-        const collectComposedItems = (aStart, aEnd, isUnconditional) => {
+        const collectComposedItems = (aStart, aEnd, isUnconditional, itemDepth = 0) => {
+          if (itemDepth > 64) return;
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
           if (l >= r) return;
           const arrowIdx = findTopLevelArrowInSpan(nonStyleClean, l, r);
@@ -18177,7 +18380,7 @@ export function scanUiContent(raw, filePath, options = {}) {
                 subScopes.push([rs, re]);
               }
             } else {
-              collectComposedItems(arrowIdx + 2, r, isUnconditional);
+              collectComposedItems(arrowIdx + 2, r, isUnconditional, itemDepth + 1);
             }
             return;
           }
@@ -18207,7 +18410,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           if (nonStyleClean[l] === "[" && findBal(nonStyleClean, l, "[", "]") === r - 1) {
             for (const [es, ee] of splitCommaTop(nonStyleClean, l + 1, r - 1)) {
-              collectComposedItems(es, ee, isUnconditional);
+              collectComposedItems(es, ee, isUnconditional, itemDepth + 1);
             }
             return;
           }
@@ -18320,7 +18523,8 @@ export function scanUiContent(raw, filePath, options = {}) {
               inKeyframes || item.pc.isKeyframesCall,
               [],
               allowExternalFocus,
-              { emitFindings: false, ...encForwardOpts }
+              { emitFindings: false, ...encForwardOpts },
+              depth + 1
             );
           }
         }
@@ -18340,7 +18544,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             for (const { pc: npc, inKeyframes: nKf } of item.grp.nestedStyledCalls || []) {
               if (!scannedStyledCalls.has(npc) && !isInsideTemplateStaticCss(npc.callStart, npc.callEnd)) {
                 scannedStyledCalls.add(npc);
-                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus, encForwardOpts);
+                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
                 pushStyledObjCallRange(npc.argsStart - 1, npc.callEnd);
               }
             }
@@ -18357,7 +18561,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (item.kind === "styledCall") {
             if (!scannedStyledCalls.has(item.pc) && !isInsideTemplateStaticCss(item.pc.callStart, item.pc.callEnd)) {
               scannedStyledCalls.add(item.pc);
-              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus, encForwardOpts);
+              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
               pushStyledObjCallRange(item.pc.argsStart - 1, item.pc.callEnd);
             }
           }
@@ -18366,13 +18570,13 @@ export function scanUiContent(raw, filePath, options = {}) {
         for (const fpc of fallbackStyledCalls) {
           if (!scannedStyledCalls.has(fpc) && !isInsideTemplateStaticCss(fpc.callStart, fpc.callEnd)) {
             scannedStyledCalls.add(fpc);
-            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus, encForwardOpts);
+            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus, encForwardOpts, depth + 1);
             pushStyledObjCallRange(fpc.argsStart - 1, fpc.callEnd);
           }
         }
 
         for (const [ss, se] of subScopes) {
-          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, { ...scanOpts, ...encForwardOpts });
+          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, { ...scanOpts, ...encForwardOpts }, depth + 1);
         }
       };
 
@@ -20529,6 +20733,45 @@ export function runHookStdin(rawStdin, options = {}) {
     return null;
   };
 
+  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
+  const isCursorPayload =
+    fmtOpt === "cursor" ||
+    (!fmtOpt &&
+      (payload?.hook_event_name === "postToolUse" ||
+        payload?.hook_event_name === "preToolUse" ||
+        payload?.hook_event_name === "afterFileEdit" ||
+        payload?.hook_event_name === "beforeFileEdit" ||
+        Array.isArray(payload?.workspace_roots)));
+  const emitHookAnalysisError = (err) => {
+    const errMsg = `DSAF hook analysis failed on ${basename(filePath)}: ${escCtl(safeErr(err))}`;
+    if (isPreEdit) {
+      return isCursorPayload
+        ? {
+            permission: "deny",
+            decision: "deny",
+            reason: errMsg,
+            additional_context: errMsg,
+          }
+        : {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: errMsg,
+              additionalContext: errMsg,
+            },
+          };
+    }
+    if (isCursorPayload) {
+      return { additional_context: errMsg };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext: errMsg,
+      },
+    };
+  };
+
   let res;
   let proposedContent = null;
   if (isPreEdit) {
@@ -20626,8 +20869,8 @@ export function runHookStdin(rawStdin, options = {}) {
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
       });
-    } catch {
-      return {};
+    } catch (err) {
+      return emitHookAnalysisError(err);
     }
   } else {
     let postLst = null;
@@ -20670,8 +20913,9 @@ export function runHookStdin(rawStdin, options = {}) {
           ? { externalCssBlocks: preloadedDsCss }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
       });
-    } catch {
-      return {};
+    } catch (err) {
+      if (err?.code === "ENOENT") return {};
+      return emitHookAnalysisError(err);
     }
   }
   let gatedActive = res.active;
@@ -20713,15 +20957,6 @@ export function runHookStdin(rawStdin, options = {}) {
       : "Unused-Ignore";
   const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
   const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}`;
-  const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
-  const isCursorPayload =
-    fmtOpt === "cursor" ||
-    (!fmtOpt &&
-      (payload?.hook_event_name === "postToolUse" ||
-        payload?.hook_event_name === "preToolUse" ||
-        payload?.hook_event_name === "afterFileEdit" ||
-        payload?.hook_event_name === "beforeFileEdit" ||
-        Array.isArray(payload?.workspace_roots)));
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -29779,6 +30014,52 @@ function runSelfTest() {
         assert.equal(r19CliJson.counts.waived, 0, "R19-ENG-M2: tier='floor' counts.waived must be 0");
         assert.equal(r19CliJson.waivers.waived, 0, "R19-ENG-M2: tier='floor' waivers.waived must be 0");
         assert.equal(r19CliJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not be flagged unused at tier='floor'");
+
+        // R20-SEC-H1: pre-edit analysis error fails closed (deny) for both Claude and Cursor payloads; post-edit emits warning context
+        const r20ErrFile = join(r18CfgOffDir, "r20-err.css");
+        writeFileSync(r20ErrFile, ".ok { color: inherit; }\n");
+        const r20PreClaude = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r20ErrFile, content: ".ok { color: inherit; }" } }),
+          { dsCss: "   " }
+        );
+        assert.equal(r20PreClaude?.hookSpecificOutput?.permissionDecision, "deny", "R20-SEC-H1: pre-edit analysis failure must fail closed");
+        const r20PreCursor = runHookStdin(
+          JSON.stringify({ hook_event_name: "preToolUse", tool_input: { file_path: r20ErrFile, content: ".ok { color: inherit; }" } }),
+          { dsCss: "   " }
+        );
+        assert.equal(r20PreCursor?.decision, "deny", "R20-SEC-H1: cursor pre-edit analysis failure must deny");
+        const r20PostClaude = runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: r20ErrFile } }),
+          { dsCss: "   " }
+        );
+        assert.ok(/hook analysis failed/i.test(r20PostClaude?.hookSpecificOutput?.additionalContext || ""), "R20-SEC-H1: post-edit error emits context");
+
+        // R20-SEC-M1: deep alternation in isStaticallyFalsySvelteExpr returns false safely without stack overflow
+        const deepFalsy = "x || (y && ".repeat(60) + "false" + ")".repeat(60);
+        assert.equal(isStaticallyFalsySvelteExpr(deepFalsy), false, "R20-SEC-M1: bounded recursion stops safely without overflow");
+
+        // R20-SEC-M2 / M3 / M4: deep ternary chains + paren-wrapped < comparisons + 1k-arg cn(...) remain linear
+        const deepStyledTern = Array.from({ length: 1800 }, (_, i) => `c${i} ? \`.a${i} { color: inherit; }\``).join(" : ") + " : `.last { color: inherit; }`";
+        const r20PerfSrc =
+          `const Box = styled.div\`\${${deepStyledTern}}\`;\n` +
+          `const cmp = ${Array.from({ length: 1800 }, (_, i) => `fn(x${i} < y${i})`).join(" < ")};\n` +
+          `const nestedCmp = ${"a < (".repeat(1500)}0${")".repeat(1500)};\n` +
+          `const cls = cn(${Array.from({ length: 1000 }, (_, i) => `"p-${i % 8} text-red-${i}"`).join(", ")});\n` +
+          `export const View = () => <div className={cls}>${"<p>text</p>".repeat(400)}</div>;\n`;
+        const tR20 = performance.now();
+        scanUiContent(r20PerfSrc, "R20Perf.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR20 < 800, "R20-SEC-M2/M3/M4: pathological ternary/generic/cn/prose inputs must scan in <800ms");
+
+        // R20-ENG-M1 / L1: profile promotions/demotions stamp final tier on waived findings consistently with active findings
+        const r20TransCss = join(r18CfgOffDir, "r20-waived-trans.css");
+        writeFileSync(r20TransCss, "/* dsaf-ignore dsaf/no-transition-all -- legacy animation fallback */\n.anim { transition: all 0.2s; }\n");
+        const r20FloorTrans = checkTarget(r20TransCss, { tier: "floor", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r20FloorTrans.waived.length, 0, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must not appear under tier='floor'");
+        assert.equal(r20FloorTrans.counts.waived, 0, "R20-ENG-M1: counts.waived must be 0 under tier='floor'");
+        const r20ReflexTrans = checkTarget(r20TransCss, { tier: "reflex", profile: "wcag22-aa", dsCss: false });
+        assert.equal(r20ReflexTrans.waived.length, 1, "R20-ENG-L1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
+        assert.equal(r20ReflexTrans.waived[0].tier, "reflex", "R20-ENG-L1: waived item has stamped tier='reflex'");
+        assert.equal(r20ReflexTrans.counts.waived, 1, "R20-ENG-L1: counts.waived must be 1 under tier='reflex'");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -30287,9 +30568,13 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   // ponytail: library default stays "strict" (every Floor rule plus axe best-practice rules) so programmatic callers are unchanged; every CLI passes its --profile.
   const profile = effectiveProfile || "strict";
   // Reassigned, not splice(...spread): a spread of > ~125k findings overflows the call stack (20k-file repos).
-  if (profile !== "strict" || effectiveRuleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
+  if (profile !== "strict" || effectiveRuleSet) {
+    allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
+    allWaived = applyGateProfile(allWaived, profile, { ruleSet: effectiveRuleSet || null });
+  }
   if (cfg) {
     allActive = applyConfigRules(allActive, cfg);
+    allWaived = applyConfigRules(allWaived, cfg);
     const dropUnusedRule = cfg.rules?.["dsaf/unused-ignore"] === "off";
     const dropMalformedRule = cfg.rules?.["dsaf/waiver-malformed"] === "off";
     if (dropUnusedRule || dropMalformedRule) {

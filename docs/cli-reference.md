@@ -33,7 +33,7 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 |---|---|
 | `runtime` | `dsaf runtime <target-or-url> [options]` — Launches Playwright verification across Chromium, Firefox, or WebKit (`--browser`), viewports (`--extended-viewports`), `--storybook`, `--shard`, `--concurrency`, `--actions`, `--brand`, `--routes`, `--mask`, `--cdp`, `--lighthouse`, `--no-sandbox`, and `--same-origin-only`. |
 | `inspect` | `dsaf inspect (<target-or-url> \| --cdp <port\|url> [--target <match>]) [--selector <selector>] [--patch <css>] [--interactive] [--json]` — Inspects a single live DOM element or primary landmark/control (piercing open Shadow DOM) for box model, typography, WCAG/APCA contrast, CSS variables, and ARIA state (`<target-or-url>` and `--cdp` are mutually exclusive). |
-| `craft-slop` | `dsaf craft-slop [snapshot.json] [--brand <DESIGN.md>] [--json]` — Evaluates deterministic visual craft checks (concentric radii, sibling control rhythm, typography) and the advisory `0..100` AI-slop score. |
+| `craft-slop` | `dsaf craft-slop <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json]` — Evaluates deterministic visual craft checks (concentric radii, sibling control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
 ## 4. Governance, baselines, and diffs
 

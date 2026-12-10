@@ -402,6 +402,11 @@ function loadCustomPersonas(absTarget, customPath) {
   const customList = [];
   for (const file of candidates) {
     if (!existsSync(file)) throw new Error(`Custom personas file not found: ${file}`);
+    const customSt = statSync(file);
+    if (!customSt.isFile()) throw new Error(`Custom personas path is not a regular file: ${file}`);
+    if (customSt.size > 2_000_000) {
+      throw new Error(`Custom personas file exceeds 2 MB safety limit (${customSt.size} bytes): ${file}`);
+    }
     let parsed;
     try {
       parsed = JSON.parse(readFileSync(file, "utf8"));
