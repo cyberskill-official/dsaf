@@ -13,11 +13,11 @@ This document defines `@cyberskill/dsaf`'s versioning policy, distribution chann
 
 | Channel | Purpose | Updated by |
 |---|---|---|
-| npm dist-tag `next` | Pre-general-availability releases | Publish workflow while `publishConfig.tag` in `package.json` is `next` |
-| npm dist-tag `latest` | Default install channel (`npx @cyberskill/dsaf`) | Publish workflow on stable releases (also mirrored during `next` pre-releases so plain installs pull current fixes) |
-| npm dist-tag `maintenance-v<major>` | Backported fixes to older annual lines | Publish workflow when publishing an older major version |
-| Git tag `vX.Y.Z` | Immutable per-release tag | Publish workflow after npm publication succeeds |
-| Git tag `v2026` | Floating major Action reference (`@v2026`) | Publish workflow following stable `latest` releases on the active annual line |
+| npm dist-tag `latest` | Default general-availability install channel (`npx @cyberskill/dsaf`) | Manual release workflow (`publish.yml`) |
+| npm dist-tag `next` | Optional pre-releases (`-next.N` or `publishConfig.tag: "next"`) | Manual release workflow (`publish.yml`) |
+| npm dist-tag `maintenance-v<major>` | Backported fixes to older annual lines | Manual release workflow (`publish.yml`) |
+| Git tag `vX.Y.Z` | Immutable per-release tag | Manual release workflow (`publish.yml`) after npm publication succeeds |
+| Git tag `v2026` | Floating major Action reference (`@v2026`) | Manual release workflow (`publish.yml`) following `latest` releases on the active annual line |
 
 ## Continuous Integration and branch protection
 
@@ -32,41 +32,39 @@ Every push to `main` or `release/**` and every pull request targeting `main` run
 
 Repository rulesets require all 12 checks to pass via pull request before merging into `main`.
 
-## Automated release pipeline (`publish.yml`)
+## Manual release pipeline (`publish.yml`)
 
-Publishing runs via `.github/workflows/publish.yml` whenever a commit merged to `main` updates `package.json` (or via manual dispatch on `main`). Releases proceed only when no `v<version>` Git tag exists yet.
+Merging pull requests into `main` runs `ci.yml` only — **never** npm publish, tag creation, GitHub Pages deployment, or `cyberskill-official/plugins` dispatch. Releases run exclusively via manual `workflow_dispatch` on **`Release (npm, Tag, Pages & Plugins)`** (filename `.github/workflows/publish.yml`, retained for npm OIDC Trusted Publishing).
 
-1. **`plan`:** Confirms `v<version>` does not yet exist; skips cleanly if already tagged.
-2. **`ci`:** Re-runs the complete 12-job `ci.yml` matrix on the target commit.
-3. **`publish`:** Waits for manual reviewer approval on the `npm-release` GitHub environment, then:
+### Inputs (`workflow_dispatch`)
+
+- `version` (optional): explicit `YYYY.M.N` version to bump to. Leave blank to release an already-bumped untagged `package.json` version, or automatically compute the next monotonic CalVer `YYYY.M.(INT+1)` when `package.json`'s version is already tagged.
+- `dry_run` (default `false`): verifies version bump/preflight or CI without opening PRs, publishing npm, tagging, or deploying Pages.
+- `skip_pages` (default `false`): skips the `deploy-pages` (`workflow_call`) job for this release.
+
+### Pipeline stages
+
+1. **`plan`:** Confirms `refs/heads/main`. If `version` is supplied or `v<current>` already exists on `origin`, selects `mode=prepare`; otherwise selects `mode=release` and fails fast unless `bump-version.mjs --check`, `sync-claude-plugin.mjs --check`, and `RELEASE_NOTES.md` (`## v<version>`) all pass.
+2. **`prepare` (`mode=prepare` — Run #1):** Runs `node scripts/bump-version.mjs <target> --release-notes` (updating all version pins, `plugins/dsaf/`, generated rule docs, and `RELEASE_NOTES.md`), creates a GitHub-verified signed commit via `scripts/signed-commit.mjs` (`createCommitOnBranch`), opens PR `chore(release): v<target>`, waits for `commit-identity` and squash-merges via the `CyberSkill Plugins Sync` GitHub App, and dispatches Run #2 (`publish.yml` on the new `main` SHA). Falls back cleanly to leaving the signed PR open if the App lacks repo write/actions access.
+3. **`ci` (`mode=release` — Run #2):** Re-runs the complete 12-job `ci.yml` matrix on the exact release commit SHA.
+4. **`publish`:** Waits for manual reviewer approval on the `npm-release` GitHub environment, then:
    - Executes `npm test` and verifies `package.json#files` excludes repository-only folders (`docs/`, `fixtures/`, `scripts/`, `examples/`, `benchmarks/`, `tests/`, `.github/`, `.claude-plugin/`, `plugins/`, `action.yml`).
-   - Resolves the target npm dist-tag (`next`, `maintenance-v<major>`, or `latest`) and checks whether the floating major tag should advance.
+   - Resolves the target npm dist-tag (`latest`, `next`, or `maintenance-v<major>`) and checks whether the floating major tag should advance.
    - Publishes via npm `11.5.1+` trusted publishing (`npm publish --provenance --access public --tag <dist-tag>`) using OpenID Connect (OIDC) without stored npm tokens.
-   - During the pre-release period, aligns the `latest` dist-tag to the newly published version.
-4. **`tag-and-release`:** Creates tag `v<version>` and publishes the GitHub Release using the matching `RELEASE_NOTES.md` entry.
-5. **`update-floating-tag`:** Moves `v<major>` (`v2026`) forward on eligible stable releases.
-6. **`notify-plugins`:** Dispatches update notifications to downstream plugin registries after tagging and publishing.
+5. **`tag-and-release`:** Creates tag `v<version>` and publishes the GitHub Release with `dsaf-v<version>.plugin`, `dsaf-v<version>-plugin.zip`, and `SHA256SUMS.txt` using the matching `RELEASE_NOTES.md` entry.
+6. **Post-release fan-out (parallel):**
+   - **`update-floating-tag`:** Moves `v<major>` (`v2026`) forward on eligible `latest` releases (using `secrets.FLOATING_TAG_TOKEN` when `lock-tags` protects tags, warning softly on `GH013`).
+   - **`deploy-pages`:** Calls `.github/workflows/pages.yml` (`workflow_call`) to build and deploy `https://dsaf.cyberskill.world/` (`pages.yml` also supports manual `workflow_dispatch` for docs-only hotfixes, with zero `push: [main]` triggers).
+   - **`notify-plugins`:** Dispatches `sync-plugin` to `cyberskill-official/plugins`.
+7. **`summary`:** Writes release links and job statuses to `$GITHUB_STEP_SUMMARY`.
 
-Manual local publishing via `npm publish` ignores `publishConfig.tag` on npm 12 — always pass `--tag next` explicitly if running manually during pre-release.
+## Releasing a new version
 
-## Release workflow
-
-### 1. Pre-release (`next`)
-
-1. Bump the version across all markers with `node scripts/bump-version.mjs <version>` and add the `## v<version>` section in `RELEASE_NOTES.md`.
-2. Verify `npm test` finishes with `ALL_DSAF_ISOLATION_AND_INTEGRITY_CHECKS_PASSED`.
-3. Merge to `main` via pull request, then approve the `npm-release` deployment in GitHub Actions.
-4. Confirm `npm view @cyberskill/dsaf dist-tags` reflects the new version.
-
-### 2. Soak period
-
-Pre-release versions soak on `next` for at least 7 days with zero open `regression`-labeled issues and green accuracy checks before promoting to general availability.
-
-### 3. Stable general availability (`latest`)
-
-1. Update `publishConfig.tag` in `package.json` to `"latest"` (or remove it), bump the version, update `RELEASE_NOTES.md`, verify `npm test`, and merge to `main`.
-2. Approve the `npm-release` deployment; the workflow publishes to `latest`, creates the GitHub Release, and advances `v2026`.
-3. Verify `npm view @cyberskill/dsaf dist-tags` and `git ls-remote origin refs/tags/v2026`.
+1. Merge feature/fix PRs to `main` (merges stay silent: CI only).
+2. Open **Actions → Release (npm, Tag, Pages & Plugins) → Run workflow** on `main`:
+   - **1-click flow:** leave `version` blank (or enter an explicit `YYYY.M.N`) and click **Run workflow**. Run #1 creates/merges the signed version-bump PR and triggers Run #2; approve `npm-release` when prompted.
+   - **Manual PR prep flow (when editing `RELEASE_NOTES.md` by hand):** run `node scripts/bump-version.mjs --next --release-notes`, refine `RELEASE_NOTES.md`, verify `npm test`, merge via PR, then run **`Release (npm, Tag, Pages & Plugins)`** on `main` and approve `npm-release`.
+3. Verify `npm view @cyberskill/dsaf dist-tags` and `https://dsaf.cyberskill.world/`.
 
 ## Rollback procedure
 

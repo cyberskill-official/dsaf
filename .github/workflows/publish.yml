@@ -1,13 +1,26 @@
-name: Publish to npm (OIDC)
+name: Release (npm, Tag, Pages & Plugins)
 
-# A release starts when a commit on main carries a package.json version that has no git tag yet (the merged version-bump
-# pull request), or by hand (workflow_dispatch on main). After the npm-release approval this workflow publishes to npm,
-# then creates the tag and the GitHub Release itself. Do not push v*.*.* tags by hand.
+# Manual-only release pipeline on main (filename kept as publish.yml for npm OIDC Trusted Publishing):
+# - Run #1 (mode=prepare): when `version` is passed or package.json is already tagged, bumps versions everywhere,
+#   syncs plugins/ + RELEASE_NOTES.md, creates a signed commit PR, squash-merges to main (via App token), and
+#   dispatches Run #2 on the new main SHA.
+# - Run #2 (mode=release): preflight -> full ci.yml -> npm-release approval + OIDC publish -> tag & GitHub Release
+#   -> parallel [floating v2026 tag, GitHub Pages, cyberskill-official/plugins dispatch] -> step summary.
 on:
-  push:
-    branches: [main]
-    paths: [package.json]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional YYYY.M.N version to bump to (leave blank to release untagged package.json, or auto-bump next CalVer if already tagged)'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Run preflight/CI without creating PRs, publishing npm, tagging, or deploying Pages'
+        type: boolean
+        default: false
+      skip_pages:
+        description: 'Skip GitHub Pages deployment for this release'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -16,51 +29,283 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Cheap gate: nothing below runs (and nobody is asked to approve) unless package.json names an untagged version.
   plan:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      release: ${{ steps.plan.outputs.release }}
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
       - id: plan
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2; exit 1
-          fi
-          tag="v$(node -p 'require("./package.json").version')"
-          if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'; then
-            echo "ERROR: invalid release tag '$tag'." >&2; exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          set +e
-          git ls-remote --exit-code --tags origin -- "refs/tags/$tag" >/dev/null 2>&1
-          RC=$?
-          set -e
-          if [ "$RC" -eq 0 ]; then
-            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag already exists: nothing to release."
-          elif [ "$RC" -eq 2 ]; then
-            echo "release=true" >> "$GITHUB_OUTPUT"; echo "$tag has no tag yet: releasing."
-          else
-            echo "ERROR: git ls-remote failed with exit code $RC." >&2
-            exit "$RC"
+            echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2
+            exit 1
           fi
 
-  # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke) for this exact SHA.
+          cur_ver="$(node -p 'require("./package.json").version')"
+          req_ver="${INPUT_VERSION#v}"
+          req_ver="$(printf '%s' "$req_ver" | tr -d '[:space:]')"
+
+          check_tag_absent() {
+            local tag_name="$1"
+            set +e
+            git ls-remote --exit-code --tags origin -- "refs/tags/${tag_name}" >/dev/null 2>&1
+            local rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              return 1
+            elif [ "$rc" -eq 2 ]; then
+              return 0
+            else
+              echo "ERROR: git ls-remote failed with exit code $rc." >&2
+              exit "$rc"
+            fi
+          }
+
+          if [ -n "$req_ver" ] && [ "$req_ver" != "$cur_ver" ]; then
+            if ! printf '%s\n' "$req_ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'; then
+              echo "ERROR: invalid release version '$req_ver'." >&2
+              exit 1
+            fi
+            if ! check_tag_absent "v${req_ver}"; then
+              echo "ERROR: tag v${req_ver} already exists on origin." >&2
+              exit 1
+            fi
+            echo "mode=prepare" >> "$GITHUB_OUTPUT"
+            echo "version=${req_ver}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${req_ver}" >> "$GITHUB_OUTPUT"
+            echo "Plan: mode=prepare target=v${req_ver} (requested version differs from package.json ${cur_ver})."
+            exit 0
+          fi
+
+          if check_tag_absent "v${cur_ver}"; then
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "version=${cur_ver}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${cur_ver}" >> "$GITHUB_OUTPUT"
+            echo "Plan: mode=release target=v${cur_ver} (untagged version on main). Running preflight..."
+            node scripts/bump-version.mjs --check
+            node scripts/sync-claude-plugin.mjs --check
+            notes_body="$(awk -v h="## v${cur_ver}" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | tr -d '[:space:]')"
+            if [ -z "$notes_body" ]; then
+              echo "ERROR: RELEASE_NOTES.md section '## v${cur_ver}' has no body." >&2
+              exit 1
+            fi
+            exit 0
+          fi
+
+          if [ -n "$req_ver" ]; then
+            echo "ERROR: tag v${cur_ver} already exists on origin. Leave version blank to auto-bump or specify a newer version." >&2
+            exit 1
+          fi
+
+          next_ver="$(node -e '
+            const cur = require("./package.json").version;
+            const m = /^(\d{4})\.(1[0-2]|[1-9])\.([1-9]\d*)(?:-.*)?$/.exec(cur);
+            if (!m) { console.error("Current version is not CalVer YYYY.M.INT:", cur); process.exit(1); }
+            const now = new Date();
+            console.log(`${now.getUTCFullYear()}.${now.getUTCMonth() + 1}.${Number.parseInt(m[3], 10) + 1}`);
+          ')"
+          if ! check_tag_absent "v${next_ver}"; then
+            echo "ERROR: computed next CalVer tag v${next_ver} already exists on origin." >&2
+            exit 1
+          fi
+          echo "mode=prepare" >> "$GITHUB_OUTPUT"
+          echo "version=${next_ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${next_ver}" >> "$GITHUB_OUTPUT"
+          echo "Plan: mode=prepare target=v${next_ver} (v${cur_ver} is already tagged)."
+
+  prepare:
+    needs: plan
+    if: needs.plan.outputs.mode == 'prepare'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Bump version, sync plugins, and prepare release notes
+        env:
+          TARGET_VER: ${{ needs.plan.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node scripts/bump-version.mjs "$TARGET_VER" --release-notes
+          node scripts/bump-version.mjs --check
+          node scripts/sync-claude-plugin.mjs --check
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "=== [DRY RUN] Modified files for v${TARGET_VER} ==="
+            git status --short
+            {
+              echo "### [DRY RUN] Prepare Release \`v${TARGET_VER}\`"
+              echo ""
+              echo "Version bump, plugin sync, and \`RELEASE_NOTES.md\` parity passed locally without creating a PR."
+              echo ""
+              echo "\`\`\`text"
+              git status --short
+              echo "\`\`\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check GitHub App credentials for auto-merge and release dispatch
+        id: app_check
+        if: inputs.dry_run != true
+        env:
+          APP_ID: ${{ secrets.RELEASE_APP_ID || secrets.PLUGINS_SYNC_APP_ID }}
+          APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PLUGINS_SYNC_APP_ID / PLUGINS_SYNC_APP_PRIVATE_KEY not configured on this repo; will open signed PR for manual merge."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate GitHub App installation token
+        id: app_token
+        if: inputs.dry_run != true && steps.app_check.outputs.configured == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID || secrets.PLUGINS_SYNC_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
+          owner: cyberskill-official
+          repositories: ${{ github.event.repository.name }}
+      - name: Create signed release PR, auto-merge, and trigger Release run
+        if: inputs.dry_run != true
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          DEFAULT_TOKEN: ${{ github.token }}
+          TARGET_VER: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SKIP_PAGES: ${{ inputs.skip_pages }}
+          BASE_SHA: ${{ github.sha }}
+        run: |
+          branch="release/${TAG}"
+          signed_by_app=false
+          commit_ok=false
+
+          if [ -n "$APP_TOKEN" ]; then
+            if GH_TOKEN="$APP_TOKEN" node scripts/signed-commit.mjs \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --branch "$branch" \
+              --message "chore(release): ${TAG}"; then
+              signed_by_app=true
+              commit_ok=true
+            else
+              echo "::warning::GitHub App token could not push signed commit to ${GITHUB_REPOSITORY}; falling back to GITHUB_TOKEN."
+            fi
+          fi
+
+          if [ "$commit_ok" != "true" ]; then
+            GH_TOKEN="$DEFAULT_TOKEN" node scripts/signed-commit.mjs \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --branch "$branch" \
+              --message "chore(release): ${TAG}"
+          fi
+
+          pr_token="$DEFAULT_TOKEN"
+          if [ "$signed_by_app" = "true" ]; then
+            pr_token="$APP_TOKEN"
+          fi
+
+          pr_url="$(GH_TOKEN="$pr_token" gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json url --jq '.[0].url' 2>/dev/null || true)"
+          if [ -z "$pr_url" ]; then
+            if ! pr_url="$(GH_TOKEN="$pr_token" gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "chore(release): ${TAG}" \
+              --body "Automated release preparation for \`${TAG}\`.")"; then
+              pr_token="$DEFAULT_TOKEN"
+              signed_by_app=false
+              pr_url="$(GH_TOKEN="$pr_token" gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json url --jq '.[0].url')"
+              if [ -z "$pr_url" ]; then
+                pr_url="$(GH_TOKEN="$pr_token" gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+                  --title "chore(release): ${TAG}" \
+                  --body "Automated release preparation for \`${TAG}\`.")"
+              fi
+            fi
+          fi
+          echo "Release PR: $pr_url"
+
+          if [ "$signed_by_app" != "true" ]; then
+            {
+              echo "### Release PR Opened: \`${TAG}\`"
+              echo ""
+              echo "- **Pull Request:** ${pr_url}"
+              echo "- **Next step:** Merge the PR into \`main\`, then click **Run workflow** on \`Release (npm, Tag, Pages & Plugins)\`."
+              echo "- **Tip:** Grant \`CyberSkill Plugins Sync\` (\`Contents: Read & write\`, \`Pull requests: Read & write\`, \`Actions: Read & write\`) on \`${GITHUB_REPOSITORY}\` for 1-click auto-merge and release dispatch."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          for _ in $(seq 1 24); do
+            mstate="$(GH_TOKEN="$APP_TOKEN" gh pr view "$pr_url" --repo "$GITHUB_REPOSITORY" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null || true)"
+            if [ "$mstate" = "CLEAN" ]; then
+              break
+            fi
+            sleep 5
+          done
+
+          merged=false
+          if GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --squash --delete-branch; then
+            for _ in $(seq 1 12); do
+              main_sha="$(GH_TOKEN="$APP_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha 2>/dev/null || true)"
+              if [ -n "$main_sha" ] && [ "$main_sha" != "$BASE_SHA" ]; then
+                merged=true
+                break
+              fi
+              sleep 3
+            done
+          else
+            GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --auto --squash --delete-branch || true
+          fi
+
+          if [ "$merged" = "true" ]; then
+            if GH_TOKEN="$APP_TOKEN" gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref main -f skip_pages="$SKIP_PAGES"; then
+              {
+                echo "### Prepared & Dispatched Release \`${TAG}\`"
+                echo ""
+                echo "- **Merged PR:** ${pr_url}"
+                echo "- **Next step:** Approve \`npm-release\` in the newly dispatched **Release (npm, Tag, Pages & Plugins)** run on \`main\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            else
+              echo "::warning::Merged ${pr_url}, but App token lacked Actions:write to dispatch Run #2 automatically."
+            fi
+          fi
+
+          {
+            echo "### Release PR Ready: \`${TAG}\`"
+            echo ""
+            echo "- **Pull Request:** ${pr_url} (merged=${merged})"
+            echo "- **Next step:** Once merged into \`main\`, run **Release (npm, Tag, Pages & Plugins)** on \`main\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Publishing is gated on the full CI suite (verify matrix + Playwright runtime + action smoke + accuracy) for this exact SHA.
   ci:
     needs: plan
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.mode == 'release'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   publish:
     needs: [plan, ci]
+    if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true
     runs-on: ubuntu-latest
     # Give this environment required reviewers (Settings > Environments) and name it in the npm trusted publisher,
     # so a tag push alone cannot publish.
@@ -132,7 +377,6 @@ jobs:
             });
 
             let npmTag = "latest";
-            // Calendar versions carry no pre-release suffix: package.json publishConfig.tag names the channel until general availability.
             const channel = pkg.publishConfig?.tag;
             const behindAnyStable = stableTags.some((t) => compareSemver(pkgTag, t) === -1);
             if (pPkg.pre.length > 0) {
@@ -143,9 +387,7 @@ jobs:
               npmTag = channel;
             }
 
-            // The tag is created by this workflow after the publish, from the package.json version.
             const shouldUpdate = pPkg.pre.length === 0 && npmTag === "latest";
-
             const npmTagRe = /^[A-Za-z0-9._-]+$/;
             if (!npmTagRe.test(String(npmTag)) || /[\r\n]/.test(String(npmTag)) || /[\r\n]/.test(String(major))) {
               console.error(`Invalid release metadata for GITHUB_OUTPUT: npm_tag=${JSON.stringify(npmTag)} major=${JSON.stringify(major)}`);
@@ -175,7 +417,6 @@ jobs:
             console.log(`Bundled npm v${ver} satisfies >= 11.5.1 OIDC Trusted Publishing requirement.`);
           '
       - name: Refuse a commit that is not on main
-        # ponytail: main only; a maintenance line (maintenance-v<major>) needs its branch added here first.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -189,21 +430,15 @@ jobs:
           NPM_TAG: ${{ steps.release_meta.outputs.npm_tag }}
         run: |
           version="$(node -p 'require("./package.json").version')"
-          # A re-run after a failed tag-and-release job must not fail here: the version is already on npm.
           if [ "$(npm view "@cyberskill/dsaf@$version" version 2>/dev/null)" = "$version" ]; then
             echo "::notice::@cyberskill/dsaf@$version is already on npm; skipping the publish step."
           else
             npm publish --provenance --access public --tag "$NPM_TAG"
           fi
       - name: Point latest at this version while the channel is next
-        # Until general availability every release goes to `next`, and there is no stable line for `latest` to stay on,
-        # so `latest` follows it: the npm page and a plain `npm install` then show the current version.
-        # ponytail: skipped once publishConfig.tag is `latest` (the publish itself sets the tag then). Needs the
-        # dist-tag permission on the npm trusted publisher; without it this step warns and the release continues.
         if: steps.release_meta.outputs.promote_latest == 'true'
         run: |
           version="$(node -p 'require("./package.json").version')"
-          # The registry lists a new version some minutes after the publish call returns.
           for i in $(seq 1 45); do
             [ "$(npm view "@cyberskill/dsaf@$version" version 2>/dev/null)" = "$version" ] && break
             sleep 20
@@ -214,10 +449,9 @@ jobs:
             echo "::warning::Could not move the latest dist-tag to $version. Run: npm dist-tag add @cyberskill/dsaf@$version latest"
           fi
 
-  # Runs only after a successful publish: creates the tag on the released commit and the GitHub Release from
-  # RELEASE_NOTES.md. A tag created with the workflow token does not start another workflow run.
   tag-and-release:
     needs: [plan, publish]
+    if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -225,7 +459,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Package plugin archive for direct Claude upload
+      - name: Package plugin archive and checksums for direct Claude upload
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
@@ -257,6 +491,7 @@ jobs:
                       zf.write(full, rel)
           print(f"Packaged {len(entries)} files into {plugin_out} and {zip_out}")
           PY
+          (cd "$RUNNER_TEMP" && sha256sum "dsaf-${TAG}.plugin" "dsaf-${TAG}-plugin.zip" > SHA256SUMS.txt)
       - name: Create tag and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -268,15 +503,15 @@ jobs:
           pre=""; if [ "$IS_PRERELEASE" = "true" ]; then pre="--prerelease"; fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" "$RUNNER_TEMP/SHA256SUMS.txt"
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
-              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" "$RUNNER_TEMP/SHA256SUMS.txt"
           fi
 
   update-floating-tag:
-    needs: [publish, tag-and-release]
-    if: needs.publish.outputs.should_update_floating == 'true'
+    needs: [plan, publish, tag-and-release]
+    if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true && needs.publish.outputs.should_update_floating == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -284,6 +519,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
+          token: ${{ secrets.FLOATING_TAG_TOKEN || github.token }}
       - name: Update floating major tag (${{ needs.publish.outputs.major }})
         env:
           MAJOR: ${{ needs.publish.outputs.major }}
@@ -292,10 +528,27 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f "$MAJOR" "$TARGET_SHA"
-          git push origin "refs/tags/$MAJOR" --force
+          if ! push_out=$(git push origin "refs/tags/$MAJOR" --force 2>&1); then
+            echo "$push_out"
+            if printf '%s\n' "$push_out" | grep -qE "GH013|protected ref|without .*workflows.* permission"; then
+              echo "::warning::Could not force-move protected floating tag ${MAJOR} with the default token (org ruleset lock-tags). Run as OrganizationAdmin: git fetch --tags origin && git tag -f ${MAJOR} ${TARGET_SHA} && git push origin refs/tags/${MAJOR} --force (or configure secrets.FLOATING_TAG_TOKEN)."
+              exit 0
+            fi
+            exit 1
+          fi
+
+  deploy-pages:
+    needs: [plan, tag-and-release]
+    if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true && inputs.skip_pages != true
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
 
   notify-plugins:
     needs: [plan, publish, tag-and-release]
+    if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -330,3 +583,41 @@ jobs:
           payload="$(jq -nc --arg plugin "dsaf" --arg repo "$GITHUB_REPOSITORY" --arg ref "$TAG" --arg sha "$SHA" \
             '{event_type: "sync-plugin", client_payload: {plugin: $plugin, repo: $repo, ref: $ref, sha: $sha}}')"
           gh api repos/cyberskill-official/plugins/dispatches --method POST --input - <<< "$payload"
+
+  summary:
+    needs: [plan, ci, publish, tag-and-release, update-floating-tag, deploy-pages, notify-plugins]
+    if: always() && needs.plan.outputs.mode == 'release'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Write release summary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CI_RES: ${{ needs.ci.result }}
+          PUB_RES: ${{ needs.publish.result }}
+          NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
+          TAG_RES: ${{ needs.tag-and-release.result }}
+          FLOAT_RES: ${{ needs.update-floating-tag.result }}
+          MAJOR: ${{ needs.publish.outputs.major }}
+          PAGES_RES: ${{ needs.deploy-pages.result }}
+          PAGE_URL: ${{ needs.deploy-pages.outputs.page_url }}
+          PLUGINS_RES: ${{ needs.notify-plugins.result }}
+        run: |
+          {
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "### [DRY RUN] Release Preflight & CI — \`${TAG}\`"
+            else
+              echo "### Release Summary — \`${TAG}\`"
+            fi
+            echo ""
+            echo "| Step | Result | Details |"
+            echo "|---|---|---|"
+            echo "| CI (\`ci.yml\`) | ${CI_RES} | Verified release SHA |"
+            echo "| npm Publish | ${PUB_RES} | https://www.npmjs.com/package/@cyberskill/dsaf/v/${VERSION} (\`${NPM_TAG:-n/a}\`) |"
+            echo "| GitHub Release | ${TAG_RES} | https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG} |"
+            echo "| Floating Tag | ${FLOAT_RES} | \`${MAJOR:-n/a}\` |"
+            echo "| GitHub Pages | ${PAGES_RES} | ${PAGE_URL:-https://dsaf.cyberskill.world/} |"
+            echo "| Plugins Hub Sync | ${PLUGINS_RES} | \`cyberskill-official/plugins\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
