@@ -19,13 +19,25 @@ import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseC
 import { compute } from "./compute-scorecard.mjs";
 
 export const DIFF_VERSION = "2026.12.4";
+const MAX_DIFF_JSON_BYTES = 20_000_000;
+
+function readDiffJsonBounded(absPath, label) {
+  const st = statSync(absPath);
+  if (!st.isFile()) {
+    throw new Error(`${label} is not a regular file: ${absPath}`);
+  }
+  if (st.size > MAX_DIFF_JSON_BYTES) {
+    throw new Error(`${label} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
+  }
+  return readFileSync(absPath, "utf8");
+}
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
 function loadScores(path) {
-  const parsed = JSON.parse(readFileSync(resolve(path), "utf8"));
+  const parsed = JSON.parse(readDiffJsonBounded(resolve(path), path));
   if (!isPlainObject(parsed) || parsed.schema !== "dsaf-scores/2" || !isPlainObject(parsed.criteria?.before) || !isPlainObject(parsed.phases?.before)) {
     throw new Error(`${path} is not a valid dsaf-scores/2 scorecard output`);
   }
@@ -768,6 +780,13 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   );
   const list = extractFindingsList(findings);
   if (!opts.allowIncrease && existsSync(absOut)) {
+    const prevStat = statSync(absOut);
+    if (!prevStat.isFile()) {
+      throw new Error(`--write-baseline path is not a regular file: ${absOut}`);
+    }
+    if (prevStat.size > MAX_DIFF_JSON_BYTES) {
+      throw new Error(`Existing baseline ${absOut} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${prevStat.size} bytes).`);
+    }
     let prev = null;
     try {
       prev = JSON.parse(readFileSync(absOut, "utf8"));
@@ -2198,6 +2217,31 @@ function runSelfTest() {
         );
         assert.equal(emptyTolRes.status, 2, `R18-ENG-L2: --ratchet-tolerance ${JSON.stringify(badTol)} must exit 2`);
       }
+
+      // R19-ENG-L3 + R19-SEC-L2: invalid/empty/nonexistent --repo-root exits 2 and >20 MB JSON files are rejected cleanly
+      const r19FindingsPath = join(d6Tmp, "r19-findings.json");
+      const r19BaselinePath = join(d6Tmp, "r19-baseline.json");
+      writeFileSync(r19FindingsPath, JSON.stringify({ findings: [] }));
+      for (const badRoot of ["", "   ", join(d6Tmp, "missing-repo-dir")]) {
+        const badRootRes = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "--write-baseline", r19BaselinePath, "--findings", r19FindingsPath, "--repo-root", badRoot],
+          { encoding: "utf8" }
+        );
+        assert.equal(badRootRes.status, 2, `R19-ENG-L3: --repo-root ${JSON.stringify(badRoot)} must exit 2`);
+      }
+      const hugeJsonPath = join(d6Tmp, "r19-huge.json");
+      writeFileSync(hugeJsonPath, `{"pad":"${"x".repeat(20_050_000)}"}`);
+      assert.throws(
+        () => loadScores(hugeJsonPath),
+        /20 MB safety limit/i,
+        "R19-SEC-L2: >20 MB scorecard must throw safety limit error"
+      );
+      assert.throws(
+        () => readJsonFileStrict(hugeJsonPath, "--findings"),
+        /20 MB safety limit/i,
+        "R19-SEC-L2: >20 MB findings JSON must throw safety limit error"
+      );
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });
@@ -2221,19 +2265,26 @@ function assertReadableRegularFile(rawPath, flagName) {
 
 function readJsonFileStrict(absPath, flagName) {
   try {
-    return JSON.parse(readFileSync(absPath, "utf8"));
+    return JSON.parse(readDiffJsonBounded(absPath, flagName));
   } catch (err) {
+    if (err instanceof Error && (err.message.includes("safety limit") || err.message.includes("not a regular file"))) throw err;
     throw new Error(`Invalid JSON in ${flagName} (${absPath}): ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
 function resolveOptionalRepoRoot(rawDir, fallbackTarget) {
-  const candidate =
-    typeof rawDir === "string" && rawDir.trim()
-      ? rawDir.trim()
-      : typeof fallbackTarget === "string" && fallbackTarget.trim()
-      ? fallbackTarget.trim()
-      : "";
+  if (rawDir !== undefined && rawDir !== null) {
+    const trimmed = typeof rawDir === "string" ? rawDir.trim() : "";
+    if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
+      throw Object.assign(new Error(`Invalid --repo-root directory ${JSON.stringify(rawDir)}: expected a non-empty existing directory.`), { exitCode: 2 });
+    }
+    const abs = resolve(trimmed);
+    if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+      throw Object.assign(new Error(`--repo-root directory not found: ${abs}`), { exitCode: 2 });
+    }
+    return abs;
+  }
+  const candidate = typeof fallbackTarget === "string" && fallbackTarget.trim() ? fallbackTarget.trim() : "";
   if (!candidate) return undefined;
   const abs = resolve(candidate);
   return existsSync(abs) && statSync(abs).isDirectory() ? abs : undefined;

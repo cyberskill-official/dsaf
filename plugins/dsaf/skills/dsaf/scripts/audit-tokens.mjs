@@ -17552,6 +17552,18 @@ function runSelfTest() {
       const r18MalScan = scanTarget(r18MalOffCss, { config: { rules: { "dsaf/waiver-malformed": "off" } }, applyGatePolicy: true });
       assert.equal(r18MalScan.ciFindings.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), false, "R18-ENG-M3: dsaf/waiver-malformed: off must clear active");
       assert.equal(r18MalScan.ciFindings.unusedIgnores.length, 0, "R18-ENG-M3: dsaf/waiver-malformed: off must clear unusedIgnores");
+
+      // R19-ENG-L2: --export rejects --fail-on and --sarif-max-results with exit 2
+      const r19ExpTok = join(r18ApplyDir, "export-tokens.json");
+      writeFileSync(r19ExpTok, JSON.stringify({ color: { brand: { $type: "color", $value: "#112233" } } }));
+      for (const badExtra of [["--fail-on", "floor"], ["--sarif-max-results", "5"]]) {
+        const expRej = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), r19ExpTok, "--export", "dtcg", ...badExtra],
+          { encoding: "utf8" }
+        );
+        assert.equal(expRej.status, 2, `R19-ENG-L2: --export ${badExtra.join(" ")} must exit 2`);
+      }
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
@@ -17732,6 +17744,8 @@ function main() {
     if (values["rule-set"] !== undefined) incompatible.push("--rule-set");
     if (values.config !== undefined) incompatible.push("--config");
     if (values["max-file-size"] !== undefined) incompatible.push("--max-file-size");
+    if (values["fail-on"] !== undefined) incompatible.push(`--fail-on=${values["fail-on"]}`);
+    if (values["sarif-max-results"] !== undefined) incompatible.push(`--sarif-max-results=${values["sarif-max-results"]}`);
     if (incompatible.length > 0) {
       console.error(`Error: cannot combine --export with ${incompatible.join(", ")}.`);
       process.exit(2);

@@ -148,7 +148,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 
 ## Finish rules — advisory craft and hygiene notes (18)
 
-Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Note**
+Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Note (except dsaf/unused-ignore: warning)**
 
 | Rule ID | Level | Domains | Context | Description and fix |
 |---|---|---|---|---|

@@ -8097,16 +8097,36 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
   return failAll();
 }
 
+const JSX_SKIP_CACHE = new Map();
+
 export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig = "", minStart = 0) {
   if (s[ltIdx] !== "<" || !isJsxStartAllowedAt(s, ltIdx, lastSig, minStart)) return -1;
+  let limitMap = null;
+  if (s.length >= 256) {
+    let byLim = JSX_SKIP_CACHE.get(s);
+    if (!byLim) byLim = new Map();
+    pushLru(JSX_SKIP_CACHE, s, byLim);
+    limitMap = byLim.get(endLimit);
+    if (!limitMap) limitMap = new Map();
+    pushLru(byLim, endLimit, limitMap, 32);
+    const hit = limitMap.get(ltIdx);
+    if (hit !== undefined) return hit;
+  }
   const jsxStack = [];
+  const openLtPositions = [ltIdx];
+  const failJsx = () => {
+    if (limitMap) {
+      for (const pos of openLtPositions) limitMap.set(pos, -1);
+    }
+    return -1;
+  };
   let i = ltIdx;
   if (s.startsWith("<>", ltIdx)) {
     jsxStack.push("");
     i = ltIdx + 2;
   } else {
     const firstTag = parseMarkupOpenTagCore(s, ltIdx, true);
-    if (!firstTag || firstTag.end > endLimit) return -1;
+    if (!firstTag || firstTag.end > endLimit) return failJsx();
     const tagLower = String(firstTag.tag || "").toLowerCase();
     const isVoidHtml = /^[a-z]/.test(s[ltIdx + 1] || "") && VOID_HTML_TAGS.has(tagLower);
     if (firstTag.selfClosing || isVoidHtml) return firstTag.end;
@@ -8117,7 +8137,7 @@ export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig =
     const ch = s[i];
     if (ch === "{") {
       const sub = findBalancedDelimEndSimple(s, i, "{", "}", true);
-      if (sub === -1 || sub >= endLimit) return -1;
+      if (sub === -1 || sub >= endLimit) return failJsx();
       i = sub + 1;
       continue;
     }
@@ -8125,11 +8145,14 @@ export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig =
       const closeM = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(s.slice(i, Math.min(endLimit, i + 80)));
       if (closeM) {
         const cTag = (closeM[1] || "").toLowerCase();
-        if (!cTag) jsxStack.pop();
-        else {
+        if (!cTag) {
+          jsxStack.pop();
+          openLtPositions.pop();
+        } else {
           for (let k = jsxStack.length - 1; k >= 0; k--) {
             if (jsxStack[k] === cTag) {
               jsxStack.length = k;
+              openLtPositions.length = k;
               break;
             }
           }
@@ -8140,13 +8163,14 @@ export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig =
     }
     if (ch === "<" && s.startsWith("<!--", i)) {
       const ce = s.indexOf("-->", i + 4);
-      if (ce === -1 || ce + 3 > endLimit) return -1;
+      if (ce === -1 || ce + 3 > endLimit) return failJsx();
       i = ce + 3;
       continue;
     }
     if (ch === "<") {
       if (s.startsWith("<>", i)) {
         jsxStack.push("");
+        openLtPositions.push(i);
         i += 2;
         continue;
       }
@@ -8154,14 +8178,21 @@ export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig =
       if (tagObj && tagObj.end <= endLimit) {
         const tagLower = String(tagObj.tag || "").toLowerCase();
         const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagLower);
-        if (!tagObj.selfClosing && !isVoidHtml) jsxStack.push(tagLower);
+        if (!tagObj.selfClosing && !isVoidHtml) {
+          jsxStack.push(tagLower);
+          openLtPositions.push(i);
+        }
         i = tagObj.end;
         continue;
       }
     }
     i++;
   }
-  return jsxStack.length === 0 ? i : -1;
+  if (jsxStack.length === 0) {
+    if (limitMap && i - ltIdx >= 16) limitMap.set(ltIdx, i);
+    return i;
+  }
+  return failJsx();
 }
 
 function isCssTaggedTemplateAt(s, btIdx, minStart) {
@@ -11464,26 +11495,33 @@ export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
   const k = String(rawKey || "").trim();
   if (!k) return "";
   const bal = findBalFn || ((str, oi, oc, cc) => findBalancedDelimEndSimple(str, oi, oc, cc, false));
-  const trimKeyWsAndComments = (s) => {
-    const st = skipJsWsAndComments(s, 0);
-    if (st >= s.length) return "";
-    const en = skipWsAndJsCommentsBack(s, s.length - 1, st, false);
-    return en >= st ? s.slice(st, en + 1) : "";
+  const hasComments = k.includes("//") || k.includes("/*");
+  const trimRange = (a, b) => {
+    if (!hasComments) {
+      while (a < b && /\s/.test(k[a])) a++;
+      while (b > a && /\s/.test(k[b - 1])) b--;
+      return [a, b];
+    }
+    const st = skipJsWsAndComments(k, a, b);
+    if (st >= b) return [b, b];
+    const en = skipWsAndJsCommentsBack(k, b - 1, st, false);
+    return en >= st ? [st, en + 1] : [b, b];
   };
   if (k.startsWith("[") && bal(k, 0, "[", "]") === k.length - 1) {
-    let innerKey = trimKeyWsAndComments(k.slice(1, -1));
-    while (innerKey) {
-      const cut = stripTrailingTsCastEnd(innerKey, 0, innerKey.length, bal);
-      if (cut !== innerKey.length) {
-        innerKey = trimKeyWsAndComments(innerKey.slice(0, cut));
-        continue;
+    let [l, r] = trimRange(1, k.length - 1);
+    while (l < r) {
+      while (l < r && k[l] === "(" && k[r - 1] === ")" && bal(k, l, "(", ")") === r - 1) {
+        [l, r] = trimRange(l + 1, r - 1);
       }
-      if (innerKey.startsWith("(") && bal(innerKey, 0, "(", ")") === innerKey.length - 1) {
-        innerKey = trimKeyWsAndComments(innerKey.slice(1, -1));
+      if (l >= r) break;
+      const cut = stripTrailingTsCastEnd(k, l, r, bal);
+      if (cut !== r) {
+        [l, r] = trimRange(l, cut);
         continue;
       }
       break;
     }
+    const innerKey = k.slice(l, r);
     const staticStrM = /^(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\$]|\$(?!\{))*)`)$/.exec(innerKey);
     if (staticStrM) {
       return (staticStrM[1] ?? staticStrM[2] ?? staticStrM[3] ?? "").replace(/\\(.)/g, "$1");
@@ -11530,8 +11568,9 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   let firstCastPos = -1;
   let hasOuterSwitch = false;
   if (hasCastHint) {
-  const findCloseBrace = (idx) =>
-    findBalFn ? findBalFn(str, idx, "{", "}") : findBalancedDelimEndSimple(str, idx, "{", "}");
+  const findCloseDelim = (idx, openCh, closeCh) =>
+    findBalFn ? findBalFn(str, idx, openCh, closeCh) : findBalancedDelimEndSimple(str, idx, openCh, closeCh);
+  const findCloseBrace = (idx) => findCloseDelim(idx, "{", "}");
   const skipWsAndCommentsTo = (pos) => {
     let pt = pos;
     while (pt < r) {
@@ -11665,6 +11704,14 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
       continue;
     }
     if (c === "(") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeP = findCloseDelim(k, "(", ")");
+        if (closeP !== -1 && closeP < r) {
+          lastSig = isCtrlParenAt(str, k, l, true) ? "control)" : ")";
+          k = closeP;
+          continue;
+        }
+      }
       parenStack.push(isCtrlParenAt(str, k, l, true));
       p++;
       lastSig = "(";
@@ -11672,12 +11719,28 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
       p = Math.max(0, p - 1);
     } else if (c === "[") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeB = findCloseDelim(k, "[", "]");
+        if (closeB !== -1 && closeB < r) {
+          lastSig = "]";
+          k = closeB;
+          continue;
+        }
+      }
       b++;
       lastSig = "[";
     } else if (c === "]") {
       b = Math.max(0, b - 1);
       lastSig = "]";
     } else if (c === "{") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeBr = findCloseDelim(k, "{", "}");
+        if (closeBr !== -1 && closeBr < r) {
+          lastSig = "}";
+          k = closeBr;
+          continue;
+        }
+      }
       br++;
       lastSig = "{";
     } else if (c === "}") {
@@ -22825,6 +22888,29 @@ function runSelfTest() {
       );
       assert.equal(malOffRes.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), false, "R18-ENG-M3: dsaf/waiver-malformed: off must suppress active findings");
       assert.equal(malOffRes.unusedIgnores.length, 0, "R18-ENG-M3: dsaf/waiver-malformed: off must suppress unusedIgnores");
+
+      // R19-SEC-H2 + R19-SEC-M1 regressions: interleaved `(...) as any` casts, computed prop key, and unclosed `,<a>`
+      const castInterleavedAttrs =
+        "(".repeat(4000) +
+        "() => (" +
+        "(".repeat(4000) +
+        '{ style: { color: "#ff00aa !important" } }' +
+        ") as any".repeat(4000) +
+        ")" +
+        ") as any".repeat(4000);
+      const tCastAttrs = performance.now();
+      assert.equal(extractStyledAttrsStyleValueSpans(castInterleavedAttrs, 0, castInterleavedAttrs.length).length, 1);
+      assert.ok(performance.now() - tCastAttrs < 300, "R19-SEC-H2: 4k interleaved (...) as any in extractStyledAttrsStyleValueSpans must finish in <300ms");
+
+      const castPropKey = "[" + "(".repeat(4000) + '"color"' + ") as any".repeat(4000) + "]";
+      const tPropKey = performance.now();
+      assert.equal(unwrapStaticJsPropKey(castPropKey), "color", "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must unwrap to color");
+      assert.ok(performance.now() - tPropKey < 300, "R19-SEC-H2: 4k interleaved casts in unwrapStaticJsPropKey must finish in <300ms");
+
+      const unclosedJsxAttrs = "(0" + ",<a>".repeat(4000) + ")";
+      const tUnclosedJsx = performance.now();
+      assert.equal(extractStyledAttrsStyleValueSpans(unclosedJsxAttrs, 0, unclosedJsxAttrs.length).length, 0);
+      assert.ok(performance.now() - tUnclosedJsx < 300, "R19-SEC-M1: 4k unclosed ,<a> in extractStyledAttrsStyleValueSpans must finish in <300ms");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

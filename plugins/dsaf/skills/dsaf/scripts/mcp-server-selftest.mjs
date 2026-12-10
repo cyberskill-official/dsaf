@@ -1230,6 +1230,23 @@ export async function runMcpSelfTest({
       assert.equal(r18HookCountsJson.passed, true);
       assert.equal(r18HookCountsJson.findings.length, 0);
       assert.equal(r18HookCountsJson.counts.reflex, 0, "R18-ENG-H1: counts.reflex must not leak filtered-out Reflex findings");
+
+      // R19-ENG-M2: dsaf_hook_check tier="floor" + profile="strict" + reportUnusedIgnores=true must align waived/counts.waived/waivers.waived
+      const r19WaivedCss = join(r17McpUnusedDir, "waived-reflex.css");
+      writeFileSync(r19WaivedCss, "/* dsaf-ignore dsaf/hardcoded-color -- intentional brand swatch tint */\n.swatch { color: #ff00aa; }\n");
+      const r19HookWaivedRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7247,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r19WaivedCss, tier: "floor", profile: "strict", reportUnusedIgnores: true } },
+      });
+      assert.equal(r19HookWaivedRes.result.isError, false);
+      const r19HookWaivedJson = JSON.parse(r19HookWaivedRes.result.content[0].text);
+      assert.equal(r19HookWaivedJson.passed, true);
+      assert.equal(r19HookWaivedJson.waived.length, 0, "R19-ENG-M2: MCP tier='floor' must not leak waived Reflex findings");
+      assert.equal(r19HookWaivedJson.counts.waived, 0, "R19-ENG-M2: MCP tier='floor' counts.waived must be 0");
+      assert.equal(r19HookWaivedJson.waivers.waived, 0, "R19-ENG-M2: MCP tier='floor' waivers.waived must be 0");
+      assert.equal(r19HookWaivedJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not appear in unusedIgnores");
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

@@ -136,12 +136,12 @@ jobs:
             // Calendar versions carry no pre-release suffix: package.json publishConfig.tag names the channel until general availability.
             const channel = pkg.publishConfig?.tag;
             const behindAnyStable = stableTags.some((t) => compareSemver(pkgTag, t) === -1);
-            if (channel && channel !== "latest") {
-              npmTag = channel;
-            } else if (pPkg.pre.length > 0) {
+            if (pPkg.pre.length > 0) {
               npmTag = "next";
             } else if (behindAnyStable) {
               npmTag = `maintenance-${major}`;
+            } else if (channel && channel !== "latest") {
+              npmTag = channel;
             }
 
             // The tag is created by this workflow after the publish, from the package.json version.
@@ -163,7 +163,7 @@ jobs:
             }
             const outFile = process.env.GITHUB_OUTPUT;
             const promoteLatest = npmTag === "next" && pPkg.pre.length === 0 && !behindAnyStable;
-            const isPrerelease = pPkg.pre.length > 0 || Boolean(channel && channel !== "latest");
+            const isPrerelease = pPkg.pre.length > 0 || (!behindAnyStable && Boolean(channel && channel !== "latest"));
             if (outFile) {
               appendFileSync(
                 outFile,
@@ -277,8 +277,13 @@ jobs:
           awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
           pre=""; if [ "$IS_PRERELEASE" = "true" ]; then pre="--prerelease"; fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
-            "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
+              "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
+          fi
 
   update-floating-tag:
     needs: [publish, tag-and-release]

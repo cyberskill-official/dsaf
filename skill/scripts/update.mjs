@@ -493,9 +493,15 @@ function classifyPathMcpEntry(dsafCfg) {
   const binPath = dsafCfg.args.find((a) => typeof a === "string" && isAbsolute(a) && /[\\/]bin[\\/]dsaf\.mjs$/.test(a));
   if (!binPath) return null;
   const setupFix = "re-run `dsaf setup`";
+  const pkgPath = join(dirname(dirname(binPath)), "package.json");
   let pkg = null;
   try {
-    if (statSync(binPath).isFile()) pkg = JSON.parse(readFileSync(join(dirname(dirname(binPath)), "package.json"), "utf8"));
+    if (statSync(binPath).isFile()) {
+      const pLst = lstatSync(pkgPath);
+      if (!pLst.isSymbolicLink() && pLst.isFile()) {
+        pkg = JSON.parse(readBoundedUtf8(pkgPath, pkgPath));
+      }
+    }
   } catch {}
   if (pkg?.name !== "@cyberskill/dsaf" || typeof pkg.version !== "string") {
     return { binPath, installedVersion: null, status: "broken", fix: setupFix };
@@ -1736,6 +1742,43 @@ async function runSelfTest() {
       writeFileSync(join(hugeRepo, ".claude/settings.json"), '{"pad":"' + "x".repeat(2_050_000) + '"}');
       const hugeHookRes = await inspectProjectUpdates(hugeRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
       assert.equal(hugeHookRes.outdatedCount, 0, "R18-SEC-L2: >2MB hook file is safely skipped without OOM");
+
+      // R19-SEC-M4: classifyPathMcpEntry rejects oversized (>2 MB) and symlinked package.json
+      const r19McpProj = join(scratch, "r19-mcp-proj");
+      const r19InstHuge = join(scratch, "r19-inst-huge");
+      const r19InstSym = join(scratch, "r19-inst-sym");
+      mkdirSync(r19McpProj, { recursive: true });
+      mkdirSync(join(r19InstHuge, "bin"), { recursive: true });
+      mkdirSync(join(r19InstSym, "bin"), { recursive: true });
+      const fakeBinHuge = join(r19InstHuge, "bin/dsaf.mjs");
+      const fakeBinSym = join(r19InstSym, "bin/dsaf.mjs");
+      writeFileSync(fakeBinHuge, "#!/usr/bin/env node\n");
+      writeFileSync(fakeBinSym, "#!/usr/bin/env node\n");
+      writeFileSync(
+        join(r19InstHuge, "package.json"),
+        JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.4", pad: "x".repeat(2_050_000) })
+      );
+      const validPkgTarget = join(scratch, "r19-real-pkg.json");
+      writeFileSync(validPkgTarget, JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.4" }));
+      let pkgSymCreated = false;
+      try {
+        symlinkSync(validPkgTarget, join(r19InstSym, "package.json"));
+        pkgSymCreated = true;
+      } catch {}
+      writeFileSync(
+        join(r19McpProj, ".mcp.json"),
+        JSON.stringify({ mcpServers: { dsaf: { command: "node", args: [fakeBinHuge, "mcp"] } } })
+      );
+      const mcpHugeItems = collectMcpTargets({ absTarget: r19McpProj, scope: "project", allAgents: false, home: fakeHome });
+      assert.equal(mcpHugeItems.find((i) => i.binPath === fakeBinHuge)?.status, "broken", "R19-SEC-M4: >2MB package.json must be rejected as broken");
+      if (pkgSymCreated) {
+        writeFileSync(
+          join(r19McpProj, ".mcp.json"),
+          JSON.stringify({ mcpServers: { dsaf: { command: "node", args: [fakeBinSym, "mcp"] } } })
+        );
+        const mcpSymItems = collectMcpTargets({ absTarget: r19McpProj, scope: "project", allAgents: false, home: fakeHome });
+        assert.equal(mcpSymItems.find((i) => i.binPath === fakeBinSym)?.status, "broken", "R19-SEC-M4: symlinked package.json must be rejected as broken");
+      }
     }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");

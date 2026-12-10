@@ -355,6 +355,18 @@ function loadRulesHierarchy(startDir, opts = {}) {
     } catch (err) {
       if (err instanceof Error && err.message.startsWith("Refusing ")) throw err;
     }
+    let rulesStat;
+    try {
+      rulesStat = statSync(rulesFile);
+    } catch (err) {
+      throw new Error(`Cannot inspect ${rulesFile}: ${safeErr(err)}`);
+    }
+    if (!rulesStat.isFile()) {
+      throw new Error(`Refusing non-regular .dsaf/rules.json: ${rulesFile}`);
+    }
+    if (rulesStat.size > 2_000_000) {
+      throw new Error(`Invalid .dsaf/rules.json in ${rulesFile}: exceeds 2 MB safety limit (${rulesStat.size} bytes).`);
+    }
     let parsed;
     try {
       parsed = JSON.parse(readFileSync(rulesFile, "utf8"));
@@ -3021,6 +3033,16 @@ function runSelfTest() {
           `R17-SEC-L1: expected 2 MB size error, got ${JSON.stringify(regRes.errors)}`
         );
       }
+
+      // R19-SEC-L1: oversized > 2 MB .dsaf/rules.json must throw cleanly without unbounded read
+      const r19RulesDir = join(scratch, "r19-huge-rules");
+      mkdirSync(join(r19RulesDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r19RulesDir, ".dsaf/rules.json"), `{"componentSources":[${'"x",'.repeat(600_000)}"z"]}`);
+      assert.throws(
+        () => scanAdoption(r19RulesDir),
+        /2 MB/i,
+        "R19-SEC-L1: > 2 MB .dsaf/rules.json must throw 2 MB safety limit error"
+      );
     }
 
     console.log(

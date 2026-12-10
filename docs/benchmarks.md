@@ -56,7 +56,7 @@ From a clone of the repository:
 ```bash
 # Static W3C ACT + forensic scorecard ratchets
 node benchmarks/accuracy/run-act.mjs --check
-node benchmarks/accuracy/run-forensic.mjs
+node benchmarks/accuracy/run-forensic.mjs --check
 
 # Browser runtime forensic ratchet (requires Playwright and axe-core)
 node benchmarks/accuracy/run-forensic-runtime.mjs --check

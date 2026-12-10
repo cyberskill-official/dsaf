@@ -30,7 +30,7 @@ features:
     linkText: Token & contract guide
   - title: Component Adoption Telemetry
     details: Measure opportunity-weighted design system component adoption against native HTML elements, track property overrides, audit deprecated properties, and verify Storybook coverage.
-    link: /design-system-auditing#component-adoption-and-override-governance
+    link: /design-system-auditing#_4-component-adoption-and-override-governance-dsaf-adoption
     linkText: Adoption & override auditing
   - title: Forensic Browser Verification
     details: Audit live pages and Storybook stories across Chromium, Firefox, and WebKit for WCAG 2.2 Level AA, APCA lightness contrast, WAI-ARIA keyboard contracts, and visual craft.

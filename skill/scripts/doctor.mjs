@@ -928,11 +928,17 @@ export function runDoctor(targetDir = ".", options = {}) {
   );
 
   // 6. Waiver & Floor hygiene via shared dsaf-hook checkTarget + audit-tokens reconciliation
+  let explicitConfigPath = null;
+  if (options.configPath !== undefined && options.configPath !== null) {
+    const trimmedCfgPath = typeof options.configPath === "string" ? options.configPath.trim() : "";
+    if (!trimmedCfgPath) throw new Error("Option 'configPath' must be a non-empty file path when provided.");
+    explicitConfigPath = resolve(trimmedCfgPath);
+  }
   const cfg =
     options.config !== undefined
       ? options.config
       : loadEffectiveConfig(scopedRoot, {
-          configPath: options.configPath ? resolve(options.configPath) : null,
+          configPath: explicitConfigPath,
           fallbackDir: root,
         });
   let waivers = null;
@@ -2913,6 +2919,21 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r17DocRes = runDoctor(r17DocDir, { offline: true });
       assert.equal(r17DocRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "R17-SEC-L2: >2 MB hook config must be safely skipped");
       assert.equal(r17DocRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", "R17-SEC-L2: >2 MB workflow must be safely skipped");
+
+      // R19-ENG-L1: empty/whitespace --config / options.configPath must be rejected cleanly
+      for (const badCfg of ["", "   "]) {
+        assert.throws(
+          () => runDoctor(r17DocDir, { offline: true, configPath: badCfg }),
+          /non-empty/i,
+          `R19-ENG-L1: options.configPath=${JSON.stringify(badCfg)} must throw`
+        );
+        const badCfgCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), r17DocDir, "--offline", "--config", badCfg],
+          { encoding: "utf8" }
+        );
+        assert.equal(badCfgCli.status, 2, `R19-ENG-L1: CLI --config ${JSON.stringify(badCfg)} must exit 2`);
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");
@@ -2961,7 +2982,10 @@ async function main() {
   if (positionals.length > 0) assertNotFlagValue(positionals[0], "<target-dir>");
   if (values.scope !== undefined) assertNotFlagValue(values.scope, "--scope");
   if (values.out !== undefined) assertNotFlagValue(values.out, "--out");
-  if (values.config !== undefined) assertNotFlagValue(values.config, "--config");
+  if (values.config !== undefined) {
+    assertNotFlagValue(values.config, "--config");
+    if (!String(values.config).trim()) throw new Error("Option '--config' must be a non-empty file path.");
+  }
   if (values.profile !== undefined) assertNotFlagValue(values.profile, "--profile");
   if (values["rule-set"] !== undefined) assertNotFlagValue(values["rule-set"], "--rule-set");
   if (values["max-file-size"] !== undefined) assertNotFlagValue(values["max-file-size"], "--max-file-size");

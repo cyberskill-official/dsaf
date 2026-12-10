@@ -25,6 +25,7 @@ This suite measures the detection accuracy of DSAF's static scanner (`dsaf hook 
 node benchmarks/accuracy/run-act.mjs                       # Regenerate the static W3C ACT section
 node benchmarks/accuracy/run-forensic.mjs                  # Regenerate the static forensic section
 node benchmarks/accuracy/run-act.mjs --check               # Ratchet: fail if static ACT accuracy regresses
+node benchmarks/accuracy/run-forensic.mjs --check          # Ratchet: fail if static forensic accuracy regresses
 node benchmarks/accuracy/run-forensic-runtime.mjs          # Browser run (requires Playwright + axe-core)
 node benchmarks/accuracy/run-forensic-runtime.mjs --check  # Ratchet: fail if browser accuracy regresses
 ```

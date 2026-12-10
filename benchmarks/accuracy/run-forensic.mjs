@@ -44,16 +44,18 @@ const totals = {
 };
 if (check) {
   const prev = readScorecard().forensic?.totals;
-  if (!prev) {
-    console.error("FAIL: benchmarks/accuracy/scorecard.json is missing a 'forensic.totals' section.");
+  if (!prev || typeof prev.detected !== "number" || typeof prev.cleanPassing !== "number") {
+    console.error("FAIL: benchmarks/accuracy/scorecard.json is missing numeric 'forensic.totals.detected' or 'cleanPassing'.");
     process.exit(1);
   }
+  const prevStaticCases = typeof prev.staticCases === "number" ? prev.staticCases : totals.staticCases;
+  const prevClean = typeof prev.clean === "number" ? prev.clean : totals.clean;
   const regressions = [];
   if (totals.detected < prev.detected) {
-    regressions.push(`detected ${totals.detected}/${totals.staticCases} < committed ${prev.detected}/${prev.staticCases}`);
+    regressions.push(`detected ${totals.detected}/${totals.staticCases} < committed ${prev.detected}/${prevStaticCases}`);
   }
   if (totals.cleanPassing < prev.cleanPassing) {
-    regressions.push(`cleanPassing ${totals.cleanPassing}/${totals.clean} < committed ${prev.cleanPassing}/${prev.clean}`);
+    regressions.push(`cleanPassing ${totals.cleanPassing}/${totals.clean} < committed ${prev.cleanPassing}/${prevClean}`);
   }
   if (regressions.length > 0) {
     console.error("Forensic static accuracy regressed vs scorecard.json:\n" + regressions.map((r) => `  - ${r}`).join("\n"));

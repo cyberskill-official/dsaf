@@ -28,7 +28,7 @@ Every push to `main` or `release/**` and every pull request targeting `main` run
 | `verify` | `9` (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`) | Full `npm test` isolation suite, VitePress theme dogfooding, and packed tarball install test |
 | `runtime-playwright` | `1` | Live browser verification across sample demos and fixtures, VitePress build and home, getting-started, and rules-reference browser audits, runtime rule coverage, Ajv + Playwright JSON Schema suite (`tests/schemas/run.mjs`), forensic runtime ratchet, and TypeScript public API type check |
 | `action-smoke` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution |
-| `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT) accuracy ratchet (`benchmarks/accuracy/run-act.mjs --check`) |
+| `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT) and static forensic accuracy ratchets (`benchmarks/accuracy/run-act.mjs --check` and `benchmarks/accuracy/run-forensic.mjs --check`) |
 
 Repository rulesets require all 12 checks to pass via pull request before merging into `main`.
 
@@ -45,6 +45,7 @@ Publishing runs via `.github/workflows/publish.yml` whenever a commit merged to 
    - During the pre-release period, aligns the `latest` dist-tag to the newly published version.
 4. **`tag-and-release`:** Creates tag `v<version>` and publishes the GitHub Release using the matching `RELEASE_NOTES.md` entry.
 5. **`update-floating-tag`:** Moves `v<major>` (`v2026`) forward on eligible stable releases.
+6. **`notify-plugins`:** Dispatches update notifications to downstream plugin registries after tagging and publishing.
 
 Manual local publishing via `npm publish` ignores `publishConfig.tag` on npm 12 — always pass `--tag next` explicitly if running manually during pre-release.
 

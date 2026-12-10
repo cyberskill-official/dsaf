@@ -1786,16 +1786,42 @@ const GUARDRAIL_VOID_HTML_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
 ]);
 
+const GUARDRAIL_JSX_SKIP_CACHE = new Map();
+
+function pushGuardrailLru(map, key, val, limit = 8) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= limit) map.delete(map.keys().next().value);
+  map.set(key, val);
+}
+
 function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", minStart = 0) {
   if (str[ltIdx] !== "<" || !isJsxStartAllowedAt(str, ltIdx, lastSig, minStart)) return -1;
+  let limitMap = null;
+  if (str.length >= 256) {
+    let byLim = GUARDRAIL_JSX_SKIP_CACHE.get(str);
+    if (!byLim) byLim = new Map();
+    pushGuardrailLru(GUARDRAIL_JSX_SKIP_CACHE, str, byLim, 8);
+    limitMap = byLim.get(endLimit);
+    if (!limitMap) limitMap = new Map();
+    pushGuardrailLru(byLim, endLimit, limitMap, 32);
+    const hit = limitMap.get(ltIdx);
+    if (hit !== undefined) return hit;
+  }
   const jsxStack = [];
+  const openLtPositions = [ltIdx];
+  const failJsx = () => {
+    if (limitMap) {
+      for (const pos of openLtPositions) limitMap.set(pos, -1);
+    }
+    return -1;
+  };
   let i = ltIdx;
   if (str.startsWith("<>", ltIdx)) {
     jsxStack.push("");
     i = ltIdx + 2;
   } else {
     const firstTag = parseJsxOpenTagAt(str, ltIdx);
-    if (!firstTag || firstTag.end > endLimit) return -1;
+    if (!firstTag || firstTag.end > endLimit) return failJsx();
     const tagLower = String(firstTag.tag || "").toLowerCase();
     const isVoidHtml = /^[a-z]/.test(str[ltIdx + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(tagLower);
     if (firstTag.selfClosing || isVoidHtml) return firstTag.end;
@@ -1806,7 +1832,7 @@ function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", m
     const ch = str[i];
     if (ch === "{") {
       const sub = findBalancedDelimEnd(str, i, "{", "}", true);
-      if (sub === -1 || sub >= endLimit) return -1;
+      if (sub === -1 || sub >= endLimit) return failJsx();
       i = sub + 1;
       continue;
     }
@@ -1814,11 +1840,14 @@ function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", m
       const closeM = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)?\\s*>/.exec(str.slice(i, Math.min(endLimit, i + 80)));
       if (closeM) {
         const cTag = (closeM[1] || "").toLowerCase();
-        if (!cTag) jsxStack.pop();
-        else {
+        if (!cTag) {
+          jsxStack.pop();
+          openLtPositions.pop();
+        } else {
           for (let k = jsxStack.length - 1; k >= 0; k--) {
             if (jsxStack[k] === cTag) {
               jsxStack.length = k;
+              openLtPositions.length = k;
               break;
             }
           }
@@ -1829,13 +1858,14 @@ function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", m
     }
     if (ch === "<" && str.startsWith("<!--", i)) {
       const ce = findHtmlCommentClose(str, i);
-      if (ce === -1 || ce > endLimit) return -1;
+      if (ce === -1 || ce > endLimit) return failJsx();
       i = ce;
       continue;
     }
     if (ch === "<") {
       if (str.startsWith("<>", i)) {
         jsxStack.push("");
+        openLtPositions.push(i);
         i += 2;
         continue;
       }
@@ -1843,14 +1873,21 @@ function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", m
       if (tagObj && tagObj.end <= endLimit) {
         const tagLower = String(tagObj.tag || "").toLowerCase();
         const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(tagLower);
-        if (!tagObj.selfClosing && !isVoidHtml) jsxStack.push(tagLower);
+        if (!tagObj.selfClosing && !isVoidHtml) {
+          jsxStack.push(tagLower);
+          openLtPositions.push(i);
+        }
         i = tagObj.end;
         continue;
       }
     }
     i++;
   }
-  return jsxStack.length === 0 ? i : -1;
+  if (jsxStack.length === 0) {
+    if (limitMap && i - ltIdx >= 16) limitMap.set(ltIdx, i);
+    return i;
+  }
+  return failJsx();
 }
 
 function skipJsRegexLiteral(str, i, lastSig, minStart = 0, allowJsx = false) {
@@ -3856,10 +3893,9 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
     }
     if (ch === "/" && next === "*") {
       const endC = str.indexOf("*/", i + 2);
-      if (endC !== -1) {
-        i = endC + 1;
-        continue;
-      }
+      if (endC === -1) return failAll();
+      i = endC + 1;
+      continue;
     }
     if (ch === "/" && next === "/") {
       const endL = str.indexOf("\\n", i + 2);
@@ -4119,6 +4155,8 @@ function isNonCallHelperDecl(src, matchIndex, openParen, closeParen) {
   return false;
 }
 
+const GUARDRAIL_TS_CAST_CACHE = new Map();
+
 function stripTsCastTailLocal(str, start = 0, end = str.length) {
   const BT = String.fromCharCode(96);
   let l = start;
@@ -4126,13 +4164,36 @@ function stripTsCastTailLocal(str, start = 0, end = str.length) {
   while (l < r && /\\s/.test(str[l])) l++;
   while (r > l && /\\s/.test(str[r - 1])) r--;
   if (l >= r) return r;
+  let hasCastHint = false;
+  if (str.length >= 256) {
+    let hints = GUARDRAIL_TS_CAST_CACHE.get(str);
+    if (!hints) {
+      hints = [];
+      const kwHintRe = /(?<![A-Za-z0-9_\\$])(?:as|satisfies)(?![A-Za-z0-9_\\$])/g;
+      for (let hm; (hm = kwHintRe.exec(str)) !== null; ) hints.push(hm.index);
+    }
+    pushGuardrailLru(GUARDRAIL_TS_CAST_CACHE, str, hints, 8);
+    let hLo = 0;
+    let hHi = hints.length;
+    while (hLo < hHi) {
+      const mid = (hLo + hHi) >>> 1;
+      if (hints[mid] < l) hLo = mid + 1;
+      else hHi = mid;
+    }
+    hasCastHint = hLo < hints.length && hints[hLo] < r;
+  } else {
+    const asIdx = str.indexOf("as", l);
+    const satIdx = str.indexOf("satisfies", l);
+    hasCastHint = (asIdx !== -1 && asIdx < r) || (satIdx !== -1 && satIdx < r);
+  }
+  let firstCastPos = -1;
+  let hasOuterSwitch = false;
+  if (hasCastHint) {
   let p = 0;
   let b = 0;
   let br = 0;
   let q = null;
   let lastSig = "";
-  let firstCastPos = -1;
-  let hasOuterSwitch = false;
   const parenStack = [];
   for (let k = l; k < r; k++) {
     const c = str[k];
@@ -4156,16 +4217,44 @@ function stripTsCastTailLocal(str, start = 0, end = str.length) {
     }
     if (c === '"' || c === "'" || c === BT) { q = c; continue; }
     if (c === "(") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeP = findBalancedDelimEnd(str, k, "(", ")", false);
+        if (closeP !== -1 && closeP < r) {
+          lastSig = /(?:^|[^\\w$.])(?:if|while|for(?:\\s+await)?)\\s*$/.test(str.slice(Math.max(l, k - 24), k)) ? "control)" : ")";
+          k = closeP;
+          continue;
+        }
+      }
       parenStack.push(/(?:^|[^\\w$.])(?:if|while|for(?:\\s+await)?)\\s*$/.test(str.slice(Math.max(l, k - 24), k)));
       p++;
       lastSig = "(";
     } else if (c === ")") {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
       p = Math.max(0, p - 1);
-    } else if (c === "[") { b++; lastSig = "["; }
-    else if (c === "]") { b = Math.max(0, b - 1); lastSig = "]"; }
-    else if (c === "{") { br++; lastSig = "{"; }
-    else if (c === "}") { br = Math.max(0, br - 1); lastSig = "}"; }
+    } else if (c === "[") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeB = findBalancedDelimEnd(str, k, "[", "]", false);
+        if (closeB !== -1 && closeB < r) {
+          lastSig = "]";
+          k = closeB;
+          continue;
+        }
+      }
+      b++;
+      lastSig = "[";
+    } else if (c === "]") { b = Math.max(0, b - 1); lastSig = "]"; }
+    else if (c === "{") {
+      if (p === 0 && b === 0 && br === 0) {
+        const closeBr = findBalancedDelimEnd(str, k, "{", "}", false);
+        if (closeBr !== -1 && closeBr < r) {
+          lastSig = "}";
+          k = closeBr;
+          continue;
+        }
+      }
+      br++;
+      lastSig = "{";
+    } else if (c === "}") { br = Math.max(0, br - 1); lastSig = "}"; }
     else if (p === 0 && b === 0 && br === 0) {
       if (
         (c === "?" && str[k + 1] !== "." && str[k + 1] !== "?") ||
@@ -4202,6 +4291,7 @@ function stripTsCastTailLocal(str, start = 0, end = str.length) {
     while (nr > l && /\\s/.test(str[nr - 1])) nr--;
     if (nr > l) return nr;
   }
+  }
   if (
     r > l + 1 &&
     str[r - 1] === "!" &&
@@ -4218,20 +4308,26 @@ function unwrapStaticJsPropKey(rawKey) {
   const BT = String.fromCharCode(96);
   const k = String(rawKey || "").trim();
   if (!k) return "";
+  const trimWs = (a, b) => {
+    while (a < b && /\\s/.test(k[a])) a++;
+    while (b > a && /\\s/.test(k[b - 1])) b--;
+    return [a, b];
+  };
   if (k.startsWith("[") && findBalancedDelimEnd(k, 0, "[", "]", false) === k.length - 1) {
-    let innerKey = k.slice(1, -1).trim();
-    while (innerKey) {
-      const cut = stripTsCastTailLocal(innerKey, 0, innerKey.length);
-      if (cut !== innerKey.length) {
-        innerKey = innerKey.slice(0, cut).trim();
-        continue;
+    let [l, r] = trimWs(1, k.length - 1);
+    while (l < r) {
+      while (l < r && k[l] === "(" && k[r - 1] === ")" && findBalancedDelimEnd(k, l, "(", ")", false) === r - 1) {
+        [l, r] = trimWs(l + 1, r - 1);
       }
-      if (innerKey.startsWith("(") && findBalancedDelimEnd(innerKey, 0, "(", ")", false) === innerKey.length - 1) {
-        innerKey = innerKey.slice(1, -1).trim();
+      if (l >= r) break;
+      const cut = stripTsCastTailLocal(k, l, r);
+      if (cut !== r) {
+        [l, r] = trimWs(l, cut);
         continue;
       }
       break;
     }
+    const innerKey = k.slice(l, r);
     const litM = /^(?:"((?:\\\\.|[^"\\\\\\n])*)"|'((?:\\\\.|[^'\\\\\\n])*)')$/.exec(innerKey);
     if (litM) {
       return (litM[1] ?? litM[2] ?? "").replace(/\\\\(.)/g, "$1");
@@ -4257,21 +4353,28 @@ function unwrapStaticJsPropKey(rawKey) {
 
 function isStaticallyFalsySvelteExpr(rawExpr) {
   const BT = String.fromCharCode(96);
-  let s0 = String(rawExpr || "").trim();
-  while (s0) {
-    const cut = stripTsCastTailLocal(s0, 0, s0.length);
-    if (cut !== s0.length) {
-      s0 = s0.slice(0, cut).trim();
-      continue;
+  const s0 = String(rawExpr || "").trim();
+  const trimWs = (a, b) => {
+    while (a < b && /\\s/.test(s0[a])) a++;
+    while (b > a && /\\s/.test(s0[b - 1])) b--;
+    return [a, b];
+  };
+  let [l, r] = [0, s0.length];
+  while (l < r) {
+    while (l < r && s0[l] === "(" && s0[r - 1] === ")" && findBalancedParenEnd(s0, l) === r - 1) {
+      [l, r] = trimWs(l + 1, r - 1);
     }
-    if (s0.startsWith("(") && findBalancedParenEnd(s0, 0) === s0.length - 1) {
-      s0 = s0.slice(1, -1).trim();
+    if (l >= r) break;
+    const cut = stripTsCastTailLocal(s0, l, r);
+    if (cut !== r) {
+      [l, r] = trimWs(l, cut);
       continue;
     }
     break;
   }
-  if (!s0) return false;
-  if (new RegExp("^(?:false|null|undefined|0|\\"\\"|''|" + BT + BT + "|!true|!1|!\\\\s*\\\\[\\\\s*\\\\])$").test(s0)) return true;
+  const e0 = s0.slice(l, r);
+  if (!e0) return false;
+  if (new RegExp("^(?:false|null|undefined|0|\\"\\"|''|" + BT + BT + "|!true|!1|!\\\\s*\\\\[\\\\s*\\\\])$").test(e0)) return true;
   const topOrs = [];
   const topAnds = [];
   let q = null;
@@ -5063,12 +5166,28 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
               masked += qc;
               qk++;
             }
-            let prevM = "";
-            while (prevM !== masked) {
-              prevM = masked;
-              masked = masked.replace(/\\([^()]*\\)|\\[[^\\[\\]]*\\]|\\{[^{}]*\\}/g, "");
+            const stack = [];
+            let topWs = false;
+            for (let mk = 0; mk < masked.length; mk++) {
+              const mc = masked[mk];
+              if (mc === "(" || mc === "[" || mc === "{") {
+                stack.push({ open: mc, ws: false });
+              } else if (mc === ")" || mc === "]" || mc === "}") {
+                const want = mc === ")" ? "(" : mc === "]" ? "[" : "{";
+                let foundIdx = -1;
+                for (let si = stack.length - 1; si >= 0; si--) {
+                  if (stack[si].open === want) {
+                    foundIdx = si;
+                    break;
+                  }
+                }
+                if (foundIdx !== -1) stack.length = foundIdx;
+              } else if (/\\s/.test(mc)) {
+                if (stack.length > 0) stack[stack.length - 1].ws = true;
+                else topWs = true;
+              }
             }
-            return /\\s/.test(masked);
+            return topWs || stack.some((f) => f.ws);
           };
           if (!stopOk || !rawOp || pd !== 0 || bd !== 0 || cd !== 0 || hasInvalidWsInOp(rawOp)) {
             break;
@@ -9530,9 +9649,54 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     scanCvaClassExpr(str, l, r, baseLn, absBase);
   };
 
+  const sortedAttrCov = coveredRanges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const attrCov = [];
+  for (const [cs, ce] of sortedAttrCov) {
+    if (ce <= cs) continue;
+    if (attrCov.length === 0 || cs > attrCov[attrCov.length - 1][1]) attrCov.push([cs, ce]);
+    else if (ce > attrCov[attrCov.length - 1][1]) attrCov[attrCov.length - 1][1] = ce;
+  }
+  let attrCovIdx = 0;
+  const covRuns = [];
+  const mergeCovRuns = (a, b) => {
+    const out = new Array(a.length + b.length);
+    let i = 0;
+    let j = 0;
+    let k = 0;
+    while (i < a.length && j < b.length) {
+      out[k++] = a[i][0] < b[j][0] || (a[i][0] === b[j][0] && a[i][1] >= b[j][1]) ? a[i++] : b[j++];
+    }
+    while (i < a.length) out[k++] = a[i++];
+    while (j < b.length) out[k++] = b[j++];
+    return out;
+  };
+  const pushHelperCovered = (spans) => {
+    let cur = spans.filter(([ss, se]) => se > ss);
+    if (cur.length === 0) return;
+    while (covRuns.length > 0 && covRuns[covRuns.length - 1].length <= cur.length) {
+      cur = mergeCovRuns(covRuns.pop(), cur);
+    }
+    covRuns.push(cur);
+  };
+  const isIdxCovered = (idx) => {
+    while (attrCovIdx < attrCov.length && attrCov[attrCovIdx][1] <= idx) attrCovIdx++;
+    if (attrCovIdx < attrCov.length && idx >= attrCov[attrCovIdx][0]) return true;
+    for (const run of covRuns) {
+      let lo = 0;
+      let hi = run.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const sp = run[mid];
+        if (idx < sp[0]) hi = mid - 1;
+        else if (idx >= sp[1]) lo = mid + 1;
+        else return true;
+      }
+    }
+    return false;
+  };
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|classNames|classnames|cx|twMerge|twJoin|cva|tv)\\b/g)) {
     if (inProse(m.index) || inJsStr(m.index)) continue;
-    if (coveredRanges.some(([cs, ce]) => m.index >= cs && m.index < ce)) continue;
+    if (isIdxCovered(m.index)) continue;
     if (/\\bfunction\\s*\\*?\\s*$/.test(s.slice(Math.max(0, m.index - 24), m.index))) continue;
     const helperName = m[1];
     let pos = m.index + m[0].length;
@@ -9545,9 +9709,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const closeP = findBalancedParenEnd(s, openP, allowExprJsx);
     if (closeP !== -1) {
       if (isNonCallHelperDecl(s, m.index, openP, closeP)) continue;
-      for (const [subS, subE] of collectNonJsxSubspans(s, openP, closeP + 1)) {
-        coveredRanges.push([subS, subE]);
-      }
+      pushHelperCovered(collectNonJsxSubspans(s, openP, closeP + 1));
       const hBase = lineAtOff(s, openP + 1);
       if (helperName === "cva" || helperName === "tv") {
         const innerRaw = s.slice(openP + 1, closeP);
@@ -16946,6 +17108,30 @@ export const Logo = () => (
       const r18Header = readFileSync(r18SlashFiles.find((p) => p.endsWith("tokens.css")), "utf8").split("\n")[0];
       assert.equal(r18Header.slice(2, -2).includes("/*"), false);
       assert.equal(r18Header.slice(2, -2).includes("*/"), false);
+
+      // R19-SEC-H2 + R19-SEC-M2b + R19-SEC-M3 + R19-ENG-M3 regressions
+      const r19GenDir = join(scratch, "r19-gen-perf");
+      mkdirSync(r19GenDir, { recursive: true });
+      writeFileSync(
+        join(r19GenDir, "SvelteInterleaved.svelte"),
+        `<div class:hidden={${"(".repeat(4000)}false${") as any".repeat(4000)}} />\n`
+      );
+      writeFileSync(
+        join(r19GenDir, "ManyDivCn.tsx"),
+        `${'<div className="flex" />\n'.repeat(4000)}${'cn("flex");\n'.repeat(4000)}`
+      );
+      writeFileSync(
+        join(r19GenDir, "DeepClassOp.tsx"),
+        `<div className={"flex " + ${"(".repeat(4000)}"flex"${")".repeat(4000)}} />\n`
+      );
+      writeFileSync(
+        join(r19GenDir, "UnclosedComment.tsx"),
+        `const a = ${"(".repeat(2000)}"ok"${")".repeat(2000)};\n` + "/* unclosed comment )\n".repeat(400)
+      );
+      const tR19Gen = performance.now();
+      const r19GenOut = spawnSync(process.execPath, [checkerPath, r19GenDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR19Gen < 1200, "R19-SEC-H2/M2/M3: generated checker finishes interleaved Svelte casts, 4k helpers, deep ops & unclosed /* in <1200ms");
+      assert.equal(r19GenOut.status, 0, `R19-SEC/ENG-M3: expected pass on clean R19 perf fixtures, got ${r19GenOut.status}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

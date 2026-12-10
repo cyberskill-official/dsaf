@@ -488,7 +488,10 @@ export function applyConfigRules(findings, config) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
   const out = [];
   for (const f of findings) {
-    const lvl = f && config.rules[f.ruleId];
+    const lvl =
+      f && typeof f.ruleId === "string" && Object.prototype.hasOwnProperty.call(config.rules, f.ruleId)
+        ? config.rules[f.ruleId]
+        : undefined;
     if (lvl === "off") continue;
     if (lvl === "warn" && f.tier !== "reflex") out.push({ ...f, tier: "reflex", severity: "warning", demotedBy: `profile:config ${config.hash || "inline"}` });
     else if (lvl === "error" && f.tier !== "floor") {
@@ -715,6 +718,20 @@ function runSelfTest() {
       () => loadConfig(join(root, "repo/sib-proto-child")),
       /locked/i,
       "R18-SEC-L1: sibling extends surviving rules check must use own-property lookup"
+    );
+
+    // R19-ENG-H2: applyConfigRules must ignore Object.prototype keys like toString / constructor
+    const r19Out = applyConfigRules(
+      [
+        { ruleId: "toString", tier: "reflex", severity: "warning" },
+        { ruleId: "constructor", tier: "floor", severity: "error" },
+      ],
+      { rules: { "dsaf/hardcoded-color": "off" }, hash: "test19" }
+    );
+    assert.deepEqual(
+      r19Out.map((f) => f.ruleId),
+      ["toString", "constructor"],
+      "R19-ENG-H2: applyConfigRules must not treat Object.prototype methods as rule configs"
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

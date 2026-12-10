@@ -4369,9 +4369,40 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
   return out;
 }
 
+const TS_GEN_CALL_CACHE = new Map();
+const MAX_TS_GEN_CALL_CACHE = 8;
+
+function getTsGenCallFailSet(str, limit) {
+  let entry = TS_GEN_CALL_CACHE.get(str);
+  if (entry) {
+    TS_GEN_CALL_CACHE.delete(str);
+    TS_GEN_CALL_CACHE.set(str, entry);
+  } else {
+    entry = { lastGt: str.lastIndexOf(">"), failByLimit: new Map() };
+    if (TS_GEN_CALL_CACHE.size >= MAX_TS_GEN_CALL_CACHE) {
+      const oldestKey = TS_GEN_CALL_CACHE.keys().next().value;
+      TS_GEN_CALL_CACHE.delete(oldestKey);
+    }
+    TS_GEN_CALL_CACHE.set(str, entry);
+  }
+  let failSet = entry.failByLimit.get(limit);
+  if (!failSet) {
+    failSet = new Set();
+    entry.failByLimit.set(limit, failSet);
+  }
+  return { lastGt: entry.lastGt, failSet };
+}
+
 function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   if (idx < 0 || idx >= limit || str[idx] !== "<") return -1;
   if (!prevSig || prevSig === "control)" || !/[A-Za-z0-9_$)\].]$/.test(prevSig)) return -1;
+  const { lastGt, failSet } = getTsGenCallFailSet(str, limit);
+  if (lastGt === -1 || idx >= lastGt || failSet.has(idx)) return -1;
+  const openAngles = [idx];
+  const failAll = () => {
+    for (const pos of openAngles) failSet.add(pos);
+    return -1;
+  };
   let angle = 1;
   let gp = idx + 1;
   let gq = null;
@@ -4424,15 +4455,15 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
     }
     if (gc === "(") gParen++;
     else if (gc === ")") {
-      if (gParen === 0) return -1;
+      if (gParen === 0) return failAll();
       gParen--;
     } else if (gc === "[") gBrack++;
     else if (gc === "]") {
-      if (gBrack === 0) return -1;
+      if (gBrack === 0) return failAll();
       gBrack--;
     } else if (gc === "{") gBrace++;
     else if (gc === "}") {
-      if (gBrace === 0) return -1;
+      if (gBrace === 0) return failAll();
       gBrace--;
     } else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
       if (gc === "=" && str[gp + 1] === ">") {
@@ -4441,19 +4472,30 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
       }
       if (
         gc === ";" ||
+        gc === "+" ||
+        gc === "*" ||
+        gc === "%" ||
+        gc === "^" ||
+        gc === "~" ||
+        (gc === "=" && str[gp + 1] !== ">" && str[gp + 1] !== "=") ||
         (gc === "&" && str[gp + 1] === "&") ||
         (gc === "|" && str[gp + 1] === "|") ||
         (gc === "?" && str[gp + 1] === "?") ||
         ((gc === "=" || gc === "!") && str[gp + 1] === "=")
       ) {
-        return -1;
+        return failAll();
       }
-      if (gc === "<") angle++;
-      else if (gc === ">") angle--;
+      if (gc === "<") {
+        angle++;
+        openAngles.push(gp);
+      } else if (gc === ">") {
+        angle--;
+        if (openAngles.length > 0) openAngles.pop();
+      }
     }
     gp++;
   }
-  if (angle !== 0 || gq || tplStack.length > 0 || gParen !== 0 || gBrack !== 0 || gBrace !== 0) return -1;
+  if (angle !== 0 || gq || tplStack.length > 0 || gParen !== 0 || gBrack !== 0 || gBrace !== 0) return failAll();
   let after = gp;
   while (after < limit && /\s/.test(str[after])) after++;
   if (
@@ -4462,6 +4504,7 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   ) {
     return gp;
   }
+  failSet.add(idx);
   return -1;
 }
 
@@ -5182,10 +5225,18 @@ export function extractClassAttributes(src, options = {}) {
     return out;
   };
 
+  const lastGtInSrc = s.lastIndexOf(">");
+  const failedOptGenPos = new Set();
   function skipOptionalTsGenericAt(idx) {
     let gp = idx;
     while (gp < s.length && /\s/.test(s[gp])) gp++;
-    if (s[gp] !== "<") return gp;
+    if (gp >= s.length || s[gp] !== "<") return gp;
+    if (lastGtInSrc === -1 || gp >= lastGtInSrc || failedOptGenPos.has(gp)) return -1;
+    const openAngles = [gp];
+    const failAll = () => {
+      for (const pos of openAngles) failedOptGenPos.add(pos);
+      return -1;
+    };
     let angle = 1;
     let gq = null;
     let gParen = 0;
@@ -5211,13 +5262,31 @@ export function extractClassAttributes(src, options = {}) {
       else if (gc === "{") gBrace++;
       else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
       else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
-        if (gc === "<") angle++;
-        else if (gc === ">" && s[gp - 1] !== "=") angle--;
-        else if (gc === ";") return -1;
+        if (gc === "<") {
+          angle++;
+          openAngles.push(gp);
+        } else if (gc === ">" && s[gp - 1] !== "=") {
+          angle--;
+          if (openAngles.length > 0) openAngles.pop();
+        } else if (
+          gc === ";" ||
+          gc === "+" ||
+          gc === "*" ||
+          gc === "%" ||
+          gc === "^" ||
+          gc === "~" ||
+          (gc === "=" && s[gp + 1] !== ">" && s[gp + 1] !== "=") ||
+          (gc === "&" && s[gp + 1] === "&") ||
+          (gc === "|" && s[gp + 1] === "|") ||
+          (gc === "?" && s[gp + 1] === "?") ||
+          ((gc === "=" || gc === "!") && s[gp + 1] === "=")
+        ) {
+          return failAll();
+        }
       }
       gp++;
     }
-    if (angle !== 0) return -1;
+    if (angle !== 0) return failAll();
     while (gp < s.length && /\s/.test(s[gp])) gp++;
     return gp;
   }
@@ -5229,9 +5298,13 @@ export function extractClassAttributes(src, options = {}) {
         )
       : x?.content || "";
 
-  const scanExpr = (start, end, isCond, results, altGroupsOut = null) => {
+  const scanExpr = (start, end, isCond, results, altGroupsOut = null, depth = 0) => {
     let l = start;
     let r = end;
+    if (depth > 64) {
+      scanFallbackLiterals(l, r, results);
+      return;
+    }
     while (true) {
       while (true) {
         while (l < r && /\s/.test(s[l])) l++;
@@ -5284,14 +5357,16 @@ export function extractClassAttributes(src, options = {}) {
           isJsString: true,
         });
         for (const [es, ee] of tpl.exprSpans) {
-          scanExpr(es, ee, isCond, results, altGroupsOut);
+          scanExpr(es, ee, isCond, results, altGroupsOut, depth + 1);
         }
         return;
       }
     }
     if (hasTopLevelConditionalOp(l, r)) {
       const splitByPrecedence = () => {
-        const findTernaryPair = () => {
+        const findTernaryChain = () => {
+          const arms = [];
+          let curStart = l;
           let qPos = -1;
           let tDepth = 0;
           let paren = 0;
@@ -5359,10 +5434,9 @@ export function extractClassAttributes(src, options = {}) {
               } else if (c === ":" && tDepth > 0) {
                 tDepth--;
                 if (tDepth === 0 && qPos !== -1) {
-                  return [
-                    [qPos + 1, k],
-                    [k + 1, r],
-                  ];
+                  arms.push([qPos + 1, k]);
+                  curStart = k + 1;
+                  qPos = -1;
                 }
                 lastSig = c;
               } else if (!/\s/.test(c)) {
@@ -5373,10 +5447,11 @@ export function extractClassAttributes(src, options = {}) {
             }
             k++;
           }
-          return [];
+          if (arms.length > 0) arms.push([curStart, r]);
+          return arms;
         };
-        const tSpans = findTernaryPair();
-        if (tSpans.length > 0) return { isTernary: tSpans.length === 2, branches: tSpans };
+        const tSpans = findTernaryChain();
+        if (tSpans.length >= 2) return { isTernary: true, branches: tSpans };
 
         const findOps = (mode) => {
           const ops = [];
@@ -5472,11 +5547,12 @@ export function extractClassAttributes(src, options = {}) {
       if (branches.length > 0) {
         const allBranchLits = [];
         const armVariantLists = [];
+        let totalArmVariants = 0;
         let armsExceeded = false;
         for (const [bs, be] of branches) {
           const brLits = [];
           const brAltGroups = [];
-          scanExpr(bs, be, false, brLits, brAltGroups);
+          scanExpr(bs, be, false, brLits, brAltGroups, depth + 1);
           const brUncond = brLits.filter((x) => x.unconditional);
           if (brLits.length > 0) {
             for (const lit of brLits) {
@@ -5503,7 +5579,7 @@ export function extractClassAttributes(src, options = {}) {
               for (const v of variants) {
                 for (const b of grp) {
                   next.push([v, b].filter(Boolean).join(" ").trim());
-                  if (next.length > 16) {
+                  if (totalArmVariants + next.length > 16) {
                     armsExceeded = true;
                     break;
                   }
@@ -5513,11 +5589,15 @@ export function extractClassAttributes(src, options = {}) {
               if (armsExceeded) break;
               variants = next;
             }
-            armVariantLists.push(variants);
+            if (!armsExceeded) {
+              totalArmVariants += variants.length;
+              if (totalArmVariants > 16) armsExceeded = true;
+              else armVariantLists.push(variants);
+            }
           }
         }
-        if (isTernary && altGroupsOut && !isCond && !armsExceeded && armVariantLists.length === 2) {
-          const combined = [...armVariantLists[0], ...armVariantLists[1]];
+        if (isTernary && altGroupsOut && !isCond && !armsExceeded && armVariantLists.length >= 2) {
+          const combined = armVariantLists.flat();
           if (combined.length >= 2 && combined.length <= 16 && combined.every((v) => v.trim().length > 0)) {
             altGroupsOut.push(combined);
             for (const lit of allBranchLits) {
@@ -5533,7 +5613,7 @@ export function extractClassAttributes(src, options = {}) {
     }
     if (s[l] === "[" && findBalancedDelimEnd(l, "[", "]") === r - 1) {
       for (const [ps, pe] of splitTopLevelSpan(l + 1, r - 1, ",")) {
-        scanExpr(ps, pe, isCond, results, altGroupsOut);
+        scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
       }
       return;
     }
@@ -5614,9 +5694,9 @@ export function extractClassAttributes(src, options = {}) {
         }
         const entryCond = isCond || rhsTrim !== "true";
         if (s[ks] === "[" && findBalancedDelimEnd(ks, "[", "]") === ke - 1) {
-          scanExpr(ks + 1, ke - 1, entryCond, results, entryCond ? null : altGroupsOut);
+          scanExpr(ks + 1, ke - 1, entryCond, results, entryCond ? null : altGroupsOut, depth + 1);
         } else if (s[ks] === '"' || s[ks] === "'" || s[ks] === "`") {
-          scanExpr(ks, ke, entryCond, results, entryCond ? null : altGroupsOut);
+          scanExpr(ks, ke, entryCond, results, entryCond ? null : altGroupsOut, depth + 1);
         } else if (ks < ke && /^[A-Za-z0-9_$-]+$/.test(s.slice(ks, ke))) {
           results.push({
             contentStart: ks,
@@ -5634,7 +5714,7 @@ export function extractClassAttributes(src, options = {}) {
       const openP = skipOptionalTsGenericAt(l + helperMatch[0].length);
       if (openP !== -1 && openP < r && s[openP] === "(" && findBalancedDelimEnd(openP, "(", ")") === r - 1) {
         for (const [ps, pe] of splitTopLevelSpan(openP + 1, r - 1, ",")) {
-          scanExpr(ps, pe, isCond, results, altGroupsOut);
+          scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
         }
         return;
       }
@@ -5642,7 +5722,7 @@ export function extractClassAttributes(src, options = {}) {
     const addParts = splitTopLevelSpan(l, r, "+");
     if (addParts.length > 1) {
       for (const [ps, pe] of addParts) {
-        scanExpr(ps, pe, isCond, results, altGroupsOut);
+        scanExpr(ps, pe, isCond, results, altGroupsOut, depth + 1);
       }
       return;
     }
@@ -5770,19 +5850,29 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   const findInnermostOpenTag = (idx) => innermostOpenTagAt(ctx.openTags, idx);
-  const inAnySpan = (idx, spans) => {
-    for (const [ss, se] of spans) {
-      if (idx >= ss && idx < se) return true;
+  const proseMerged = mergeSortedSpans(ctx.proseSpans);
+  const jsStrMerged = mergeSortedSpans(ctx.jsStringSpans);
+  const openTagAttrValMerged = mergeSortedSpans(ctx.openTags.flatMap((t) => t.attrValueSpans || []));
+  const tagAttrSpanCache = new WeakMap();
+  const getSortedTagAttrSpans = (tag) => {
+    let spans = tagAttrSpanCache.get(tag);
+    if (!spans) {
+      spans = mergeSortedSpans(tag.attrValueSpans || []);
+      tagAttrSpanCache.set(tag, spans);
     }
-    return false;
+    return spans;
   };
-  const isHelperBlockedPos = (idx) => {
-    if (inAnySpan(idx, ctx.proseSpans) || inAnySpan(idx, ctx.jsStringSpans)) return true;
-    for (const t of ctx.openTags) {
-      if (idx > t.start && idx < t.end && inAnySpan(idx, t.attrValueSpans)) return true;
+  const tagExprSpanCache = new WeakMap();
+  const getSortedTagExprSpans = (tag) => {
+    let spans = tagExprSpanCache.get(tag);
+    if (!spans) {
+      spans = mergeSortedSpans((tag.exprSpans || []).map((ex) => [ex.start, ex.end]));
+      tagExprSpanCache.set(tag, spans);
     }
-    return false;
+    return spans;
   };
+  const isHelperBlockedPos = (idx) =>
+    hasSortedSpanAt(proseMerged, idx) || hasSortedSpanAt(jsStrMerged, idx) || hasSortedSpanAt(openTagAttrValMerged, idx);
 
   const isHtmlOnly =
     /\.html?$/i.test(String(options.filePath || "")) ||
@@ -5797,8 +5887,8 @@ export function extractClassAttributes(src, options = {}) {
     if (m.index < cursor) continue;
     const tag = findInnermostOpenTag(m.index);
     if (!tag) continue;
-    if (inAnySpan(m.index, tag.attrValueSpans)) continue;
-    if (tag.exprSpans.some((ex) => m.index >= ex.start && m.index < ex.end)) continue;
+    if (hasSortedSpanAt(getSortedTagAttrSpans(tag), m.index)) continue;
+    if (hasSortedSpanAt(getSortedTagExprSpans(tag), m.index)) continue;
     let i = m.index + m[0].length;
     while (i < s.length && /\s/.test(s[i])) i++;
     const ch = s[i];
@@ -6011,8 +6101,11 @@ export function extractClassAttributes(src, options = {}) {
     for (const e of tagEntries) delete e._attrGroup;
   }
   if (options.includeHelpers) {
+    const attrRangeTree = buildIntervalTree(
+      attrRanges.filter((r) => r && r.end > r.start).map((r) => ({ s: r.start, e: r.end, v: r }))
+    );
     const insideAttr = (idx) =>
-      attrRanges.some((r) => idx >= r.start && idx < r.end && findInnermostOpenTag(idx) === r.tag);
+      someIntervalContaining(attrRangeTree, idx, idx + 1, (r) => findInnermostOpenTag(idx) === r.tag);
     const findTopLevelColonInSpan = (l, r) => {
       let p = 0;
       let b = 0;
@@ -6381,20 +6474,26 @@ function findBalancedSvelteExprEnd(srcStr, openIdx, openCh, closeCh) {
 
 export function isStaticallyFalsySvelteExpr(rawExpr) {
   const stripOuter = (str) => {
-    let s0 = String(str || "").trim();
-    while (s0) {
-      const cut = ciStripTrailingTsCastEnd(s0, 0, s0.length, (src0, oi, oc, cc) => findBalancedSvelteExprEnd(src0, oi, oc, cc));
-      if (cut !== s0.length) {
-        s0 = s0.slice(0, cut).trim();
+    const raw = String(str || "").trim();
+    let l = 0;
+    let r = raw.length;
+    while (l < r) {
+      while (l < r && /\s/.test(raw[l])) l++;
+      while (r > l && /\s/.test(raw[r - 1])) r--;
+      if (l >= r) break;
+      const cut = ciStripTrailingTsCastEnd(raw, l, r, (src0, oi, oc, cc) => findBalancedDelimEndSimple(src0, oi, oc, cc, false));
+      if (cut !== r) {
+        r = cut;
         continue;
       }
-      if (s0.startsWith("(") && findBalancedSvelteExprEnd(s0, 0, "(", ")") === s0.length - 1) {
-        s0 = s0.slice(1, -1).trim();
+      if (raw[l] === "(" && findBalancedDelimEndSimple(raw, l, "(", ")", false) === r - 1) {
+        l++;
+        r--;
         continue;
       }
       break;
     }
-    return s0;
+    return raw.slice(l, r);
   };
   const e = stripOuter(rawExpr);
   if (!e) return false;
@@ -12006,6 +12105,22 @@ function scanMarkupTwAttrWave1({
 
   const seenHoverDisabledSpans = new Set();
   const seenUselessHoverTags = new Set();
+  const tagInteractiveAttrCache = new WeakMap();
+  const hasInteractiveTagAttr = (encTag) => {
+    const cached = tagInteractiveAttrCache.get(encTag);
+    if (cached !== undefined) return cached;
+    const tagSlice = nonStyleClean.slice(encTag.start, encTag.end);
+    // Strip quoted attr values before checking attribute names to ignore strings inside unrelated props
+    const tagChars = tagSlice.split("");
+    for (const [vs, ve] of encTag.attrValueSpans) {
+      const rs = Math.max(0, vs - encTag.start);
+      const re = Math.min(tagSlice.length, ve - encTag.start);
+      for (let k = rs; k < re; k++) if (tagChars[k] !== "\n") tagChars[k] = " ";
+    }
+    const res = nonInteractiveAttrCheckRe.test(tagChars.join(""));
+    tagInteractiveAttrCache.set(encTag, res);
+    return res;
+  };
   const nonInteractiveAttrCheckRe =
     /(?<![a-zA-Z0-9_$-])(?:onClick(?:Capture)?|onDoubleClick|onKeyDown(?:Capture)?|onKeyUp|onKeyPress|onPointerDown|onMouseDown|on:(?:click|keydown)|(?:@|v-on:)(?:click|keydown)|onclick|onkeydown|role|tabIndex|tabindex|contentEditable|contenteditable)\s*=/;
 
@@ -12099,16 +12214,7 @@ function scanMarkupTwAttrWave1({
     if (encTag && !seenUselessHoverTags.has(encTag.start)) {
       const tagNameLow = String(encTag.tag || encTag.rawTag || "").toLowerCase();
       if (NON_UI_INTERACTIVE_TAGS.has(tagNameLow)) {
-        const tagSlice = nonStyleClean.slice(encTag.start, encTag.end);
-        // Strip quoted attr values before checking attribute names to ignore strings inside unrelated props
-        const tagChars = tagSlice.split("");
-        for (const [vs, ve] of encTag.attrValueSpans) {
-          const rs = Math.max(0, vs - encTag.start);
-          const re = Math.min(tagSlice.length, ve - encTag.start);
-          for (let k = rs; k < re; k++) if (tagChars[k] !== "\n") tagChars[k] = " ";
-        }
-        const tagHeaderOnly = tagChars.join("");
-        const hasInteractiveAttr = nonInteractiveAttrCheckRe.test(tagHeaderOnly);
+        const hasInteractiveAttr = hasInteractiveTagAttr(encTag);
         const hasGroupOrPeer =
           localToks.some((x) => /^(?:group|peer)(?:\/[a-zA-Z0-9_-]+)?$/.test(splitTwTokenParts(x.tok).core)) ||
           siblingToks.some((t) => /^(?:group|peer)(?:\/[a-zA-Z0-9_-]+)?$/.test(splitTwTokenParts(t).core));
@@ -18170,8 +18276,10 @@ export function scanUiContent(raw, filePath, options = {}) {
                   callsInRange.push(pcItem);
                 }
               }
+              let maxEnd = -1;
               for (const pcItem of callsInRange) {
-                if (!callsInRange.some((other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd)) {
+                if (pcItem.callEnd > maxEnd) {
+                  maxEnd = pcItem.callEnd;
                   fallbackStyledCalls.push(pcItem);
                 }
               }
@@ -19976,24 +20084,34 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
   }
 
+  const LIT_WAIVER_META = new Set(["dsaf/unused-ignore", "dsaf/waiver-malformed", "dsaf/floor-waiver-rejected", "dsaf/waiver-reason-weak"]);
+  const litMetaActive = [];
+  const litWaived = [];
+  const litUnused = [];
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
     const litTier = scanAllForUnused ? "all" : options.tier;
     for (const proj of projectLitHtmlTemplates(cleanComments)) {
-      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: false });
+      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: Boolean(options.reportUnusedIgnores) });
       colRawLen = raw.length;
       colLastLine = 0;
       for (const f of inner.active) {
         // the projection keeps lines, not offsets: drop its column, fillFindingColumns() gives the line's first token
-        if (!findings.some((o) => o.line === f.line && o.ruleId === f.ruleId)) findings.push({ ...f, file: filePath, column: 0 });
+        if (LIT_WAIVER_META.has(f.ruleId)) {
+          litMetaActive.push({ ...f, file: filePath, column: 0 });
+        } else if (!findings.some((o) => o.line === f.line && o.ruleId === f.ruleId)) {
+          findings.push({ ...f, file: filePath, column: 0 });
+        }
       }
+      for (const w of inner.waived || []) litWaived.push({ ...w, file: filePath, column: 0 });
+      for (const u of inner.unusedIgnores || []) litUnused.push({ ...u, file: filePath, column: 0 });
       for (const [rid, n] of Object.entries(inner.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
     }
   }
   // B7(b): present only when something was left unjudged, so results of files without such values keep their shape.
   const unknownExtra = { ...(Object.keys(unknownByRule).length > 0 ? { unknownValues: unknownByRule } : {}), ...(followedImports ? { followedImports: true } : {}) };
 
-  if (findings.length === 0 && !raw.includes("dsaf-ignore")) {
+  if (findings.length === 0 && litMetaActive.length === 0 && litWaived.length === 0 && litUnused.length === 0 && !raw.includes("dsaf-ignore")) {
     return {
       file: filePath,
       active: [],
@@ -20021,15 +20139,43 @@ export function scanUiContent(raw, filePath, options = {}) {
     ruleSet: options.ruleSet,
     config: options.config,
   });
+  if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
+    const metaKey = (x) => `${x.line}:${x.ruleId}:${x.targetRuleId || ""}`;
+    const seenAct = new Set(applied.active.filter((x) => LIT_WAIVER_META.has(x.ruleId)).map(metaKey));
+    for (const m of litMetaActive) {
+      const k = metaKey(m);
+      if (seenAct.has(k)) continue;
+      seenAct.add(k);
+      applied.active.push(m);
+    }
+    const seenWaived = new Set(applied.waived.map((x) => `${x.line}:${x.ruleId}`));
+    for (const w of litWaived) {
+      const k = `${w.line}:${w.ruleId}`;
+      if (seenWaived.has(k)) continue;
+      applied.waived.push(w);
+    }
+    const seenUnused = new Set(applied.unusedIgnores.map(metaKey));
+    for (const u of litUnused) {
+      const k = metaKey(u);
+      if (seenUnused.has(k)) continue;
+      seenUnused.add(k);
+      applied.unusedIgnores.push(u);
+    }
+  }
   if (scanAllForUnused) {
     applied.active = applied.active.filter(
       (f) => isUnusedOrUnknownIgnore(f) || (tier === "reflex" ? f.tier === "reflex" : f.tier === "floor")
     );
+    applied.waived = applied.waived.filter((x) => (tier === "reflex" ? x.tier === "reflex" : x.tier === "floor"));
+  }
+  if (scanAllForUnused || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
     applied.counts = {
       ...applied.counts,
       floor: applied.active.filter((f) => f.tier === "floor").length,
       reflex: applied.active.filter((f) => f.tier === "reflex").length,
       finish: applied.active.filter((f) => f.tier === "finish").length,
+      waived: applied.waived.length,
+      unusedIgnores: applied.unusedIgnores.length,
     };
   }
   fillFindingColumns(raw, [applied.active, applied.waived, applied.unusedIgnores]);
@@ -29576,6 +29722,63 @@ function runSelfTest() {
         const tR18Perf = performance.now();
         scanUiContent(r18PerfBomb, "R18Perf.tsx", { tier: "all", dsCss: false });
         assert.ok(performance.now() - tR18Perf < 800, "R18-SEC-H1/H3: 2k nested cn/styled parens + 4k styled object calls + nested outer call must scan in <800ms");
+
+        // R19-SEC-H1: 2,000-arm chained ternary + 200-level deep parens/ternaries scan linearly without stack overflow
+        const r19ChainSrc =
+          "<div className={" + Array.from({ length: 2000 }, (_, i) => `c${i} ? "p-4"`).join(" : ") + ' : "p-6"} />\n' +
+          "<div className={" + "c ? (".repeat(200) + '"p-4"' + ' : "p-6")'.repeat(200) + "} />\n";
+        const tR19Chain = performance.now();
+        scanUiContent(r19ChainSrc, "R19Chain.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR19Chain < 500, "R19-SEC-H1: 2k-arm ternary chain + 200-deep nested ternaries must finish in <500ms");
+
+        // R19-SEC-H2: 2,000-deep nested parens + as any casts in Svelte falsy expression
+        const tR19Falsy = performance.now();
+        assert.equal(
+          isStaticallyFalsySvelteExpr("(".repeat(2000) + "false" + ") as any".repeat(2000)),
+          true,
+          "R19-SEC-H2: deeply nested parenthesized/cast falsy Svelte expression must evaluate to true"
+        );
+        assert.ok(performance.now() - tR19Falsy < 200, "R19-SEC-H2: 2k nested Svelte casts must finish in <200ms");
+
+        // R19-SEC-M2: 2k unclosed generic call probes + 2k tags/helpers + 2k sibling styled calls in outer call
+        const r19M2Src =
+          "import styled from 'styled-components';\n" +
+          Array.from({ length: 2000 }, () => '<div className="a" /><span />').join("\n") +
+          "\n" +
+          Array.from({ length: 2000 }, (_, i) => `const h${i} = cn("p-4");`).join("\n") +
+          "\nconst uGen = <div className={cn(" +
+          Array.from({ length: 2000 }, (_, i) => `cn<a${i}`).join(" + ") +
+          ')} />;\n' +
+          "\nconst R19Outer = styled.div({ '& > *': { " +
+          Array.from({ length: 2000 }, (_, i) => `'--s${i}': styled.span({ color: "var(--ink)" })`).join(", ") +
+          " } });\n";
+        const tR19M2 = performance.now();
+        scanUiContent(r19M2Src, "R19M2.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR19M2 < 800, "R19-SEC-M2: 2k unclosed generics + 2k tags/helpers + 2k sibling styled calls must scan in <800ms");
+
+        // R19-ENG-M1: inline HTML dsaf-ignore inside Lit html`` waives, detects unused, and respects floor tier filtering
+        const r19LitInline =
+          'const render = () => html`<!-- dsaf-ignore dsaf/hardcoded-color -- brand swatch --><div style="color:#ff00aa">hi</div>\n<!-- dsaf-ignore dsaf/important-override -- stale reason -->`;';
+        const r19LitAll = scanUiContent(r19LitInline, "R19LitInline.ts", { tier: "all", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r19LitAll.waived.some((w) => w.ruleId === "dsaf/hardcoded-color"), true, "R19-ENG-M1: inline Lit ignore must waive finding into waived");
+        assert.equal(r19LitAll.unusedIgnores.some((u) => u.targetRuleId === "dsaf/important-override"), true, "R19-ENG-M1: unused inline Lit ignore must be reported in unusedIgnores");
+        const r19LitFloor = scanUiContent(r19LitInline, "R19LitInline.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r19LitFloor.waived.length, 0, "R19-ENG-M1: tier='floor' must not leak waived Reflex Lit finding");
+
+        // R19-ENG-M2: CLI --tier floor + --report-unused-ignores must keep waived/counts.waived/waivers.waived consistent
+        const r19WaivedCss = join(r18CfgOffDir, "waived-reflex.css");
+        writeFileSync(r19WaivedCss, "/* dsaf-ignore dsaf/hardcoded-color -- intentional brand swatch tint */\n.swatch { color: #ff00aa; }\n");
+        const r19CliWaived = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r19WaivedCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r19CliWaived.status, 0, `R19-ENG-M2: ${r19CliWaived.stderr}`);
+        const r19CliJson = JSON.parse(r19CliWaived.stdout);
+        assert.equal(r19CliJson.waived.length, 0, "R19-ENG-M2: tier='floor' CLI must not leak Reflex waived findings");
+        assert.equal(r19CliJson.counts.waived, 0, "R19-ENG-M2: tier='floor' counts.waived must be 0");
+        assert.equal(r19CliJson.waivers.waived, 0, "R19-ENG-M2: tier='floor' waivers.waived must be 0");
+        assert.equal(r19CliJson.unusedIgnores.length, 0, "R19-ENG-M2: active Reflex ignore must not be flagged unused at tier='floor'");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -30047,7 +30250,7 @@ export function startCheckTarget(target, options = {}) {
 function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform }) {
   let analysed = 0;
   let allActive = [];
-  const allWaived = [];
+  let allWaived = [];
   const allUnused = [];
   const unknownByRule = {};
   const merge = (outcome) => {
@@ -30113,6 +30316,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       if (ctx.reportUnusedIgnores && x.ruleId === "dsaf/unused-ignore") return true;
       return tier === "floor" ? x.tier === "floor" : x.tier === "reflex";
     });
+    allWaived = allWaived.filter((x) => (tier === "floor" ? x.tier === "floor" : x.tier === "reflex"));
   }
   const counts = {
     floor: allActive.filter((x) => x.tier === "floor").length,
@@ -30344,6 +30548,14 @@ function main() {
           (f) => f.tier === listTier || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
         );
   const countsReflectAllTiers = gateNeedsAll || (flags.failOn === "floor" && listTier === "reflex");
+  const displayWaived =
+    listTier === analysisTier || countsReflectAllTiers
+      ? allWaived
+      : allWaived.filter((f) => f.tier === listTier);
+  const displayWaivers =
+    listTier === analysisTier || countsReflectAllTiers
+      ? checkRes.waivers
+      : { ...checkRes.waivers, waived: displayWaived.length };
   const displayCounts =
     listTier === analysisTier || countsReflectAllTiers
       ? counts
@@ -30352,6 +30564,7 @@ function main() {
           floor: allActive.filter((x) => x.tier === "floor").length,
           reflex: allActive.filter((x) => x.tier === "reflex").length,
           finish: allActive.filter((x) => x.tier === "finish").length,
+          waived: displayWaived.length,
         };
   // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
   const unanalysed = coverage.analysed === 0 || coverage.skippedCount > 0;
@@ -30396,16 +30609,16 @@ function main() {
       passed,
       counts: displayCounts,
       active: allActive,
-      waived: allWaived,
+      waived: displayWaived,
       unusedIgnores: allUnused,
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: checkRes.waivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: allWaived, unusedIgnores: allUnused }, null, 2));
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused }, null, 2));
   } else {
     console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
-    console.log(`DSAF_HOOK_WAIVERS: waived=${checkRes.waivers.waived} expired=${checkRes.waivers.expired} expiringWithin30Days=${checkRes.waivers.expiringSoon}`);
+    console.log(`DSAF_HOOK_WAIVERS: waived=${displayWaivers.waived} expired=${displayWaivers.expired} expiringWithin30Days=${displayWaivers.expiringSoon}`);
     for (const f of allActive.slice(0, 30)) {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}`);
     }

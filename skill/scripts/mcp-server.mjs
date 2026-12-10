@@ -473,6 +473,15 @@ async function executeTool(name, args = {}) {
           ? hookRes.active
           : hookRes.active.filter((f) => f.tier === listTier || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
       const countsReflectAllTiers = gateNeedsAll || (failOn === "floor" && listTier === "reflex");
+      const allWaived = hookRes.waived || [];
+      const displayWaived =
+        listTier === analysisTier || countsReflectAllTiers
+          ? allWaived
+          : allWaived.filter((f) => f.tier === listTier);
+      const displayWaivers =
+        listTier === analysisTier || countsReflectAllTiers
+          ? hookRes.waivers
+          : { ...hookRes.waivers, waived: displayWaived.length };
       const displayCounts =
         listTier === analysisTier || countsReflectAllTiers
           ? hookRes.counts
@@ -481,6 +490,7 @@ async function executeTool(name, args = {}) {
               floor: allActive.filter((x) => x.tier === "floor").length,
               reflex: allActive.filter((x) => x.tier === "reflex").length,
               finish: allActive.filter((x) => x.tier === "finish").length,
+              waived: displayWaived.length,
             };
       const cov = hookRes.files;
       const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
@@ -508,6 +518,8 @@ async function executeTool(name, args = {}) {
         passed,
         active: allActive,
         findings: allActive,
+        waived: displayWaived,
+        waivers: displayWaivers,
       };
     }
     case "dsaf_figma_diff": {

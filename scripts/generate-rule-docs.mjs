@@ -23,7 +23,7 @@ const DEFAULT_OUT = resolve(REPO_ROOT, "docs/rules-reference.md");
 const TIER_META = [
   { key: "floor", title: "Floor rules — blocking gate failures", badge: "Error / Exit 1" },
   { key: "reflex", title: "Reflex rules — warnings requiring review or waiver", badge: "Warning" },
-  { key: "finish", title: "Finish rules — advisory craft and hygiene notes", badge: "Note" },
+  { key: "finish", title: "Finish rules — advisory craft and hygiene notes", badge: "Note (except dsaf/unused-ignore: warning)" },
 ];
 
 const FIXTURES_DIR = resolve(REPO_ROOT, "tests/rules");

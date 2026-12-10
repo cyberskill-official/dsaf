@@ -1458,7 +1458,6 @@ export function runAuditPipeline(optsArg = {}) {
         };
         const k = dedupKey(mapped);
         if (emittedRawKeys.has(k)) continue;
-        emittedRawKeys.add(k);
         rawFindings.push(mapped);
       }
     }
@@ -4099,6 +4098,23 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         "R18-ENG-M2: hook + adoption dsaf/waiver-malformed on same location must deduplicate to 1 finding"
       );
       assert.equal(r18AdpSum.ciGate.unusedIgnores, 1, "R18-ENG-M2: ciGate.unusedIgnores must count deduplicated waiver-malformed once");
+
+      // R19-ENG-H1: distinct adoption findings sharing (file, line, ruleId) must not self-deduplicate
+      const r19AdpDupDir = join(scratch, "r19-adoption-same-line-multi");
+      mkdirSync(join(r19AdpDupDir, ".dsaf"), { recursive: true });
+      mkdirSync(join(r19AdpDupDir, "src"), { recursive: true });
+      writeFileSync(join(r19AdpDupDir, "package.json"), JSON.stringify({ name: "web-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+      writeFileSync(join(r19AdpDupDir, ".dsaf/rules.json"), JSON.stringify({ componentSources: ["@acme/ui"], deprecatedProps: { Button: ["oldProp", "legacyProp"] } }));
+      writeFileSync(
+        join(r19AdpDupDir, "src/Multi.tsx"),
+        'import { Button } from "@acme/ui";\nexport function Multi() { return <Button oldProp="1" legacyProp="2">Go</Button>; }\n'
+      );
+      const r19AdpSum = runAuditPipeline({ target: r19AdpDupDir });
+      assert.equal(
+        r19AdpSum.ciFindings.filter((f) => f.ruleId === "dsaf/deprecated-prop-used").length,
+        2,
+        "R19-ENG-H1: two deprecated props on the same line must both appear in ciFindings"
+      );
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");
