@@ -1553,9 +1553,11 @@ async function runSelfTest() {
     const savedEnvCache = process.env.DSAF_UPDATE_CACHE;
     const savedEnvCacheDir = process.env.DSAF_UPDATE_CACHE_DIR;
     const savedEnvHome = process.env.HOME;
+    const savedEnvUserProfile = process.env.USERPROFILE;
     delete process.env.DSAF_UPDATE_CACHE;
     delete process.env.DSAF_UPDATE_CACHE_DIR;
     process.env.HOME = r64DirtyHome;
+    process.env.USERPROFILE = r64DirtyHome;
     try {
       const r65HomeEmpty = await inspectProjectUpdates(r32WfRepo, { offline: true, home: "" });
       assert.equal(r65HomeEmpty.cli.outdated, false, "R65 #2: opts.home='' must not fall back to host HOME cache");
@@ -1573,6 +1575,8 @@ async function runSelfTest() {
     } finally {
       if (savedEnvHome === undefined) delete process.env.HOME;
       else process.env.HOME = savedEnvHome;
+      if (savedEnvUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedEnvUserProfile;
       if (savedEnvCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
       else process.env.DSAF_UPDATE_CACHE = savedEnvCache;
       if (savedEnvCacheDir === undefined) delete process.env.DSAF_UPDATE_CACHE_DIR;

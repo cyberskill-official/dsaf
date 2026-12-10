@@ -1087,13 +1087,17 @@ export async function runMcpSelfTest({
       mkdirSync(r12DoctorHome, { recursive: true });
       writeFileSync(join(r12DoctorHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "node", args: [join(scratch, "missing-pkg", "bin", "dsaf.mjs"), "mcp"] } } }));
       const prevHomeEnv = process.env.HOME;
+      const prevUserProfileEnv = process.env.USERPROFILE;
       process.env.HOME = r12DoctorHome;
+      process.env.USERPROFILE = r12DoctorHome;
       try {
         const docHomeRes = JSON.parse((await dispatch({ jsonrpc: "2.0", id: 7226, method: "tools/call", params: { name: "dsaf_doctor", arguments: { target: r10Repo, offline: true } } })).result.content[0].text);
         assert.ok(docHomeRes.checks.some((c) => c.id === "mcp_entry"), "R12-ENG-L8: dsaf_doctor must forward home to runDoctor");
       } finally {
         if (prevHomeEnv === undefined) delete process.env.HOME;
         else process.env.HOME = prevHomeEnv;
+        if (prevUserProfileEnv === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfileEnv;
       }
 
       // R10-ENG-H3/M5/DOC-H3
