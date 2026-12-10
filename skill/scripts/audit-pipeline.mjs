@@ -1247,7 +1247,7 @@ export function runAuditPipeline(optsArg = {}) {
         try {
           runtime = JSON.parse(rawRt);
         } catch (err) {
-          throw new Error(`runtime audit returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+          throw Object.assign(new Error(`runtime audit returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
         }
         if (!runtimeFileForDiff && (opts.figmaPath || resolvedDesignMdPath)) {
           tempRtDir = mkdtempSync(join(tmpdir(), "dsaf-rt-diff-"));
@@ -1315,7 +1315,7 @@ export function runAuditPipeline(optsArg = {}) {
     if (opts.baselinePath && opts.currentPath) {
       const diffArgs = ["--baseline", resolve(opts.baselinePath), "--current", resolve(opts.currentPath)];
       if (opts.crossOsRatchet) diffArgs.push("--cross-os-ratchet");
-      else if (opts.ratchetTolerance !== undefined) diffArgs.push("--ratchet-tolerance", String(opts.ratchetTolerance));
+      else if (opts.ratchetTolerance !== undefined && opts.ratchetTolerance !== null) diffArgs.push("--ratchet-tolerance", String(opts.ratchetTolerance));
       const diffOutPath = outDir ? join(outDir, "audit-diff.md") : null;
       if (diffOutPath) {
         if (existsSync(diffOutPath)) rmSync(diffOutPath, { force: true });
@@ -1448,13 +1448,18 @@ export function runAuditPipeline(optsArg = {}) {
     if (adoption) {
       const mapAdoptionFile = (f) => (f === (normScope || ".") ? f : relScopedFile(f) || f || ".");
       waivedTotal += (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : "")).length;
+      const emittedRawKeys = new Set(rawFindings.map(dedupKey));
       for (const af of adoption.findings || []) {
         if (!af || !af.ruleId) continue;
-        rawFindings.push({
+        const mapped = {
           ...af,
           file: mapAdoptionFile(af.file),
           line: Number.isInteger(af.line) && af.line >= 1 ? af.line : 1,
-        });
+        };
+        const k = dedupKey(mapped);
+        if (emittedRawKeys.has(k)) continue;
+        emittedRawKeys.add(k);
+        rawFindings.push(mapped);
       }
     }
 
@@ -4053,6 +4058,47 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         (err) => err?.exitCode === 3,
         "R17-ENG-M3: child audit-diff status 3 must preserve exitCode 3"
       );
+
+      // R18-ENG-M4 + R18-ENG-L1 regressions
+      const r18NullTolSum = runAuditPipeline({
+        target: r17TypoDir,
+        baselinePath: r16BaseSc,
+        currentPath: r16BaseSc,
+        ratchetTolerance: null,
+      });
+      assert.equal(r18NullTolSum.passed, true, "R18-ENG-M4: ratchetTolerance: null must not forward '--ratchet-tolerance null'");
+
+      assert.throws(
+        () =>
+          runAuditPipeline({
+            target: r17TypoDir,
+            url: "http://127.0.0.1:9",
+            _runSubScriptForTest: () => ({ status: 3, stdout: '{"broken', stderr: "", error: null }),
+          }),
+        (err) => err?.exitCode === 3,
+        "R18-ENG-L1: truncated runtime JSON with status 3 must preserve exitCode 3"
+      );
+
+      // R18-ENG-M2: malformed waiver reported by both hook & adoption on the same file/line is deduplicated once
+      const r18AdpDedupDir = join(scratch, "r18-adoption-malformed-dedup");
+      mkdirSync(join(r18AdpDedupDir, ".dsaf"), { recursive: true });
+      mkdirSync(join(r18AdpDedupDir, "src/components"), { recursive: true });
+      writeFileSync(join(r18AdpDedupDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }));
+      writeFileSync(
+        join(r18AdpDedupDir, "src/components/Button.tsx"),
+        'export function Button({ children }) { return <button type="button">{children}</button>; }\n'
+      );
+      writeFileSync(
+        join(r18AdpDedupDir, "src/Page.tsx"),
+        '/* dsaf-ignore dsaf/no-such-rule -- typo rule */\nimport { Button } from "./components/Button";\nexport function Page() { return <Button oldProp="1">Go</Button>; }\n'
+      );
+      const r18AdpSum = runAuditPipeline({ target: r18AdpDedupDir, failOnUnusedIgnores: true });
+      assert.equal(
+        r18AdpSum.ciFindings.filter((f) => f.ruleId === "dsaf/waiver-malformed").length,
+        1,
+        "R18-ENG-M2: hook + adoption dsaf/waiver-malformed on same location must deduplicate to 1 finding"
+      );
+      assert.equal(r18AdpSum.ciGate.unusedIgnores, 1, "R18-ENG-M2: ciGate.unusedIgnores must count deduplicated waiver-malformed once");
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");

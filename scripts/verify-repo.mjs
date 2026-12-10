@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { CLI_COMMANDS, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "../skill/scripts/command-manifest.mjs";
@@ -47,7 +47,7 @@ function scanRepoTexts(dir, out = []) {
       continue;
     }
     // Git-ignored VitePress build output and cache (docs/.vitepress/dist, docs/.vitepress/cache).
-    if (dir.endsWith(".vitepress") && (e.name === "dist" || e.name === "cache")) continue;
+    if (basename(dir) === ".vitepress" && (e.name === "dist" || e.name === "cache")) continue;
     if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) scanRepoTexts(full, out);
@@ -59,7 +59,8 @@ function scanRepoTexts(dir, out = []) {
 function scanDisallowedOsFiles(dir) {
   const hits = [];
   for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (e.name === "node_modules" || e.name === ".git") continue;
+    if (e.name === "node_modules" || e.name === ".git" || e.name === ".cache") continue;
+    if (basename(dir) === ".vitepress" && (e.name === "dist" || e.name === "cache")) continue;
     if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.name === ".DS_Store" || e.name === "__pycache__") hits.push(full);
@@ -1361,8 +1362,9 @@ function main() {
     process.exit(1);
   }
   const sampleReportPath = join(REPO_ROOT, "docs/public/demo/sample-report.html");
-  if (!existsSync(sampleReportPath)) {
-    console.error("ERROR: missing docs/public/demo/sample-report.html");
+  const sampleReportLst = existsSync(sampleReportPath) ? lstatSync(sampleReportPath) : null;
+  if (!sampleReportLst || sampleReportLst.isSymbolicLink() || !sampleReportLst.isFile()) {
+    console.error("ERROR: docs/public/demo/sample-report.html must be a regular non-symlink file.");
     process.exit(1);
   }
   const sampleReportHtml = readFileSync(sampleReportPath, "utf8");

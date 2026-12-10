@@ -33,6 +33,25 @@ function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
 }
 
+function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000) {
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch (err) {
+    if (err?.code === "ENOTDIR") {
+      throw new Error(`Existing ${label} parent path is not a directory: ${dirname(filePath)}`);
+    }
+    throw err;
+  }
+  if (!st.isFile()) {
+    throw new Error(`Existing ${label} is not a regular file: ${filePath}`);
+  }
+  if (st.size > maxBytes) {
+    throw new Error(`Refusing to read oversized file (${st.size} bytes > ${maxBytes} bytes): ${label}`);
+  }
+  return readFileSync(filePath, "utf8");
+}
+
 function readJsonObjectStrict(absPath, label = absPath) {
   let lst;
   try {
@@ -51,8 +70,9 @@ function readJsonObjectStrict(absPath, label = absPath) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(absPath, "utf8"));
+    parsed = JSON.parse(readBoundedUtf8(absPath, label));
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Refusing to read oversized file")) throw err;
     throw new Error(`Existing ${label} is invalid JSON: ${err.message}`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -154,7 +174,7 @@ function collectSkillTargets({ absTarget, scope, allAgents, home }) {
       const skillMd = join(entry.path, "SKILL.md");
       if (sc === "project" && !assertContainedProjectReadPath(absTarget, skillMd, relPath(absTarget, skillMd))) continue;
       if (!isRegularFile(skillMd)) continue;
-      const body = readFileSync(skillMd, "utf8");
+      const body = readBoundedUtf8(skillMd, sc === "project" ? relPath(absTarget, skillMd) : skillMd);
       const m =
         body.match(/DSAF\s+v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/i) ||
         body.match(/version:\s*"?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)"?/i);
@@ -391,7 +411,7 @@ function collectHookTargets(absTarget) {
     let raw;
     try {
       if (!statSync(full).isFile()) continue;
-      raw = readFileSync(full, "utf8");
+      raw = readBoundedUtf8(full, rel);
     } catch {
       continue;
     }
@@ -422,7 +442,7 @@ function collectWorkflowTargets(absTarget) {
     } catch {
       continue;
     }
-    const raw = readFileSync(full, "utf8");
+    const raw = readBoundedUtf8(full, rel);
     const codeOnly = stripYamlComments(raw);
     const actionRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@([^\s"'#,;:)\]}\`&|]+)/g)]
       .map((m) => stripWorkflowRefDelims(m[1]))
@@ -520,7 +540,7 @@ export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
       if (!statSync(entry.path).isFile()) {
         throw new Error(`Existing ${displayPath} is not a regular file: ${entry.path}`);
       }
-      const rawContent = readFileSync(entry.path, "utf8").trim();
+      const rawContent = readBoundedUtf8(entry.path, displayPath).trim();
       const parsed = rawContent ? readJsonObjectStrict(entry.path, displayPath) : {};
       if (
         parsed.mcpServers !== undefined &&
@@ -609,7 +629,7 @@ function inspectGuardrails(absTarget) {
   let detectedStack = null;
   let detectedMode = null;
   for (const p of existing) {
-    const raw = readFileSync(p, "utf8");
+    const raw = readBoundedUtf8(p, relPath(absTarget, p));
     let m = null;
     for (const ln of raw.split(/\r?\n/)) {
       const idx = ln.search(/DSAF/i);
@@ -922,7 +942,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         preserved.push(`${wf.file} (floating major tag)`);
       }
       if (wf.status !== "outdated") continue;
-      const raw = readFileSync(wf.fullPath, "utf8");
+      const raw = readBoundedUtf8(wf.fullPath, wf.file);
       const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
       if (nextRaw !== raw) {
         if (!dryRun) {
@@ -953,7 +973,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     // 6. Move outdated pinned agent-hook commands to this exact version
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
-      const raw = readFileSync(hk.fullPath, "utf8");
+      const raw = readBoundedUtf8(hk.fullPath, hk.file);
       const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver, UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
@@ -1694,6 +1714,28 @@ async function runSelfTest() {
       const tGr0 = performance.now();
       await inspectProjectUpdates(grDosRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
       assert.ok(performance.now() - tGr0 < 200, "R7-SEC-M2: inspectGuardrails must run in linear time");
+
+      // R18-SEC-L2: oversized >2MB files are refused or safely skipped by bounded reads
+      const hugeRepo = join(scratch, "r18-huge-read");
+      mkdirSync(join(hugeRepo, ".github/workflows"), { recursive: true });
+      mkdirSync(join(hugeRepo, ".claude/skills/dsaf"), { recursive: true });
+      writeFileSync(join(hugeRepo, ".github/workflows/huge.yml"), "#" + "x".repeat(2_050_000));
+      await assert.rejects(
+        () => inspectProjectUpdates(hugeRepo, { offline: true, home: fakeHome, cachePath: selfTestCache }),
+        /Refusing to read oversized file/i,
+        "R18-SEC-L2: >2MB workflow YAML must be rejected without full read"
+      );
+      rmSync(join(hugeRepo, ".github/workflows/huge.yml"));
+      writeFileSync(join(hugeRepo, ".mcp.json"), '{"pad":"' + "x".repeat(2_050_000) + '"}');
+      await assert.rejects(
+        () => inspectProjectUpdates(hugeRepo, { offline: true, home: fakeHome, cachePath: selfTestCache }),
+        /Refusing to read oversized file/i,
+        "R18-SEC-L2: >2MB .mcp.json must be rejected without full read"
+      );
+      rmSync(join(hugeRepo, ".mcp.json"));
+      writeFileSync(join(hugeRepo, ".claude/settings.json"), '{"pad":"' + "x".repeat(2_050_000) + '"}');
+      const hugeHookRes = await inspectProjectUpdates(hugeRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(hugeHookRes.outdatedCount, 0, "R18-SEC-L2: >2MB hook file is safely skipped without OOM");
     }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");

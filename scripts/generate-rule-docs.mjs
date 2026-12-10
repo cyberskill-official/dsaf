@@ -81,11 +81,12 @@ export function renderRuleDocsMarkdown({ fixturesDir = FIXTURES_DIR } = {}) {
     (byTier[t] || byTier.reflex).push(r);
   }
   for (const k of Object.keys(byTier)) {
-    byTier[k].sort((a, b) => a.id.localeCompare(b.id));
+    byTier[k].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
   const lines = [
     "---",
+    `title: Rule Reference (v${CI_REPORT_VERSION})`,
     "editLink: false",
     "---",
     "",

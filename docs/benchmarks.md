@@ -33,7 +33,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 
 - **Forensic pages (21 defect, 5 clean):** DSAF achieves **0.976 F1** (20 of 21 defects detected, 0 false positives on the 5 clean pages). Next highest is `pa11y` at **0.429 F1** (6 detected, 1 false positive). The 1 missed forensic page (`f13-accent-area-budget.html`) is a visual craft check reported at DSAF's advisory `Finish` tier, which the strict error-level scoring rule excludes.
 - **Official W3C ACT pages (24 defect, 23 clean):** DSAF finds **24 of 24 defects (1.000 recall)** and ranks **4th of 8 by F1 (0.800)** because additional rendered-page checks (such as forced-colors boundaries and iOS input zoom thresholds) fire on minimal 3-to-5 line HTML test fragments that omit full page styling.
-- **Clean control pages (5 clean):** DSAF reports **0 findings** across all 5 clean controls (`7` of `8` tools report `0`; `pa11y` reports `1`).
+- **Clean control pages (5 clean):** DSAF reports **0 findings** across all 5 clean controls (`6` of `8` tools report `0` on all 5 pages; `HTML_CodeSniffer` reports `0` across `4` scored controls with `1` error; `pa11y` reports `1`).
 
 ### Important limitations
 

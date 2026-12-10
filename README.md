@@ -265,7 +265,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf audit <target>` | Complete read-only audit pipeline emitting HTML reports, SARIF 2.1.0, JUnit XML, GitLab Code Quality, metrics, WCAG summaries, and `--out` bundles. |
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes and `DESIGN.md` section ordering repairs. |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
-| `dsaf doctor [directory]` | 10-check read-only diagnostic (plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
+| `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
 | `dsaf integrity` | Run skill payload integrity checks and embedded self-tests. |
 
 ### Design systems, tokens, and component adoption
@@ -284,7 +284,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | Command | Purpose |
 |---|---|
 | `dsaf runtime <target-or-url>` | Audit rendered pages and Storybook builds across Chromium, Firefox, and WebKit for WCAG/APCA contrast, WAI-ARIA behaviors, zoom/reflow, `--actions`, `--brand`, `--routes`, and Lighthouse telemetry. |
-| `dsaf inspect [url] --selector <selector>` | Inspect a single live element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) or preview non-destructive CSS patches. |
+| `dsaf inspect <target-or-url> [--selector <selector>]` | Inspect a live element or primary landmark (box model, typography, WCAG/APCA contrast, CSS variables, ARIA state) via `--cdp <endpoint> [--target <match>]` or preview non-destructive CSS patches. |
 | `dsaf craft-slop [snapshot.json]` | Evaluate deterministic visual craft metrics (concentric radii, control rhythm, typography) and the advisory `0..100` AI-slop score. |
 
 ### Governance, baselines, and diffs

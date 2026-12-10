@@ -3740,7 +3740,30 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false, allowJsx = false)
   return chars.join("");
 }
 
+const GUARDRAIL_DELIM_CACHE = new Map();
 function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
+  let modeMap = null;
+  if (typeof str === "string" && str.length >= 256 && openCh !== closeCh) {
+    let srcEntry = GUARDRAIL_DELIM_CACHE.get(str);
+    if (!srcEntry) {
+      srcEntry = new Map();
+      if (GUARDRAIL_DELIM_CACHE.size >= 8) {
+        GUARDRAIL_DELIM_CACHE.delete(GUARDRAIL_DELIM_CACHE.keys().next().value);
+      }
+      GUARDRAIL_DELIM_CACHE.set(str, srcEntry);
+    } else {
+      GUARDRAIL_DELIM_CACHE.delete(str);
+      GUARDRAIL_DELIM_CACHE.set(str, srcEntry);
+    }
+    const modeKey = openCh + closeCh + (allowJsx ? 1 : 0);
+    modeMap = srcEntry.get(modeKey);
+    if (!modeMap) {
+      modeMap = new Map();
+      srcEntry.set(modeKey, modeMap);
+    }
+    const hit = modeMap.get(openIdx);
+    if (hit !== undefined) return hit;
+  }
   const BT = String.fromCharCode(96);
   let depth = 0;
   let inS = false;
@@ -3751,6 +3774,13 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
   const parenStack = [];
   const jsxCtxStack = [];
   const topJsxCtx = () => (jsxCtxStack.length > 0 ? jsxCtxStack[jsxCtxStack.length - 1] : null);
+  const openStack = modeMap ? [] : null;
+  const failAll = () => {
+    if (modeMap && openStack) {
+      for (const o of openStack) modeMap.set(o, -1);
+    }
+    return -1;
+  };
   for (let i = openIdx; i < str.length; i++) {
     const ch = str[i];
     const next = str[i + 1] || "";
@@ -3833,7 +3863,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
     }
     if (ch === "/" && next === "/") {
       const endL = str.indexOf("\\n", i + 2);
-      if (endL === -1) return -1;
+      if (endL === -1) return failAll();
       i = endL;
       continue;
     }
@@ -3863,13 +3893,20 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
     if (ch === "(") {
       parenStack.push(isCtrlParenBefore(str.slice(Math.max(openIdx, i - 512), i)));
       lastSig = "(";
-      if (openCh === "(") depth++;
+      if (openCh === "(") {
+        depth++;
+        if (openStack && jsxCtxStack.length === 0) openStack.push(i);
+      }
       continue;
     }
     if (ch === ")") {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
       if (closeCh === ")") {
         depth--;
+        if (openStack && jsxCtxStack.length === 0 && openStack.length > 0) {
+          const o = openStack.pop();
+          if (i - o >= 16) modeMap.set(o, i);
+        }
         if (depth === 0) return i;
       }
       continue;
@@ -3906,14 +3943,20 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         continue;
       }
     }
-    if (ch === openCh) depth++;
-    else if (ch === closeCh) {
+    if (ch === openCh) {
+      depth++;
+      if (openStack && jsxCtxStack.length === 0) openStack.push(i);
+    } else if (ch === closeCh) {
       depth--;
+      if (openStack && jsxCtxStack.length === 0 && openStack.length > 0) {
+        const o = openStack.pop();
+        if (i - o >= 16) modeMap.set(o, i);
+      }
       if (depth === 0) return i;
     }
     if (!/\\s/.test(ch)) lastSig = ch;
   }
-  return -1;
+  return failAll();
 }
 
 function findBalancedBraceEnd(str, openBraceIdx, allowJsx = false) {
@@ -5485,11 +5528,19 @@ function extractJsValueBranches(expr, allowJsx = false) {
   const unwrapRange = (rawS, rawE) => {
     let s0 = skipWsCmtFwd(rawS, rawE);
     let e0 = trimRightWsAndCmts(s0, rawE);
+    const hasCmt = src.indexOf("/*", s0) !== -1 || src.indexOf("//", s0) !== -1;
     while (s0 < e0 && src[s0] === "(") {
       const endP = findBalancedDelimEnd(src, s0, "(", ")", allowJsx);
       if (endP === e0 - 1) {
         s0 = skipWsCmtFwd(s0 + 1, endP);
-        e0 = trimRightWsAndCmts(s0, endP);
+        if (!hasCmt) {
+          e0 = endP;
+          while (e0 > s0 && /\\s/.test(src[e0 - 1])) e0--;
+        } else {
+          e0 = endP;
+          while (e0 > s0 && /\\s/.test(src[e0 - 1])) e0--;
+          if (e0 > s0 && src[e0 - 1] === "/") e0 = trimRightWsAndCmts(s0, e0);
+        }
         continue;
       }
       break;
@@ -9367,7 +9418,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       const pair = str[l] === "(" ? ")" : str[l] === "{" ? "}" : str[l] === "[" ? "]" : null;
       if (!pair) break;
       const bEnd = findBalancedDelimEnd(str, l, str[l], pair);
-      if (bEnd !== -1 && bEnd < r - 1 && /^\\s*(?:as|satisfies)\\b/.test(str.slice(bEnd + 1, r))) {
+      if (bEnd !== -1 && bEnd < r - 1 && /^\\s*(?:as|satisfies)\\b/.test(str.slice(bEnd + 1, Math.min(r, bEnd + 32)))) {
         r = bEnd + 1;
         continue;
       }
@@ -10755,10 +10806,20 @@ function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = 
     }
   }
 
-  let safeCommentDisplay = sanitizeInlineText(displayName);
-  while (/\/\*|\*\//.test(safeCommentDisplay)) {
-    safeCommentDisplay = safeCommentDisplay.replace(/\/\*|\*\//g, "");
+  const rawCommentDisplay = sanitizeInlineText(displayName).slice(0, 200);
+  const cmtChars = [];
+  for (const ch of rawCommentDisplay) {
+    cmtChars.push(ch);
+    while (
+      cmtChars.length >= 2 &&
+      ((cmtChars[cmtChars.length - 2] === "/" && cmtChars[cmtChars.length - 1] === "*") ||
+        (cmtChars[cmtChars.length - 2] === "*" && cmtChars[cmtChars.length - 1] === "/"))
+    ) {
+      cmtChars.pop();
+      cmtChars.pop();
+    }
   }
+  const safeCommentDisplay = cmtChars.join("");
   const sections = [
     `/* Generated by DSAF v${GENERATOR_VERSION} — Semantic Design Tokens for ${safeCommentDisplay} */`,
     `:root {`,
@@ -16858,6 +16919,33 @@ export const Logo = () => (
       const r17ChkOut = spawnSync(process.execPath, [checkerPath, r17PerfDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR170 < 1500, "R17-SEC-H3/ENG-M2: 4k <A>()=>1; before </A> and 16k swatch attrs finish in <1500ms");
       assert.equal(r17ChkOut.status, 0, "R17-SEC-H3/ENG-M2: clean perf fixtures should pass");
+
+      // R18-SEC-H1 + R18-SEC-H2 + R18-SEC-M3 regressions
+      const r18PerfDir = join(scratch, "r18-gen-perf");
+      mkdirSync(r18PerfDir, { recursive: true });
+      writeFileSync(join(r18PerfDir, "UnclosedGen.tsx"), "<T>(\n".repeat(8000));
+      writeFileSync(
+        join(r18PerfDir, "NestedParens.tsx"),
+        [
+          `export const Box = styled.div.attrs(${"(".repeat(8000)}() => (${"(".repeat(8000)}{ style: { color: "var(--ink)" } }${")".repeat(8000)})${")".repeat(8000)})\`color: var(--ink);\`;`,
+          `export const v = cva("base", ${"(".repeat(8000)}{ compoundVariants: [${"(".repeat(8000)}{ class: "p-[13px]" }${")".repeat(8000)}] }${")".repeat(8000)});`,
+          `export const el = <div className={${"(".repeat(8000)}"p-[13px]"${")".repeat(8000)}} />;`,
+        ].join("\n")
+      );
+      const tR18Gen = performance.now();
+      const r18ChkOut = spawnSync(process.execPath, [checkerPath, r18PerfDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tR18Gen < 1500, "R18-SEC-H1/H2: 8k unclosed <T>( + 8k nested parens must finish in <1500ms");
+      assert.equal(r18ChkOut.status, 1, "R18-SEC-H1/H2: p-[13px] in NestedParens.tsx still flags");
+
+      const r18SlashRepo = join(scratch, "r18-slash-repo");
+      mkdirSync(r18SlashRepo, { recursive: true });
+      writeFileSync(join(r18SlashRepo, "package.json"), JSON.stringify({ name: "/".repeat(40_000) + "*".repeat(40_000) }));
+      const tR18Slash = performance.now();
+      const r18SlashFiles = generateGuardrails({ targetDir: r18SlashRepo, outDir: join(scratch, "r18-slash-out"), plugin: true });
+      assert.ok(performance.now() - tR18Slash < 200, "R18-SEC-M3: 40k /* seam in package.json name must finish in <200ms");
+      const r18Header = readFileSync(r18SlashFiles.find((p) => p.endsWith("tokens.css")), "utf8").split("\n")[0];
+      assert.equal(r18Header.slice(2, -2).includes("/*"), false);
+      assert.equal(r18Header.slice(2, -2).includes("*/"), false);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

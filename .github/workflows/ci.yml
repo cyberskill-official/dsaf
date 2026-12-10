@@ -197,6 +197,8 @@ jobs:
           node-version: 22
       - name: W3C ACT accuracy ratchet (fails when worse than the committed scorecard)
         run: node benchmarks/accuracy/run-act.mjs --check
+      - name: Forensic static accuracy ratchet (fails when worse than the committed scorecard)
+        run: node benchmarks/accuracy/run-forensic.mjs --check
       - name: Regenerate scorecard (ACT + forensic) and publish it to the job summary
         if: always()
         run: |

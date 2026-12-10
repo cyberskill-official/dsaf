@@ -143,7 +143,15 @@ function buildExpectedArtifacts() {
     mode: 0o644,
   });
 
+  const skillDirLst = existsSync(SKILL_DIR) ? lstatSync(SKILL_DIR) : null;
+  if (!skillDirLst || skillDirLst.isSymbolicLink() || !skillDirLst.isDirectory()) {
+    throw new Error("Canonical skill directory must be a non-symlink directory: skill/");
+  }
   const skillMdPath = join(SKILL_DIR, "SKILL.md");
+  const skillMdLst = existsSync(skillMdPath) ? lstatSync(skillMdPath) : null;
+  if (!skillMdLst || skillMdLst.isSymbolicLink() || !skillMdLst.isFile()) {
+    throw new Error("Missing or symlinked skill/SKILL.md");
+  }
   const skillMdRaw = readFileSync(skillMdPath, "utf8");
   const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMdRaw);
   let skillDesc = "";
@@ -153,7 +161,7 @@ function buildExpectedArtifacts() {
       const m = /^description:[ \t]*(.*)$/.exec(fmLines[i]);
       if (!m) continue;
       const inlineVal = m[1].trim();
-      if (/^[|>][+-]?$/.test(inlineVal)) {
+      if (/^[|>][+-]?(?:\s+#.*)?$/.test(inlineVal)) {
         const blockLines = [];
         for (let j = i + 1; j < fmLines.length; j++) {
           if (!fmLines[j].trim()) {
@@ -165,7 +173,15 @@ function buildExpectedArtifacts() {
         }
         skillDesc = (inlineVal.startsWith(">") ? blockLines.join(" ") : blockLines.join("\n")).trim();
       } else {
-        skillDesc = inlineVal.replace(/^["']|["']$/g, "");
+        const dq = /^"((?:\\.|[^"\\])*)"(?:\s+#.*)?$/.exec(inlineVal);
+        const sq = /^'((?:''|[^'])*)'(?:\s+#.*)?$/.exec(inlineVal);
+        if (dq) {
+          skillDesc = dq[1].replace(/\\(["\\ntr])/g, (_, ch) => (ch === "n" ? "\n" : ch === "t" ? "\t" : ch === "r" ? "\r" : ch));
+        } else if (sq) {
+          skillDesc = sq[1].replace(/''/g, "'");
+        } else {
+          skillDesc = inlineVal.replace(/\s+#.*$/, "");
+        }
       }
       break;
     }
@@ -188,13 +204,13 @@ function buildExpectedArtifacts() {
   };
 }
 
-function listActualPluginFiles(absDir, relBase = "", out = new Map()) {
-  if (!existsSync(absDir)) return out;
+function listActualPluginFiles(absDir, relBase = "", out = new Map(), dirs = new Set()) {
+  if (!existsSync(absDir)) return { files: out, dirs };
   const lst = lstatSync(absDir);
   if (lst.isSymbolicLink()) {
     throw new Error(`Symlink not permitted inside plugins/dsaf/: ${relBase || "."}`);
   }
-  if (!lst.isDirectory()) return out;
+  if (!lst.isDirectory()) return { files: out, dirs };
   for (const name of readdirSync(absDir).sort()) {
     const full = join(absDir, name);
     const rel = relBase ? `${relBase}/${name}` : name;
@@ -203,12 +219,13 @@ function listActualPluginFiles(absDir, relBase = "", out = new Map()) {
       throw new Error(`Symlink not permitted inside plugins/dsaf/: ${rel}`);
     }
     if (childLst.isDirectory()) {
-      listActualPluginFiles(full, rel, out);
+      dirs.add(rel);
+      listActualPluginFiles(full, rel, out, dirs);
     } else if (childLst.isFile()) {
       out.set(rel, readFileSync(full));
     }
   }
-  return out;
+  return { files: out, dirs };
 }
 
 function checkInSync() {
@@ -227,7 +244,14 @@ function checkInSync() {
     }
   }
 
-  const actualFiles = listActualPluginFiles(PLUGIN_DIR);
+  const expectedDirs = new Set();
+  for (const rel of pluginFiles.keys()) {
+    const segs = rel.split("/");
+    for (let i = 1; i < segs.length; i++) {
+      expectedDirs.add(segs.slice(0, i).join("/"));
+    }
+  }
+  const { files: actualFiles, dirs: actualDirs } = listActualPluginFiles(PLUGIN_DIR);
   for (const [rel, expected] of pluginFiles) {
     const actualBuf = actualFiles.get(rel);
     if (!actualBuf) {
@@ -239,6 +263,11 @@ function checkInSync() {
   for (const rel of actualFiles.keys()) {
     if (!pluginFiles.has(rel)) {
       problems.push(`stale file plugins/dsaf/${rel}`);
+    }
+  }
+  for (const dirRel of actualDirs) {
+    if (!expectedDirs.has(dirRel)) {
+      problems.push(`unexpected directory plugins/dsaf/${dirRel}/`);
     }
   }
 

@@ -472,6 +472,16 @@ async function executeTool(name, args = {}) {
         listTier === analysisTier
           ? hookRes.active
           : hookRes.active.filter((f) => f.tier === listTier || ((reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f)));
+      const countsReflectAllTiers = gateNeedsAll || (failOn === "floor" && listTier === "reflex");
+      const displayCounts =
+        listTier === analysisTier || countsReflectAllTiers
+          ? hookRes.counts
+          : {
+              ...hookRes.counts,
+              floor: allActive.filter((x) => x.tier === "floor").length,
+              reflex: allActive.filter((x) => x.tier === "reflex").length,
+              finish: allActive.filter((x) => x.tier === "finish").length,
+            };
       const cov = hookRes.files;
       const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
       const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;
@@ -494,6 +504,7 @@ async function executeTool(name, args = {}) {
         ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}),
         coverageStatus,
         ...hookRes,
+        counts: displayCounts,
         passed,
         active: allActive,
         findings: allActive,

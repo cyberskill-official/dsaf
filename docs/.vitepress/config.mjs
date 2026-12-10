@@ -42,6 +42,9 @@ export default defineConfig({
     ['meta', { name: 'twitter:image', content: `${SITE}assets/og-card.png` }],
   ],
   transformHead({ pageData }) {
+    if (pageData.isNotFound) {
+      return [['meta', { name: 'robots', content: 'noindex' }]]
+    }
     const rel = String(pageData.relativePath || 'index.md')
       .replace(/(?:^|\/)index\.md$/, '')
       .replace(/\.md$/, '.html')
@@ -77,14 +80,17 @@ export default defineConfig({
         link: '/cli-reference',
         activeMatch: '^/(?:cli-reference|rules-reference|api|schemas|benchmarks)(?:\\.html)?$',
       },
-      {
-        text: 'Contributing',
-        link: '/writing-a-rule',
-        activeMatch: '^/(?:writing-a-rule|releasing)(?:\\.html)?$',
-      },
       { text: 'Demos', items: demos },
-      { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },
-      { text: 'npm', link: NPM },
+      {
+        text: 'Project',
+        activeMatch: '^/(?:writing-a-rule|releasing)(?:\\.html)?$',
+        items: [
+          { text: 'Writing a Rule', link: '/writing-a-rule' },
+          { text: 'Releasing & Compatibility', link: '/releasing' },
+          { text: 'Release Notes', link: `${REPO}/blob/main/RELEASE_NOTES.md` },
+          { text: 'npm Package', link: NPM },
+        ],
+      },
     ],
     sidebar: [
       {

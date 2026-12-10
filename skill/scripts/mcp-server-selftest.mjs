@@ -1215,6 +1215,21 @@ export async function runMcpSelfTest({
         true,
         "R17-ENG-M1: dsaf_hook_check must preserve dsaf/waiver-malformed in findings/active when listTier !== analysisTier"
       );
+
+      // R18-ENG-H1: dsaf_hook_check with tier="floor" + reportUnusedIgnores=true must align counts with listed findings
+      const r18ReflexOnlyCss = join(r17McpUnusedDir, "reflex-only.css");
+      writeFileSync(r18ReflexOnlyCss, ".card { color: #ff00aa; }\n");
+      const r18HookCountsRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7246,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r18ReflexOnlyCss, tier: "floor", profile: "strict", reportUnusedIgnores: true } },
+      });
+      assert.equal(r18HookCountsRes.result.isError, false);
+      const r18HookCountsJson = JSON.parse(r18HookCountsRes.result.content[0].text);
+      assert.equal(r18HookCountsJson.passed, true);
+      assert.equal(r18HookCountsJson.findings.length, 0);
+      assert.equal(r18HookCountsJson.counts.reflex, 0, "R18-ENG-H1: counts.reflex must not leak filtered-out Reflex findings");
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

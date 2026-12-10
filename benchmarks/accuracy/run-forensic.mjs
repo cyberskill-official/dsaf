@@ -1,10 +1,24 @@
 #!/usr/bin/env node
 // Run the static checker on the hand-labelled forensic cases and write the
 // "forensic" section of the scorecard.
-//   node benchmarks/accuracy/run-forensic.mjs
+//   node benchmarks/accuracy/run-forensic.mjs [--check] [--help]
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { HERE, dsafVersion, staticCheck, writeSection } from "./lib.mjs";
+import { HERE, dsafVersion, readScorecard, staticCheck, writeSection } from "./lib.mjs";
+
+const args = process.argv.slice(2);
+let check = false;
+for (const a of args) {
+  if (a === "--help" || a === "-h") {
+    console.log("Usage: node benchmarks/accuracy/run-forensic.mjs [--check] [--help]");
+    process.exit(0);
+  } else if (a === "--check") {
+    check = true;
+  } else {
+    console.error(`Unknown argument: ${a}`);
+    process.exit(2);
+  }
+}
 
 const { cases: labels } = JSON.parse(readFileSync(join(HERE, "forensic", "labels.json"), "utf8"));
 labels.sort((a, b) => (a.path < b.path ? -1 : 1));
@@ -28,6 +42,29 @@ const totals = {
   clean: n("clean-pass") + n("clean-flagged"),
   cleanPassing: n("clean-pass"),
 };
+if (check) {
+  const prev = readScorecard().forensic?.totals;
+  if (!prev) {
+    console.error("FAIL: benchmarks/accuracy/scorecard.json is missing a 'forensic.totals' section.");
+    process.exit(1);
+  }
+  const regressions = [];
+  if (totals.detected < prev.detected) {
+    regressions.push(`detected ${totals.detected}/${totals.staticCases} < committed ${prev.detected}/${prev.staticCases}`);
+  }
+  if (totals.cleanPassing < prev.cleanPassing) {
+    regressions.push(`cleanPassing ${totals.cleanPassing}/${totals.clean} < committed ${prev.cleanPassing}/${prev.clean}`);
+  }
+  if (regressions.length > 0) {
+    console.error("Forensic static accuracy regressed vs scorecard.json:\n" + regressions.map((r) => `  - ${r}`).join("\n"));
+    process.exit(1);
+  }
+  console.log(
+    `OK: forensic static ${totals.detected}/${totals.staticCases} detected (committed ${prev.detected}), ` +
+      `clean controls ${totals.cleanPassing}/${totals.clean} (committed ${prev.cleanPassing})`
+  );
+  process.exit(0);
+}
 writeSection("forensic", { dsafVersion: dsafVersion(), totals, cases });
 console.log(
   `Forensic static: ${totals.detected}/${totals.staticCases} detected, ${totals.needsRuntime} need runtime; ` +

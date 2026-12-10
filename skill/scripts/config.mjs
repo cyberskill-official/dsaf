@@ -174,7 +174,7 @@ const RANK = { off: 0, warn: 1, error: 2 };
 /** A locked name may only be kept or strengthened: `cand` (the values a config brings) is checked against `base` (what was merged before it, with its locks). */
 function assertLocks(cand, base, file) {
   for (const name of base.locked) {
-    const by = base.lockedBy[name];
+    const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
     for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
@@ -269,7 +269,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
     for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"]) if (parent[k] !== undefined) delete survives[k];
-    survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => parent.rules[id] === undefined));
+    survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     merged = {
       ...merged,
@@ -707,6 +707,14 @@ function runSelfTest() {
       loadConfig(join(root, "repo/lock-proto-child")).locked,
       ["constructor", "toString"],
       "R17-SEC-L3: extends inheritance with prototype property names in locked must use own-property lookup"
+    );
+    w("repo/sib-proto-a/dsaf.config.json", { rules: { toString: "warn" } });
+    w("repo/sib-proto-b/dsaf.config.json", { locked: ["toString"] });
+    w("repo/sib-proto-child/dsaf.config.json", { extends: ["../sib-proto-a/dsaf.config.json", "../sib-proto-b/dsaf.config.json"] });
+    assert.throws(
+      () => loadConfig(join(root, "repo/sib-proto-child")),
+      /locked/i,
+      "R18-SEC-L1: sibling extends surviving rules check must use own-property lookup"
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

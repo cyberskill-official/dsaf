@@ -2184,6 +2184,20 @@ function runSelfTest() {
         resolvedBaselineEntries: [],
       });
       assert.doesNotMatch(injBaseDiffMd, /<svg|<img|\[lnk\]|\[e\]|@admin|@sec|`code`|`hex`/, "R8-SEC-M2: renderBaselineDiffMarkdown must prose-escape notice and message");
+
+      // R18-ENG-L2: empty/whitespace --ratchet-tolerance must exit 2 instead of coercing to 0
+      const emptyTolBase = join(d6Tmp, "empty-tol-base.json");
+      const emptyTolCurr = join(d6Tmp, "empty-tol-curr.json");
+      writeFileSync(emptyTolBase, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
+      writeFileSync(emptyTolCurr, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
+      for (const badTol of ["", "   "]) {
+        const emptyTolRes = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "--baseline", emptyTolBase, "--current", emptyTolCurr, "--ratchet-tolerance", badTol],
+          { encoding: "utf8" }
+        );
+        assert.equal(emptyTolRes.status, 2, `R18-ENG-L2: --ratchet-tolerance ${JSON.stringify(badTol)} must exit 2`);
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });
@@ -2558,7 +2572,8 @@ function main() {
 
     let ratchetToleranceVal = undefined;
     if (values["ratchet-tolerance"] !== undefined) {
-      ratchetToleranceVal = Number(values["ratchet-tolerance"]);
+      const rawTol = String(values["ratchet-tolerance"]).trim();
+      ratchetToleranceVal = rawTol === "" ? Number.NaN : Number(rawTol);
       if (!Number.isFinite(ratchetToleranceVal) || ratchetToleranceVal < 0) {
         console.error(`Error: invalid --ratchet-tolerance '${values["ratchet-tolerance"]}'. Expected non-negative number.`);
         process.exit(2);

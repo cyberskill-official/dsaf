@@ -165,6 +165,13 @@ function someIntervalContaining(node, sOff, eOff, cb) {
   return false;
 }
 
+function forEachIntervalContaining(node, sOff, eOff, cb) {
+  someIntervalContaining(node, sOff, eOff, (v) => {
+    cb(v);
+    return false;
+  });
+}
+
 export { maskCssQuotedStringsPreservingLines, scanStaticImportsLinear };
 
 // A7: finding columns (1-based, UTF-16 code units), derived in one place instead of in every emitter.
@@ -4695,11 +4702,30 @@ export function extractClassAttributes(src, options = {}) {
     return { endIdx: -1, quasi: "", exprSpans: [] };
   };
 
+  const twDelimCache = new Map();
   const findBalancedDelimEnd = (openIdx, openCh, closeCh) => {
+    let modeMap = null;
+    if (openCh !== closeCh && s.length >= 256) {
+      const modeKey = `${openCh}${closeCh}`;
+      modeMap = twDelimCache.get(modeKey);
+      if (!modeMap) {
+        modeMap = new Map();
+        twDelimCache.set(modeKey, modeMap);
+      }
+      const hit = modeMap.get(openIdx);
+      if (hit !== undefined) return hit;
+    }
     let depth = 1;
     let q = null;
     let lastSig = openCh;
     const parenStack = [];
+    const openStack = modeMap ? [openIdx] : null;
+    const failAll = () => {
+      if (modeMap && openStack) {
+        for (const o of openStack) modeMap.set(o, -1);
+      }
+      return -1;
+    };
     let i = openIdx + 1;
     while (i < s.length && depth > 0) {
       const ch = s[i];
@@ -4710,7 +4736,7 @@ export function extractClassAttributes(src, options = {}) {
         }
         if (q === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
           const subEnd = findBalancedDelimEnd(i + 1, "{", "}");
-          if (subEnd === -1) return -1;
+          if (subEnd === -1) return failAll();
           lastSig = "}";
           i = subEnd + 1;
           continue;
@@ -4732,7 +4758,7 @@ export function extractClassAttributes(src, options = {}) {
       }
       if (ch === "/" && s[i + 1] === "*") {
         const endC = s.indexOf("*/", i + 2);
-        if (endC === -1) return -1;
+        if (endC === -1) return failAll();
         i = endC + 2;
         continue;
       }
@@ -4743,9 +4769,15 @@ export function extractClassAttributes(src, options = {}) {
         continue;
       }
       if (ch === '"' || ch === "'" || ch === "`") q = ch;
-      else if (ch === openCh) depth++;
-      else if (ch === closeCh) {
+      else if (ch === openCh) {
+        depth++;
+        if (openStack) openStack.push(i);
+      } else if (ch === closeCh) {
         depth--;
+        if (openStack && openStack.length > 0) {
+          const o = openStack.pop();
+          if (i - o >= 16) modeMap.set(o, i);
+        }
         if (depth === 0) return i;
       }
       if (!q) {
@@ -4760,7 +4792,7 @@ export function extractClassAttributes(src, options = {}) {
       }
       i++;
     }
-    return -1;
+    return failAll();
   };
 
   const splitTopLevelSpan = (start, end, sepChar) => {
@@ -5201,21 +5233,28 @@ export function extractClassAttributes(src, options = {}) {
     let l = start;
     let r = end;
     while (true) {
-      while (l < r && /\s/.test(s[l])) l++;
-      while (r > l && /\s/.test(s[r - 1])) r--;
-      const tailMatch = /\s*\.\s*(?:filter\s*\(\s*Boolean\s*\)|join\s*\(\s*(?:"\s+"|'\s+'|`\s+`)\s*\)|trim\s*\(\s*\))\s*$/.exec(s.slice(l, r));
-      if (tailMatch && tailMatch[0].length < r - l) {
-        r -= tailMatch[0].length;
-        continue;
+      while (true) {
+        while (l < r && /\s/.test(s[l])) l++;
+        while (r > l && /\s/.test(s[r - 1])) r--;
+        if (l < r && s[l] === "(" && s[r - 1] === ")" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
+          l++;
+          r--;
+          continue;
+        }
+        break;
+      }
+      if (l < r && s[r - 1] === ")") {
+        const tailMatch = /\s*\.\s*(?:filter\s*\(\s*Boolean\s*\)|join\s*\(\s*(?:"\s+"|'\s+'|`\s+`)\s*\)|trim\s*\(\s*\))\s*$/.exec(
+          s.slice(Math.max(l, r - 256), r)
+        );
+        if (tailMatch && tailMatch[0].length < r - l) {
+          r -= tailMatch[0].length;
+          continue;
+        }
       }
       const nextR = ciStripTrailingTsCastEnd(s, l, r, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
       if (nextR !== r) {
         r = nextR;
-        continue;
-      }
-      if (l < r && s[l] === "(" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
-        l++;
-        r--;
         continue;
       }
       break;
@@ -6045,16 +6084,19 @@ export function extractClassAttributes(src, options = {}) {
       let cl = ns;
       let cr = ne;
       while (true) {
-        while (cl < cr && /\s/.test(s[cl])) cl++;
-        while (cr > cl && /\s/.test(s[cr - 1])) cr--;
+        while (true) {
+          while (cl < cr && /\s/.test(s[cl])) cl++;
+          while (cr > cl && /\s/.test(s[cr - 1])) cr--;
+          if (cl < cr && s[cl] === "(" && s[cr - 1] === ")" && findBalancedDelimEnd(cl, "(", ")") === cr - 1) {
+            cl++;
+            cr--;
+            continue;
+          }
+          break;
+        }
         const nextCr = ciStripTrailingTsCastEnd(s, cl, cr, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
         if (nextCr !== cr) {
           cr = nextCr;
-          continue;
-        }
-        if (cl < cr && s[cl] === "(" && findBalancedDelimEnd(cl, "(", ")") === cr - 1) {
-          cl++;
-          cr--;
           continue;
         }
         break;
@@ -6093,16 +6135,19 @@ export function extractClassAttributes(src, options = {}) {
       let l = ns;
       let r = ne;
       while (true) {
-        while (l < r && /\s/.test(s[l])) l++;
-        while (r > l && /\s/.test(s[r - 1])) r--;
+        while (true) {
+          while (l < r && /\s/.test(s[l])) l++;
+          while (r > l && /\s/.test(s[r - 1])) r--;
+          if (l < r && s[l] === "(" && s[r - 1] === ")" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
+            l++;
+            r--;
+            continue;
+          }
+          break;
+        }
         const nextR = ciStripTrailingTsCastEnd(s, l, r, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
         if (nextR !== r) {
           r = nextR;
-          continue;
-        }
-        if (l < r && s[l] === "(" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
-          l++;
-          r--;
           continue;
         }
         break;
@@ -16200,16 +16245,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         let l = 0;
         let r = exprRaw.length;
         while (true) {
-          while (l < r && /\s/.test(exprRaw[l])) l++;
-          while (r > l && /\s/.test(exprRaw[r - 1])) r--;
+          while (true) {
+            while (l < r && /\s/.test(exprRaw[l])) l++;
+            while (r > l && /\s/.test(exprRaw[r - 1])) r--;
+            if (l < r && exprRaw[l] === "(" && exprRaw[r - 1] === ")" && findBal(exprRaw, l, "(", ")") === r - 1) {
+              l++;
+              r--;
+              continue;
+            }
+            break;
+          }
           const tsEnd = ciStripTrailingTsCastEnd(exprRaw, l, r);
           if (tsEnd !== r) {
             r = tsEnd;
-            continue;
-          }
-          if (l < r && exprRaw[l] === "(" && findBal(exprRaw, l, "(", ")") === r - 1) {
-            l++;
-            r--;
             continue;
           }
           break;
@@ -16378,16 +16426,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         const trimSpan = (a, b) => {
           let l = a, r = b;
           while (true) {
-            while (l < r && /\s/.test(nonStyleClean[l])) l++;
-            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            while (true) {
+              while (l < r && /\s/.test(nonStyleClean[l])) l++;
+              while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+              if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+                l++;
+                r--;
+                continue;
+              }
+              break;
+            }
             const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
             if (nextR !== r) {
               r = nextR;
-              continue;
-            }
-            if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-              l++;
-              r--;
               continue;
             }
             break;
@@ -16714,16 +16765,19 @@ export function scanUiContent(raw, filePath, options = {}) {
         let l = spanStart;
         let r = spanEnd;
         while (true) {
-          while (l < r && /\s/.test(nonStyleClean[l])) l++;
-          while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+          while (true) {
+            while (l < r && /\s/.test(nonStyleClean[l])) l++;
+            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+              l++;
+              r--;
+              continue;
+            }
+            break;
+          }
           const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
           if (nextR !== r) {
             r = nextR;
-            continue;
-          }
-          if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-            l++;
-            r--;
             continue;
           }
           break;
@@ -17062,16 +17116,19 @@ export function scanUiContent(raw, filePath, options = {}) {
           let l = spanS;
           let r = spanE;
           while (true) {
-            while (l < r && /\s/.test(nonStyleClean[l])) l++;
-            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            while (true) {
+              while (l < r && /\s/.test(nonStyleClean[l])) l++;
+              while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+              if (l < r && nonStyleClean[l] === "(" && nonStyleClean[r - 1] === ")" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+                l++;
+                r--;
+                continue;
+              }
+              break;
+            }
             const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
             if (nextR !== r) {
               r = nextR;
-              continue;
-            }
-            if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
-              l++;
-              r--;
               continue;
             }
             break;
@@ -17175,18 +17232,28 @@ export function scanUiContent(raw, filePath, options = {}) {
             const nestedSpans = collectNestedObjSpans(ent.rhsStart, ent.rhsEnd, false);
             const rawSel = ent.key.trim();
             const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
-            const callsInEnt = pendingStyledCalls.filter(
-              (pcItem) =>
-                pcItem.callStart >= ent.rhsStart &&
+            let pLo = 0;
+            let pHi = pendingStyledCalls.length;
+            while (pLo < pHi) {
+              const mid = (pLo + pHi) >>> 1;
+              if (pendingStyledCalls[mid].callStart < ent.rhsStart) pLo = mid + 1;
+              else pHi = mid;
+            }
+            const callsInEnt = [];
+            for (let pi = pLo; pi < pendingStyledCalls.length; pi++) {
+              const pcItem = pendingStyledCalls[pi];
+              if (pcItem.callStart > ent.rhsEnd) break;
+              if (
                 pcItem.callEnd <= ent.rhsEnd &&
                 !nestedSpans.some((sp) => pcItem.callStart >= sp.start && pcItem.callEnd <= sp.end)
-            );
-            for (const pcItem of callsInEnt) {
-              if (
-                !callsInEnt.some(
-                  (other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd
-                )
               ) {
+                callsInEnt.push(pcItem);
+              }
+            }
+            let maxCallEnd = -1;
+            for (const pcItem of callsInEnt) {
+              if (pcItem.callEnd > maxCallEnd) {
+                maxCallEnd = pcItem.callEnd;
                 nestedStyledCalls.push({ pc: pcItem, inKeyframes: isKf || pcItem.isKeyframesCall });
               }
             }
@@ -17588,7 +17655,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             continue;
           }
           const childPc =
-            pendingStyledCalls.find((pcItem) => pcItem.callStart === ul && pcItem.callEnd === ur) ||
+            getPendingCallsByEnd().get(ur)?.find((pcItem) => pcItem.callStart === ul) ||
             varBinding?.pc ||
             null;
           if (childPc) {
@@ -17852,7 +17919,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (closeB !== -1 && closeB < lEnd) {
               if (
                 !isAlreadyScannedStyledSpan(k, closeB + 1) &&
-                !pendingStyledCalls.some((pcItem) => k >= pcItem.callStart && closeB + 1 <= pcItem.callEnd)
+                !someIntervalContaining(getPendingCallsTree(), k, closeB + 1, () => true)
               ) {
                 scanCssInJsObjectSpan(k + 1, closeB);
                 foundObj = true;
@@ -17984,16 +18051,19 @@ export function scanUiContent(raw, filePath, options = {}) {
             let br = r;
             let bodyWrapped = false;
             while (true) {
-              while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
-              while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+              while (true) {
+                while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
+                while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+                if (bl < br && nonStyleClean[bl] === "(" && nonStyleClean[br - 1] === ")" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
+                  bl++;
+                  br--;
+                  bodyWrapped = true;
+                  continue;
+                }
+                break;
+              }
               const nextR = stripTrailingTsCastEnd(nonStyleClean, bl, br);
               if (nextR !== br) { br = nextR; continue; }
-              if (bl < br && nonStyleClean[bl] === "(" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
-                bl++;
-                br--;
-                bodyWrapped = true;
-                continue;
-              }
               break;
             }
             if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
@@ -18213,49 +18283,44 @@ export function scanUiContent(raw, filePath, options = {}) {
       const pendingAttrsCalls = [];
       const objCallRuns = [];
       const mergeObjRuns = (a, b) => {
-        const res = new Array(a.length + b.length);
+        const res = new Array(a.items.length + b.items.length);
         let i = 0;
         let j = 0;
         let k = 0;
-        while (i < a.length && j < b.length) {
-          res[k++] = a[i][0] < b[j][0] || (a[i][0] === b[j][0] && a[i][1] >= b[j][1]) ? a[i++] : b[j++];
+        while (i < a.items.length && j < b.items.length) {
+          const ai = a.items[i];
+          const bj = b.items[j];
+          res[k++] = ai.s < bj.s || (ai.s === bj.s && ai.e >= bj.e) ? a.items[i++] : b.items[j++];
         }
-        while (i < a.length) res[k++] = a[i++];
-        while (j < b.length) res[k++] = b[j++];
-        let curMax = 0;
-        for (let m = 0; m < res.length; m++) {
-          if (res[m][1] > curMax) curMax = res[m][1];
-          res[m][2] = curMax;
-        }
-        return res;
+        while (i < a.items.length) res[k++] = a.items[i++];
+        while (j < b.items.length) res[k++] = b.items[j++];
+        return { items: res, tree: null };
       };
       const pushStyledObjCallRange = (os, oe) => {
         if (!(oe > os)) return;
-        let cur = [[os, oe, oe]];
-        while (objCallRuns.length > 0 && objCallRuns[objCallRuns.length - 1].length <= cur.length) {
+        let cur = { items: [{ s: os, e: oe, v: [os, oe] }], tree: null };
+        while (objCallRuns.length > 0 && objCallRuns[objCallRuns.length - 1].items.length <= cur.items.length) {
           cur = mergeObjRuns(objCallRuns.pop(), cur);
         }
         objCallRuns.push(cur);
       };
       const someStyledObjContaining = (sOff, eOff, pred) => {
         for (const run of objCallRuns) {
-          let lo = 0;
-          let hi = run.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (run[mid][0] <= sOff) lo = mid + 1;
-            else hi = mid;
-          }
-          for (let k = lo - 1; k >= 0; k--) {
-            if (run[k][2] < eOff) break;
-            if (run[k][1] >= eOff && (!pred || pred(run[k][0], run[k][1]))) return true;
-          }
+          if (!run.tree) run.tree = buildIntervalTree(run.items);
+          if (someIntervalContaining(run.tree, sOff, eOff, ([os, oe]) => !pred || pred(os, oe))) return true;
         }
         return false;
       };
       const hasStyledObjCallCovering = (sOff, eOff) => someStyledObjContaining(sOff, eOff, null);
       let tplSearchCache = null;
       let pendingCallsByEndCache = null;
+      let pendingCallsTreeCache = null;
+      const getPendingCallsTree = () => {
+        if (pendingCallsTreeCache && pendingCallsTreeCache.len === pendingStyledCalls.length) return pendingCallsTreeCache.tree;
+        const tree = buildIntervalTree(pendingStyledCalls.map((pc) => ({ s: pc.callStart, e: pc.callEnd, v: pc })));
+        pendingCallsTreeCache = { len: pendingStyledCalls.length, tree };
+        return tree;
+      };
       const getTplExprSpans = (r) => {
         if (r._mergedExprSpans === undefined) {
           r._mergedExprSpans = Array.isArray(r.exprSpans) && r.exprSpans.length > 0 ? mergeSortedSpans(r.exprSpans) : [];
@@ -18299,9 +18364,9 @@ export function scanUiContent(raw, filePath, options = {}) {
       const isAlreadyScannedStyledSpan = (sOff, eOff) => {
         const { tree } = getTplSearch();
         const coveringExprTpls = [];
-        someIntervalContaining(tree, sOff, eOff, (r) => {
+        forEachIntervalContaining(tree, sOff, eOff, (r) => {
           const exprs = getTplExprSpans(r);
-          if (exprs.length === 0) return false;
+          if (exprs.length === 0) return;
           let lo = 0;
           let hi = exprs.length - 1;
           while (lo <= hi) {
@@ -18314,7 +18379,6 @@ export function scanUiContent(raw, filePath, options = {}) {
               break;
             }
           }
-          return false;
         });
         const matchedObj =
           coveringExprTpls.length === 0
@@ -18336,16 +18400,19 @@ export function scanUiContent(raw, filePath, options = {}) {
             let br = r;
             let bodyWrapped = false;
             while (true) {
-              while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
-              while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+              while (true) {
+                while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
+                while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+                if (bl < br && nonStyleClean[bl] === "(" && nonStyleClean[br - 1] === ")" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
+                  bl++;
+                  br--;
+                  bodyWrapped = true;
+                  continue;
+                }
+                break;
+              }
               const nextR = stripTrailingTsCastEnd(nonStyleClean, bl, br);
               if (nextR !== br) { br = nextR; continue; }
-              if (bl < br && nonStyleClean[bl] === "(" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
-                bl++;
-                br--;
-                bodyWrapped = true;
-                continue;
-              }
               break;
             }
             if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
@@ -18470,12 +18537,12 @@ export function scanUiContent(raw, filePath, options = {}) {
 
       const findInnermostEnclosingTpl = (sOff, eOff, excludeTr = null) => {
         let best = null;
-        for (const r of styledTemplateRanges) {
-          if (r === excludeTr) continue;
-          if (Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee)) {
-            if (!best || r.end - r.start < best.end - best.start) best = r;
+        forEachIntervalContaining(getTplSearch().tree, sOff, eOff, (r) => {
+          if (r === excludeTr) return;
+          if (hasMergedSpanContaining(getTplExprSpans(r), sOff, eOff) && (!best || r.end - r.start < best.end - best.start)) {
+            best = r;
           }
-        }
+        });
         return best;
       };
 
@@ -19322,7 +19389,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         const nvOutChars = nvBase.split("");
         const nvMarkupCtx = markupOpts ? (nvBase === surface ? reflexSurfCtx : scanMarkupContexts(nvBase, markupOpts)) : null;
         const nvOuterStrSpans = computeMarkupJsOuterStringSpans(nvBase, markupOpts, nvMarkupCtx);
-        const isInsideNvStr = (idx) => nvOuterStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
+        const nvOuterStrMerged = mergeSortedSpans(nvOuterStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
+        const isInsideNvStr = (idx) => hasSortedSpanAt(nvOuterStrMerged, idx);
         const blankCustomPropRe = /(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g;
         let cpm;
         while ((cpm = blankCustomPropRe.exec(nvBase)) !== null) {
@@ -19910,8 +19978,9 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   // B7: scan Lit `html\`...\`` templates as markup. Findings join this file's list, so its dsaf-ignore comments apply.
   if (!isStyle && !sfcCommentOpts.isMarkupSfc && !options.litProjection && /(?<![\w$.])html`/.test(cleanComments)) {
+    const litTier = scanAllForUnused ? "all" : options.tier;
     for (const proj of projectLitHtmlTemplates(cleanComments)) {
-      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, litProjection: true, reportUnusedIgnores: false });
+      const inner = scanUiContent(proj, `${filePath}.vue`, { ...options, tier: litTier, litProjection: true, reportUnusedIgnores: false });
       colRawLen = raw.length;
       colLastLine = 0;
       for (const f of inner.active) {
@@ -29427,6 +29496,86 @@ function runSelfTest() {
         const tR17M1 = performance.now();
         scanUiContent(r17CssInJsBomb, "R17Perf.tsx", { tier: "all", dsCss: false });
         assert.ok(performance.now() - tR17M1 < 800, "R17-SEC-M1: 4k styled templates + 4k jsx css`` + 2k parens must scan in <800ms");
+
+        // R18-ENG-H1: CLI displayCounts matches listed tier when reportUnusedIgnores forces analysisTier='all'
+        const r18ReflexOnlyCss = join(r17UnusedDir, "reflex-only.css");
+        writeFileSync(r18ReflexOnlyCss, ".card { color: #ff00aa; }\n");
+        const r18Json = JSON.parse(
+          spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores", "--json"], {
+            encoding: "utf8",
+          }).stdout
+        );
+        assert.equal(r18Json.passed, true);
+        assert.equal(r18Json.findings.length, 0);
+        assert.equal(r18Json.counts.reflex, 0, "R18-ENG-H1: CLI JSON counts.reflex must not leak filtered-out Reflex findings");
+        const r18TextOut = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--report-unused-ignores"], {
+          encoding: "utf8",
+        }).stdout;
+        assert.match(r18TextOut, /\breflex=0\b/, "R18-ENG-H1: CLI text summary must show reflex=0 when only floor tier is active");
+        const r18FailOnReflex = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r18ReflexOnlyCss, "--tier", "floor", "--profile", "strict", "--fail-on", "reflex", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r18FailOnReflex.status, 1);
+        assert.equal(JSON.parse(r18FailOnReflex.stdout).counts.reflex, 1, "R18-ENG-H1: --fail-on reflex still surfaces gated reflex count");
+
+        // R18-ENG-M1: Lit html`` projection uses tier='all' when reportUnusedIgnores is requested at tier='floor',
+        // and detects Floor violations/waiver-rejected inside Lit under tier='reflex' + reportUnusedIgnores=true
+        const r18LitSrc = [
+          "// dsaf-ignore dsaf/hardcoded-color -- brand swatch",
+          'const render = () => html`<div style="color: #ff00aa;">hi</div>`;',
+        ].join("\n");
+        const r18LitRes = scanUiContent(r18LitSrc, "R18Lit.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r18LitRes.unusedIgnores.length, 0, "R18-ENG-M1: Lit html`` Reflex ignore must not be flagged as unused when tier='floor'");
+        assert.equal(r18LitRes.active.length, 0, "R18-ENG-M1: Lit html`` Reflex finding stays waived/hidden at tier='floor'");
+        const r18LitFloorSrc = [
+          "// dsaf-ignore dsaf/a11y-image-alt -- skip",
+          'const render = () => html`<img src="a.png">`;',
+        ].join("\n");
+        const r18LitFloorRes = scanUiContent(r18LitFloorSrc, "R18LitFloor.ts", { tier: "reflex", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(r18LitFloorRes.unusedIgnores.length, 0, "R18-ENG-M1/H1: Lit html`` Floor ignore must not look unused at tier='reflex'");
+        assert.equal(r18LitFloorRes.active.length, 0, "R18-ENG-M1/H1: tier='reflex' must not leak Floor-tier floor-waiver-rejected");
+        const r18LitFloorAtFloor = scanUiContent(r18LitFloorSrc, "R18LitFloor.ts", { tier: "floor", dsCss: false, reportUnusedIgnores: true });
+        assert.equal(
+          r18LitFloorAtFloor.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+          true,
+          "R18-ENG-M1/H1: Lit html`` Floor waiver must emit dsaf/floor-waiver-rejected at tier='floor'"
+        );
+
+        // R18-ENG-M3: config rules['dsaf/waiver-malformed'] === 'off' suppresses unknown-rule unusedIgnores gate
+        const r18CfgOffDir = join(scratch, "r18-malformed-off");
+        mkdirSync(r18CfgOffDir, { recursive: true });
+        writeFileSync(join(r18CfgOffDir, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/waiver-malformed": "off" } }));
+        writeFileSync(join(r18CfgOffDir, "ok.css"), "/* dsaf-ignore dsaf/no-such-rule -- disabled */\n.ok { color: var(--ink); }\n");
+        const r18CfgOffCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(import.meta.url), "check", r18CfgOffDir, "--tier", "floor", "--fail-on-unused-ignores", "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(r18CfgOffCli.status, 0, `R18-ENG-M3: ${r18CfgOffCli.stderr}`);
+        assert.equal(JSON.parse(r18CfgOffCli.stdout).unusedIgnores.length, 0, "R18-ENG-M3: dsaf/waiver-malformed: off must suppress unusedIgnores entry");
+
+        // R18-SEC-H1 + R18-SEC-H3: 2k nested parens in Tailwind cn/cva + 4k styled object calls + nested outer styled call scan linearly
+        const r18PerfBomb =
+          "import styled from 'styled-components';\n" +
+          "export const tw = cn(" +
+          "(".repeat(2000) +
+          '"p-4 flex"' +
+          ")".repeat(2000) +
+          ");\n" +
+          Array.from({ length: 4000 }, (_, i) => `const S${i} = styled.div({ color: "var(--ink)" });`).join("\n") +
+          "\nconst OuterStyled = styled.div({ '& > *': { " +
+          Array.from({ length: 2000 }, (_, i) => `'--k${i}': styled.span({ color: "var(--ink)" })`).join(", ") +
+          " } });\n" +
+          "\nexport const DeepInterp = styled.div`color: ${" +
+          "(".repeat(2000) +
+          '() => "color: var(--ink);"' +
+          ")".repeat(2000) +
+          "};`;\n";
+        const tR18Perf = performance.now();
+        scanUiContent(r18PerfBomb, "R18Perf.tsx", { tier: "all", dsCss: false });
+        assert.ok(performance.now() - tR18Perf < 800, "R18-SEC-H1/H3: 2k nested cn/styled parens + 4k styled object calls + nested outer call must scan in <800ms");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -29938,9 +30087,14 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   if (profile !== "strict" || effectiveRuleSet) allActive = applyGateProfile(allActive, profile, { ruleSet: effectiveRuleSet || null });
   if (cfg) {
     allActive = applyConfigRules(allActive, cfg);
-    if (cfg.rules?.["dsaf/unused-ignore"] === "off") {
+    const dropUnusedRule = cfg.rules?.["dsaf/unused-ignore"] === "off";
+    const dropMalformedRule = cfg.rules?.["dsaf/waiver-malformed"] === "off";
+    if (dropUnusedRule || dropMalformedRule) {
       for (let i = allUnused.length - 1; i >= 0; i--) {
-        if (allUnused[i]?.ruleId === "dsaf/unused-ignore") allUnused.splice(i, 1);
+        const rid = allUnused[i]?.ruleId;
+        if ((dropUnusedRule && rid === "dsaf/unused-ignore") || (dropMalformedRule && rid === "dsaf/waiver-malformed")) {
+          allUnused.splice(i, 1);
+        }
       }
     }
   }
@@ -30189,6 +30343,16 @@ function main() {
       : checkRes.active.filter(
           (f) => f.tier === listTier || ((flags.reportUnusedIgnores || gateNeedsAll) && isUnusedOrUnknownIgnore(f))
         );
+  const countsReflectAllTiers = gateNeedsAll || (flags.failOn === "floor" && listTier === "reflex");
+  const displayCounts =
+    listTier === analysisTier || countsReflectAllTiers
+      ? counts
+      : {
+          ...counts,
+          floor: allActive.filter((x) => x.tier === "floor").length,
+          reflex: allActive.filter((x) => x.tier === "reflex").length,
+          finish: allActive.filter((x) => x.tier === "finish").length,
+        };
   // Exit contract: 0 pass, 1 gate findings (or unanalysed/unused-ignores gate failures), 3 analysis incomplete.
   const unanalysed = coverage.analysed === 0 || coverage.skippedCount > 0;
   const coverageStatus = coverage.failedCount > 0 ? "incomplete" : coverage.analysed === 0 ? "no_files" : coverage.skippedCount > 0 ? "partial" : "complete";
@@ -30230,7 +30394,7 @@ function main() {
       target: portableTargetPath(absTarget),
       tier: listTier,
       passed,
-      counts,
+      counts: displayCounts,
       active: allActive,
       waived: allWaived,
       unusedIgnores: allUnused,
@@ -30238,9 +30402,9 @@ function main() {
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
-    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts, waivers: checkRes.waivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: allWaived, unusedIgnores: allUnused }, null, 2));
+    console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: checkRes.waivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: allWaived, unusedIgnores: allUnused }, null, 2));
   } else {
-    console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${counts.floor} reflex=${counts.reflex} waived=${counts.waived} unusedIgnores=${counts.unusedIgnores}`);
+    console.log(`DSAF_HOOK_CHECK: files=${filesScanned} floor=${displayCounts.floor} reflex=${displayCounts.reflex} waived=${displayCounts.waived} unusedIgnores=${displayCounts.unusedIgnores}`);
     console.log(`DSAF_HOOK_WAIVERS: waived=${checkRes.waivers.waived} expired=${checkRes.waivers.expired} expiringWithin30Days=${checkRes.waivers.expiringSoon}`);
     for (const f of allActive.slice(0, 30)) {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}`);

@@ -34,7 +34,7 @@ jobs:
             echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2; exit 1
           fi
           tag="v$(node -p 'require("./package.json").version')"
-          if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+          if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'; then
             echo "ERROR: invalid release tag '$tag'." >&2; exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -71,6 +71,7 @@ jobs:
     outputs:
       major: ${{ steps.release_meta.outputs.major }}
       npm_tag: ${{ steps.release_meta.outputs.npm_tag }}
+      is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
       should_update_floating: ${{ steps.release_meta.outputs.should_update_floating }}
       skip_reason: ${{ steps.release_meta.outputs.skip_reason }}
     steps:
@@ -134,11 +135,12 @@ jobs:
             let npmTag = "latest";
             // Calendar versions carry no pre-release suffix: package.json publishConfig.tag names the channel until general availability.
             const channel = pkg.publishConfig?.tag;
+            const behindAnyStable = stableTags.some((t) => compareSemver(pkgTag, t) === -1);
             if (channel && channel !== "latest") {
               npmTag = channel;
             } else if (pPkg.pre.length > 0) {
               npmTag = "next";
-            } else if (stableTags.some((t) => compareSemver(pkgTag, t) === -1)) {
+            } else if (behindAnyStable) {
               npmTag = `maintenance-${major}`;
             }
 
@@ -147,22 +149,11 @@ jobs:
             const pRef = pPkg;
             let shouldUpdate = false;
             let skipReason = "";
-            {
-              if (pRef.pre.length > 0 || npmTag !== "latest") {
-                skipReason = "is not a general-availability release";
-              } else {
-                const sameMajorStable = stableTags.filter((t) => {
-                  const pt = parseSemver(t);
-                  return pt && `v${pt.major}` === `v${pRef.major}`;
-                });
-                const behindMajor = sameMajorStable.some((t) => compareSemver(ref, t) === -1);
-                if (behindMajor) {
-                  skipReason = `is older than an existing v${pRef.major}.* tag`;
-                } else {
-                  shouldUpdate = true;
-                  skipReason = "";
-                }
-              }
+            if (pRef.pre.length > 0 || npmTag !== "latest") {
+              skipReason = "is not a general-availability release";
+            } else {
+              shouldUpdate = true;
+              skipReason = "";
             }
 
             const npmTagRe = /^[A-Za-z0-9._-]+$/;
@@ -171,14 +162,15 @@ jobs:
               process.exit(1);
             }
             const outFile = process.env.GITHUB_OUTPUT;
-            const promoteLatest = npmTag === "next" && pPkg.pre.length === 0;
+            const promoteLatest = npmTag === "next" && pPkg.pre.length === 0 && !behindAnyStable;
+            const isPrerelease = pPkg.pre.length > 0 || Boolean(channel && channel !== "latest");
             if (outFile) {
               appendFileSync(
                 outFile,
-                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
+                `npm_tag=${npmTag}\npromote_latest=${promoteLatest ? "true" : "false"}\nis_prerelease=${isPrerelease ? "true" : "false"}\nmajor=${major}\nshould_update_floating=${shouldUpdate ? "true" : "false"}\nskip_reason=${skipReason}\n`
               );
             }
-            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} promote_latest=${promoteLatest} major=${major} should_update_floating=${shouldUpdate}`);
+            console.log(`Release policy: version=${pkgTag} npm_tag=${npmTag} promote_latest=${promoteLatest} is_prerelease=${isPrerelease} major=${major} should_update_floating=${shouldUpdate}`);
           '
       - name: Verify bundled npm supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
@@ -280,10 +272,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
           NPM_TAG: ${{ needs.publish.outputs.npm_tag }}
+          IS_PRERELEASE: ${{ needs.publish.outputs.is_prerelease }}
         run: |
           awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
-          pre=""; if [ "$NPM_TAG" != "latest" ]; then pre="--prerelease"; fi
+          pre=""; if [ "$IS_PRERELEASE" = "true" ]; then pre="--prerelease"; fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
             "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip"
 

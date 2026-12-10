@@ -93,12 +93,18 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Command | Exit `0` | Exit `1` | Exit `2` | Exit `3` |
 |---|---|---|---|---|
 | `dsaf runtime <page>` | All pages passed | Active findings at `--fail-on` (default `floor`) | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf inspect <target>` | Element inspected cleanly | Active findings at `--fail-on` (when gating) | Usage/input error or Playwright missing | Incomplete execution |
+| `dsaf fix <target>` | Dry run or Floor fixes applied cleanly | — | Usage/input or config policy error | Unexpected / I/O failure |
 | `dsaf tokens <dir>` | Token files valid (`--fail-on none` default) | Active findings when `--fail-on floor\|reflex\|finish` is passed | Usage/input error | Unreadable or invalid JSON token file (`coverageStatus: "incomplete"`) |
+| `dsaf design-md <target>` | Validated, exported, or diff passed | `DESIGN.md` validation failed, or diff regressed with `--fail-on-regression` | Usage/input error | Unexpected / I/O failure |
+| `dsaf adoption <dir>` | Report generated cleanly | — | Usage/input or config policy error | Unexpected / I/O failure |
+| `dsaf diff` | No blocking regressions or new findings | Regressions without `--allow-regressions`, or new findings with `--fail-on-new` | Usage/input error | Incomplete execution |
+| `dsaf scorecard` | Computed cleanly | Unowned N/A criteria under `--strict-na` | Usage, JSON, or schema error | Unexpected / I/O failure |
 | `dsaf waivers list [dir]` | Listed (expired entries do not fail) | — | Malformed `.dsaf/waivers.json` or usage error | — |
 | `dsaf config [dir]` | Resolved policy printed (or `null`) | — | Invalid `dsaf.config.json` or broken lock | — |
 | `dsaf doctor` | All diagnostics `OK` or `WARN` | One or more checks returned `ACTION` | Usage/input error | — |
 | `dsaf update --check` | Checked | Outdated with `--fail-if-outdated` | Usage/input error | — |
-| `dsaf baseline write` | Baseline written | — | Would increase entries without `--allow-increase` | — |
+| `dsaf baseline write` | Baseline written | — | Usage/input error or would increase entries without `--allow-increase` | Underlying pipeline incomplete |
 | `dsaf setup`, `mcp install`, `hook install` | Configuration written or previewed | — | Usage/input error | — |
 
 ## 7. Verified exit code behavior matrix

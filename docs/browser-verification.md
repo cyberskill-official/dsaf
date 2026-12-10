@@ -40,10 +40,10 @@ See [Network and Privacy](network-and-privacy.md) for navigation policies and [E
 | `--cdp <port-or-url> [--target <match>]` | Attach to an already-running Chrome DevTools Protocol instance without reloading or mutating tabs. |
 | `--mask <selectors>` | Mask dynamic regions (timestamps, avatars, counters) before screenshot comparison (`--screenshot-diff`). |
 | `--lighthouse` | Collect Lighthouse category scores on HTTP(S) targets attached via `--cdp` when `lighthouse` is installed. |
-| `--rtl` | Enable right-to-left layout and directional property checks. |
+| `--reflow-400` | Verify WCAG `1.4.10` 400% reflow at `320x256` with horizontal overflow checks (`dsaf/runtime-reflow-400-overflow`). |
 | `--no-sandbox` | Disable the Chromium operating system sandbox inside root containers (or set `DSAF_NO_SANDBOX=1`). |
 | `--same-origin-only` | Block navigation away from the starting origin (cross-scheme navigation to `file:` or `data:` and popups are always blocked). |
-| `--extended-viewports` | Expand viewport coverage beyond standard desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
+| `--extended-viewports` | Add extra viewports (`320x640` narrow mobile and `1920x1080` wide desktop) beyond default desktop (`1440px`), 200% zoom (`720x450`), and mobile (`375px`). |
 
 ## 3. Zero-tolerance browser and accessibility probes
 
@@ -54,7 +54,7 @@ Across every audited viewport, light/dark theme, and `forced-colors: active` sta
 - **Rendered contrast (`dsaf/runtime-contrast`):** Computes text contrast (`>= 4.5:1` for normal text, `>= 3.0:1` for large text) and boundary contrast (`>= 3.0:1` on form inputs and icon-only controls per WCAG `1.4.11`) directly against rendered pixels (`pixelBehind`), including `:hover` states and gradient or photographic backgrounds; text-labeled buttons and link buttons rely on their text label and emit an advisory `Finish`-tier note when border/fill contrast is below `3.0:1`. Also flags Accessible Perceptual Contrast Algorithm (APCA) contrast warnings when body text falls below `|Lc| 60` or large headings fall below `|Lc| 45`.
 - **Disabled control hover and cursor checks (`dsaf/runtime-disabled-hover`, `dsaf/runtime-disabled-cursor`):** Forces `:hover` on `:disabled` and `[aria-disabled="true"]` controls via Chrome DevTools Protocol (`CSS.forcePseudoState`) to confirm zero painted style changes, and hit-tests coordinates via `document.elementFromPoint` to catch misleading `cursor: pointer` styling on disabled controls.
 - **Windows High Contrast / Forced Colors (`dsaf/runtime-forced-colors`):** Emulates `forced-colors: active` to confirm interactive controls and focus indicators retain visible boundaries and outlines.
-- **Zoom, 400% reflow, and mobile target checks:** Tests `200%` text scaling, `320px`/`375px` horizontal reflow, `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
+- **Zoom, 400% reflow, RTL, and mobile target checks:** Tests `200%` text scaling (`720x450`) and `375px` mobile checks by default, opt-in `320px` 400% reflow (`--reflow-400`) and extended viewports (`--extended-viewports` adding `320x640` and `1920x1080`), automatic right-to-left directional layout checks when a page sets `dir="rtl"` (static checking uses `--rtl` on `dsaf check`/`audit`/`hook check`), `>= 16px` mobile input font sizes (preventing iOS Safari auto-zoom), diacritic clipping, broken images (`naturalWidth === 0`), covered text (`dsaf/runtime-covered-text`), and `>= 44x44` pixel mobile touch targets (crediting `::before` and `::after` hit-target expanders).
 - **One-off inconsistent component variants (`N-of-1` clusters):** Collects rendered button and input signatures (`height`, `borderRadius`, `fontSize`, `borderWidth`) across pages to surface fragmented one-off implementations.
 
 ### WCAG 2.2 behavioral and WAI-ARIA keyboard probes

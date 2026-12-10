@@ -927,10 +927,14 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null, depth = 0) 
             ...collectRefsWithModeHints(args[0], byPath, "light", depth + 1),
             ...collectRefsWithModeHints(args[1], byPath, "dark", depth + 1)
           );
-          parts.push(trimmed.slice(lastEmit, absStart), " ".repeat(closeP + 1 - absStart));
-          lastEmit = closeP + 1;
-          ldRe.lastIndex = closeP + 1;
+        } else {
+          for (const arg of args) {
+            out.push(...collectRefsWithModeHints(arg, byPath, inheritedMode, depth + 1));
+          }
         }
+        parts.push(trimmed.slice(lastEmit, absStart), " ".repeat(closeP + 1 - absStart));
+        lastEmit = closeP + 1;
+        ldRe.lastIndex = closeP + 1;
       }
       const masked = lastEmit === 0 ? trimmed : parts.join("") + trimmed.slice(lastEmit);
       for (const rm of masked.matchAll(/\{([^{}:;,"'()\r\n]+)\}/g)) {
@@ -7213,6 +7217,33 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
         : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: lower.endsWith(".astro") }
     );
     for (const m of text.matchAll(defRe)) defined.add(m[1]);
+    const fileHasApply = text.includes("@apply");
+    let applyScanPos = 0;
+    let inApplyStmt = false;
+    const isApplyActiveAt = (targetP) => {
+      if (!fileHasApply) return false;
+      if (targetP < applyScanPos) {
+        const lineStart = text.lastIndexOf("\n", targetP) + 1;
+        return /@apply\b[^;{}]*$/.test(text.slice(lineStart, targetP));
+      }
+      while (applyScanPos < targetP) {
+        const ch = text[applyScanPos];
+        if (ch === "\n" || ch === ";" || ch === "{" || ch === "}") {
+          inApplyStmt = false;
+        } else if (
+          ch === "@" &&
+          text.startsWith("@apply", applyScanPos) &&
+          (applyScanPos === 0 || !/[A-Za-z0-9_-]/.test(text[applyScanPos - 1])) &&
+          (applyScanPos + 6 >= text.length || !/[A-Za-z0-9_-]/.test(text[applyScanPos + 6]))
+        ) {
+          inApplyStmt = true;
+          applyScanPos += 6;
+          continue;
+        }
+        applyScanPos++;
+      }
+      return inApplyStmt;
+    };
     for (const m of text.matchAll(useRe)) {
       let p = m.index;
       const minP = Math.max(0, m.index - 256);
@@ -7225,8 +7256,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
       if (p > 0 && /[\w./-]/.test(text[p - 1])) continue;
       const prefix = text.slice(p, m.index);
       const shown = text.slice(p, m.index + m[0].length);
-      const lineStart = text.lastIndexOf("\n", p) + 1;
-      const sure = prefix !== "" || /@apply\b[^;{}]*$/.test(text.slice(lineStart, p));
+      const sure = prefix !== "" || isApplyActiveAt(p);
       if (!uses.has(m[2])) uses.set(m[2], []);
       uses.get(m[2]).push({ file: relOf(cf), line: offsetToLine(text, p), shown, sure });
     }
@@ -9982,9 +10012,14 @@ export function scanTarget(targetPath, options = {}) {
     ciWaived.push(...ignored.waived);
     ciUnusedIgnores.push(...ignored.unusedIgnores);
   }
-  if (options.config?.rules?.["dsaf/unused-ignore"] === "off") {
+  const unusedOff = options.config?.rules?.["dsaf/unused-ignore"] === "off";
+  const malformedOff = options.config?.rules?.["dsaf/waiver-malformed"] === "off";
+  if (unusedOff || malformedOff) {
     for (let i = ciUnusedIgnores.length - 1; i >= 0; i--) {
-      if (ciUnusedIgnores[i]?.ruleId === "dsaf/unused-ignore") ciUnusedIgnores.splice(i, 1);
+      const rid = ciUnusedIgnores[i]?.ruleId;
+      if ((unusedOff && rid === "dsaf/unused-ignore") || (malformedOff && rid === "dsaf/waiver-malformed")) {
+        ciUnusedIgnores.splice(i, 1);
+      }
     }
   }
 
@@ -17487,6 +17522,36 @@ function runSelfTest() {
       const r17SpRes = extractSpacingValueBranches(r17ParenExpr, { includeUnitlessPx: true });
       assert.ok(performance.now() - tParen0 < 200, "R17-SEC-M2: 4k nested paren trimming must finish in <200ms");
       assert.equal(r17SpRes.trim(), "'13px'", "R17-SEC-M2: 4k nested paren still extracts 13px");
+
+      // R18-SEC-M1 + R18-SEC-M2 + R18-ENG-M3 regressions
+      const r18LdDir = join(scratch, "r18-ld-1arg");
+      mkdirSync(r18LdDir, { recursive: true });
+      writeFileSync(
+        join(r18LdDir, "tokens.json"),
+        JSON.stringify({
+          color: {
+            base: { $type: "color", $value: "#112233" },
+            bad: { $type: "color", $value: "light-dark(".repeat(8000) + "{color.base}" + ")".repeat(8000) },
+          },
+        })
+      );
+      const tR18Ld = performance.now();
+      scanTarget(r18LdDir);
+      assert.ok(performance.now() - tR18Ld < 200, "R18-SEC-M1: 8k 1-arg light-dark( must finish in <200ms");
+
+      const r18ApplyDir = join(scratch, "r18-tw-apply");
+      mkdirSync(r18ApplyDir, { recursive: true });
+      writeFileSync(join(r18ApplyDir, "theme.css"), "@theme {\n  --spacing-*: initial;\n  --spacing-sm: 8px;\n}\n");
+      writeFileSync(join(r18ApplyDir, "many.tsx"), `//1\n//2\n//3\n//4\n<div className="${"p-wide ".repeat(32_000)}" />\n`);
+      const tR18Tw = performance.now();
+      scanTarget(r18ApplyDir);
+      assert.ok(performance.now() - tR18Tw < 400, "R18-SEC-M2: 32k prefixless utilities in multiline file must finish in <400ms");
+
+      const r18MalOffCss = join(r18ApplyDir, "mal.css");
+      writeFileSync(r18MalOffCss, "/* dsaf-ignore dsaf/no-such-rule -- typo */\n.ok { color: inherit; }\n");
+      const r18MalScan = scanTarget(r18MalOffCss, { config: { rules: { "dsaf/waiver-malformed": "off" } }, applyGatePolicy: true });
+      assert.equal(r18MalScan.ciFindings.active.some((f) => f.ruleId === "dsaf/waiver-malformed"), false, "R18-ENG-M3: dsaf/waiver-malformed: off must clear active");
+      assert.equal(r18MalScan.ciFindings.unusedIgnores.length, 0, "R18-ENG-M3: dsaf/waiver-malformed: off must clear unusedIgnores");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");
