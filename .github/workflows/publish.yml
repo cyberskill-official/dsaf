@@ -184,40 +184,40 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
           owner: cyberskill-official
           repositories: ${{ github.event.repository.name }}
-      - name: Create signed release PR, auto-merge, and trigger Release run
+      - name: Create signed release commit via GitHub App
+        id: app_commit
+        if: inputs.dry_run != true && steps.app_token.outputs.token != ''
+        continue-on-error: true
+        uses: cyberskill-official/.github/actions/signed-commit@main
+        with:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BASE: main
+          BRANCH: release/${{ needs.plan.outputs.tag }}
+          MESSAGE: "chore(release): ${{ needs.plan.outputs.tag }}"
+      - name: Create signed release commit via GITHUB_TOKEN fallback
+        id: fallback_commit
+        if: inputs.dry_run != true && steps.app_commit.outcome != 'success'
+        uses: cyberskill-official/.github/actions/signed-commit@main
+        with:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: main
+          BRANCH: release/${{ needs.plan.outputs.tag }}
+          MESSAGE: "chore(release): ${{ needs.plan.outputs.tag }}"
+      - name: Open release PR, auto-merge, and trigger Release run
         if: inputs.dry_run != true
         env:
           APP_TOKEN: ${{ steps.app_token.outputs.token }}
           DEFAULT_TOKEN: ${{ github.token }}
+          SIGNED_BY_APP: ${{ steps.app_commit.outcome == 'success' }}
           TARGET_VER: ${{ needs.plan.outputs.version }}
           TAG: ${{ needs.plan.outputs.tag }}
           SKIP_PAGES: ${{ inputs.skip_pages }}
           BASE_SHA: ${{ github.sha }}
         run: |
           branch="release/${TAG}"
-          signed_by_app=false
-          commit_ok=false
-
-          if [ -n "$APP_TOKEN" ]; then
-            if GH_TOKEN="$APP_TOKEN" node scripts/signed-commit.mjs \
-              --repo "$GITHUB_REPOSITORY" \
-              --base main \
-              --branch "$branch" \
-              --message "chore(release): ${TAG}"; then
-              signed_by_app=true
-              commit_ok=true
-            else
-              echo "::warning::GitHub App token could not push signed commit to ${GITHUB_REPOSITORY}; falling back to GITHUB_TOKEN."
-            fi
-          fi
-
-          if [ "$commit_ok" != "true" ]; then
-            GH_TOKEN="$DEFAULT_TOKEN" node scripts/signed-commit.mjs \
-              --repo "$GITHUB_REPOSITORY" \
-              --base main \
-              --branch "$branch" \
-              --message "chore(release): ${TAG}"
-          fi
+          signed_by_app="$SIGNED_BY_APP"
 
           pr_token="$DEFAULT_TOKEN"
           if [ "$signed_by_app" = "true" ]; then

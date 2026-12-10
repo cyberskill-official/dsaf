@@ -32,8 +32,8 @@ The documentation website is a standalone VitePress application under `docs/` wi
 
 ## Contributor License Agreement
 
-Contributions to DSAF are governed by the [CyberSkill Individual Contributor License Agreement](https://github.com/cyberskill-official/.github/blob/main/docs/CLA.md). CyberSkill organization members (`OWNER` / `MEMBER`) and allowlisted automation bots pass the read-only `cla` check automatically; external contributors confirm agreement by checking the CLA box in the pull request description.
+Contributions to DSAF are governed by the [CyberSkill Individual Contributor License Agreement](https://github.com/cyberskill-official/.github/blob/main/docs/CLA.md). CyberSkill organization members (same-repository branches or public `OWNER` / `MEMBER` association) and allowlisted automation bots pass the read-only `cla` check automatically; external contributors confirm agreement by checking the CLA box in the pull request description (see [Org-Wide CLA Workflow Standard](https://github.com/cyberskill-official/.github/blob/main/docs/standards/cla-workflow.md)).
 
 ## Releases
 
-Versioning and OpenID Connect (OIDC) publishing follow [Releasing & Compatibility](docs/releasing.md). GA releases publish to the `latest` npm dist-tag when manually triggering **Release (npm, Tag, Pages & Plugins)** (`.github/workflows/publish.yml`), which runs full CI, creates the release tag/assets, invokes `.github/workflows/pages.yml` via `workflow_call`, and dispatches sync to `cyberskill-official/plugins`.
+Versioning and OpenID Connect (OIDC) publishing follow [Releasing & Compatibility](docs/releasing.md) and the org-wide [CyberSkill Unified Release Standard](https://github.com/cyberskill-official/.github/blob/main/docs/standards/release.md). GA releases publish to the `latest` npm dist-tag when manually triggering **Release (npm, Tag, Pages & Plugins)** (`.github/workflows/publish.yml`), which runs full CI, creates the release tag/assets, invokes `.github/workflows/pages.yml` via `workflow_call`, and dispatches sync to `cyberskill-official/plugins`.
