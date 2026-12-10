@@ -17367,12 +17367,15 @@ export const Logo = () => (
       const checkerPath = join(r16GenDir, "check-design-discipline.mjs");
       writeFileSync(join(r16RepoDir, "GenArrows.tsx"), "export const f = " + "<T>(x: T) => x;\n".repeat(2000) + 'const c = "#123456";\n');
       writeFileSync(join(r16RepoDir, "BigMultiline.tsx"), "const x = 1;\n".repeat(300_000));
-      writeFileSync(join(r16RepoDir, "ok\x1b[31m.css"), ".a { color: #ff00aa; }\n");
+      const ansiFilenameSupported = process.platform !== "win32";
+      writeFileSync(join(r16RepoDir, ansiFilenameSupported ? "ok\x1b[31m.css" : "ok.css"), ".a { color: #ff00aa; }\n");
       const tChk0 = performance.now();
       const chkOut = spawnSync(process.execPath, [checkerPath, r16RepoDir], { encoding: "utf8" });
       assert.ok(performance.now() - tChk0 < 5000, "R16-SEC-H4: generated checker handles 2k generics + >2MB multiline file fast");
       assert.equal(chkOut.status, 1);
-      assert.match(chkOut.stdout, /\\x1b\[31m/, "R16-SEC-H4/M6: generated checker escapes ANSI sequences in logged filenames");
+      if (ansiFilenameSupported) {
+        assert.match(chkOut.stdout, /\\x1b\[31m/, "R16-SEC-H4/M6: generated checker escapes ANSI sequences in logged filenames");
+      }
 
       const mdInjRepo = join(scratch, "r16-md-inj");
       mkdirSync(mdInjRepo, { recursive: true });
