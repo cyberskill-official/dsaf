@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { auditDesignMd, resolveDesignMdTarget } from "./audit-design-md.mjs";
+import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
@@ -909,6 +909,20 @@ export function runAuditPipeline(optsArg = {}) {
       throw new Error(`Invalid --mask '${opts.mask}'. Expected comma-separated non-empty CSS selectors.`);
     }
   }
+  const findSymlinkRoot = (dirPath) => {
+    let cur = resolve(dirPath);
+    let symRoot = null;
+    while (true) {
+      const par = dirname(cur);
+      if (par === cur) break;
+      try {
+        if (dirname(par) !== par && lstatSync(cur).isSymbolicLink()) symRoot = par;
+      } catch {}
+      cur = par;
+    }
+    return symRoot;
+  };
+  const targetGitRoot = findGitRoot(target) || target;
   const rawBrandOpt = opts.brandPath ?? opts.brand;
   let resolvedBrandPath = null;
   if (rawBrandOpt) {
@@ -916,6 +930,21 @@ export function runAuditPipeline(optsArg = {}) {
     if (!existsSync(absBrand) || !statSync(absBrand).isFile()) {
       throw new Error(`DESIGN.md file not found for --brand: ${absBrand}`);
     }
+    let brandLst = null;
+    try {
+      brandLst = lstatSync(absBrand);
+    } catch {}
+    const brandParentSymRoot = findSymlinkRoot(dirname(absBrand));
+    const brandLexInsideTargetRoot = isSameOrUnder(resolve(targetGitRoot), absBrand);
+    if (brandLexInsideTargetRoot || brandLst?.isSymbolicLink() || brandParentSymRoot) {
+      const brandContainmentRoot = brandLexInsideTargetRoot
+        ? targetGitRoot
+        : brandParentSymRoot
+        ? findGitRoot(brandParentSymRoot) || brandParentSymRoot
+        : findGitRoot(dirname(absBrand)) || dirname(absBrand);
+      resolveDesignMdTarget(absBrand, { containmentRoot: brandContainmentRoot });
+    }
+    readDesignMdBounded(absBrand);
     resolvedBrandPath = absBrand;
   }
   if (opts.executablePath) {
@@ -976,20 +1005,6 @@ export function runAuditPipeline(optsArg = {}) {
     if (!existsSync(absDm)) {
       throw new Error(`DESIGN.md target not found: ${absDm}`);
     }
-    const findSymlinkRoot = (dirPath) => {
-      let cur = resolve(dirPath);
-      let symRoot = null;
-      while (true) {
-        const par = dirname(cur);
-        if (par === cur) break;
-        try {
-          if (dirname(par) !== par && lstatSync(cur).isSymbolicLink()) symRoot = par;
-        } catch {}
-        cur = par;
-      }
-      return symRoot;
-    };
-    const targetGitRoot = findGitRoot(target) || target;
     const lexInsideTargetRoot = isSameOrUnder(resolve(targetGitRoot), absDm);
     if (statSync(absDm).isDirectory()) {
       const dmInDir = join(absDm, "DESIGN.md");
@@ -1569,21 +1584,6 @@ export function runAuditPipeline(optsArg = {}) {
       if (fc !== 0) return fc;
       return (a.line || 0) - (b.line || 0);
     });
-    if (runtime) {
-      const rtProfiled = applyConfigRules(
-        applyGateProfile(rtRawFindings, gateProfile, { ruleSet: earlyRuleSet }),
-        cfg
-      ).filter((f) => {
-        if (!f.file || !cfg?.ignores?.length) return true;
-        const relCfg = relative(cfgDir, resolve(target, String(f.file))).replace(/\\/g, "/");
-        return !(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
-      });
-      const rtActive = applyCentralWaivers(rtProfiled, opts.waivers || null, {
-        allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
-        absPath: (f) => resolve(target, String(f.file || "")),
-      }).active;
-      runtimePassed = !rtActive.some((f) => f && f.tier === "floor") && (runtime.allPassed !== false || rtRawFindings.length > 0);
-    }
 
     // C3: every element is an object this function created above, so personaIds is set in place (no third copy of 300k+ findings).
     for (const f of ciFindingsList) f.personaIds = mapFindingToPersonas(f, personaLoaded.list);
@@ -1655,6 +1655,27 @@ export function runAuditPipeline(optsArg = {}) {
       }
     }
 
+    const effFailOn = opts.failOn || "floor";
+    const blocksByFailOn = (tier) =>
+      effFailOn === "none"
+        ? false
+        : effFailOn === "finish"
+        ? tier === "floor" || tier === "reflex" || tier === "finish"
+        : effFailOn === "reflex"
+        ? tier === "floor" || tier === "reflex"
+        : tier === "floor";
+    if (runtime) {
+      const rtOriginKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
+      const rtOriginKeys = new Set(rtRawFindings.map(rtOriginKey));
+      const rtBlocking = effectiveFindings.some((f) => rtOriginKeys.has(rtOriginKey(f)) && blocksByFailOn(f.tier));
+      const rtUnstructuredFail = runtime.allPassed === false && rtRawFindings.length === 0 && effFailOn !== "none";
+      runtimePassed = !rtBlocking && !rtUnstructuredFail;
+    }
+    const regressionGatePassed =
+      !regressionDiff ||
+      regressionPassed ||
+      !effectiveFindings.some((f) => f.ruleId === "dsaf/regression-detected" && blocksByFailOn(f.tier));
+
     const ciGate = {
       floor: effectiveFindings.filter((f) => f.tier === "floor").length,
       reflex: effectiveFindings.filter((f) => f.tier === "reflex").length,
@@ -1683,10 +1704,10 @@ export function runAuditPipeline(optsArg = {}) {
         opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null
           ? Boolean(opts.failOnUnanalysed)
           : Boolean(opts.config?.failOnUnanalysed),
-      failOn: opts.failOn || "floor",
+      failOn: effFailOn,
       gateFailures: [
         !runtimePassed && "runtime",
-        !regressionPassed && "regression",
+        !regressionGatePassed && "regression",
         opts.failOnNew && findingBaselineDiff && !findingBaselineDiff.passed && "fail-on-new",
         opts.failOnUnusedIgnores && ciGate.unusedIgnores > 0 && "unused-ignores",
       ],
@@ -1719,7 +1740,7 @@ export function runAuditPipeline(optsArg = {}) {
       generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
       dataTier: "tier_0_readonly",
       target,
-      passed: runtimePassed && regressionPassed && failOnNewPassed && ciVerdict.passed,
+      passed: runtimePassed && regressionGatePassed && failOnNewPassed && ciVerdict.passed,
       ciGate,
       ciVerdict,
       profile: gateProfile,
@@ -3903,6 +3924,72 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           chmodSync(join(r1EdgeDir, "src/locked"), 0o755);
         }
       }
+      // R16-ENG-M2: scorecard regression respects --fail-on, config rule suppression, and finding baseline
+      const r16RegDir = join(scratch, "r16-reg-dir");
+      mkdirSync(join(r16RegDir, "src"), { recursive: true });
+      writeFileSync(join(r16RegDir, "src/ok.css"), ".ok { color: inherit; }\n");
+      const r16BaseSc = join(r16RegDir, "baseline-scorecard.json");
+      const r16CurrSc = join(r16RegDir, "current-scorecard.json");
+      const r16MakeSc = (u01) => JSON.stringify({
+        schema: "dsaf-scores/2",
+        type: "usability",
+        criteria: { before: { U01: { score: u01, volatility: "FIXED" } } },
+        phases: { before: { total: u01 === 2 ? 100 : 0 } },
+      });
+      writeFileSync(r16BaseSc, r16MakeSc(2));
+      writeFileSync(r16CurrSc, r16MakeSc(0));
+      const r16RegDefault = runAuditPipeline({ target: r16RegDir, baselinePath: r16BaseSc, currentPath: r16CurrSc });
+      assert.equal(r16RegDefault.passed, false, "R16-ENG-M2: scorecard regression fails by default");
+      assert.equal(r16RegDefault.regressionDiff?.passed, false);
+      const r16RegNone = runAuditPipeline({ target: r16RegDir, baselinePath: r16BaseSc, currentPath: r16CurrSc, failOn: "none" });
+      assert.equal(r16RegNone.passed, true, "R16-ENG-M2: --fail-on none allows scorecard regression to pass gate");
+      assert.equal(r16RegNone.regressionDiff?.passed, false, "R16-ENG-M2: regressionDiff.passed reflects raw diff");
+      const r16RegOff = runAuditPipeline({
+        target: r16RegDir,
+        baselinePath: r16BaseSc,
+        currentPath: r16CurrSc,
+        config: { rules: { "dsaf/regression-detected": "off" } },
+      });
+      assert.equal(r16RegOff.passed, true, "R16-ENG-M2: config dsaf/regression-detected off passes regression gate");
+      const r16RegFbPath = join(r16RegDir, "finding-baseline.json");
+      const regFinding = r16RegDefault.ciFindings.find((f) => f.ruleId === "dsaf/regression-detected");
+      assert.ok(regFinding, "R16-ENG-M2: expected dsaf/regression-detected finding");
+      writeFindingBaseline([regFinding], r16RegFbPath, { repoRoot: r16RegDir, profile: r16RegDefault.profile });
+      const r16RegBaselined = runAuditPipeline({
+        target: r16RegDir,
+        baselinePath: r16BaseSc,
+        currentPath: r16CurrSc,
+        findingBaselinePath: r16RegFbPath,
+        scopeNew: true,
+        failOnNew: true,
+      });
+      assert.equal(r16RegBaselined.passed, true, "R16-ENG-M2: baselined dsaf/regression-detected with scopeNew passes");
+
+      // R16-ENG-L2: --brand symlink containment & 5 MB bounded read
+      const r16BrandOutDir = join(scratch, "r16-brand-outside");
+      mkdirSync(r16BrandOutDir, { recursive: true });
+      const r16BrandOutside = join(r16BrandOutDir, "secret-brand.md");
+      writeFileSync(r16BrandOutside, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Brand\n");
+      const r16BrandSym = join(r16RegDir, "brand-link.md");
+      let r16BrandSymMade = false;
+      try {
+        symlinkSync(r16BrandOutside, r16BrandSym);
+        r16BrandSymMade = true;
+      } catch {}
+      if (r16BrandSymMade) {
+        assert.throws(
+          () => runAuditPipeline({ target: r16RegDir, brandPath: r16BrandSym }),
+          /outside|Refusing DESIGN\.md/i,
+          "R16-ENG-L2: --brand symlink escaping target must be rejected"
+        );
+      }
+      const r16HugeBrand = join(r16RegDir, "huge-brand.md");
+      writeFileSync(r16HugeBrand, "# Big\n" + "x".repeat(5_100_000));
+      assert.throws(
+        () => runAuditPipeline({ target: r16RegDir, brandPath: r16HugeBrand }),
+        /exceeds 5 MB/i,
+        "R16-ENG-L2: --brand > 5 MB must be rejected"
+      );
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");

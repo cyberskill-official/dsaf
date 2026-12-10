@@ -462,7 +462,10 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
-      const allActive = listTier === analysisTier ? hookRes.active : hookRes.active.filter((f) => f.tier === listTier);
+      const allActive =
+        listTier === analysisTier
+          ? hookRes.active
+          : hookRes.active.filter((f) => f.tier === listTier || (reportUnusedIgnores && f.ruleId === "dsaf/unused-ignore"));
       const cov = hookRes.files;
       const coverageStatus = cov.failedCount > 0 ? "incomplete" : cov.analysed === 0 ? "no_files" : cov.skippedCount > 0 ? "partial" : "complete";
       const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;

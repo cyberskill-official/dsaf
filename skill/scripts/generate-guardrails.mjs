@@ -15,7 +15,7 @@ import { parseArgs } from "node:util";
 import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { auditDesignMd, generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
-import { escCtl, escCtlKeepNewlines } from "./term-safe.mjs";
+import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
 
 export const GENERATOR_VERSION = "2026.12.4";
 
@@ -428,6 +428,37 @@ function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
   );
 }
 
+const CLOSE_TAG_MAX_INDEX_CACHE = new Map();
+function hasCloseTagAfter(src, rawTag, afterPos) {
+  if (!src || afterPos >= src.length) return false;
+  const tagKey = String(rawTag || "").toLowerCase();
+  if (!tagKey) return false;
+  if (src.length < 2048) {
+    const safe = tagKey.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
+    const re = new RegExp("</" + safe + "\\\\s*>", "gi");
+    re.lastIndex = Math.max(0, afterPos);
+    return re.test(src);
+  }
+  let tagMaxMap = CLOSE_TAG_MAX_INDEX_CACHE.get(src);
+  if (!tagMaxMap) {
+    tagMaxMap = new Map();
+    const re = /<\\/([A-Za-z][A-Za-z0-9_.:-]*)\\s*>/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      tagMaxMap.set(m[1].toLowerCase(), m.index);
+    }
+    if (CLOSE_TAG_MAX_INDEX_CACHE.size >= 8) {
+      CLOSE_TAG_MAX_INDEX_CACHE.delete(CLOSE_TAG_MAX_INDEX_CACHE.keys().next().value);
+    }
+    CLOSE_TAG_MAX_INDEX_CACHE.set(src, tagMaxMap);
+  } else {
+    CLOSE_TAG_MAX_INDEX_CACHE.delete(src);
+    CLOSE_TAG_MAX_INDEX_CACHE.set(src, tagMaxMap);
+  }
+  const maxIdx = tagMaxMap.get(tagKey);
+  return maxIdx !== undefined && maxIdx >= afterPos;
+}
+
 function parseJsxOpenTagAt(s, ltIdx) {
   if (s.startsWith("<>", ltIdx)) return { start: ltIdx, end: ltIdx + 2, tag: "", selfClosing: false, exprSpans: [], attrStrSpans: [] };
   const om = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\\s/><])/.exec(s.slice(ltIdx, ltIdx + 64));
@@ -541,8 +572,7 @@ function parseJsxOpenTagAt(s, ltIdx) {
               const isColonAfter = /^\\s*:/.test(afterRp);
               if (isArrowAfter || isColonAfter) {
                 const paramInner = s.slice(afterGt + 1, rpEnd).trim();
-                const safeTag = rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
-                const hasCloseTag = new RegExp("</" + safeTag + "\\\\s*>", "i").test(s.slice(rpEnd + 1));
+                const hasCloseTag = hasCloseTagAfter(s, rawTag, rpEnd + 1);
                 const rtKind = isColonAfter ? classifyAfterReturnType(s, rpEnd + 1) : null;
                 if (
                   (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /[:?=]|^\\s*$|^\\.\\.\\./.test(paramInner))) ||
@@ -560,8 +590,7 @@ function parseJsxOpenTagAt(s, ltIdx) {
               }
             }
           } else if (isTsModifierGeneric && (s[afterGt] === "{" || /=/.test(trimNonExpr))) {
-            const safeTag = rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
-            if (!new RegExp("</" + safeTag + "\\\\s*>", "i").test(s.slice(j + 1))) return null;
+            if (!hasCloseTagAfter(s, rawTag, j + 1)) return null;
           }
         }
       }
@@ -590,10 +619,11 @@ function inspectUnclosedJsxOpenTag(s, ltIdx) {
     let gBrack = 0;
     let gBrace = 0;
     let gk = j + 1;
-    while (gk < s.length && gAngle > 0) {
+    const gLimit = Math.min(s.length, gk + 1200);
+    while (gk < gLimit && gAngle > 0) {
       const gc = s[gk];
       if (gq) {
-        if (gc === "\\\\" && gk + 1 < s.length) { gk += 2; continue; }
+        if (gc === "\\\\" && gk + 1 < gLimit) { gk += 2; continue; }
         if (gc === gq || (gq !== BT && gc === "\\n")) gq = null;
         gk++;
         continue;
@@ -653,12 +683,13 @@ function inspectUnclosedJsxOpenTag(s, ltIdx) {
   return { exprStart: -1 };
 }
 
-function isInOpenJsxChildren(priorSrc) {
+function isInOpenJsxChildren(priorSrc, startOffset = 0, depth = 0) {
+  if (depth >= 32) return false;
   const s = String(priorSrc || "");
   const BT = String.fromCharCode(96);
   const stack = [];
   const top = () => (stack.length > 0 ? stack[stack.length - 1] : null);
-  let i = 0;
+  let i = startOffset;
   let lastSig = "";
   const parenStack = [];
   const scanJsxOpenTag = (ltIdx) => parseJsxOpenTagAt(s, ltIdx);
@@ -695,7 +726,7 @@ function isInOpenJsxChildren(priorSrc) {
         }
         const inc = inspectUnclosedJsxOpenTag(s, i);
         if (inc) {
-          return inc.exprStart === -1 ? false : isInOpenJsxChildren(s.slice(inc.exprStart));
+          return inc.exprStart === -1 ? false : isInOpenJsxChildren(s, inc.exprStart, depth + 1);
         }
       } else if (s[i] === "{") {
         stack.push({ kind: "brace", isTpl: false });
@@ -708,7 +739,7 @@ function isInOpenJsxChildren(priorSrc) {
     }
     const ch = s[i];
     if (ch === "/") {
-      const reEnd = skipJsRegexLiteral(s, i, lastSig, 0);
+      const reEnd = skipJsRegexLiteral(s, i, lastSig, startOffset);
       if (reEnd !== -1) { lastSig = "/"; i = reEnd; continue; }
     }
     if (ch === '"' || ch === "'") {
@@ -731,7 +762,7 @@ function isInOpenJsxChildren(priorSrc) {
       continue;
     }
     if (ch === "<") {
-      if (isJsxStartAllowedAt(s, i, lastSig, 0)) {
+      if (isJsxStartAllowedAt(s, i, lastSig, startOffset)) {
         const openTag = scanJsxOpenTag(i);
         if (openTag) {
           if (!openTag.selfClosing) stack.push({ kind: "jsx", tag: openTag.tag });
@@ -741,7 +772,7 @@ function isInOpenJsxChildren(priorSrc) {
         }
         const inc = inspectUnclosedJsxOpenTag(s, i);
         if (inc) {
-          return inc.exprStart === -1 ? false : isInOpenJsxChildren(s.slice(inc.exprStart));
+          return inc.exprStart === -1 ? false : isInOpenJsxChildren(s, inc.exprStart, depth + 1);
         }
       }
       lastSig = "<";
@@ -753,14 +784,14 @@ function isInOpenJsxChildren(priorSrc) {
       if (t && t.kind === "brace") stack.pop();
       lastSig = "}";
     } else if (ch === "(") {
-      parenStack.push(isCtrlParenBefore(s.slice(Math.max(0, i - 512), i)));
+      parenStack.push(isCtrlParenBefore(s.slice(Math.max(startOffset, i - 512), i)));
       stack.push({ kind: "paren" });
       lastSig = "(";
     } else if (ch === ")") {
       if (t && t.kind === "paren") stack.pop();
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
     } else if (!/\\s/.test(ch)) {
-      lastSig = ch === ">" && i > 0 && s[i - 1] === "=" ? "=>" : ch;
+      lastSig = ch === ">" && i > startOffset && s[i - 1] === "=" ? "=>" : ch;
     }
     i++;
   }
@@ -6528,7 +6559,13 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
         if (s[i] === "<") {
           if (s.startsWith("</>", i)) {
             flushProse(i);
-            const idx = stack.map((e) => e.kind + ":" + (e.tag || "")).lastIndexOf("jsx:");
+            let idx = -1;
+            for (let si = stack.length - 1; si >= 0; si--) {
+              if (stack[si].kind === "jsx" && !stack[si].tag) {
+                idx = si;
+                break;
+              }
+            }
             if (idx !== -1) stack.splice(idx, 1);
             i += 3;
             lastSig = ">";
@@ -8577,8 +8614,49 @@ let targets = [];
   }
 }
 
+const maxFileBytes = parseNumCap("DSAF_MAX_FILE_BYTES", 2_000_000) || 2_000_000;
+const escLog = (v) =>
+  String(v ?? "").replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g, (c) => {
+    const code = c.charCodeAt(0);
+    return code <= 0xff ? "\\\\x" + code.toString(16).padStart(2, "0") : "\\\\u" + code.toString(16).padStart(4, "0");
+  });
+const mergeSpanIntervals = (spans) => {
+  if (!Array.isArray(spans) || spans.length === 0) return [];
+  const sorted = spans.filter((sp) => Array.isArray(sp) && sp[1] > sp[0]).slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (sorted.length === 0) return [];
+  const merged = [[sorted[0][0], sorted[0][1]]];
+  for (let k = 1; k < sorted.length; k++) {
+    const prev = merged[merged.length - 1];
+    if (sorted[k][0] <= prev[1]) {
+      if (sorted[k][1] > prev[1]) prev[1] = sorted[k][1];
+    } else {
+      merged.push([sorted[k][0], sorted[k][1]]);
+    }
+  }
+  return merged;
+};
+const hasMergedSpanAt = (merged, idx) => {
+  let lo = 0;
+  let hi = merged.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const [a, b] = merged[mid];
+    if (idx < a) hi = mid - 1;
+    else if (idx >= b) lo = mid + 1;
+    else return true;
+  }
+  return false;
+};
+
 for (const { rel, full } of targets) {
   scanRel = rel;
+  let fileSt;
+  try {
+    fileSt = statSync(full);
+  } catch {
+    continue;
+  }
+  if (!fileSt.isFile() || fileSt.size > maxFileBytes) continue;
   const raw = readFileSync(full, "utf8").replace(/\\r\\n?/g, "\\n");
   if (raw.length > 100_000 && raw.split("\\n").length < 5) continue;
   const lowerRel = rel.toLowerCase();
@@ -10263,10 +10341,12 @@ if (isStyle) {
     }
     const afterSvgBlocks = remChars.join("");
     const remRegions = computeMarkupRegions(afterSvgBlocks, isMarkupSfc, fileExt);
-    const inRemJsStr = (idx) => remRegions.strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-    const inRemProse = (idx) => remRegions.proseSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
-    const inRemAttrStr = (idx) =>
-      remRegions.openTags.some((t) => t.attrStrSpans.some(([as, ae]) => idx >= as && idx < ae));
+    const remStrMerged = mergeSpanIntervals(remRegions.strSpans);
+    const remProseMerged = mergeSpanIntervals(remRegions.proseSpans);
+    const remAttrMerged = mergeSpanIntervals(remRegions.openTags.flatMap((t) => t.attrStrSpans || []));
+    const inRemJsStr = (idx) => hasMergedSpanAt(remStrMerged, idx);
+    const inRemProse = (idx) => hasMergedSpanAt(remProseMerged, idx);
+    const inRemAttrStr = (idx) => hasMergedSpanAt(remAttrMerged, idx);
     for (const m of afterSvgBlocks.matchAll(SVG_PROP_HEX_RE)) {
       if (inRemJsStr(m.index) || inRemProse(m.index) || inRemAttrStr(m.index)) continue;
       svgHits += 1;
@@ -10283,23 +10363,51 @@ if (isStyle) {
     }
     const afterSvg = afterUrlChars.join("");
     const swRegions = computeMarkupRegions(afterSvg, isMarkupSfc, fileExt);
+    const swProseMerged = mergeSpanIntervals(swRegions.proseSpans);
+    const swStrMerged = mergeSpanIntervals(swRegions.strSpans);
+    const swAttrMerged = mergeSpanIntervals(swRegions.openTags.flatMap((t) => t.attrStrSpans || []));
+    const findMergedSpanContaining = (merged, idx) => {
+      let lo = 0;
+      let hi = merged.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const sp = merged[mid];
+        if (idx < sp[0]) hi = mid - 1;
+        else if (idx >= sp[1]) lo = mid + 1;
+        else return sp;
+      }
+      return null;
+    };
+    const swAttrSorted = swRegions.openTags
+      .flatMap((t) => t.attrStrSpans || [])
+      .filter((sp) => Array.isArray(sp) && sp[1] > sp[0])
+      .sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const swAttrCoveringStrict = (mStart, mEnd) => {
+      if (!hasMergedSpanAt(swAttrMerged, mStart)) return false;
+      let lo = 0;
+      let hi = swAttrSorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (swAttrSorted[mid][0] < mStart) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let k = lo - 1; k >= 0; k--) {
+        const [as, ae] = swAttrSorted[k];
+        if (ae <= mStart) continue;
+        if (mEnd < ae && (afterSvg.slice(as + 1, mStart).trim() !== "" || afterSvg.slice(mEnd, ae - 1).trim() !== "")) {
+          return true;
+        }
+      }
+      return false;
+    };
     for (const qm of afterSvg.matchAll(QUOTED_HEX_RE)) {
       const mStart = qm.index;
       const mEnd = mStart + qm[0].length;
-      if (swRegions.proseSpans.some(([ps, pe]) => mStart >= ps && mEnd <= pe)) continue;
-      if (swRegions.strSpans.some(([ss, se]) => mStart > ss && mEnd < se)) continue;
-      if (
-        swRegions.openTags.some((t) =>
-          t.attrStrSpans.some(
-            ([as, ae]) =>
-              mStart > as &&
-              mEnd < ae &&
-              (afterSvg.slice(as + 1, mStart).trim() !== "" || afterSvg.slice(mEnd, ae - 1).trim() !== "")
-          )
-        )
-      ) {
-        continue;
-      }
+      const proseCov = findMergedSpanContaining(swProseMerged, mStart);
+      if (proseCov && mEnd <= proseCov[1]) continue;
+      const strCov = findMergedSpanContaining(swStrMerged, mStart);
+      if (strCov && mStart > strCov[0] && mEnd < strCov[1]) continue;
+      if (swAttrCoveringStrict(mStart, mEnd)) continue;
       swHits += 1;
     }
     var twHits = ${checkTailwind} ? countChunksUnwaived(twAnalysis.twChunks, TW_ARB_RE, "dsaf/tailwind-arbitrary", waivedByRule) : 0;
@@ -10334,12 +10442,12 @@ console.log(
 );
 for (const f of findings.slice(0, 20)) {
   console.log(
-    \`  - \${f.file}: styleColors=\${f.styleColors} important=\${f.important} twArbitrary=\${f.twArbitrary} (svg=\${f.svgColors}, swatch=\${f.swatchColors})\`
+    \`  - \${escLog(f.file)}: styleColors=\${f.styleColors} important=\${f.important} twArbitrary=\${f.twArbitrary} (svg=\${f.svgColors}, swatch=\${f.swatchColors})\`
   );
 }
 for (const w of [...weakWaivers.values()].slice(0, 20)) {
   console.log(
-    \`  ! \${w.file}\${w.line ? ":" + w.line : ""}: dsaf-ignore \${w.ruleId} not honoured, the finding stays active: the reason must be a concrete justification (at least 12 characters, not boilerplate)\`
+    \`  ! \${escLog(w.file)}\${w.line ? ":" + w.line : ""}: dsaf-ignore \${escLog(w.ruleId)} not honoured, the finding stays active: the reason must be a concrete justification (at least 12 characters, not boilerplate)\`
   );
 }
 
@@ -10436,6 +10544,14 @@ function sanitizeInlineText(raw) {
 
 function safeCodeToken(raw) {
   return sanitizeInlineText(raw).replace(/`/g, "");
+}
+
+function escMdInlineText(raw) {
+  return sanitizeInlineText(raw)
+    .replace(/\\/g, "\\\\")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/[`[\]|*_]/g, "\\$&");
 }
 
 function guardRootsFor(absTarget) {
@@ -10664,6 +10780,7 @@ function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = 
 
 function buildPluginSkillMd({ skillName, displayName, stack, mode, surfaceMode, componentNames = [], cssPrefixes = [] }) {
   const safeDisplay = sanitizeInlineText(displayName);
+  const safeMdDisplay = escMdInlineText(displayName);
   const compList = componentNames.slice(0, 15).map((n) => safeCodeToken(n)).filter(Boolean);
   const prefixList = cssPrefixes.slice(0, 10).map((p) => safeCodeToken(p)).filter(Boolean);
   const compLine = compList.length > 0
@@ -10674,14 +10791,14 @@ function buildPluginSkillMd({ skillName, displayName, stack, mode, surfaceMode, 
     : "- **Token Prefixes:** `--color-`, `--space-`, `--radius-`";
 
   const skillDescription = JSON.stringify(
-    `${safeDisplay} design system contract (DSAF v${GENERATOR_VERSION}): semantic CSS tokens, contrast-verified DESIGN.md invariants, interactive states, accessibility rules, and zero-dep discipline check.`
+    `${safeDisplay.replace(/</g, "&lt;").replace(/>/g, "&gt;")} design system contract (DSAF v${GENERATOR_VERSION}): semantic CSS tokens, contrast-verified DESIGN.md invariants, interactive states, accessibility rules, and zero-dep discipline check.`
   );
   return `---
 name: ${skillName}
 description: ${skillDescription}
 ---
 
-# ${safeDisplay} — Design System Agent Skill
+# ${safeMdDisplay} — Design System Agent Skill
 
 Standalone design system guide compiled by DSAF v${GENERATOR_VERSION} (Mode \`${mode}\`, Surface Mode \`${surfaceMode}\`, Stack \`${stack}\`).
 
@@ -10839,25 +10956,26 @@ export function compileLlmsTxt(opts = {}) {
   const targetDir = resolve(opts.targetDir || ".");
   const manifest = buildDsManifest(targetDir);
   const name = safeCodeToken(manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System") || "Design System";
-  const frameworksList = (manifest.topology?.frameworks || []).map((f) => sanitizeInlineText(f)).filter(Boolean);
-  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 10).map((f) => sanitizeInlineText(f)).filter(Boolean);
-  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 10).map((p) => sanitizeInlineText(p)).filter(Boolean);
-  const compNamesList = (manifest.components?.names || []).slice(0, 30).map((c) => sanitizeInlineText(c)).filter(Boolean);
+  const safeMdName = escMdInlineText(name);
+  const frameworksList = (manifest.topology?.frameworks || []).map((f) => escMdInlineText(f)).filter(Boolean);
+  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 10).map((f) => escMdInlineText(f)).filter(Boolean);
+  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 10).map((p) => escMdInlineText(p)).filter(Boolean);
+  const compNamesList = (manifest.components?.names || []).slice(0, 30).map((c) => escMdInlineText(c)).filter(Boolean);
   const lines = [
-    `# ${name}`,
+    `# ${safeMdName}`,
     "",
     `> Generated by DSAF v${GENERATOR_VERSION} — Agent Index for Design Tokens, Components & Guardrails`,
     "",
     "## Architecture & Topology",
-    `- Mode: ${manifest.topology?.mode || "C"} (${sanitizeInlineText(manifest.topology?.label || "Design System")})`,
-    `- Surface Mode: ${sanitizeInlineText(manifest.topology?.surfaceMode || "persuade")}`,
+    `- Mode: ${manifest.topology?.mode || "C"} (${escMdInlineText(manifest.topology?.label || "Design System")})`,
+    `- Surface Mode: ${escMdInlineText(manifest.topology?.surfaceMode || "persuade")}`,
     `- Frameworks: ${frameworksList.join(", ") || "none detected"}`,
     "",
     "## Tokens & DESIGN.md",
     `- Token files (${manifest.tokens?.count || 0}): ${tokenFilesList.join(", ") || "none"}`,
     `- CSS custom property prefixes: ${prefixList.join(", ") || "none"}`,
     manifest.designMd?.present
-      ? `- DESIGN.md: ${sanitizeInlineText(manifest.designMd.file)} (${manifest.designMd.colors?.count || 0} color tokens, darkParity=${Boolean(manifest.designMd.colors?.hasDarkParity)})`
+      ? `- DESIGN.md: ${escMdInlineText(manifest.designMd.file)} (${manifest.designMd.colors?.count || 0} color tokens, darkParity=${Boolean(manifest.designMd.colors?.hasDarkParity)})`
       : "- DESIGN.md: not yet generated (run `dsaf guardrails --design-md`)",
     "",
     "## Components",
@@ -10884,7 +11002,8 @@ export function compileLlmsFullTxt(opts = {}) {
   const targetDir = resolve(opts.targetDir || ".");
   const manifest = buildDsManifest(targetDir);
   const name = safeCodeToken(manifest.designMd?.name || manifest.topology?.designSystemPackages?.[0] || basename(targetDir) || "Design System") || "Design System";
-  const allComponents = (manifest.components?.names || []).map((c) => sanitizeInlineText(c)).filter(Boolean);
+  const safeMdName = escMdInlineText(name);
+  const allComponents = (manifest.components?.names || []).map((c) => escMdInlineText(c)).filter(Boolean);
   let inlineDesignMd = "";
   if (manifest.designMd?.present && manifest.designMd.file) {
     try {
@@ -10907,20 +11026,20 @@ export function compileLlmsFullTxt(opts = {}) {
     if (byTier[t]) byTier[t].push(r);
   }
 
-  const frameworksList = (manifest.topology?.frameworks || []).map((f) => sanitizeInlineText(f)).filter(Boolean);
-  const dsPackagesList = (manifest.topology?.designSystemPackages || []).map((p) => sanitizeInlineText(p)).filter(Boolean);
-  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 30).map((f) => sanitizeInlineText(f)).filter(Boolean);
-  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 20).map((p) => sanitizeInlineText(p)).filter(Boolean);
+  const frameworksList = (manifest.topology?.frameworks || []).map((f) => escMdInlineText(f)).filter(Boolean);
+  const dsPackagesList = (manifest.topology?.designSystemPackages || []).map((p) => escMdInlineText(p)).filter(Boolean);
+  const tokenFilesList = (manifest.tokens?.files || []).slice(0, 30).map((f) => escMdInlineText(f)).filter(Boolean);
+  const prefixList = (manifest.tokens?.cssPrefixes || []).slice(0, 20).map((p) => escMdInlineText(p)).filter(Boolean);
 
   const lines = [
-    `# ${name} — Full Design System & Agent Reference (llms-full.txt)`,
+    `# ${safeMdName} — Full Design System & Agent Reference (llms-full.txt)`,
     "",
     `> Generated by DSAF v${GENERATOR_VERSION} — Complete Architecture, DESIGN.md, Component Inventory & Rule Catalog`,
     "",
     "## 1. Architecture & Topology",
-    `- Mode: ${manifest.topology?.mode || "C"} (${sanitizeInlineText(manifest.topology?.label || "Design System")})`,
-    `- Surface Mode: ${sanitizeInlineText(manifest.topology?.surfaceMode || "persuade")}`,
-    `- Maturity: ${sanitizeInlineText(manifest.topology?.estimatedMaturity || "unknown")}`,
+    `- Mode: ${manifest.topology?.mode || "C"} (${escMdInlineText(manifest.topology?.label || "Design System")})`,
+    `- Surface Mode: ${escMdInlineText(manifest.topology?.surfaceMode || "persuade")}`,
+    `- Maturity: ${escMdInlineText(manifest.topology?.estimatedMaturity || "unknown")}`,
     `- Frameworks: ${frameworksList.join(", ") || "none detected"}`,
     `- DS Packages: ${dsPackagesList.join(", ") || "none detected"}`,
     "",
@@ -10929,7 +11048,7 @@ export function compileLlmsFullTxt(opts = {}) {
     `- CSS custom property prefixes: ${prefixList.join(", ") || "none"}`,
     "",
     inlineDesignMd
-      ? `### Embedded DESIGN.md (${sanitizeInlineText(manifest.designMd.file)})\n\n${inlineDesignMd}\n`
+      ? `### Embedded DESIGN.md (${escMdInlineText(manifest.designMd.file)})\n\n${inlineDesignMd}\n`
       : "- DESIGN.md: not yet generated (run `dsaf guardrails --design-md`)",
     "## 3. Components",
     `- Total discovered: ${manifest.components?.count || 0}`,
@@ -16689,6 +16808,33 @@ export const Logo = () => (
       const mpHeader = readFileSync(mpFiles.find((p) => p.endsWith("tokens.css")), "utf8").split("\n")[0];
       assert.equal(mpHeader.indexOf("*/"), mpHeader.length - 2);
       assert.equal(mpHeader.slice(2, -2).includes("/*"), false);
+
+      // R16-SEC-H4 + R16-SEC-M6 + R16-SEC-L2 regressions
+      const r16GenDir = join(scratch, "r16-gen-out");
+      const r16RepoDir = join(scratch, "r16-gen-repo");
+      mkdirSync(r16RepoDir, { recursive: true });
+      generateGuardrails({ targetDir: r16RepoDir, outDir: r16GenDir, stack: "react", mode: "C" });
+      const checkerPath = join(r16GenDir, "check-design-discipline.mjs");
+      writeFileSync(join(r16RepoDir, "GenArrows.tsx"), "export const f = " + "<T>(x: T) => x;\n".repeat(2000) + 'const c = "#123456";\n');
+      writeFileSync(join(r16RepoDir, "BigMultiline.tsx"), "const x = 1;\n".repeat(300_000));
+      writeFileSync(join(r16RepoDir, "ok\x1b[31m.css"), ".a { color: #ff00aa; }\n");
+      const tChk0 = performance.now();
+      const chkOut = spawnSync(process.execPath, [checkerPath, r16RepoDir], { encoding: "utf8" });
+      assert.ok(performance.now() - tChk0 < 1500, "R16-SEC-H4: generated checker handles 2k generics + >2MB multiline file fast");
+      assert.equal(chkOut.status, 1);
+      assert.match(chkOut.stdout, /\\x1b\[31m/, "R16-SEC-H4/M6: generated checker escapes ANSI sequences in logged filenames");
+
+      const mdInjRepo = join(scratch, "r16-md-inj");
+      mkdirSync(mdInjRepo, { recursive: true });
+      writeFileSync(join(mdInjRepo, "package.json"), JSON.stringify({ name: "Evil <img src=x> [link](https://bad.invalid)" }));
+      const injPluginFiles = generateGuardrails({ targetDir: mdInjRepo, outDir: join(scratch, "r16-md-inj-plugin"), plugin: true });
+      const injSkill = readFileSync(injPluginFiles.find((p) => p.endsWith("SKILL.md")), "utf8");
+      const injSkillHeading = injSkill.split("\n").find((line) => line.startsWith("# ")) || "";
+      assert.equal(injSkill.includes("<img"), false, "R16-SEC-L2: SKILL.md escapes raw HTML tags");
+      assert.equal(injSkillHeading.includes("[link]"), false, "R16-SEC-L2: SKILL.md heading escapes unescaped Markdown links");
+      assert.ok(injSkillHeading.includes("\\[link\\]"), "R16-SEC-L2: SKILL.md heading preserves escaped brackets");
+      const injLlms = compileLlmsTxt({ targetDir: mdInjRepo }).content;
+      assert.equal(injLlms.includes("<img"), false, "R16-SEC-L2: llms.txt escapes raw HTML tags");
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);
@@ -16793,7 +16939,7 @@ function main() {
       pluginName = assertNonFlagStr(values["plugin-name"], "--plugin-name");
     }
   } catch (err) {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -16812,7 +16958,7 @@ function main() {
       llmsFull: Boolean(values["llms-full"]),
     });
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
   const kind = anyLlms ? "llms" : values.plugin ? "plugin" : "guardrails";
@@ -16821,7 +16967,7 @@ function main() {
     return;
   }
   console.log(`DSAF ${anyLlms ? "llms index" : values.plugin ? "plugin" : "guardrails"} generated (${written.length} files):`);
-  for (const w of written) console.log(`  - ${w}`);
+  for (const w of written) console.log(`  - ${escCtl(w)}`);
 }
 
 if (isDirectCliEntry(import.meta.url)) main();

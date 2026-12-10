@@ -45,8 +45,6 @@ Behavior matches the command-line tool ([Configuration & Policy](configuration.m
 
 Other `dsaf audit` flags are accepted in camelCase through the index signature and are outside the stability promise below (for example `scopeNew`). Runtime checks (`url`) launch a browser and require Playwright to be installed by the caller.
 
-Additional `dsaf audit` command-line flags are accepted in camelCase (`jobs`, `cacheDir`, `failOnUnusedIgnores`, `findingBaselinePath`, `scopeNew`, `failOnNew`, `findingsNdjsonPath`) outside the typed stability contract. Passing `url` triggers Playwright browser checks and requires Playwright to be installed by the caller.
-
 ## Stability guarantee
 
 The six exports above, concrete typed fields in `index.d.ts`, and the `dsaf-audit/1` and `dsaf-ci-verdict/1` schema identifiers form the supported public API surface. Any breaking change is documented explicitly under "Behaviour change" in [Release Notes](https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md).

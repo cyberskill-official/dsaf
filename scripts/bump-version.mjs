@@ -16,7 +16,7 @@ const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "ski
 // History and records of past releases keep the version they were written for.
 const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/package-lock.json", "docs/package-lock.json", "benchmarks/comparison/results.json", "benchmarks/accuracy/SCORECARD.md", "benchmarks/accuracy/scorecard.json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "cache", "dist"]);
-const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*/;
+const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d/;
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|html|css|txt)$/;
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 

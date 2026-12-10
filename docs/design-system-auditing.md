@@ -110,6 +110,6 @@ npx @cyberskill/dsaf guardrails . --llms-txt --llms-full
 npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
 ```
 
-`--plugin` packages `plugin.json`, `SKILL.md`, a contrast-verified `DESIGN.md`, `tokens.css`, and a standalone `check-design-discipline.mjs` script so consumer teams can install your organization's design system rules directly into their AI coding agents.
+`--plugin` packages `plugin.json`, `skills/<name>-design/SKILL.md`, contrast-verified `skills/<name>-design/references/DESIGN.md` and `skills/<name>-design/references/tokens.css`, and a standalone `scripts/check-design-discipline.mjs` script so consumer teams can install your organization's design system rules directly into their AI coding agents.
 
 For a machine-readable overview of your design system topology without scoring, run `dsaf ds-manifest . --json` (`dsaf-ds-manifest/1`).

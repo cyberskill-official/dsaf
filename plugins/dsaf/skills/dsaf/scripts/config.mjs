@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { emitErrorJsonAndExit } from "./command-manifest.mjs";
+import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const CONFIG_VERSION = "2026.12.4";
@@ -702,7 +702,7 @@ function runSelfTest() {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectCliEntry(import.meta.url)) {
   const argv = process.argv.slice(2);
   let values;
   let positionals;

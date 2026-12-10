@@ -9890,12 +9890,14 @@ export function scanTarget(targetPath, options = {}) {
     "dsaf/css-proliferation",
     "dsaf/tailwind-theme-contract",
   ];
+  const effectivePolicyProfile =
+    options.profile || options.config?.profile || options.defaultProfile || (options.applyGatePolicy ? DEFAULT_GATE_PROFILE : undefined);
   for (const rec of fileRecords) {
     if (rec.ciFindings.length === 0 && !rec.raw) continue;
     const ignored = applyIgnores(rec.ciFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
-      profile: options.profile,
+      profile: effectivePolicyProfile,
       ruleSet: options.ruleSet,
       config: options.config,
     });
@@ -9911,7 +9913,7 @@ export function scanTarget(targetPath, options = {}) {
 
   let finalCiActive = ciActive;
   if (options.applyGatePolicy) {
-    const policyProfile = options.profile || options.config?.profile || DEFAULT_GATE_PROFILE;
+    const policyProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
     const policyRuleSet =
       options.ruleSet !== undefined && options.ruleSet !== null
         ? parseRuleSet(options.ruleSet)
@@ -17341,6 +17343,41 @@ function runSelfTest() {
       assert.equal(r14UnusedScan.ciFindings.unusedIgnores.length, 0, "R14-ENG-M4: dsaf/unused-ignore: off must clear ciFindings.unusedIgnores");
       assert.equal(r14UnusedScan.ciFindings.active.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R15-ENG-M2: dsaf/unused-ignore: off must clear active findings even without applyGatePolicy");
       assert.equal(r14UnusedScan.ciFindings.counts.finish, 0, "R15-ENG-M2: counts.finish must be 0 when dsaf/unused-ignore is off");
+
+      // R16-ENG-L1: scanTarget honors defaultProfile when applyGatePolicy=true & profile/config.profile omitted, with precedence profile > config.profile > defaultProfile
+      const r16TokDefDir = join(scratch, "r16-tok-def-profile");
+      mkdirSync(r16TokDefDir, { recursive: true });
+      writeFileSync(
+        join(r16TokDefDir, "tokens.json"),
+        JSON.stringify({ color: { brand: { $type: "color", $value: "{color.missing}" } } })
+      );
+      const r16TokDefWcag = scanTarget(r16TokDefDir, { applyGatePolicy: true, defaultProfile: "wcag22-aa" });
+      assert.equal(
+        r16TokDefWcag.ciFindings.active.find((f) => f.ruleId === "dsaf/dtcg-unresolved-ref")?.tier,
+        "reflex",
+        "R16-ENG-L1: scanTarget defaultProfile='wcag22-aa' must demote design-system Floor rule"
+      );
+      const r16TokCfgDs = scanTarget(r16TokDefDir, {
+        applyGatePolicy: true,
+        defaultProfile: "wcag22-aa",
+        config: { profile: "design-system" },
+      });
+      assert.equal(
+        r16TokCfgDs.ciFindings.active.find((f) => f.ruleId === "dsaf/dtcg-unresolved-ref")?.tier,
+        "floor",
+        "R16-ENG-L1: config.profile must override defaultProfile in scanTarget"
+      );
+      const r16TokExpDs = scanTarget(r16TokDefDir, {
+        applyGatePolicy: true,
+        defaultProfile: "wcag22-aa",
+        config: { profile: "wcag21-aa" },
+        profile: "design-system",
+      });
+      assert.equal(
+        r16TokExpDs.ciFindings.active.find((f) => f.ruleId === "dsaf/dtcg-unresolved-ref")?.tier,
+        "floor",
+        "R16-ENG-L1: explicit profile must override config.profile and defaultProfile in scanTarget"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

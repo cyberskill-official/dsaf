@@ -26,6 +26,7 @@ import {
   evaluateMultiPageConsistency,
   evaluateSiblingControlRhythm,
   evaluateTypographyCraft,
+  resolveSafeBrandDesignMd,
   scoreAiSlop,
 } from "./audit-craft-slop.mjs";
 import { RULE_CATALOG, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
@@ -14877,10 +14878,9 @@ async function main() {
     }
     if (args.brand) {
       const absBrand = resolve(args.brand);
-      if (!existsSync(absBrand) || !statSync(absBrand).isFile()) {
-        throw new Error(`DESIGN.md file not found for --brand: ${absBrand}`);
-      }
-      resolvedBrandPath = absBrand;
+      resolvedBrandPath = resolveSafeBrandDesignMd(absBrand, {
+        notFoundMessage: `DESIGN.md file not found for --brand: ${absBrand}`,
+      }).fileAbs;
     }
     if (args.screenshotDiff) {
       const absDiff = resolve(args.screenshotDiff);

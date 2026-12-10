@@ -66,17 +66,18 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | Flag | Applies to | Description |
 |---|---|---|
 | `--fail-on <floor\|reflex\|finish\|none>` | `check`, `audit`, `hook check`, `tokens`, `runtime` | Sets the minimum severity tier that fails the run with exit code `1` (default `floor`; `tokens` defaults to `none`). |
-| `--profile <name>` | `check`, `audit`, `hook check`, `runtime`, `baseline` | Selects the gate profile: `wcag22-aa` (default), `wcag21-aa`, `design-system`, or `strict`. |
-| `--rule-set <version>` | `check`, `audit`, `hook check`, `runtime`, `baseline` | Pins gating rules to those introduced in or before `<version>` (for example `2026.12`). |
-| `--config <file>` | `check`, `audit`, `hook check` | Overrides upward discovery with an explicit `dsaf.config.json`. |
-| `--format <markdown\|json\|sarif\|dense>` | `check`, `audit`, `tokens`, `ds-manifest`, `rules`, `hook check` | Chooses the output format (`dense` cuts agent payload size by >= 50% without dropping finding fields). |
+| `--profile <name>` | `check`, `audit`, `hook check`, `tokens`, `adoption`, `runtime`, `baseline` | Selects the gate profile: `wcag22-aa` (default), `wcag21-aa`, `design-system`, or `strict`. |
+| `--rule-set <version>` | `check`, `audit`, `hook check`, `tokens`, `adoption`, `runtime`, `baseline` | Pins gating rules to those introduced in or before `<version>` (for example `2026.12`). |
+| `--config <file>` | `check`, `audit`, `hook check`, `tokens`, `adoption` | Overrides upward discovery with an explicit `dsaf.config.json`. |
+| `--format <fmt>` | `check`, `audit` (`markdown\|json\|sarif\|dense`), `tokens` (`json\|sarif\|dense`), `ds-manifest`, `rules` (`markdown\|json\|dense`), `hook check` (`dense`), `hook stdin` (`claude\|cursor\|codex`) | Chooses the output format (`dense` cuts agent payload size by >= 50% without dropping finding fields). |
 | `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Enables multi-threaded worker execution (`auto` = cores minus one). |
 | `--cache`, `--cache-dir <dir>` | `check`, `audit`, `hook check` | Reuses keyed per-file scan results from `.dsaf/cache` or a custom directory. |
 | `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Exits `1` when zero files were analyzed or any file was skipped. |
-| `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` | Reports or fails (`exit 1`) on `dsaf-ignore` comments that suppress nothing. |
+| `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (`--report-unused-ignores` also applies to `tokens`) | Reports or fails (`exit 1`) on `dsaf-ignore` comments that suppress nothing. |
 | `--finding-baseline <file>`, `--scope-new`, `--fail-on-new` | `check`, `audit` | Compares active findings against a churn-proof baseline and fails only on unbaselined findings. |
 | `--allow-soft-skip`, `--fail-on-soft-skip` | `check`, `audit` | Controls behavior when browser flags (`--url`, `--storybook`, `--cdp`) are passed without Playwright installed. |
-| `--sarif-max-results <n>`, `--max-findings-in-summary <n>`, `--findings-ndjson <file>` | `check`, `audit` | Controls output limits and streams uncapped findings to newline-delimited JSON. |
+| `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Caps total SARIF 2.1.0 results written to the report. |
+| `--max-findings-in-summary <n>`, `--findings-ndjson <file>` | `check`, `audit` | Controls Markdown/summary finding limits and streams uncapped findings to newline-delimited JSON. |
 
 ## 7. Environment variables
 

@@ -7,7 +7,8 @@
  *   meta            the RULE_CATALOG + RULE_METADATA shape: id, tier, defaultLevel, shortDescription, help,
  *                   basis, standards, rationale, fixable, maturity, since
  *   create(context) returns handlers by scan surface. Surfaces wired today:
- *                     element(node)  once per markup element (HTML, JSX, Vue/Svelte templates), in document order.
+ *                     element(node)  once per native HTML element (HTML, JSX, Vue/Svelte templates), in document order
+ *                                    (custom components and raw <script> contents are skipped).
  *                                    node: { tag, byBase: Map<attribute base name, attr>, start, isNative, hasSpread, notRendered }
  *   context         { filePath, report({ node?, offset?, message }) }  -- the finding takes id, tier and level from meta
  */

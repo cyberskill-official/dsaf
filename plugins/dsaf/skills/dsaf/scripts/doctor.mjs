@@ -572,7 +572,11 @@ export function refreshReceipts(targetDir = ".", options = {}) {
       throw new Error(`${cand.displayRel}: expected JSON object or array.`);
     }
 
-    const nextObj = { ...parsed };
+    const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+    const nextObj = Object.create(null);
+    for (const [pk, pv] of Object.entries(parsed)) {
+      if (!DANGEROUS_OBJ_KEYS.has(pk)) nextObj[pk] = pv;
+    }
     let matchedKnown = false;
     if (Object.prototype.hasOwnProperty.call(parsed, "waivers") && parsed.waivers !== undefined && parsed.waivers !== null) {
       matchedKnown = true;
@@ -597,9 +601,8 @@ export function refreshReceipts(targetDir = ".", options = {}) {
         throw new Error(`${cand.displayRel}: 'na_justifications' must be an object.`);
       }
       const nextNa = Object.create(null);
-      const badNaKeys = new Set(["__proto__", "constructor", "prototype"]);
       for (const [cid, nj] of Object.entries(parsed.na_justifications)) {
-        if (badNaKeys.has(cid)) continue;
+        if (DANGEROUS_OBJ_KEYS.has(cid)) continue;
         if (!isPlainObj(nj)) throw new Error(`${cand.displayRel}: na_justifications.${cid} must be an object.`);
         const nextEntry = { ...nj };
         if (nj.evidence !== undefined && nj.evidence !== null) {
@@ -617,6 +620,7 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
     if (cand.isWaiversFile && !matchedKnown) {
       for (const [k, val] of Object.entries(parsed)) {
+        if (DANGEROUS_OBJ_KEYS.has(k)) continue;
         if (isPlainObj(val) && val.evidence !== undefined && val.evidence !== null) {
           const nextEntry = { ...val, evidence: refreshEvidenceMap(val.evidence, cand.displayRel, k) };
           nextObj[k] = nextEntry;
@@ -2870,6 +2874,18 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.equal(r15MixedDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "WARN", "R15-ENG-M1: malformed ignore must still warn when dsaf/unused-ignore is off");
       writeFileSync(join(r14DocGit, "dsaf.config.json"), JSON.stringify({ locked: ["profile"] }));
       assert.doesNotThrow(() => runDoctor(r14DocGit, { offline: true }), "R15-ENG-M2: runDoctor default must work when profile is locked unset");
+
+      // R16-SEC-L3: custom waivers file containing __proto__ must not pollute Object.prototype
+      const r16ProtoDir = join(scratch, "r16-proto-waivers");
+      mkdirSync(join(r16ProtoDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r16ProtoDir, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(
+        join(r16ProtoDir, ".dsaf/waivers.json"),
+        '{"__proto__":{"evidence":{"ok.css":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}'
+      );
+      const r16Refreshed = refreshReceipts(r16ProtoDir);
+      assert.equal(({}).polluted, undefined);
+      assert.equal(Object.prototype.hasOwnProperty.call(r16Refreshed.sources?.[0]?.data || {}, "__proto__"), false, "R16-SEC-L3: __proto__ key must be skipped in custom waivers refresh");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

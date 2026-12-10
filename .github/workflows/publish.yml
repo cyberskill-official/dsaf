@@ -34,9 +34,12 @@ jobs:
             echo "ERROR: releases run from main only (got ${GITHUB_REF})." >&2; exit 1
           fi
           tag="v$(node -p 'require("./package.json").version')"
+          if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: invalid release tag '$tag'." >&2; exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           set +e
-          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+          git ls-remote --exit-code --tags origin -- "refs/tags/$tag" >/dev/null 2>&1
           RC=$?
           set -e
           if [ "$RC" -eq 0 ]; then
@@ -246,13 +249,21 @@ jobs:
           python3 -I - "plugins/dsaf" "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" <<'PY'
           import os, sys, zipfile
           root, plugin_out, zip_out = sys.argv[1], sys.argv[2], sys.argv[3]
+          if os.path.islink(root):
+              raise SystemExit(f"Symlink not permitted at plugin root: {root}")
           entries = []
-          for dirpath, dirnames, filenames in os.walk(root):
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+              for d in dirnames:
+                  dp = os.path.join(dirpath, d)
+                  if os.path.islink(dp):
+                      raise SystemExit(f"Symlink directory not permitted inside plugin archive: {dp}")
               dirnames[:] = sorted(d for d in dirnames if d not in {".DS_Store", "__pycache__", "node_modules"})
               for fname in sorted(filenames):
                   if fname in {".DS_Store"}:
                       continue
                   full = os.path.join(dirpath, fname)
+                  if os.path.islink(full):
+                      raise SystemExit(f"Symlink file not permitted inside plugin archive: {full}")
                   rel = os.path.relpath(full, root).replace(os.sep, "/")
                   entries.append((full, rel))
           entries.sort(key=lambda x: x[1])

@@ -1724,9 +1724,12 @@ export function scanAdoption(targetPath, opts = {}) {
   const effRuleSetRaw = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet;
   const effRuleSet = effRuleSetRaw !== undefined && effRuleSetRaw !== null ? parseRuleSet(effRuleSetRaw) : null;
   const shouldApplyPolicy = Boolean(
-    opts.applyGatePolicy || opts.profile !== undefined || effRuleSet || opts.config || opts.waivers
+    opts.applyGatePolicy || opts.profile !== undefined || opts.defaultProfile !== undefined || effRuleSet || opts.config || opts.waivers
   );
-  const effProfile = opts.profile ? assertGateProfile(String(opts.profile)) : opts.config?.profile || (opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
+  const effProfile = opts.profile
+    ? assertGateProfile(String(opts.profile))
+    : opts.config?.profile ||
+      (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
   if (shouldApplyPolicy) {
     let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
     if (opts.config) {
@@ -2974,6 +2977,21 @@ function runSelfTest() {
       );
       const r14WaivedGlob = scanAdoption(r14SingleFile, { applyGatePolicy: true, waivers: loadWaivers(r14SingleDir) });
       assert.equal(r14WaivedGlob.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), false, "R14-ENG-M1: single-file scanAdoption must apply central src/*.tsx glob waiver");
+
+      // R16-ENG-L1: defaultProfile applies when profile & config.profile omitted, and is overridden by config.profile & profile
+      const r16ProfDir = join(scratch, "r16-default-profile");
+      mkdirSync(join(r16ProfDir, "src/components"), { recursive: true });
+      writeFileSync(join(r16ProfDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "1.0.0" } }));
+      writeFileSync(join(r16ProfDir, "src/components/index.ts"), '"use client";\nexport * from "./A";\nexport * from "./B";\n');
+      const r16DefWcag = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa" });
+      const r16RscDef = r16DefWcag.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscDef?.tier, "reflex", "R16-ENG-L1: defaultProfile='wcag22-aa' must demote design-system rule");
+      const r16CfgDs = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "design-system" } });
+      const r16RscCfg = r16CfgDs.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscCfg?.tier, "floor", "R16-ENG-L1: config.profile must override defaultProfile");
+      const r16ExplicitStrict = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "wcag21-aa" }, profile: "design-system" });
+      const r16RscExp = r16ExplicitStrict.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
+      assert.equal(r16RscExp?.tier, "floor", "R16-ENG-L1: explicit profile must override config.profile and defaultProfile");
     }
 
     console.log(

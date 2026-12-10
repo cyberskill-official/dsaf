@@ -7,12 +7,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
-import { parseDesignMd } from "./audit-design-md.mjs";
+import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
@@ -1566,6 +1566,39 @@ function splitFontStackTokens(raw) {
     .filter(Boolean);
 }
 
+function findBrandSymlinkRoot(dirPath) {
+  let cur = resolve(dirPath);
+  let symRoot = null;
+  while (true) {
+    const par = dirname(cur);
+    if (par === cur) break;
+    try {
+      if (dirname(par) !== par && lstatSync(cur).isSymbolicLink()) symRoot = par;
+    } catch {}
+    cur = par;
+  }
+  return symRoot;
+}
+
+export function resolveSafeBrandDesignMd(rawPath, opts = {}) {
+  const abs = resolve(rawPath);
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    throw new Error(opts.notFoundMessage || `DESIGN.md file not found: ${abs}`);
+  }
+  let lst = null;
+  try {
+    lst = lstatSync(abs);
+  } catch {}
+  const parentSymRoot = findBrandSymlinkRoot(dirname(abs));
+  if (lst?.isSymbolicLink() || parentSymRoot) {
+    const containmentRoot = parentSymRoot
+      ? findGitRoot(parentSymRoot) || parentSymRoot
+      : findGitRoot(dirname(abs)) || dirname(abs);
+    resolveDesignMdTarget(abs, { containmentRoot });
+  }
+  return { fileAbs: abs, markdownText: readDesignMdBounded(abs) };
+}
+
 /**
  * Parses `DESIGN.md` via `parseDesignMd` + `parseCssColorToRgba` and diffs live rendered
  * colors, fonts, and border-radii against declared `DESIGN.md` tokens.
@@ -1582,7 +1615,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
       if (!statSync(abs).isFile()) {
         throw new Error(`DESIGN.md target is not a file: ${abs}`);
       }
-      markdownText = readFileSync(abs, "utf8");
+      markdownText = resolveSafeBrandDesignMd(abs).markdownText;
     } else if (/\.md$/i.test(rawInput)) {
       throw new Error(`DESIGN.md file not found: ${abs}`);
     }
@@ -2138,6 +2171,33 @@ rounded:
         assert.equal(badRes.status, 2, `snapshot ${badBody} must exit 2`);
         assert.equal(JSON.parse(badRes.stdout).error?.code, "usage_or_input_error");
       }
+      // R16-ENG-L2: evaluateBrandAgainstDesignMd enforces symlink containment and 5 MB bounded read
+      const r16BrandHost = join(scratch, "r16-brand-host");
+      const r16BrandOut = join(scratch, "r16-brand-out");
+      mkdirSync(r16BrandHost, { recursive: true });
+      mkdirSync(r16BrandOut, { recursive: true });
+      const r16BrandExtFile = join(r16BrandOut, "ext.md");
+      writeFileSync(r16BrandExtFile, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Ext\n");
+      const r16BrandSymFile = join(r16BrandHost, "sym-brand.md");
+      let r16MadeSym = false;
+      try {
+        symlinkSync(r16BrandExtFile, r16BrandSymFile);
+        r16MadeSym = true;
+      } catch {}
+      if (r16MadeSym) {
+        assert.throws(
+          () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandSymFile),
+          /Refusing DESIGN\.md outside workspace root/i,
+          "R16-ENG-L2: escaping symlinked --brand must be rejected"
+        );
+      }
+      const r16BrandHuge = join(r16BrandHost, "huge-brand.md");
+      writeFileSync(r16BrandHuge, "# Huge\n" + "x".repeat(5_100_000));
+      assert.throws(
+        () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandHuge),
+        /exceeds 5 MB/i,
+        "R16-ENG-L2: >5 MB --brand file must be rejected"
+      );
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

@@ -101,6 +101,10 @@ function buildExpectedArtifacts() {
   if (!existsSync(ICON_SRC)) {
     throw new Error(`Missing canonical plugin icon: ${relative(REPO_ROOT, ICON_SRC)}`);
   }
+  const iconLst = lstatSync(ICON_SRC);
+  if (iconLst.isSymbolicLink() || !iconLst.isFile()) {
+    throw new Error(`Canonical plugin icon must be a regular non-symlink file: ${relative(REPO_ROOT, ICON_SRC)}`);
+  }
   pluginFiles.set(".claude-plugin/icon.png", {
     buf: readFileSync(ICON_SRC),
     mode: 0o644,
@@ -228,8 +232,22 @@ function checkInSync() {
 
 function writeSync() {
   const { marketplaceBuf, pluginFiles } = buildExpectedArtifacts();
+  const assertNotSymlink = (targetPath, label) => {
+    try {
+      if (lstatSync(targetPath).isSymbolicLink()) {
+        throw new Error(`Refusing to write through symlink at ${label}: ${relative(REPO_ROOT, targetPath)}`);
+      }
+    } catch (err) {
+      if (err && err.code !== "ENOENT") throw err;
+    }
+  };
+  assertNotSymlink(MARKETPLACE_DIR, ".claude-plugin");
+  const marketplaceJsonPath = join(MARKETPLACE_DIR, "marketplace.json");
+  assertNotSymlink(marketplaceJsonPath, ".claude-plugin/marketplace.json");
+  assertNotSymlink(PLUGIN_DIR, "plugins/dsaf");
+
   mkdirSync(MARKETPLACE_DIR, { recursive: true });
-  writeFileSync(join(MARKETPLACE_DIR, "marketplace.json"), marketplaceBuf);
+  writeFileSync(marketplaceJsonPath, marketplaceBuf);
 
   if (existsSync(PLUGIN_DIR)) {
     rmSync(PLUGIN_DIR, { recursive: true, force: true });

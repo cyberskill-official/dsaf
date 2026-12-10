@@ -61,19 +61,45 @@ function codeownersMatcher(pattern) {
  */
 /** Reports are shared more widely than CODEOWNERS: an e-mail owner keeps its first letter and domain only. @handles stay. */
 export function maskOwnerEmail(owner) {
-  return String(owner).replace(/^([^@\s])[^@\s]*(@[^@\s]+\.[^@\s]+)$/, "$1***$2");
+  const s = String(owner);
+  const at = s.indexOf("@");
+  if (at <= 0 || at !== s.lastIndexOf("@") || /\s/.test(s)) return s;
+  const domain = s.slice(at + 1);
+  const dot = domain.indexOf(".");
+  if (dot <= 0 || domain.lastIndexOf(".") >= domain.length - 1) return s;
+  return `${s[0]}***@${domain}`;
+}
+
+const CODEOWNERS_CACHE = new Map();
+export function compileCodeowners(codeownersText) {
+  const key = String(codeownersText || "");
+  let compiled = CODEOWNERS_CACHE.get(key);
+  if (compiled) {
+    CODEOWNERS_CACHE.delete(key);
+    CODEOWNERS_CACHE.set(key, compiled);
+    return compiled;
+  }
+  compiled = [];
+  for (const rawLine of key.split(/\r?\n/)) {
+    const line = rawLine.replace(/(^|\s)#.*$/, "").trim();
+    if (!line || line.startsWith("[") || line.startsWith("^[")) continue; // GitLab section headers
+    const [pattern, ...rest] = line.split(/\s+/);
+    compiled.push({ match: codeownersMatcher(pattern), owners: rest });
+  }
+  if (CODEOWNERS_CACHE.size >= 8) {
+    CODEOWNERS_CACHE.delete(CODEOWNERS_CACHE.keys().next().value);
+  }
+  CODEOWNERS_CACHE.set(key, compiled);
+  return compiled;
 }
 
 export function ownersFor(path, codeownersText) {
   const p = String(path || "").replace(/\\/g, "/").replace(/^(?:\.\/)+|^\/+/, "");
-  let owners = [];
-  for (const rawLine of String(codeownersText || "").split(/\r?\n/)) {
-    const line = rawLine.replace(/(^|\s)#.*$/, "").trim();
-    if (!line || line.startsWith("[") || line.startsWith("^[")) continue; // GitLab section headers
-    const [pattern, ...rest] = line.split(/\s+/);
-    if (codeownersMatcher(pattern)(p)) owners = rest;
+  const rules = Array.isArray(codeownersText) ? codeownersText : compileCodeowners(codeownersText);
+  for (let i = rules.length - 1; i >= 0; i--) {
+    if (rules[i].match(p)) return rules[i].owners;
   }
-  return owners;
+  return [];
 }
 
 /**
@@ -134,6 +160,7 @@ function wcagCriteria(ruleId, finding, catalog) {
 function toRows(findings, opts = {}) {
   const { repoRoot = null, codeowners = null, catalog = RULE_CATALOG } = opts ?? {};
   const list = Array.isArray(findings) ? findings : [];
+  const compiledOwners = typeof codeowners === "string" ? compileCodeowners(codeowners) : null;
   // maxResults 0: no SARIF result cap, so results stay 1:1 and in order with `list`
   return formatSarif(list, { repoRoot, maxResults: 0 }).runs[0].results.map((r, i) => {
     const path = safeDecode(r.locations[0].physicalLocation.artifactLocation.uri);
@@ -146,7 +173,7 @@ function toRows(findings, opts = {}) {
       fingerprint: r.partialFingerprints["dsafFinding/v1"],
       basis: (Object.prototype.hasOwnProperty.call(catalog, r.ruleId) && catalog[r.ruleId].basis) || "unclassified",
       criteria: wcagCriteria(r.ruleId, list[i], catalog),
-      ...(typeof codeowners === "string" ? { owners: ownersFor(path, codeowners).map(maskOwnerEmail) } : {}),
+      ...(compiledOwners ? { owners: ownersFor(path, compiledOwners).map(maskOwnerEmail) } : {}),
     };
   });
 }
@@ -525,6 +552,24 @@ async function runSelfTest() {
     assert.ok(formatJUnit(many, null).includes('tests="2000"'));
     assert.equal(formatMetrics(null, [], null).schema, "dsaf-metrics/1");
     assert.equal(formatWcagSummary([], null).schema, "dsaf-wcag-summary/1");
+
+    // R16-SEC-M5: maskOwnerEmail stays O(N) on adversarial inputs & CODEOWNERS compiles once per table
+    assert.equal(maskOwnerEmail("alice@example.com"), "a***@example.com");
+    assert.equal(maskOwnerEmail("@web-team"), "@web-team");
+    const tMask0 = performance.now();
+    const redosOwner = "a" + "@a.".repeat(20000);
+    assert.equal(maskOwnerEmail(redosOwner), redosOwner);
+    assert.ok(performance.now() - tMask0 < 50, "R16-SEC-M5: maskOwnerEmail ReDoS input must complete in <50ms");
+
+    const bigCodeowners = Array.from({ length: 100 }, (_, i) => `/packages/pkg${i}/ @team${i}`).join("\n") + "\n*.css alice@example.com\n";
+    const tOwn0 = performance.now();
+    const ownMetrics = formatMetrics(
+      {},
+      many,
+      { repoRoot: root, codeowners: bigCodeowners }
+    );
+    assert.ok(performance.now() - tOwn0 < 300, "R16-SEC-M5: 2000 findings x 100 CODEOWNERS rules must complete in <300ms");
+    assert.equal(ownMetrics.findings.byOwner["a***@example.com"], 2000);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

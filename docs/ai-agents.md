@@ -115,7 +115,7 @@ npx @cyberskill/dsaf guardrails . --plugin --out .dsaf-plugin
 The generated bundle contains:
 - `plugin.json` manifest
 - `skills/<name>-design/SKILL.md` agent skill instructions
-- Contrast-verified `DESIGN.md` and `tokens.css`
+- Contrast-verified `skills/<name>-design/references/DESIGN.md` and `skills/<name>-design/references/tokens.css`
 - Standalone zero-dependency `scripts/check-design-discipline.mjs` guardrail check
 
 You can also generate standalone `llms.txt` and `llms-full.txt` agent indexes via `dsaf guardrails . --llms-txt --llms-full`.

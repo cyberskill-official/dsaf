@@ -9,10 +9,9 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { loadWaivers, waiverToday } from "./ci-report.mjs";
+import { isDirectCliEntry, loadWaivers, waiverToday } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 /** One text line of `waivers list`. Every value comes from the repository's waiver file, so control characters are made visible. */
@@ -58,7 +57,7 @@ function runSelfTest() {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectCliEntry(import.meta.url)) {
   if (process.argv.includes("--self-test")) process.exit(runSelfTest());
   try {
     const { values, positionals } = parseArgs({

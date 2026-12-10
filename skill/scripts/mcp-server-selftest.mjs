@@ -1148,6 +1148,39 @@ export async function runMcpSelfTest({
         });
         assert.equal(expCall.result.isError, true, `R15-ENG-M2: ${toolName} explicit profile must fail with locked unset profile`);
       }
+
+      // R16-ENG-M3: dsaf_hook_check with tier="floor" + reportUnusedIgnores=true preserves dsaf/unused-ignore (both failOn="finish" & profile="wcag22-aa")
+      const r16McpUnusedDir = join(scratch, "r16-mcp-unused");
+      mkdirSync(r16McpUnusedDir, { recursive: true });
+      const r16McpUnusedCss = join(r16McpUnusedDir, "stale.css");
+      writeFileSync(r16McpUnusedCss, "/* dsaf-ignore dsaf/hardcoded-color -- stale reflex waiver */\n.ok { color: inherit; }\n");
+      const r16HookRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7242,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r16McpUnusedCss, tier: "floor", failOn: "finish", reportUnusedIgnores: true } },
+      });
+      assert.equal(r16HookRes.result.isError, false);
+      const r16HookJson = JSON.parse(r16HookRes.result.content[0].text);
+      assert.equal(r16HookJson.passed, false, "R16-ENG-M3: unused-ignore must fail when failOn='finish'");
+      assert.equal(
+        r16HookJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"),
+        true,
+        "R16-ENG-M3: dsaf_hook_check tier='floor' + failOn='finish' + reportUnusedIgnores=true must keep dsaf/unused-ignore"
+      );
+      const r16HookWcagRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 7243,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r16McpUnusedCss, tier: "floor", profile: "wcag22-aa", reportUnusedIgnores: true } },
+      });
+      assert.equal(r16HookWcagRes.result.isError, false);
+      const r16HookWcagJson = JSON.parse(r16HookWcagRes.result.content[0].text);
+      assert.equal(
+        r16HookWcagJson.findings.some((f) => f.ruleId === "dsaf/unused-ignore"),
+        true,
+        "R16-ENG-M3: dsaf_hook_check tier='floor' + profile='wcag22-aa' + reportUnusedIgnores=true must keep dsaf/unused-ignore"
+      );
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

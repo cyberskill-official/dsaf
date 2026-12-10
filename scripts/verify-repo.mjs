@@ -796,7 +796,7 @@ function main() {
                 top.prevInt = false;
                 top.afterDecDot = false;
                 if (c === "]") top.canRegex = false;
-                else if (";,=:?!&|*^~<>+-%".includes(c)) top.canRegex = true;
+                else if ("[;,=:?!&|*^~<>+-%".includes(c)) top.canRegex = true;
               }
               i++;
             }
@@ -1074,6 +1074,7 @@ function main() {
     assert.deepEqual(extractLocalImports("class C { #in = 1; f() { return `${this.#in / 2} '`; } }\nimport './v.mjs'\n"), ["./v.mjs"]);
     assert.deepEqual(extractLocalImports("while (a) {\n  if (b) break\n  /'/.test(c)\n}\nimport './w.mjs'\n"), ["./w.mjs"]);
     assert.deepEqual(extractLocalImports("while (a) {\n  if (b) continue\n  /'/.test(c)\n}\nimport './x.mjs'\n"), ["./x.mjs"]);
+    assert.deepEqual(extractLocalImports("const t = `${[/'/.test(s)]}`;\nimport './y.mjs'\n"), ["./y.mjs"]);
 
     const collectStaticClosure = (entryRel, seen = new Set()) => {
       if (seen.has(entryRel)) return seen;

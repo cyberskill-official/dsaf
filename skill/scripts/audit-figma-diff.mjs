@@ -20,6 +20,8 @@ import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hw
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_TOKEN_DEPTH = 64;
+const MAX_MODE_SYNTH = 100_000;
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSymlink = false } = {}) {
@@ -1690,37 +1692,44 @@ function propagateModeAffectedTokens(out, aliases, composites) {
       aliases.set(k, `${fm}.${target}`);
     }
   }
-  const hasCanonInMap = (mapRef, ck) => Boolean(mapRef && [...mapRef.keys()].some((k2) => canonKey(k2) === ck));
+  const knownCanons = new Set(allCanonKeys);
   const collectRefsInComposite = (rawV) => {
     const refs = [];
-    const walk = (item) => {
+    const seen = new Set();
+    const walk = (item, depth = 0) => {
+      if (depth > MAX_TOKEN_DEPTH) return;
       if (typeof item === "string") {
         for (const rm of item.matchAll(/\{([^}]+)\}/g)) {
           const cleaned = normalizeKey(rm[1]).replace(/\.\$root$/i, "");
           if (cleaned) refs.push(cleaned);
         }
       } else if (Array.isArray(item)) {
-        for (const sub of item) walk(sub);
+        if (seen.has(item)) return;
+        seen.add(item);
+        for (const sub of item) walk(sub, depth + 1);
       } else if (item && typeof item === "object") {
+        if (seen.has(item)) return;
+        seen.add(item);
         if (typeof item.$ref === "string") {
           const ptr = resolvePointerBaseKey(item.$ref);
           if (ptr) refs.push(ptr);
         }
         for (const [ck2, cv2] of Object.entries(item)) {
-          if (ck2 !== "$ref") walk(cv2);
+          if (ck2 !== "$ref" && !DANGEROUS_OBJ_KEYS.has(ck2)) walk(cv2, depth + 1);
         }
       }
     };
-    walk(rawV);
+    walk(rawV, 0);
     return refs;
   };
   const findModeSegAny = (k) => modeDetector.findKeyModeHit(k, true);
-  const containsLightDarkFn = (val, seen = new Set()) => {
+  const containsLightDarkFn = (val, seen = new Set(), depth = 0) => {
+    if (depth > MAX_TOKEN_DEPTH) return false;
     if (typeof val === "string") return /\blight-dark\s*\(/i.test(val);
     if (!val || typeof val !== "object" || seen.has(val)) return false;
     seen.add(val);
-    if (Array.isArray(val)) return val.some((item) => containsLightDarkFn(item, seen));
-    return Object.values(val).some((item) => containsLightDarkFn(item, seen));
+    if (Array.isArray(val)) return val.some((item) => containsLightDarkFn(item, seen, depth + 1));
+    return Object.entries(val).some(([k, item]) => !DANGEROUS_OBJ_KEYS.has(k) && containsLightDarkFn(item, seen, depth + 1));
   };
   const registerSynthLightTwin = (baseCk, synthCk) => {
     if (!baseCk || !synthCk || baseCk === synthCk) return;
@@ -1728,6 +1737,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     if (!twins.has(baseCk)) twins.set(baseCk, synthCk);
     if (!twins.has(synthCk)) twins.set(synthCk, baseCk);
   };
+  let totalSynth = 0;
   const modeAffectedCanons = new Map();
   for (const mp of allModePrefixes) {
     const set = new Set();
@@ -1745,12 +1755,9 @@ function propagateModeAffectedTokens(out, aliases, composites) {
           if (!/\{[^}]+\}/.test(v)) {
             const synthKey = `${mp}.${k}`;
             const synthCk = canonKey(synthKey);
-            if (
-              !hasCanonInMap(out, synthCk) &&
-              !hasCanonInMap(aliases, synthCk) &&
-              !hasCanonInMap(composites, synthCk) &&
-              !hasCanonInMap(pointerRefs, synthCk)
-            ) {
+            if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+              totalSynth++;
+              knownCanons.add(synthCk);
               out.set(synthKey, normalizeValue(v, mp));
               explicitKeyModes.set(synthCk, mp);
               if (mp === "light") registerSynthLightTwin(ck, synthCk);
@@ -1764,12 +1771,9 @@ function propagateModeAffectedTokens(out, aliases, composites) {
           set.add(ck);
           const synthKey = `${mp}.${k}`;
           const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
+          if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+            totalSynth++;
+            knownCanons.add(synthCk);
             composites.set(synthKey, rawComp);
             explicitKeyModes.set(synthCk, mp);
             if (mp === "light") registerSynthLightTwin(ck, synthCk);
@@ -1779,81 +1783,70 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     }
     if (set.size > 0) modeAffectedCanons.set(mp, set);
   }
+  const revDeps = new Map();
+  const addRevDep = (depCk, edge) => {
+    if (!depCk) return;
+    let list = revDeps.get(depCk);
+    if (!list) {
+      list = [];
+      revDeps.set(depCk, list);
+    }
+    list.push(edge);
+  };
+  for (const [k, target] of aliases.entries()) {
+    if (hasExplicitModeKey(k)) continue;
+    addRevDep(canonKey(target), { kind: "alias", k, ck: canonKey(k), target });
+  }
+  if (pointerRefs) {
+    for (const [k, rawPtr] of pointerRefs.entries()) {
+      if (hasExplicitModeKey(k)) continue;
+      const basePtr = resolvePointerBaseKey(rawPtr);
+      if (basePtr) addRevDep(canonKey(basePtr), { kind: "ptr", k, ck: canonKey(k), rawPtr });
+    }
+  }
+  for (const [k, rawComp] of composites.entries()) {
+    if (hasExplicitModeKey(k)) continue;
+    const edge = { kind: "comp", k, ck: canonKey(k), rawComp };
+    const seenRefCks = new Set();
+    for (const r of collectRefsInComposite(rawComp)) {
+      const refCk = canonKey(r);
+      if (refCk && !seenRefCks.has(refCk)) {
+        seenRefCks.add(refCk);
+        addRevDep(refCk, edge);
+      }
+    }
+  }
   for (const [mp, affectedSet] of modeAffectedCanons.entries()) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [k, target] of [...aliases.entries()]) {
-        if (hasExplicitModeKey(k)) continue;
-        const ck = canonKey(k);
-        if (affectedSet.has(ck)) continue;
-        if (affectedSet.has(canonKey(target))) {
-          affectedSet.add(ck);
-          changed = true;
-          const synthKey = `${mp}.${k}`;
-          const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
-            aliases.set(synthKey, target);
+    const queue = [...affectedSet];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const edges = revDeps.get(queue[qi]);
+      if (!edges) continue;
+      for (const edge of edges) {
+        if (affectedSet.has(edge.ck)) continue;
+        affectedSet.add(edge.ck);
+        queue.push(edge.ck);
+        const synthKey = `${mp}.${edge.k}`;
+        const synthCk = canonKey(synthKey);
+        if (!knownCanons.has(synthCk) && totalSynth < MAX_MODE_SYNTH) {
+          totalSynth++;
+          knownCanons.add(synthCk);
+          if (edge.kind === "alias") {
+            aliases.set(synthKey, edge.target);
             explicitKeyModes.set(synthCk, mp);
-            if (pointerRefs && pointerRefs.has(k) && !pointerRefs.has(synthKey)) {
-              pointerRefs.set(synthKey, pointerRefs.get(k));
+            if (pointerRefs && pointerRefs.has(edge.k) && !pointerRefs.has(synthKey)) {
+              pointerRefs.set(synthKey, pointerRefs.get(edge.k));
             }
-            if (mp === "light") registerSynthLightTwin(ck, synthCk);
-          }
-        }
-      }
-      if (pointerRefs) {
-        for (const [k, rawPtr] of [...pointerRefs.entries()]) {
-          if (hasExplicitModeKey(k)) continue;
-          const ck = canonKey(k);
-          if (affectedSet.has(ck)) continue;
-          const basePtr = resolvePointerBaseKey(rawPtr);
-          if (basePtr && affectedSet.has(canonKey(basePtr))) {
-            affectedSet.add(ck);
-            changed = true;
-            const synthKey = `${mp}.${k}`;
-            const synthCk = canonKey(synthKey);
-            if (
-              !hasCanonInMap(out, synthCk) &&
-              !hasCanonInMap(aliases, synthCk) &&
-              !hasCanonInMap(composites, synthCk) &&
-              !hasCanonInMap(pointerRefs, synthCk)
-            ) {
-              pointerRefs.set(synthKey, rawPtr);
-              explicitKeyModes.set(synthCk, mp);
-              if (aliases.has(k) && !aliases.has(synthKey)) {
-                aliases.set(synthKey, aliases.get(k));
-              }
-              if (mp === "light") registerSynthLightTwin(ck, synthCk);
-            }
-          }
-        }
-      }
-      for (const [k, rawComp] of [...composites.entries()]) {
-        if (hasExplicitModeKey(k)) continue;
-        const ck = canonKey(k);
-        if (affectedSet.has(ck)) continue;
-        const refs = collectRefsInComposite(rawComp);
-        if (refs.some((r) => affectedSet.has(canonKey(r)))) {
-          affectedSet.add(ck);
-          changed = true;
-          const synthKey = `${mp}.${k}`;
-          const synthCk = canonKey(synthKey);
-          if (
-            !hasCanonInMap(out, synthCk) &&
-            !hasCanonInMap(aliases, synthCk) &&
-            !hasCanonInMap(composites, synthCk) &&
-            !hasCanonInMap(pointerRefs, synthCk)
-          ) {
-            composites.set(synthKey, rawComp);
+          } else if (edge.kind === "ptr") {
+            pointerRefs.set(synthKey, edge.rawPtr);
             explicitKeyModes.set(synthCk, mp);
-            if (mp === "light") registerSynthLightTwin(ck, synthCk);
+            if (aliases.has(edge.k) && !aliases.has(synthKey)) {
+              aliases.set(synthKey, aliases.get(edge.k));
+            }
+          } else {
+            composites.set(synthKey, edge.rawComp);
+            explicitKeyModes.set(synthCk, mp);
           }
+          if (mp === "light") registerSynthLightTwin(edge.ck, synthCk);
         }
       }
     }
@@ -1888,8 +1881,11 @@ function hasNonMetaObjectChild(node) {
   );
 }
 
-function hasNestedTokenDescendant(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+function hasNestedTokenDescendant(obj, depth = 0, memo = new WeakMap()) {
+  if (depth > MAX_TOKEN_DEPTH || !obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  if (memo.has(obj)) return memo.get(obj);
+  memo.set(obj, false);
+  let res = false;
   for (const [k, v] of Object.entries(obj)) {
     if (DANGEROUS_OBJ_KEYS.has(k) || (k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -1898,21 +1894,31 @@ function hasNestedTokenDescendant(obj) {
         (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
         (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
-        hasNestedTokenDescendant(v)
+        hasNestedTokenDescendant(v, depth + 1, memo)
       ) {
-        return true;
+        res = true;
+        break;
       }
     }
   }
-  return false;
+  if (res || depth === 0) memo.set(obj, res);
+  else memo.set(obj, res);
+  return res;
 }
 
-function containsTokenRef(val) {
+function containsTokenRef(val, depth = 0, seen = new Set()) {
+  if (depth > MAX_TOKEN_DEPTH) return false;
   if (typeof val === "string") return /\{[^}]+\}/.test(val);
-  if (Array.isArray(val)) return val.some(containsTokenRef);
+  if (Array.isArray(val)) {
+    if (seen.has(val)) return false;
+    seen.add(val);
+    return val.some((item) => containsTokenRef(item, depth + 1, seen));
+  }
   if (val && typeof val === "object") {
+    if (seen.has(val)) return false;
+    seen.add(val);
     if (hasOwn(val, "$ref") && typeof val.$ref === "string") return true;
-    return Object.entries(val).some(([k, v]) => !DANGEROUS_OBJ_KEYS.has(k) && containsTokenRef(v));
+    return Object.entries(val).some(([k, v]) => !DANGEROUS_OBJ_KEYS.has(k) && containsTokenRef(v, depth + 1, seen));
   }
   return false;
 }
@@ -1932,14 +1938,17 @@ function flattenGenericTokens(
   knownModes = null,
   expanded = false,
   inheritedType = "",
-  rootTree = null
+  rootTree = null,
+  depth = 0
 ) {
+  if (depth > MAX_TOKEN_DEPTH) return out;
   const modeSet = knownModes || (out.__modes instanceof Set ? out.__modes : (out.__modes = new Set()));
   const numericKeys = out.__numericKeys instanceof Set ? out.__numericKeys : (out.__numericKeys = new Set());
   const nonLengthKeys = out.__nonLengthKeys instanceof Set ? out.__nonLengthKeys : (out.__nonLengthKeys = new Set());
   const pointerRefs = out.__pointerRefs instanceof Map ? out.__pointerRefs : (out.__pointerRefs = new Map());
   const rawPathSegs = out.__rawPathSegs instanceof Map ? out.__rawPathSegs : (out.__rawPathSegs = new Map());
   const explicitKeyModes = out.__explicitKeyModes instanceof Map ? out.__explicitKeyModes : (out.__explicitKeyModes = new Map());
+  const nestedMemo = out.__nestedTokenMemo instanceof WeakMap ? out.__nestedTokenMemo : (out.__nestedTokenMemo = new WeakMap());
   if (!node || typeof node !== "object" || Array.isArray(node)) return out;
   if (!expanded) node = resolveDtcgExtends(node);
   const treeRoot = rootTree || node;
@@ -1962,7 +1971,7 @@ function flattenGenericTokens(
         (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
         (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
-        hasNestedTokenDescendant(v))
+        hasNestedTokenDescendant(v, depth + 1, nestedMemo))
   );
   const isUnwrappedStructuredLeaf =
     prefix.length > 0 && !hasDollarVal && !siblingHasToken && isW3cStructuredValueObj(node);
@@ -1978,7 +1987,7 @@ function flattenGenericTokens(
         !(hasOwn(rawLegacyVal, "$ref") && typeof rawLegacyVal.$ref === "string") &&
         !hasOwn(rawLegacyVal, "value") &&
         !(Boolean(getExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
-        !hasNestedTokenDescendant(rawLegacyVal)));
+        !hasNestedTokenDescendant(rawLegacyVal, depth + 1, nestedMemo)));
   const hasVal = hasDollarVal || hasLegacyLeafVal || isUnwrappedStructuredLeaf;
   const hasRef = hasOwn(node, "$ref") && typeof node.$ref === "string";
   const extModes = getExtModes(node);
@@ -2101,13 +2110,13 @@ function flattenGenericTokens(
         mergedExt && typeof mergedExt === "object" && !Array.isArray(mergedExt)
           ? { ...cloneSafeDtcgValue(v), $extensions: cloneSafeDtcgValue(mergedExt) }
           : v;
-      flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
+      flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot, depth + 1);
       continue;
     }
     if (k.startsWith("$") || k === "extensions") continue;
     if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
-      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
+      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot, depth + 1);
     } else if (
       Array.isArray(v) &&
       v.length > 0 &&
@@ -11990,6 +11999,26 @@ spacing:
       const loadedTm = loadFigmaVariables(twoModePath);
       assert.equal(loadedTm.variables.get("brand-499.c.tok"), "#ffffff", "R15-SEC-H2: unmatched custom modes share default fallback");
       assert.equal(loadedTm.variables.get("dark.c.tok"), "#000000", "R15-SEC-H2: dark mode still takes dark branch in wildcardMemo presence");
+
+      // R16-SEC-H1 + R16-SEC-H2: 2000-node alias chain mode propagation & 300-deep nested token object stay O(N) and stack-safe
+      const chainOut = new Map();
+      const chainAliases = new Map();
+      const chainComps = new Map();
+      chainOut.set("base", "light-dark(#ffffff, #000000)");
+      for (let i = 0; i < 2000; i++) {
+        chainAliases.set(`t_${i}`, i === 0 ? "base" : `t_${i - 1}`);
+      }
+      const tProp0 = performance.now();
+      propagateModeAffectedTokens(chainOut, chainAliases, chainComps);
+      assert.ok(performance.now() - tProp0 < 500, "R16-SEC-H1: 2000-node alias chain mode propagation must finish in <500ms");
+      assert.equal(chainAliases.get("dark.t_1999"), "t_1998", "R16-SEC-H1: 2000-node dark alias chain propagated");
+
+      let deepObj = { $value: "#112233", $type: "color" };
+      for (let i = 0; i < 300; i++) deepObj = { [`n_${i}`]: deepObj };
+      const tDeep0 = performance.now();
+      const deepOut = flattenGenericTokens(deepObj);
+      assert.ok(performance.now() - tDeep0 < 200, "R16-SEC-H2: 300-deep nested token object must bound safely in <200ms");
+      assert.ok(deepOut instanceof Map, "R16-SEC-H2: bounded flattenGenericTokens returns Map without RangeError");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");
