@@ -15,7 +15,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
 export const DIFF_VERSION = "2026.12.4";
@@ -2350,15 +2350,17 @@ function main() {
         [
           "Usage:",
           "  node skill/scripts/audit-diff.mjs --baseline <old.json> --current <new.json> [--phase before|after_track_a|after_track_b] [--allow-regressions] [--ratchet-tolerance <n>] [--cross-os-ratchet] [--out <diff.md>] [--json]",
-          "  node skill/scripts/audit-diff.mjs write [target-dir] [--out <baseline.json>] [--scope <subdir>] [--profile <gate-profile>] [--rule-set <version>] [--findings <findings.json>] [--allow-increase] [--json]",
+          "  node skill/scripts/audit-diff.mjs write [target-dir] [--out <baseline.json> (default: .dsaf/baseline.json)] [--scope <subdir>] [--profile <gate-profile>] [--rule-set <version>] [--findings <findings.json>] [--allow-increase] [--json]",
           "  node skill/scripts/audit-diff.mjs prune [target-dir] --finding-baseline <baseline.json> [--out <pruned.json>] [--scope <subdir>] [--profile <gate-profile>] [--rule-set <version>] [--findings <findings.json>] [--json]",
-          "  node skill/scripts/audit-diff.mjs --write-baseline <baseline.json> --findings <findings.json> [--repo-root <dir>] [--allow-increase] [--json]",
-          "  node skill/scripts/audit-diff.mjs --finding-baseline <baseline.json> --findings <findings.json> [--repo-root <dir>] [--fail-on-new] [--json] [--out <file>]",
+          "  node skill/scripts/audit-diff.mjs --write-baseline <baseline.json> --findings <findings.json> [--repo-root|--target <dir>] [--allow-increase] [--json]",
+          "  node skill/scripts/audit-diff.mjs --finding-baseline <baseline.json> --findings <findings.json> [--repo-root|--target <dir>] [--profile <gate-profile>] [--rule-set <version>] [--cross-os-ratchet] [--fail-on-new] [--json] [--out <file>]",
           "  node skill/scripts/audit-diff.mjs [--self-test] [--help]",
           "",
           "Finding baselines (dsaf-finding-baseline/2): identity = rule + hash of the normalised source snippet + occurrence;",
           "file renames are reported as 'moved', not 'new'. Writing over an existing baseline refuses to add entries (exit 2)",
           "unless --allow-increase is passed; 'prune' drops entries whose finding is resolved. Legacy dsaf-baseline/1 files still read.",
+          "",
+          EXIT_CODES_HELP,
         ].join("\n")
       );
       process.exit(0);
@@ -2616,6 +2618,14 @@ function main() {
     const cleanPhase = String(values.phase || "").trim().toLowerCase();
     if (!["before", "after_track_a", "after_track_b"].includes(cleanPhase)) {
       console.error(`Error: invalid --phase '${values.phase}'. Expected before|after_track_a|after_track_b.`);
+      process.exit(2);
+    }
+    if (!values.baseline && !values.current && process.env.DSAF_CLI_COMMAND === "baseline") {
+      const msg = "Baseline command requires a subcommand ('write' or 'prune') or '--write-baseline' / '--finding-baseline'. Usage: dsaf baseline write [dir] [--out <file>] | dsaf baseline prune [dir] --finding-baseline <file>.";
+      if (values.json) {
+        console.log(JSON.stringify({ schema: "dsaf-error/1", error: { code: "invalid_args", message: msg, exitCode: 2 } }, null, 2));
+      }
+      console.error(`Error: ${msg}`);
       process.exit(2);
     }
     if (!values.baseline || !values.baseline.trim() || !values.current || !values.current.trim()) {

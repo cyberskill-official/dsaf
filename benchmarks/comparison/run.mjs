@@ -484,7 +484,7 @@ async function runTools(only) {
     },
   };
   const previous = existsSync(RESULTS) ? JSON.parse(readFileSync(RESULTS, "utf8")) : { tools: {} };
-  const tools = only ? previous.tools : {};
+  const tools = only && previous?.tools && typeof previous.tools === "object" ? previous.tools : {};
   try {
     for (const [id, tool] of Object.entries(TOOLS)) {
       if (only && id !== only) continue;
@@ -645,7 +645,9 @@ function parseCliArgs(argv) {
   let only = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--self-test" || a === "--cases" || a === "--write-md") {
+    if (a === "--help" || a === "-h") {
+      return { mode: "help", only: null };
+    } else if (a === "--self-test" || a === "--cases" || a === "--write-md") {
       if (mode !== "run" || only !== null) throw new Error(`Conflicting flag: ${a}`);
       mode = a.slice(2);
     } else if (a === "--only") {
@@ -671,7 +673,16 @@ if (isEntrypoint) {
     process.exit(2);
   }
 
-  if (parsed.mode === "self-test") selfTest();
+  if (parsed.mode === "help") {
+    console.log(
+      [
+        "DSAF Benchmark Comparison Runner",
+        "Usage: node benchmarks/comparison/run.mjs [--only <tool>] [--cases] [--write-md] [--self-test] [--help|-h]",
+        `Tools: ${Object.keys(TOOLS).join(", ")}`,
+      ].join("\n")
+    );
+    process.exit(0);
+  } else if (parsed.mode === "self-test") selfTest();
   else if (parsed.mode === "cases") buildCases();
   else if (parsed.mode === "write-md") writeMd();
   else {

@@ -14924,10 +14924,26 @@ async function main() {
         throw new Error(`--actions file exceeds 10 MB limit (${actionsLstat.size} bytes): ${absActions}`);
       }
       let rawActions;
+      let actionsFd;
       try {
-        rawActions = JSON.parse(readFileSync(absActions, "utf8"));
+        actionsFd = openSync(absActions, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+        const actionsFstat = fstatSync(actionsFd);
+        if (!actionsFstat.isFile()) {
+          throw new Error(`--actions path is not a regular file: ${absActions}`);
+        }
+        if (actionsFstat.size > 10_000_000) {
+          throw new Error(`--actions file exceeds 10 MB limit (${actionsFstat.size} bytes): ${absActions}`);
+        }
+        rawActions = JSON.parse(readFileSync(actionsFd, "utf8"));
       } catch (e) {
-        throw new Error(`--actions file is not valid JSON: ${e.message}`);
+        if (e?.message?.startsWith("--actions")) throw e;
+        throw new Error(`--actions file could not be loaded as valid JSON: ${e?.message || String(e)}`);
+      } finally {
+        if (actionsFd !== undefined) {
+          try {
+            closeSync(actionsFd);
+          } catch {}
+        }
       }
       actionStates = parseRuntimeActions(rawActions);
     }

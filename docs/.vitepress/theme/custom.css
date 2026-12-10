@@ -303,7 +303,8 @@ html:not(.dark) .dsaf-showcase .dark-only {
   display: none;
 }
 
-/* Keep standalone <a id="..."> rule anchors clear of the fixed top navbar on hash navigation. */
-.VPDoc .vp-doc a[id] {
+/* Keep standalone <a id="..."> rule anchors and heading targets clear of the fixed top navbar on hash navigation. */
+.VPDoc .vp-doc a[id],
+.VPDoc .vp-doc :is(h1, h2, h3, h4, h5, h6)[id] {
   scroll-margin-top: calc(var(--vp-nav-height, 64px) + 24px);
 }

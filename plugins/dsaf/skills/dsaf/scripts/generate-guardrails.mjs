@@ -10421,7 +10421,6 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
         }
         if (
           standaloneLines.has(cur) ||
-          singleContainerLineSet.has(cur) ||
           multiContainerLineSet.has(cur) ||
           isCommentOnlySingleLine(cur) ||
           isBlankLineLive(cur)
@@ -17531,6 +17530,28 @@ export const Logo = () => (
       const r23GenOut = spawnSync(process.execPath, [checkerPath, r23GenDir], { encoding: "utf8" });
       assert.ok(performance.now() - tR23Gen < 700, `R23-SEC-M1: 8k stacked + single-line waiver containers in generated checker must finish in <700ms, got ${Math.round(performance.now() - tR23Gen)}ms`);
       assert.equal(r23GenOut.status, 0, `R23-SEC-M1: expected clean pass on R23 stacked containers, got ${r23GenOut.status}: ${r23GenOut.stdout}`);
+
+      // R24-ENG-L1: multi-line { /* dsaf-ignore ... */ } above inline { /* dsaf-ignore ... */ } <span /> waives that <span />
+      const r24ParityDir = join(scratch, "r24-eng-l1");
+      mkdirSync(r24ParityDir, { recursive: true });
+      writeFileSync(
+        join(r24ParityDir, "Demo.tsx"),
+        [
+          "export function Demo() {",
+          "  return (",
+          "    <div>",
+          "      {",
+          "        /* dsaf-ignore dsaf/important-override -- outer important waiver */",
+          "      }",
+          '      {/* dsaf-ignore dsaf/hardcoded-color -- inner color waiver */} <span style={{ color: "#ff0000 !important" }} />',
+          '      <p style={{ outline: "none" }}>x</p>',
+          "    </div>",
+          "  );",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const r24ParityOut = spawnSync(process.execPath, [checkerPath, r24ParityDir], { encoding: "utf8" });
+      assert.equal(r24ParityOut.status, 0, `R24-ENG-L1: outer + inline waiver parity must pass, got ${r24ParityOut.status}: ${r24ParityOut.stdout}`);
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

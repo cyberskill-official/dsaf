@@ -182,6 +182,7 @@ async function main() {
   if (runsInProcess(effectiveCmd, passArgs) && shouldSkipLazyUpdate(effectiveCmd, passArgs)) {
     // The script sees itself as the CLI entry (isDirectCliEntry compares argv[1]) and sets its own exit code;
     // signals keep Node's default disposition, so Ctrl-C / SIGTERM still end the run as 130 / 143.
+    process.env.DSAF_CLI_COMMAND = effectiveCmd;
     process.argv = [process.argv[0], scriptPath, ...passArgs];
     await import(pathToFileURL(scriptPath).href);
     return;
@@ -189,7 +190,10 @@ async function main() {
 
   // Async spawn so SIGINT/SIGTERM/SIGHUP are forwarded to the worker instead of orphaning it.
   const res = await new Promise((done) => {
-    const child = spawn(process.execPath, [scriptPath, ...passArgs], { stdio: "inherit" });
+    const child = spawn(process.execPath, [scriptPath, ...passArgs], {
+      stdio: "inherit",
+      env: { ...process.env, DSAF_CLI_COMMAND: effectiveCmd },
+    });
     const sigs = ["SIGINT", "SIGTERM", "SIGHUP"];
     const forward = (sig) => child.kill(sig);
     const cleanup = () => {

@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20733,9 +20733,37 @@ export function collectUiFiles(targetPath, options = {}) {
   return out.sort((a, b) => cmpPath(a.rel, b.rel));
 }
 
+function resolveLexInsideCwd(absCwd, absTarget) {
+  const isWin = process.platform === "win32";
+  const isDriveRoot = isWin && absCwd.length === 3 && absCwd[1] === ":";
+  const cwdTrim = absCwd.length > 1 && !isDriveRoot && absCwd.endsWith(sep) ? absCwd.slice(0, -1) : absCwd;
+  const relExact = relative(absCwd, absTarget);
+  if (relExact === "" || (relExact !== ".." && !relExact.startsWith(`..${sep}`) && !isAbsolute(relExact))) {
+    return { inside: true, baseStart: absCwd, segs: relExact ? relExact.split(sep).filter((s) => s && s !== ".") : [] };
+  }
+  if (process.platform === "darwin" || isWin) {
+    const lowCwd = cwdTrim.toLowerCase();
+    const lowTarget = absTarget.toLowerCase();
+    const matchExact = lowTarget === lowCwd;
+    const matchPrefix = cwdTrim === sep || isDriveRoot ? lowTarget.startsWith(lowCwd) : lowTarget.startsWith(lowCwd + sep);
+    if (matchExact || matchPrefix) {
+      const targetPrefix = matchExact ? absTarget : absTarget.slice(0, cwdTrim.length || 1);
+      try {
+        const stCwd = statSync(absCwd);
+        const stPre = statSync(targetPrefix);
+        if (stCwd.dev === stPre.dev && stCwd.ino === stPre.ino) {
+          const suffix = matchExact ? "" : cwdTrim === sep || isDriveRoot ? absTarget.slice(cwdTrim.length) : absTarget.slice(cwdTrim.length + sep.length);
+          return { inside: true, baseStart: targetPrefix, segs: suffix ? suffix.split(sep).filter((s) => s && s !== ".") : [] };
+        }
+      } catch {}
+    }
+  }
+  return { inside: false, baseStart: absCwd, segs: [] };
+}
+
 function validatePreEditTargetPath(filePath, payloadCwd) {
-  const ciCwd = process.platform === "darwin" || process.platform === "win32";
-  const normKey = (p) => (ciCwd ? p.toLowerCase() : p);
+  const realCi = process.platform === "win32";
+  const normRealKey = (p) => (realCi ? p.toLowerCase() : p);
   const realOf = (p) => (realpathSync.native || realpathSync)(p);
   const absTarget = resolve(filePath);
   let preLst = null;
@@ -20747,27 +20775,23 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
     try {
       const cwdLst = lstatSync(absCwd);
       if (!cwdLst.isDirectory() && !cwdLst.isSymbolicLink()) {
-        return { error: new Error("Workspace cwd is not a directory") };
+        return { error: new Error("Workspace cwd is not a directory"), inCwd: true };
       }
       realCwd = realOf(absCwd);
       if (!statSync(realCwd).isDirectory()) {
-        return { error: new Error("Workspace cwd does not resolve to a directory") };
+        return { error: new Error("Workspace cwd does not resolve to a directory"), inCwd: true };
       }
     } catch (err) {
-      return { error: err?.code === "ENOENT" ? new Error("Workspace cwd does not exist") : err };
+      return { error: err?.code === "ENOENT" ? new Error("Workspace cwd does not exist") : err, inCwd: true };
     }
-    const lexCwdRelCheck = relative(normKey(absCwd), normKey(absTarget));
-    const lexInsideCwd =
-      lexCwdRelCheck === "" ||
-      (lexCwdRelCheck !== ".." && !lexCwdRelCheck.startsWith(`..${sep}`) && !isAbsolute(lexCwdRelCheck));
-    if (lexInsideCwd) {
-      const relActual = relative(absCwd, absTarget);
-      const segs = relActual ? relActual.split(sep).filter((s) => s && s !== ".") : [];
+    const lexCheck = resolveLexInsideCwd(absCwd, absTarget);
+    if (lexCheck.inside) {
+      const { baseStart, segs } = lexCheck;
       if (segs.length === 0) {
-        return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: true };
       }
-      let cur = absCwd;
-      deepestExistingDir = absCwd;
+      let cur = baseStart;
+      deepestExistingDir = baseStart;
       for (let i = 0; i < segs.length; i++) {
         cur = join(cur, segs[i]);
         const isLast = i === segs.length - 1;
@@ -20776,7 +20800,7 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
           st = lstatSync(cur);
         } catch (err) {
           if (err?.code === "ENOENT") break;
-          return { error: err };
+          return { error: err, inCwd: true };
         }
         if (st.isSymbolicLink() || (isLast && !st.isFile()) || (!isLast && !st.isDirectory())) {
           return {
@@ -20785,6 +20809,7 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
                 ? "Refusing pre-edit check on symlink or non-regular file"
                 : "Refusing pre-edit check on non-directory parent path"
             ),
+            inCwd: true,
           };
         }
         if (isLast) preLst = st;
@@ -20792,14 +20817,14 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
       }
       try {
         const realCheck = realOf(preLst ? absTarget : deepestExistingDir);
-        const realRel = relative(normKey(realCwd), normKey(realCheck));
+        const realRel = relative(normRealKey(realCwd), normRealKey(realCheck));
         if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
-          return { error: new Error("Refusing pre-edit check on target escaping workspace cwd") };
+          return { error: new Error("Refusing pre-edit check on target escaping workspace cwd"), inCwd: true };
         }
       } catch {
-        return { error: new Error("Could not resolve realpath of pre-edit target") };
+        return { error: new Error("Could not resolve realpath of pre-edit target"), inCwd: true };
       }
-      return { error: null, preLst, cfgStartDir: deepestExistingDir };
+      return { error: null, preLst, cfgStartDir: deepestExistingDir, inCwd: true };
     }
   }
 
@@ -20811,24 +20836,24 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
     try {
       st = lstatSync(cur);
     } catch (err) {
-      if (err?.code !== "ENOENT") return { error: err };
+      if (err?.code !== "ENOENT") return { error: err, inCwd: false };
     }
     if (st) {
       if (st.isSymbolicLink()) {
-        return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+        return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: false };
       }
       if (isTarget) {
-        if (!st.isFile()) return { error: new Error("Refusing pre-edit check on symlink or non-regular file") };
+        if (!st.isFile()) return { error: new Error("Refusing pre-edit check on symlink or non-regular file"), inCwd: false };
         preLst = st;
       } else {
-        if (!st.isDirectory()) return { error: new Error("Refusing pre-edit check on non-directory parent path") };
+        if (!st.isDirectory()) return { error: new Error("Refusing pre-edit check on non-directory parent path"), inCwd: false };
         if (!deepestExistingDir) deepestExistingDir = cur;
       }
     }
     if (!par || par === cur) break;
     cur = par;
   }
-  return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget) };
+  return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget), inCwd: false };
 }
 
 export function runHookStdin(rawStdin, options = {}) {
@@ -20845,12 +20870,20 @@ export function runHookStdin(rawStdin, options = {}) {
     }
   }
   const rawFilePath = payload?.tool_input?.file_path || payload?.tool_input?.path || payload?.file_path;
-  const payloadCwd =
-    typeof payload?.cwd === "string" && payload.cwd.trim()
-      ? resolve(payload.cwd.trim())
-      : Array.isArray(payload?.workspace_roots) && typeof payload.workspace_roots[0] === "string" && payload.workspace_roots[0].trim()
-      ? resolve(payload.workspace_roots[0].trim())
-      : null;
+  let payloadCwd = null;
+  if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
+    payloadCwd = resolve(payload.cwd.trim());
+  } else if (Array.isArray(payload?.workspace_roots)) {
+    const roots = payload.workspace_roots.filter((r) => typeof r === "string" && r.trim()).map((r) => resolve(r.trim()));
+    if (roots.length > 0) {
+      if (typeof rawFilePath === "string" && rawFilePath.trim() && isAbsolute(rawFilePath.trim())) {
+        const absRaw = resolve(rawFilePath.trim());
+        payloadCwd = roots.find((r) => resolveLexInsideCwd(r, absRaw).inside) || roots[0];
+      } else {
+        payloadCwd = roots[0];
+      }
+    }
+  }
   const filePath =
     typeof rawFilePath === "string" && rawFilePath.trim().length > 0
       ? payloadCwd
@@ -20911,6 +20944,18 @@ export function runHookStdin(rawStdin, options = {}) {
     if (preTargetCheck.error) return emitHookAnalysisError(preTargetCheck.error);
   }
 
+  const inWorkspaceCwd = Boolean(
+    payloadCwd &&
+      filePath &&
+      (preTargetCheck ? preTargetCheck.inCwd : resolveLexInsideCwd(payloadCwd, filePath).inside)
+  );
+  const effectiveContextDir =
+    payloadCwd && filePath && !inWorkspaceCwd
+      ? payloadCwd
+      : filePath
+      ? dirname(filePath)
+      : payloadCwd || process.cwd();
+
   let preloadedDsCss = null;
   if (
     (typeof options.dsCss === "string" && options.dsCss.trim().length > 0) ||
@@ -20918,12 +20963,8 @@ export function runHookStdin(rawStdin, options = {}) {
   ) {
     const baseDirs = [];
     if (payloadCwd) baseDirs.push(payloadCwd);
-    if (filePath) baseDirs.push(dirname(filePath));
-    preloadedDsCss = discoverExternalDsCss(
-      filePath ? dirname(filePath) : payloadCwd || process.cwd(),
-      options.dsCss,
-      baseDirs
-    );
+    if (filePath && (!payloadCwd || inWorkspaceCwd)) baseDirs.push(dirname(filePath));
+    preloadedDsCss = discoverExternalDsCss(effectiveContextDir, options.dsCss, baseDirs);
   }
   const hasExplicitConfigPath = options.config === undefined && options.configPath !== undefined && options.configPath !== null;
   if (typeof options.ruleSet === "string" && !options.ruleSet.trim()) {
@@ -20944,11 +20985,14 @@ export function runHookStdin(rawStdin, options = {}) {
     }
     return payloadCwd && existsSync(payloadCwd) ? payloadCwd : ".";
   };
-  const cfgLookupDir = preTargetCheck
-    ? preTargetCheck.cfgStartDir
-    : filePath
-    ? nearestExistingDir(dirname(filePath))
-    : payloadCwd || process.cwd();
+  const cfgLookupDir =
+    payloadCwd && filePath && !inWorkspaceCwd
+      ? payloadCwd
+      : preTargetCheck
+      ? preTargetCheck.cfgStartDir
+      : filePath
+      ? nearestExistingDir(dirname(filePath))
+      : payloadCwd || process.cwd();
   let cfg = options.config !== undefined ? options.config : null;
   let waivers = options.waivers !== undefined ? options.waivers : null;
   if (options.config === undefined) {
@@ -20991,7 +21035,10 @@ export function runHookStdin(rawStdin, options = {}) {
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
   if (options.waivers === undefined) {
     try {
-      waivers = loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+      waivers =
+        payloadCwd && !inWorkspaceCwd
+          ? loadWaivers(payloadCwd)
+          : loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
     } catch (err) {
       return emitHookAnalysisError(err);
     }
@@ -21035,13 +21082,34 @@ export function runHookStdin(rawStdin, options = {}) {
       if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && preLst.size > maxFileBytes) {
         return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
       }
+      let fd;
       try {
-        diskText = readFileSync(filePath, "utf8");
+        fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+        const fst = fstatSync(fd);
+        if (!fst.isFile()) {
+          return emitHookAnalysisError(new Error("Refusing pre-edit check on symlink or non-regular file"));
+        }
+        if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && fst.size > maxFileBytes) {
+          return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
+        }
+        diskText = readFileSync(fd, "utf8");
       } catch (readErr) {
         return emitHookAnalysisError(readErr);
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {}
+        }
       }
     }
+    const hasOwnProp = (o, k) => Boolean(o) && Object.prototype.hasOwnProperty.call(o, k);
     const ti = payload?.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
+    const malformedPreInput =
+      (hasOwnProp(ti, "content") && ti.content !== undefined && typeof ti.content !== "string") ||
+      (hasOwnProp(ti, "new_string") && ti.new_string !== undefined && typeof ti.new_string !== "string") ||
+      (hasOwnProp(ti, "edits") && ti.edits !== undefined && (!Array.isArray(ti.edits) || ti.edits.length === 0)) ||
+      (hasOwnProp(payload, "content") && payload.content !== undefined && typeof payload.content !== "string");
     if (typeof ti.content === "string") {
       proposedContent = ti.content;
     } else if (typeof ti.new_string === "string") {
@@ -21072,7 +21140,7 @@ export function runHookStdin(rawStdin, options = {}) {
       }
     } else if (typeof payload?.content === "string") {
       proposedContent = payload.content;
-    } else if (diskText !== null) {
+    } else if (!malformedPreInput && diskText !== null) {
       proposedContent = diskText;
     }
     if (typeof proposedContent !== "string") {
@@ -21084,13 +21152,13 @@ export function runHookStdin(rawStdin, options = {}) {
     try {
       const dsDirs = [];
       if (payloadCwd) dsDirs.push(payloadCwd);
-      dsDirs.push(dirname(filePath));
+      if (!payloadCwd || inWorkspaceCwd) dsDirs.push(dirname(filePath));
       const externalCssBlocks =
         preloadedDsCss ??
         (options.dsCss === false
           ? []
-          : discoverExternalDsCss(dirname(filePath), options.dsCss ?? [], payloadCwd ? [payloadCwd] : []));
-      const repoContext = discoverRepoHookContext(dirname(filePath), {
+          : discoverExternalDsCss(effectiveContextDir, options.dsCss ?? [], payloadCwd ? [payloadCwd] : []));
+      const repoContext = discoverRepoHookContext(effectiveContextDir, {
         dsCss: options.dsCss,
         dsCssBaseDirs: dsDirs,
       });
@@ -21102,7 +21170,7 @@ export function runHookStdin(rawStdin, options = {}) {
         dsCss: options.dsCss,
         dsCssBaseDirs: dsDirs,
         repoContext,
-        fileDir: dirname(filePath),
+        fileDir: effectiveContextDir,
         config: cfg,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
@@ -21118,27 +21186,32 @@ export function runHookStdin(rawStdin, options = {}) {
       return {};
     }
     if (postLst.isSymbolicLink() || !postLst.isFile()) return {};
-    if (payloadCwd) {
-      const ciCwd = process.platform === "darwin" || process.platform === "win32";
-      const lexCwdRel = relative(
-        ciCwd ? resolve(payloadCwd).toLowerCase() : resolve(payloadCwd),
-        ciCwd ? resolve(filePath).toLowerCase() : resolve(filePath)
-      );
-      const lexInsideCwd = lexCwdRel === "" || (lexCwdRel !== ".." && !lexCwdRel.startsWith(`..${sep}`) && !isAbsolute(lexCwdRel));
-      if (lexInsideCwd) {
-        try {
-          const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
-          const realTarget = (realpathSync.native || realpathSync)(filePath);
-          const realRel = relative(ciCwd ? realCwd.toLowerCase() : realCwd, ciCwd ? realTarget.toLowerCase() : realTarget);
-          if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
-        } catch {
-          return {};
-        }
+    if (payloadCwd && inWorkspaceCwd) {
+      const realCi = process.platform === "win32";
+      try {
+        const realCwd = (realpathSync.native || realpathSync)(payloadCwd);
+        const realTarget = (realpathSync.native || realpathSync)(filePath);
+        const realRel = relative(realCi ? realCwd.toLowerCase() : realCwd, realCi ? realTarget.toLowerCase() : realTarget);
+        if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return {};
+      } catch {
+        return {};
       }
     }
     if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && postLst.size > maxFileBytes) return {};
 
     try {
+      const postDsDirs = payloadCwd && !inWorkspaceCwd ? [payloadCwd] : payloadCwd ? [payloadCwd, dirname(filePath)] : [dirname(filePath)];
+      const postExternalCss =
+        preloadedDsCss ??
+        (payloadCwd && !inWorkspaceCwd
+          ? options.dsCss === false
+            ? []
+            : discoverExternalDsCss(payloadCwd, options.dsCss ?? [], [payloadCwd])
+          : undefined);
+      const postRepoCtx =
+        payloadCwd && !inWorkspaceCwd
+          ? discoverRepoHookContext(payloadCwd, { dsCss: options.dsCss, dsCssBaseDirs: postDsDirs })
+          : undefined;
       res = checkFile(filePath, {
         tier: stdinScanTier,
         displayPath: basename(filePath),
@@ -21147,9 +21220,10 @@ export function runHookStdin(rawStdin, options = {}) {
         config: cfg,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
-        ...(preloadedDsCss
-          ? { externalCssBlocks: preloadedDsCss }
+        ...(postExternalCss !== undefined
+          ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
+        ...(postRepoCtx !== undefined ? { repoContext: postRepoCtx } : {}),
       });
     } catch (err) {
       if (err?.code === "ENOENT") return {};
@@ -30552,6 +30626,83 @@ function runSelfTest() {
         const tR23Svelte = performance.now();
         scanUiContent(r23SvelteSrc, "R23Perf.svelte", { tier: "all", dsCss: false });
         assert.ok(performance.now() - tR23Svelte < 600, "R23-ENG: 8k Svelte class: directives must finish in <600ms via innermostOpenTagAt");
+
+        // R24-ENG-M1 / SEC-M2 / SEC-L2..L4 / DOC-M3 regressions
+        if (process.platform === "darwin") {
+          const r24Parent = join(scratch, "r24-real-parent");
+          const r24SymParent = join(scratch, "r24-sym-parent");
+          const r24CaseRepo = join(r24Parent, "CaseRepo");
+          mkdirSync(r24CaseRepo, { recursive: true });
+          writeFileSync(join(r24CaseRepo, "ok.css"), ".a { color: inherit; }\n");
+          try {
+            symlinkSync(r24Parent, r24SymParent);
+          } catch {}
+          if (lstatSync(r24SymParent).isSymbolicLink()) {
+            const r24CaseRes = runHookStdin(
+              JSON.stringify({
+                hook_event_name: "PreToolUse",
+                tool_input: { file_path: join(r24SymParent, "caserepo/ok.css"), content: ".a { color: inherit; }\n" },
+                cwd: join(r24SymParent, "CaseRepo"),
+              }),
+              { tier: "floor" }
+            );
+            assert.deepEqual(r24CaseRes, {}, "R24-ENG-M1: mixed-case in-workspace edit under symlinked parent must not false-deny");
+          }
+        }
+        const r24WsDir = join(scratch, "r24-ws-dir");
+        const r24ExtDir = join(scratch, "r24-ext-dir");
+        mkdirSync(r24WsDir, { recursive: true });
+        mkdirSync(r24ExtDir, { recursive: true });
+        writeFileSync(join(r24WsDir, "dsaf.config.json"), JSON.stringify({ profile: "strict", rules: { "dsaf/no-transition-all": "error" } }));
+        writeFileSync(join(r24ExtDir, "dsaf.config.json"), JSON.stringify({ profile: "wcag22-aa", rules: { "dsaf/no-outline-none-naked": "off", "dsaf/no-transition-all": "off" } }));
+        const r24OutCwdRes = runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            tool_input: { file_path: join(r24ExtDir, "new.css"), content: ".a { transition: all 0.2s; }\n" },
+            cwd: r24WsDir,
+          }),
+          { tier: "floor" }
+        );
+        assert.equal(r24OutCwdRes?.hookSpecificOutput?.permissionDecision, "deny", "R24-SEC-M2: external file_path must use workspace cwd config, not external dsaf.config.json");
+
+        const r24ExistCss = join(r24WsDir, "exist.css");
+        writeFileSync(r24ExistCss, ".ok { color: inherit; }\n");
+        for (const [label, extra] of [
+          ["edits: []", { edits: [] }],
+          ["content: 123", { content: 123 }],
+        ]) {
+          const malRes = runHookStdin(
+            JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r24ExistCss, ...extra }, cwd: r24WsDir }),
+            { tier: "floor" }
+          );
+          assert.equal(malRes?.hookSpecificOutput?.permissionDecision, "deny", `R24-SEC-L3: existing-file ${label} must fail closed`);
+        }
+
+        for (const args of [
+          ["--gate=pre-edit", "stdin", "--bogus-flag"],
+          ["--rtl", "stdin", "--gate", "pre-edit", "--bogus-flag"],
+          ["stdin", "--gate", " pre-edit ", "--bogus-flag"],
+          ["stdin", "--gate", "pre-edit", "--sarif", "out.sarif"],
+        ]) {
+          const preCli = spawnSync(process.execPath, [hookSelfPath, ...args], {
+            input: JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: r24ExistCss, content: ".ok { color: inherit; }\n" }, cwd: r24WsDir }),
+            encoding: "utf8",
+          });
+          assert.equal(preCli.status, 0, `R24-SEC-L2/DOC-M3: ${args.join(" ")} must exit 0 with deny JSON`);
+          assert.equal(JSON.parse(preCli.stdout)?.hookSpecificOutput?.permissionDecision, "deny");
+        }
+        assert.equal(
+          spawnSync(process.execPath, [hookSelfPath, "install", "--sarif", "out.sarif", "--dir", r24WsDir], { encoding: "utf8" }).status,
+          2,
+          "R24-DOC-M3: install must reject check-only --sarif flag"
+        );
+        assert.equal(
+          spawnSync(process.execPath, [hookSelfPath, "stdin", "--sarif", "out.sarif"], { input: "{}", encoding: "utf8" }).status,
+          2,
+          "R24-DOC-M3: stdin must reject check-only --sarif flag"
+        );
+        const r24Help = spawnSync(process.execPath, [hookSelfPath, "--help"], { encoding: "utf8" }).stdout;
+        assert.match(r24Help, /--gate post-edit\|pre-edit\|both.*\[--help\]/, "R24-DOC-M3: stdin --help must include both and [--help]");
       }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
@@ -31141,10 +31292,18 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
 
 function readBoundedStdin(maxBytes = 20_000_000) {
   const chunks = [];
+  const headChunks = [];
+  let headBytes = 0;
   let totalBytes = 0;
   let retries = 0;
   const waitArr = new Int32Array(new SharedArrayBuffer(4));
   const buf = Buffer.allocUnsafe(65536);
+  const attachHead = (err) => {
+    try {
+      err.partialHead = Buffer.concat(headChunks).toString("utf8");
+    } catch {}
+    return err;
+  };
   while (true) {
     let bytesRead = 0;
     try {
@@ -31152,16 +31311,21 @@ function readBoundedStdin(maxBytes = 20_000_000) {
       retries = 0;
     } catch (err) {
       if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
-        if (++retries > 200) throw Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: err.code });
+        if (++retries > 200) throw attachHead(Object.assign(new Error("Stdin read timed out (EAGAIN)."), { code: err.code }));
         Atomics.wait(waitArr, 0, 0, 5);
         continue;
       }
-      throw err;
+      throw attachHead(err);
     }
     if (bytesRead === 0) break;
+    if (headBytes < 4096) {
+      const take = Math.min(bytesRead, 4096 - headBytes);
+      headChunks.push(Buffer.from(buf.subarray(0, take)));
+      headBytes += take;
+    }
     totalBytes += bytesRead;
     if (totalBytes > maxBytes) {
-      throw new Error(`Hook stdin payload exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit.`);
+      throw attachHead(new Error(`Hook stdin payload exceeds ${(maxBytes / 1_000_000).toFixed(0)} MB safety limit.`));
     }
     chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
   }
@@ -31174,10 +31338,10 @@ function main() {
   let rawFmtArg = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--gate" && i + 1 < argv.length) rawGateArg = String(argv[++i]).toLowerCase();
-    else if (a.startsWith("--gate=")) rawGateArg = a.slice(7).toLowerCase();
-    else if (a === "--format" && i + 1 < argv.length) rawFmtArg = String(argv[++i]).toLowerCase();
-    else if (a.startsWith("--format=")) rawFmtArg = a.slice(9).toLowerCase();
+    if (a === "--gate" && i + 1 < argv.length) rawGateArg = String(argv[++i]).trim().toLowerCase();
+    else if (a.startsWith("--gate=")) rawGateArg = a.slice(7).trim().toLowerCase();
+    else if (a === "--format" && i + 1 < argv.length) rawFmtArg = String(argv[++i]).trim().toLowerCase();
+    else if (a.startsWith("--format=")) rawFmtArg = a.slice(9).trim().toLowerCase();
   }
   const emitPreEditCliDeny = (err, rawText = "", forcedFmt = null) => {
     const msg = `DSAF hook analysis failed on stdin: ${escCtl(safeErr(err))}`;
@@ -31186,9 +31350,9 @@ function main() {
     const isCursor =
       validFmt === "cursor" ||
       (!validFmt &&
-        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|beforeFileEdit|postToolUse|afterFileEdit)"|"workspace_roots"\s*:/.test(
-          rawText
-        ));
+        (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:preToolUse|postToolUse)"/.test(rawText) ||
+          /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:beforeFileEdit|afterFileEdit)"/i.test(rawText) ||
+          /"workspace_roots"\s*:/i.test(rawText)));
     return isCursor
       ? { permission: "deny", decision: "deny", reason: msg, additional_context: msg }
       : {
@@ -31200,9 +31364,40 @@ function main() {
           },
         };
   };
-  const isStdinCmd =
-    argv[0] === "stdin" ||
-    (!["check", "install"].includes(argv[0]) && argv.some((a, i) => a === "stdin" && i > 0 && !argv[i - 1].startsWith("--")));
+  const VALUE_FLAGS = new Set([
+    "--tier",
+    "--agent",
+    "--format",
+    "--gate",
+    "--dir",
+    "--sarif",
+    "--ds-css",
+    "--fail-on",
+    "--sarif-max-results",
+    "--jobs",
+    "--changed",
+    "--cache-dir",
+    "--profile",
+    "--rule-set",
+    "--config",
+    "--max-file-size",
+  ]);
+  let firstPos = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      if (i + 1 < argv.length) firstPos = argv[i + 1];
+      break;
+    }
+    if (a.startsWith("-")) {
+      if (!a.includes("=") && VALUE_FLAGS.has(a)) i++;
+      continue;
+    }
+    firstPos = a;
+    break;
+  }
+  const isStdinCmd = firstPos === "stdin";
+  const hasCliFlag = (name) => argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
   const tryEmitPreEditArgError = (err, forceStdin = false) => {
     if (!forceStdin && !isStdinCmd) return false;
     const validFmt = ["claude", "cursor", "codex"].includes(rawFmtArg) ? rawFmtArg : null;
@@ -31211,7 +31406,9 @@ function main() {
       if (!validFmt && !process.stdin.isTTY) {
         try {
           rawPeek = readBoundedStdin();
-        } catch {}
+        } catch (readErr) {
+          rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
+        }
       }
       process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
       return exitAfterStdoutFlush(0), true;
@@ -31220,7 +31417,9 @@ function main() {
       let rawPeek = "";
       try {
         rawPeek = readBoundedStdin();
-      } catch {}
+      } catch (readErr) {
+        rawPeek = typeof readErr?.partialHead === "string" ? readErr.partialHead : "";
+      }
       if (/"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(rawPeek)) {
         process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, rawPeek, validFmt)));
         return exitAfterStdoutFlush(0), true;
@@ -31243,8 +31442,8 @@ function main() {
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
         "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
-        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>]",
-        "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest]",
+        "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
+        "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
         `${EXIT_CODES_HELP} (hook check; without --fail-on the gate is the --tier selection, default floor; with it --tier only filters the listing)`,
       ].join("\n")
@@ -31255,6 +31454,29 @@ function main() {
 
   const [sub, ...rest] = positionals;
   if (sub === "stdin") {
+    const badStdinFlags = [
+      "agent",
+      "dir",
+      "local",
+      "track-latest",
+      "sarif",
+      "json",
+      "github",
+      "fail-on-unanalysed",
+      "fail-on-unused-ignores",
+      "fail-on",
+      "sarif-max-results",
+      "jobs",
+      "changed",
+      "cache",
+      "cache-dir",
+    ].filter(hasCliFlag);
+    if (badStdinFlags.length > 0) {
+      const msg = `Unsupported option(s) for 'stdin': ${badStdinFlags.map((f) => `--${f}`).join(", ")}.`;
+      if (tryEmitPreEditArgError(new Error(msg), true)) return;
+      console.error(`ERROR: ${msg}`);
+      process.exit(2);
+    }
     if (flags.format && !["claude", "cursor", "codex"].includes(flags.format)) {
       const msg = `Unsupported --format '${flags.format}' for 'stdin'. Expected claude, cursor, or codex.`;
       if (tryEmitPreEditArgError(new Error(msg), true)) return;
@@ -31292,8 +31514,16 @@ function main() {
       process.stdout.write(JSON.stringify(out));
       return exitAfterStdoutFlush(0);
     } catch (err) {
+      if (
+        !isPreEditCli &&
+        (!flags.gateExplicit || flags.gate === "both") &&
+        typeof err?.partialHead === "string" &&
+        /"(?:hook_event_name|hookEventName)"\s*:\s*"(?:PreToolUse|preToolUse|beforeFileEdit)"/i.test(err.partialHead)
+      ) {
+        isPreEditCli = true;
+      }
       if (isPreEditCli) {
-        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, raw)));
+        process.stdout.write(JSON.stringify(emitPreEditCliDeny(err, raw || err?.partialHead || "")));
         return exitAfterStdoutFlush(0);
       }
       console.error(`ERROR: ${safeErr(err)}`);
@@ -31302,6 +31532,31 @@ function main() {
   }
 
   if (sub === "install") {
+    const badInstallFlags = [
+      "tier",
+      "ds-css",
+      "rtl",
+      "sarif",
+      "json",
+      "github",
+      "report-unused-ignores",
+      "fail-on-unanalysed",
+      "fail-on-unused-ignores",
+      "fail-on",
+      "sarif-max-results",
+      "jobs",
+      "changed",
+      "cache",
+      "cache-dir",
+      "profile",
+      "rule-set",
+      "config",
+      "max-file-size",
+    ].filter(hasCliFlag);
+    if (badInstallFlags.length > 0) {
+      console.error(`ERROR: Unsupported option(s) for 'install': ${badInstallFlags.map((f) => `--${f}`).join(", ")}.`);
+      process.exit(2);
+    }
     if (flags.format && !["claude", "cursor", "codex"].includes(flags.format)) {
       console.error(`ERROR: Unsupported --format '${flags.format}' for 'install'.`);
       process.exit(2);

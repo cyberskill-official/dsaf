@@ -13869,6 +13869,50 @@ export function parseInlineIgnores(raw, options = {}) {
     const b = Math.min(lineRanges[idx].end, scopeEnd);
     return a < b ? jsxCleanChars.slice(a, b).join("") : "";
   };
+  const scopeBlankCache = new Map();
+  const isScopeBlank = (scopeStart, scopeEnd, idx) => {
+    if (idx < 0 || idx >= lineRanges.length) return true;
+    const k = `${scopeStart}:${scopeEnd}:${idx}`;
+    const cached = scopeBlankCache.get(k);
+    if (cached !== undefined) return cached;
+    const a = Math.max(lineRanges[idx].start, scopeStart);
+    const b = Math.min(lineRanges[idx].end, scopeEnd);
+    let blank = true;
+    for (let p = a; p < b; p++) {
+      if (!/\s/.test(jsxCleanChars[p])) {
+        blank = false;
+        break;
+      }
+    }
+    scopeBlankCache.set(k, blank);
+    return blank;
+  };
+  const scopeBareCache = new Map();
+  const isScopeBare = (scopeStart, scopeEnd, idx) => {
+    if (idx < 0 || idx >= lineRanges.length) return true;
+    const k = `${scopeStart}:${scopeEnd}:${idx}`;
+    const cached = scopeBareCache.get(k);
+    if (cached !== undefined) return cached;
+    const a = Math.max(lineRanges[idx].start, scopeStart);
+    const b = Math.min(lineRanges[idx].end, scopeEnd);
+    let bare = true;
+    for (let p = a; p < b; p++) {
+      const ch = jsxCleanChars[p];
+      if (/\s/.test(ch) || ch === "{" || ch === "?" || ch === ":" || ch === "(") continue;
+      if (ch === "&" && p + 1 < b && jsxCleanChars[p + 1] === "&") {
+        p++;
+        continue;
+      }
+      if (ch === "|" && p + 1 < b && jsxCleanChars[p + 1] === "|") {
+        p++;
+        continue;
+      }
+      bare = false;
+      break;
+    }
+    scopeBareCache.set(k, bare);
+    return bare;
+  };
 
   const preJsxCleanLines = jsxCleanChars.join("").split(/\r?\n/);
   const blockRe = /^\/\*\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([\s\S]*?))?\s*\*\/$/i;
@@ -13876,6 +13920,7 @@ export function parseInlineIgnores(raw, options = {}) {
   const lineRe = /^\/\/\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([^\r\n]*?))?\s*$/i;
   const anyCommentLineSet = new Set();
   const scopeTokensByLine = new Map();
+  const scopeLineHasToken = new Set();
   for (const tok of allTokens) {
     const endOffset = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
     const ts = offsetToLine(s, tok.start) - 1;
@@ -13889,6 +13934,7 @@ export function parseInlineIgnores(raw, options = {}) {
           scopeTokensByLine.set(li, lst);
         }
         lst.push(tok);
+        scopeLineHasToken.add(`${tok.scopeStart}:${tok.scopeEnd}:${li}`);
       }
     }
   }
@@ -14116,12 +14162,12 @@ export function parseInlineIgnores(raw, options = {}) {
     const { tok, m, startLineIdx, endLineIdx } = pt;
     const hasScope = tok.scopeStart !== undefined;
     const startHasCode = hasScope
-      ? !isBareConnectorLine(sliceInScope(tok.scopeStart, tok.scopeEnd, startLineIdx))
+      ? !isScopeBare(tok.scopeStart, tok.scopeEnd, startLineIdx)
       : !isFinalBare(startLineIdx);
     const endHasCode =
       endLineIdx !== startLineIdx &&
       (hasScope
-        ? !isBareConnectorLine(sliceInScope(tok.scopeStart, tok.scopeEnd, endLineIdx))
+        ? !isScopeBare(tok.scopeStart, tok.scopeEnd, endLineIdx)
         : !isFinalBare(endLineIdx));
     const lineIsInline = startHasCode || endHasCode;
     if (!lineIsInline && !hasScope) {
@@ -14146,18 +14192,31 @@ export function parseInlineIgnores(raw, options = {}) {
       rejected: false,
     });
   }
+  const scopeCommentCache = new Map();
   const hasCommentInScopeOnLine = (scopeStart, scopeEnd, lineIdx) => {
     if (lineIdx < 0 || lineIdx >= lineRanges.length) return false;
+    const k = `${scopeStart}:${scopeEnd}:${lineIdx}`;
+    if (!scopeLineHasToken.has(k)) return false;
+    const cached = scopeCommentCache.get(k);
+    if (cached !== undefined) return cached;
     const la = Math.max(lineRanges[lineIdx].start, scopeStart);
     const lb = Math.min(lineRanges[lineIdx].end, scopeEnd);
-    if (la > lb) return false;
+    if (la > lb) {
+      scopeCommentCache.set(k, false);
+      return false;
+    }
     const lineToks = scopeTokensByLine.get(lineIdx);
-    if (!lineToks) return false;
-    return lineToks.some((tok) => {
+    if (!lineToks) {
+      scopeCommentCache.set(k, false);
+      return false;
+    }
+    const hit = lineToks.some((tok) => {
       const tEnd = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
       if (tok.start < scopeStart || tEnd > scopeEnd) return false;
       return la < lb ? tok.start < lb && tEnd > la : tok.start < la && tEnd > la;
     });
+    scopeCommentCache.set(k, hit);
+    return hit;
   };
   const nFinalLines = finalCleanLines.length;
   const nextTargetLineIdx = new Int32Array(nFinalLines + 1);
@@ -14185,7 +14244,7 @@ export function parseInlineIgnores(raw, options = {}) {
         }
         if (
           hasCommentInScopeOnLine(d.scopeStart, d.scopeEnd, nextIdx) &&
-          sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() === ""
+          isScopeBlank(d.scopeStart, d.scopeEnd, nextIdx)
         ) {
           walk.push(nextIdx);
           nextIdx++;
@@ -14195,7 +14254,7 @@ export function parseInlineIgnores(raw, options = {}) {
       }
       for (let w = 0; w < walk.length; w++) memo.set(walk[w], nextIdx);
       d.targetLine =
-        nextIdx <= d.scopeEndLineIdx && sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() !== ""
+        nextIdx <= d.scopeEndLineIdx && !isScopeBlank(d.scopeStart, d.scopeEnd, nextIdx)
           ? nextIdx + 1
           : d.line;
     } else if (d.multiContainer?.validJsx && d.multiContainer.targetIdx >= 0) {
@@ -23313,6 +23372,22 @@ function runSelfTest() {
       assert.equal(r23JsDirs[0]?.targetLine, 8001, "R23-SEC-M1: stacked JS comments must point to const line");
       assert.equal(r23SingleDirs.length, 8000, "R23-SEC-M1: single-line 8k JSX containers must all parse");
       assert.equal(r23VueDirs[0]?.targetLine, 8002, "R23-SEC-M1: scoped <template> stacked ignores must point to <div> line");
+
+      // R24-SEC-M1: single-line scoped embedded CSS/style ignores stay O(N) linear time (<400ms)
+      const r24SingleCss =
+        "const S = css`" +
+        Array.from({ length: 8000 }, (_, i) => `/* dsaf-ignore dsaf/important-override -- c ${i} */ .x${i} { color: inherit; }`).join(" ") +
+        "`;\n";
+      const r24SingleStyle =
+        '<div style="' +
+        Array.from({ length: 4000 }, (_, i) => `/* dsaf-ignore dsaf/important-override -- s ${i} */ color: inherit;`).join(" ") +
+        '" />\n';
+      const tR24Scoped = performance.now();
+      const r24CssDirs = parseInlineIgnores(r24SingleCss, { filePath: "R24Css.tsx" });
+      const r24StyleDirs = parseInlineIgnores(r24SingleStyle, { filePath: "R24Style.tsx" });
+      assert.ok(performance.now() - tR24Scoped < 400, "R24-SEC-M1: single-line scoped css`` (8k) + style='' (4k) must finish in <400ms");
+      assert.equal(r24CssDirs.length, 8000, "R24-SEC-M1: single-line css`` 8k directives must all parse");
+      assert.equal(r24StyleDirs.length, 4000, "R24-SEC-M1: single-line style='' 4k directives must all parse");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

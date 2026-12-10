@@ -101,7 +101,7 @@ const act = {
   gate: {
     cleanPages: cleanPages.length,
     cleanPagesPassing,
-    cleanPassShare: +(cleanPagesPassing / cleanPages.length).toFixed(4),
+    cleanPassShare: cleanPages.length > 0 ? +(cleanPagesPassing / cleanPages.length).toFixed(4) : 0,
     allPagesPassing: all.filter((c) => c.passed).length,
     topBlockers: [...blockers].map(([rule, pages]) => ({ rule, pages })).sort((a, b) => b.pages - a.pages || (a.rule < b.rule ? -1 : 1)).slice(0, 5),
   },
@@ -129,7 +129,8 @@ if (!check) {
     !Number.isFinite(old.totals?.inconsistentGating) ||
     !Number.isFinite(old.totals?.none) ||
     !Number.isFinite(old.totals?.failedDetected) ||
-    (Object.hasOwn(old.totals || {}, "failedTotal") && !(Number.isFinite(old.totals.failedTotal) && old.totals.failedTotal > 0)) ||
+    !Number.isFinite(old.totals?.failedTotal) ||
+    old.totals.failedTotal <= 0 ||
     !Number.isFinite(old.gate?.cleanPagesPassing) ||
     !Number.isFinite(old.gate?.cleanPages) ||
     old.gate.cleanPages <= 0 ||
@@ -140,6 +141,10 @@ if (!check) {
   }
   console.log(`committed: ${line(old)}`);
   console.log(`now:       ${line(act)}`);
+  if (cleanPages.length <= 0) {
+    console.error("--check: ACT corpus produced 0 non-failing clean pages; cannot evaluate clean-page pass share.");
+    process.exit(1);
+  }
   const worse = [];
   if (act.totals.inconsistentGating > old.totals.inconsistentGating) worse.push(`inconsistent gating rules ${old.totals.inconsistentGating} -> ${act.totals.inconsistentGating}`);
   if (act.totals.inconsistent > old.totals.inconsistent) worse.push(`inconsistent rules ${old.totals.inconsistent} -> ${act.totals.inconsistent}`);

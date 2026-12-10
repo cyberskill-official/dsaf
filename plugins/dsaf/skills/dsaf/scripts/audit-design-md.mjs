@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
 export const DESIGN_MD_VERSION = "2026.12.4";
@@ -3150,6 +3150,13 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
 }
 
 function main() {
+  const DESIGN_MD_HELP = [
+    "Usage:",
+    "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
+    "  node skill/scripts/audit-design-md.mjs export <file> [--format dtcg|css|tailwind-v4] [--out <file>] [--help|-h]",
+    "  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>] [--help|-h]",
+    EXIT_CODES_HELP,
+  ].join("\n");
   const argv = process.argv.slice(2);
   const sub = argv[0];
 
@@ -3161,7 +3168,7 @@ function main() {
         args: argv.slice(1),
         allowPositionals: true,
         options: {
-          format: { type: "string", default: "dtcg" },
+          format: { type: "string" },
           out: { type: "string" },
           json: { type: "boolean", default: false },
           "fail-on-regression": { type: "boolean", default: false },
@@ -3173,12 +3180,15 @@ function main() {
       process.exit(2);
     }
     if (values.help) {
-      console.log(
-        "Usage:\n  node skill/scripts/audit-design-md.mjs export <file> --format dtcg|css|tailwind-v4 [--out <file>]\n  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>]"
-      );
+      console.log(DESIGN_MD_HELP);
       process.exit(0);
     }
     if (sub === "export") {
+      if (values.json || values["fail-on-regression"]) {
+        const bad = [values.json && "--json", values["fail-on-regression"] && "--fail-on-regression"].filter(Boolean);
+        console.error(`Error: unsupported option(s) for 'design-md export': ${bad.join(", ")}. Expected --format and --out.`);
+        process.exit(2);
+      }
       if (positionals.length !== 1) {
         console.error("Error: `export` requires exactly 1 <file-or-dir> argument.");
         process.exit(2);
@@ -3189,7 +3199,7 @@ function main() {
         if (values.out !== undefined) {
           assertWritableOutputFile(values.out, "--out", { rootDir });
         }
-        const outText = exportDesignMd(positionals[0], values.format, { containmentRoot: rootDir });
+        const outText = exportDesignMd(positionals[0], values.format ?? "dtcg", { containmentRoot: rootDir });
         if (values.out) {
           writeValidatedOutputFile(values.out, outText, { label: "--out", rootDir });
         } else {
@@ -3200,6 +3210,10 @@ function main() {
         console.error(`ERROR: ${safeErr(err)}`);
         process.exit(errorExitCode(err));
       }
+    }
+    if (values.format !== undefined) {
+      console.error("Error: unsupported option '--format' for 'design-md diff'. Expected --json, --fail-on-regression, and --out.");
+      process.exit(2);
     }
     if (positionals.length !== 2) {
       console.error("Error: `diff` requires <base.md> <head.md> arguments.");
@@ -3249,9 +3263,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
-      "Usage:\n  node skill/scripts/audit-design-md.mjs <file-or-dir> [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]\n  node skill/scripts/audit-design-md.mjs export <file> --format dtcg|css|tailwind-v4 [--out <file>]\n  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>]"
-    );
+    console.log(DESIGN_MD_HELP);
     process.exit(0);
   }
   if (values["self-test"]) {

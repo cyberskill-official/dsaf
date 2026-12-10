@@ -1545,9 +1545,10 @@ function printHelp() {
 
 Usage:
   node skill/scripts/ds-manifest.mjs [target] [--json] [--format dense|json|markdown] [--out <file>]
-  node skill/scripts/ds-manifest.mjs --mode rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense] [--out <file>]
-  node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense] [--out <file>]
-  node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --mode rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  dsaf rules [--for <p1,p2>] [--diff <baseRef>] [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --for <p1,p2> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
+  node skill/scripts/ds-manifest.mjs --diff <baseRef> [--target <dir>] [--json] [--format dense|json|markdown] [--out <file>]
   node skill/scripts/ds-manifest.mjs --self-test | --help
 
 Options:

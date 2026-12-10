@@ -19,7 +19,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,7 +96,11 @@ export function findConfig(startDir) {
     let st = null;
     try {
       st = lstatSync(p);
-    } catch {}
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        fail(p, `cannot be accessed (${err?.code || err?.message || "error"})`);
+      }
+    }
     if (!st) continue;
     if (!isWithinBoundary(repoReal, p)) {
       fail(p, `config resolves outside repository root (${repoRoot})`);
@@ -733,6 +737,19 @@ function runSelfTest() {
       ["toString", "constructor"],
       "R19-ENG-H2: applyConfigRules must not treat Object.prototype methods as rule configs"
     );
+
+    if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+      const eaccesDir = join(root, "repo", "eacces-cfg");
+      const eaccesSub = join(eaccesDir, "sub");
+      mkdirSync(eaccesSub, { recursive: true });
+      writeFileSync(join(eaccesDir, "dsaf.config.json"), JSON.stringify({ profile: "strict" }));
+      chmodSync(eaccesDir, 0o000);
+      try {
+        assert.throws(() => findConfig(eaccesSub), /cannot be accessed/, "R24-SEC-L5: non-ENOENT lstatSync errors must fail closed");
+      } finally {
+        chmodSync(eaccesDir, 0o755);
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
