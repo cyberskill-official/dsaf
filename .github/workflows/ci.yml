@@ -102,10 +102,10 @@ jobs:
         env:
           NODE_PATH: /tmp/dsaf-pw/node_modules
           NO_PROXY: localhost,127.0.0.1,::1
-          no_proxy: localhost,127.0.0.1,::1
         # Audited over HTTP, not as a file: the build references root-relative /assets/... paths,
         # so docs/.vitepress/dist/index.html opened from disk is an unstyled page.
         run: |
+          export no_proxy="$NO_PROXY"
           PORT=$(node -e 'const net=require("node:net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')
           (cd docs && exec ./node_modules/.bin/vitepress preview --host 127.0.0.1 --port "$PORT" --strictPort > /tmp/dsaf-site-preview.log 2>&1) &
           SRV_PID=$!
