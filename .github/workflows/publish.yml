@@ -2,7 +2,7 @@ name: Release (npm, Tag, Pages & Plugins)
 
 # Manual-only release pipeline on main (filename kept as publish.yml for npm OIDC Trusted Publishing):
 # - Run #1 (mode=prepare): when `version` is passed or package.json is already tagged, bumps versions everywhere,
-#   syncs plugins/ + RELEASE_NOTES.md, creates a signed commit PR, squash-merges to main (via App token), and
+#   syncs plugins/ + RELEASE_NOTES.md, creates a signed commit PR, merges to main (via App token), and
 #   dispatches Run #2 on the new main SHA.
 # - Run #2 (mode=release): preflight -> full ci.yml -> npm-release approval + OIDC publish -> tag & GitHub Release
 #   -> parallel [floating v2026 tag, GitHub Pages, cyberskill-official/plugins dispatch] -> step summary.
@@ -261,7 +261,7 @@ jobs:
           done
 
           merged=false
-          if GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --squash --delete-branch; then
+          if GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
             for _ in $(seq 1 12); do
               main_sha="$(GH_TOKEN="$APP_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha 2>/dev/null || true)"
               if [ -n "$main_sha" ] && [ "$main_sha" != "$BASE_SHA" ]; then
@@ -271,7 +271,7 @@ jobs:
               sleep 3
             done
           else
-            GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --auto --squash --delete-branch || true
+            GH_TOKEN="$APP_TOKEN" gh pr merge "$pr_url" --repo "$GITHUB_REPOSITORY" --auto --merge --delete-branch || true
           fi
 
           if [ "$merged" = "true" ]; then
