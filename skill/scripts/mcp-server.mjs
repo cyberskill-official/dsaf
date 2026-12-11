@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
+ * DSAF v2026.12.5 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
  * Exposes 16 audit, inspect, manifest, rule-routing, diff-classification & dry-run preview tools
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
 
-export const MCP_SERVER_VERSION = "2026.12.4";
+export const MCP_SERVER_VERSION = "2026.12.5";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const TOOL_DEFINITIONS = MCP_TOOL_DEFINITIONS;

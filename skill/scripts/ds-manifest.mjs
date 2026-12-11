@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Design System Machine Manifest (`ds-manifest`) & Concern-Routed Rules (`rules --for`).
+ * DSAF v2026.12.5 — Design System Machine Manifest (`ds-manifest`) & Concern-Routed Rules (`rules --for`).
  * Tier 0 strictly Read-Only, non-scoring machine contract summarizing topology, tokens,
  * DESIGN.md, components, guardrails, and file-domain + repo-context filtered RULE_CATALOG guidance.
  * Zero external runtime dependencies.
@@ -43,7 +43,7 @@ const {
   writeValidatedOutputFile,
 } = ciReport;
 
-export const DS_MANIFEST_VERSION = "2026.12.4";
+export const DS_MANIFEST_VERSION = "2026.12.5";
 
 const SKIP_DIRS = new Set([
   ".git",

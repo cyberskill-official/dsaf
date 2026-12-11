@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
+ * DSAF v2026.12.5 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
  * 3-Tier Gate / Inline Waiver Engine (`Floor` / `Reflex` / `Finish`).
  * Zero external dependencies.
  */
@@ -88,7 +88,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   );
 }
 
-export const CI_REPORT_VERSION = "2026.12.4";
+export const CI_REPORT_VERSION = "2026.12.5";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function classifyCtrlParenAt(
   src,
@@ -1339,7 +1339,7 @@ function ruleIsNewerThan(ruleId, ruleSet) {
   const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId].since : null;
   const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
   if (!m) return false;
-  // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.4).
+  // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.5).
   for (let i = 0; i < ruleSet.length; i++) {
     const d = Number(m[i + 1] ?? 0) - ruleSet[i];
     if (d !== 0) return d > 0;
@@ -22353,7 +22353,7 @@ function runSelfTest() {
 
     // Wave 1 RULE_CATALOG parity & tier enforcement checks
     {
-      assert.equal(CI_REPORT_VERSION, "2026.12.4");
+      assert.equal(CI_REPORT_VERSION, "2026.12.5");
       // Rule metadata (rule-metadata.mjs): every catalog rule is classified; wcag-failure rules map to an A/AA criterion.
       for (const id of Object.keys(RULE_METADATA)) {
         assert.ok(Object.prototype.hasOwnProperty.call(RULE_CATALOG, id), `RULE_METADATA key ${id} is not in RULE_CATALOG`);
@@ -23297,7 +23297,7 @@ function runSelfTest() {
 
       // R21-ENG-L1: applyIgnores preserves demotedBy on waived findings so formatSarif keeps demoted Floor waivers as warning/reflex
       assert.equal(r20WaiveWcag.waived[0].demotedBy, "profile:wcag22-aa", "R21-ENG-L1: waived finding preserves demotedBy");
-      const r21SarifWaived = formatSarif(r20WaiveWcag.waived, { version: "2026.12.4" });
+      const r21SarifWaived = formatSarif(r20WaiveWcag.waived, { version: "2026.12.5" });
       assert.equal(r21SarifWaived.runs[0].results[0].level, "warning", "R21-ENG-L1: SARIF keeps demoted waived rule as warning");
       assert.equal(r21SarifWaived.runs[0].results[0].properties?.tier, "reflex");
 

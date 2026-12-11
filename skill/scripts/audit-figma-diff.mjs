@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Automated 4-Vertex Figma MCP / Code Connect / DESIGN.md Triangulation CLI.
+ * DSAF v2026.12.5 — Automated 4-Vertex Figma MCP / Code Connect / DESIGN.md Triangulation CLI.
  * Compares Designed (Figma variable JSON + optional Code Connect *.figma.* files)
  * against Defined (W3C DTCG tokens / CSS variables / audit-tokens JSON) and optional
  * Shipped runtime summary (`audit-runtime --json`). Zero external dependencies.
@@ -11723,7 +11723,7 @@ function runSelfTest() {
       writeFileSync(
         v4DesignMd,
         `---
-version: "2026.12.4"
+version: "2026.12.5"
 name: "V4 Spec"
 colors:
   canvas: "#ffffff"

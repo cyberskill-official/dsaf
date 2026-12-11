@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
-export const TERM_SAFE_VERSION = "2026.12.4";
+export const TERM_SAFE_VERSION = "2026.12.5";
 
 // C0 (incl. CR, LF, TAB, ESC), DEL, C1, and the two Unicode line separators.
 const CTL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
