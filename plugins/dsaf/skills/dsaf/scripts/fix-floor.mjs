@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
+ * DSAF v2026.12.5 — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
  * Deterministically patches verified Floor/auto-remediable defects
  * (`dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`,
  * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
@@ -95,7 +95,7 @@ import {
   stripQuotedAttrValues,
 } from "./dsaf-hook.mjs";
 
-export const FIX_VERSION = "2026.12.4";
+export const FIX_VERSION = "2026.12.5";
 
 const ALLOWED_FIXED_RULES = new Set([
   "dsaf/no-transition-all",

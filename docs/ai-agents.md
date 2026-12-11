@@ -35,7 +35,7 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 ### Security model: user scope versus project scope
 
 - **User scope (`--scope user`, default):** When `@cyberskill/dsaf` is installed globally or as a dev dependency, `dsaf setup` writes `node <absolute path>/bin/dsaf.mjs mcp` into your home configuration (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/mcp.json`, `~/.gemini/antigravity/mcp_config.json`). This ensures an untrusted repository cannot override which code executes when an agent opens it. (If run directly through `npx` without a stable local install, it uses an isolated `--prefix ~/.dsaf/npx` entry and recommends installing globally or locally.)
-- **Project scope (`--scope project`):** Writes `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, or `.agent/mcp.json` pinned to the exact version (`npx -y @cyberskill/dsaf@2026.12.4 mcp`), which `dsaf update` upgrades explicitly.
+- **Project scope (`--scope project`):** Writes `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, or `.agent/mcp.json` pinned to the exact version (`npx -y @cyberskill/dsaf@2026.12.5 mcp`), which `dsaf update` upgrades explicitly.
 - Pass `--track-latest` to follow `@latest` instead of pinning versions, or `--dry-run` to preview exact file paths first. See [Network and Privacy](network-and-privacy.md) for all written paths.
 
 ## 3. Sixteen-tool Model Context Protocol server (`dsaf mcp`)

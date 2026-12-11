@@ -1,4 +1,4 @@
-# Sample Conformance Mode Audit Report (`v2026.12.4`)
+# Sample Conformance Mode Audit Report (`v2026.12.5`)
 
 This example shows the audit report generated when running **DSAF (Design System Audit Framework)** in **Conformance Mode (`Mode C`)** against an application that consumes a design system. The target is the synthetic fixture `fixtures/synthetic/mode-c-app`; the static and manifest fixture commands below reproduce the measured values directly from the repository root, while the live runtime and prior-artifact template commands show the flags to pair against a running server or generated `audit-summary.json`.
 
@@ -8,7 +8,7 @@ The report covers five stages:
 2. Token and stylesheet drift baseline (`audit-tokens.mjs`) plus design system component adoption scan (`audit-adoption.mjs`).
 3. Deterministic weighted scorecard (`dsaf-scores/2`).
 4. Prioritized drift findings.
-5. Dual-Track visual comparison, live runtime verification flags in `v2026.12.4` (single-source manifests via `dsaf manifest --json`, `dsaf ds-manifest`, `dsaf rules --for`, lossless `--format dense` output, runtime and visual craft checks, churn-proof finding baselines via `dsaf baseline write` and `--finding-baseline`, cryptographic SHA-256 receipts via `doctor --refresh-receipts`, and pull request diff classification via `dsaf classify-diff` and `dsaf check --changed`), and executable guardrails (`dsaf guardrails --plugin`).
+5. Dual-Track visual comparison, live runtime verification flags in `v2026.12.5` (single-source manifests via `dsaf manifest --json`, `dsaf ds-manifest`, `dsaf rules --for`, lossless `--format dense` output, runtime and visual craft checks, churn-proof finding baselines via `dsaf baseline write` and `--finding-baseline`, cryptographic SHA-256 receipts via `doctor --refresh-receipts`, and pull request diff classification via `dsaf classify-diff` and `dsaf check --changed`), and executable guardrails (`dsaf guardrails --plugin`).
 
 ## 1. Step 0: read-only reconnaissance summary
 
@@ -83,7 +83,7 @@ Each approved remediation track renders inside DSAF's single-file Comparison She
 
 ![Comparison shell: Before, Track A (Pragmatic) and Track B (North-Star)](../docs/public/assets/preview-shell-showcase.png)
 
-To audit a live multi-route application against `DESIGN.md` in `v2026.12.4`, start with the reproducible fixture commands below (`manifest`, `ds-manifest`, `rules`, `doctor`), then run the live-server `runtime` and artifact-driven `baseline` / `--finding-baseline` commands against your running URL (`http://localhost:3000` here is an example) and generated `audit-summary.json` (supporting lossless `--format dense` compression from both the command-line tool and the 16-tool Model Context Protocol server):
+To audit a live multi-route application against `DESIGN.md` in `v2026.12.5`, start with the reproducible fixture commands below (`manifest`, `ds-manifest`, `rules`, `doctor`), then run the live-server `runtime` and artifact-driven `baseline` / `--finding-baseline` commands against your running URL (`http://localhost:3000` here is an example) and generated `audit-summary.json` (supporting lossless `--format dense` compression from both the command-line tool and the 16-tool Model Context Protocol server):
 
 ```bash
 # Reproducible directly against the synthetic fixture:

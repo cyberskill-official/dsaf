@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
+ * DSAF v2026.12.5 — Edit-Time Agent Design Hook & Floor/Reflex Static Checker.
  * Zero external dependencies. Supports:
  * - `dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--rtl] [--sarif <f>] [--github] [--report-unused-ignores] [--json]`
  * - `dsaf hook stdin [--tier floor|reflex|all] [--rtl] [--gate pre-edit|post-edit] [--ds-css <path>]` (PreToolUse / PostToolUse Edit|Write hook)

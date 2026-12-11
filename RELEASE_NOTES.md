@@ -31,6 +31,21 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The skill references name Firefox next to Chromium and WebKit for `--browser` and list the 20 WAI-ARIA patterns that are checked, 14 of them with keyboard probes.
 - The website is built with VitePress from `docs/`. The reference pages (configuration, exit codes, CI recipes, network and privacy, Node API, JSON Schemas, rule reference, writing a rule, releasing) are now on the site with a sidebar and search, next to a new getting started page. The demo pages, the schema URLs and the images keep their addresses; their files moved to `docs/public/`.
 
+## v2026.12.5 (2026-12-11)
+
+- Merge pull request #30 from cyberskill-official/chore/merge-commits-only
+- chore(ci): switch release PR merges to merge commits only
+- fix(ci): replace deprecated app-id input with client-id in publish.yml (#29)
+- docs(agents): add root AGENTS.md and CLAUDE.md instructions (#28)
+- feat(cla): add org-wide read-only cla-check workflow and CLA docs (#26)
+- feat(release): unify manual publish.yml release flow, GA latest, and signed bump PRs (#25)
+- Improvement (#24)
+- docs: overhaul documentation for Design System Audit Framework (#23)
+- feat(plugin): pass directory profile, cap SKILL.md description <=1024, package release zips (#22)
+- feat(plugin): add standalone Claude plugin manifest and plugins hub dispatch (#21)
+- fix(docs): configure VitePress base and site URLs for dsaf.cyberskill.world (#20)
+- docs: VitePress site; benchmark: reproducible comparison harness; fix: contrast advice on labelled controls is Finish; ci: latest follows next until GA; docs follow-ups (#15, #16, #17, #18) (#19)
+
 ## v2026.12.4 (2026-12-08, dist-tag `next`): documentation and benchmark
 
 No rule, gate or exit code changed in this release.

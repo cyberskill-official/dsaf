@@ -10,7 +10,7 @@
     {
       "name": "dsaf",
       "description": "Design System Audit Framework (DSAF): audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience, and visual craft. Zero-dependency command-line interface, Model Context Protocol server, agent skill, and GitHub Action.",
-      "version": "2026.12.4",
+      "version": "2026.12.5",
       "source": "./plugins/dsaf",
       "category": "development",
       "homepage": "https://dsaf.cyberskill.world/"

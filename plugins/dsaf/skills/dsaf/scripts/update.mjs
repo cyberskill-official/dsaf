@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
+ * DSAF v2026.12.5 — Universal Repo Auto-Distribution & Upgrade Tool (`dsaf update`).
  * Inspects and safely updates any repository using DSAF:
  * - Installed CLI vs npm `latest`
  * - Installed agent skills (Claude, Cursor, Codex, Antigravity, `.agents`)
@@ -27,7 +27,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
 
-export const UPDATE_VERSION = "2026.12.4";
+export const UPDATE_VERSION = "2026.12.5";
 
 function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
@@ -1760,10 +1760,10 @@ async function runSelfTest() {
       writeFileSync(fakeBinSym, "#!/usr/bin/env node\n");
       writeFileSync(
         join(r19InstHuge, "package.json"),
-        JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.4", pad: "x".repeat(2_050_000) })
+        JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.5", pad: "x".repeat(2_050_000) })
       );
       const validPkgTarget = join(scratch, "r19-real-pkg.json");
-      writeFileSync(validPkgTarget, JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.4" }));
+      writeFileSync(validPkgTarget, JSON.stringify({ name: "@cyberskill/dsaf", version: "2026.12.5" }));
       let pkgSymCreated = false;
       try {
         symlinkSync(validPkgTarget, join(r19InstSym, "package.json"));

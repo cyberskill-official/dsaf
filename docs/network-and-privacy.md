@@ -75,10 +75,10 @@ Generated repository configurations pin exact installed versions so updates occu
 
 | Generator command | File path | Written entry |
 |---|---|---|
-| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, `.agent/mcp.json` | `npx -y @cyberskill/dsaf@2026.12.4 mcp` |
-| `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.4 mcp` when invoked via `npx`). |
-| `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.4 hook stdin` |
-| `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.4` |
+| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, `.agent/mcp.json` | `npx -y @cyberskill/dsaf@2026.12.5 mcp` |
+| `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.5 mcp` when invoked via `npx`). |
+| `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.5 hook stdin` |
+| `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.5` |
 | `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). |
 
 - `--track-latest` writes unpinned `@latest` / `@v2026` references instead.
@@ -112,7 +112,7 @@ Reports write exclusively to stdout or explicit output paths (`--sarif`, `--juni
 ## 6. Self-verifying offline behavior
 
 ```bash
-DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.4 update --check --json
+DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.5 update --check --json
 # Returns "reason": "offline_cache_miss" or "fromCache": true with zero outbound traffic
 ```
 
