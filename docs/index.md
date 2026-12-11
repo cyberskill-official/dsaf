@@ -194,3 +194,5 @@ See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, stric
 On `main` / upcoming release (`Unreleased`), DSAF adds this VitePress documentation site and standalone Claude plugin bundle, replaces the third-party benchmark rows with the repeatable 78-page comparison harness above, moves `dsaf/runtime-contrast` labeled-control borders from `Reflex` to `Finish`, and hardens path containment, config/rule-set propagation, and Continuous Integration workflows.
 
 <p class="dsaf-link-row"><a href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Read the full changelog in Release Notes</a></p>
+
+DSAF is free and MIT licensed. If it saves you time, you can support its development on [Buy Me a Coffee](https://buymeacoffee.com/cyberskill).

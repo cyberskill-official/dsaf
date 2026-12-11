@@ -46,6 +46,10 @@
   "bugs": {
     "url": "https://github.com/cyberskill-official/dsaf/issues"
   },
+  "funding": {
+    "type": "individual",
+    "url": "https://buymeacoffee.com/cyberskill"
+  },
   "license": "MIT",
   "author": "CyberSkill",
   "repository": {
