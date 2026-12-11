@@ -53,13 +53,17 @@ See [Exit Codes & Coverage](exit-codes.md) for every status rule and [Rule Refer
 
 ### Claude Plugin Marketplace
 
-Install directly inside Claude Code:
+Install via terminal CLI (auto-adds the marketplace):
 
-```text
-/plugin install dsaf --marketplace cyberskill-official/dsaf
-# Or via the unified CyberSkill plugins marketplace:
-/plugin install dsaf --marketplace cyberskill-official/plugins
+```sh
+# Standalone public plugin:
+claude plugin install dsaf --marketplace cyberskill-official/dsaf
+
+# Or CyberSkill internal unified hub (org members — installs cyberskill:dsaf and sibling skills):
+claude plugin install cyberskill --marketplace cyberskill-official/plugins
 ```
+
+*(In-session slash commands: run `/plugin marketplace add cyberskill-official/dsaf` then `/plugin install dsaf@dsaf`, or `/plugin marketplace add cyberskill-official/plugins` then `/plugin install cyberskill@cyberskill-plugins`.)*
 
 For Claude.ai, Claude Desktop, or Claude Team without command-line access, download `dsaf-v*.plugin` (or `*-plugin.zip`) from [GitHub Releases](https://github.com/cyberskill-official/dsaf/releases) and upload it under **Plugins -> Add plugins -> Upload a file**.
 

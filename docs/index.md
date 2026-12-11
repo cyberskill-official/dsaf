@@ -109,8 +109,8 @@ npx @cyberskill/dsaf runtime https://your-site.example.com --live --brand DESIGN
 ```
 
 ```sh [Claude & AI Agents]
-# Install via the Claude Plugin Marketplace (inside Claude Code):
-# /plugin install dsaf --marketplace cyberskill-official/dsaf
+# Install via terminal CLI (or inside Claude Code after `/plugin marketplace add cyberskill-official/dsaf`):
+# claude plugin install dsaf --marketplace cyberskill-official/dsaf
 
 # Or configure skills and the 16-tool Model Context Protocol server across clients:
 npx @cyberskill/dsaf setup --agent all --scope user

@@ -4,13 +4,17 @@ DSAF is designed from the ground up to keep AI coding agents aligned with your d
 
 ## 1. Install via the Claude Plugin Marketplace
 
-In Claude Code, install the bundled DSAF plugin directly from GitHub:
+In terminal CLI (auto-adds the marketplace if not registered):
 
-```text
-/plugin install dsaf --marketplace cyberskill-official/dsaf
-# Or via the unified CyberSkill plugins marketplace:
-/plugin install dsaf --marketplace cyberskill-official/plugins
+```sh
+# Standalone public plugin:
+claude plugin install dsaf --marketplace cyberskill-official/dsaf
+
+# Or CyberSkill internal unified hub (org members — installs cyberskill:dsaf and sibling skills):
+claude plugin install cyberskill --marketplace cyberskill-official/plugins
 ```
+
+*(Or inside an interactive Claude Code session: run `/plugin marketplace add cyberskill-official/dsaf` then `/plugin install dsaf@dsaf`, or `/plugin marketplace add cyberskill-official/plugins` then `/plugin install cyberskill@cyberskill-plugins`.)*
 
 For **Claude.ai**, **Claude Desktop**, or **Claude Team** without command-line marketplace access:
 
