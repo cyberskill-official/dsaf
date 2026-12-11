@@ -21,7 +21,7 @@ This document defines `@cyberskill/dsaf`'s versioning policy, distribution chann
 
 ## Continuous Integration and branch protection
 
-Every push to `main` or `release/**` and every pull request targeting `main` runs 12 required jobs defined in `.github/workflows/ci.yml`:
+Every push to `main` or `chore/release-*` and every pull request targeting `main` runs 12 required jobs defined in `.github/workflows/ci.yml`:
 
 | Job | Parallel matrix | Scope |
 |---|---|---|

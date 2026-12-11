@@ -80,13 +80,17 @@ Always keep generated HTML reports inside `audit-output/` (or pass `--out ./audi
 
 ### 2. Integrate with AI coding agents and Model Context Protocol
 
-**Install via the Claude Plugin Marketplace** (standalone plugin or unified CyberSkill marketplace):
+**Install via the Claude Plugin Marketplace** (standalone plugin or CyberSkill internal unified hub):
 
-```text
-/plugin install dsaf --marketplace cyberskill-official/dsaf
-# Or via the unified CyberSkill plugins marketplace (includes dsaf and sibling plugins):
-/plugin install dsaf --marketplace cyberskill-official/plugins
+```sh
+# Terminal CLI (1-line, auto-adds marketplace):
+claude plugin install dsaf --marketplace cyberskill-official/dsaf
+
+# Or CyberSkill internal unified hub (org members — installs cyberskill:dsaf and sibling skills):
+claude plugin install cyberskill --marketplace cyberskill-official/plugins
 ```
+
+*(In-session slash commands: run `/plugin marketplace add cyberskill-official/dsaf` then `/plugin install dsaf@dsaf`, or `/plugin marketplace add cyberskill-official/plugins` then `/plugin install cyberskill@cyberskill-plugins` for org members.)*
 
 For Claude.ai, Claude Desktop, or Claude Team environments without command-line plugin support, download `dsaf-v*.plugin` (or `*-plugin.zip`) from [GitHub Releases](https://github.com/cyberskill-official/dsaf/releases) and import it via **Plugins -> Add plugins -> Upload a file**.
 
