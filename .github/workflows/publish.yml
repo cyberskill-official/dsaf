@@ -180,7 +180,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.RELEASE_APP_ID || secrets.PLUGINS_SYNC_APP_ID }}
+          client-id: ${{ secrets.RELEASE_APP_ID || secrets.PLUGINS_SYNC_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
           owner: cyberskill-official
           repositories: ${{ github.event.repository.name }}
@@ -569,7 +569,7 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.PLUGINS_SYNC_APP_ID }}
+          client-id: ${{ secrets.PLUGINS_SYNC_APP_ID }}
           private-key: ${{ secrets.PLUGINS_SYNC_APP_PRIVATE_KEY }}
           owner: cyberskill-official
           repositories: plugins
