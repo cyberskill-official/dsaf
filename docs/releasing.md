@@ -7,7 +7,7 @@ This document defines `@cyberskill/dsaf`'s versioning policy, distribution chann
 - **Calendar-counter versioning (`YYYY.M.N`):** Year and month of release followed by a strictly monotonic counter `N` (`2026.12.1`, `2026.12.2`, `2027.1.3`). Months omit leading zeros per npm semver rules. Use `node scripts/bump-version.mjs <version>` to update all synchronized version markers cleanly.
 - **Gate stability (`--rule-set`):** Pinning `--rule-set <version>` (for example `2026.12`) freezes blocking rules to that release; rules introduced later report at `Finish` and never fail the build until the pin moves.
 - **Experimental grace period:** New gating rules enter with `maturity: "experimental"` for at least one release before becoming blocking on default profiles. Default gate changes are documented explicitly under "Behaviour change" in `RELEASE_NOTES.md`.
-- **Reproducible pins:** Generated repository configurations pin exact versions (`@cyberskill/dsaf@2026.12.4`). Only the floating GitHub Action tag (`cyberskill-official/dsaf@v2026`) and npm dist-tags advance across releases.
+- **Reproducible pins:** Generated repository configurations pin exact versions (`@cyberskill/dsaf@2026.12.5`). Only the floating GitHub Action tag (`cyberskill-official/dsaf@v2026`) and npm dist-tags advance across releases.
 
 ## Distribution channels
 

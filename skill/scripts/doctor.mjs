@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
+ * DSAF v2026.12.5 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
  * Zero external dependencies. Checks:
  * 1. CLI & generated guardrail version parity
  * 2. Token files, DESIGN.md & AGENTS/llms doc mtime freshness
@@ -33,7 +33,7 @@ import { collectMcpTargets, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const DOCTOR_VERSION = "2026.12.4";
+export const DOCTOR_VERSION = "2026.12.5";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -2395,7 +2395,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmFailRepo, "DESIGN.md"),
         `---
-version: "2026.12.4"
+version: "2026.12.5"
 name: "Bad Contrast"
 colors:
   canvas: "#ffffff"
@@ -2427,7 +2427,7 @@ colors:
       writeFileSync(
         join(dmGoodRepo, "DESIGN.md"),
         `---
-version: "2026.12.4"
+version: "2026.12.5"
 name: "Good Contrast"
 colors:
   canvas: "#ffffff"

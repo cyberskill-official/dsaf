@@ -1,4 +1,4 @@
-# Design System Mode (`Mode S`) Audit Playbook (`v2026.12.4`)
+# Design System Mode (`Mode S`) Audit Playbook (`v2026.12.5`)
 
 Load this playbook when Step 0 confirms **Design System Mode (`Mode S`)**, auditing an existing design system library, token package, or component system repository. Pair with [scoring-model.md](./scoring-model.md) and always mirror the user's conversation language.
 

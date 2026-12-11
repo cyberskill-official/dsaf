@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { MessageChannel, Worker, isMainThread, receiveMessageOnPort, threadId, workerData } from "node:worker_threads";
 import { isDirectCliEntry } from "./command-manifest.mjs";
 
-export const WORKER_POOL_VERSION = "2026.12.4";
+export const WORKER_POOL_VERSION = "2026.12.5";
 
 /** `--jobs` value: undefined/1 = sequential, `auto` = cores - 1 (at least 1), otherwise a whole number >= 1. */
 export function resolveJobs(value) {

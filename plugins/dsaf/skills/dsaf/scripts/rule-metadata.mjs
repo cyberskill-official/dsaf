@@ -1,6 +1,6 @@
 /**
  * Rule metadata registry (D1).
- * DSAF v2026.12.4 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
+ * DSAF v2026.12.5 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
  * Pure data with ZERO imports; merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
  *
  * basis:
@@ -15,7 +15,7 @@
  * since:     first release whose catalog contains the id.
  */
 
-export const RULE_METADATA_VERSION = "2026.12.4";
+export const RULE_METADATA_VERSION = "2026.12.5";
 
 export const RULE_BASES = ["wcag-failure", "best-practice", "design-system", "engineering", "meta"];
 export const RULE_MATURITIES = ["stable", "experimental", "deprecated"];

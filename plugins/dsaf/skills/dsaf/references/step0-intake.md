@@ -1,4 +1,4 @@
-# Step 0: Read-Only Reconnaissance and Clarification Gate (`v2026.12.4`)
+# Step 0: Read-Only Reconnaissance and Clarification Gate (`v2026.12.5`)
 
 Always execute this gate at the start of every DSAF (Design System Audit Framework) run BEFORE creating `audit-output/`, scoring criteria, writing `draft/` previews, or running state-mutating interactions.
 

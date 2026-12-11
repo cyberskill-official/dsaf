@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.4 — Deterministic Multi-Axis Persona Matrix Generator (`dsaf personas`).
+ * DSAF v2026.12.5 — Deterministic Multi-Axis Persona Matrix Generator (`dsaf personas`).
  * Derives uncapped, signal-driven orthogonal personas, merges unlimited custom
  * domain personas (`.dsaf/personas.custom.json` or `--custom <file>`), and binds
  * cognitive walkthrough checklists + T2 synthetic edge datasets from read-only recon.
@@ -18,7 +18,7 @@ import { assertWritableOutputFile, escMdProseCell, escMdProseInline, formatMdCod
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 
-export const PERSONAS_VERSION = "2026.12.4";
+export const PERSONAS_VERSION = "2026.12.5";
 
 export const COGNITIVE_WALKTHROUGH_QUESTIONS = [
   "Does the persona know what to do next from visible cues alone?",

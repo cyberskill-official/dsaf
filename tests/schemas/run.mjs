@@ -190,7 +190,7 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
     // 5. dsaf-inspect-1 with found: false (element: null) & sparse null typography/colors
     check("dsaf-inspect-1", {
       schema: "dsaf-inspect/1",
-      version: "2026.12.4",
+      version: "2026.12.5",
       selector: ".missing",
       url: "http://127.0.0.1:4173/",
       found: false,
@@ -199,7 +199,7 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
     });
     check("dsaf-inspect-1", {
       schema: "dsaf-inspect/1",
-      version: "2026.12.4",
+      version: "2026.12.5",
       selector: "div",
       url: "http://127.0.0.1:4173/",
       found: true,

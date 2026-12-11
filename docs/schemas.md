@@ -1,6 +1,6 @@
 # JSON Schemas
 
-Every versioned JSON document emitted or accepted by DSAF includes a `schema` field formatted as `dsaf-<name>/<N>`. Version `2026.12.4` ships **33 JSON Schema (Draft 2020-12) definitions** inside `schemas/` in both the npm package and the Git repository: 32 output schemas and 1 user-authored input schema (`dsaf-runtime-actions/1`).
+Every versioned JSON document emitted or accepted by DSAF includes a `schema` field formatted as `dsaf-<name>/<N>`. Version `2026.12.5` ships **33 JSON Schema (Draft 2020-12) definitions** inside `schemas/` in both the npm package and the Git repository: 32 output schemas and 1 user-authored input schema (`dsaf-runtime-actions/1`).
 
 Each schema's `$id` resolves to `https://cyberskill-official.github.io/dsaf/schemas/<file>`, and `docs/public/schemas/` mirrors `schemas/` directly on the documentation site at `https://dsaf.cyberskill.world/schemas/<file>`.
 

@@ -22,7 +22,7 @@
 Inspect the resolved policy, source chain, and SHA-256 hash for any directory:
 
 ```bash
-npx -y @cyberskill/dsaf@2026.12.4 config .
+npx -y @cyberskill/dsaf@2026.12.5 config .
 ```
 
 The output reports `path`, `sources` (every configuration in the inheritance chain, parents first), `hash`, and the effective keys, or `null` when no configuration applies. An invalid policy exits with code `2`.
@@ -44,7 +44,7 @@ Any key not listed below fails validation with exit code `2`.
 | `$schema` | string | none | Accepted and ignored for editor autocomplete. |
 | `extends` | string or string array | none | Parent configuration paths or package names. |
 | `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Controls which Floor rules block the gate. `strict` blocks on all Floor rules plus `axe-core` best-practice rules. |
-| `ruleSet` | version string (`"2026.12"`, `"2026.12.4"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
+| `ruleSet` | version string (`"2026.12"`, `"2026.12.5"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
 | `rules` | object (`<rule-id>`: `"off"` \| `"warn"` \| `"error"`) | `{}` | Overrides individual rules after the gate profile is applied (`off` suppresses, `warn` sets `Reflex`, `error` sets `Floor`). |
 | `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the configuration file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |

@@ -1,6 +1,6 @@
 # Continuous Integration Recipes
 
-Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.4`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
+Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.5`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
 
 ## Common reporting flags (`dsaf check` and `dsaf audit`)
 
@@ -13,7 +13,7 @@ Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.4`, arc
 | `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
 | `--fail-on floor\|reflex\|finish\|none` | Minimum severity tier that fails the pipeline (default `floor`). |
 
-Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.4`.
+Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.5`.
 
 ## GitHub Actions
 
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.4
+      - uses: cyberskill-official/dsaf@v2026.12.5
         with:
           target: .
           profile: wcag22-aa
@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: 22
       - name: DSAF check
-        run: npx -y @cyberskill/dsaf@2026.12.4 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
+        run: npx -y @cyberskill/dsaf@2026.12.5 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -88,7 +88,7 @@ jobs:
 dsaf:
   image: node:22
   script:
-    - npx -y @cyberskill/dsaf@2026.12.4 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
+    - npx -y @cyberskill/dsaf@2026.12.5 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
   artifacts:
     when: always
     reports:
@@ -118,7 +118,7 @@ steps:
   - task: UseNode@1
     inputs:
       version: "22.x"
-  - script: npx -y @cyberskill/dsaf@2026.12.4 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
+  - script: npx -y @cyberskill/dsaf@2026.12.5 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
     displayName: DSAF check
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -152,7 +152,7 @@ pipeline {
         script {
           def code = sh(
             returnStatus: true,
-            script: 'npx -y @cyberskill/dsaf@2026.12.4 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
+            script: 'npx -y @cyberskill/dsaf@2026.12.5 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
           )
           if (code == 1) {
             error('DSAF: gate failed — review findings report')
