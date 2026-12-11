@@ -72,7 +72,7 @@ jobs:
           sarif_file: dsaf.sarif
       - name: Archive reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dsaf-reports
           path: |
