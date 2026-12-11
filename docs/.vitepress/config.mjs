@@ -4,6 +4,7 @@ import { defineConfig } from 'vitepress'
 const SITE = 'https://dsaf.cyberskill.world/'
 const REPO = 'https://github.com/cyberskill-official/dsaf'
 const NPM = 'https://www.npmjs.com/package/@cyberskill/dsaf'
+const BUY_ME_A_COFFEE = 'https://buymeacoffee.com/cyberskill'
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
 const description =
   'DSAF — Design System Audit Framework: audits design tokens, component adoption, accessibility, keyboard focus, dark-mode contrast, layout resilience, and visual craft. Run in the terminal, over Model Context Protocol, or in Continuous Integration.'
@@ -135,10 +136,23 @@ export default defineConfig({
         ],
       },
     ],
-    socialLinks: [{ icon: 'github', link: REPO }],
+    socialLinks: [
+      { icon: 'github', link: REPO },
+      // Buy Me a Coffee support link (mirrors .github/FUNDING.yml and package.json#funding).
+      {
+        icon: {
+          svg: '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M4 8h13v5a6 6 0 0 1-6 6h-1a6 6 0 0 1-6-6V8zm13 1h1.5a2.5 2.5 0 0 1 0 5H17v-1.6h1.5a.9.9 0 0 0 0-1.8H17V9zM3 20h16v1.5H3V20zM8 2.5c.8.8.8 1.7 0 2.5s-.8 1.7 0 2.5H6.6c-.8-.8-.8-1.7 0-2.5s.8-1.7 0-2.5H8zm4 0c.8.8.8 1.7 0 2.5s-.8 1.7 0 2.5h-1.4c-.8-.8-.8-1.7 0-2.5s.8-1.7 0-2.5H12z"/></svg>',
+        },
+        link: BUY_ME_A_COFFEE,
+        ariaLabel: 'Buy Me a Coffee',
+      },
+    ],
     search: { provider: 'local' },
     editLink: { pattern: `${REPO}/edit/main/docs/:path`, text: 'Edit this page on GitHub' },
     outline: { level: [2, 3] },
-    footer: { message: `DSAF — Design System Audit Framework v${version} · MIT License` },
+    footer: {
+      message: `DSAF — Design System Audit Framework v${version} · MIT License`,
+      copyright: `Like DSAF? Support it on <a href="${BUY_ME_A_COFFEE}">Buy Me a Coffee</a>.`,
+    },
   },
 })
