@@ -1,0 +1,26 @@
+---
+title: Images <img src="front.png">
+---
+import Figure from "./figure";
+
+# Images
+
+Write `<img src="x" alt="Chart">`; a bare `<img src="x">` fails the check. See <https://www.w3.org/WAI/tutorials/images/>.
+
+<!-- <img src="commented-out.png"> -->
+
+```html
+<img src="/a.png">
+```
+
+~~~jsx
+export const Bad = () => <img src="/b.png" />;
+~~~
+
+{/* <img src="in-an-expression.png"> */}
+
+A generic such as Promise<img> in prose is a type, not an element.
+
+<Figure src="/c.png" />
+
+<img src="/d.png" alt="Revenue by quarter" />

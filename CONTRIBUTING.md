@@ -12,11 +12,16 @@ Thank you for helping improve DSAF. Please review the guidelines below before su
 DSAF has zero npm runtime dependencies in the root package and requires **Node.js 20 or later**.
 
 ```bash
-npm test                                    # Full repository integrity and test suite (~2 minutes)
+npm test                                    # Full repository integrity and test suite (~8 minutes)
 node skill/scripts/<script>.mjs --self-test # Run a single script's self-test suite
 node benchmarks/accuracy/run-act.mjs --check # Verify W3C ACT accuracy does not regress
 node benchmarks/accuracy/run-forensic.mjs --check # Verify forensic static accuracy does not regress
+node benchmarks/design-system/run.mjs --check # Verify design-system drift detection does not regress
 ```
+
+Most scripts keep their `--self-test` suite inside the script. Several scripts keep it in a sibling file instead, loaded only for `--self-test` so normal runs never parse it: `dsaf-hook.mjs` (suite in `dsaf-hook-selftest.mjs`), `fix-floor.mjs` (`fix-floor-selftest.mjs`), `generate-guardrails.mjs` (`generate-guardrails-selftest.mjs`), `audit-figma-diff.mjs` (`audit-figma-diff-selftest.mjs`), `audit-runtime.mjs` (`audit-runtime-selftest.mjs`), `audit-tokens.mjs` (`audit-tokens-selftest.mjs`), `recon.mjs` (`recon-selftest.mjs`), `doctor.mjs` (`doctor-selftest.mjs`), `audit-adoption.mjs` (`audit-adoption-selftest.mjs`), `audit-design-md.mjs` (`audit-design-md-selftest.mjs`), `ds-manifest.mjs` (`ds-manifest-selftest.mjs`), `audit-craft-slop.mjs` (`audit-craft-slop-selftest.mjs`), `generate-html-report.mjs` (`generate-html-report-selftest.mjs`), `ci-report.mjs` (`ci-report-selftest.mjs`), `audit-pipeline.mjs` (`audit-pipeline-selftest.mjs`), `audit-diff.mjs` (`audit-diff-selftest.mjs`), `compute-scorecard.mjs` (`compute-scorecard-selftest.mjs`), `update.mjs` (`update-selftest.mjs`), `classify-visual-diff.mjs` (`classify-visual-diff-selftest.mjs`) and `setup.mjs` (`setup-selftest.mjs`), all in `skill/scripts/`. Add assertions for these scripts to the sibling file. The suite receives the script's internal functions through the object built in `runSelfTest()` in the script, so a new internal a test needs is added to that object and to the destructured parameter list; node builtins and other modules are imported by the test file itself. The script's own `import.meta.url` is handed over too (for example `HOOK_MODULE_URL`), so tests that re-spawn the CLI still run the script, not the test file. Both files ship in the package, and `dsaf integrity` requires both.
+
+The static file scan, `scanUiContent` in `skill/scripts/dsaf-hook.mjs`, is a short orchestrator: it builds one per-file `ctx` object and calls named phase functions in a fixed order (`scanCssSlicesFloor`, `scanTailwindFloor`, `scanSvelteClassFloor`, `scanStyleSurfacesFloor`, `scanVideoAutoplayFloor`, `scanReflexChecks`, `scanCssMotionAndPartReflex`, `scanMarkupWave1AndA11y`, `scanJsObjectDeclarationsReflex`, then `finalizeScanResult`). The largest phase, `scanStyleSurfacesFloor` (CSS-in-JS and inline styles), is itself split into helper factories and drivers that share a per-file `styleScan` state object. A new or changed inline check belongs in the phase that already scans the same surface and tier, never in the orchestrator; [Legacy inline rules](docs/writing-a-rule.md#legacy-inline-rules) says which phase that is. Do not reorder phases or checks: findings order and dedupe depend on it.
 
 Browser verification tests resolve `playwright` and `axe-core` externally (set `NODE_PATH` to a directory containing both packages).
 
@@ -26,9 +31,9 @@ The documentation website is a standalone VitePress application under `docs/` wi
 
 1. **Test coverage:** Include at least one failing fixture and one clean control fixture for any rule change (in `tests/rules/`, the script's `--self-test`, or `benchmarks/accuracy/`).
 2. **New rule maturity:** New gating rules ship with `maturity: "experimental"` for at least one release before blocking outside `--profile strict`. See [Writing a Rule](docs/writing-a-rule.md).
-3. **Rule metadata and reference docs:** Register metadata in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`, then regenerate `docs/rules-reference.md` via `node scripts/generate-rule-docs.mjs`.
+3. **Rule metadata and reference docs:** A rule module (`skill/scripts/rules/`) carries its own metadata in `meta` and is registered with one line in `skill/scripts/rules/index.mjs`; legacy inline rules keep hand-written entries in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`. Then regenerate `docs/rules-reference.md` and the quoted rule counts via `node scripts/generate-rule-docs.mjs`.
 4. **Release notes:** Add an entry in `RELEASE_NOTES.md`; changes affecting what blocks a gate belong under "Behaviour change".
-5. **Checks passing:** `npm test`, `node benchmarks/accuracy/run-act.mjs --check`, and `node benchmarks/accuracy/run-forensic.mjs --check` must pass cleanly.
+5. **Checks passing:** `npm test`, `node benchmarks/accuracy/run-act.mjs --check`, `node benchmarks/accuracy/run-forensic.mjs --check`, and `node benchmarks/design-system/run.mjs --check` must pass cleanly.
 
 ## Contributor License Agreement
 

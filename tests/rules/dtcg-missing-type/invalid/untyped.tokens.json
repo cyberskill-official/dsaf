@@ -1,0 +1,8 @@
+{
+  "$description": "No $type anywhere.",
+  "color": {
+    "blue": {
+      "$value": "#1d4ed8"
+    }
+  }
+}

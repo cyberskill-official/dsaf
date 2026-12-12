@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
 import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
 export { formatSarif, RULE_CATALOG } from "./ci-report.mjs";
@@ -84,6 +85,11 @@ export function audit(target = ".", options = {}) {
     }
     if (opts.config.maxFileSize !== undefined && (!Number.isInteger(opts.config.maxFileSize) || opts.config.maxFileSize < 0)) {
       throw new Error("Audit option 'config.maxFileSize' must be a non-negative integer when provided.");
+    }
+    if (opts.config.customRules !== undefined) {
+      validateCustomRules(opts.config.customRules, (msg) => {
+        throw new Error(`Audit option 'config': ${msg}`);
+      });
     }
   }
   const cfgLookupDir =

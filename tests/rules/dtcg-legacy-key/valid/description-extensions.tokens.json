@@ -1,0 +1,17 @@
+{
+  "$description": "$description, $extensions and $deprecated are fine.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8",
+      "$description": "Brand",
+      "$extensions": {
+        "org.example": {
+          "value": 1,
+          "type": "x"
+        }
+      },
+      "$deprecated": false
+    }
+  }
+}

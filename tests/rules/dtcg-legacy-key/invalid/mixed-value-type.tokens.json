@@ -1,0 +1,13 @@
+{
+  "$description": "A legacy value/type token next to $value tokens.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    },
+    "legacy": {
+      "value": "#1d4ed8",
+      "type": "color"
+    }
+  }
+}

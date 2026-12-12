@@ -1,0 +1,39 @@
+{
+  "$description": "DTCG 2025.10 color objects with and without alpha and hex.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.11,
+          0.31,
+          0.85
+        ],
+        "alpha": 1,
+        "hex": "#1d4ed8"
+      }
+    },
+    "accent": {
+      "$value": {
+        "colorSpace": "oklch",
+        "components": [
+          0.62,
+          0.19,
+          259
+        ]
+      }
+    },
+    "scrim": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0,
+          0,
+          0
+        ],
+        "alpha": 0.5
+      }
+    }
+  }
+}

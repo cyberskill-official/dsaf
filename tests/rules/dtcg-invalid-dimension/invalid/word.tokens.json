@@ -1,0 +1,9 @@
+{
+  "$description": "A word is not a dimension.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "sixteen"
+    }
+  }
+}

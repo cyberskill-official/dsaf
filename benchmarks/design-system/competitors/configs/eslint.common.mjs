@@ -1,0 +1,11 @@
+import tseslint from "typescript-eslint";
+import vueParser from "vue-eslint-parser";
+import svelteParser from "svelte-eslint-parser";
+import htmlParser from "@html-eslint/parser";
+export const TS = { files: ["**/*.{ts,tsx,js,jsx}"], languageOptions: { parser: tseslint.parser, parserOptions: { ecmaFeatures: { jsx: true } } } };
+export const VUE = { files: ["**/*.vue"], languageOptions: { parser: vueParser, parserOptions: { parser: tseslint.parser } } };
+export const SVELTE = { files: ["**/*.svelte"], languageOptions: { parser: svelteParser } };
+export const HTML = { files: ["**/*.html"], languageOptions: { parser: htmlParser } };
+export const IGNORES = { ignores: ["**/node_modules/**", "**/*.css", "**/*.scss", "**/*.less", "**/*.json", "**/*.md", "**/*.svg"] };
+const CSS = new URL("./corpus/t2-tailwind/src/app.css", import.meta.url).pathname;
+export const TW_SETTINGS = { tailwindcss: { cssConfigPath: CSS }, "better-tailwindcss": { entryPoint: CSS } };

@@ -1,0 +1,12 @@
+{
+  "$description": "DTCG dimension objects allow only px and rem.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": {
+        "value": 1,
+        "unit": "em"
+      }
+    }
+  }
+}

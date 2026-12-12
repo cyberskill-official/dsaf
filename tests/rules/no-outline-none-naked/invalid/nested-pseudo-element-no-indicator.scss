@@ -1,0 +1,13 @@
+/* expect: 1 */
+.swatch {
+  &:focus-visible {
+    outline: none;
+
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      background: var(--swatch-shadow);
+    }
+  }
+}

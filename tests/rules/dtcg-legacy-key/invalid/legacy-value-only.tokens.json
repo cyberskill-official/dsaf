@@ -1,0 +1,12 @@
+{
+  "$description": "A legacy value inside a $type group.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "8px"
+    },
+    "md": {
+      "value": "16px"
+    }
+  }
+}

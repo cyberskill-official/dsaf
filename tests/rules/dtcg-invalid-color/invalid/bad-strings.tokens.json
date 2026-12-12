@@ -1,0 +1,18 @@
+{
+  "$description": "Four defects: two-digit hex, non-hex characters, rgb() channel above 255, empty string.",
+  "color": {
+    "$type": "color",
+    "a": {
+      "$value": "#12"
+    },
+    "b": {
+      "$value": "#ggg"
+    },
+    "c": {
+      "$value": "rgb(300 0 0)"
+    },
+    "d": {
+      "$value": ""
+    }
+  }
+}

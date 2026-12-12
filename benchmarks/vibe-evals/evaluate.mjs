@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Repo-Only Vibe Eval Benchmark Harness (Node ESM).
+ * DSAF — Repo-Only Vibe Eval Benchmark Harness (Node ESM).
  * Deterministic paired comparison of Baseline vs DSAF-Hardened UI/DS outputs
  * across all 4 Surface Modes using DSAF's real internal engines.
  * Zero external runtime dependencies. Strictly excluded from npm packages.
@@ -35,8 +35,9 @@ import {
   isDirectCliEntry,
 } from "../../skill/scripts/ci-report.mjs";
 import { checkTarget, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
+import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
 
-export const VIBE_EVALS_VERSION = "2026.12.5";
+export const VIBE_EVALS_VERSION = DSAF_VERSION;
 export const VIBE_EVALS_SCHEMA = "dsaf-vibe-evals/1";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));

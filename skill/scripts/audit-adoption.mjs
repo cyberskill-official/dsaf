@@ -1,18 +1,14 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Zero-Dep AST/Template Component Adoption, Prop Usage & Story Coverage Scanner.
+ * DSAF — Zero-Dep AST/Template Component Adoption, Prop Usage & Story Coverage Scanner.
  * Scans .jsx, .tsx, .vue, .svelte files for DS component adoption vs raw native interactive HTML
  * elements, prop frequencies, spread/inline-style/className overrides, deprecated props via
  * .dsaf/rules.json, and Mode S Storybook story coverage.
  * Zero external dependencies.
  */
 
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
@@ -40,7 +36,6 @@ import {
   scanStaticImportsLinear,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
-  waiverSnippetHash,
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
@@ -49,9 +44,11 @@ import {
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, isDesignSystemLibraryName } from "./recon.mjs";
-import { applyConfigRules, compileLinearGlob, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const ADOPTION_VERSION = "2026.12.5";
+export const ADOPTION_VERSION = DSAF_VERSION;
 
 const CODE_EXTS = new Set([".jsx", ".tsx", ".vue", ".svelte"]);
 const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte"];
@@ -532,6 +529,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       const realFile = resolvedEntry || safeReal(full);
       if (!isWithinDir(rootReal, realFile)) continue;
       if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
+      if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
       const realRel = toPosix(relative(rootReal, realFile));
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const rel = toPosix(relative(scanRoot, full));
@@ -1057,6 +1055,675 @@ function isNonEmptyStyleValue(attr, ext) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Wrapper-aware adoption (informational, one level deep, TSX/JSX only).
+// A local component is a design-system wrapper when the JSX it returns has a design-system component at its root
+// (after transparent wrappers such as fragments, providers, Suspense or a tooltip with exactly one element child),
+// and a raw wrapper when that root is a native element with a design-system equivalent. Every return branch must
+// agree (null/false/undefined branches are ignored); anything else is "neither" or, when it is close, "unresolved".
+// ---------------------------------------------------------------------------
+
+const WRAPPER_CODE_EXTS = new Set([".tsx", ".jsx"]);
+const WRAPPER_CONTROL_WORDS = new Set(["if", "for", "while", "switch", "catch", "with"]);
+const WRAPPER_BLOCK_WORDS = new Set(["else", "try", "finally", "do", "catch"]);
+const WRAPPER_MAX_REEXPORT_HOPS = 4;
+
+function isTransparentWrapperTag(name) {
+  if (name === "") return true; // <>...</>
+  if (/^(?:React\.)?(?:Fragment|Suspense|StrictMode)$/.test(name)) return true;
+  if (/(?:^|\.)(?:[A-Za-z0-9_$]*Provider|ErrorBoundary)$/.test(name)) return true;
+  return /^(?:Tooltip|TooltipTrigger|Tooltip\.Root|Tooltip\.Trigger)$/.test(name);
+}
+
+/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text. */
+function buildWrapperScanMask(src, markupCtx) {
+  const mask = new Uint8Array(src.length);
+  for (const [a, b] of markupCtx.jsStringSpans) mask.fill(1, a, b);
+  for (const [a, b] of markupCtx.proseSpans) mask.fill(3, a, b);
+  const tagAt = new Map();
+  for (const t of markupCtx.openTags) {
+    if (t.end > t.start) mask.fill(2, t.start, t.end);
+    tagAt.set(t.start, t);
+  }
+  return { src, mask, tagAt };
+}
+
+function wsSkip(ctx, p) {
+  while (p < ctx.src.length && /\s/.test(ctx.src[p])) p++;
+  return p;
+}
+
+/** Index of the delimiter closing the one at openIdx, counting only unmasked code. -1 when unbalanced. */
+function wrapperMatchDelim(ctx, openIdx, open, close) {
+  const { src, mask, tagAt } = ctx;
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (mask[i] === 2) {
+      const t = tagAt.get(i);
+      if (t) i = t.end - 1;
+      continue;
+    }
+    if (mask[i]) continue;
+    const ch = src[i];
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Skip a TS generic argument list starting at '<'. Returns the index after '>' or -1. */
+function wrapperSkipGeneric(src, p) {
+  let depth = 0;
+  for (let i = p; i < src.length && i < p + 400; i++) {
+    if (src[i] === "<") depth++;
+    else if (src[i] === ">" && src[i - 1] !== "=") {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (src[i] === ";") return -1;
+  }
+  return -1;
+}
+
+/** Extent and direct children of a JSX element whose open tag is `tag`. */
+function wrapperElementInfo(ctx, tag) {
+  if (tag.selfClosing) return { end: tag.end, children: [], hasText: false, hasExpr: false };
+  const { src, mask, tagAt } = ctx;
+  let depth = 1;
+  const children = [];
+  let hasText = false;
+  let hasExpr = false;
+  let i = tag.end;
+  while (i < src.length) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      if (!t) {
+        i++;
+        continue;
+      }
+      if (depth === 1) children.push(t);
+      if (!t.selfClosing) depth++;
+      i = t.end;
+      continue;
+    }
+    if (m) {
+      if (depth === 1 && /\S/.test(src[i])) hasText = true;
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (ch === "{") {
+      const e = wrapperMatchDelim(ctx, i, "{", "}");
+      if (e === -1) return null;
+      if (depth === 1 && /\S/.test(src.slice(i + 1, e))) hasExpr = true;
+      i = e + 1;
+      continue;
+    }
+    if (ch === "<" && src[i + 1] === "/") {
+      const gt = src.indexOf(">", i);
+      if (gt === -1) return null;
+      depth--;
+      i = gt + 1;
+      if (depth === 0) return { end: i, children, hasText, hasExpr };
+      continue;
+    }
+    if (depth === 1 && /\S/.test(ch)) hasText = true;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Parse a returned expression at p into branches: a JSX element, a nullish literal, or a ternary of those.
+ * Returns { branches: [{ tag } | { nullish: true }], end } or null when the expression is not one of these shapes.
+ */
+function wrapperParseBranches(ctx, p, depth = 0) {
+  if (depth > 8) return null;
+  const { src, mask, tagAt } = ctx;
+  const start = wsSkip(ctx, p);
+  let q = start;
+  let parens = 0;
+  while (src[q] === "(" && !mask[q]) {
+    parens++;
+    q = wsSkip(ctx, q + 1);
+  }
+  const closeParens = (pos) => {
+    let r = pos;
+    for (let k = 0; k < parens; k++) {
+      r = wsSkip(ctx, r);
+      if (src[r] !== ")") return -1;
+      r++;
+    }
+    return r;
+  };
+  if (src[q] === "<" && tagAt.has(q)) {
+    const tag = tagAt.get(q);
+    const info = wrapperElementInfo(ctx, tag);
+    if (!info) return null;
+    const end = closeParens(info.end);
+    if (end === -1) return null;
+    if (tag.rawTag === "" && info.children.length === 0 && !info.hasText && !info.hasExpr) return { branches: [{ nullish: true }], end };
+    return { branches: [{ tag }], end };
+  }
+  const lit = /^(?:null|false|undefined)(?![\w$])/.exec(src.slice(q, q + 10));
+  if (lit) {
+    const end = closeParens(q + lit[0].length);
+    if (end === -1) return null;
+    return { branches: [{ nullish: true }], end };
+  }
+  // Ternary: <cond> ? <branch> : <branch>
+  for (const from of parens > 0 ? [q, start] : [start]) {
+    let d = 0;
+    let qm = -1;
+    for (let i = from; i < src.length && i < from + 600; i++) {
+      const m = mask[i];
+      if (m === 2) break;
+      if (m) continue;
+      const ch = src[i];
+      if (ch === "(" || ch === "[" || ch === "{") d++;
+      else if (ch === ")" || ch === "]" || ch === "}") {
+        d--;
+        if (d < 0) break;
+      } else if (d === 0 && ch === ";") break;
+      else if (d === 0 && ch === "?" && src[i + 1] !== "." && src[i + 1] !== "?" && src[i - 1] !== "?") {
+        qm = i;
+        break;
+      }
+    }
+    if (qm === -1) continue;
+    const cons = wrapperParseBranches(ctx, qm + 1, depth + 1);
+    if (!cons) continue;
+    const colon = wsSkip(ctx, cons.end);
+    if (src[colon] !== ":") continue;
+    const alt = wrapperParseBranches(ctx, colon + 1, depth + 1);
+    if (!alt) continue;
+    if (from === q) {
+      const end = closeParens(alt.end);
+      if (end === -1) continue;
+      return { branches: [...cons.branches, ...alt.branches], end };
+    }
+    return { branches: [...cons.branches, ...alt.branches], end: alt.end };
+  }
+  return null;
+}
+
+/** Positions of `return` statements that belong to the function body [start, end) itself, not to nested functions. */
+function wrapperTopLevelReturns(ctx, start, end) {
+  const { src, mask, tagAt } = ctx;
+  const out = [];
+  const braceStack = [];
+  const parenStack = [];
+  let prevSig = "{";
+  let prevWord = "";
+  let lastParenOpen = -1;
+  const wordBefore = (idx) => {
+    let k = idx - 1;
+    while (k >= 0 && /\s/.test(src[k])) k--;
+    let j = k;
+    while (j >= 0 && /[\w$]/.test(src[j])) j--;
+    return src.slice(j + 1, k + 1);
+  };
+  const classifyBrace = () => {
+    if (prevSig === "=>") return "fn";
+    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(wordBefore(lastParenOpen)) ? "block" : "fn";
+    if (prevSig === "word" && WRAPPER_BLOCK_WORDS.has(prevWord)) return "block";
+    if (prevSig === "{" || prevSig === "}" || prevSig === ";") return "block";
+    return "obj";
+  };
+  let i = start;
+  while (i < end) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      i = t ? t.end : i + 1;
+      prevSig = ">";
+      continue;
+    }
+    if (m) {
+      prevSig = m === 1 ? '"' : "text";
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < end && /[\w$]/.test(src[j])) j++;
+      const w = src.slice(i, j);
+      if (w === "return" && src[i - 1] !== "." && braceStack.every((k) => k === "block")) out.push(i);
+      prevSig = "word";
+      prevWord = w;
+      i = j;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      prevSig = "=>";
+      i += 2;
+      continue;
+    }
+    if (ch === "(") parenStack.push(i);
+    else if (ch === ")") lastParenOpen = parenStack.length ? parenStack.pop() : -1;
+    else if (ch === "{") braceStack.push(classifyBrace());
+    else if (ch === "}") braceStack.pop();
+    prevSig = ch;
+    i++;
+  }
+  return out;
+}
+
+/** Parse a function expression (optionally inside memo()/forwardRef()) at p into its body. */
+function wrapperParseFunctionExpr(ctx, p) {
+  const { src } = ctx;
+  let q = wsSkip(ctx, p);
+  for (let hops = 0; hops < 3; hops++) {
+    const hm = /^(?:React\s*\.\s*)?(?:memo|forwardRef)\b\s*/.exec(src.slice(q, q + 40));
+    if (!hm) break;
+    q += hm[0].length;
+    if (src[q] === "<") {
+      const g = wrapperSkipGeneric(src, q);
+      if (g === -1) return null;
+      q = wsSkip(ctx, g);
+    }
+    if (src[q] !== "(") return null;
+    q = wsSkip(ctx, q + 1);
+  }
+  const asyncM = /^async\s+/.exec(src.slice(q, q + 10));
+  if (asyncM) q += asyncM[0].length;
+  const bodyFrom = (pos) => {
+    const b = wsSkip(ctx, pos);
+    if (src[b] === "{") {
+      const close = wrapperMatchDelim(ctx, b, "{", "}");
+      return close === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: close };
+    }
+    return { kind: "expr", exprStart: b };
+  };
+  const fnM = /^function\b\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*/.exec(src.slice(q, q + 80));
+  if (fnM) {
+    q += fnM[0].length;
+    if (src[q] === "<") {
+      const g = wrapperSkipGeneric(src, q);
+      if (g === -1) return null;
+      q = wsSkip(ctx, g);
+    }
+    if (src[q] !== "(") return null;
+    const close = wrapperMatchDelim(ctx, q, "(", ")");
+    if (close === -1) return null;
+    let b = close + 1;
+    while (b < src.length && b < close + 300 && (src[b] !== "{" || ctx.mask[b])) b++;
+    if (src[b] !== "{") return null;
+    const bodyClose = wrapperMatchDelim(ctx, b, "{", "}");
+    return bodyClose === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: bodyClose };
+  }
+  if (src[q] === "<") {
+    const g = wrapperSkipGeneric(src, q);
+    if (g === -1) return null;
+    q = wsSkip(ctx, g);
+  }
+  let afterParams;
+  if (src[q] === "(") {
+    const close = wrapperMatchDelim(ctx, q, "(", ")");
+    if (close === -1) return null;
+    afterParams = wsSkip(ctx, close + 1);
+    if (src[afterParams] === ":") {
+      const arrow = src.indexOf("=>", afterParams);
+      if (arrow === -1 || arrow > afterParams + 300) return null;
+      afterParams = arrow;
+    }
+  } else {
+    const idM = /^[A-Za-z_$][\w$]*\s*/.exec(src.slice(q, q + 80));
+    if (!idM) return null;
+    afterParams = q + idM[0].length;
+  }
+  if (!src.startsWith("=>", afterParams)) return null;
+  return bodyFrom(afterParams + 2);
+}
+
+/** Find component definitions and export bindings in one TSX/JSX module. */
+function wrapperFindDefinitions(ctx, relPath) {
+  const { src, mask } = ctx;
+  const defs = new Map(); // localName -> { localName, displayName, offset, body }
+  const exports = new Map(); // exportName -> localName
+  const at = (m, kwRe) => {
+    const rel = m[0].search(kwRe);
+    return m.index + (rel < 0 ? 0 : rel);
+  };
+  const addDef = (localName, displayName, offset, body) => {
+    if (!body || defs.has(localName)) return;
+    defs.set(localName, { localName, displayName, offset, body });
+  };
+  const fileStem = componentNameFromFile(relPath) || "Default";
+
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+(default[ \t]+)?)?(?:async[ \t]+)?function[ \t]+([A-Z][\w$]*)[ \t]*(?=[(<])/g)) {
+    const off = at(m, /function/);
+    if (mask[off]) continue;
+    addDef(m[3], m[3], off, wrapperParseFunctionExpr(ctx, off));
+    if (m[1]) exports.set(m[2] ? "default" : m[3], m[3]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?:async[ \t]+)?function[ \t]*(?=[(<])/g)) {
+    const off = at(m, /function/);
+    if (mask[off]) continue;
+    addDef("default", fileStem, off, wrapperParseFunctionExpr(ctx, off));
+    exports.set("default", "default");
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)[ \t]*(?::[^=\n;]+)?=(?![=>])/g)) {
+    const off = at(m, /(?:const|let|var)/);
+    if (mask[off]) continue;
+    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    if (!body) continue;
+    addDef(m[2], m[2], off, body);
+    if (m[1]) exports.set(m[2], m[2]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?=(?:React\s*\.\s*)?(?:memo|forwardRef)\b|\(|async\b)/g)) {
+    const off = at(m, /export/);
+    if (mask[off]) continue;
+    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    if (!body) continue;
+    addDef("default", fileStem, off, body);
+    exports.set("default", "default");
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?:(?:React\s*\.\s*)?(?:memo|forwardRef)\s*\(\s*)?([A-Z][\w$]*)\s*\)?\s*(?:;|$|\r?\n)/gm)) {
+    const off = at(m, /export/);
+    if (mask[off] || exports.has("default")) continue;
+    exports.set("default", m[1]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}]*)\}(?![ \t]*from\b)/g)) {
+    const off = at(m, /export/);
+    if (mask[off]) continue;
+    for (const item of m[1].split(",")) {
+      const clean = item.trim();
+      if (!clean || /^type\s/.test(clean)) continue;
+      const asM = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(clean);
+      if (asM) exports.set(asM[2] || asM[1], asM[1]);
+    }
+  }
+  return { defs, exports };
+}
+
+/** Classify one returned JSX root, looking through transparent wrappers that have exactly one element child. */
+function wrapperClassifyRoot(ctx, tag, resolveDsTag, hops = 0) {
+  const name = tag.rawTag;
+  if (isTransparentWrapperTag(name) && hops < 6) {
+    const info = wrapperElementInfo(ctx, tag);
+    if (info && info.children.length === 1 && !info.hasText && !info.hasExpr) {
+      return wrapperClassifyRoot(ctx, info.children[0], resolveDsTag, hops + 1);
+    }
+    if (name === "" || /Fragment$/.test(name)) return { kind: "none" };
+  }
+  if (!name) return { kind: "none" };
+  if (name === name.toLowerCase()) {
+    return RAW_HTML_INTERACTIVE_TAGS.has(name) ? { kind: "raw", element: name } : { kind: "none" };
+  }
+  const ds = resolveDsTag(name);
+  if (ds) return { kind: "ds", component: ds.canonicalName, source: ds.source };
+  if (/^[A-Z]/.test(name)) return { kind: "ref", name };
+  return { kind: "none" };
+}
+
+/** Classify a component definition from its body: an array of branch results, or null when not a JSX-returning component. */
+function wrapperClassifyDefinition(ctx, body, resolveDsTag) {
+  const results = [];
+  let unparsable = 0;
+  const addParsed = (parsed) => {
+    for (const b of parsed.branches) {
+      if (b.nullish) continue;
+      results.push(wrapperClassifyRoot(ctx, b.tag, resolveDsTag));
+    }
+  };
+  if (body.kind === "expr") {
+    const parsed = wrapperParseBranches(ctx, body.exprStart);
+    if (!parsed) return null;
+    addParsed(parsed);
+  } else {
+    const returns = wrapperTopLevelReturns(ctx, body.bodyStart, body.bodyEnd);
+    if (returns.length === 0) return null;
+    for (const r of returns) {
+      const parsed = wrapperParseBranches(ctx, r + 6);
+      if (!parsed) unparsable++;
+      else addParsed(parsed);
+    }
+  }
+  if (results.length === 0) return null;
+  return { results, unparsable };
+}
+
+/** Combine branch results (refs already resolved to { kind: "wrapperRef" } or { kind: "none" }) into one verdict. */
+function wrapperCombine(results, unparsable) {
+  const kinds = new Set(results.map((r) => r.kind));
+  const interesting = results.filter((r) => r.kind !== "none");
+  if (interesting.length === 0) return { kind: "none" };
+  const refs = results.filter((r) => r.kind === "wrapperRef");
+  if (refs.length > 0) {
+    return { kind: "unresolved", reason: `renders local wrapper ${refs[0].name}; wrappers of wrappers are not followed (one level only)` };
+  }
+  if (unparsable > 0) return { kind: "unresolved", reason: "a return value could not be analysed" };
+  if (kinds.size > 1) return { kind: "unresolved", reason: "return branches render different kinds of root" };
+  if (kinds.has("ds")) {
+    const ids = new Set(results.map((r) => `${r.component}\u0000${r.source}`));
+    if (ids.size > 1) {
+      return { kind: "unresolved", reason: `return branches render different design-system components (${[...new Set(results.map((r) => r.component))].join(", ")})` };
+    }
+    return { kind: "ds", component: results[0].component, source: results[0].source };
+  }
+  const els = new Set(results.map((r) => r.element));
+  if (els.size > 1) return { kind: "unresolved", reason: `return branches render different native elements (${[...els].join(", ")})` };
+  return { kind: "raw", element: results[0].element };
+}
+
+/**
+ * Collects local component definitions and their JSX uses across consumer files, then resolves wrappers one level
+ * deep. Imports are followed through relative paths, the path aliases resolveImportToRelPath understands, and
+ * barrel re-exports.
+ */
+function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readTextFn, maxFileBytes }) {
+  // resolveImportToRelPath compares against the real root, so resolve from real paths (macOS tmpdir is a symlink).
+  const scanRoot = canonSimple(scanRootIn);
+  const files = new Map(); // rel -> { abs, defs, exports, reExports, imports, tagUses }
+  const lazyMisses = new Set();
+
+  const analyseFile = ({ rel, src, markupCtx, imports, resolveDsTag }) => {
+    const abs = join(scanRoot, rel);
+    const ctx = buildWrapperScanMask(src, markupCtx);
+    const { defs, exports } = wrapperFindDefinitions(ctx, rel);
+    for (const def of defs.values()) {
+      def.line = offsetToLine(src, def.offset);
+      def.verdict = wrapperClassifyDefinition(ctx, def.body, resolveDsTag);
+      delete def.body;
+    }
+    const tagUses = new Map();
+    for (const t of markupCtx.openTags) {
+      const nm = t.rawTag;
+      if (!nm || !/^[A-Z]/.test(nm) || resolveDsTag(nm)) continue;
+      tagUses.set(nm, (tagUses.get(nm) || 0) + 1);
+    }
+    let reExports = [];
+    try {
+      reExports = extractExportedComponentsFromFile(src, rel, src, markupCtx).reExports || [];
+    } catch {
+      reExports = [];
+    }
+    files.set(rel, {
+      abs,
+      defs,
+      exports,
+      reExports,
+      imports: imports.map((imp) => ({ ...imp, resolvedRel: resolveImportToRelPath(abs, imp.source, scanRoot, existingRelSet) })),
+      tagUses,
+    });
+  };
+
+  // Barrels and other modules that were not analysed as consumer files: only their re-exports matter.
+  const getFile = (rel) => {
+    if (files.has(rel)) return files.get(rel);
+    if (lazyMisses.has(rel)) return null;
+    const abs = join(scanRoot, rel);
+    const raw = readTextWithCache(abs, readTextFn, maxFileBytes);
+    const ext = extname(rel).toLowerCase();
+    const scanned = raw === null || !/^\.(?:[jt]sx?)$/.test(ext) ? null : cleanAndMarkupOrNull(raw, { filePath: rel });
+    if (!scanned) {
+      lazyMisses.add(rel);
+      return null;
+    }
+    const { cleanComments, markupCtx } = scanned;
+    const ctx = buildWrapperScanMask(cleanComments, markupCtx);
+    const { exports } = wrapperFindDefinitions(ctx, rel);
+    let reExports = [];
+    try {
+      reExports = extractExportedComponentsFromFile(cleanComments, rel, cleanComments, markupCtx).reExports || [];
+    } catch {
+      reExports = [];
+    }
+    const imports = parseScriptImports(cleanComments, ext, markupCtx).map((imp) => ({
+      ...imp,
+      resolvedRel: resolveImportToRelPath(abs, imp.source, scanRoot, existingRelSet),
+    }));
+    const info = { abs, defs: new Map(), exports, reExports, imports, tagUses: new Map() };
+    files.set(rel, info);
+    return info;
+  };
+
+  /** Resolve `exportName` of module `rel` to a definition key `${rel}::${localName}`, or null. */
+  const resolveExport = (rel, exportName, hops = 0) => {
+    if (!rel || hops > WRAPPER_MAX_REEXPORT_HOPS) return null;
+    const info = getFile(rel);
+    if (!info) return null;
+    const local = info.exports.get(exportName);
+    if (local !== undefined) {
+      if (info.defs.has(local)) return `${rel}::${local}`;
+      for (const imp of info.imports) {
+        if (!imp.resolvedRel) continue;
+        if (imp.defaultName === local) return resolveExport(imp.resolvedRel, "default", hops + 1);
+        const nm = imp.named.find((n) => n.local === local);
+        if (nm) return resolveExport(imp.resolvedRel, nm.imported, hops + 1);
+      }
+      return null;
+    }
+    for (const re of info.reExports) {
+      if (re.exported !== exportName && re.exported !== "*") continue;
+      const target = resolveImportToRelPath(info.abs, re.fromSpec, scanRoot, existingRelSet);
+      if (!target) continue;
+      const hit = resolveExport(target, re.exported === "*" ? exportName : re.imported, hops + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  /** Resolve a JSX tag name used in module `rel` to a definition key, or null when it is not a local component. */
+  const resolveLocalTag = (rel, info, tagName) => {
+    const dot = tagName.indexOf(".");
+    if (dot > 0) {
+      const ns = tagName.slice(0, dot);
+      const member = tagName.slice(dot + 1);
+      if (member.includes(".")) return null;
+      const imp = info.imports.find((i) => i.namespaceName === ns && i.resolvedRel);
+      return imp ? resolveExport(imp.resolvedRel, member) : null;
+    }
+    for (const imp of info.imports) {
+      if (!imp.resolvedRel) continue;
+      if (imp.defaultName === tagName) return resolveExport(imp.resolvedRel, "default");
+      const nm = imp.named.find((n) => n.local === tagName);
+      if (nm) return resolveExport(imp.resolvedRel, nm.imported);
+    }
+    if (info.defs.has(tagName)) return `${rel}::${tagName}`;
+    return null;
+  };
+
+  const getDef = (key) => {
+    if (!key) return null;
+    const sep = key.lastIndexOf("::");
+    return files.get(key.slice(0, sep))?.defs.get(key.slice(sep + 2)) || null;
+  };
+
+  const finalVerdict = (key, visiting = new Set()) => {
+    const def = getDef(key);
+    if (!def) return { kind: "none" };
+    if (def.final) return def.final;
+    if (!def.verdict) {
+      def.final = { kind: "none" };
+      return def.final;
+    }
+    if (visiting.has(key)) return { kind: "none" };
+    visiting.add(key);
+    const rel = key.slice(0, key.lastIndexOf("::"));
+    const info = files.get(rel);
+    const results = def.verdict.results.map((r) => {
+      if (r.kind !== "ref") return r;
+      const refKey = resolveLocalTag(rel, info, r.name);
+      if (!refKey || refKey === key) return { kind: "none" };
+      const inner = finalVerdict(refKey, visiting);
+      return inner.kind === "none" ? { kind: "none" } : { kind: "wrapperRef", name: r.name };
+    });
+    visiting.delete(key);
+    def.final = wrapperCombine(results, def.verdict.unparsable);
+    return def.final;
+  };
+
+  const finalize = () => {
+    let analysed = 0;
+    for (const [rel, info] of files) {
+      for (const def of info.defs.values()) {
+        analysed++;
+        finalVerdict(`${rel}::${def.localName}`);
+        def.instances = 0;
+        def.useFiles = new Set();
+      }
+    }
+    for (const [rel, info] of [...files]) {
+      for (const [tagName, count] of info.tagUses) {
+        const key = resolveLocalTag(rel, info, tagName);
+        const def = getDef(key);
+        if (!def || !def.final || def.final.kind === "none") continue;
+        def.instances += count;
+        def.useFiles.add(rel);
+      }
+    }
+    const wrappers = [];
+    const rawWrappers = [];
+    const unresolved = [];
+    const byComponent = new Map();
+    let dsInstances = 0;
+    let rawHtmlInstances = 0;
+    for (const [rel, info] of files) {
+      for (const def of info.defs.values()) {
+        const v = def.final;
+        if (!v || v.kind === "none") continue;
+        const base = { name: def.displayName, file: rel, line: def.line };
+        const usage = { instances: def.instances, files: [...def.useFiles].sort() };
+        if (v.kind === "ds") {
+          wrappers.push({ ...base, component: v.component, source: v.source, ...usage });
+          dsInstances += def.instances;
+          if (def.instances > 0) byComponent.set(v.component, (byComponent.get(v.component) || 0) + def.instances);
+        } else if (v.kind === "raw") {
+          rawWrappers.push({ ...base, element: v.element, ...usage });
+          rawHtmlInstances += def.instances;
+        } else {
+          unresolved.push({ ...base, reason: v.reason, ...usage });
+        }
+      }
+    }
+    const order = (a, b) => b.instances - a.instances || a.file.localeCompare(b.file, "en") || a.name.localeCompare(b.name, "en");
+    return {
+      depth: 1,
+      localComponentsAnalysed: analysed,
+      dsInstances,
+      rawHtmlInstances,
+      byComponent: [...byComponent.entries()]
+        .map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "en")),
+      wrappers: wrappers.sort(order),
+      rawWrappers: rawWrappers.sort(order),
+      unresolved: unresolved.sort(order),
+    };
+  };
+
+  return { analyseFile, finalize };
+}
+
 /**
  * Scan a directory or file for DS component adoption, prop usage & overrides,
  * deprecated prop hits, and Mode S Storybook story coverage.
@@ -1434,6 +2101,9 @@ export function scanAdoption(targetPath, opts = {}) {
     : opts.config?.profile ||
       (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
 
+  const wrapperCollector = createWrapperCollector({ scanRoot, existingRelSet, readTextFn, maxFileBytes: effectiveMaxFileBytes });
+  let wrapperFilesSkipped = 0;
+
   for (const f of codeFiles) {
     const ext = extname(f.rel).toLowerCase();
     if (!CODE_EXTS.has(ext)) continue;
@@ -1632,6 +2302,21 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
 
+    if (WRAPPER_CODE_EXTS.has(ext)) {
+      try {
+        wrapperCollector.analyseFile({
+          rel: f.rel,
+          src: cleanComments,
+          markupCtx,
+          imports: imports.filter((imp) => !isDsImportSource(f.abs, imp.source)),
+          resolveDsTag,
+        });
+      } catch (err) {
+        if (err?.code !== "DSAF_TOO_DEEP" && !(err instanceof RangeError)) throw err;
+        wrapperFilesSkipped++;
+      }
+    }
+
     if (fileDeprecatedFindings.length > 0 || raw.includes("dsaf-ignore")) {
       const applied = applyIgnores(fileDeprecatedFindings, raw, f.rel, {
         evaluatedRules: ["dsaf/deprecated-prop-used"],
@@ -1648,6 +2333,12 @@ export function scanAdoption(targetPath, opts = {}) {
 
   const totalOpportunities = dsInstances + rawHtmlInstances;
   const componentAdoptionPct = totalOpportunities > 0 ? Number(((dsInstances / totalOpportunities) * 100).toFixed(1)) : null;
+
+  // Informational only: never feeds componentAdoptionPct or dsaf/adoption-low.
+  const indirect = { ...wrapperCollector.finalize(), filesSkipped: wrapperFilesSkipped };
+  const wrapperOpportunities = totalOpportunities + indirect.dsInstances + indirect.rawHtmlInstances;
+  const adoptionIncludingWrappers =
+    wrapperOpportunities > 0 ? Number((((dsInstances + indirect.dsInstances) / wrapperOpportunities) * 100).toFixed(1)) : null;
 
   const components = [...componentBreakdownMap.values()]
     .map((c) => {
@@ -1835,6 +2526,8 @@ export function scanAdoption(targetPath, opts = {}) {
     totalOpportunities,
     components,
     rawHtmlBreakdown,
+    adoptionIncludingWrappers,
+    indirect,
     propCensus: {
       perComponent: perComponentProps,
       propsSpreadCount,
@@ -2419,6 +3112,28 @@ export function renderAdoptionMarkdown(report) {
     lines.push("");
   }
 
+  const ind = report.indirect;
+  if (ind && (ind.wrappers?.length || ind.rawWrappers?.length || ind.unresolved?.length)) {
+    const inclStr = report.adoptionIncludingWrappers == null ? "N/A" : `${report.adoptionIncludingWrappers}%`;
+    lines.push("## Indirect adoption through local wrappers (informational)", "");
+    lines.push(
+      `- **Adoption including wrappers:** **${inclStr}** (direct ${adoptStr}; +${ind.dsInstances} design-system instances and +${ind.rawHtmlInstances} raw elements through local wrappers, one level deep; gating still uses the direct number)`
+    );
+    const fmtList = (items, fmt) => items.slice(0, 10).map(fmt).join(", ") + (items.length > 10 ? ` (+${items.length - 10} more)` : "");
+    if (ind.wrappers?.length) {
+      lines.push(`- **Design-system wrappers (${ind.wrappers.length}):** ${fmtList(ind.wrappers, (w) => `${formatMdCodeSpan(w.name, false)} -> ${formatMdCodeSpan(w.component, false)} x${w.instances}`)}`);
+    }
+    if (ind.rawWrappers?.length) {
+      lines.push(
+        `- **Local components that bypass the design system (${ind.rawWrappers.length}):** ${fmtList(ind.rawWrappers, (w) => `${formatMdCodeSpan(w.name, false)} (${formatMdCodeSpan(`<${w.element}>`, false)}, ${formatMdCodeSpan(`${w.file}:${w.line}`, false)}) x${w.instances}`)}`
+      );
+    }
+    if (ind.unresolved?.length) {
+      lines.push(`- **Unresolved (${ind.unresolved.length}):** ${fmtList(ind.unresolved, (u) => `${formatMdCodeSpan(u.name, false)} (${escMdProseInline(u.reason)})`)}`);
+    }
+    lines.push("");
+  }
+
   if (report.storyCoverage?.applicable) {
     lines.push("## Mode S Story Coverage", "");
     if (report.missingStories && report.missingStories.length > 0) {
@@ -2441,718 +3156,28 @@ export function renderAdoptionMarkdown(report) {
   return lines.join("\n");
 }
 
-function runSelfTest() {
-  const scratch = mkdtempSync(join(tmpdir(), "dsaf-adoption-test-"));
+// The self-test suite lives in audit-adoption-selftest.mjs and is loaded only for --self-test, so normal adoption runs never parse it.
+async function runSelfTest() {
+  let selfTest;
   try {
-    // 1. React/TSX Consumer Adoption + Prop Usage + Overrides + Deprecated Props + protectedFiles
-    const reactProj = join(scratch, "react-app");
-    mkdirSync(join(reactProj, ".dsaf"), { recursive: true });
-    mkdirSync(join(reactProj, "src/components/ui"), { recursive: true });
-    mkdirSync(join(reactProj, "src/pages"), { recursive: true });
-    mkdirSync(join(reactProj, "src/legacy"), { recursive: true });
-    mkdirSync(join(reactProj, "node_modules/fake-pkg"), { recursive: true });
-    mkdirSync(join(reactProj, "dist"), { recursive: true });
-
-    writeFileSync(
-      join(reactProj, "package.json"),
-      JSON.stringify({ name: "web-app", private: true, dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }, null, 2)
-    );
-    writeFileSync(
-      join(reactProj, ".dsaf/rules.json"),
-      JSON.stringify(
-        {
-          componentSources: ["@custom/ds/*"],
-          deprecatedProps: { Button: ["isPrimary", "kind"], Modal: ["isOpen"] },
-          protectedFiles: ["src/legacy/**"],
-        },
-        null,
-        2
-      )
-    );
-    // DS primitive implementation: its internal <button> must NOT inflate rawHtmlInstances
-    writeFileSync(
-      join(reactProj, "src/components/ui/button.tsx"),
-      `export function Button(props: any) { return <button className="btn" {...props} />; }\n`
-    );
-    // Protected file: must be skipped cleanly
-    writeFileSync(
-      join(reactProj, "src/legacy/LegacyPage.tsx"),
-      `export const LegacyPage = () => <div><button>Old</button><input /><select /><textarea /><dialog /><table /></div>;\n`
-    );
-    // Excluded node_modules, dist, *.stories.*, *.test.* files
-    writeFileSync(join(reactProj, "node_modules/fake-pkg/Bad.tsx"), `export const X = () => <button>NM</button>;\n`);
-    writeFileSync(join(reactProj, "dist/bundle.tsx"), `export const B = () => <button>Dist</button>;\n`);
-    writeFileSync(join(reactProj, "src/pages/Dashboard.test.tsx"), `export const T = () => <button>Test</button>;\n`);
-    writeFileSync(join(reactProj, "src/pages/Dashboard.stories.tsx"), `export const S = () => <button>Story</button>;\n`);
-
-    writeFileSync(
-      join(reactProj, "src/pages/Dashboard.tsx"),
-      [
-        `import { Button } from "@/components/ui/button";`,
-        `import { Badge, Input as DsInput } from "@acme/ui";`,
-        `import { Modal } from "@custom/ds/modal";`,
-        `// Commented <button>ignored</button>`,
-        `const rawStr = "<input type='text' />";`,
-        `export function Dashboard(props: any) {`,
-        `  return (`,
-        `    <main>`,
-        `      <Button variant="primary" size="lg" isPrimary kind="cta" {...props} style={{ color: "red" }} className="bg-red-500 p-4">Save</Button>`,
-        `      <Badge className="text-sm text-blue-600 mt-2">New</Badge>`,
-        `      <DsInput placeholder="Name" />`,
-        `      <Modal isOpen />`,
-        `      <button type="button">Raw Button</button>`,
-        `      <input type="email" />`,
-        `      <select><option>A</option></select>`,
-        `      <textarea />`,
-        `      <dialog />`,
-        `      <table />`,
-        `    </main>`,
-        `  );`,
-        `}`,
-      ].join("\n") + "\n"
-    );
-
-    const reactReport = scanAdoption(reactProj);
-    assert.equal(reactReport.schema, "dsaf-adoption/1");
-    assert.equal(reactReport.version, ADOPTION_VERSION);
-    assert.equal(reactReport.dsInstances, 4, `Expected 4 DS usages, got ${reactReport.dsInstances}`);
-    assert.equal(reactReport.rawHtmlInstances, 6, `Expected 6 raw HTML elements, got ${reactReport.rawHtmlInstances}`);
-    assert.equal(reactReport.totalOpportunities, 10);
-    assert.equal(reactReport.componentAdoptionPct, 40);
-    assert.equal(reactReport.propsSpreadCount, 1);
-    assert.equal(reactReport.inlineStyleOverrides, 1);
-    assert.equal(reactReport.classNameColorSpacingOverrides, 2);
-    assert.equal(reactReport.deprecatedPropHits, 3);
-    assert.deepEqual(reactReport.protectedFilesSkipped, ["src/legacy/LegacyPage.tsx"]);
-
-    const btnEntry = reactReport.components.find((c) => c.name === "Button");
-    assert.ok(btnEntry, "Button breakdown must exist");
-    assert.equal(btnEntry.count, 1);
-    assert.deepEqual(btnEntry.files, ["src/pages/Dashboard.tsx"]);
-    assert.equal(btnEntry.props.variant, 1);
-    assert.equal(btnEntry.props.size, 1);
-    assert.equal(btnEntry.propsSpreadCount, 1);
-    assert.equal(btnEntry.inlineStyleOverrides, 1);
-    assert.equal(btnEntry.classNameColorSpacingOverrides, 1);
-    assert.equal(btnEntry.deprecatedPropHits, 2);
-
-    const inputEntry = reactReport.components.find((c) => c.name === "Input");
-    assert.ok(inputEntry && inputEntry.count === 1, "Aliased import Input as DsInput must map to canonical Input");
-
-    const depFindings = reactReport.findings.filter((f) => f.ruleId === "dsaf/deprecated-prop-used");
-    assert.equal(depFindings.length, 3);
-    assert.ok(depFindings.every((f) => f.tier === "reflex" && f.severity === "warning"));
-
-    const lowAdoptionFinding = reactReport.findings.find((f) => f.ruleId === "dsaf/adoption-low");
-    assert.ok(lowAdoptionFinding, "40% adoption on 10 opportunities must emit dsaf/adoption-low");
-    assert.equal(lowAdoptionFinding.tier, "finish");
-    assert.equal(lowAdoptionFinding.severity, "note");
-    assert.equal(reactReport.findings.some((f) => f.ruleId === "dsaf/story-coverage-gap"), false, "Mode C app must not emit story-coverage-gap");
-
-    // 1b. Inline dsaf-ignore waiver + dynamic className helper + namespace/compound components + empty style={{}}
-    const advProj = join(scratch, "adv-react");
-    mkdirSync(join(advProj, "src"), { recursive: true });
-    mkdirSync(join(advProj, ".dsaf"), { recursive: true });
-    writeFileSync(join(advProj, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: ["kind"] } }));
-    writeFileSync(
-      join(advProj, "src/Adv.tsx"),
-      [
-        `import * as UI from "@scope/ui";`,
-        `import { Dialog } from "@acme/ui";`,
-        `import { cn } from "./cn";`,
-        `export function Adv({ active }: { active: boolean }) {`,
-        `  return (`,
-        `    <Dialog.Root>`,
-        `      <Dialog.Trigger className={cn("font-bold", active && "bg-blue-600 p-4")} style={{}}>`,
-        `        {/* dsaf-ignore dsaf/deprecated-prop-used -- legacy migration tracked in sprint 12 */}`,
-        `        <UI.Button kind="ghost" style={undefined}>Ok</UI.Button>`,
-        `      </Dialog.Trigger>`,
-        `      <button>Small Miss</button>`,
-        `    </Dialog.Root>`,
-        `  );`,
-        `}`,
-      ].join("\n") + "\n"
-    );
-    const advReport = scanAdoption(advProj);
-    assert.equal(advReport.mode, "C", "Consumer using @scope/ui without Mode S package must classify as Mode C");
-    assert.equal(advReport.dsInstances, 3, "Must count Dialog.Root, Dialog.Trigger, and UI.Button");
-    assert.equal(advReport.rawHtmlInstances, 1);
-    assert.equal(advReport.inlineStyleOverrides, 0, "Empty style={{}} and style={undefined} must not count as overrides");
-    assert.equal(advReport.classNameColorSpacingOverrides, 1, "Dynamic className={cn(...)} with bg-blue-600 p-4 must be detected");
-    assert.equal(advReport.waivedFindings.length, 1, "Inline dsaf-ignore must waive dsaf/deprecated-prop-used cleanly");
-    assert.equal(advReport.findings.some((f) => f.ruleId === "dsaf/adoption-low"), false, "totalOpportunities < 10 must NOT emit dsaf/adoption-low");
-
-    // 2. Vue & Svelte Templates (PascalCase + kebab-case + directives + spreads + overrides + deprecatedProps)
-    const sfcProj = join(scratch, "sfc-app");
-    mkdirSync(join(sfcProj, ".dsaf"), { recursive: true });
-    mkdirSync(join(sfcProj, "src/views"), { recursive: true });
-    writeFileSync(
-      join(sfcProj, ".dsaf/rules.json"),
-      JSON.stringify({ deprecatedProps: { DsButton: ["isPrimary"], Select: ["kind"] } })
-    );
-    writeFileSync(
-      join(sfcProj, "src/views/Profile.vue"),
-      [
-        `<script setup lang="ts">`,
-        `import { ref } from "vue";`,
-        `import { DsButton, DsInput } from "@acme/ui";`,
-        `const list = ref<Array<string>>([]);`,
-        `const extra = { size: "sm" };`,
-        `</script>`,
-        `<template>`,
-        `  <section>`,
-        `    <DsButton variant="solid" :disabled="false" v-bind="extra" :style="{ color: 'blue' }" class="bg-amber-500 px-4">Save</DsButton>`,
-        `    <ds-button is-primary>Legacy</ds-button>`,
-        `    <ds-input v-model="name" />`,
-        `    <button type="button">Raw Vue</button>`,
-        `  </section>`,
-        `</template>`,
-      ].join("\n") + "\n"
-    );
-    writeFileSync(
-      join(sfcProj, "src/views/Settings.svelte"),
-      [
-        `<script lang="ts">`,
-        `  import { Button } from "$lib/components/ui/button";`,
-        `  import { Select } from "@scope/ui";`,
-        `  export let disabled = false;`,
-        `</script>`,
-        `<Button {disabled} {...$$restProps} style:color="red" class:bg-red-500={true}>Apply</Button>`,
-        `<Select kind="legacy" class="m-2" />`,
-        `<textarea />`,
-        `<dialog />`,
-      ].join("\n") + "\n"
-    );
-    const sfcReport = scanAdoption(sfcProj);
-    assert.equal(sfcReport.dsInstances, 5, `Expected 5 SFC DS usages (3 Vue + 2 Svelte), got ${sfcReport.dsInstances}`);
-    assert.equal(sfcReport.rawHtmlInstances, 3, `Expected 3 SFC raw HTML tags, got ${sfcReport.rawHtmlInstances}`);
-    assert.equal(sfcReport.propsSpreadCount, 2, "Must detect Vue v-bind and Svelte {...$$restProps}");
-    assert.equal(sfcReport.inlineStyleOverrides, 2, "Must detect Vue :style and Svelte style:color");
-    assert.equal(sfcReport.classNameColorSpacingOverrides, 3, "Must detect Vue class, Svelte class:, and Svelte class overrides");
-    assert.equal(sfcReport.deprecatedPropHits, 2, "Must detect Vue kebab-case is-primary and Svelte kind");
-
-    // 3. Mode S Story Coverage (packages/*/src/** + barrel exports + *.stories.(ts|tsx|mdx))
-    const dsProj = join(scratch, "ds-monorepo");
-    mkdirSync(join(dsProj, "packages/ui/src"), { recursive: true });
-    mkdirSync(join(dsProj, "apps/web/src"), { recursive: true });
-    writeFileSync(
-      join(dsProj, "packages/ui/package.json"),
-      JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts", keywords: ["design-system"] })
-    );
-    writeFileSync(
-      join(dsProj, "packages/ui/src/index.ts"),
-      `export { Button } from "./Button";\nexport { Input } from "./Input";\nexport { Modal } from "./Modal";\n`
-    );
-    writeFileSync(join(dsProj, "packages/ui/src/Button.tsx"), `export function Button() { return <button>Btn</button>; }\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Button.stories.tsx"), `import { Button } from "./Button";\nexport default { component: Button };\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Input.tsx"), `export const Input = () => <input />;\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Input.stories.mdx"), `import { Input } from "./index";\n<Meta title="Input" component={Input} />\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Card.vue"), `<template><div>Card</div></template>\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Card.stories.ts"), `import Card from "./Card.vue";\nexport default { component: Card };\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Modal.tsx"), `export function Modal() { return <dialog />; }\n`);
-    writeFileSync(join(dsProj, "packages/ui/src/Table.svelte"), `<table />\n`);
-    writeFileSync(
-      join(dsProj, "apps/web/src/App.tsx"),
-      `import { Button } from "../../../packages/ui/src/Button";\nexport const App = () => <Button />;\n`
-    );
-
-    const dsReport = scanAdoption(dsProj);
-    assert.equal(dsReport.storyCoverage.applicable, true);
-    assert.equal(dsReport.exportedComponentsCount, 5, `Expected 5 exported components, got ${dsReport.exportedComponentsCount}`);
-    assert.equal(dsReport.coveredComponentsCount, 3, `Expected 3 covered components, got ${dsReport.coveredComponentsCount}`);
-    assert.equal(dsReport.storyCoveragePct, 60);
-    assert.deepEqual(dsReport.missingStories, ["Modal", "Table"]);
-    assert.equal(dsReport.dsInstances, 1, "Consumer apps/web must count packages/ui/src/Button import");
-    assert.equal(dsReport.rawHtmlInstances, 0, "Mode S DS primitive internals must not count as consumer raw HTML");
-    const storyGap = dsReport.findings.find((f) => f.ruleId === "dsaf/story-coverage-gap");
-    assert.ok(storyGap && storyGap.tier === "finish" && storyGap.severity === "note");
-
-    // Adding Modal.stories.tsx raises coverage to 4/5 = 80% -> no story-coverage-gap
-    writeFileSync(join(dsProj, "packages/ui/src/Modal.stories.tsx"), `import { Modal } from "@acme/ui";\nexport default { component: Modal };\n`);
-    const dsPass = scanAdoption(dsProj);
-    assert.equal(dsPass.storyCoveragePct, 80);
-    assert.deepEqual(dsPass.missingStories, ["Table"]);
-    assert.equal(dsPass.findings.some((f) => f.ruleId === "dsaf/story-coverage-gap"), false);
-
-    // 4. Symlink escape protection & --scope containment
-    const outsideDir = join(scratch, "outside-secret");
-    mkdirSync(outsideDir, { recursive: true });
-    writeFileSync(join(outsideDir, "Outside.tsx"), `export const O = () => <button>Leak</button>;\n`);
-    symlinkSync(outsideDir, join(dsProj, "apps/web/src/escaped"));
-    const scopedWeb = scanAdoption(dsProj, { scope: "apps/web" });
-    assert.equal(scopedWeb.rawHtmlInstances, 0, "Symlink escaping root must be skipped");
-    assert.equal(scopedWeb.dsInstances, 1);
-    assert.throws(() => scanAdoption(dsProj, { scope: "../outside-secret" }), /escapes target root/i);
-
-    // 5. Markdown rendering & CLI checks
-    const md = renderAdoptionMarkdown(reactReport);
-    assert.match(md, /DSAF Component Adoption & Story Coverage Report/);
-    assert.match(md, /40%/);
-    assert.match(md, /dsaf\/deprecated-prop-used/);
-
-    const selfScript = fileURLToPath(import.meta.url);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--bogus-flag"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--help"], { encoding: "utf8" }).status, 0);
-    assert.equal(spawnSync(process.execPath, [selfScript, dsProj, "--scope", "../outside-secret"], { encoding: "utf8" }).status, 2);
-
-    const outJson = join(scratch, "adoption-out.json");
-    const cliRun = spawnSync(process.execPath, [selfScript, reactProj, "--json", "--out", outJson], { encoding: "utf8" });
-    assert.equal(cliRun.status, 0, `CLI run failed: ${cliRun.stderr}`);
-    assert.equal(JSON.parse(cliRun.stdout).componentAdoptionPct, 40);
-    assert.equal(JSON.parse(readFileSync(outJson, "utf8")).deprecatedPropHits, 3);
-
-    const scopeCli = spawnSync(process.execPath, [selfScript, dsProj, "--scope", "apps/web", "--json"], { encoding: "utf8" });
-    assert.equal(scopeCli.status, 0, `CLI --scope failed: ${scopeCli.stderr}`);
-    assert.equal(JSON.parse(scopeCli.stdout).scope, "apps/web");
-
-    // 6. Wave 7: Mode S Engineering Discipline & registry.json schema checks
-    {
-      const entDir = join(scratch, "mode-s-enterprise");
-      mkdirSync(join(entDir, "packages/ui/src"), { recursive: true });
-      mkdirSync(join(entDir, "dist"), { recursive: true });
-      writeFileSync(
-        join(entDir, "package.json"),
-        JSON.stringify({
-          name: "@acme/ui",
-          dependencies: { "framer-motion": "^11.0.0", gsap: "^3.12.0" },
-          peerDependencies: { "lucide-react": "^0.400.0" },
-          peerDependenciesMeta: { "lucide-react": { optional: true } },
-        })
-      );
-      writeFileSync(
-        join(entDir, "packages/ui/src/index.ts"),
-        '"use client";\nimport { Check } from "lucide-react";\nexport { Button } from "./Button";\nexport { Card } from "./Card";\nexport const Icon = Check;\n'
-      );
-      writeFileSync(
-        join(entDir, "registry.json"),
-        JSON.stringify({
-          name: "acme",
-          items: [{ name: "button", type: "registry:ui", files: [{ path: "../escape/Button.tsx", type: "registry:ui" }] }],
-        })
-      );
-      // Generate > 30 KB incompressible random-like CSS so gzip stays > 30 KB
-      const bloatCss = Array.from({ length: 4000 }, (_, i) => `.c${i}_${(i * 2654435761) >>> 0}{color:#${(i % 900) + 100}}`).join("\n");
-      writeFileSync(join(entDir, "dist/theme.css"), bloatCss);
-
-      const entRes = auditModeSEngineeringDiscipline(entDir, { mode: "S" });
-      assert.equal(entRes.passed, false);
-      const entRules = new Set(entRes.findings.map((f) => f.ruleId));
-      assert.ok(entRules.has("dsaf/rsc-barrel-use-client"), "Expected rsc-barrel-use-client");
-      assert.ok(entRules.has("dsaf/optional-peer-leak"), "Expected optional-peer-leak");
-      // The test/fixture filter looks at the path inside the repo: a repo that itself lives under tests/ is still scanned.
-      const nestRoot = mkdtempSync(join(tmpdir(), "dsaf-nested-"));
-      const nestedEnt = join(nestRoot, "tests", "ent");
-      cpSync(entDir, nestedEnt, { recursive: true });
-      try {
-        assert.ok(auditModeSEngineeringDiscipline(nestedEnt, { mode: "S" }).findings.some((x) => x.ruleId === "dsaf/rsc-barrel-use-client"), "repo under a tests/ directory must still be scanned");
-      } finally {
-        rmSync(nestRoot, { recursive: true, force: true });
-      }
-      assert.ok(entRules.has("dsaf/duplicate-animation-lib"), "Expected duplicate-animation-lib");
-      assert.ok(entRules.has("dsaf/bundle-gzip-budget"), "Expected bundle-gzip-budget");
-      assert.ok(entRules.has("dsaf/registry-schema-invalid"), "Expected registry-schema-invalid");
-
-      // Clean Mode S package with valid registry.json & small CSS
-      const cleanEnt = join(scratch, "mode-s-clean");
-      mkdirSync(join(cleanEnt, "packages/ui/src"), { recursive: true });
-      writeFileSync(join(cleanEnt, "package.json"), JSON.stringify({ name: "@acme/clean", dependencies: { motion: "^11.0.0" } }));
-      writeFileSync(join(cleanEnt, "packages/ui/src/index.ts"), 'export { Button } from "./Button";\nexport { Card } from "./Card";\n');
-      writeFileSync(
-        join(cleanEnt, "registry.json"),
-        JSON.stringify({
-          name: "acme",
-          items: [{ name: "button", type: "registry:ui", files: [{ path: "packages/ui/src/Button.tsx", type: "registry:ui" }] }],
-        })
-      );
-      const cleanRes = auditModeSEngineeringDiscipline(cleanEnt, { mode: "S" });
-      assert.equal(cleanRes.passed, true);
-      assert.equal(cleanRes.findings.length, 0);
-
-      // Wave 8: Transitive 2-hop optional-peer leak via barrel + import type negative check
-      const transDir = join(scratch, "mode-s-transitive-peer");
-      mkdirSync(join(transDir, "src"), { recursive: true });
-      writeFileSync(
-        join(transDir, "package.json"),
-        JSON.stringify({
-          name: "@acme/charts",
-          main: "src/entry.ts",
-          peerDependencies: { recharts: "^2.12.0" },
-          peerDependenciesMeta: { recharts: { optional: true } },
-        })
-      );
-      writeFileSync(join(transDir, "src/entry.ts"), 'export { Chart } from "./chart.js";\n');
-      writeFileSync(join(transDir, "src/chart.ts"), 'import { LineChart } from "recharts";\nexport const Chart = LineChart;\n');
-      const transRes = auditModeSEngineeringDiscipline(transDir, { mode: "S" });
-      const transLeak = transRes.findings.find((f) => f.ruleId === "dsaf/optional-peer-leak");
-      assert.ok(transLeak, "Expected transitive dsaf/optional-peer-leak from src/entry.ts -> src/chart.ts -> recharts");
-      assert.match(transLeak.message, /src\/chart\.ts/);
-
-      const typeOnlyDir = join(scratch, "mode-s-typeonly-peer");
-      mkdirSync(join(typeOnlyDir, "src"), { recursive: true });
-      writeFileSync(
-        join(typeOnlyDir, "package.json"),
-        JSON.stringify({
-          name: "@acme/types-only",
-          main: "src/index.ts",
-          peerDependencies: { recharts: "^2.12.0" },
-          peerDependenciesMeta: { recharts: { optional: true } },
-        })
-      );
-      writeFileSync(join(typeOnlyDir, "src/index.ts"), 'import type { LineProps } from "recharts";\nexport type ChartProps = LineProps;\n');
-      const typeOnlyRes = auditModeSEngineeringDiscipline(typeOnlyDir, { mode: "S" });
-      assert.equal(typeOnlyRes.optionalPeerLeaks.length, 0, "import type of optional peer must not trigger dsaf/optional-peer-leak");
-    }
-
-    // 7. R3.2 Cache Hooks (`recon`, `precollectedFiles`, `readText`) parity in `scanAdoption`
-    {
-      const precollected = collectWorkspaceFiles(dsProj, false).map((f) => ({
-        abs: f.abs,
-        full: f.abs,
-        rel: f.rel,
-        ext: extname(f.rel).toLowerCase(),
-        real: safeReal(f.abs),
-      }));
-      let cacheHits = 0;
-      const textMap = new Map();
-      const cachedReadText = (absPath, maxBytes = 1_000_000) => {
-        cacheHits++;
-        if (!textMap.has(absPath)) textMap.set(absPath, safeReadText(absPath, maxBytes));
-        return textMap.get(absPath);
-      };
-      const cachedDsPass = scanAdoption(dsProj, {
-        recon: { recommendedMode: "S" },
-        precollectedFiles: precollected,
-        readText: cachedReadText,
-      });
-      assert.deepEqual(cachedDsPass, dsPass, "scanAdoption with recon/precollectedFiles/readText must match baseline");
-      assert.ok(cacheHits >= 4, "scanAdoption should route file reads through opts.readText");
-
-      const cachedScoped = scanAdoption(dsProj, {
-        scope: "apps/web",
-        recon: { recommendedMode: "S" },
-        precollectedFiles: precollected,
-        readText: cachedReadText,
-      });
-      assert.deepEqual(cachedScoped, scopedWeb, "Scoped scanAdoption with precollectedFiles/readText must match baseline");
-    }
-
-    // B7(d): adoption reports recon's verdict; a single file falls back to the same classifier.
-    {
-      const b7Dir = join(scratch, "b7-shared");
-      mkdirSync(join(b7Dir, "src"), { recursive: true });
-      writeFileSync(join(b7Dir, "package.json"), JSON.stringify({ name: "example-c", dependencies: { "@test/ui": "1.0.0" } }));
-      writeFileSync(join(b7Dir, "src/App.tsx"), 'import { Button } from "@test/ui";\nexport const App = () => <Button>Save</Button>;\n');
-      assert.equal(scanAdoption(b7Dir).mode, analyzeDirectory(b7Dir).recommendedMode, "B7(d): adoption and recon agree on the mode");
-      assert.equal(scanAdoption(b7Dir).mode, "C");
-      assert.equal(scanAdoption(join(b7Dir, "src/App.tsx")).mode, "C", "B7(d): single file with a rendered DS import");
-      writeFileSync(join(b7Dir, "src/App.tsx"), 'export const App = () => <button type="button">Save</button>;\n');
-      assert.equal(scanAdoption(b7Dir).mode, analyzeDirectory(b7Dir).recommendedMode);
-      assert.equal(scanAdoption(b7Dir).mode, "P");
-    }
-
-    {
-      // A malformed .dsaf/rules.json cannot put a line of its own or a terminal sequence into the error text.
-      const escDir = join(scratch, "rules-esc");
-      mkdirSync(join(escDir, ".dsaf"), { recursive: true });
-      writeFileSync(join(escDir, ".dsaf", "rules.json"), "x" + String.fromCharCode(10) + "::error::R" + String.fromCharCode(27) + "[2J");
-      assert.throws(() => scanAdoption(escDir), (err) => /Invalid JSON in .*rules\.json/.test(err.message) && !/[\u0000-\u001f\u007f-\u009f]/.test(err.message));
-
-      // Round 4 ReDoS regression: pathological protectedFiles & componentSources globs complete linearly
-      const redosDir = join(scratch, "r4-redos-adopt");
-      mkdirSync(join(redosDir, ".dsaf"), { recursive: true });
-      mkdirSync(join(redosDir, "src"), { recursive: true });
-      writeFileSync(
-        join(redosDir, ".dsaf/rules.json"),
-        JSON.stringify({ componentSources: ["************x"], protectedFiles: ["****a****b****c****d"] })
-      );
-      writeFileSync(
-        join(redosDir, "src/App.tsx"),
-        `import { Button } from "${"a".repeat(28)}";\nexport function App() { return <Button />; }\n`
-      );
-      const t0 = Date.now();
-      scanAdoption(redosDir);
-      assert.ok(Date.now() - t0 < 5000, "adoption globs must execute in linear time without ReDoS");
-
-      // R7-SEC-M3: escaping symlinked registry.json must NEVER be read or parsed
-      const regOutside = join(scratch, "r7-reg-outside.json");
-      writeFileSync(regOutside, JSON.stringify({ name: "leaked-external-name", items: [] }));
-      const regRepo = join(scratch, "r7-reg-repo");
-      mkdirSync(regRepo, { recursive: true });
-      let regSymOk = true;
-      try {
-        symlinkSync(regOutside, join(regRepo, "registry.json"));
-      } catch {
-        regSymOk = false;
-      }
-      if (regSymOk) {
-        const regRes = validateRegistryJson(regRepo);
-        assert.equal(regRes.valid, false);
-        assert.deepEqual(regRes.errors, ["registry.json symlink escapes repository root"]);
-      }
-
-      // R9-ENG-M1 & R9-ENG-M7: scoped Mode S engineering discipline + dist/ ignores + maxFileSize + ..bad filename safety
-      const sRoot = join(scratch, "r9-scoped-mode-s");
-      mkdirSync(join(sRoot, "dist"), { recursive: true });
-      mkdirSync(join(sRoot, "packages/ds/src"), { recursive: true });
-      mkdirSync(join(sRoot, "packages/ds/dist"), { recursive: true });
-      writeFileSync(join(sRoot, "dist/root-oversize.js"), Array.from({ length: 8000 }, (_, i) => `export const v${i} = ${i};`).join("\n"));
-      writeFileSync(join(sRoot, "packages/ds/registry.json"), JSON.stringify({ items: [] }));
-      writeFileSync(join(sRoot, "packages/ds/dist/bundle.js"), Array.from({ length: 8000 }, (_, i) => `export const x${i} = "${i}_${(i * 7919).toString(36)}";`).join("\n"));
-      writeFileSync(join(sRoot, "packages/ds/src/Button.tsx"), "export function Button() { return <button>ok</button>; }\n");
-      const scopedRep = scanAdoption(sRoot, { scope: "packages/ds", mode: "S" });
-      assert.ok(scopedRep.findings.some((f) => f.ruleId === "dsaf/registry-schema-invalid" && f.file === "registry.json"));
-      assert.ok(!scopedRep.findings.some((f) => String(f.file).includes("root-oversize")));
-      const ignoredRep = scanAdoption(sRoot, {
-        scope: "packages/ds",
-        mode: "S",
-        config: { ignores: ["packages/ds/dist/**", "packages/ds/registry.json"] },
-      });
-      assert.ok(!ignoredRep.findings.some((f) => f.ruleId === "dsaf/bundle-gzip-budget"));
-      assert.ok(!ignoredRep.findings.some((f) => f.ruleId === "dsaf/registry-schema-invalid"));
-      // maxFileSize & ..bad filename must still be processed normally when not ignored
-      const sizeRepo = join(scratch, "r9-size-dotdot");
-      mkdirSync(join(sizeRepo, "src"), { recursive: true });
-      writeFileSync(join(sizeRepo, "src/..bad.tsx"), "export function App() { return <button>raw</button>; }\n");
-      const badNameRep = scanAdoption(sizeRepo, { config: { ignores: ["ignored/**"], maxFileSize: 2048 } });
-      assert.equal(badNameRep.rawHtmlInstances, 1, "..bad.tsx inside target must not be skipped as parent traversal");
-      const smallLimitRep = scanAdoption(sizeRepo, { config: { maxFileSize: 16 } });
-      assert.equal(smallLimitRep.rawHtmlInstances, 0, "files exceeding config.maxFileSize must be skipped");
-
-      // R10-ENG-H3/L1 & R10-SEC-M8/M9: --scope ..sub, maxFileBytes: 0, linear import scanner, >20MB dist skip, CLI policy/waivers
-      const r10Adopt = join(scratch, "r10-adopt");
-      mkdirSync(join(r10Adopt, "..sub"), { recursive: true });
-      mkdirSync(join(r10Adopt, "src"), { recursive: true });
-      mkdirSync(join(r10Adopt, ".dsaf"), { recursive: true });
-      writeFileSync(join(r10Adopt, "..sub/Comp.tsx"), "export function Comp() { return <button>raw</button>; }\n");
-      const dotScopeRep = scanAdoption(r10Adopt, { scope: "..sub" });
-      assert.equal(dotScopeRep.scope, "..sub", "R10-ENG-H6: --scope ..sub must not be stripped as traversal");
-      assert.equal(dotScopeRep.rawHtmlInstances, 1);
-
-      writeFileSync(join(r10Adopt, "src/big.tsx"), `${"// pad\n".repeat(180_000)}export function Big() { return <button>big</button>; }\n`);
-      const tBig0 = Date.now();
-      const unlimRep = scanAdoption(r10Adopt, { scope: "src", maxFileBytes: 0 });
-      assert.ok(Date.now() - tBig0 < 5000, "R12-SEC: 180k comment-line file must scan linearly in <5000ms");
-      assert.equal(unlimRep.rawHtmlInstances, 1, "R10-ENG-L1: maxFileBytes: 0 must scan files larger than 1MB");
-
-      const tImp0 = performance.now();
-      parseScriptImports("import x\n".repeat(20_000), ".tsx", { proseSpans: [], jsStringSpans: [] });
-      assert.ok(performance.now() - tImp0 < 2500, "R10-SEC-M8: 20k incomplete imports must scan in <2500ms");
-      const r10ModeSLib = join(scratch, "r10-mode-s-imp");
-      mkdirSync(join(r10ModeSLib, "src"), { recursive: true });
-      writeFileSync(join(r10ModeSLib, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
-      writeFileSync(join(r10ModeSLib, "src/index.ts"), `${"import x\n".repeat(20_000)}export const ok = 1;\n`);
-      const tExp0 = performance.now();
-      scanAdoption(r10ModeSLib, { mode: "S" });
-      assert.ok(performance.now() - tExp0 < 5000, "R10-SEC-M8: extractRuntimeSpecifiers on 20k unclosed imports must finish in <5000ms");
-
-      const r10CliReg = join(scratch, "r10-adopt-cli");
-      mkdirSync(join(r10CliReg, "src"), { recursive: true });
-      writeFileSync(join(r10CliReg, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
-      writeFileSync(join(r10CliReg, "registry.json"), JSON.stringify({ items: [] }));
-      writeFileSync(join(r10CliReg, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/registry-schema-invalid": "off" } }));
-      const cliOffReg = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r10CliReg, "--json"], { encoding: "utf8" });
-      assert.equal(cliOffReg.status, 0, `R10-ENG-H3: adoption CLI must honor config.rules=off: ${cliOffReg.stderr}`);
-      assert.equal(JSON.parse(cliOffReg.stdout).passed, true);
-    }
-
-    // R11-ENG-H2, R11-ENG-H1, R11-ENG-L9: scoped Mode S waivers, explicit --config lock rejection, single-file ignores
-    {
-      const r11Ad = join(scratch, "r11-ad");
-      mkdirSync(join(r11Ad, ".git"), { recursive: true });
-      mkdirSync(join(r11Ad, "packages/web/.dsaf"), { recursive: true });
-      mkdirSync(join(r11Ad, "packages/web/src"), { recursive: true });
-      writeFileSync(join(r11Ad, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] }));
-      writeFileSync(join(r11Ad, "packages/web/package.json"), JSON.stringify({ name: "@acme/web", exports: "./src/index.ts" }));
-      writeFileSync(join(r11Ad, "packages/web/registry.json"), JSON.stringify({ items: [] }));
-      writeFileSync(join(r11Ad, "packages/web/src/Page.tsx"), "export function Page(){ return <button>Hi</button>; }\n");
-      writeFileSync(
-        join(r11Ad, "packages/web/dsaf.config.json"),
-        JSON.stringify({ profile: "strict", allowFloorWaivers: true, locked: ["profile"] })
-      );
-      writeFileSync(
-        join(r11Ad, "packages/web/.dsaf/waivers.json"),
-        JSON.stringify({
-          waivers: [{
-            rule: "dsaf/registry-schema-invalid",
-            files: ["registry.json"],
-            owner: "team-ui",
-            approvedBy: "lead",
-            expires: "2099-01-01",
-            reason: "Approved legacy Mode S registry exception",
-          }],
-        })
-      );
-      const scopedAdRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Ad, "--scope", "packages/web", "--json"], { encoding: "utf8" });
-      assert.equal(scopedAdRes.status, 0, `R11-ENG-H2: scoped Mode S waiver should pass: ${scopedAdRes.stdout}\n${scopedAdRes.stderr}`);
-      assert.equal(JSON.parse(scopedAdRes.stdout).waivedFindings.length >= 1, true, "R11-ENG-H2: scoped registry waiver must be applied");
-
-      writeFileSync(join(r11Ad, "lax.json"), JSON.stringify({ profile: "wcag22-aa" }));
-      const lockAdRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r11Ad, "--scope", "packages/web", "--config", join(r11Ad, "lax.json"), "--json"], { encoding: "utf8" });
-      assert.equal(lockAdRes.status, 2, "R11-ENG-H1: explicit --config must not bypass locked package config");
-
-      writeFileSync(join(r11Ad, "dsaf.config.json"), JSON.stringify({ ignores: ["packages/web/src/**"] }));
-      const ignSingleAd = scanAdoption(join(r11Ad, "packages/web/src/Page.tsx"), { config: loadConfig(r11Ad) });
-      assert.equal(ignSingleAd.filesScanned.consumerFiles, 0, "R11-ENG-L9: single-file scanAdoption must honor config.ignores");
-      assert.equal(ignSingleAd.filesScanned.total, 0, "R11-ENG-L9: ignored single file must not be counted in filesScanned.total");
-
-      // R14-ENG-M1: single-file scanAdoption must match central file+snippetHash and glob waivers cleanly
-      const r14SingleDir = join(scratch, "r14-ad-single");
-      mkdirSync(join(r14SingleDir, ".git"), { recursive: true });
-      mkdirSync(join(r14SingleDir, "src"), { recursive: true });
-      mkdirSync(join(r14SingleDir, ".dsaf"), { recursive: true });
-      writeFileSync(join(r14SingleDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "1.0.0" } }));
-      writeFileSync(join(r14SingleDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: [{ prop: "legacy", replacement: "variant" }] } }));
-      const r14SingleFile = join(r14SingleDir, "src/Single.tsx");
-      const r14BadLine = "export const Single = () => <Button legacy />;";
-      writeFileSync(r14SingleFile, `import { Button } from "@acme/ui";\n${r14BadLine}\n`);
-      const r14PreScan = scanAdoption(r14SingleFile);
-      assert.equal(r14PreScan.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), true, "R14-ENG-M1: fixture must emit deprecated-prop-used");
-      const r14Hash = waiverSnippetHash(r14BadLine);
-      writeFileSync(
-        join(r14SingleDir, ".dsaf/waivers.json"),
-        JSON.stringify({
-          waivers: [
-            { rule: "dsaf/deprecated-prop-used", file: "src/Single.tsx", snippetHash: r14Hash, owner: "ui", reason: "Waive deprecated prop via snippetHash on single file target" },
-          ],
-        })
-      );
-      const r14WaivedHash = scanAdoption(r14SingleFile, { applyGatePolicy: true, waivers: loadWaivers(r14SingleDir) });
-      assert.equal(r14WaivedHash.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), false, "R14-ENG-M1: single-file scanAdoption must apply central file+snippetHash waiver");
-      assert.equal(r14WaivedHash.waivedFindings.length, 1, "R14-ENG-M1: file+snippetHash waiver must appear in waivedFindings");
-      writeFileSync(
-        join(r14SingleDir, ".dsaf/waivers.json"),
-        JSON.stringify({
-          waivers: [
-            { rule: "dsaf/deprecated-prop-used", files: ["src/*.tsx"], owner: "ui", reason: "Waive deprecated prop via src/*.tsx glob on single file target" },
-          ],
-        })
-      );
-      const r14WaivedGlob = scanAdoption(r14SingleFile, { applyGatePolicy: true, waivers: loadWaivers(r14SingleDir) });
-      assert.equal(r14WaivedGlob.findings.some((f) => f.ruleId === "dsaf/deprecated-prop-used"), false, "R14-ENG-M1: single-file scanAdoption must apply central src/*.tsx glob waiver");
-
-      // R16-ENG-L1: defaultProfile applies when profile & config.profile omitted, and is overridden by config.profile & profile
-      const r16ProfDir = join(scratch, "r16-default-profile");
-      mkdirSync(join(r16ProfDir, "src/components"), { recursive: true });
-      writeFileSync(join(r16ProfDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "1.0.0" } }));
-      writeFileSync(join(r16ProfDir, "src/components/index.ts"), '"use client";\nexport * from "./A";\nexport * from "./B";\n');
-      const r16DefWcag = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa" });
-      const r16RscDef = r16DefWcag.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
-      assert.equal(r16RscDef?.tier, "reflex", "R16-ENG-L1: defaultProfile='wcag22-aa' must demote design-system rule");
-      const r16CfgDs = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "design-system" } });
-      const r16RscCfg = r16CfgDs.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
-      assert.equal(r16RscCfg?.tier, "floor", "R16-ENG-L1: config.profile must override defaultProfile");
-      const r16ExplicitStrict = scanAdoption(r16ProfDir, { mode: "S", applyGatePolicy: true, defaultProfile: "wcag22-aa", config: { profile: "wcag21-aa" }, profile: "design-system" });
-      const r16RscExp = r16ExplicitStrict.findings.find((f) => f.ruleId === "dsaf/rsc-barrel-use-client");
-      assert.equal(r16RscExp?.tier, "floor", "R16-ENG-L1: explicit profile must override config.profile and defaultProfile");
-
-      // R17-SEC-L1: validateRegistryJson checks symlink target size via statSync, not lstatSync link length
-      const r17RegDir = join(scratch, "r17-reg-sym");
-      mkdirSync(join(r17RegDir, "data"), { recursive: true });
-      const bigTarget = join(r17RegDir, "data/huge-reg.json");
-      writeFileSync(bigTarget, `{"items":[${'"a",'.repeat(600_000)}"z"]}`);
-      let regSymMade = false;
-      try {
-        symlinkSync(bigTarget, join(r17RegDir, "registry.json"));
-        regSymMade = true;
-      } catch {}
-      if (regSymMade) {
-        const regRes = validateRegistryJson(r17RegDir);
-        assert.equal(regRes.valid, false, "R17-SEC-L1: oversized symlinked registry.json inside repo must fail validation");
-        assert.ok(
-          (regRes.errors || []).some((e) => /2 MB/i.test(e)),
-          `R17-SEC-L1: expected 2 MB size error, got ${JSON.stringify(regRes.errors)}`
-        );
-      }
-
-      // R20-ENG-M2: stale dsaf-ignore dsaf/deprecated-prop-used reported when reportUnusedIgnores=true and suppressed by rule "off"
-      const r20StaleDir = join(scratch, "r20-stale-deprecated-ignore");
-      mkdirSync(join(r20StaleDir, "src"), { recursive: true });
-      writeFileSync(join(r20StaleDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
-      writeFileSync(join(r20StaleDir, "src/Clean.tsx"), "// dsaf-ignore dsaf/deprecated-prop-used -- legacy prop\nexport const Clean = () => <div />;\n");
-      const r20Stale = scanAdoption(r20StaleDir, { reportUnusedIgnores: true });
-      assert.equal(
-        r20Stale.findings.some((f) => f.ruleId === "dsaf/unused-ignore" && f.targetRuleId === "dsaf/deprecated-prop-used"),
-        true,
-        "R20-ENG-M2: stale deprecated-prop-used ignore must emit dsaf/unused-ignore"
-      );
-      assert.equal((r20Stale.unusedIgnores || []).length, 1, "R20-ENG-M2: unusedIgnores list populated when reportUnusedIgnores=true");
-      const r20StaleOff = scanAdoption(r20StaleDir, { reportUnusedIgnores: true, config: { rules: { "dsaf/unused-ignore": "off" } } });
-      assert.equal(r20StaleOff.findings.some((f) => f.ruleId === "dsaf/unused-ignore"), false, "R20-ENG-M2: config.rules 'off' must suppress unused-ignore");
-      assert.equal((r20StaleOff.unusedIgnores || []).length, 0, "R20-ENG-M2: config.rules 'off' clears unusedIgnores");
-
-      // R21-ENG-M1 & R21-ENG-L3: central waiver meta-findings obey policy gating, and malformed ignore emits even without deprecated findings
-      const r21AdpDir = join(scratch, "r21-central-waiver-policy");
-      mkdirSync(join(r21AdpDir, ".dsaf"), { recursive: true });
-      mkdirSync(join(r21AdpDir, "src"), { recursive: true });
-      writeFileSync(join(r21AdpDir, "package.json"), JSON.stringify({ name: "app", dependencies: { "@acme/ui": "^1.0.0" } }));
-      writeFileSync(join(r21AdpDir, ".dsaf/rules.json"), JSON.stringify({ deprecatedProps: { Button: ["legacyKind"] } }));
-      writeFileSync(
-        join(r21AdpDir, "src/Btn.tsx"),
-        'import { Button } from "@acme/ui";\nexport const Btn = () => <Button legacyKind="primary">Hi</Button>;\n'
-      );
-      writeFileSync(
-        join(r21AdpDir, "src/CleanMal.tsx"),
-        "// dsaf-ignore dsaf/no-such-rule -- typo\nexport const CleanMal = () => <div />;\n"
-      );
-      writeFileSync(
-        join(r21AdpDir, ".dsaf/waivers.json"),
-        JSON.stringify({
-          waivers: [
-            { rule: "dsaf/deprecated-prop-used", files: ["src/Btn.tsx"], owner: "eng", reason: "Attempt floor waiver" },
-            { rule: "dsaf/deprecated-prop-used", files: ["src/CleanMal.tsx"], owner: "eng", reason: "Expired waiver", expires: "2020-01-01" },
-          ],
-        })
-      );
-      const r21LoadedWaivers = loadWaivers(r21AdpDir);
-      const r21Base = scanAdoption(r21AdpDir, {
-        applyGatePolicy: true,
-        waivers: r21LoadedWaivers,
-        config: { rules: { "dsaf/deprecated-prop-used": "error" } },
-      });
-      assert.equal(
-        r21Base.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
-        true,
-        "R21-ENG-M1: baseline central floor waiver in adoption must emit dsaf/floor-waiver-rejected"
-      );
-      assert.equal(
-        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-expired"),
-        true,
-        "R21-ENG-M1: baseline expired central waiver in adoption must emit dsaf/waiver-expired"
-      );
-      assert.equal(
-        r21Base.findings.some((f) => f.ruleId === "dsaf/waiver-malformed"),
-        true,
-        "R21-ENG-L3: malformed dsaf-ignore must emit dsaf/waiver-malformed even without reportUnusedIgnores or deprecated findings in that file"
-      );
-      const r21GatedOff = scanAdoption(r21AdpDir, {
-        applyGatePolicy: true,
-        waivers: r21LoadedWaivers,
-        config: { rules: { "dsaf/deprecated-prop-used": "error", "dsaf/floor-waiver-rejected": "off", "dsaf/waiver-expired": "off" } },
-      });
-      assert.equal(
-        r21GatedOff.findings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-expired"),
-        false,
-        "R21-ENG-M1: config rules 'off' must suppress central waiver meta-findings in adoption"
-      );
-
-      // R19-SEC-L1: oversized > 2 MB .dsaf/rules.json must throw cleanly without unbounded read
-      const r19RulesDir = join(scratch, "r19-huge-rules");
-      mkdirSync(join(r19RulesDir, ".dsaf"), { recursive: true });
-      writeFileSync(join(r19RulesDir, ".dsaf/rules.json"), `{"componentSources":[${'"x",'.repeat(600_000)}"z"]}`);
-      assert.throws(
-        () => scanAdoption(r19RulesDir),
-        /2 MB/i,
-        "R19-SEC-L1: > 2 MB .dsaf/rules.json must throw 2 MB safety limit error"
-      );
-    }
-
-    console.log(
-      `ADOPTION_SELF_TEST_PASSED (v${ADOPTION_VERSION} React/TSX + Vue/Svelte + overrides/deprecatedProps + Mode S storyCoverage)`
-    );
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    selfTest = await import("./audit-adoption-selftest.mjs");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-adoption-selftest.mjs")) throw err;
+    console.error("ERROR: dsaf adoption --self-test needs audit-adoption-selftest.mjs next to audit-adoption.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
+    return 3;
   }
+  return selfTest.runSelfTest({
+    ADOPTION_MODULE_URL: import.meta.url,
+    ADOPTION_VERSION,
+    auditModeSEngineeringDiscipline,
+    collectWorkspaceFiles,
+    parseScriptImports,
+    renderAdoptionMarkdown,
+    safeReadText,
+    safeReal,
+    scanAdoption,
+    validateRegistryJson,
+  });
 }
 
 function main() {
@@ -3180,11 +3205,13 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]");
+    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]"));
     process.exit(0);
   }
   if (values["self-test"]) {
-    process.exit(runSelfTest());
+    // Asynchronous only because the suite file is imported on demand; main() stays synchronous (no top-level await).
+    runSelfTest().then((code) => process.exit(code), (err) => process.nextTick(() => { throw err; }));
+    return;
   }
   if (positionals.length === 0) {
     console.error("Error: <target> is required unless --self-test or --help is passed.");

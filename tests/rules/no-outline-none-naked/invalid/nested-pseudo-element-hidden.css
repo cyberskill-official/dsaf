@@ -1,0 +1,10 @@
+/* expect: 1 */
+.card:focus-visible {
+  outline: none;
+
+  &::after {
+    content: "";
+    border: 2px solid var(--focus-ring);
+    display: none;
+  }
+}

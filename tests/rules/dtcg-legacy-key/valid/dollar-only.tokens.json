@@ -1,0 +1,9 @@
+{
+  "$description": "Only $-prefixed keys.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    }
+  }
+}

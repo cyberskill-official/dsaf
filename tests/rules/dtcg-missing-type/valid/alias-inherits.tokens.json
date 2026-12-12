@@ -1,0 +1,12 @@
+{
+  "$description": "An untyped alias inherits the type of its target.",
+  "color": {
+    "blue": {
+      "$type": "color",
+      "$value": "#1d4ed8"
+    }
+  },
+  "brand": {
+    "$value": "{color.blue}"
+  }
+}

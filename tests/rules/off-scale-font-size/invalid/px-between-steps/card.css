@@ -1,0 +1,2 @@
+/* 15px sits between --font-size-sm (14px) and --font-size-md (16px). */
+.card__meta { font-size: 15px; }

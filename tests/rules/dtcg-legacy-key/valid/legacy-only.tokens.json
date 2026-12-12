@@ -1,0 +1,15 @@
+{
+  "$description": "A file using only un-prefixed keys (Style Dictionary format) is not a mixed DTCG file.",
+  "color": {
+    "blue": {
+      "value": "#1d4ed8",
+      "type": "color"
+    }
+  },
+  "space": {
+    "sm": {
+      "value": "8px",
+      "type": "dimension"
+    }
+  }
+}

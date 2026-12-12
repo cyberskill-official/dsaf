@@ -1,6 +1,6 @@
 {
   "act": {
-    "dsafVersion": "2026.12.4",
+    "dsafVersion": "2026.12.5",
     "corpus": {
       "repo": "w3c/wcag-act-rules",
       "commit": "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d",
@@ -39,41 +39,41 @@
       ]
     },
     "totals": {
-      "mapped": 22,
-      "consistent": 7,
-      "partial": 9,
+      "mapped": 29,
+      "consistent": 12,
+      "partial": 11,
       "inconsistent": 5,
       "inconsistentGating": 0,
       "none": 1,
-      "failedDetected": 76,
-      "failedTotal": 105,
+      "failedDetected": 108,
+      "failedTotal": 140,
       "falsePositives": 9,
-      "cleanTotal": 203
+      "cleanTotal": 265
     },
     "byBasis": {
       "name": {
-        "mapped": 14,
-        "consistent": 6,
-        "partial": 8,
+        "mapped": 19,
+        "consistent": 10,
+        "partial": 9,
         "inconsistent": 0,
         "inconsistentGating": 0,
         "none": 0,
-        "failedDetected": 61,
-        "failedTotal": 81,
+        "failedDetected": 82,
+        "failedTotal": 104,
         "falsePositives": 0,
-        "cleanTotal": 144
+        "cleanTotal": 193
       },
       "meaning": {
-        "mapped": 8,
-        "consistent": 1,
-        "partial": 1,
+        "mapped": 10,
+        "consistent": 2,
+        "partial": 2,
         "inconsistent": 5,
         "inconsistentGating": 0,
         "none": 1,
-        "failedDetected": 15,
-        "failedTotal": 24,
+        "failedDetected": 26,
+        "failedTotal": 36,
         "falsePositives": 9,
-        "cleanTotal": 59
+        "cleanTotal": 72
       }
     },
     "rules": [
@@ -82,16 +82,16 @@
         "gates": true,
         "name": "Image has non-empty accessible name",
         "dsafRules": [
-          "dsaf/a11y-image-alt"
+          "dsaf/a11y-image-alt",
+          "dsaf/a11y-role-img-name"
         ],
         "basis": "name",
         "verdict": "partial",
-        "failedDetected": 2,
+        "failedDetected": 3,
         "failedTotal": 5,
         "falsePositives": 0,
         "cleanTotal": 13,
         "missedCases": [
-          "Failed Example 2",
           "Failed Example 4",
           "Failed Example 5"
         ],
@@ -177,6 +177,22 @@
         "falsePositiveCases": []
       },
       {
+        "act": "5c01ea",
+        "gates": false,
+        "name": "ARIA state or property is permitted",
+        "dsafRules": [
+          "dsaf/a11y-aria-allowed-attr"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 2,
+        "failedTotal": 2,
+        "falsePositives": 0,
+        "cleanTotal": 15,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
         "act": "5f99a7",
         "gates": true,
         "name": "ARIA attribute is defined in WAI-ARIA",
@@ -257,6 +273,24 @@
         "falsePositiveCases": []
       },
       {
+        "act": "7d6734",
+        "gates": false,
+        "name": "SVG element with explicit role has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-role-img-name"
+        ],
+        "basis": "meaning",
+        "verdict": "partial",
+        "failedDetected": 3,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 6,
+        "missedCases": [
+          "Failed Example 3"
+        ],
+        "falsePositiveCases": []
+      },
+      {
         "act": "80f0bf",
         "gates": false,
         "name": "Audio or video element avoids automatically playing audio",
@@ -276,6 +310,26 @@
           "Inapplicable Example 2",
           "Passed Example 3"
         ]
+      },
+      {
+        "act": "8fc3b6",
+        "gates": false,
+        "name": "Object element rendering non-text content has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-object-alt"
+        ],
+        "basis": "name",
+        "verdict": "partial",
+        "failedDetected": 3,
+        "failedTotal": 6,
+        "falsePositives": 0,
+        "cleanTotal": 12,
+        "missedCases": [
+          "Failed Example 3",
+          "Failed Example 4",
+          "Failed Example 5"
+        ],
+        "falsePositiveCases": []
       },
       {
         "act": "97a4e1",
@@ -301,18 +355,16 @@
         "gates": true,
         "name": "Headers attribute specified on a cell refers to cells in the same table element",
         "dsafRules": [
-          "dsaf/a11y-table-headers"
+          "dsaf/a11y-table-headers",
+          "dsaf/a11y-td-headers-attr"
         ],
         "basis": "meaning",
-        "verdict": "partial",
-        "failedDetected": 2,
+        "verdict": "consistent",
+        "failedDetected": 4,
         "failedTotal": 4,
         "falsePositives": 0,
         "cleanTotal": 15,
-        "missedCases": [
-          "Failed Example 1",
-          "Failed Example 3"
-        ],
+        "missedCases": [],
         "falsePositiveCases": []
       },
       {
@@ -336,6 +388,22 @@
         ]
       },
       {
+        "act": "b4f0c3",
+        "gates": false,
+        "name": "Meta viewport allows for zoom",
+        "dsafRules": [
+          "dsaf/a11y-meta-viewport"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 7,
+        "failedTotal": 7,
+        "falsePositives": 0,
+        "cleanTotal": 9,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
         "act": "b5c3f8",
         "gates": true,
         "name": "HTML page has lang attribute",
@@ -351,6 +419,38 @@
         "missedCases": [
           "Failed Example 4"
         ],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "bc659a",
+        "gates": false,
+        "name": "Meta element has no refresh delay",
+        "dsafRules": [
+          "dsaf/a11y-meta-refresh"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 4,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 11,
+        "missedCases": [],
+        "falsePositiveCases": []
+      },
+      {
+        "act": "bf051a",
+        "gates": false,
+        "name": "HTML page `lang` attribute has valid language tag",
+        "dsafRules": [
+          "dsaf/a11y-html-lang-valid"
+        ],
+        "basis": "name",
+        "verdict": "consistent",
+        "failedDetected": 4,
+        "failedTotal": 4,
+        "falsePositives": 0,
+        "cleanTotal": 2,
+        "missedCases": [],
         "falsePositiveCases": []
       },
       {
@@ -470,6 +570,25 @@
           "Inapplicable Example 1",
           "Passed Example 1"
         ]
+      },
+      {
+        "act": "ffd0e9",
+        "gates": false,
+        "name": "Heading has non-empty accessible name",
+        "dsafRules": [
+          "dsaf/a11y-heading-has-content"
+        ],
+        "basis": "meaning",
+        "verdict": "partial",
+        "failedDetected": 6,
+        "failedTotal": 8,
+        "falsePositives": 0,
+        "cleanTotal": 7,
+        "missedCases": [
+          "Failed Example 3",
+          "Failed Example 8"
+        ],
+        "falsePositiveCases": []
       },
       {
         "act": "m6b1q3",

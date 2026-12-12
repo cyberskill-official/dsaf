@@ -1,0 +1,8 @@
+@import "tailwindcss";
+@theme {
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+}
+.card__meta { font-size: 15px; }

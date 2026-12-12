@@ -1,0 +1,20 @@
+---
+title: Colors
+accent: "#ff0000"
+---
+import { Swatch } from "./swatch";
+export const brand = "#1d4ed8";
+
+# Color #fff
+
+## #main
+
+The old brand blue was `#1e4ed9`; write `color: var(--color-primary)` instead of `color: #1e4ed9`.
+
+```css
+.legacy { color: #1e4ed9; background: rgb(255 0 0); }
+```
+
+<Swatch token="--color-primary" />
+
+<div style={{ color: "var(--color-primary)" }}>Token-bound text</div>

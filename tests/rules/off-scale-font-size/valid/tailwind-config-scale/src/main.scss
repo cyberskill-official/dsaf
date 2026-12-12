@@ -1,0 +1,5 @@
+// The type scale comes from tailwind.config.js (theme.extend.fontSize); a lone component variable does not replace it.
+:root { --checkbox-font-size: 14px; }
+.badge { font-size: 0.8125rem; }
+.tag { font-size: 9px; }
+.lead { font-size: 18px; }

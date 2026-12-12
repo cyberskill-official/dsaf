@@ -1,0 +1,11 @@
+.menu {
+  padding: var(--space-2);
+
+  &__item {
+    color: #334155;
+
+    &:hover {
+      color: var(--color-primary);
+    }
+  }
+}

@@ -1,0 +1,3 @@
+/* expect: 1 */
+/* rem lengths are read at the 16px root: 0.8125rem is 13px. */
+.card { padding: 0.8125rem; }

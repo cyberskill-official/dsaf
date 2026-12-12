@@ -74,7 +74,7 @@ export default defineConfig({
       {
         text: 'Governance',
         link: '/configuration',
-        activeMatch: '^/(?:configuration|exit-codes|ci-recipes|network-and-privacy)(?:\\.html)?$',
+        activeMatch: '^/(?:configuration|custom-rules|exit-codes|ci-recipes|network-and-privacy)(?:\\.html)?$',
       },
       {
         text: 'Reference',
@@ -113,6 +113,7 @@ export default defineConfig({
         text: 'Governance & Automation',
         items: [
           { text: 'Configuration & Policy', link: '/configuration' },
+          { text: 'Custom Rules', link: '/custom-rules' },
           { text: 'Exit Codes & Coverage', link: '/exit-codes' },
           { text: 'Continuous Integration Recipes', link: '/ci-recipes' },
           { text: 'Network & Privacy', link: '/network-and-privacy' },

@@ -99,6 +99,189 @@
     "rawHtmlBreakdown": {
       "type": "array"
     },
+    "adoptionIncludingWrappers": {
+      "description": "Informational. (dsInstances + indirect.dsInstances) / (totalOpportunities + indirect.dsInstances + indirect.rawHtmlInstances) as a percentage; null when there are no opportunities. Never used for gating.",
+      "type": [
+        "null",
+        "number"
+      ]
+    },
+    "indirect": {
+      "description": "Wrapper-aware adoption, one level deep, TSX/JSX only: JSX uses of local components whose returned root is a design-system component (wrappers) or a native element with a design-system equivalent (rawWrappers).",
+      "type": "object",
+      "required": [
+        "depth",
+        "localComponentsAnalysed",
+        "dsInstances",
+        "rawHtmlInstances",
+        "byComponent",
+        "wrappers",
+        "rawWrappers",
+        "unresolved",
+        "filesSkipped"
+      ],
+      "properties": {
+        "depth": {
+          "const": 1
+        },
+        "localComponentsAnalysed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dsInstances": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rawHtmlInstances": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byComponent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "count"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "wrappers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "file",
+              "line",
+              "component",
+              "source",
+              "instances",
+              "files"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "component": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "instances": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "rawWrappers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "file",
+              "line",
+              "element",
+              "instances",
+              "files"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "element": {
+                "type": "string"
+              },
+              "instances": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "unresolved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "file",
+              "line",
+              "reason",
+              "instances",
+              "files"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "reason": {
+                "type": "string"
+              },
+              "instances": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "filesSkipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
     "propCensus": {
       "type": "object",
       "required": [

@@ -1,0 +1,11 @@
+{
+  "$description": "$type two groups up still applies.",
+  "theme": {
+    "$type": "color",
+    "light": {
+      "surface": {
+        "$value": "#ffffff"
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Single-Source Command & MCP Tool Manifest.
+ * DSAF — Single-Source Command & MCP Tool Manifest.
  * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
  */
 
@@ -10,8 +10,9 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const MANIFEST_VERSION = "2026.12.5";
+export const MANIFEST_VERSION = DSAF_VERSION;
 
 function canonPathSimple(p) {
   try {
@@ -161,6 +162,22 @@ export const CLI_COMMANDS = {
   },
 };
 
+/**
+ * A script's usage text as the user invoked it. bin/dsaf.mjs sets DSAF_CLI_COMMAND; when this process is that command's
+ * script, `node <script> [default args]` reads `dsaf <command>`. A direct `node skill/scripts/<file>.mjs` run, or a
+ * script that only inherited the variable from a parent command, keeps the script form.
+ */
+export function cliUsage(text, env = process.env, argv1 = process.argv[1]) {
+  const cmd = env.DSAF_CLI_COMMAND;
+  const entry = cmd && Object.hasOwn(CLI_COMMANDS, cmd) ? CLI_COMMANDS[cmd] : null;
+  if (!entry || !argv1 || !resolve(argv1).replace(/\\/g, "/").endsWith(`/${entry.script}`)) return String(text);
+  const scriptForm = `node ${entry.script}`;
+  const withDefaults = entry.defaultArgs?.length ? `${scriptForm} ${entry.defaultArgs.join(" ")}` : null;
+  let out = String(text);
+  if (withDefaults) out = out.split(withDefaults).join(`dsaf ${cmd}`);
+  return out.split(scriptForm).join(`dsaf ${cmd}`);
+}
+
 export const CHECK_VALUE_FLAGS = new Set([
   "--scope",
   "--out",
@@ -200,6 +217,7 @@ export const CHECK_VALUE_FLAGS = new Set([
   "--finding-baseline",
   "--ratchet-tolerance",
   "--changed",
+  "--changed-lines",
   "--profile",
   "--rule-set",
   "--max-file-size",
@@ -307,6 +325,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -345,6 +364,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
+        changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -360,6 +380,7 @@ export const MCP_TOOL_DEFINITIONS = [
         rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule identifier filter." },
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
+        allowNear: { type: "boolean", description: "Also plan near token matches for hardcoded colors (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
@@ -393,6 +414,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         target: { type: "string", description: "Path to DESIGN.md file or workspace directory containing DESIGN.md." },
         rootDir: { type: "string", description: "Optional workspace root directory for path containment and relative reporting." },
+        specOnly: { type: "boolean", description: "Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes); same as --spec-only." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -400,7 +422,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_adoption",
-    description: "Scan React/JSX/Vue/Svelte files for design system component adoption percentage, property overrides, deprecated properties, and Mode S Storybook coverage.",
+    description: "Scan React/JSX/Vue/Svelte files for design system component adoption percentage, property overrides, deprecated properties, and Mode S Storybook coverage. Also reports informational indirect adoption through local wrapper components (indirect, adoptionIncludingWrappers).",
     inputSchema: {
       type: "object",
       properties: {
@@ -556,7 +578,7 @@ export function getManifest(version = MANIFEST_VERSION) {
 }
 
 function runSelfTest() {
-  assert.equal(MANIFEST_VERSION, "2026.12.5");
+  assert.equal(MANIFEST_VERSION, DSAF_VERSION);
   assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
   assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
 
@@ -564,9 +586,12 @@ function runSelfTest() {
   const staticImports = [...selfSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
   assert.ok(staticImports.length > 0, "Expected Node built-in static imports");
   assert.ok(
-    staticImports.every((spec) => spec.startsWith("node:")),
-    `command-manifest.mjs must import ONLY Node built-ins; found: ${staticImports.join(", ")}`
+    staticImports.every((spec) => spec.startsWith("node:") || spec === "./version.mjs"),
+    `command-manifest.mjs must import ONLY Node built-ins and ./version.mjs; found: ${staticImports.join(", ")}`
   );
+  // version.mjs stays a leaf (one constant, no imports), so importing it here keeps CLI and MCP start-up cheap.
+  const versionSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "version.mjs"), "utf8");
+  assert.equal(/^\s*(?:import|export\s[^\n]*\sfrom)\s/m.test(versionSrc), false, "version.mjs must not import anything");
 
   assert.equal(MCP_TOOL_DEFINITIONS.length, 16, "Expected exactly 16 MCP tool definitions");
   const expectedTools = [
@@ -625,6 +650,7 @@ function runSelfTest() {
   assert.ok(manifest.cli.checkValueFlags.includes("--ratchet-tolerance"));
   assert.ok(manifest.cli.checkValueFlags.includes("--max-accent-area"));
   assert.ok(manifest.cli.checkValueFlags.includes("--changed"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--changed-lines"));
   assert.ok(manifest.cli.checkValueFlags.includes("--profile"));
   assert.ok(manifest.cli.checkValueFlags.includes("--rule-set"));
   assert.ok(manifest.cli.checkValueFlags.includes("--config"));
@@ -640,6 +666,19 @@ function runSelfTest() {
   assert.match(helpText, /\bds-manifest\b/);
   assert.match(helpText, /\brules\b/);
   assert.match(helpText, /\binspect\b/);
+
+  // Usage text names `dsaf <command>` only inside that command's own script process.
+  const REPO_ROOT_FOR_TEST = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  const pipeUsage = "Usage: node skill/scripts/audit-pipeline.mjs <target> [--json]";
+  const pipeArgv1 = join(REPO_ROOT_FOR_TEST, "skill/scripts/audit-pipeline.mjs");
+  assert.equal(cliUsage(pipeUsage, { DSAF_CLI_COMMAND: "check" }, pipeArgv1), "Usage: dsaf check <target> [--json]");
+  assert.equal(cliUsage(pipeUsage, {}, pipeArgv1), pipeUsage, "direct node run keeps the script form");
+  assert.equal(cliUsage(pipeUsage, { DSAF_CLI_COMMAND: "tokens" }, pipeArgv1), pipeUsage, "an inherited command of another script changes nothing");
+  assert.equal(
+    cliUsage("  node skill/scripts/ds-manifest.mjs --mode rules [--for <p>]\n  node skill/scripts/ds-manifest.mjs [target]", { DSAF_CLI_COMMAND: "rules" }, join(REPO_ROOT_FOR_TEST, "skill/scripts/ds-manifest.mjs")),
+    "  dsaf rules [--for <p>]\n  dsaf rules [target]",
+    "a command's default arguments are folded into its name"
+  );
 
   const selfPath = fileURLToPath(import.meta.url);
   const jsonRun = spawnSync(process.execPath, [selfPath, "--json"], { encoding: "utf8" });

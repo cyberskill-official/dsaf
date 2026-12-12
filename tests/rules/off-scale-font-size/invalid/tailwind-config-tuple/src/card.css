@@ -1,0 +1,2 @@
+/* 15px sits between fontSize.sm (14px) and fontSize.base (16px) of the Tailwind theme. */
+.card__meta { font-size: 15px; }

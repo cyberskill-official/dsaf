@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
+ * DSAF — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
  * Exposes 16 audit, inspect, manifest, rule-routing, diff-classification & dry-run preview tools
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
@@ -15,8 +15,9 @@ import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:p
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const MCP_SERVER_VERSION = "2026.12.5";
+export const MCP_SERVER_VERSION = DSAF_VERSION;
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const TOOL_DEFINITIONS = MCP_TOOL_DEFINITIONS;
@@ -448,6 +449,15 @@ async function executeTool(name, args = {}) {
         import("./ci-report.mjs"),
       ]);
       const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
+      // changedLines: the CLI's --changed-lines; changed-lines.mjs is loaded only when it is given.
+      const rawChangedLines = optString(args, "changedLines");
+      let changedLinesMod = null;
+      let changedLineMap = null;
+      const hookBaseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+      if (rawChangedLines !== undefined) {
+        changedLinesMod = await import("./changed-lines.mjs");
+        changedLineMap = changedLinesMod.gitChangedLines(hookBaseDir, changedLinesMod.assertSafeGitRef(rawChangedLines, "changedLines"));
+      }
       const gateNeedsAll = failOn === "reflex" || failOn === "finish";
       const listTier = failOn === undefined || rawTier !== undefined ? (rawTier || "floor") : gateNeedsAll ? "all" : "floor";
       const analysisTier =
@@ -461,6 +471,7 @@ async function executeTool(name, args = {}) {
         dsCss: safeDsCss,
         reportUnusedIgnores,
         config: cfg,
+        stylesheetCustomRules: true, // custom stylesheet rules run here too, as in `dsaf hook check`
         waivers,
         profile: rawProfile,
         defaultProfile: profile,
@@ -468,6 +479,15 @@ async function executeTool(name, args = {}) {
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
       const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
+      let gateCounts = hookRes.counts;
+      let changedLinesSummary = null;
+      if (changedLineMap) {
+        changedLinesMod.classifyFindingsByChangedLines(hookRes.active, changedLineMap, hookBaseDir);
+        changedLinesMod.classifyFindingsByChangedLines(hookRes.unusedIgnores || [], changedLineMap, hookBaseDir);
+        const pre = changedLinesMod.preExistingTierCounts(hookRes.active);
+        gateCounts = { ...hookRes.counts, floor: hookRes.counts.floor - pre.floor, reflex: hookRes.counts.reflex - pre.reflex, finish: hookRes.counts.finish - pre.finish };
+        changedLinesSummary = changedLinesMod.summarizeChangedLines(hookRes.active, changedLineMap);
+      }
       const allActive =
         listTier === analysisTier
           ? hookRes.active
@@ -497,13 +517,14 @@ async function executeTool(name, args = {}) {
       const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;
       const blocking =
         failOn !== undefined
-          ? failOnBlockingCount(failOn, hookRes.counts)
+          ? failOnBlockingCount(failOn, gateCounts)
           : listTier === "all"
-          ? hookRes.counts.floor + hookRes.counts.reflex
+          ? gateCounts.floor + gateCounts.reflex
           : listTier === "reflex"
-          ? hookRes.counts.reflex
-          : hookRes.counts.floor;
-      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && (hookRes.unusedIgnores?.length || 0) > 0);
+          ? gateCounts.reflex
+          : gateCounts.floor;
+      const gatingUnusedCount = (hookRes.unusedIgnores || []).filter((f) => f.scope !== "pre-existing").length;
+      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && gatingUnusedCount > 0);
       const passed = !gateFailed && cov.failedCount === 0;
       return {
         schema: "dsaf-hook/1",
@@ -520,6 +541,7 @@ async function executeTool(name, args = {}) {
         findings: allActive,
         waived: displayWaived,
         waivers: displayWaivers,
+        ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
       };
     }
     case "dsaf_figma_diff": {
@@ -566,6 +588,8 @@ async function executeTool(name, args = {}) {
       const figmaPath = optString(args, "figmaPath");
       const outDir = optString(args, "outDir");
       const dsCss = optStringArray(args, "dsCss");
+      const rawChangedLines = optString(args, "changedLines");
+      const changedLines = rawChangedLines !== undefined ? (await import("./changed-lines.mjs")).assertSafeGitRef(rawChangedLines, "changedLines") : undefined;
       const { assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
       const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
@@ -660,6 +684,7 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         ...(reqFailOnUnanalysed !== undefined ? { failOnUnanalysed: reqFailOnUnanalysed } : {}),
+        ...(changedLines !== undefined ? { changedLines } : {}),
       });
       return {
         ...auditRes,
@@ -672,6 +697,7 @@ async function executeTool(name, args = {}) {
       const rules = optStringArray(args, "rule");
       const maxFiles = optPosInt(args, "maxFiles");
       const ignoreProtected = optBool(args, "ignoreProtected");
+      const allowNear = optBool(args, "allowNear");
       const dsCss = optStringArray(args, "dsCss");
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
       const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize }, { planFloorFixes }] = await Promise.all([
@@ -682,6 +708,7 @@ async function executeTool(name, args = {}) {
         rules,
         maxFiles,
         ignoreProtected,
+        allowNear,
         dsCss: safeDsCss,
         config: cfg,
         waivers,
@@ -723,7 +750,7 @@ async function executeTool(name, args = {}) {
       const rootDir = optString(args, "rootDir");
       const [{ auditDesignMd }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
       const effRoot = resolveMcpDesignMdRoot(absTarget, rootDir, findGitRoot);
-      return auditDesignMd(absTarget, { rootDir: effRoot });
+      return auditDesignMd(absTarget, { rootDir: effRoot, specOnly: optBool(args, "specOnly") });
     }
     case "dsaf_adoption": {
       const absTarget = resolve(requireTarget(args));

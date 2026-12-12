@@ -1,25 +1,24 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
+ * DSAF — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
  * Completeness Checker & Contrast-Verified DESIGN.md Generator.
  * Supports Schema A (YAML frontmatter + {token.ref} aliases) and
  * Schema B (Markdown numbered sections + Agent Prompt Guide hex colors).
  * Zero external dependencies.
  */
 
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
-import { parseCssColorToRgba } from "./audit-tokens.mjs";
+import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const DESIGN_MD_VERSION = "2026.12.5";
+export const DESIGN_MD_VERSION = DSAF_VERSION;
 
 const MAX_TOKEN_NESTING_DEPTH = 20;
 const MAX_REFERENCE_DEPTH = 10;
@@ -174,7 +173,8 @@ function findYamlColonIndex(line) {
 
 const MAX_YAML_DEPTH = 64;
 
-function parseYamlScalar(rawVal, depth = 0) {
+// `dup` ({ path, line, out }) collects keys repeated inside a flow map such as `{ a: 1, a: 2 }` (dsaf/design-md-duplicate-key).
+function parseYamlScalar(rawVal, depth = 0, dup = null) {
   const s = stripYamlTrailingComment(String(rawVal || "")).trim();
   if (!s) return "";
   if (depth > MAX_YAML_DEPTH) return s;
@@ -203,14 +203,16 @@ function parseYamlScalar(rawVal, depth = 0) {
       if (cIdx === -1) continue;
       const k = unquoteYamlKey(item.slice(0, cIdx));
       if (!k || DANGEROUS_KEYS.has(k)) continue;
-      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1);
+      const kPath = dup ? `${dup.path}.${k}` : "";
+      if (dup && hasOwn(out, k)) dup.out.push({ path: kPath, key: k, line: dup.line, firstLine: dup.line });
+      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1, dup ? { ...dup, path: kPath } : null);
     }
     return out;
   }
   if (s.startsWith("[") && s.endsWith("]")) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
-    return splitYamlTopLevel(inner, ",").map((item) => parseYamlScalar(item, depth + 1));
+    return splitYamlTopLevel(inner, ",").map((item, i) => parseYamlScalar(item, depth + 1, dup ? { ...dup, path: `${dup.path}[${i}]` } : null));
   }
   if (s === "true") return true;
   if (s === "false") return false;
@@ -235,6 +237,9 @@ function parseYamlLines(lines, startLineOffset = 2) {
   }
 
   const keyLineMap = new Map();
+  // dsaf/design-md-duplicate-key: a key repeated within one mapping. Each mapping (and each list item's map) keeps its
+  // own `seen` table, so the same key in sibling maps or in different list items is not a duplicate.
+  const duplicateKeys = [];
 
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
@@ -318,8 +323,10 @@ function parseYamlLines(lines, startLineOffset = 2) {
         const k = unquoteYamlKey(afterDash.slice(0, cIdx));
         const valRaw = afterDash.slice(cIdx + 1).trim();
         const itemPath = `${pathPrefix}[${arr.length}]`;
+        const itemSeen = new Map();
         if (k && !DANGEROUS_KEYS.has(k)) {
           keyLineMap.set(`${itemPath}.${k}`, ent.lineNo);
+          itemSeen.set(k, ent.lineNo);
         }
         if (!valRaw) {
           if (i + 1 < entries.length && entries[i + 1].indent > seqIndent + 1) {
@@ -331,11 +338,11 @@ function parseYamlLines(lines, startLineOffset = 2) {
             i++;
           }
         } else {
-          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw);
+          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw, 0, { path: `${itemPath}.${k}`, line: ent.lineNo, out: duplicateKeys });
           i++;
         }
         if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
-          const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1);
+          const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1, itemSeen);
           if (restMap.value && typeof restMap.value === "object" && !Array.isArray(restMap.value)) {
             for (const [rk, rv] of Object.entries(restMap.value)) {
               if (!DANGEROUS_KEYS.has(rk)) obj[rk] = rv;
@@ -352,13 +359,14 @@ function parseYamlLines(lines, startLineOffset = 2) {
     return { value: arr, nextIdx: i };
   }
 
-  function parseMapping(idx, mapIndent, pathPrefix, depth = 0) {
+  function parseMapping(idx, mapIndent, pathPrefix, depth = 0, seenInit = null) {
     if (depth > MAX_YAML_DEPTH) {
       let skipIdx = idx;
       while (skipIdx < entries.length && entries[skipIdx].indent >= mapIndent) skipIdx++;
       return { value: {}, nextIdx: skipIdx };
     }
     const obj = {};
+    const seen = seenInit || new Map();
     let i = idx;
     while (i < entries.length) {
       const ent = entries[i];
@@ -377,6 +385,8 @@ function parseYamlLines(lines, startLineOffset = 2) {
       const valRaw = ent.text.slice(cIdx + 1).trim();
       const childPath = pathPrefix ? `${pathPrefix}.${key}` : key;
       if (key && !DANGEROUS_KEYS.has(key)) {
+        if (seen.has(key)) duplicateKeys.push({ path: childPath, key, line: ent.lineNo, firstLine: seen.get(key) });
+        else seen.set(key, ent.lineNo);
         keyLineMap.set(childPath, ent.lineNo);
       }
       if (/^[|>][+-]?$/.test(valRaw)) {
@@ -393,7 +403,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
           i++;
         }
       } else {
-        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw);
+        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw, 0, { path: childPath, line: ent.lineNo, out: duplicateKeys });
         i++;
       }
     }
@@ -404,6 +414,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
   return {
     data: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {},
     keyLineMap,
+    duplicateKeys,
   };
 }
 
@@ -770,6 +781,8 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
 
   const mergedData = {};
   const mergedLines = new Map();
+  const duplicateKeys = [];
+  const guessedColorRanges = [];
   let blockCount = 0;
   for (const blk of blocks) {
     const parsed = parseYamlLines(blk.lines, blk.startLine);
@@ -783,17 +796,22 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
       for (const [kp, ln] of parsed.keyLineMap.entries()) {
         if (!mergedLines.has(kp)) mergedLines.set(kp, ln);
       }
+      duplicateKeys.push(...parsed.duplicateKeys);
     } else {
-      const targetCat = inferHeadingYamlCategory(enclosing?.title) || "colors";
+      const headingCat = inferHeadingYamlCategory(enclosing?.title);
+      const targetCat = headingCat || "colors";
+      // A block filed under colors only by default (no schema key, no color heading) may be any YAML, such as a CI file.
+      if (!headingCat) guessedColorRanges.push([blk.startLine, blk.startLine + blk.lines.length]);
       if (!mergedData[targetCat] || typeof mergedData[targetCat] !== "object") mergedData[targetCat] = {};
       deepMergeYamlInto(mergedData[targetCat], parsed.data);
       for (const [kp, ln] of parsed.keyLineMap.entries()) {
         const prefixed = `${targetCat}.${kp}`;
         if (!mergedLines.has(prefixed)) mergedLines.set(prefixed, ln);
       }
+      for (const d of parsed.duplicateKeys) duplicateKeys.push({ ...d, path: `${targetCat}.${d.path}` });
     }
   }
-  return { mergedData, mergedLines, blockCount };
+  return { mergedData, mergedLines, blockCount, duplicateKeys, guessedColorRanges };
 }
 
 function stripTrailingHeadingHashes(s) {
@@ -932,6 +950,10 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
   const inferredColorLines = new Map();
   const inferredSpacingObj = {};
   const inferredRoundedObj = {};
+  // Schema B counterpart of dsaf/design-md-duplicate-key: one token name given two different hex values in the same
+  // table of a color section. The table ends at the first line that is not a `|` row.
+  const tableDuplicates = [];
+  const tableSeen = new Map();
 
   const recordInferredColor = (role, hex, lineNo) => {
     if (!role) return;
@@ -953,6 +975,7 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     const lineNo = bodyStartLine + i;
     const inApg = Boolean(apgHeading && i >= apgHeading.startIdx && i < apgHeading.endIdx);
     const inSection = inApg || inColorOrGuideSection(i);
+    if (!/^\s*\|/.test(rawLine)) tableSeen.clear();
 
     // Dimension tokens inside Markdown bullets/code (e.g. - `spacing-md`: `16px` or - `rounded-md`: `8px`)
     if (rawLine.length <= 4096 && rawLine.includes(":")) {
@@ -987,6 +1010,12 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
       extractedColors.push(item);
       if (inApg) agentPromptGuideColors.push(item);
       if (inSection && role) recordInferredColor(role, hex, lineNo);
+      const tableKey = label.toLowerCase();
+      if (inSection && tableKey) {
+        const first = tableSeen.get(tableKey);
+        if (!first) tableSeen.set(tableKey, { line: lineNo, hex });
+        else if (first.hex.toLowerCase() !== hex.toLowerCase()) tableDuplicates.push({ label, line: lineNo, hex, firstLine: first.line, firstHex: first.hex });
+      }
       continue;
     }
     INLINE_HEX_RE.lastIndex = 0;
@@ -1068,14 +1097,15 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     inferredColorLines,
     inferredSpacingObj,
     inferredRoundedObj,
+    tableDuplicates,
   };
 }
 
 export function parseDesignMd(markdownText) {
   const { hasFrontmatter, yamlLines, bodyText, bodyStartLine } = splitFrontmatter(markdownText);
-  const { data: frontmatterRaw, keyLineMap: fmLines } = hasFrontmatter
+  const { data: frontmatterRaw, keyLineMap: fmLines, duplicateKeys: fmDuplicateKeys } = hasFrontmatter
     ? parseYamlLines(yamlLines, 2)
-    : { data: {}, keyLineMap: new Map() };
+    : { data: {}, keyLineMap: new Map(), duplicateKeys: [] };
 
   const { headings, numberedSections } = parseMarkdownSections(bodyText, bodyStartLine);
   const interleaved = extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings);
@@ -1096,6 +1126,7 @@ export function parseDesignMd(markdownText) {
     inferredColorLines,
     inferredSpacingObj,
     inferredRoundedObj,
+    tableDuplicates,
   } = extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings);
 
   const isPlainMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
@@ -1168,6 +1199,9 @@ export function parseDesignMd(markdownText) {
     extractedColors,
     bodyText,
     keyLineMap: effectiveKeyLines,
+    duplicateKeys: [...fmDuplicateKeys, ...interleaved.duplicateKeys],
+    tableDuplicates,
+    guessedColorRanges: interleaved.guessedColorRanges,
   };
 }
 
@@ -1229,6 +1263,9 @@ function lookupColorCandidate(modeMap, candidates, mode) {
     for (const v of variations) {
       if (modeMap.has(v)) {
         const entry = modeMap.get(v);
+        // An invalid color (dsaf/design-md-invalid-color) holds this role: skip the pair rather than measure garbage or
+        // silently fall through to another candidate the author did not mean.
+        if (designMdColorProblem(entry.raw)) return { ...entry, invalid: true };
         const rgba = parseCssColorToRgba(entry.raw, mode === "default" ? null : mode);
         if (rgba) return { ...entry, rgba, hex: rgbaToHex(rgba) };
       }
@@ -1321,7 +1358,7 @@ function evaluateContrastPairs(parsed) {
     for (const spec of SEMANTIC_PAIR_SPECS) {
       const fg = lookupColorCandidate(bucket.map, spec.fgCandidates, mode);
       const bg = lookupColorCandidate(bucket.map, spec.bgCandidates, mode);
-      if (!fg || !bg) continue;
+      if (!fg || !bg || fg.invalid || bg.invalid) continue;
       if (fg.key === bg.key) continue;
       const sig = `${mode}|${spec.name}|${fg.key}|${bg.key}`;
       if (seenPairs.has(sig)) continue;
@@ -1360,6 +1397,190 @@ function evaluateContrastPairs(parsed) {
   }
 
   return checks;
+}
+
+// Component foreground/background property names: the DESIGN.md spec's textColor/backgroundColor first, then common spellings.
+const COMPONENT_FG_PROPS = ["textColor", "text-color", "color", "foreground"];
+const COMPONENT_BG_PROPS = ["backgroundColor", "background-color", "background", "bg"];
+
+/**
+ * dsaf/design-md-contrast-fail coverage for components: each component that sets both a text and a background color
+ * (after `{colors.x}` resolution) is checked against WCAG 2.2 AA 4.5:1, like the reference DESIGN.md linter does.
+ */
+function evaluateComponentContrastPairs(parsed) {
+  const checks = [];
+  const comps = parsed.components;
+  if (!comps || typeof comps !== "object" || Array.isArray(comps)) return checks;
+  const rawComps = parsed.rawFrontmatter?.components && typeof parsed.rawFrontmatter.components === "object" ? parsed.rawFrontmatter.components : {};
+  for (const [name, props] of Object.entries(comps)) {
+    if (!props || typeof props !== "object" || Array.isArray(props)) continue;
+    const fgProp = COMPONENT_FG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    const bgProp = COMPONENT_BG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    if (!fgProp || !bgProp) continue;
+    const fgRaw = props[fgProp].trim();
+    const bgRaw = props[bgProp].trim();
+    // Values are already alias-resolved, so this also skips a component whose {colors.x} points at an invalid color.
+    if (designMdColorProblem(fgRaw) || designMdColorProblem(bgRaw)) continue;
+    const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
+    const fgRef = typeof rawProps[fgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[fgProp].trim()) ? rawProps[fgProp].trim() : null;
+    const bgRef = typeof rawProps[bgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[bgProp].trim()) ? rawProps[bgProp].trim() : null;
+    const modes = /\blight-dark\s*\(/i.test(`${fgRaw} ${bgRaw}`) ? ["light", "dark"] : ["default"];
+    for (const mode of modes) {
+      const fgRgba = parseCssColorToRgba(fgRaw, mode === "default" ? null : mode);
+      const bgRgba = parseCssColorToRgba(bgRaw, mode === "default" ? null : mode);
+      if (!fgRgba || !bgRgba) continue;
+      const baseFallbackBg = mode === "dark" ? [11, 17, 32] : [255, 255, 255];
+      const bgRgb = (bgRgba[3] ?? 1) >= 0.999 ? [bgRgba[0], bgRgba[1], bgRgba[2]] : compositeOver(bgRgba, baseFallbackBg);
+      const fgRgb = compositeOver(fgRgba, bgRgb);
+      const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
+      const apcaLc = apcaContrast(fgRgb, bgRgb);
+      checks.push({
+        pair: `component:${name}`,
+        label: `Component ${name}`,
+        mode,
+        component: name,
+        fgKey: `components.${name}.${fgProp}`,
+        bgKey: `components.${name}.${bgProp}`,
+        ...(fgRef ? { fgRef } : {}),
+        ...(bgRef ? { bgRef } : {}),
+        fgHex: rgbaToHex(fgRgba),
+        bgHex: rgbaToHex(bgRgba),
+        wcagRatio,
+        apcaLc,
+        requiredWcag: 4.5,
+        requiredApca: 60,
+        largeOrUi: false,
+        wcagPassNormal: wcagRatio >= 4.5,
+        wcagPassLargeOrUi: wcagRatio >= 3.0,
+        apcaPass: Math.abs(apcaLc) >= 60,
+        passed: wcagRatio >= 4.5,
+        floorOnFail: true,
+        line: parsed.keyLineMap.get(`components.${name}.${fgProp}`) || parsed.keyLineMap.get(`components.${name}`) || 1,
+      });
+    }
+  }
+  return checks;
+}
+
+// CSS-wide keywords and currentColor are valid wherever a color is (a component `color: inherit`), though not colors.
+const CSS_COLOR_KEYWORDS_OK = new Set(["currentcolor", "inherit", "initial", "unset", "revert", "revert-layer", "none"]);
+
+/**
+ * dsaf/design-md-invalid-color: null when `val` is a usable color value, otherwise a short reason. Reuses the DTCG
+ * string validator of dsaf/dtcg-invalid-color (hex of 3/4/6/8 digits, CSS color functions, named colors; values that
+ * embed a `{ref}` or var() are left to the alias rules). Non-string, non-number values are the caller's business.
+ */
+function designMdColorProblem(val) {
+  if (typeof val === "number") return `the number ${val} is not a color; quote a hex value and give it a leading #`;
+  if (typeof val === "boolean") return `${val} is not a color`;
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (CSS_COLOR_KEYWORDS_OK.has(s.toLowerCase())) return null;
+  return dtcgColorValueProblem(s);
+}
+
+// Color-typed component properties: the contrast pair props plus border colors.
+const COMPONENT_COLOR_PROPS = new Set([...COMPONENT_FG_PROPS, ...COMPONENT_BG_PROPS, "borderColor", "border-color"]);
+// Keys that describe a color token rather than hold its value (`primary: { value: "#...", description: "..." }`).
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
+// `background` / `bg` are shorthands: an image, a gradient or several layers are valid CSS but not a single color.
+const BG_SHORTHAND_PROPS = new Set(["background", "bg"]);
+const NON_COLOR_BG_RE = /\b(?:url|image|image-set|cross-fade|element|(?:repeating-)?(?:linear|radial|conic)-gradient)\s*\(/i;
+const hasTopLevelSpace = (s) => {
+  let depth = 0;
+  for (const ch of s) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && /\s/.test(ch)) return true;
+  }
+  return false;
+};
+
+/**
+ * dsaf/design-md-invalid-color: entries of the front-matter `colors` map, and color-typed component properties, whose
+ * value is neither a color nor a reference. A `{colors.x}` reference is never reported here (the target is checked
+ * itself, and an unresolved one is dsaf/dtcg-unresolved-ref); a reference outside `colors` is reported when it
+ * resolves to a value that is not a color. An unquoted `#f7f9fag` is a YAML comment, so the key has no value: that
+ * is reported too, from the source line.
+ */
+function detectInvalidColors(parsed, allLines) {
+  const out = [];
+  const raw = parsed.rawFrontmatter || {};
+  const resolvedRoot = parsed.frontmatter || {};
+  const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const lineOf = (path) => parsed.keyLineMap.get(path) || 1;
+  const check = (path, rawVal, resolvedVal, prop) => {
+    if (isMap(rawVal) && Object.keys(rawVal).length === 0) {
+      // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.
+      const ln = parsed.keyLineMap.get(path);
+      const src = ln ? String(allLines[ln - 1] || "") : "";
+      const m = /:\s+(#[0-9a-f]{2,}[0-9a-z]*)\s*$/i.exec(src);
+      if (m && m[1].length <= 12) {
+        out.push({ path, line: ln, value: m[1], reason: "unquoted and not a valid hex color, so YAML reads it as a comment and the key has no value" });
+      }
+      return;
+    }
+    if (typeof rawVal === "string") {
+      const s = rawVal.trim();
+      if (!s) {
+        // An unquoted valid hex (`ink: #0f172a`) reaches here as "" (the scalar parser drops it as a comment): not ours.
+        const ln = parsed.keyLineMap.get(path);
+        if (ln && /:\s+#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})(?:\s+#.*)?\s*$/i.test(String(allLines[ln - 1] || ""))) return;
+      }
+      const exact = ALIAS_EXACT_RE.exec(s);
+      if (exact) {
+        if (/^colors\./.test(exact[1])) return;
+        if (typeof resolvedVal === "string" && resolvedVal.trim() === s) return; // unresolved: dsaf/dtcg-unresolved-ref
+        const reason = typeof resolvedVal === "string" || typeof resolvedVal === "number" ? designMdColorProblem(resolvedVal) : null;
+        if (reason) out.push({ path, line: lineOf(path), value: s, resolved: resolvedVal, reason });
+        return;
+      }
+      if (/\{[^{}]+\}/.test(s)) return;
+      if (prop && BG_SHORTHAND_PROPS.has(prop) && (NON_COLOR_BG_RE.test(s) || hasTopLevelSpace(s))) return;
+    }
+    const reason = designMdColorProblem(rawVal);
+    if (reason) out.push({ path, line: lineOf(path), value: rawVal, reason });
+  };
+
+  const walkColors = (rawNode, resNode, prefix, depth) => {
+    if (depth > MAX_TOKEN_NESTING_DEPTH) return;
+    for (const [k, v] of Object.entries(rawNode)) {
+      if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
+      const path = `${prefix}.${k}`;
+      const resV = isMap(resNode) ? resNode[k] : undefined;
+      if (isMap(v) && Object.keys(v).length > 0) walkColors(v, resV, path, depth + 1);
+      else check(path, v, resV, null);
+    }
+  };
+  if (isMap(raw.colors)) walkColors(raw.colors, resolvedRoot.colors, "colors", 0);
+
+  const walkComponent = (rawNode, resNode, prefix, depth) => {
+    if (depth > 4) return;
+    for (const [k, v] of Object.entries(rawNode)) {
+      if (DANGEROUS_KEYS.has(k) || v === null || Array.isArray(v)) continue;
+      const path = `${prefix}.${k}`;
+      const resV = isMap(resNode) ? resNode[k] : undefined;
+      if (COMPONENT_COLOR_PROPS.has(k)) check(path, v, resV, k);
+      else if (isMap(v)) walkComponent(v, resV, path, depth + 1);
+    }
+  };
+  if (isMap(raw.components)) {
+    for (const [name, props] of Object.entries(raw.components)) {
+      if (!DANGEROUS_KEYS.has(name) && isMap(props)) walkComponent(props, resolvedRoot.components?.[name], `components.${name}`, 0);
+    }
+  }
+  const guessed = parsed.guessedColorRanges || [];
+  return out.filter((ic) => !guessed.some(([from, to]) => ic.line >= from && ic.line < to));
+}
+
+/** DESIGN.md spec: `colors` should define `primary`. Returns null when present or when no front-matter colors exist. */
+function detectMissingPrimaryColor(parsed) {
+  const fmColors = parsed.frontmatter?.colors;
+  if (!fmColors || typeof fmColors !== "object" || Array.isArray(fmColors)) return null;
+  const keys = Object.keys(flattenCategory(fmColors, ""));
+  if (keys.length === 0) return null;
+  if (keys.some((k) => k.split(".").pop().trim().toLowerCase() === "primary")) return null;
+  return { line: parsed.keyLineMap.get("colors") || 1, keys };
 }
 
 const DESIGN_INTENT_SECTIONS = [
@@ -1958,7 +2179,11 @@ export function auditDesignMd(targetPath, opts = {}) {
   const fileAbs = resolveDesignMdTarget(targetPath, opts);
   const rawText = readDesignMdBounded(fileAbs);
   const parsed = parseDesignMd(rawText);
-  const contrastChecks = evaluateContrastPairs(parsed);
+  const contrastChecks = [...evaluateContrastPairs(parsed), ...evaluateComponentContrastPairs(parsed)];
+  const missingPrimary = detectMissingPrimaryColor(parsed);
+  const invalidColors = detectInvalidColors(parsed, String(rawText || "").replace(/\r\n/g, "\n").replace(/^﻿/, "").split("\n"));
+  // --spec-only: drop the DSAF extension checks (design-md-incomplete) that the DESIGN.md spec itself does not define.
+  const specOnly = Boolean(opts.specOnly);
   const completeness = evaluateCompleteness(parsed, rawText);
   const externalRefErrors = opts.skipExternalRefs ? [] : validateExternalRefs(fileAbs, rawText, opts);
   const orphanTokens = detectOrphanedTokens(parsed, rawText);
@@ -1968,6 +2193,7 @@ export function auditDesignMd(targetPath, opts = {}) {
   const cvdInputs = [];
   for (const bucket of buildModeColorEntries(parsed.colors, parsed.keyLineMap)) {
     for (const [lowK, entry] of bucket.map.entries()) {
+      if (designMdColorProblem(entry.raw)) continue;
       const rgba = parseCssColorToRgba(entry.raw, bucket.mode === "default" ? null : bucket.mode);
       if (rgba && (rgba[3] ?? 1) >= 0.85) {
         cvdInputs.push({ key: lowK, rgb: [rgba[0], rgba[1], rgba[2]], hex: rgbaToHex(rgba), line: entry.line || 1, mode: bucket.mode });
@@ -2003,6 +2229,42 @@ export function auditDesignMd(targetPath, opts = {}) {
       message: `Circular DESIGN.md alias cycle at '${ca.path}': ${ca.cycle.join(" -> ")}.`,
     });
   }
+  const showVal = (v) => (typeof v === "string" ? JSON.stringify(v.length > 80 ? `${v.slice(0, 77)}...` : v) : String(v));
+  for (const ic of invalidColors) {
+    const via = ic.resolved !== undefined ? `, which resolves to ${showVal(ic.resolved)}` : "";
+    findings.push({
+      file: displayFile,
+      line: ic.line || 1,
+      ruleId: "dsaf/design-md-invalid-color",
+      tier: "floor",
+      severity: "error",
+      path: ic.path,
+      message: `Invalid color at '${ic.path}': ${showVal(ic.value)}${via} (${ic.reason}). Expected a hex color such as "#1d4ed8" (3, 4, 6 or 8 digits), a CSS color function such as rgb(), hsl() or oklch(), a named color, or a {colors.x} reference. Contrast checks that use it are skipped.`,
+    });
+  }
+  for (const dk of parsed.duplicateKeys) {
+    const parent = dk.path.includes(".") ? dk.path.slice(0, dk.path.lastIndexOf(".")) : "";
+    const where = dk.firstLine === dk.line ? "earlier on the same line" : `first defined at line ${dk.firstLine}`;
+    findings.push({
+      file: displayFile,
+      line: dk.line || 1,
+      ruleId: "dsaf/design-md-duplicate-key",
+      tier: "reflex",
+      severity: "warning",
+      path: dk.path,
+      message: `Duplicate key '${dk.key}' in ${parent ? `'${parent}'` : "the YAML root"} (${where}). YAML forbids a key twice in one mapping and parsers disagree on which value wins (this audit keeps the last); remove or rename one of them.`,
+    });
+  }
+  for (const td of parsed.tableDuplicates) {
+    findings.push({
+      file: displayFile,
+      line: td.line || 1,
+      ruleId: "dsaf/design-md-duplicate-key",
+      tier: "reflex",
+      severity: "warning",
+      message: `Color '${td.label}' is defined twice in the same table: ${td.hex} here and ${td.firstHex} at line ${td.firstLine}. Keep one value or give the second row its own name.`,
+    });
+  }
   for (const refErr of externalRefErrors) {
     findings.push({
       file: refErr.file || displayFile,
@@ -2027,7 +2289,20 @@ export function auditDesignMd(targetPath, opts = {}) {
       mode: c.mode,
       wcagRatio: c.wcagRatio,
       apcaLc: c.apcaLc,
-      message: `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2, APCA Lc ${c.apcaLc}).`,
+      ...(c.component ? { component: c.component } : {}),
+      message: c.component
+        ? `DESIGN.md component contrast fail (${c.mode}): component '${c.component}' ${c.fgKey.split(".").pop()} ${c.fgRef ? `${c.fgRef} ` : ""}(${c.fgHex}) on ${c.bgKey.split(".").pop()} ${c.bgRef ? `${c.bgRef} ` : ""}(${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2 AA, APCA Lc ${c.apcaLc}).`
+        : `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2, APCA Lc ${c.apcaLc}).`,
+    });
+  }
+  if (missingPrimary) {
+    findings.push({
+      file: displayFile,
+      line: missingPrimary.line,
+      ruleId: "dsaf/design-md-missing-primary",
+      tier: "reflex",
+      severity: "warning",
+      message: `DESIGN.md colors define no 'primary' color (found: ${missingPrimary.keys.slice(0, 8).join(", ")}${missingPrimary.keys.length > 8 ? ", ..." : ""}). Expected a 'primary' entry under colors, the spec's main brand and action color.`,
     });
   }
 
@@ -2074,7 +2349,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     });
   }
 
-  for (const gap of completeness.missing) {
+  for (const gap of specOnly ? [] : completeness.missing) {
     findings.push({
       file: displayFile,
       line: 1,
@@ -2082,7 +2357,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       tier: "finish",
       severity: "note",
       gap: gap.id,
-      message: `DESIGN.md incomplete: ${gap.detail}`,
+      message: `DESIGN.md incomplete (DSAF extension beyond the DESIGN.md spec; --spec-only skips it): ${gap.detail}`,
     });
   }
 
@@ -2090,12 +2365,15 @@ export function auditDesignMd(targetPath, opts = {}) {
   const reflexFindings = findings.filter((f) => f.tier === "reflex").length;
   const finishFindings = findings.filter((f) => f.tier === "finish").length;
   const apcaWarnings = contrastChecks.filter((c) => !c.apcaPass).length;
+  // An experimental rule reports at its tier but does not fail the audit (dsaf/design-md-invalid-color for now).
+  const blockingFloor = findings.filter((f) => f.tier === "floor" && RULE_METADATA[f.ruleId]?.maturity !== "experimental").length;
 
   return {
     schema: "dsaf-design-md/1",
     version: DESIGN_MD_VERSION,
     file: displayFile,
     designMdFormat: parsed.format,
+    specOnly,
     hasFrontmatter: parsed.hasFrontmatter,
     hasInterleavedYaml: parsed.hasInterleavedYaml,
     hasNumberedSections: parsed.hasNumberedSections,
@@ -2139,7 +2417,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     completeness,
     findings,
     summary: {
-      passed: floorFindings === 0,
+      passed: blockingFloor === 0,
       floorFindings,
       reflexFindings,
       finishFindings,
@@ -2150,7 +2428,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       unresolvedAliases: parsed.unresolvedAliases.length,
       circularAliases: parsed.circularAliases.length,
     },
-    passed: floorFindings === 0,
+    passed: blockingFloor === 0,
   };
 }
 
@@ -2186,6 +2464,12 @@ export function renderDesignMdMarkdown(report) {
   }
 
   lines.push("## Governance & Design-Intent Completeness", "");
+  lines.push(
+    report.specOnly
+      ? "_DSAF extension checks beyond the DESIGN.md spec; reported for reference only, no findings (--spec-only)._"
+      : "_DSAF extension checks beyond the DESIGN.md spec; pass --spec-only to skip their findings._",
+    ""
+  );
   for (const item of report.completeness.present) {
     lines.push(`- [x] ${escMdProseInline(item.label)}`);
   }
@@ -2640,523 +2924,40 @@ export function diffDesignMd(baseTarget, headTarget, opts = {}) {
   };
 }
 
-function runSelfTest() {
-  const scratch = mkdtempSync(join(tmpdir(), "dsaf-design-md-test-"));
+// The self-test suite lives in audit-design-md-selftest.mjs and is loaded only for --self-test, so normal design-md runs never parse it.
+async function runSelfTest() {
+  let selfTest;
   try {
-    // 1. Schema A parsing + nested {colors.*}, {typography.*}, {rounded.*}, {spacing.*} alias resolution
-    const schemaAPath = join(scratch, "SCHEMA_A_DESIGN.md");
-    writeFileSync(
-      schemaAPath,
-      `---
-version: "2026.12.5"
-name: "Acme UI"
-description: "Editorial workspace system"
-colors:
-  palette:
-    blue-600: "#1d4ed8"
-    blue-700: "#1e40af"
-  canvas: "#ffffff"
-  surface: "#f8fafc"
-  ink: "#0f172a"
-  ink-muted: "#475569"
-  ink-subtle: "#52525b"
-  primary: "{colors.palette.blue-600}"
-  primary-hover: "{colors.palette.blue-700}"
-  primary-focus: "#1e3a8a"
-  primary-pressed: "#172554"
-  primary-disabled: "#e2e8f0"
-  on-primary: "#ffffff"
-  focus-ring: "{colors.primary}"
-  error: "#b91c1c"
-  success: "#0f766e"
-  dark:
-    palette:
-      blue-400: "#60a5fa"
-    canvas: "#0b1120"
-    surface: "#111827"
-    ink: "#f8fafc"
-    ink-muted: "#cbd5e1"
-    ink-subtle: "#a1a1aa"
-    primary: "{colors.dark.palette.blue-400}"
-    primary-hover: "#93c5fd"
-    primary-focus: "#3b82f6"
-    primary-pressed: "#bfdbfe"
-    primary-disabled: "#1e293b"
-    on-primary: "#0b1120"
-    focus-ring: "#93c5fd"
-    error: "#f87171"
-    success: "#2dd4bf"
-typography:
-  font-sans: "Inter, system-ui, sans-serif"
-  scale-body: "1rem"
-rounded:
-  md: "8px"
-spacing:
-  sm: "8px"
-  md: "16px"
-components:
-  button-primary:
-    background: "{colors.primary}"
-    color: "{colors.on-primary}"
-    border-radius: "{rounded.md}"
-    padding: "{spacing.sm} {spacing.md}"
-    font-family: "{typography.font-sans}"
----
-# Acme UI
-
-## Note on Font Substitutes
-Fallback metric matching.
-## Photography Geometry
-16:9 hero frames.
-## Whitespace Philosophy
-8px grid.
-## Collapsing Strategy
-Stack below 768px.
-## Signature Components
-button-primary, text-input, card.
-## Known Gaps
-None yet.
-## Iteration Guide
-Verify prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-visible focus ring.
-`
-    );
-    const parsedA = parseDesignMd(readFileSync(schemaAPath, "utf8"));
-    assert.equal(parsedA.format, "schema-a");
-    assert.equal(parsedA.colors.primary, "#1d4ed8");
-    assert.equal(parsedA.components["button-primary"].background, "#1d4ed8");
-    assert.equal(parsedA.components["button-primary"]["border-radius"], "8px");
-    assert.equal(parsedA.components["button-primary"].padding, "8px 16px");
-    assert.equal(parsedA.components["button-primary"]["font-family"], "Inter, system-ui, sans-serif");
-    assert.equal(parsedA.unresolvedAliases.length, 0);
-
-    const auditA = auditDesignMd(schemaAPath);
-    assert.equal(auditA.passed, true, `Passing Schema A must pass: ${JSON.stringify(auditA.findings)}`);
-    assert.equal(auditA.contrast.wcagFailures, 0);
-    assert.equal(auditA.completeness.missingCount, 0);
-    assert.ok(auditA.contrast.pairsEvaluated >= 14, "Must evaluate both light & dark semantic pairs");
-
-    // 2. Contrast fail detection (Floor tier) + Completeness gap detection (Finish tier)
-    const failPath = join(scratch, "FAIL_DESIGN.md");
-    writeFileSync(
-      failPath,
-      `---
-version: "2026.12.5"
-name: "Low Contrast System"
-colors:
-  canvas: "#ffffff"
-  ink: "#cbd5e1"
-  primary: "#38bdf8"
-  on-primary: "#ffffff"
-  error: "#fca5a5"
----
-# Low Contrast System
-
-Minimal body without required sections.
-`
-    );
-    const auditFail = auditDesignMd(failPath);
-    assert.equal(auditFail.passed, false);
-    assert.ok(auditFail.contrast.wcagFailures >= 3, `Expected >= 3 WCAG failures, got ${auditFail.contrast.wcagFailures}`);
-    const contrastFindings = auditFail.findings.filter((f) => f.ruleId === "dsaf/design-md-contrast-fail");
-    assert.ok(contrastFindings.length >= 3);
-    assert.ok(contrastFindings.every((f) => f.tier === "floor" && f.severity === "error"));
-    const incompleteFindings = auditFail.findings.filter((f) => f.ruleId === "dsaf/design-md-incomplete");
-    assert.ok(incompleteFindings.length >= 10, `Expected missing completeness gaps, got ${incompleteFindings.length}`);
-    assert.ok(incompleteFindings.every((f) => f.tier === "finish"));
-
-    const mdReport = renderDesignMdMarkdown(auditFail);
-    assert.match(mdReport, /DSAF DESIGN\.md Audit Report/);
-    assert.match(mdReport, /dsaf\/design-md-contrast-fail/);
-    assert.match(mdReport, /APCA-W3 Lc/);
-
-    // 3. Schema B parsing (numbered Markdown sections + Agent Prompt Guide hex colors)
-    const schemaBPath = join(scratch, "SCHEMA_B_DESIGN.md");
-    writeFileSync(
-      schemaBPath,
-      `# Meridian Editorial UI
-
-## 1. Visual Theme & Atmosphere
-Crisp newspaper typography with high-contrast ink.
-
-## 2. Color Palette & Roles
-- **Canvas**: #FFFFFF
-- **Ink**: #111827
-- **Ink Muted**: #4B5563
-- **Primary**: #1D4ED8
-- **On Primary**: #FFFFFF
-- **Error**: #B91C1C
-- **Success**: #0F766E
-
-## 3. Typography & Font Substitutes
-Note on Font Substitutes: fallback to system-ui.
-
-## 4. Agent Prompt Guide
-- Primary button uses #1d4ed8 with #ffffff text (on-primary)
-- Body ink #111827 on #ffffff canvas
-- spacing-md: 16px
-- rounded-md: 8px
-`
-    );
-    const parsedB = parseDesignMd(readFileSync(schemaBPath, "utf8"));
-    assert.equal(parsedB.format, "schema-b");
-    assert.equal(parsedB.hasFrontmatter, false);
-    assert.equal(parsedB.hasNumberedSections, true);
-    assert.ok(parsedB.numberedSections.length >= 4);
-    assert.ok(parsedB.agentPromptGuideColors.length >= 4);
-    assert.equal(parsedB.spacing.md, "16px");
-    assert.equal(parsedB.rounded.md, "8px");
-
-    const auditB = auditDesignMd(schemaBPath);
-    assert.equal(auditB.passed, true, `Passing Schema B colors must pass Floor: ${JSON.stringify(auditB.findings)}`);
-    assert.ok(auditB.contrast.pairsEvaluated >= 6);
-    assert.ok(auditB.completeness.missingCount > 0, "Minimal Schema B missing dark/states/sections should emit Finish completeness gaps");
-
-    // Schema B low-contrast Agent Prompt Guide detection
-    const schemaBFailPath = join(scratch, "SCHEMA_B_FAIL.md");
-    writeFileSync(
-      schemaBFailPath,
-      `# Faint UI
-
-## 1. Overview
-Faint palette.
-
-## 2. Agent Prompt Guide
-- **Canvas**: #ffffff
-- **Ink**: #d1d5db
-- **Primary**: #bae6fd
-- **On Primary**: #ffffff
-`
-    );
-    const auditBFail = auditDesignMd(schemaBFailPath);
-    assert.equal(auditBFail.passed, false);
-    assert.ok(auditBFail.findings.some((f) => f.ruleId === "dsaf/design-md-contrast-fail" && f.tier === "floor"));
-
-    // 4. generateContrastVerifiedDesignMd passes 100% of Floor, Reflex (CVD), and Finish checks
-    const genDir = join(scratch, "generated");
-    mkdirSync(genDir, { recursive: true });
-    const genFile = join(genDir, "DESIGN.md");
-    writeFileSync(genFile, generateContrastVerifiedDesignMd({ name: "Verified Spec", stack: "react", mode: "S" }), "utf8");
-    const genAudit = auditDesignMd(genDir);
-    assert.equal(genAudit.passed, true);
-    assert.equal(genAudit.summary.floorFindings, 0, `Generated DESIGN.md floor findings: ${JSON.stringify(genAudit.findings)}`);
-    assert.equal(genAudit.summary.reflexFindings, 0, `Generated DESIGN.md reflex findings: ${JSON.stringify(genAudit.findings)}`);
-    assert.equal(genAudit.summary.finishFindings, 0, `Generated DESIGN.md finish gaps: ${JSON.stringify(genAudit.completeness.missing)}`);
-    assert.equal(genAudit.aliases.unresolvedCount, 0);
-    assert.ok(genAudit.tokens.components["button-primary"]);
-    assert.ok(genAudit.tokens.components["text-input"]);
-    assert.ok(genAudit.tokens.components.card);
-
-    // 5. Wave 5 features: interleaved YAML blocks, omitted, Levenshtein hints, MD3 orphans, token-like-ignored, external refs, section order + fixer, export & diff
-    const w5Dir = join(scratch, "wave5");
-    mkdirSync(w5Dir, { recursive: true });
-    writeFileSync(join(w5Dir, "tokens-guide.md"), "# Tokens Guide\n\n## Semantic Roles\n\nSee [Broken](missing.md#no)\n", "utf8");
-    const w5Design = join(w5Dir, "DESIGN.md");
-    writeFileSync(
-      w5Design,
-      `---
-name: "Interleaved UI"
-omitted:
-  - photography-geometry
-  - known-gaps
-customShade: "#123456"
----
-# Interleaved UI
-
-## Known Gaps
-None.
-
-## Colors
-\`\`\`yaml
-canvas: "#ffffff"
-ink: "#0f172a"
-primary: "#1d4ed8"
-primary-container: "#dbeafe"
-on-primary: "#ffffff"
-orphan-magenta: "#d946ef"
-brokenAlias: "{colors.primry}"
-\`\`\`
-
-## Signature Components
-\`\`\`yaml
-components:
-  btn:
-    bg: "{colors.primary}"
-\`\`\`
-See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope).
-`,
-      "utf8"
-    );
-    const w5Audit = auditDesignMd(w5Design, { rootDir: w5Dir });
-    assert.equal(w5Audit.hasInterleavedYaml, true);
-    assert.equal(w5Audit.tokens.colors.primary, "#1d4ed8");
-    assert.ok(w5Audit.completeness.omittedCount >= 1, "Must honor omitted declarations");
-    assert.ok(w5Audit.completeness.omitted.some((o) => o.id === "photography-geometry"));
-    assert.equal(
-      w5Audit.completeness.missing.some((m) => m.id === "photography-geometry"),
-      false,
-      "Omitted photography-geometry must not appear in completeness.missing"
-    );
-    const unres = w5Audit.aliases.unresolved.find((u) => u.ref === "colors.primry");
-    assert.equal(unres?.suggestion, "colors.primary", "Levenshtein hint must suggest colors.primary");
-    assert.ok(w5Audit.findings.some((f) => f.ruleId === "dsaf/design-md-broken-ref" && f.tier === "floor"));
-    assert.ok(w5Audit.findings.some((f) => f.ruleId === "dsaf/design-md-token-like-ignored" && f.tier === "reflex"));
-    assert.ok(w5Audit.findings.some((f) => f.ruleId === "dsaf/design-md-orphan-token"), "orphan-magenta must trigger orphan warning");
-    assert.ok(
-      !w5Audit.orphanTokens.some((o) => o.key === "primary-container"),
-      "MD3 family collapsing must treat primary-container as covered by primary"
-    );
-    assert.ok(w5Audit.findings.some((f) => f.ruleId === "dsaf/design-md-section-order"), "Colors after Known Gaps must trigger section-order");
-
-    const reorderedText = fixSectionOrder(readFileSync(w5Design, "utf8"));
-    const reorderedParsed = parseDesignMd(reorderedText);
-    assert.equal(checkSectionOrder(reorderedParsed).length, 0, "fixSectionOrder must resolve all section-order violations");
-
-    // Exporters
-    const expDtcg = JSON.parse(exportDesignMd(genFile, "dtcg"));
-    assert.equal(expDtcg.color.primary.$type, "color");
-    assert.equal(expDtcg.color.primary.$value, "#1d4ed8");
-    assert.equal(expDtcg.color.primary.$extensions.mode.dark, "#60a5fa");
-    const expCss = exportDesignMd(genFile, "css");
-    assert.match(expCss, /:root \{[\s\S]*--color-primary: #1d4ed8;/);
-    const expTw4 = exportDesignMd(genFile, "tailwind-v4");
-    assert.match(expTw4, /@theme \{[\s\S]*--color-primary: #1d4ed8;/);
-
-    // Diff
-    const diffRes = diffDesignMd(genFile, failPath);
-    assert.equal(diffRes.schema, "dsaf-design-md-diff/1");
-    assert.equal(diffRes.regression, true);
-    assert.ok(diffRes.tokens.removedCount > 0 || diffRes.tokens.modifiedCount > 0);
-
-    // 6. CLI tests: unknown flag -> exit 2, --json, --out, export, diff, --fix-order, passing vs failing exit codes
-    const selfScript = fileURLToPath(import.meta.url);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--bogus-flag"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--help"], { encoding: "utf8" }).status, 0);
-
-    const outJsonFile = join(scratch, "report.json");
-    const passCli = spawnSync(process.execPath, [selfScript, genDir, "--json", "--out", outJsonFile], { encoding: "utf8" });
-    assert.equal(passCli.status, 0, `CLI pass failed: ${passCli.stderr}`);
-    assert.equal(JSON.parse(passCli.stdout).passed, true);
-    assert.equal(JSON.parse(readFileSync(outJsonFile, "utf8")).passed, true);
-
-    const failCli = spawnSync(process.execPath, [selfScript, failPath, "--json"], { encoding: "utf8" });
-    assert.equal(failCli.status, 1, "CLI contrast fail must exit 1");
-    assert.equal(JSON.parse(failCli.stdout).passed, false);
-
-    const cliExp = spawnSync(process.execPath, [selfScript, "export", genFile, "--format", "tailwind-v4"], { encoding: "utf8" });
-    assert.equal(cliExp.status, 0, `export CLI failed: ${cliExp.stderr}`);
-    assert.match(cliExp.stdout, /@theme \{/);
-
-    // Security: decoded control characters in DESIGN.md values never reach the export raw; --out does not echo to stdout.
-    const ctlDir = join(scratch, "ctl");
-    mkdirSync(ctlDir);
-    writeFileSync(
-      join(ctlDir, "DESIGN.md"),
-      '---\nname: X\ncolors:\n  primary: "#ffffff\\n::error::x \\u001b[31mRED"\nspacing:\n  sm: "4px\\n::warning::y"\n---\n',
-      "utf8"
-    );
-    for (const fmt of ["css", "tailwind-v4"]) {
-      const ctlExp = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", fmt], { encoding: "utf8" });
-      assert.equal(ctlExp.status, 0, `ctl export failed: ${ctlExp.stderr}`);
-      assert.match(ctlExp.stdout, /::error::/, "fixture must reach the export");
-      assert.doesNotMatch(ctlExp.stdout, /^::|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/m, `${fmt} export must not emit raw control characters`);
-    }
-    const ctlOut = spawnSync(process.execPath, [selfScript, "export", ctlDir, "--format", "css", "--out", join(ctlDir, "o.css")], { encoding: "utf8" });
-    assert.equal(ctlOut.status, 0, `export --out failed: ${ctlOut.stderr}`);
-    assert.equal(ctlOut.stdout, "", "export --out must not echo the export to stdout");
-    assert.match(readFileSync(join(ctlDir, "o.css"), "utf8"), /--color-primary: #ffffff\\a ::error::x \\1b \[31mRED;/);
-
-    // Security: --fix-order and the standalone audit refuse a DESIGN.md symlink that resolves outside the workspace.
-    const linkRepo = join(scratch, "link-repo");
-    const linkOutside = join(scratch, "link-outside.md");
-    mkdirSync(linkRepo);
-    const outsideText = "# Notes\r\n## Zeta\r\nz\r\n## Colors\r\nc\r\n";
-    writeFileSync(linkOutside, outsideText, "utf8");
-    let linkMade = true;
-    try {
-      symlinkSync(linkOutside, join(linkRepo, "DESIGN.md"));
-    } catch {
-      linkMade = false; // no symlink permission (Windows without developer mode)
-    }
-    if (linkMade) {
-      const linkFix = spawnSync(process.execPath, [selfScript, linkRepo, "--fix-order"], { encoding: "utf8" });
-      assert.equal(linkFix.status, 2, `--fix-order through an escaping symlink must exit 2: ${linkFix.stderr}`);
-      assert.equal(readFileSync(linkOutside, "utf8"), outsideText, "--fix-order must not rewrite a file outside the workspace");
-      assert.equal(spawnSync(process.execPath, [selfScript, linkRepo], { encoding: "utf8" }).status, 2, "audit of an escaping DESIGN.md symlink must exit 2");
-    }
-    const okRepo = join(scratch, "order-repo");
-    mkdirSync(okRepo);
-    writeFileSync(join(okRepo, "DESIGN.md"), "# Notes\n## Zeta\nz\n## Colors\nc\n", "utf8");
-    spawnSync(process.execPath, [selfScript, okRepo, "--fix-order"], { encoding: "utf8" });
-    const okText = readFileSync(join(okRepo, "DESIGN.md"), "utf8");
-    assert.ok(okText.indexOf("## Colors") < okText.indexOf("## Zeta"), "--fix-order must still reorder a regular DESIGN.md");
-
-    const cliDiff = spawnSync(process.execPath, [selfScript, "diff", genFile, failPath, "--json", "--fail-on-regression"], {
-      encoding: "utf8",
-    });
-    assert.equal(cliDiff.status, 1, "diff --fail-on-regression must exit 1 when regression=true");
-    assert.equal(JSON.parse(cliDiff.stdout).regression, true);
-
-    // Round 3 security: exportDesignMd rejects CSS delimiters (;{}/*\) and directory export refuses parent-escape symlinks
-    const cssInjMd = "---\ncolors:\n  primary: \"#1d4ed8; } @import url('https://evil.example/x.css');\"\n---\n# Inj\n";
-    assert.throws(() => exportDesignMd(cssInjMd, "css", { markdown: true }), /unsafe CSS delimiters/i);
-    assert.throws(() => exportDesignMd("---\ncolors:\n  primary: \"red /*\"\n---\n", "tailwind-v4", { markdown: true }), /unsafe CSS delimiters/i);
-    if (linkMade) {
-      const dirSymRepo = join(scratch, "dir-export-repo");
-      const dirSymOutside = join(scratch, "dir-export-outside");
-      mkdirSync(dirSymRepo, { recursive: true });
-      mkdirSync(dirSymOutside, { recursive: true });
-      writeFileSync(join(dirSymRepo, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Ok\n");
-      symlinkSync(dirSymOutside, join(dirSymRepo, "sym"));
-      const escExport = spawnSync(process.execPath, [selfScript, "export", dirSymRepo, "--format", "css", "--out", join(dirSymRepo, "sym/theme.css")], { encoding: "utf8" });
-      assert.equal(escExport.status, 2, `export directory symlink escape must exit 2: ${escExport.stderr}`);
-      assert.equal(existsSync(join(dirSymOutside, "theme.css")), false);
-
-      // Round 5: --fix-order on internal symlinked DESIGN.md exits 2 with dsaf-error/1 (not exit 3), and `diff` refuses escaping file symlinks
-      const r5FixDir = join(scratch, "r5-fix-order-sym");
-      mkdirSync(r5FixDir, { recursive: true });
-      writeFileSync(join(r5FixDir, "ACTUAL.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Actual\n");
-      symlinkSync(join(r5FixDir, "ACTUAL.md"), join(r5FixDir, "DESIGN.md"));
-      const r5FixSym = spawnSync(process.execPath, [selfScript, r5FixDir, "--fix-order", "--json"], { encoding: "utf8" });
-      assert.equal(r5FixSym.status, 2, `--fix-order on symlinked DESIGN.md must exit 2: ${r5FixSym.stderr}`);
-      assert.equal(JSON.parse(r5FixSym.stdout).error?.code, "usage_or_input_error");
-
-      const r5DiffBase = join(scratch, "r5-diff-base");
-      const r5DiffHead = join(scratch, "r5-diff-head");
-      const r5DiffOut = join(scratch, "r5-diff-outside.md");
-      mkdirSync(r5DiffBase, { recursive: true });
-      mkdirSync(r5DiffHead, { recursive: true });
-      writeFileSync(join(r5DiffBase, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Base\n");
-      writeFileSync(r5DiffOut, "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n---\n# Outside\n");
-      symlinkSync(r5DiffOut, join(r5DiffHead, "DESIGN.md"));
-      const r5DiffEsc = spawnSync(
-        process.execPath,
-        [selfScript, "diff", join(r5DiffBase, "DESIGN.md"), join(r5DiffHead, "DESIGN.md"), "--json"],
-        { encoding: "utf8" }
-      );
-      assert.equal(r5DiffEsc.status, 2, "diff CLI must refuse escaping symlinked explicit file target");
-    }
-
-    // Security R7-SEC-H2 & R7-SEC-M1: Billion Laughs frontmatter alias bomb & quadratic Markdown ReDoS run in bounded time
-    {
-      const bombYaml = ["---", "colors:", '  c0: "#1d4ed8"'];
-      for (let i = 1; i <= 10; i++) {
-        bombYaml.push(`  c${i}: "${Array.from({ length: 12 }, () => `{colors.c${i - 1}}`).join(" ")}"`);
-      }
-      bombYaml.push("---", "# Alias Bomb", "", " ".repeat(50000) + "#ffffff", "\n".repeat(10000));
-      const bombMdPath = join(scratch, "r7-bomb.md");
-      writeFileSync(bombMdPath, bombYaml.join("\n"));
-      const tBomb = performance.now();
-      const bombAudit = auditDesignMd(bombMdPath);
-      assert.equal(bombAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tBomb < 2500, "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
-
-      const xssMd = renderDesignMdMarkdown({
-        file: "DESIGN`evil.md",
-        designMdFormat: "schema-a",
-        passed: true,
-        metadata: { name: "Sys <img onerror=1> @team [lnk](u)" },
-        summary: { floorFindings: 0, finishFindings: 0 },
-        aliases: { resolvedCount: 0, unresolvedCount: 0, circularCount: 0 },
-        completeness: { presentCount: 0, totalChecks: 0, scorePct: 100, present: [{ label: "@admin [x](y)" }], missing: [] },
-        contrast: { checks: [] },
-        findings: [],
-      });
-      assert.doesNotMatch(xssMd, /<img|@team|@admin/, "R7-SEC-M4: renderDesignMdMarkdown must escape HTML/links/@mentions");
-
-      // R8-SEC-H3: Quadratic/cubic ReDoS patterns in bullet/css-var/link extractors must complete linearly
-      const redosMdPath = join(scratch, "r8-redos.md");
-      writeFileSync(
-        redosMdPath,
-        [
-          "---",
-          "name: ReDoS Test",
-          "colors:",
-          '  canvas: "#ffffff"',
-          '  ink: "#0f172a"',
-          "---",
-          "# ReDoS",
-          `- ${"_".repeat(3000)}!`,
-          `${"-".repeat(100_000)} #ffffff`,
-          `${"[".repeat(100_000)}`,
-          `${"](".repeat(50_000)}`,
-        ].join("\n")
-      );
-      const tRedos0 = performance.now();
-      const redosAudit = auditDesignMd(redosMdPath);
-      assert.equal(redosAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tRedos0 < 2500, "R8-SEC-H3: adversarial Markdown lines must parse in <2500ms");
-
-      // R9-SEC-H2: Repeated unclosed Markdown links `[a](` must stay O(N) during default validation
-      const unclosedLinksPath = join(scratch, "r9-links.md");
-      writeFileSync(
-        unclosedLinksPath,
-        `---\nname: Links\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# Links\n${"[a](".repeat(40_000)}\n${"[a](".repeat(20_000)} )\n`
-      );
-      const tLnk0 = performance.now();
-      const lnkAudit = auditDesignMd(unclosedLinksPath);
-      assert.equal(lnkAudit.schema, "dsaf-design-md/1");
-      assert.ok(performance.now() - tLnk0 < 2500, "R9-SEC-H2: repeated unclosed `[a](` links must scan linearly in <2500ms");
-
-      // R9-SEC-H5: Deep YAML flow arrays & deep indented block mappings must not overflow the call stack
-      const deepFlowParsed = parseDesignMd(`---\ntokens: ${"[".repeat(5000)}1${"]".repeat(5000)}\n---\n# Flow\n`);
-      assert.ok(deepFlowParsed && typeof deepFlowParsed === "object");
-      const deepIndentLines = ["---", "name: Deep"];
-      for (let idx = 0; idx < 4000; idx++) deepIndentLines.push(`${" ".repeat(Math.min(idx * 2, 8000))}- a:`);
-      deepIndentLines.push("---", "# Indented");
-      const deepBlockParsed = parseDesignMd(deepIndentLines.join("\n"));
-      assert.ok(deepBlockParsed && typeof deepBlockParsed === "object");
-
-      // R12-SEC-M6: Quadratic ReDoS on repeated `foo (#fff` lines must complete linearly (<250ms)
-      const hexParensMd = join(scratch, "r12-hex-parens.md");
-      writeFileSync(hexParensMd, `---\nname: ReDoS2\n---\n# Colors\n${"foo ( ".repeat(15_000)}#ffffff\n`);
-      const tHex0 = performance.now();
-      auditDesignMd(hexParensMd);
-      assert.ok(performance.now() - tHex0 < 2500, "R12-SEC-M6: repeated `foo (` + #hex must scan in <2500ms");
-
-      // R12-SEC-M7: Unbounded Levenshtein CPU DoS on many long unresolved alias refs must stay bounded (<250ms)
-      const levLines = ["---", "colors:"];
-      for (let idx = 0; idx < 400; idx++) levLines.push(`  k${idx}: "${"a".repeat(60)}${idx}"`);
-      levLines.push("aliases:");
-      for (let idx = 0; idx < 400; idx++) levLines.push(`  m${idx}: "{missing_${"x".repeat(55)}_${idx}}"`);
-      levLines.push("---", "# Lev\n");
-      const levMd = join(scratch, "r12-lev-dos.md");
-      writeFileSync(levMd, levLines.join("\n"));
-      const tLev0 = performance.now();
-      auditDesignMd(levMd);
-      assert.ok(performance.now() - tLev0 < 2500, "R12-SEC-M7: many unresolved alias refs must finish within bounded Levenshtein budget (<2500ms)");
-
-      // R12-SEC-M9: exportDesignMd & diffDesignMd must refuse > 5 MB files
-      const bigDm = join(scratch, "r12-big-DESIGN.md");
-      writeFileSync(bigDm, `# Big\n${" ".repeat(5_050_000)}\n`);
-      assert.throws(() => exportDesignMd(bigDm, "dtcg"), /5 MB limit/i, "R12-SEC-M9: exportDesignMd must reject > 5 MB DESIGN.md");
-      assert.throws(() => diffDesignMd(bigDm, bigDm), /5 MB limit/i, "R12-SEC-M9: diffDesignMd must reject > 5 MB DESIGN.md");
-
-      // R14-SEC-H3: Quadratic ReDoS on pathological ATX heading lines must complete linearly (<200ms)
-      const redosHead = `# a${" ".repeat(40_000)}#${" ".repeat(40_000)}x`;
-      const redosHeadMd = join(scratch, "r14-redos-heading-DESIGN.md");
-      writeFileSync(redosHeadMd, `${redosHead}\n## ${redosHead.slice(2)}\n`);
-      const tHead0 = performance.now();
-      parseDesignMd(readDesignMdBounded(redosHeadMd));
-      fixSectionOrder(readDesignMdBounded(redosHeadMd));
-      auditDesignMd(redosHeadMd);
-      assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
-    }
-
-    console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    selfTest = await import("./audit-design-md-selftest.mjs");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-design-md-selftest.mjs")) throw err;
+    console.error("ERROR: dsaf design-md --self-test needs audit-design-md-selftest.mjs next to audit-design-md.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
+    return 3;
   }
+  return selfTest.runSelfTest({
+    DESIGN_MD_MODULE_URL: import.meta.url,
+    auditDesignMd,
+    checkSectionOrder,
+    DESIGN_MD_VERSION,
+    diffDesignMd,
+    exportDesignMd,
+    fixSectionOrder,
+    generateContrastVerifiedDesignMd,
+    parseDesignMd,
+    readDesignMdBounded,
+    renderDesignMdMarkdown,
+  });
 }
 
 function main() {
-  const DESIGN_MD_HELP = [
+  const DESIGN_MD_HELP = cliUsage([
     "Usage:",
-    "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
+    "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--spec-only] [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
+    "    --spec-only  Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes).",
     "  node skill/scripts/audit-design-md.mjs export <file> [--format dtcg|css|tailwind-v4] [--out <file>] [--help|-h]",
     "  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>] [--help|-h]",
     EXIT_CODES_HELP,
-  ].join("\n");
+  ].join("\n"));
   const argv = process.argv.slice(2);
   const sub = argv[0];
 
@@ -3253,6 +3054,7 @@ function main() {
         json: { type: "boolean", default: false },
         out: { type: "string" },
         "fix-order": { type: "boolean", default: false },
+        "spec-only": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -3267,7 +3069,9 @@ function main() {
     process.exit(0);
   }
   if (values["self-test"]) {
-    process.exit(runSelfTest());
+    // Asynchronous only because the suite file is imported on demand; main() stays synchronous (no top-level await).
+    runSelfTest().then((code) => process.exit(code), (err) => process.nextTick(() => { throw err; }));
+    return;
   }
 
   if (positionals.length === 0) {
@@ -3313,7 +3117,7 @@ function main() {
       const writeDest = values.out
         ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
         : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
-      const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir });
+      const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir, specOnly: values["spec-only"] });
       const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
       process.stdout.write(out);
       process.exit(post.passed ? 0 : 1);
@@ -3326,7 +3130,7 @@ function main() {
   let report;
   try {
     resolveDesignMdTarget(positionals[0], { rootDir }); // refuse a DESIGN.md symlink that leaves the workspace
-    report = auditDesignMd(positionals[0], { containmentRoot: rootDir });
+    report = auditDesignMd(positionals[0], { containmentRoot: rootDir, specOnly: values["spec-only"] });
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
     process.exit(errorExitCode(err));

@@ -1,0 +1,2 @@
+/* expect: 2 */
+.btn:focus-visible { outline: 2px solid blue; border: 1px dashed Tomato; }

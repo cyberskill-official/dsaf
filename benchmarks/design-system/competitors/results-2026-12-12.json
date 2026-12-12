@@ -1,0 +1,114 @@
+{
+  "measured": "2026-12-12",
+  "machine": "one macOS arm64 machine",
+  "scoring": "Strict: a defect case counts as detected when the tool reports at least one error- or warning-level finding of the labelled family on that file; a clean control counts as a false positive when it gets any such finding of the task's families. Good-faith configuration for every tool (configs/). T4 clean controls are excluded because their labels depend on the DTCG specification version. Contested cases are excluded.",
+  "corpus": {
+    "T1": { "defects": 28, "clean": 18 },
+    "T2": { "defects": 7, "clean": 4 },
+    "T3": { "defects": 40, "clean": 26 },
+    "T4": { "defects": 8, "clean": null },
+    "T5": { "dsInstances": 9, "rawHtmlElements": 7 },
+    "T7": { "defects": 6, "clean": 1 }
+  },
+  "directCompetitors": [
+    {
+      "tool": "DSAF",
+      "packages": [{ "name": "@cyberskill/dsaf", "version": "2026.12.5" }],
+      "note": "Published build, measured before the detection work on the branch that added this benchmark. Current numbers are in ../scorecard.json.",
+      "T1": { "detected": 19, "falsePositives": 0 },
+      "T2": { "detected": 6, "falsePositives": 0 },
+      "T3": { "detected": 27, "falsePositives": 0 },
+      "T4": { "detected": 3 },
+      "T5": { "dsInstancesFound": 9, "rawHtmlElementsFound": 7 },
+      "T7": { "detectedStrict": 2, "detectedLoose": 4 },
+      "coldInstall": { "seconds": 3.0, "packages": 1 }
+    },
+    {
+      "tool": "Lint stack",
+      "packages": [
+        { "name": "stylelint", "version": "18.2.0" },
+        { "name": "stylelint-declaration-strict-value", "version": "1.13.0" },
+        { "name": "eslint", "version": "9.39.5" },
+        { "name": "eslint-plugin-jsx-a11y", "version": "6.10.2" },
+        { "name": "eslint-plugin-tailwindcss", "version": "4.4.0" },
+        { "name": "@shadcn/lint", "version": "0.2.5" },
+        { "name": "eslint-plugin-design-tokens", "version": "1.6.0" },
+        { "name": "eslint-plugin-vuejs-accessibility", "version": "2.6.3" },
+        { "name": "@html-eslint/eslint-plugin", "version": "0.69.0" },
+        { "name": "eslint-plugin-svelte", "version": "3.24.1" },
+        { "name": "@terrazzo/cli", "version": "2.11.0", "task": "T4" },
+        { "name": "react-scanner", "version": "1.2.0", "task": "T5" }
+      ],
+      "note": "Stylelint and ESLint for T1 to T3, Terrazzo `tz check` for T4, react-scanner for T5.",
+      "T1": { "detected": 27, "falsePositives": 0 },
+      "T2": { "detected": 7, "falsePositives": 1 },
+      "T3": { "detected": 27, "falsePositives": 1 },
+      "T4": { "detected": 6 },
+      "T5": { "dsInstancesFound": 8, "rawHtmlElementsFound": null },
+      "T7": null,
+      "coldInstall": { "seconds": 60, "packages": 550, "approximate": true }
+    },
+    {
+      "tool": "Axara",
+      "packages": [{ "name": "@axaraaudit/cli", "version": "0.13.0" }],
+      "T1": { "detected": 20, "falsePositives": 3 },
+      "T2": { "detected": 3, "falsePositives": 1 },
+      "T3": { "detected": 27, "falsePositives": 3 },
+      "T4": "not measured",
+      "T5": "not supported",
+      "T7": null,
+      "coldInstall": { "seconds": 10.8, "packages": 68 }
+    },
+    {
+      "tool": "design-warden",
+      "packages": [{ "name": "design-warden", "version": "0.2.0" }],
+      "T1": { "detected": 23, "falsePositives": 1 },
+      "T2": { "detected": 4, "falsePositives": 0 },
+      "T3": { "detected": 0, "falsePositives": 0, "note": "no accessibility rules" },
+      "T4": "not supported",
+      "T5": "not measured",
+      "T7": null,
+      "coldInstall": { "seconds": 14.5, "packages": 54 }
+    },
+    {
+      "tool": "ds-drift",
+      "packages": [{ "name": "ds-drift", "version": "0.6.0" }],
+      "T1": { "detected": 9, "falsePositives": 1 },
+      "T2": { "detected": 2, "falsePositives": 0 },
+      "T3": { "detected": 0, "falsePositives": 0 },
+      "T4": "not supported",
+      "T5": "not supported",
+      "T7": null,
+      "coldInstall": { "seconds": 6.0, "packages": 31 }
+    },
+    {
+      "tool": "Buoy",
+      "packages": [{ "name": "@buoy-design/cli", "version": "0.8.27" }],
+      "T1": { "detected": 8, "falsePositives": 0, "detectedLoose": 14 },
+      "T2": { "detected": 0, "falsePositives": 0 },
+      "T3": { "detected": 0, "falsePositives": 0 },
+      "T4": "not measured",
+      "T5": { "dsInstancesFound": 0, "rawHtmlElementsFound": null, "note": "0 components found" },
+      "T7": { "detectedStrict": 5 },
+      "coldInstall": { "seconds": 32.0, "packages": 347 }
+    }
+  ],
+  "partialOverlap": [
+    { "tool": "Biome", "packages": [{ "name": "@biomejs/biome", "version": "2.6.10" }], "task": "T3", "detected": 27, "falsePositives": 2 },
+    { "tool": "oxlint", "packages": [{ "name": "oxlint", "version": "1.97.0" }], "task": "T3", "detected": 20, "falsePositives": 2 },
+    { "tool": "html-validate", "packages": [{ "name": "html-validate", "version": "11.28.0" }], "task": "T3", "detected": 9, "falsePositives": 1 },
+    { "tool": "Style Dictionary", "packages": [{ "name": "style-dictionary", "version": "5.8.0" }], "task": "T4", "detected": 4, "note": "counted by build errors" },
+    { "tool": "design-token-kit", "packages": [{ "name": "@design-token-kit/cli", "version": "4.0.0" }], "task": "T4", "detected": null, "note": "rejects the whole corpus (string value syntax)" },
+    { "tool": "design.md reference linter", "packages": [{ "name": "@google/design.md", "version": "0.5.0" }], "task": "T7", "detected": 6 },
+    { "tool": "Buoy", "packages": [{ "name": "@buoy-design/cli", "version": "0.8.27" }], "task": "T7", "detected": 5 },
+    { "tool": "DSAF", "packages": [{ "name": "@cyberskill/dsaf", "version": "2026.12.5" }], "task": "T7", "detected": 2, "detectedLoose": 4 }
+  ],
+  "notMeasured": [
+    { "tool": "@lapidist/design-lint", "version": "8.0.0", "reason": "its tokens could not be loaded after five attempts" },
+    { "tool": "Fragments", "reason": "not measured" },
+    { "tool": "Omlet", "reason": "not measured" },
+    { "tool": "zeroheight", "reason": "not measured" },
+    { "tool": "Supernova", "reason": "not measured" },
+    { "tool": "Knapsack", "reason": "not measured" }
+  ]
+}

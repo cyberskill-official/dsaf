@@ -1,0 +1,3 @@
+// One component variable is not the project's type scale: 13px is not reported against it.
+:root { --card-font-size: 0.875rem; }
+.card__meta { font-size: 13px; }

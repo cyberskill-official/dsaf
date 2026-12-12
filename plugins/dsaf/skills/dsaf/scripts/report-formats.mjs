@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Report formats and integrations (D7).
- * DSAF v2026.12.5 — JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, WCAG success-criterion summary, CODEOWNERS owners.
+ * DSAF — JUnit XML, GitLab Code Quality JSON, `dsaf-metrics/1`, WCAG success-criterion summary, CODEOWNERS owners.
  *
  * Every formatter takes the findings array `audit` / `check` already produce (the one `formatSarif` receives).
  * Rule id, tier, message, repo-relative path, line and fingerprint are read from `formatSarif` itself, so these
@@ -15,8 +15,9 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif } from "./ci-report.mjs";
 import { compileLinearGlob } from "./config.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const REPORT_FORMATS_VERSION = "2026.12.5";
+export const REPORT_FORMATS_VERSION = DSAF_VERSION;
 
 export const WCAG_DISCLAIMER =
   "Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.";
@@ -173,6 +174,7 @@ function toRows(findings, opts = {}) {
       fingerprint: r.partialFingerprints["dsafFinding/v1"],
       basis: (Object.prototype.hasOwnProperty.call(catalog, r.ruleId) && catalog[r.ruleId].basis) || "unclassified",
       criteria: wcagCriteria(r.ruleId, list[i], catalog),
+      ...(typeof list[i]?.scope === "string" ? { scope: list[i].scope } : {}),
       ...(compiledOwners ? { owners: ownersFor(path, compiledOwners).map(maskOwnerEmail) } : {}),
     };
   });
@@ -212,19 +214,21 @@ export function formatJUnit(findings, opts = {}) {
     arr.push(r);
   }
   const out = ['<?xml version="1.0" encoding="UTF-8"?>'];
-  const failures = rows.filter((r) => r.tier === "floor").length;
+  // --changed-lines: a pre-existing Floor finding does not gate, so it is not a <failure>.
+  const isFailure = (r) => r.tier === "floor" && r.scope !== "pre-existing";
+  const failures = rows.filter(isFailure).length;
   out.push(`<testsuites name="DSAF" tests="${rows.length || 1}" failures="${failures}">`);
   if (rows.length === 0) {
     out.push('  <testsuite name="DSAF" tests="1" failures="0">', '    <testcase classname="DSAF" name="no findings"/>', "  </testsuite>");
   }
   for (const path of [...byFile.keys()].sort()) {
     const cases = byFile.get(path).sort((a, b) => a.line - b.line || (a.ruleId < b.ruleId ? -1 : a.ruleId > b.ruleId ? 1 : 0));
-    out.push(`  <testsuite name="${escXml(path)}" tests="${cases.length}" failures="${cases.filter((r) => r.tier === "floor").length}">`);
+    out.push(`  <testsuite name="${escXml(path)}" tests="${cases.length}" failures="${cases.filter(isFailure).length}">`);
     for (const r of cases) {
       const owners = r.owners?.length ? ` owners="${escXml(r.owners.join(" "))}"` : "";
-      const text = escXml(`${r.path}:${r.line} ${r.ruleId} [${r.tier}] ${r.message}`);
+      const text = escXml(`${r.path}:${r.line} ${r.ruleId} [${r.tier}${r.scope === "pre-existing" ? ", pre-existing" : ""}] ${r.message}`);
       out.push(`    <testcase classname="${escXml(path)}" name="${escXml(`${r.ruleId} (line ${r.line})`)}" file="${escXml(path)}" line="${r.line}"${owners}>`);
-      out.push(r.tier === "floor" ? `      <failure message="${escXml(r.message)}" type="${escXml(r.ruleId)}">${text}</failure>` : `      <system-out>${text}</system-out>`);
+      out.push(isFailure(r) ? `      <failure message="${escXml(r.message)}" type="${escXml(r.ruleId)}">${text}</failure>` : `      <system-out>${text}</system-out>`);
       out.push("    </testcase>");
     }
     out.push("  </testsuite>");
@@ -246,6 +250,7 @@ export function formatGitLabCodeQuality(findings, opts = {}) {
     severity: GITLAB_SEVERITY[r.tier] || "minor",
     location: { path: r.path, lines: { begin: r.line } },
     ...(r.owners ? { owners: r.owners } : {}),
+    ...(r.scope ? { scope: r.scope } : {}),
   }));
 }
 
@@ -467,7 +472,7 @@ async function runSelfTest() {
     files: { discovered: 9, analysed: 7, excludedCount: 1, skippedCount: 1, failedCount: 0, skipped: [{ path: "/abs/x" }] },
   };
   const metrics = JSON.stringify(formatMetrics(summary, findings, opts));
-  assert.equal(metrics, `{"schema":"dsaf-metrics/1","toolVersion":"2026.12.5","generated":"2026-01-02T03:04:05.000Z","profile":"wcag22-aa","passed":false,"verdict":"hard_fail","files":{"discovered":9,"analysed":7,"excluded":1,"skipped":1,"failed":0},"findings":{"total":3,"byTier":{"floor":1,"reflex":2,"finish":0},"byBasis":{"engineering":1,"unclassified":1,"wcag-failure":1},"byRule":{"axe/color-contrast":1,"dsaf/dtcg-contrast-fail":1,"dsaf/no-transition-all":1},"byWcagSc":{"1.4.3":2},"byOwner":{"@css-team":2,"@org/all":1}}}`);
+  assert.equal(metrics, `{"schema":"dsaf-metrics/1","toolVersion":"${REPORT_FORMATS_VERSION}","generated":"2026-01-02T03:04:05.000Z","profile":"wcag22-aa","passed":false,"verdict":"hard_fail","files":{"discovered":9,"analysed":7,"excluded":1,"skipped":1,"failed":0},"findings":{"total":3,"byTier":{"floor":1,"reflex":2,"finish":0},"byBasis":{"engineering":1,"unclassified":1,"wcag-failure":1},"byRule":{"axe/color-contrast":1,"dsaf/dtcg-contrast-fail":1,"dsaf/no-transition-all":1},"byWcagSc":{"1.4.3":2},"byOwner":{"@css-team":2,"@org/all":1}}}`);
   assert.ok(!metrics.includes("/abs/"), "metrics carry no paths");
 
   const catalog = Object.fromEntries(["dsaf/dtcg-contrast-fail", "dsaf/no-transition-all", "dsaf/focus-outline-none"].filter((id) => RULE_CATALOG[id]).map((id) => [id, RULE_CATALOG[id]]));
@@ -477,7 +482,7 @@ async function runSelfTest() {
   assert.equal(wcag.criteria.length, 56);
   assert.equal(
     JSON.stringify({ ...wcag, criteria: wcag.criteria.filter((c) => c.status !== "not tested by DSAF") }),
-    `{"schema":"dsaf-wcag-summary/1","toolVersion":"2026.12.5","standard":"WCAG 2.2","disclaimer":"Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.","evidence":{"findingsSha256":"3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4","findingCount":3},"totals":{"failsFound":1,"noAutomatedFailureFound":1,"notTested":54},"criteria":[{"sc":"1.4.3","level":"AA","status":"fails found","findings":2,"rules":["axe/color-contrast","dsaf/dtcg-contrast-fail"]},{"sc":"1.4.6","level":"AAA","status":"no automated failure found","findings":0,"rules":["test/aaa"]}]}`
+    `{"schema":"dsaf-wcag-summary/1","toolVersion":"${REPORT_FORMATS_VERSION}","standard":"WCAG 2.2","disclaimer":"Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.","evidence":{"findingsSha256":"3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4","findingCount":3},"totals":{"failsFound":1,"noAutomatedFailureFound":1,"notTested":54},"criteria":[{"sc":"1.4.3","level":"AA","status":"fails found","findings":2,"rules":["axe/color-contrast","dsaf/dtcg-contrast-fail"]},{"sc":"1.4.6","level":"AAA","status":"no automated failure found","findings":0,"rules":["test/aaa"]}]}`
   );
   assert.equal(
     formatWcagSummaryMarkdown(wcag),
@@ -485,7 +490,7 @@ async function runSelfTest() {
 
 > Automated checks cannot prove WCAG conformance. They find some failures of some success criteria; a criterion with no automated failure may still fail, and criteria not tested by DSAF need manual review.
 
-- Tool: DSAF 2026.12.5
+- Tool: DSAF ${REPORT_FORMATS_VERSION}
 - Evidence: 3 finding(s), sha256 of the findings JSON \`3d90253d0978ecb5e4c7cd72cdd497b6ca497ab01217d07d413e08bb1e98ffc4\`
 - Criteria: 1 with fails found, 1 with no automated failure found, 54 not tested by DSAF
 

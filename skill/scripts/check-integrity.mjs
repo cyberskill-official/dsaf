@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Tier 1 Skill Integrity & Self-Test Runner.
+ * DSAF — Tier 1 Skill Integrity & Self-Test Runner.
  * Verifies required structure, YAML frontmatter, relative markdown links, Canonical
  * Preview Shell attributes, zero contamination in `skill/`, and all CLI self-tests.
  */
@@ -10,11 +10,12 @@ import { existsSync, readdirSync, readFileSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { isDirectCliEntry } from "./ci-report.mjs";
+import { CLI_COMMANDS, cliUsage, isDirectCliEntry } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
-export const INTEGRITY_VERSION = "2026.12.5";
+export const INTEGRITY_VERSION = DSAF_VERSION;
 
 const REQUIRED_FILES = [
   "SKILL.md",
@@ -27,44 +28,77 @@ const REQUIRED_FILES = [
   "references/preview-shell-contract.md",
   "resources/preview-shell.html",
   "scripts/audit-pipeline.mjs",
+  "scripts/audit-pipeline-selftest.mjs",
   "scripts/command-manifest.mjs",
+  "scripts/version.mjs",
   "scripts/ds-manifest.mjs",
+  "scripts/ds-manifest-selftest.mjs",
   "scripts/rule-metadata.mjs",
   "scripts/config.mjs",
   "scripts/waivers.mjs",
   "scripts/report-formats.mjs",
   "scripts/worker-pool.mjs",
   "scripts/term-safe.mjs",
+  "scripts/changed-lines.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
+  "scripts/rule-registry.mjs",
+  "scripts/custom-rules.mjs",
   "scripts/rules/index.mjs",
-  "scripts/rules/a11y-no-distracting-elements.mjs",
+  "scripts/js-style-objects.mjs",
   "scripts/setup.mjs",
+  "scripts/setup-selftest.mjs",
   "scripts/update-check.mjs",
   "scripts/update.mjs",
+  "scripts/update-selftest.mjs",
   "scripts/generate-html-report.mjs",
+  "scripts/generate-html-report-selftest.mjs",
   "scripts/generate-personas.mjs",
   "scripts/fix-floor.mjs",
+  "scripts/fix-floor-selftest.mjs",
+  "scripts/token-fix.mjs",
   "scripts/mcp-server.mjs",
   "scripts/mcp-server-selftest.mjs",
   "scripts/recon.mjs",
+  "scripts/recon-selftest.mjs",
   "scripts/audit-tokens.mjs",
+  "scripts/audit-tokens-selftest.mjs",
   "scripts/audit-adoption.mjs",
+  "scripts/audit-adoption-selftest.mjs",
   "scripts/audit-design-md.mjs",
+  "scripts/audit-design-md-selftest.mjs",
   "scripts/audit-craft-slop.mjs",
+  "scripts/audit-craft-slop-selftest.mjs",
   "scripts/audit-figma-diff.mjs",
+  "scripts/audit-figma-diff-selftest.mjs",
   "scripts/audit-runtime.mjs",
+  "scripts/audit-runtime-selftest.mjs",
   "scripts/compute-scorecard.mjs",
+  "scripts/compute-scorecard-selftest.mjs",
   "scripts/audit-diff.mjs",
+  "scripts/audit-diff-selftest.mjs",
   "scripts/classify-visual-diff.mjs",
+  "scripts/classify-visual-diff-selftest.mjs",
   "scripts/generate-guardrails.mjs",
+  "scripts/generate-guardrails-selftest.mjs",
   "scripts/ci-report.mjs",
+  "scripts/ci-report-selftest.mjs",
   "scripts/dsaf-hook.mjs",
+  "scripts/dsaf-hook-selftest.mjs",
   "scripts/install-skill.mjs",
   "scripts/doctor.mjs",
+  "scripts/doctor-selftest.mjs",
   "scripts/check-integrity.mjs",
 ];
+
+/**
+ * Rule files that `rules/index.mjs` registers (`export { default as x } from "./<file>.mjs";`), as skill-relative paths.
+ * The rule files are required through the index, so registering a rule there is all REQUIRED_FILES needs.
+ */
+export function registeredRuleFiles(indexSource) {
+  return [...String(indexSource).matchAll(/^export\s*\{\s*default\s+as\s+[A-Za-z_$][\w$]*\s*\}\s*from\s*"\.\/([a-z0-9][a-z0-9-]*\.mjs)";/gm)].map((m) => `scripts/rules/${m[1]}`);
+}
 
 export function findContamination(text) {
   const s = String(text || "");
@@ -179,7 +213,7 @@ function main() {
     process.exit(2);
   }
   if (values.help) {
-    console.log("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]");
+    console.log(cliUsage("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]"));
     process.exit(0);
   }
   if (positionals.length > 0) {
@@ -216,6 +250,20 @@ function main() {
       console.error(`ERROR: missing required file skill/${rel}`);
       process.exit(1);
     }
+  }
+  const ruleFiles = registeredRuleFiles(readFileSync(join(SKILL_DIR, "scripts/rules/index.mjs"), "utf8"));
+  for (const rel of ruleFiles) {
+    if (!existsSync(join(SKILL_DIR, rel))) {
+      console.error(`ERROR: missing required file skill/${rel} (registered in skill/scripts/rules/index.mjs)`);
+      process.exit(1);
+    }
+  }
+  const strayRuleFiles = readdirSync(join(SKILL_DIR, "scripts/rules"))
+    .filter((name) => name.endsWith(".mjs") && name !== "index.mjs" && !ruleFiles.includes(`scripts/rules/${name}`))
+    .sort();
+  if (strayRuleFiles.length > 0) {
+    console.error(`ERROR: skill/scripts/rules/${strayRuleFiles[0]} is not registered in skill/scripts/rules/index.mjs (add export { default as <name> } from "./<file>.mjs"; there, or move a helper module out of rules/)`);
+    process.exit(1);
   }
   const skillMd = readFileSync(join(SKILL_DIR, "SKILL.md"), "utf8");
   const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMd);
@@ -274,7 +322,10 @@ function main() {
     "report-formats.mjs",
     "worker-pool.mjs",
     "term-safe.mjs",
+    "changed-lines.mjs",
     "rule-api.mjs",
+    "rule-registry.mjs",
+    "custom-rules.mjs",
     "recon.mjs",
     "generate-personas.mjs",
     "generate-html-report.mjs",
@@ -322,6 +373,16 @@ function main() {
     if (hRes.status !== 0 || !(hRes.stdout || "").includes("Usage: dsaf")) {
       console.error(`ERROR: bin/dsaf.mjs help failed (status=${hRes.status})`);
       process.exit(1);
+    }
+    // Through the dsaf CLI, every command's --help names `dsaf <command>`, never an internal script path.
+    for (const [cmd, info] of Object.entries(CLI_COMMANDS)) {
+      if (!existsSync(resolve(SKILL_DIR, "..", info.script))) continue; // repository-only scripts are not in npm installs
+      const cmdHelp = spawnSync(process.execPath, [binCliPath, cmd, "--help"], { encoding: "utf8", env: cliEnv, timeout: 60_000 });
+      const helpOut = `${cmdHelp.stdout || ""}${cmdHelp.stderr || ""}`;
+      if (cmdHelp.status !== 0 || /node (?:skill\/)?scripts\/[\w-]+\.mjs/.test(helpOut)) {
+        console.error(`ERROR: dsaf ${cmd} --help must exit 0 and show 'dsaf ${cmd}' usage, not a script path (status=${cmdHelp.status})`);
+        process.exit(1);
+      }
     }
     const badRes = spawnSync(process.execPath, [binCliPath, "version", "--bogus"], { encoding: "utf8", env: cliEnv });
     if (badRes.status !== 2) {

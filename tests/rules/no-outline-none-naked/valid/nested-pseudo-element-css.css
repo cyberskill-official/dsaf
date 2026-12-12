@@ -1,0 +1,14 @@
+.chip {
+  position: relative;
+
+  &:focus-visible {
+    outline: none;
+
+    &::before {
+      content: "";
+      position: absolute;
+      inset: -3px;
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+  }
+}

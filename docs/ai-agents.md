@@ -52,18 +52,20 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_audit` | Unified static, triangulation, and scorecard audit pipeline | `target` (writes to disk only when `outDir` is passed) |
 | `dsaf_tokens` | W3C Design Tokens validation, contrast parity, hardcoded colors, and grid drift | `target` |
 | `dsaf_adoption` | Design system component adoption percentage, property overrides, deprecated properties, and story coverage | `target` |
-| `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness | `target` |
+| `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness (pass `specOnly: true` to skip the DSAF extension checks) | `target` |
 | `dsaf_design_md_export` | Export `DESIGN.md` tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 `@theme` | `target` |
 | `dsaf_design_md_diff` | Semantically diff two `DESIGN.md` files for token and contrast regressions | `base`, `head` |
 | `dsaf_figma_diff` | Compare Defined tokens, Designed Figma variables, and Shipped runtime CSS | `tokens` + (`figma` or `runtime`) |
 | `dsaf_hook_check` | Fast Floor and Reflex static scanner (focus outlines, unnamed controls, ARIA mismatches) | `target` |
-| `dsaf_fix_preview` | Read-only dry-run preview of deterministic Floor remediations | `target` |
+| `dsaf_fix_preview` | Read-only dry-run preview of deterministic Floor remediations and hardcoded-color token replacements (optional `allowNear: true` also plans near token matches, like `dsaf fix --allow-near`) | `target` |
 | `dsaf_personas` | Signal-driven Multi-Axis Persona Matrix generator merged with `.dsaf/personas.custom.json` | `target` |
 | `dsaf_ds_manifest` | Non-scoring machine-readable design system contract (`dsaf-ds-manifest/1`) | `target` |
 | `dsaf_rules_for` | Route only the rules, token prefixes, and `DESIGN.md` constraints matching touched paths | `target` (`paths` or `diffBase`) |
 | `dsaf_classify_diff` | Classify a Git diff into `logic-only`, `appearance-only`, or `interaction-affecting` | `target` or `diffText` |
 | `dsaf_inspect` | Inspect a live DOM element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA) | `target`, `cdp`, or `sample` |
 | `dsaf_doctor` | Workspace health diagnostic for guardrails, tokens, hooks, receipts, and runtime prerequisites | `target` |
+
+`dsaf_audit` and `dsaf_hook_check` also take an optional `changedLines` string, the CLI's `--changed-lines <git-ref>`: pass a ref such as `origin/main` and only findings whose element or declaration the diff touched since the merge base of that ref and `HEAD` (added, modified or deleted lines; working tree and untracked files included) gate, by the same rule as the CLI. Every other finding stays in the result with `scope: "pre-existing"`, and the result gains a `changedLines` block with the counts. The ref follows the CLI rule (non-empty, no leading `-`, no whitespace). An invalid ref, an unknown ref, a missing merge base or a target outside a git work tree is returned as a tool error before any scan. An agent that has just edited a few files can call `dsaf_hook_check` with `changedLines: "HEAD"` to see only what its own edits introduced.
 
 To register only the Model Context Protocol entry without copying skill files:
 

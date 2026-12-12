@@ -1,0 +1,2 @@
+/* 1.25rem is 20px: on the 4px grid, but not a step of this scale. */
+.card { margin-bottom: 1.25rem; }

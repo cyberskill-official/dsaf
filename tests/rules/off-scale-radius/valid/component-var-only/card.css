@@ -1,0 +1,3 @@
+/* One component variable is not a radius scale. */
+:root { --card-radius: 12px; }
+.card { border-radius: 6px; }

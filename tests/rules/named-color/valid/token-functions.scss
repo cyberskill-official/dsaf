@@ -1,0 +1,5 @@
+// Sass/Less variables and functions other than gradients take names as data, not literals.
+$red: #dc2626;
+.alert { color: $red; background: map-get($palette, red); border-color: darken($red, 10%); }
+.mix { color: color-mix(in oklab, var(--a), var(--b)); }
+.theme { @include tint(red); }

@@ -1,0 +1,2 @@
+.card { border-radius: var(--radius-md); }
+.card__inner { border-radius: calc(var(--radius-md) - 2px); }

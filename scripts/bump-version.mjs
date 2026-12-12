@@ -5,22 +5,54 @@
  *   node scripts/bump-version.mjs --next [--release-notes] [--no-sync]
  *   node scripts/bump-version.mjs --check
  *
- * The version string is repeated in ~25 script constants, self-test assertions, fixtures and doc headers because the
- * skill under `skill/` is installed on its own (without package.json) and must carry its version. This script is the
- * single source of that repetition: it rewrites every occurrence of the current package.json version.
+ * The skill under `skill/` is installed on its own (without package.json), so it carries its version as one literal:
+ * `DSAF_VERSION` in skill/scripts/version.mjs. Every `*_VERSION` constant in skill/scripts aliases it, and self-tests
+ * and generated output read those constants. Outside code, the current version is a literal only in the files listed
+ * in VERSION_LITERAL_FILES below, each with the reason; the bump rewrites exactly those files. Generated copies are left
+ * to their generators, which the bump runs unless --no-sync: scripts/sync-claude-plugin.mjs writes plugins/ and
+ * .claude-plugin/ from package.json and skill/, and scripts/generate-rule-docs.mjs writes the version sentences in
+ * README.md, docs/index.md and docs/getting-started.md.
+ * --check fails when the set of files that contain the current version differs from VERSION_LITERAL_FILES (a stray
+ * literal, or a listed file that lost it), when the plugin manifests or RELEASE_NOTES.md are out of step, when
+ * version.mjs differs from package.json, or when any `*_VERSION` constant in skill/scripts is not `DSAF_VERSION`.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ROOTS = ["package.json", "README.md", "action.yml", "bin", "scripts", "skill", "plugins", ".claude-plugin", "docs", "examples", "fixtures", "benchmarks", "schemas", "tests"];
+/**
+ * The only files that may carry the current version as a literal, and why. Everything else uses DSAF_VERSION, states
+ * no version, or records a past one. A file that should change this list needs a reason written here.
+ */
+export const VERSION_LITERAL_FILES = {
+  "package.json": "npm reads the package version; bin/dsaf.mjs prints it.",
+  "skill/scripts/version.mjs": "DSAF_VERSION, the single source for all code under skill/ (installed without package.json).",
+  "skill/SKILL.md": "the description's `DSAF v<version>` is how `dsaf update` detects the version of an installed skill.",
+  "README.md": "copy-paste npm and GitHub Action pins; the rule-count sentence is written by generate-rule-docs.mjs.",
+  "docs/index.md": "copy-paste GitHub Action pin; the release row is written by generate-rule-docs.mjs.",
+  "docs/getting-started.md": "the rule-count sentence, written by generate-rule-docs.mjs.",
+  "docs/ci-recipes.md": "copy-paste CI recipes pin the exact version.",
+  "docs/configuration.md": "copy-paste command pins the exact version.",
+  "docs/exit-codes.md": "copy-paste command pins the exact version.",
+  "docs/ai-agents.md": "shows the exact pinned command that project-scope setup writes.",
+  "docs/network-and-privacy.md": "lists the exact pinned commands that setup writes.",
+  "docs/public/demo/sample-report.html": "static demo of the HTML report, which prints the version (scripts/verify-repo.mjs checks it).",
+};
+// Generated from package.json and skill/ by scripts/sync-claude-plugin.mjs (checked by its --check), so not scanned here.
+const GENERATED_DIRS = new Set(["plugins", ".claude-plugin"]);
+// Lines owned by scripts/generate-rule-docs.mjs (COUNT_TARGETS with {version}); the bump leaves them to that generator.
+const GENERATED_LINE = /Version `v?\d[^`]*` (?:ships|includes) \*\*\d+ audit rules\*\*|^\| \*\*v\d[^*]*\*\* \| \*\*\d+ audit rules\*\*/;
 // History and records of past releases keep the version they were written for.
-const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/package-lock.json", "docs/package-lock.json", "benchmarks/comparison/results.json", "benchmarks/accuracy/SCORECARD.md", "benchmarks/accuracy/scorecard.json"]);
+const SKIP_FILES = new Set(["RELEASE_NOTES.md", "handoff.md", "benchmarks/accuracy/COMPARISON.md", "benchmarks/comparison/package-lock.json", "docs/package-lock.json", "benchmarks/comparison/results.json", "benchmarks/accuracy/SCORECARD.md", "benchmarks/accuracy/scorecard.json", "benchmarks/design-system/competitors/results-2026-12-12.json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "cache", "dist"]);
-const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d/;
+const SKIP_LINE = /What.s New in|compareSemver\(|since: "|\*\*Since:\*\*|\*\*DSAF \(|Empty since \d|\bsince \d{4}\.\d|published build/;
+// The one literal copy of the version under skill/, and the *_VERSION constants that track something else.
+const VERSION_MODULE = "skill/scripts/version.mjs";
+const FOREIGN_VERSION_CONSTANTS = new Set(["MCP_PROTOCOL_VERSION"]);
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|html|css|txt)$/;
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const CALVER = /^(\d{4})\.(1[0-2]|[1-9])\.([1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -50,26 +82,70 @@ function* walk(abs) {
   }
 }
 
-function occurrences(version) {
+/**
+ * Lines that carry `version`. Default: every text file of the repository except history, dependencies and the
+ * generated plugin copies (what --check compares with VERSION_LITERAL_FILES). With `rewrite`: only the listed files,
+ * without the lines a generator owns (what the bump changes).
+ */
+/**
+ * The repository's files under `root`, as { mode, files } with absolute paths. In a git work tree whose top level is
+ * `root`: tracked files plus untracked files that are not ignored (`git ls-files --cached --others --exclude-standard`),
+ * so build output such as audit-output/ is left out while a new, not yet committed file is still seen. Elsewhere (a
+ * release tarball, a scratch copy without .git): every file under `root`, walked as before.
+ * SKIP_DIRS and GENERATED_DIRS apply in both modes.
+ */
+export function repoFiles(root = ROOT) {
+  const keep = (rel) => {
+    const parts = rel.split("/");
+    return !GENERATED_DIRS.has(parts[0]) && !parts.some((p) => SKIP_DIRS.has(p));
+  };
+  let top = "";
+  try {
+    top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    top = "";
+  }
+  if (top && realpathSync(top) === realpathSync(root)) {
+    const out = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const rels = [...new Set(out.split("\0").filter(Boolean))].sort().filter(keep);
+    const files = rels.map((rel) => join(root, rel)).filter((f) => existsSync(f) && lstatSync(f).isFile());
+    return { mode: "git ls-files (tracked + untracked, not ignored)", files };
+  }
+  const files = readdirSync(root)
+    .sort()
+    .filter((name) => !SKIP_DIRS.has(name) && !GENERATED_DIRS.has(name))
+    .flatMap((name) => [...walk(join(root, name))]);
+  return { mode: "directory walk (not a git work tree)", files };
+}
+
+function occurrences(version, { rewrite = false, root = ROOT } = {}) {
   const hits = [];
   const verMatchRe = makeVersionRe(version, false);
-  for (const r of ROOTS) {
-    let files;
-    try {
-      files = [...walk(join(ROOT, r))];
-    } catch (err) {
-      if (err && err.code === "ENOENT") continue;
-      throw err;
-    }
-    for (const file of files) {
-      const rel = relative(ROOT, file).split("\\").join("/");
-      if (SKIP_FILES.has(rel) || !TEXT_EXT.test(rel)) continue;
-      const lines = readFileSync(file, "utf8").split("\n");
-      const idx = lines.flatMap((l, i) => (verMatchRe.test(l) && !SKIP_LINE.test(l) ? [i] : []));
-      if (idx.length) hits.push({ file, rel, lines, idx });
-    }
+  const listed = rewrite
+    ? { mode: "VERSION_LITERAL_FILES", files: Object.keys(VERSION_LITERAL_FILES).map((rel) => join(root, rel)).filter((f) => existsSync(f)) }
+    : repoFiles(root);
+  hits.mode = listed.mode;
+  for (const file of listed.files) {
+    const rel = relative(root, file).split("\\").join("/");
+    if (SKIP_FILES.has(rel) || !TEXT_EXT.test(rel)) continue;
+    const lines = readFileSync(file, "utf8").split("\n");
+    const idx = lines.flatMap((l, i) => (verMatchRe.test(l) && !SKIP_LINE.test(l) && !(rewrite && GENERATED_LINE.test(l)) ? [i] : []));
+    if (idx.length) hits.push({ file, rel, lines, idx });
   }
   return hits;
+}
+
+/** The files that carry `version` must be exactly VERSION_LITERAL_FILES. */
+function checkVersionLiteralFiles(hits, version) {
+  const found = new Set(hits.map((h) => h.rel));
+  const errors = [];
+  for (const rel of [...found].filter((r) => !Object.hasOwn(VERSION_LITERAL_FILES, r)).sort()) {
+    errors.push(`${rel} contains ${version} but is not in VERSION_LITERAL_FILES (scripts/bump-version.mjs): use DSAF_VERSION, drop the literal, or list the file with the reason it needs one`);
+  }
+  for (const rel of Object.keys(VERSION_LITERAL_FILES).filter((r) => !found.has(r))) {
+    errors.push(`${rel} is in VERSION_LITERAL_FILES (${VERSION_LITERAL_FILES[rel]}) but does not contain ${version}: regenerate it (node scripts/generate-rule-docs.mjs) or remove it from the list`);
+  }
+  return errors;
 }
 
 function collectGitReleaseBullets(targetVersion) {
@@ -141,9 +217,39 @@ function updateReleaseNotes(targetVersion) {
   return true;
 }
 
-function checkVersionParity(current) {
+/**
+ * Every `*_VERSION` constant declared in skill/scripts must be `DSAF_VERSION` imported from version.mjs, and
+ * version.mjs must hold `current`, so a hand-written literal constant fails the check instead of drifting.
+ */
+function checkVersionConstants(current) {
   const errors = [];
+  const sourcePath = join(ROOT, VERSION_MODULE);
+  if (!existsSync(sourcePath)) return { errors: [`Missing ${VERSION_MODULE}`], count: 0 };
+  const m = /^export const DSAF_VERSION = "([^"]+)";$/m.exec(readFileSync(sourcePath, "utf8"));
+  if (!m) errors.push(`${VERSION_MODULE} must declare export const DSAF_VERSION = "<version>";`);
+  else if (m[1] !== current) errors.push(`${VERSION_MODULE} DSAF_VERSION (${m[1]}) != ${current}`);
+  let count = 0;
+  for (const file of walk(join(ROOT, "skill", "scripts"))) {
+    if (!file.endsWith(".mjs") || file === sourcePath) continue;
+    const rel = relative(ROOT, file).split("\\").join("/");
+    const src = readFileSync(file, "utf8");
+    for (const c of src.matchAll(/^[ \t]*(?:export[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]*_VERSION)[ \t]*=[ \t]*([^;\n]+)/gm)) {
+      if (FOREIGN_VERSION_CONSTANTS.has(c[1])) continue;
+      count++;
+      if (c[2].trim() !== "DSAF_VERSION") {
+        errors.push(`${rel}: ${c[1]} = ${c[2].trim()}; use DSAF_VERSION from ./version.mjs`);
+      } else if (!/import[ \t]*\{[^}]*\bDSAF_VERSION\b[^}]*\}[ \t]*from[ \t]*"(?:\.{1,2}\/)+version\.mjs"/.test(src)) {
+        errors.push(`${rel}: ${c[1]} = DSAF_VERSION but DSAF_VERSION is not imported from version.mjs`);
+      }
+    }
+  }
+  return { errors, count };
+}
+
+function checkVersionParity(current) {
+  const constants = checkVersionConstants(current);
   const hits = occurrences(current);
+  const errors = [...constants.errors, ...checkVersionLiteralFiles(hits, current)];
 
   const pluginManifestPath = join(ROOT, "plugins", "dsaf", ".claude-plugin", "plugin.json");
   if (!existsSync(pluginManifestPath)) {
@@ -177,7 +283,7 @@ function checkVersionParity(current) {
     }
   }
 
-  return { hits, errors };
+  return { hits, errors, constants: constants.count };
 }
 
 function main() {
@@ -192,6 +298,7 @@ function main() {
         "release-notes": { type: "boolean", default: false },
         "no-sync": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
+        "self-test": { type: "boolean", default: false },
       },
     }));
   } catch (err) {
@@ -199,6 +306,10 @@ function main() {
     process.exit(2);
   }
 
+  if (values["self-test"]) {
+    selfTest();
+    process.exit(0);
+  }
   const current = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
   if (values.help) {
     console.log(
@@ -207,12 +318,14 @@ function main() {
     process.exit(0);
   }
   if (values.check) {
-    const { hits, errors } = checkVersionParity(current);
+    const { hits, errors, constants } = checkVersionParity(current);
     if (errors.length > 0) {
       for (const e of errors) console.error(`ERROR: ${e}`);
       process.exit(1);
     }
-    console.log(`BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files`);
+    console.log(
+      `BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files, exactly VERSION_LITERAL_FILES (plugins/ and .claude-plugin/ are generated); ${constants} *_VERSION constants in skill/scripts alias DSAF_VERSION; files from ${hits.mode}`
+    );
     process.exit(0);
   }
 
@@ -241,7 +354,7 @@ function main() {
     process.exit(2);
   }
 
-  const hits = occurrences(current);
+  const hits = occurrences(current, { rewrite: true });
   const verRe = makeVersionRe(current, true);
   for (const h of hits) {
     for (const i of h.idx) h.lines[i] = h.lines[i].replace(verRe, target);
@@ -263,6 +376,38 @@ function main() {
   } else {
     console.log("Skipped plugin/rule-docs sync (--no-sync).");
   }
+}
+
+/**
+ * Which files the allowlist check sees, in a throwaway repository: ignored build output does not count, an untracked
+ * file that is not ignored does, and without .git every file is walked as before. Needs git on PATH.
+ */
+function selfTest() {
+  const v = "1.2.3";
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-bump-selftest-")));
+  const check = (root) => checkVersionLiteralFiles(occurrences(v, { root }), v).filter((e) => !e.includes("is in VERSION_LITERAL_FILES"));
+  try {
+    mkdirSync(join(dir, "audit-output"));
+    mkdirSync(join(dir, "docs"));
+    writeFileSync(join(dir, ".gitignore"), "audit-output/\n");
+    writeFileSync(join(dir, "package.json"), `{ "version": "${v}" }\n`);
+    writeFileSync(join(dir, "audit-output", "audit-summary.json"), `{ "engine_version": "${v}" }\n`);
+    // Without .git: the walk sees the ignored file too (unchanged behaviour outside a work tree).
+    const walked = occurrences(v, { root: dir });
+    if (!walked.mode.startsWith("directory walk")) throw new Error(`expected directory walk, got ${walked.mode}`);
+    if (!check(dir).some((e) => e.startsWith("audit-output/audit-summary.json "))) throw new Error("walk mode must see audit-output/");
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["add", "package.json", ".gitignore"], { cwd: dir, stdio: "ignore" });
+    const tracked = occurrences(v, { root: dir });
+    if (!tracked.mode.startsWith("git ls-files")) throw new Error(`expected git ls-files, got ${tracked.mode}`);
+    if (check(dir).length !== 0) throw new Error(`ignored audit-output/ must not fail the check: ${check(dir).join("; ")}`);
+    writeFileSync(join(dir, "docs", "x.md"), `Install @cyberskill/dsaf@${v}.\n`);
+    const errs = check(dir);
+    if (errs.length !== 1 || !errs[0].startsWith("docs/x.md contains")) throw new Error(`untracked docs/x.md must fail by name: ${errs.join("; ")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught; no git: directory walk)");
 }
 
 main();

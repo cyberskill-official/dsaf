@@ -1,0 +1,12 @@
+{
+  "$description": "Alias to a token of the same type.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    },
+    "brand": {
+      "$value": "{color.blue}"
+    }
+  }
+}

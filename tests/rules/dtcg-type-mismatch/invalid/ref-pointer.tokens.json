@@ -1,0 +1,17 @@
+{
+  "$description": "A $ref JSON pointer to a token of another type.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "$value": 600
+    }
+  },
+  "space": {
+    "$type": "dimension",
+    "md": {
+      "$value": {
+        "$ref": "#/font/weight"
+      }
+    }
+  }
+}

@@ -29,6 +29,10 @@ inputs:
     description: "Pin the gate to the rules of a dsaf version, e.g. 2026.12. Newer rules are reported but never fail the build."
     required: false
     default: ""
+  changed-lines:
+    description: "Optional git ref, e.g. origin/main on a pull request. Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD fail the gate; the others are reported as pre-existing. Needs actions/checkout with fetch-depth: 0; available since 2026.12.6. Empty audits every line."
+    required: false
+    default: ""
   extra-reports:
     description: "Also write junit.xml, gl-code-quality-report.json, metrics.json and wcag-summary.md into out-dir (needs dsaf >= 2026.12)"
     required: false
@@ -97,6 +101,7 @@ runs:
         DSAF_RUN_DOCTOR: ${{ inputs.run-doctor }}
         DSAF_GATE_PROFILE: ${{ inputs.profile }}
         DSAF_RULE_SET: ${{ inputs.rule-set }}
+        DSAF_CHANGED_LINES: ${{ inputs.changed-lines }}
         DSAF_EXTRA_REPORTS: ${{ inputs.extra-reports }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -374,6 +379,9 @@ runs:
           if [ -n "${DSAF_RULE_SET:-}" ]; then
             ARGS+=(--rule-set "$DSAF_RULE_SET")
           fi
+          if [ -n "${DSAF_CHANGED_LINES:-}" ]; then
+            ARGS+=(--changed-lines "$DSAF_CHANGED_LINES")
+          fi
           if [ "${DSAF_EXTRA_REPORTS:-}" = "true" ]; then
             ARGS+=(--junit "${EFFECTIVE_OUT_DIR}/junit.xml" --gitlab-codequality "${EFFECTIVE_OUT_DIR}/gl-code-quality-report.json" --metrics "${EFFECTIVE_OUT_DIR}/metrics.json" --wcag-summary "${EFFECTIVE_OUT_DIR}/wcag-summary.md")
           fi
@@ -408,6 +416,14 @@ runs:
               else
                 CLI_BIN="$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"
               fi
+            fi
+          fi
+          if [ "$CLI_READY" -eq 1 ] && [ -n "${DSAF_CHANGED_LINES:-}" ]; then
+            # An older pinned dsaf-version rejects --changed-lines with a message that does not name this input.
+            if ! node "$CLI_BIN" audit --help 2>/dev/null | grep -q -- "--changed-lines"; then
+              echo "::error::The changed-lines input is available since 2026.12.6; the dsaf-version in use does not support --changed-lines. Raise dsaf-version or clear changed-lines."
+              CLI_READY=0
+              AUDIT_EXIT=2
             fi
           fi
           if [ "$CLI_READY" -eq 1 ]; then

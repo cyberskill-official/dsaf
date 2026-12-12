@@ -1,0 +1,21 @@
+{
+  "$description": "Well-formed string colors: hex, short hex, rgb(), oklch(), and an alias to a color.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    },
+    "white": {
+      "$value": "#fff"
+    },
+    "ink": {
+      "$value": "rgb(15 23 42)"
+    },
+    "accent": {
+      "$value": "oklch(0.62 0.19 259)"
+    },
+    "brand": {
+      "$value": "{color.blue}"
+    }
+  }
+}

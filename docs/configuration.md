@@ -44,13 +44,14 @@ Any key not listed below fails validation with exit code `2`.
 | `$schema` | string | none | Accepted and ignored for editor autocomplete. |
 | `extends` | string or string array | none | Parent configuration paths or package names. |
 | `profile` | `"wcag22-aa"`, `"wcag21-aa"`, `"design-system"`, `"strict"` | `"wcag22-aa"` | Controls which Floor rules block the gate. `strict` blocks on all Floor rules plus `axe-core` best-practice rules. |
-| `ruleSet` | version string (`"2026.12"`, `"2026.12.5"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
+| `ruleSet` | version string (`"2026.12"`, `"2026.12.1"`) | none | Pins gating rules to a release version; newer rules report at `Finish` and never fail the gate. |
 | `rules` | object (`<rule-id>`: `"off"` \| `"warn"` \| `"error"`) | `{}` | Overrides individual rules after the gate profile is applied (`off` suppresses, `warn` sets `Reflex`, `error` sets `Floor`). |
 | `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the configuration file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
+| `customRules` | array of rule objects | `[]` | Project rules declared as data (experimental): a CSS declaration, element or token matcher with a message and a level. Never code. See [Custom rules](custom-rules.md). Lock them with `"customRules"` or a rule id in `locked`. |
 
 All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 

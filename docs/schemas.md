@@ -1,6 +1,6 @@
 # JSON Schemas
 
-Every versioned JSON document emitted or accepted by DSAF includes a `schema` field formatted as `dsaf-<name>/<N>`. Version `2026.12.5` ships **33 JSON Schema (Draft 2020-12) definitions** inside `schemas/` in both the npm package and the Git repository: 32 output schemas and 1 user-authored input schema (`dsaf-runtime-actions/1`).
+Every versioned JSON document emitted or accepted by DSAF includes a `schema` field formatted as `dsaf-<name>/<N>`. DSAF ships **33 JSON Schema (Draft 2020-12) definitions** inside `schemas/` in both the npm package and the Git repository: 32 output schemas and 1 user-authored input schema (`dsaf-runtime-actions/1`).
 
 Each schema's `$id` resolves to `https://cyberskill-official.github.io/dsaf/schemas/<file>`, and `docs/public/schemas/` mirrors `schemas/` directly on the documentation site at `https://dsaf.cyberskill.world/schemas/<file>`.
 
@@ -64,7 +64,7 @@ When a `--json` invocation fails with exit code `2` or `3` prior to producing re
 | `dsaf-inspect/1` | `schemas/dsaf-inspect-1.schema.json` | `dsaf inspect <target>/index.html --selector h1 --json` (requires Playwright) |
 | `dsaf-runtime-actions/1` | `schemas/dsaf-runtime-actions-1.schema.json` | User-authored input for `dsaf runtime --actions <file>` ([Action States](configuration.md#action-states-for-dsaf-runtime)); closed schema rejecting unknown step keys |
 
-`dsaf integrity --json` executes all embedded script self-tests (~2 minutes) and runs under `DSAF_SCHEMA_SLOW=1`. Browser schemas (`dsaf-runtime/2`, `dsaf-inspect/1`) validate when Playwright is resolvable via `NODE_PATH`.
+`dsaf integrity --json` executes all embedded script self-tests (~4 minutes) and runs under `DSAF_SCHEMA_SLOW=1`. Browser schemas (`dsaf-runtime/2`, `dsaf-inspect/1`) validate when Playwright is resolvable via `NODE_PATH`.
 
 ## Formats outside this directory
 

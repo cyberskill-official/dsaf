@@ -1,7 +1,8 @@
 /**
  * Rule metadata registry (D1).
- * DSAF v2026.12.5 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
- * Pure data with ZERO imports; merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
+ * DSAF — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
+ * Hand-written entries cover the legacy inline rules only; entries of module rules (skill/scripts/rules/) are built from
+ * their `meta` by rule-registry.mjs. Merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
  *
  * basis:
  *   "wcag-failure"  violating the rule is a failure of a WCAG 2.2 Level A or AA success criterion
@@ -15,7 +16,10 @@
  * since:     first release whose catalog contains the id.
  */
 
-export const RULE_METADATA_VERSION = "2026.12.5";
+import { MODULE_RULES, attachCustomCatalog, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
+import { DSAF_VERSION } from "./version.mjs";
+
+export const RULE_METADATA_VERSION = DSAF_VERSION;
 
 export const RULE_BASES = ["wcag-failure", "best-practice", "design-system", "engineering", "meta"];
 export const RULE_MATURITIES = ["stable", "experimental", "deprecated"];
@@ -31,7 +35,8 @@ export function ruleHelpUri(ruleId) {
   return `${RULE_DOCS_URL}#${ruleDocsAnchor(ruleId)}`;
 }
 
-export const RULE_METADATA = {
+/** Hand-written metadata of the legacy inline rules (a module rule takes its metadata from `meta`). */
+export const LEGACY_RULE_METADATA = {
   "dsaf/dtcg-circular-ref": {
     basis: "design-system",
     standards: [],
@@ -55,6 +60,30 @@ export const RULE_METADATA = {
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
+  },
+  "dsaf/dtcg-invalid-color": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A color token whose value is not a color (a 5-digit hex, an out-of-range channel, a malformed color object) breaks every transform that reads it, so consumers get no color or a wrong one.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/dtcg-invalid-dimension": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A dimension token whose value is not a number with a unit cannot be converted to CSS or platform units, so spacing and sizing built on it silently fall back.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/dtcg-type-mismatch": {
+    basis: "design-system",
+    standards: [],
+    rationale: "An alias to a token of another $type hands, for example, a color to a spacing property, so the generated output is invalid even though the alias resolves.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
   },
   "dsaf/no-transition-all": {
     basis: "engineering",
@@ -244,7 +273,7 @@ export const RULE_METADATA = {
     basis: "design-system",
     standards: [],
     rationale: "A hard-coded colour bypasses the token system, so it does not follow theme, dark-mode or brand changes.",
-    fixable: false,
+    fixable: true,
     maturity: "stable",
     since: "2026.12.1",
   },
@@ -527,6 +556,46 @@ export const RULE_METADATA = {
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
+  },
+  "dsaf/dtcg-missing-type": {
+    basis: "design-system",
+    standards: [],
+    rationale: "Without a $type, tools cannot validate or transform the value, so the token is skipped or guessed at by every exporter.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/dtcg-legacy-key": {
+    basis: "design-system",
+    standards: [],
+    rationale: "DTCG tools only read $-prefixed properties, so a token written with value/type inside a DTCG file is invisible to them and aliases to it break.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/design-md-missing-primary": {
+    basis: "design-system",
+    standards: [],
+    rationale: "The DESIGN.md spec treats primary as the main brand and action color; without it, agents and exporters have to guess which color drives buttons and links.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/design-md-invalid-color": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A DESIGN.md color whose value is not a color (a hex with a non-hex digit, a 5-digit hex, an unquoted hex read as a YAML comment) gives agents and exporters no usable color, and every component that references it inherits the defect.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
+  },
+  "dsaf/design-md-duplicate-key": {
+    basis: "design-system",
+    standards: [],
+    rationale: "YAML forbids a key twice in one mapping and parsers disagree on which value wins, so a DESIGN.md with a repeated key carries two conflicting definitions of the same token.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.6",
   },
   "dsaf/ci-soft-skip": {
     basis: "meta",
@@ -1056,14 +1125,6 @@ export const RULE_METADATA = {
     maturity: "stable",
     since: "2026.12.1",
   },
-  "dsaf/a11y-no-distracting-elements": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "2.2.2", level: "A" }],
-    rationale: "Marquee and blink content moves or flashes with no way to stop it, distracting users with attention or cognitive disabilities.",
-    fixable: false,
-    maturity: "stable",
-    since: "2026.12.1",
-  },
   "dsaf/a11y-media-has-caption": {
     // Markup cannot tell a silent video, burnt-in captions or a transcript from a real WCAG 1.2.2 failure
     // (ACT eac66b / f51b46 passed examples share their markup with failed ones), so this is advice, not a gate.
@@ -1163,3 +1224,6 @@ export const RULE_METADATA = {
     since: "2026.12.1",
   },
 };
+
+export const RULE_METADATA = mergeModuleEntries(LEGACY_RULE_METADATA, MODULE_RULES, metadataEntryOf, "RULE_METADATA");
+attachCustomCatalog(RULE_METADATA, metadataEntryOf);

@@ -1,0 +1,3 @@
+@utility app-focus {
+  @apply focus-visible:outline-none ring-2 ring-primary ring-offset-1;
+}

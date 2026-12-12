@@ -93,8 +93,6 @@ const SCANNERS = {
 };
 const scannerOf = (ruleDir) => (existsSync(join(ruleDir, "_scanner")) ? readFileSync(join(ruleDir, "_scanner"), "utf8").trim() : "hook");
 
-// Ratchet: number of static rules with at least 3 valid + 3 invalid fixtures. Raise it when you complete a rule; never lower it.
-const MIN_COMPLETE_RULES = 108;
 const NOT_STATIC = JSON.parse(readFileSync(join(HERE, "NOT_STATIC.json"), "utf8"));
 
 // Directory fixtures (a small repo) only exist for the non-hook scanners.
@@ -170,5 +168,6 @@ test("coverage: every catalog rule is static-with-fixtures or listed in NOT_STAT
   console.log(`rule fixtures: ${staticIds.length} static rules, ${staticIds.length - below.length} with >= 3 valid + 3 invalid, ${Object.keys(NOT_STATIC).length} not static`);
   for (const id of staticIds) console.log(`  ${id}: ${coverage[id].valid} valid, ${coverage[id].invalid} invalid`);
   if (below.length > 0) console.log(`below 3 + 3: ${below.join(", ")}`);
-  assert.ok(staticIds.length - below.length >= MIN_COMPLETE_RULES, `complete rules dropped below ${MIN_COMPLETE_RULES}`);
+  // Every static rule has at least 3 valid + 3 invalid fixtures, and a new one must too (this replaced a hand-bumped count).
+  assert.deepEqual(below, [], "static rule with fewer than 3 valid + 3 invalid fixtures");
 });

@@ -1,0 +1,2 @@
+/* 101 is one above --z-modal: the next fix escalates by one more. */
+.menu { position: absolute; z-index: 101; }

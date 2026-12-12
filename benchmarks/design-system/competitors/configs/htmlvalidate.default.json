@@ -1,0 +1,1 @@
+{ "root": true, "extends": ["html-validate:recommended"], "plugins": ["html-validate-vue"], "transform": { "^.*\\.vue$": "html-validate-vue" } }

@@ -1,0 +1,35 @@
+// Values built from Less variables, and Less-only syntax that is not a declaration.
+@import (reference) "./tokens.less";
+@plugin "plugin";
+@prefix: ds;
+@gutter: 16px;
+
+.bordered(@width: 2px; @c: @color-primary) when (iscolor(@c)) {
+  border: @width solid @c;
+}
+
+.@{prefix}-card {
+  .bordered(4px; @color-danger);
+  .bordered() !important;
+  #ns > .mixin();
+  &:extend(.base all);
+  @theme-dark();
+  color: @color-primary;
+  background-color: fade(@color-primary, 50%);
+  border-color: @palette[accent];
+  padding: (@gutter / 2);
+  margin: @gutter + 8px;
+  width: ~"calc(100% - @{gutter})";
+  filter: ~"ms:alwaysHasItsOwnSyntax.For.Stuff()";
+  content: e("#fff");
+  @{prefix}-tint: @color-primary;
+  .inner when (default()) {
+    color: @color-primary;
+  }
+  @media (min-width: 768px) {
+    padding: @gutter;
+  }
+  each(@list, {
+    .sel-@{value} { color: @color-primary; }
+  });
+}

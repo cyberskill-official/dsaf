@@ -1,0 +1,15 @@
+{
+  "$description": "Alias to an alias of the same type.",
+  "space": {
+    "$type": "dimension",
+    "base": {
+      "$value": "8px"
+    },
+    "gap": {
+      "$value": "{space.base}"
+    },
+    "gutter": {
+      "$value": "{space.gap}"
+    }
+  }
+}

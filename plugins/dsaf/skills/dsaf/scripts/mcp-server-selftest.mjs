@@ -425,6 +425,49 @@ export async function runMcpSelfTest({
       assert.match(badAudit.result.content[0].text, /Parameter 'scope' must be a string\./);
     }
 
+    // changedLines (CLI --changed-lines) on dsaf_hook_check and dsaf_audit.
+    const clRepo = mkdtempSync(join(tmpdir(), "dsaf-mcp-changed-lines-"));
+    try {
+      const clGit = (...a) => spawnSync("git", ["-C", clRepo, "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8" });
+      clGit("init", "-q");
+      writeFileSync(join(clRepo, "a.css"), ".old:focus { outline: none; }\n");
+      clGit("add", "-A");
+      assert.equal(clGit("commit", "-q", "-m", "init").status, 0);
+      writeFileSync(join(clRepo, "a.css"), ".old:focus { outline: none; }\n.new:focus { outline: none; }\n");
+      const clCall = async (id, name, args) => (await dispatch({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { target: clRepo, ...args } } })).result;
+      const clHook = await clCall(930, "dsaf_hook_check", { changedLines: "HEAD" });
+      assert.notEqual(clHook.isError, true, clHook.content?.[0]?.text);
+      const clHookJson = JSON.parse(clHook.content[0].text);
+      assert.deepEqual(clHookJson.active.map((f) => `${f.line}:${f.scope}`), ["1:pre-existing", "2:changed"]);
+      assert.equal(clHookJson.changedLines.baseRef, "HEAD");
+      assert.equal(clHookJson.passed, false, "a finding on a changed line fails the gate");
+      const clPlain = JSON.parse((await clCall(931, "dsaf_hook_check", {})).content[0].text);
+      assert.ok(!("changedLines" in clPlain) && clPlain.active.every((f) => !("scope" in f)), "no scope without changedLines");
+      writeFileSync(join(clRepo, "a.css"), ".old:focus { outline: none; }\n.new { color: inherit; }\n");
+      const clClean = JSON.parse((await clCall(932, "dsaf_hook_check", { changedLines: "HEAD" })).content[0].text);
+      assert.equal(clClean.passed, true, "only a pre-existing finding: the gate passes");
+      assert.equal(clClean.changedLines.preExistingCount, 1);
+      const clAudit = await clCall(933, "dsaf_audit", { changedLines: "HEAD" });
+      assert.notEqual(clAudit.isError, true, clAudit.content?.[0]?.text);
+      const clAuditJson = JSON.parse(clAudit.content[0].text);
+      assert.equal(clAuditJson.changedLines.baseRef, "HEAD");
+      assert.ok(clAuditJson.changedLines.preExistingCount >= 1);
+      for (const [tool, ref, re] of [
+        ["dsaf_hook_check", "no-such-ref", /unknown git ref/],
+        ["dsaf_audit", "no-such-ref", /unknown git ref/],
+        ["dsaf_hook_check", "--evil", /Invalid changedLines ref/],
+        ["dsaf_audit", "HEAD -p", /Invalid changedLines ref/],
+        ["dsaf_hook_check", "   ", /must not be empty/],
+        ["dsaf_audit", 5, /must be a string/],
+      ]) {
+        const r = await clCall(934, tool, { changedLines: ref });
+        assert.equal(r.isError, true, `${tool} changedLines=${JSON.stringify(ref)} is a tool error`);
+        assert.match(r.content[0].text, re);
+      }
+    } finally {
+      rmSync(clRepo, { recursive: true, force: true });
+    }
+
     const r14CliCwd = join(scratch, "r14-cli");
     mkdirSync(r14CliCwd, { recursive: true });
     assert.equal(spawnSync(process.execPath, [mcpServerFile, "install", "./examples", "--dry-run"], { cwd: r14CliCwd, encoding: "utf8" }).status, 2);
@@ -446,6 +489,7 @@ export async function runMcpSelfTest({
       ["dsaf_fix_preview", { target: scratch, rule: "bad" }],
       ["dsaf_fix_preview", { target: scratch, maxFiles: "2" }],
       ["dsaf_fix_preview", { target: scratch, maxFiles: 0 }],
+      ["dsaf_fix_preview", { target: scratch, allowNear: "yes" }],
       ["dsaf_personas", { target: scratch, max: -1 }],
       ["dsaf_personas", { target: scratch, depth: "invalid" }],
       ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: 123 }],
@@ -456,6 +500,29 @@ export async function runMcpSelfTest({
     ]) {
       const badCall = await dispatch({ jsonrpc: "2.0", id: 925, method: "tools/call", params: { name: toolName, arguments: badArgs } });
       assert.equal(badCall.result.isError, true, `${toolName} must reject invalid args`);
+    }
+
+    // dsaf_fix_preview allowNear: a near token match is listed in manualSkipped by default and planned with
+    // allowNear: true; the preview stays read-only either way.
+    {
+      const nearDir = join(scratch, "fix-preview-near");
+      mkdirSync(join(nearDir, ".git"), { recursive: true });
+      writeFileSync(join(nearDir, "tokens.css"), ":root { --color-brand: #1d4ed8; }\n");
+      const nearCss = ".card { color: #1e4ed9; }\n";
+      writeFileSync(join(nearDir, "app.css"), nearCss);
+      const previewNear = async (extra) => {
+        const res = await dispatch({ jsonrpc: "2.0", id: 926, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, ...extra } } });
+        assert.notEqual(res.result.isError, true, `dsaf_fix_preview failed: ${JSON.stringify(res.result)}`);
+        return JSON.parse(res.result.content[0].text);
+      };
+      const nearPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/hardcoded-color");
+      const nearDefault = await previewNear({});
+      assert.equal(nearPatches(nearDefault).length, 0, "near match is not planned by default");
+      assert.ok(nearDefault.manualSkipped.some((m) => /near match .*--allow-near/.test(m.reason)), "near match is listed with the opt-in");
+      const nearOn = await previewNear({ allowNear: true });
+      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
+      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand\) \(near token match\)/);
+      assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
     }
 
     // R16-A1-01/02
@@ -899,8 +966,8 @@ export async function runMcpSelfTest({
       const mcpSrc = readFileSync(mcpServerFile, "utf8");
       const staticSpecs = [...mcpSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
       assert.ok(
-        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs"),
-        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs, found: ${staticSpecs.join(", ")}`
+        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs" || s === "./version.mjs"),
+        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs + ./version.mjs, found: ${staticSpecs.join(", ")}`
       );
       const lazyProbe = spawnSync(
         process.execPath,

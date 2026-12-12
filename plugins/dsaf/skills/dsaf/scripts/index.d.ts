@@ -23,6 +23,10 @@ export interface Finding {
   selector?: string;
   states?: string[];
   engine?: string;
+  /** Present only with `changedLines`: "pre-existing" findings are reported but do not gate. */
+  scope?: "changed" | "pre-existing" | "project";
+  /** "custom" on findings of a project rule declared in dsaf.config.json `customRules` (experimental); absent on built-in rules. */
+  source?: "custom";
   [key: string]: unknown;
 }
 
@@ -41,6 +45,9 @@ export interface Coverage {
   skipped: SkippedFile[];
   failedCount: number;
   failed: SkippedFile[];
+  /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
+  generatedCount?: number;
+  generated?: string[];
 }
 
 export interface Verdict {
@@ -101,6 +108,39 @@ export interface Config {
   maxFileSize?: number;
   allowFloorWaivers?: boolean;
   locked: string[];
+  /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
+  customRules?: CustomRule[];
+}
+
+/** A declarative project rule: data only, never code. Exactly one of `declaration`, `element` or `token`. */
+export interface CustomRule {
+  /** `<namespace>/<kebab-name>`; the `dsaf/` and `axe/` namespaces are reserved. */
+  id: string;
+  message: string;
+  /** http(s) URL shown as the rule's help link (SARIF helpUri). */
+  help?: string;
+  level: "error" | "warn" | "note";
+  maturity?: "stable" | "experimental";
+  /** Globs relative to the config file's directory. */
+  files?: string[];
+  ignores?: string[];
+  declaration?: {
+    property: string | string[];
+    value?: string | string[];
+    valueNot?: string | string[];
+    requireToken?: boolean;
+    sources?: Array<"stylesheet" | "style-block" | "js-object">;
+  };
+  element?: {
+    name: string | string[];
+    attributes?: Array<{ name: string; present?: true; absent?: true; equals?: string; oneOf?: string[] }>;
+    requireAnyAttribute?: string | string[];
+    fileKinds?: Array<"jsx" | "html" | "vue" | "svelte" | "astro" | "mdx">;
+  };
+  token?: {
+    name: string | string[];
+    replacement?: string;
+  };
 }
 
 export type InlineConfig = Partial<Config>;
@@ -156,6 +196,8 @@ export interface AuditOptions {
   failOnUnusedIgnores?: boolean;
   findingBaselinePath?: string;
   changed?: string;
+  /** Git ref: gate only findings on lines added or modified since the merge base of this ref and HEAD (`--changed-lines`). */
+  changedLines?: string;
   ratchetTolerance?: number;
   crossOsRatchet?: boolean;
   /** Other `dsaf audit` flags in camelCase; accepted, not yet part of the promise. */

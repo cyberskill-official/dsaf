@@ -1,0 +1,2 @@
+/* 9999 with a layer scale is reported here, at Reflex, instead of as a dsaf/css-proliferation spike note. */
+.cursor { z-index: 9999; }

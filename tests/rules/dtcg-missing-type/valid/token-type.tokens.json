@@ -1,0 +1,15 @@
+{
+  "$description": "$type on each token.",
+  "space": {
+    "sm": {
+      "$type": "dimension",
+      "$value": "8px"
+    }
+  },
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "$value": 600
+    }
+  }
+}

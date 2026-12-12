@@ -1,0 +1,2 @@
+/* A spike value that the scale itself defines is a duplicate, not drift. */
+.devtools { z-index: 2147483647; }

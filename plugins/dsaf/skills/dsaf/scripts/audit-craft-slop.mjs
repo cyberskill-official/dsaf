@@ -1,23 +1,21 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Deterministic Visual Craft, Typography, Multi-Page Consistency,
+ * DSAF — Deterministic Visual Craft, Typography, Multi-Page Consistency,
  * Brand-vs-DESIGN.md Verification & Advisory AI-Slop Engine.
  * Zero external dependencies.
  */
 
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const CRAFT_SLOP_VERSION = "2026.12.5";
+export const CRAFT_SLOP_VERSION = DSAF_VERSION;
 
 const GENERIC_FONT_FAMILIES = new Set([
   "sans-serif",
@@ -1843,385 +1841,29 @@ function hasKeyFromRounded(roundedObj, flatKey) {
 
 /* ---------- Comprehensive Deterministic Self-Test ---------- */
 
-function runSelfTest() {
-  const scratch = mkdtempSync(join(tmpdir(), "dsaf-craft-slop-test-"));
+// The self-test suite lives in audit-craft-slop-selftest.mjs and is loaded only for --self-test, so normal craft-slop runs never parse it.
+async function runSelfTest() {
+  let selfTest;
   try {
-    assert.equal(CRAFT_SLOP_VERSION, "2026.12.5");
-
-    // 1. isRoundedAwayFromSide + square-callout exemption
-    assert.equal(isRoundedAwayFromSide([12, 12, 12, 12], 3), true, "Uniformly rounded card with left border triggers");
-    assert.equal(isRoundedAwayFromSide([0, 0, 0, 0], 3), false, "Square callout border-left must NOT trigger");
-    assert.equal(isRoundedAwayFromSide([8, 0, 0, 8], 3), false, "Right corners square (away from left) must NOT trigger");
-    assert.equal(isRoundedAwayFromSide([0, 0, 8, 8], 0), true, "Bottom corners rounded away from top border triggers");
-    assert.equal(isRoundedAwayFromSide([8, 0, 0, 8], 1), true, "Left corners rounded away from right border triggers");
-    assert.equal(isRoundedAwayFromSide([8, 8, 0, 0], 2), true, "Top corners rounded away from bottom border triggers");
-    assert.equal(isRoundedAwayFromSide([2, 2, 2, 2], 3), false, "Sub-4px crisp radius must NOT trigger");
-
-    // 2. evaluateGrayOnColor (positive & negative controls)
-    const grayHit = evaluateGrayOnColor([
-      { label: "callout-sub", fg: "#6b7280", bg: "#dbeafe" },
-      { label: "pill-muted", fg: "#9ca3af", bg: "#2563eb" },
-      { label: "badge-ok-tinted", fg: "#1e40af", bg: "#dbeafe" },
-      { label: "btn-ok-white", fg: "#ffffff", bg: "#2563eb" },
-      { label: "card-ok-neutral", fg: "#6b7280", bg: "#ffffff" },
-      { label: "dark-slate-ok", fg: "#94a3b8", bg: "#0f172a" },
-    ]);
-    assert.equal(grayHit.passed, false);
-    assert.equal(grayHit.violations.length, 2, "Must detect exactly the 2 gray-on-color pairs without false positives");
-    assert.ok(grayHit.findings.every((f) => f.ruleId === "dsaf/craft-gray-on-color" && f.tier === "reflex"));
-
-    // 3. evaluateConcentricRadius (positive & negative controls)
-    const radRes = evaluateConcentricRadius([
-      { label: "bad-equal", parentRadiusPx: 16, childRadiusPx: 16, paddingPx: 8 },
-      { label: "bad-diverge", parentRadiusPx: 24, childRadiusPx: 2, paddingPx: 4 },
-      { label: "good-concentric", parentRadiusPx: 16, childRadiusPx: 8, paddingPx: 8 },
-      { label: "good-snap-zero", parentRadiusPx: 16, childRadiusPx: 0, paddingPx: 16 },
-      { label: "good-square-parent", parentRadiusPx: 0, childRadiusPx: 8, paddingPx: 16 },
-    ]);
-    assert.equal(radRes.passed, false);
-    assert.equal(radRes.violations.length, 2);
-    assert.ok(radRes.findings.every((f) => f.ruleId === "dsaf/craft-concentric-radius" && f.tier === "reflex"));
-
-    // 4. evaluateSiblingControlRhythm (positive & negative controls)
-    const rhythmRes = evaluateSiblingControlRhythm([
-      [
-        { label: "search-input", top: 10, left: 0, width: 200, height: 36 },
-        { label: "search-btn", top: 10, left: 208, width: 90, height: 42 },
-      ],
-      [
-        { label: "save", top: 10, left: 0, width: 80, height: 40 },
-        { label: "cancel", top: 16, left: 88, width: 80, height: 40 },
-      ],
-      [
-        { label: "ok-a", top: 10, left: 0, width: 80, height: 40 },
-        { label: "ok-b", top: 10, left: 88, width: 80, height: 41 },
-      ],
-    ]);
-    assert.equal(rhythmRes.passed, false);
-    assert.equal(rhythmRes.violations.length, 2, "Must catch >2px height diff and >3px centerline diff while passing <=1px diff");
-    assert.ok(rhythmRes.findings.every((f) => f.ruleId === "dsaf/craft-control-rhythm" && f.tier === "reflex"));
-
-    // 5. evaluateTypographyCraft (all 13 checks + clean negative control)
-    const cleanCraft = evaluateTypographyCraft({
-      containers: [{ label: "card", paddingTop: 16, paddingRight: 16, paddingBottom: 16, paddingLeft: 16 }],
-      proseBlocks: [{ tag: "p", fontSize: 16, lineHeight: 24, lineCount: 3, charsPerLine: 62, textAlign: "start", text: "Balanced prose with generous leading and comfortable measure across lines." }],
-      headings: [
-        { level: 1, text: "Design tokens at scale", lines: ["Design tokens", "at scale"] },
-        { level: 2, text: "Color roles", lines: ["Color roles"] },
-      ],
-      images: [{ src: "/hero.webp", naturalWidth: 1200, naturalHeight: 675 }],
-    });
-    assert.equal(cleanCraft.passed, true);
-    assert.equal(cleanCraft.clean, true);
-    assert.equal(cleanCraft.counts.total, 0);
-
-    const badCraft = evaluateTypographyCraft({
-      containers: [{ label: "tight-card", paddingTop: 4, paddingRight: 16, paddingBottom: 16, paddingLeft: 16 }],
-      proseBlocks: [
-        { tag: "p", fontSize: 16, lineHeight: 19, lineCount: 4, charsPerLine: 96, textAlign: "justify", text: "THIS ENTIRE LONG BODY PARAGRAPH IS WRITTEN IN ALL CAPS WITH VERY TIGHT LEADING AND WIDE LINE MEASURE." },
-        { tag: "p", fontSize: 16, lineHeight: 24, lineCount: 3, charsPerLine: 24, text: "Narrow prose column wrapping onto short fragments across multiple lines." },
-      ],
-      headings: [
-        { level: 1, text: "Build reliable design systems", lines: ["Build reliable design", "systems"] },
-        { level: 3, text: "Skipped H2", lines: ["Skipped H2"] },
-      ],
-      textSamples: [{ tag: "span", fontSize: 9, text: "Legal fine print" }],
-      images: [{ src: "/missing.png", naturalWidth: 0, naturalHeight: 0 }],
-      cards: [{ label: "flush-card", viewportWidth: 375, left: 0, right: 375, width: 375 }],
-      coveredText: [{ tag: "p", text: "Hidden behind modal", coveredBy: "div" }],
-      clippedContainers: [{ tag: "div", text: "Clipped pill", scrollWidth: 180, clientWidth: 110 }],
-      pageErrors: ["TypeError: Cannot read properties of null"],
-    });
-    assert.equal(badCraft.passed, false);
-    assert.equal(badCraft.floorPassed, false);
-    assert.equal(badCraft.counts.crampedPadding, 1);
-    assert.equal(badCraft.counts.tightLeading, 1);
-    assert.equal(badCraft.counts.lineLength, 2);
-    assert.equal(badCraft.counts.skippedHeading, 1);
-    assert.equal(badCraft.counts.unbalancedHeading, 1);
-    assert.equal(badCraft.counts.tinyText, 1);
-    assert.equal(badCraft.counts.allCapsBody, 1);
-    assert.equal(badCraft.counts.justifiedText, 1);
-    assert.equal(badCraft.counts.brokenImage, 1);
-    assert.equal(badCraft.counts.edgeFlushCards, 1);
-    assert.equal(badCraft.counts.textOcclusion, 1);
-    assert.equal(badCraft.counts.clippedOverflowContainer, 1);
-    assert.equal(badCraft.counts.scriptError, 1);
-
-    // 6. scoreAiSlop (strictly advisory, square callout exempt)
-    const squareCalloutRes = scoreAiSlop({
-      borderAccents: [{ label: "pull-quote", corners: [0, 0, 0, 0], borderLeftWidth: 4, borderTopWidth: 0, borderRightWidth: 0, borderBottomWidth: 0 }],
-      h1FontSizePx: 36,
-      bodyFontSizePx: 16,
-      copyText: "Plain editorial prose — clear and concise.",
-    });
-    assert.equal(squareCalloutRes.slopScore, 0, "Square callout border-left and single em-dash must score 0 slop");
-    assert.equal(squareCalloutRes.grade, "A");
-    assert.equal(squareCalloutRes.tells.length, 0);
-
-    const heavySlopRes = scoreAiSlop({
-      borderAccents: [{ label: "rounded-callout", corners: [12, 12, 12, 12], borderLeftWidth: 4, borderTopWidth: 1, borderRightWidth: 1, borderBottomWidth: 1 }],
-      nestedCards: 2,
-      iconTileStacks: 1,
-      gradientText: 1,
-      radialSpotlightGlow: true,
-      h1FontSizePx: 18,
-      bodyFontSizePx: 16,
-      marquee: true,
-      heroEyebrowChip: true,
-      copyText: "One — two — three — four — five — six AI dashes in short hero copy.",
-    });
-    assert.ok(heavySlopRes.slopScore >= 80 && heavySlopRes.slopScore <= 100);
-    assert.equal(heavySlopRes.tells.length, 9);
-    assert.ok(heavySlopRes.findings.every((f) => f.tier !== "floor" && f.ruleId === "dsaf/slop-ai-tell"), "AI slop must NEVER emit Floor tier");
-
-    // 7. evaluateMultiPageConsistency
-    const consistentRoutes = evaluateMultiPageConsistency([
-      { route: "/", colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif'], fontSizes: [16, 24, 36], borderRadii: [8, 12], spacing: [8, 16, 24] },
-      { route: "/settings", colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter, system-ui"], fontSizes: [16, 24, 36], borderRadii: [8, 12], spacing: [8, 16, 24] },
-    ]);
-    assert.equal(consistentRoutes.passed, true);
-    assert.equal(consistentRoutes.consistencyScore, 100);
-    assert.equal(consistentRoutes.driftItems.length, 0);
-
-    const driftedRoutes = evaluateMultiPageConsistency([
-      { route: "/", colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Inter"], fontSizes: [16, 36], borderRadii: [8], spacing: [8, 16, 24] },
-      { route: "/promo", colors: ["#fef3c7", "#7c3aed", "#ec4899"], fontFamilies: ["Georgia"], fontSizes: [13, 20], borderRadii: [24], spacing: [5, 15, 25] },
-    ]);
-    assert.equal(driftedRoutes.passed, false);
-    assert.equal(driftedRoutes.consistencyScore, 0);
-    assert.equal(driftedRoutes.driftItems.length, 4);
-    assert.ok(driftedRoutes.findings.every((f) => f.ruleId === "dsaf/multipage-inconsistency" && f.tier === "reflex"));
-
-    // 8. evaluateBrandAgainstDesignMd
-    const designMdPath = join(scratch, "DESIGN.md");
-    writeFileSync(
-      designMdPath,
-      `---
-version: "2026.12.5"
-name: "Acme Brand"
-colors:
-  canvas: "#ffffff"
-  ink: "#0f172a"
-  primary: "#1d4ed8"
-  on-primary: "#ffffff"
-  dark:
-    canvas: "#0b1120"
-    ink: "#f8fafc"
-    primary: "#60a5fa"
-typography:
-  font-sans: '"Inter", system-ui, sans-serif'
-  font-mono: '"JetBrains Mono", monospace'
-rounded:
-  sm: "4px"
-  md: "8px"
-  lg: "12px"
----
-# Acme Brand
-`,
-      "utf8"
-    );
-    const brandPass = evaluateBrandAgainstDesignMd(
-      {
-        mode: "light",
-        primaryColor: "#1d4ed8",
-        canvasColor: "#ffffff",
-        colors: ["#ffffff", "#0f172a", "#1d4ed8"],
-        fontFamilies: ["Inter, system-ui, sans-serif"],
-        borderRadii: [4, 8, 12],
-      },
-      designMdPath
-    );
-    assert.equal(brandPass.passed, true, `Brand pass unexpected drift: ${JSON.stringify(brandPass.drifts)}`);
-    assert.equal(brandPass.brandScore, 100);
-
-    const brandFail = evaluateBrandAgainstDesignMd(
-      {
-        mode: "light",
-        primaryColor: "#9333ea",
-        colors: ["#9333ea"],
-        fontFamilies: ["Comic Sans MS, cursive"],
-        borderRadii: [28],
-      },
-      designMdPath
-    );
-    assert.equal(brandFail.passed, false);
-    assert.ok(brandFail.drifts.some((d) => d.category === "color"));
-    assert.ok(brandFail.drifts.some((d) => d.category === "typography"));
-    assert.ok(brandFail.drifts.some((d) => d.category === "radius"));
-    assert.ok(brandFail.findings.every((f) => f.ruleId === "dsaf/brand-drift-fail" && f.tier === "floor"));
-
-    // Schema B inline DESIGN.md text verification
-    const schemaBBrand = evaluateBrandAgainstDesignMd(
-      { colors: ["#1d4ed8", "#ffffff"], borderRadii: [8] },
-      "# Meridian Brand\n\n## 1. Agent Prompt Guide\n- **Primary**: #1d4ed8\n- **Canvas**: #ffffff\n- rounded-md: 8px\n"
-    );
-    assert.equal(schemaBBrand.passed, true, "Inline Schema B DESIGN.md text must match rendered tokens");
-
-    // 9. CLI tests (--help, unknown flag -> exit 2, JSON snapshot evaluation)
-    const selfScript = fileURLToPath(import.meta.url);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--help"], { encoding: "utf8" }).status, 0);
-    assert.equal(spawnSync(process.execPath, [selfScript, "--unknown-flag"], { encoding: "utf8" }).status, 2);
-
-    const snapFile = join(scratch, "snap.json");
-    writeFileSync(
-      snapFile,
-      JSON.stringify({
-        colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }],
-        concentricPairs: [{ label: "card", parentRadiusPx: 16, childRadiusPx: 8, paddingPx: 8 }],
-        rows: [[{ label: "a", top: 0, height: 40 }, { label: "b", top: 0, height: 40 }]],
-        proseBlocks: [{ tag: "p", fontSize: 16, lineHeight: 24, lineCount: 2, charsPerLine: 60 }],
-        brandColors: ["#9333ea"],
-        renderedColors: ["#9333ea"],
-      }),
-      "utf8"
-    );
-    const cliBrandFail = spawnSync(process.execPath, [selfScript, snapFile, "--brand", designMdPath, "--json"], { encoding: "utf8" });
-    assert.equal(cliBrandFail.status, 1, `Brand drift via CLI must exit 1: ${cliBrandFail.stderr}`);
-    const parsedCli = JSON.parse(cliBrandFail.stdout);
-    assert.equal(parsedCli.grayOnColor.violations.length, 1);
-    assert.equal(parsedCli.brandDrift.passed, false);
-
-    // 10. Wave 6 computeAccentColorArea unit tests (60-30-10 screen-area budget)
-    {
-      const mkPng = (w, h, fillFn) => {
-        const rgba = new Uint8Array(w * h * 4);
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const [r, g, b, a] = fillFn(x, y);
-            const idx = (y * w + x) * 4;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-          }
-        }
-        return { width: w, height: h, rgba };
-      };
-      // 4% accent (#2563eb) on white canvas -> passes <= 10% budget
-      const passPng = mkPng(20, 20, (x, y) => (y === 0 && x < 16 ? [37, 99, 235, 255] : [255, 255, 255, 255]));
-      const passArea = computeAccentColorArea(passPng, ["#2563eb"], { maxRatio: 0.1, stride: 1 });
-      assert.equal(passArea.checked, true);
-      assert.equal(passArea.passed, true);
-      assert.equal(passArea.exceeded, false);
-      assert.equal(passArea.findings.length, 0);
-      assert.ok(passArea.ratio <= 0.05);
-
-      // 30% accent (#2563eb) on white canvas -> triggers dsaf/craft-accent-area-budget (finish)
-      const failPng = mkPng(20, 20, (_x, y) => (y < 6 ? [37, 99, 235, 255] : [255, 255, 255, 255]));
-      const failArea = computeAccentColorArea(failPng, ["#2563eb"], { maxRatio: 0.1, stride: 1, file: "hero.html" });
-      assert.equal(failArea.checked, true);
-      assert.equal(failArea.passed, false);
-      assert.equal(failArea.exceeded, true);
-      assert.equal(failArea.findings.length, 1);
-      assert.equal(failArea.findings[0].ruleId, "dsaf/craft-accent-area-budget");
-      assert.equal(failArea.findings[0].tier, "finish");
-
-      // Gray/achromatic accent token ignored safely without fallbackHighChroma
-      const achromaticSkip = computeAccentColorArea(passPng, ["#ffffff", "#64748b"]);
-      assert.equal(achromaticSkip.checked, false);
-      assert.equal(achromaticSkip.skippedReason, "no_chromatic_accent");
-
-      // Dark neutral #0f172a must NOT match dark red #450a0a in palette (OKLab pixel chroma/L guard)
-      const darkSlatePng = mkPng(20, 20, () => [15, 23, 42, 255]);
-      const darkSlateRes = computeAccentColorArea(darkSlatePng, ["#450a0a", "#0f172a"], {
-        maxRatio: 0.1,
-        stride: 1,
-        fallbackHighChroma: true,
-      });
-      assert.equal(darkSlateRes.checked, true);
-      assert.equal(darkSlateRes.passed, true);
-      assert.equal(darkSlateRes.accentPixels, 0);
-
-      // Below-fold high-chroma flood (#ff006e) detected via windowHeight + fallbackHighChroma
-      const tallPng = mkPng(20, 60, (_x, y) => (y >= 42 && y < 54 ? [255, 0, 110, 255] : [15, 23, 42, 255]));
-      const winRes = computeAccentColorArea(tallPng, ["#1d4ed8"], {
-        maxRatio: 0.1,
-        stride: 1,
-        windowHeight: 30,
-        fallbackHighChroma: true,
-      });
-      assert.equal(winRes.checked, true);
-      assert.equal(winRes.exceeded, true);
-      assert.ok(winRes.ratio >= 0.35, `Expected windowed ratio >= 0.35, got ${winRes.ratio}`);
-
-      // Deduplicate containers vs cards for crampedPadding
-      const sharedCard = {
-        label: "section.unthemed-card",
-        tag: "section",
-        left: 16,
-        right: 496,
-        width: 480,
-        paddingTop: 4,
-        paddingRight: 4,
-        paddingBottom: 4,
-        paddingLeft: 4,
-      };
-      const dedupRes = evaluateTypographyCraft({
-        containers: [sharedCard, { ...sharedCard }],
-        cards: [sharedCard, { ...sharedCard }],
-      });
-      assert.equal(dedupRes.counts.crampedPadding, 1, "Duplicate container/card entries must emit crampedPadding only once");
-
-      // Round 5: non-object snapshots (null, array, primitive) exit 2 with dsaf-error/1 instead of TypeError exit 3 or silent exit 0
-      for (const badBody of ["null", "[]", "123", '"hello"']) {
-        const badSnap = join(scratch, `bad-snap-${badBody.length}.json`);
-        writeFileSync(badSnap, badBody);
-        const badRes = spawnSync(process.execPath, [fileURLToPath(import.meta.url), badSnap, "--json"], { encoding: "utf8" });
-        assert.equal(badRes.status, 2, `snapshot ${badBody} must exit 2`);
-        assert.equal(JSON.parse(badRes.stdout).error?.code, "usage_or_input_error");
-      }
-      // R16-ENG-L2: evaluateBrandAgainstDesignMd enforces symlink containment and 5 MB bounded read
-      const r16BrandHost = join(scratch, "r16-brand-host");
-      const r16BrandOut = join(scratch, "r16-brand-out");
-      mkdirSync(r16BrandHost, { recursive: true });
-      mkdirSync(r16BrandOut, { recursive: true });
-      const r16BrandExtFile = join(r16BrandOut, "ext.md");
-      writeFileSync(r16BrandExtFile, "---\ncolors:\n  bg: \"#ffffff\"\n  ink: \"#111111\"\n---\n# Ext\n");
-      const r16BrandSymFile = join(r16BrandHost, "sym-brand.md");
-      let r16MadeSym = false;
-      try {
-        symlinkSync(r16BrandExtFile, r16BrandSymFile);
-        r16MadeSym = true;
-      } catch {}
-      if (r16MadeSym) {
-        assert.throws(
-          () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandSymFile),
-          /Refusing DESIGN\.md outside workspace root/i,
-          "R16-ENG-L2: escaping symlinked --brand must be rejected"
-        );
-      }
-      const r16BrandHuge = join(r16BrandHost, "huge-brand.md");
-      writeFileSync(r16BrandHuge, "# Huge\n" + "x".repeat(5_100_000));
-      assert.throws(
-        () => evaluateBrandAgainstDesignMd({ paletteHex: [], computedVars: {} }, r16BrandHuge),
-        /exceeds 5 MB/i,
-        "R16-ENG-L2: >5 MB --brand file must be rejected"
-      );
-
-      const r22HugeSnap = join(scratch, "huge-snap.json");
-      writeFileSync(r22HugeSnap, "{}");
-      truncateSync(r22HugeSnap, 50_000_001);
-      const r22HugeCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22HugeSnap], { encoding: "utf8" });
-      assert.equal(r22HugeCli.status, 2, "R22-SEC-L2: >50 MB snapshot JSON must exit 2 without reading");
-      const r22BrokenSnap = join(scratch, "broken-snap.json");
-      let r22BrokenMade = false;
-      try {
-        symlinkSync(join(scratch, "missing-snap-target.json"), r22BrokenSnap);
-        r22BrokenMade = true;
-      } catch {}
-      if (r22BrokenMade) {
-        const r22BrokenCli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r22BrokenSnap], { encoding: "utf8" });
-        assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
-        assert.match(r22BrokenCli.stderr, /broken symlink/i);
-      }
-    }
-
-    console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);
-    return 0;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    selfTest = await import("./audit-craft-slop-selftest.mjs");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-craft-slop-selftest.mjs")) throw err;
+    console.error("ERROR: dsaf craft-slop --self-test needs audit-craft-slop-selftest.mjs next to audit-craft-slop.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
+    return 3;
   }
+  return selfTest.runSelfTest({
+    CRAFT_SLOP_MODULE_URL: import.meta.url,
+    computeAccentColorArea,
+    CRAFT_SLOP_VERSION,
+    evaluateBrandAgainstDesignMd,
+    evaluateConcentricRadius,
+    evaluateGrayOnColor,
+    evaluateMultiPageConsistency,
+    evaluateSiblingControlRhythm,
+    evaluateTypographyCraft,
+    isRoundedAwayFromSide,
+    scoreAiSlop,
+  });
 }
 
 /* ---------- CLI Entrypoint ---------- */
@@ -2247,14 +1889,16 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]\n" +
         "Exit codes: 0 pass, 1 active Floor findings, 2 usage/input/I/O error, 3 internal error."
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) {
-    process.exit(runSelfTest());
+    // Asynchronous only because the suite file is imported on demand; main() stays synchronous (no top-level await).
+    runSelfTest().then((code) => process.exit(code), (err) => process.nextTick(() => { throw err; }));
+    return;
   }
 
   if (positionals.length === 0) {

@@ -23,7 +23,7 @@ In addition to architectural topology, `dsaf recon` identifies the product's pri
 
 ## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
 
-Every one of DSAF's 141 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+Every one of DSAF's 168 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
 
 | Tier | Default severity | Can it be waived? | Role in quality gates |
 |---|---|---|---|
@@ -50,6 +50,35 @@ Design systems break silently when design tools, token packages, documentation, 
 4. **Documented Intent:** Contrast-verified `DESIGN.md` specifications (`dsaf design-md` and `--brand DESIGN.md`).
 
 When Figma exports are unavailable, DSAF automatically degrades to two-vertex (**Defined vs. Shipped**) or three-vertex (**Defined vs. Shipped vs. Documented Intent**) verification without fabricating design data.
+
+### Scale-aware drift: `exact`, `near`, `novel`
+
+Each hardcoded color, spacing, or radius finding is compared with the values the project already defines (CSS custom properties and design tokens) and gets a `scaleClass`. Findings in the `near` and `exact` classes also carry `nearestToken`, and the message shows the distance, for example `(near --color-primary, ΔE_OK=0.0017)`.
+
+Color distance is ΔE<sub>OK</sub>: the Euclidean distance between the two colors in the OKLab color space, with lightness `L` on its native `0` to `1` scale. Identical colors give `0`, black against white gives `1`, and most visibly different pairs fall between `0.02` and `0.5`. Tools that report CIE ΔE values (ΔE76 or CIEDE2000) put lightness on a `0` to `100` scale, so their numbers are roughly 100 times larger and are computed with different formulas: DSAF's `0.0017` and another tool's `0.2` can describe the same pair. Compare DSAF values only with other DSAF values.
+
+| `scaleClass` | Color | Spacing and radius |
+|---|---|---|
+| `exact` | ΔE<sub>OK</sub> at most `0.0001` (or the same 8-bit sRGB value) and alpha within `0.01` of a defined color. | Within `0.01px` of a defined value. |
+| `near` | The closest defined color with ΔE<sub>OK</sub> at most `0.04` and alpha within `0.05`; the message shows `ΔE_OK=<distance>`. | The closest defined value within `2px`; the message shows `Δ=<n>px`. |
+| `novel` | No defined color within ΔE<sub>OK</sub> `0.04`. | No defined value within `2px`. |
+| `unresolved` | The value could not be read as a static color (for example it depends on a runtime variable). | The value could not be converted to pixels. |
+
+A `near` finding usually means the token exists and the hardcoded value is a copy that drifted. A `novel` finding is a value the design system does not have yet.
+
+Files DSAF wrote itself never count as project source or as a token source, but the generator marker alone (a `<meta name="generator" content="dsaf ...">` tag in an HTML file, a first `"schema": "dsaf-..."` key in a JSON file) is one line anyone can add, so it never exempts a file by itself. A marked file is left out only when it lies under the current run's `--out` directory or under a directory named `audit-output` or `dsaf-audit-output`, or when its content has the full shape of DSAF output (the exact head and page structure of the HTML report, or a complete document of a DSAF schema with every required key) and another file in the same directory is a DSAF run artifact with the full shape too, one of the two being an `--out` artifact name (`audit-summary.json`, `recon.json`, `tokens.json`, `runtime.json`, `figma-diff.json`) holding the schema of that name. Any other marked file is scanned like the rest of the project. The current run's own `--out`, `--html`, `--sarif` and other report paths are always left out. Left-out files are counted as `files.generatedCount` and listed in `files.generated` of the JSON output, and the `dsaf check` summary reports them as `N DSAF report files ignored`. Those not under the current run's output directory are also listed in `files.skipped` with reason `dsaf-output` and counted in `files.generatedUnanalysedCount`: they make coverage `partial`, so `--fail-on-unanalysed` fails on them. A hand-made page with a copied report head next to a copied summary is therefore left out of the findings, but it is never a silent pass.
+
+### Source file types
+
+The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. Three of them are read through the scanner of a language they resemble, with every line and column kept:
+
+| Type | Read as | What is checked | What is not |
+|---|---|---|---|
+| Less (`.less`) | SCSS: `@name: value` is a variable definition like `$name: value`, `@name` a variable reference, `@{name}` interpolation | The stylesheet rules of `.css` and `.scss` files: hardcoded and named colors, off-grid and off-scale spacing, font size, radius and z-index, `!important`, outlines, transitions, physical properties and the rest. Less variables join the token scale. | Mixin and detached-ruleset calls, `:extend`, guards, mixin parameters, maps and detached rulesets, and `~"..."` escapes are skipped. `dsaf fix` does not edit Less files. |
+| PostCSS (`.pcss`, `.postcss`) | CSS | Everything a `.css` file gets. | Plugin syntax that is not CSS (such as `$var` from postcss-simple-vars) is read as plain CSS. |
+| MDX (`.mdx`) | Astro-style markup | The JSX and HTML elements and their attributes: accessibility rules, inline `style` objects and attributes, and `class`/`className` Tailwind checks. | Markdown is not code: frontmatter, `import`/`export` blocks, fenced, indented and inline code, the content of `<code>` elements, autolinks and escapes are skipped, so a code sample showing `<img src="x">` or `color: #fff` is not a finding. The token scan (`dsaf tokens`) does not read MDX, and `dsaf fix` does not edit it. |
+
+Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor` and `.xhtml`.
 
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
 

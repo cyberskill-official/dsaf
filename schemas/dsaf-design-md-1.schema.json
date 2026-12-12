@@ -39,6 +39,10 @@
     "designMdFormat": {
       "type": "string"
     },
+    "specOnly": {
+      "type": "boolean",
+      "description": "True when --spec-only (MCP specOnly) suppressed the DSAF extension checks (dsaf/design-md-incomplete) that the DESIGN.md spec does not define."
+    },
     "hasFrontmatter": {
       "type": "boolean"
     },

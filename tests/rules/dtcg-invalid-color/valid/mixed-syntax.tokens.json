@@ -1,0 +1,27 @@
+{
+  "$description": "A file may mix both syntaxes; $description, $deprecated and $extensions stay clean.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8",
+      "$description": "Brand blue",
+      "$extensions": {
+        "com.example": {
+          "source": "figma"
+        }
+      }
+    },
+    "old": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          1,
+          1
+        ],
+        "hex": "#ffffff"
+      },
+      "$deprecated": "Use color.blue"
+    }
+  }
+}

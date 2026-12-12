@@ -1,0 +1,298 @@
+{
+  "date": "2026-12-12",
+  "corpusLabelled": "2026-12-12",
+  "tasks": {
+    "T1": {
+      "strict": {
+        "defects": 28,
+        "detected": 27,
+        "locatable": 28,
+        "located": 27,
+        "clean": 18,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t1-d01","t1-d02","t1-d03","t1-d04","t1-d05","t1-d06","t1-d07","t1-d08","t1-d09","t1-d10","t1-d11","t1-d12","t1-d13","t1-d14","t1-d15","t1-d16","t1-d17","t1-d18","t1-d19","t1-d20","t1-e01","t1-e02","t1-e03","t1-e04","t1-e06","t1-e07","t1-e08"],
+        "missed": ["t1-e05"],
+        "falsePositiveCases": [],
+        "contested": ["t1-x01:defect:not-flagged","t1-x02:clean:flagged","t1-x03:defect:flagged"],
+        "sets": {
+          "core": {
+            "defects": 20,
+            "detected": 20,
+            "clean": 12,
+            "falsePositives": 0
+          },
+          "ext": {
+            "defects": 8,
+            "detected": 7,
+            "clean": 6,
+            "falsePositives": 0
+          }
+        }
+      },
+      "loose": {
+        "defects": 28,
+        "detected": 27,
+        "locatable": 28,
+        "located": 27,
+        "clean": 18,
+        "falsePositives": 0,
+        "noise": 9,
+        "detectedCases": ["t1-d01","t1-d02","t1-d03","t1-d04","t1-d05","t1-d06","t1-d07","t1-d08","t1-d09","t1-d10","t1-d11","t1-d12","t1-d13","t1-d14","t1-d15","t1-d16","t1-d17","t1-d18","t1-d19","t1-d20","t1-e01","t1-e02","t1-e03","t1-e04","t1-e06","t1-e07","t1-e08"],
+        "missed": ["t1-e05"],
+        "falsePositiveCases": [],
+        "contested": ["t1-x01:defect:not-flagged","t1-x02:clean:flagged","t1-x03:defect:flagged"],
+        "sets": {
+          "core": {
+            "defects": 20,
+            "detected": 20,
+            "clean": 12,
+            "falsePositives": 0
+          },
+          "ext": {
+            "defects": 8,
+            "detected": 7,
+            "clean": 6,
+            "falsePositives": 0
+          }
+        }
+      },
+      "unreadFiles": []
+    },
+    "T2": {
+      "strict": {
+        "defects": 7,
+        "detected": 7,
+        "locatable": 7,
+        "located": 7,
+        "clean": 4,
+        "falsePositives": 0,
+        "noise": 1,
+        "detectedCases": ["t2-d01","t2-d02","t2-d03","t2-d04","t2-d05","t2-d06","t2-d07"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": ["t2-x01:clean:not-flagged"],
+        "sets": {
+          "core": {
+            "defects": 7,
+            "detected": 7,
+            "clean": 4,
+            "falsePositives": 0
+          }
+        }
+      },
+      "loose": {
+        "defects": 7,
+        "detected": 7,
+        "locatable": 7,
+        "located": 7,
+        "clean": 4,
+        "falsePositives": 0,
+        "noise": 1,
+        "detectedCases": ["t2-d01","t2-d02","t2-d03","t2-d04","t2-d05","t2-d06","t2-d07"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": ["t2-x01:clean:not-flagged"],
+        "sets": {
+          "core": {
+            "defects": 7,
+            "detected": 7,
+            "clean": 4,
+            "falsePositives": 0
+          }
+        }
+      },
+      "unreadFiles": []
+    },
+    "T3": {
+      "strict": {
+        "defects": 40,
+        "detected": 40,
+        "locatable": 40,
+        "located": 40,
+        "clean": 26,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t3-d01","t3-d02","t3-d03","t3-d04","t3-d05","t3-d06","t3-d07","t3-d08","t3-d09","t3-d10","t3-d11","t3-d12","t3-d13","t3-d14","t3-d15","t3-d16","t3-d17","t3-d18","t3-d19","t3-d20","t3-d21","t3-d22","t3-d23","t3-d24","t3-e01","t3-e02","t3-e03","t3-e04","t3-e05","t3-e06","t3-e07","t3-e08","t3-e09","t3-e10","t3-e11","t3-e12","t3-e13","t3-e14","t3-e15","t3-e16"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 24,
+            "detected": 24,
+            "clean": 20,
+            "falsePositives": 0
+          },
+          "ext": {
+            "defects": 16,
+            "detected": 16,
+            "clean": 6,
+            "falsePositives": 0
+          }
+        }
+      },
+      "loose": {
+        "defects": 40,
+        "detected": 40,
+        "locatable": 40,
+        "located": 40,
+        "clean": 26,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t3-d01","t3-d02","t3-d03","t3-d04","t3-d05","t3-d06","t3-d07","t3-d08","t3-d09","t3-d10","t3-d11","t3-d12","t3-d13","t3-d14","t3-d15","t3-d16","t3-d17","t3-d18","t3-d19","t3-d20","t3-d21","t3-d22","t3-d23","t3-d24","t3-e01","t3-e02","t3-e03","t3-e04","t3-e05","t3-e06","t3-e07","t3-e08","t3-e09","t3-e10","t3-e11","t3-e12","t3-e13","t3-e14","t3-e15","t3-e16"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 24,
+            "detected": 24,
+            "clean": 20,
+            "falsePositives": 0
+          },
+          "ext": {
+            "defects": 16,
+            "detected": 16,
+            "clean": 6,
+            "falsePositives": 0
+          }
+        }
+      },
+      "unreadFiles": []
+    },
+    "T4": {
+      "strict": {
+        "defects": 8,
+        "detected": 8,
+        "locatable": 8,
+        "located": 0,
+        "clean": 4,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t4-d01","t4-d02","t4-d03","t4-d04","t4-d05","t4-d06","t4-d07","t4-d08"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 8,
+            "detected": 8,
+            "clean": 4,
+            "falsePositives": 0
+          }
+        }
+      },
+      "loose": {
+        "defects": 8,
+        "detected": 8,
+        "locatable": 8,
+        "located": 0,
+        "clean": 4,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t4-d01","t4-d02","t4-d03","t4-d04","t4-d05","t4-d06","t4-d07","t4-d08"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 8,
+            "detected": 8,
+            "clean": 4,
+            "falsePositives": 0
+          }
+        }
+      },
+      "unreadFiles": []
+    },
+    "T5": {
+      "truth": {
+        "dsInstances": {
+          "Button": 4,
+          "Input": 3,
+          "Modal": 1,
+          "Table": 1
+        },
+        "dsTotal": 9,
+        "rawHtml": {
+          "button": 2,
+          "input": 1,
+          "select": 1,
+          "textarea": 1,
+          "table": 1,
+          "dialog": 1
+        },
+        "rawTotal": 7,
+        "adoptionPct": 56.3
+      },
+      "measured": {
+        "dsInstances": {
+          "Button": 4,
+          "Input": 3,
+          "Modal": 1,
+          "Table": 1
+        },
+        "dsTotal": 9,
+        "rawHtml": {
+          "button": 2,
+          "dialog": 1,
+          "input": 1,
+          "select": 1,
+          "table": 1,
+          "textarea": 1
+        },
+        "rawTotal": 7,
+        "adoptionPct": 56.3
+      },
+      "countAccuracy": 1,
+      "countsChecked": 10,
+      "wrongCounts": []
+    },
+    "T7": {
+      "strict": {
+        "defects": 6,
+        "detected": 4,
+        "locatable": 0,
+        "located": 0,
+        "clean": 1,
+        "falsePositives": 0,
+        "noise": 0,
+        "detectedCases": ["t7-d01","t7-d02","t7-d03","t7-d06"],
+        "missed": ["t7-d04","t7-d05"],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 6,
+            "detected": 4,
+            "clean": 1,
+            "falsePositives": 0
+          }
+        }
+      },
+      "loose": {
+        "defects": 6,
+        "detected": 6,
+        "locatable": 0,
+        "located": 0,
+        "clean": 1,
+        "falsePositives": 0,
+        "noise": 12,
+        "detectedCases": ["t7-d01","t7-d02","t7-d03","t7-d04","t7-d05","t7-d06"],
+        "missed": [],
+        "falsePositiveCases": [],
+        "contested": [],
+        "sets": {
+          "core": {
+            "defects": 6,
+            "detected": 6,
+            "clean": 1,
+            "falsePositives": 0
+          }
+        }
+      },
+      "unreadFiles": []
+    }
+  }
+}
