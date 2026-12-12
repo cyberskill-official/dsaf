@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
+ * DSAF — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
  * Zero external dependencies. Checks:
  * 1. CLI & generated guardrail version parity
  * 2. Token files, DESIGN.md & AGENTS/llms doc mtime freshness
@@ -27,14 +27,16 @@ import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
 import { assertGateProfile, assertWritableOutputFile, applyCentralWaivers, applyGateProfile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { describeCustomRules } from "./custom-rules.mjs";
 import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { collectMcpTargets, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const DOCTOR_VERSION = "2026.12.5";
+export const DOCTOR_VERSION = DSAF_VERSION;
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -1141,6 +1143,18 @@ export function runDoctor(targetDir = ".", options = {}) {
       status: "OK",
       detail: `Scanned ${totalScanned} UI file(s): 0 Floor findings, 0 stale waivers.`,
       fix: null,
+    });
+  }
+
+  // 6b. Project custom rules (dsaf.config.json customRules): listed only when the config declares some.
+  if (Array.isArray(cfg?.customRules) && cfg.customRules.length > 0) {
+    const customRules = describeCustomRules(cfg.customRules);
+    checks.push({
+      id: "custom_rules",
+      status: "OK",
+      detail: `${customRules.length} custom rule(s) active (experimental): ${customRules.map((r) => `${r.id} (${r.level}, ${r.matcher})`).join(", ")}.`,
+      fix: null,
+      customRules,
     });
   }
 

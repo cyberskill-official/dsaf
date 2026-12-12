@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
+ * DSAF — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`), Chromium or WebKit, or attach via `--cdp`.
  */
@@ -30,6 +30,7 @@ import {
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -9744,7 +9745,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   if (!s.found) {
     return {
       schema: "dsaf-inspect/1",
-      version: "2026.12.5",
+      version: DSAF_VERSION,
       selector,
       url,
       found: false,
@@ -9814,7 +9815,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
 
   return {
     schema: "dsaf-inspect/1",
-    version: "2026.12.5",
+    version: DSAF_VERSION,
     selector: s.resolvedSelector || selector,
     url,
     found: true,

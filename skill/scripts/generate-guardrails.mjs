@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — CI & AI-Agent Design Guardrail Generator (+SG) & Standalone DS Plugin Compiler.
+ * DSAF — CI & AI-Agent Design Guardrail Generator (+SG) & Standalone DS Plugin Compiler.
  * Emits zero-dependency discipline checker script, GitHub Actions workflow template,
  * concise AI agent coding rules, or installable standalone DS Agent Plugins (`--plugin`).
  */
@@ -14,8 +14,9 @@ import { generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const GENERATOR_VERSION = "2026.12.5";
+export const GENERATOR_VERSION = DSAF_VERSION;
 
 // Weak-reason test of the generated checker: the scanner's own code (ci-report.mjs), printed into the standalone file.
 const WEAK_WAIVER_REASON_SRC = `const BOILERPLATE_REASON_RE = ${BOILERPLATE_REASON_RE};

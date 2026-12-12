@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
+ * DSAF — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
  * Completeness Checker & Contrast-Verified DESIGN.md Generator.
  * Supports Schema A (YAML frontmatter + {token.ref} aliases) and
  * Schema B (Markdown numbered sections + Agent Prompt Guide hex colors).
@@ -19,8 +19,9 @@ import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const DESIGN_MD_VERSION = "2026.12.5";
+export const DESIGN_MD_VERSION = DSAF_VERSION;
 
 const MAX_TOKEN_NESTING_DEPTH = 20;
 const MAX_REFERENCE_DEPTH = 10;

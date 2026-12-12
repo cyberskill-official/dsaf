@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Project and organisation policy file (D4).
- * DSAF v2026.12.5 — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
+ * DSAF — `dsaf.config.json` loader: extends, profile, ruleSet, rules, ignores, locked, config hash.
  *
  * {
  *   "extends": "../org-policy/dsaf.config.json" | "@org/dsaf-policy" | [ ... ],
@@ -11,7 +11,9 @@
  *   "ignores": ["legacy/**", "**\/*.generated.css"],
  *   "failOnUnanalysed": true,
  *   "maxFileSize": 2000000,
- *   "locked": ["profile", "dsaf/a11y-image-alt"]   // a config that extends this one may not change these
+ *   "locked": ["profile", "dsaf/a11y-image-alt"],  // a config that extends this one may not change these
+ *   "customRules": [ { "id": "custom/no-margin-left", "message": "...", "level": "warn",
+ *                      "declaration": { "property": "margin-left" } } ]   // declarative project rules (custom-rules.mjs)
  * }
  *
  * The nearest dsaf.config.json from the target directory up to the repository root (the directory holding .git)
@@ -26,10 +28,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const CONFIG_VERSION = "2026.12.5";
+export const CONFIG_VERSION = DSAF_VERSION;
 export const CONFIG_FILE = "dsaf.config.json";
-const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked"];
+const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
@@ -142,6 +146,7 @@ function readOne(file) {
   if (json.failOnUnanalysed !== undefined && typeof json.failOnUnanalysed !== "boolean") fail(file, `"failOnUnanalysed" must be true or false`);
   if (json.allowFloorWaivers !== undefined && typeof json.allowFloorWaivers !== "boolean") fail(file, `"allowFloorWaivers" must be true or false`);
   if (json.maxFileSize !== undefined && !(Number.isInteger(json.maxFileSize) && json.maxFileSize >= 0)) fail(file, `"maxFileSize" must be a whole number of bytes`);
+  if (json.customRules !== undefined) json.customRules = validateCustomRules(json.customRules, (msg) => fail(file, msg));
   return json;
 }
 
@@ -198,7 +203,16 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
   const by = lockedBaseCfg.path || "workspace config";
   const baseRules = lockedBaseCfg.rules || {};
   const candRules = candidateCfg.rules || {};
+  const baseCustom = Array.isArray(lockedBaseCfg.customRules) ? lockedBaseCfg.customRules : [];
+  const candCustom = Array.isArray(candidateCfg.customRules) ? candidateCfg.customRules : [];
   for (const name of lockedBaseCfg.locked) {
+    // A locked custom rule (or all of them, "customRules") must reach the candidate unchanged.
+    for (const r of baseCustom) {
+      if (name !== "customRules" && name !== r.id) continue;
+      const c = candCustom.find((x) => x.id === r.id);
+      if (!c || JSON.stringify(c) !== JSON.stringify(r)) fail(label, `custom rule "${r.id}" is locked by ${by} and must not be ${c ? "redefined" : "dropped"}`);
+    }
+    if (name === "customRules") continue;
     if (name === "profile") {
       if (candidateCfg.profile !== lockedBaseCfg.profile) {
         fail(label, `"profile" is locked to ${lockedBaseCfg.profile === undefined ? "unset" : `"${lockedBaseCfg.profile}"`} by ${by}`);
@@ -262,7 +276,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   if (!existsSync(file)) fail(seen[seen.length - 1] || file, `extended config not found: ${file}`);
   const own = readOne(file);
   const parents = own.extends === undefined ? [] : Array.isArray(own.extends) ? own.extends : [own.extends];
-  let merged = { rules: {}, ignores: [], locked: [], lockedBy: {}, sources: [] };
+  let merged = { rules: {}, ignores: [], locked: [], lockedBy: {}, sources: [], customRules: [] };
   let maxSubDepth = 0;
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
@@ -278,6 +292,8 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     merged = {
       ...merged,
       ...parent,
+      // Custom rules merge by id; a later parent may not redefine one an earlier parent locked.
+      customRules: mergeCustomRules(merged.customRules, parent.customRules, merged.locked, merged.lockedBy, (msg) => fail(file, msg)),
       rules: { ...merged.rules, ...parent.rules },
       ignores: appendUnique(merged.ignores, parent.ignores),
       locked: appendUnique(merged.locked, parent.locked),
@@ -291,6 +307,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     ...merged,
     ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
+    customRules: mergeCustomRules(merged.customRules, own.customRules || [], merged.locked, merged.lockedBy, (msg) => fail(file, msg)),
     ignores: appendUnique(merged.ignores, own.ignores || []),
     locked: appendUnique(merged.locked, own.locked || []),
     lockedBy: { ...Object.fromEntries((own.locked || []).map((n) => [n, file])), ...merged.lockedBy },
@@ -335,6 +352,8 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.maxFileSize !== undefined ? { maxFileSize: c.maxFileSize } : {}),
     ...(c.allowFloorWaivers !== undefined ? { allowFloorWaivers: c.allowFloorWaivers } : {}),
     locked: [...c.locked].sort(),
+    // Present only when some config declares custom rules, so the hash of every other config is unchanged.
+    ...(c.customRules.length > 0 ? { customRules: c.customRules } : {}),
   };
   const hash = createHash("sha256").update(JSON.stringify(effective)).digest("hex").slice(0, 12);
   return { path: file, sources: c.sources, hash, ...effective };
@@ -774,6 +793,27 @@ function runSelfTest() {
       ["toString", "constructor"],
       "R19-ENG-H2: applyConfigRules must not treat Object.prototype methods as rule configs"
     );
+
+    // customRules (custom-rules.mjs): validated per file, merged by id along extends, lockable, absent when none is declared.
+    const crLegacy = { id: "custom/no-legacy-button", message: "Use <Button>.", level: "error", element: { name: "LegacyButton" } };
+    w("repo/cr-org/dsaf.config.json", { customRules: [crLegacy], locked: ["customRules"] });
+    w("repo/cr-app/dsaf.config.json", { extends: "../cr-org", customRules: [{ id: "custom/no-margin-left", message: "m", level: "warn", declaration: { property: "margin-left" } }] });
+    const crCfg = loadConfig(join(root, "repo/cr-app"));
+    assert.deepEqual(crCfg.customRules.map((r) => `${r.id}:${r.level}`), ["custom/no-legacy-button:error", "custom/no-margin-left:warn"], "parent rules first, child rules appended");
+    assert.deepEqual(crCfg.customRules[0].element.name, ["LegacyButton"], "lists are normalized");
+    w("repo/cr-app/dsaf.config.json", { extends: "../cr-org", customRules: [{ ...crLegacy, level: "note" }] });
+    assert.throws(() => loadConfig(join(root, "repo/cr-app")), /custom rule "custom\/no-legacy-button" is locked by .*cr-org/, "a locked custom rule cannot be redefined");
+    w("repo/cr-app/dsaf.config.json", { extends: "../cr-org", customRules: [crLegacy] });
+    assert.equal(loadConfig(join(root, "repo/cr-app")).customRules.length, 1, "repeating a locked rule unchanged is allowed");
+    w("repo/cr-app/dsaf.config.json", { customRules: [{ id: "custom/x", message: "m", level: "warn", script: "./x.js", declaration: { property: "color" } }] });
+    assert.throws(() => loadConfig(join(root, "repo/cr-app")), /cr-app.*customRules\[0\] \(custom\/x\)\.script: is not supported/);
+    w("repo/cr-app/dsaf.config.json", { customRules: "./rules.mjs" });
+    assert.throws(() => loadConfig(join(root, "repo/cr-app")), /"customRules" must be an array/);
+    w("repo/cr-plain/dsaf.config.json", { profile: "strict" });
+    assert.equal(Object.hasOwn(loadConfig(join(root, "repo/cr-plain")), "customRules"), false, "no customRules key (and an unchanged hash) without custom rules");
+    const crOrg = loadConfig(join(root, "repo/cr-org"));
+    assert.throws(() => assertConfigRespectsLocks({ customRules: [] }, crOrg, "explicit.json"), /custom rule "custom\/no-legacy-button" is locked by .* must not be dropped/);
+    assert.doesNotThrow(() => assertConfigRespectsLocks({ customRules: [crOrg.customRules[0]] }, crOrg, "explicit.json"));
 
     if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
       const eaccesDir = join(root, "repo", "eacces-cfg");

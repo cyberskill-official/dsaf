@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Non-Blocking Update Check & Passive CLI Freshness Cache.
+ * DSAF — Non-Blocking Update Check & Passive CLI Freshness Cache.
  * Checks npm registry `latest` tag once per 24h in `~/.dsaf/update-check.json`,
  * fails open offline/on timeout, and emits at most one concise stderr notice
  * when a newer version is published (never polluting stdout/JSON/SARIF/MCP).
@@ -14,8 +14,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const UPDATE_CHECK_VERSION = "2026.12.5";
+export const UPDATE_CHECK_VERSION = DSAF_VERSION;
 export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest";
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 

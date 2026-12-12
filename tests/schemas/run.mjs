@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
 import { CASES, REPO_ROOT, makeMinimalWorkspace, makeWorkspace, normalise, runCase } from "./cases.mjs";
 import { validate, validateSchemaSubset } from "./validate.mjs";
 
@@ -190,7 +191,7 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
     // 5. dsaf-inspect-1 with found: false (element: null) & sparse null typography/colors
     check("dsaf-inspect-1", {
       schema: "dsaf-inspect/1",
-      version: "2026.12.5",
+      version: DSAF_VERSION,
       selector: ".missing",
       url: "http://127.0.0.1:4173/",
       found: false,
@@ -199,7 +200,7 @@ test("non-happy-path CLI outputs and nullable fields satisfy schemas", () => {
     });
     check("dsaf-inspect-1", {
       schema: "dsaf-inspect/1",
-      version: "2026.12.5",
+      version: DSAF_VERSION,
       selector: "div",
       url: "http://127.0.0.1:4173/",
       found: true,

@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -200,6 +200,104 @@ console.log(r("@cyberskill/dsaf/package.json").version === (await import("@cyber
   const cli = spawnSync(process.execPath, [join(app, "node_modules/@cyberskill/dsaf/bin/dsaf.mjs"), "version"], { cwd: app, encoding: "utf8", env: { ...process.env, DSAF_NO_UPDATE_CHECK: "1" } });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stdout, /^dsaf v\d/);
+});
+
+// Project custom rules (customRules in dsaf.config.json, docs/custom-rules.md), end to end through the installed package.
+test("custom rules: matchers, scope, gate profiles, overrides, ignores, reports, jobs, cache and invalid configs", () => {
+  const pkg = join(app, "node_modules/@cyberskill/dsaf");
+  const cliBin = join(pkg, "bin/dsaf.mjs");
+  const env = { ...process.env, DSAF_NO_UPDATE_CHECK: "1", DSAF_PROFILE: "", DSAF_CACHE_KEY: "api-test-cache-key-0123456789abcdef" };
+  const proj = join(work, "custom-rules");
+  const w = (rel, text) => {
+    mkdirSync(dirname(join(proj, rel)), { recursive: true });
+    writeFileSync(join(proj, rel), text);
+  };
+  mkdirSync(join(proj, ".git"), { recursive: true });
+  const rules = [
+    { id: "custom/no-margin-left", message: "Use margin-inline-start.", level: "error", files: ["src/**"], ignores: ["src/legacy/**"], declaration: { property: ["margin-left", "padding-left"] } },
+    { id: "custom/icon-name", message: "<Icon> needs aria-label or aria-hidden.", help: "https://design.example.com/icon", level: "warn", element: { name: ["Icon", "*Icon"], requireAnyAttribute: ["aria-label", "aria-hidden"] } },
+    { id: "custom/old-brand", message: "Deprecated brand token.", level: "warn", token: { name: ["--color-brand-old", "$brand-old"], replacement: "--color-brand" } },
+    { id: "custom/z-tokens", message: "z-index only through tokens.", level: "note", declaration: { property: "z-index", valueNot: ["auto", "0"], requireToken: true } },
+  ];
+  const writeConfig = (cfg) => w("dsaf.config.json", JSON.stringify(cfg, null, 2));
+  writeConfig({ customRules: rules });
+  w("src/a.css", ".a {\n  margin-left: 4px;\n  z-index: 10;\n  z-index: var(--z-modal);\n  color: var(--color-brand-old);\n  background: var(--color-brand-old); /* dsaf-ignore custom/old-brand -- the legacy banner keeps its color until the 2027 refresh */\n}\n");
+  w("src/legacy/old.css", ".b { margin-left: 1px; }\n");
+  w("lib/c.css", ".c { margin-left: 1px; }\n");
+  w("src/b.scss", "$brand-old: #f00;\n.b { color: $brand-old; margin-inline-start: 4px; }\n");
+  w("src/Toolbar.tsx", 'export const T = () => (\n  <div className="bg-[var(--color-brand-old)]">\n    <Icon name="x" />\n    <StarIcon aria-hidden="true" />\n    <Icon name="y" aria-label="Close" />\n  </div>\n);\n');
+  for (let i = 0; i < 6; i++) w(`src/pad${i}.css`, `.p${i} { margin-left: ${i}px; }\n`);
+  // A script file, not `node -e`: worker threads (--jobs 4) do not start under -e.
+  const api = (code) => {
+    writeFileSync(join(app, "custom-rules.mjs"), code);
+    const res = spawnSync(process.execPath, ["custom-rules.mjs"], { cwd: app, encoding: "utf8", env, timeout: 120000 });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  const strip = (fs) => fs.filter((f) => f.ruleId.startsWith("custom/")).map((f) => `${f.file}:${f.line}:${f.ruleId}:${f.tier}:${f.source}`).sort();
+  const got = api(`const api = await import("@cyberskill/dsaf");
+const keys = (o) => JSON.stringify(o);
+const before = keys([api.RULE_CATALOG, api.RULE_METADATA]);
+const def = api.check(${JSON.stringify(proj)});
+const strict = api.check(${JSON.stringify(proj)}, { profile: "strict", jobs: 1 });
+const par = api.check(${JSON.stringify(proj)}, { profile: "strict", jobs: 4 });
+const sarif = api.formatSarif(strict.ciFindings, { repoRoot: strict.target });
+const withCustom = Object.keys(api.RULE_CATALOG).filter((id) => id.startsWith("custom/")).sort();
+api.check(${JSON.stringify(join(app, "src"))}, { config: null, waivers: null });
+console.log(JSON.stringify({ def: def.ciFindings, defExit: def.ciVerdict.exitCode, strict: strict.ciFindings, strictExit: strict.ciVerdict.exitCode, par: par.ciFindings,
+  descriptor: sarif.runs[0].tool.driver.rules.find((r) => r.id === "custom/icon-name") || null, withCustom, restored: keys([api.RULE_CATALOG, api.RULE_METADATA]) === before }));`);
+  assert.deepEqual(strip(got.strict), [
+    "src/Toolbar.tsx:2:custom/old-brand:reflex:custom",
+    "src/Toolbar.tsx:3:custom/icon-name:reflex:custom",
+    "src/a.css:2:custom/no-margin-left:floor:custom",
+    "src/a.css:3:custom/z-tokens:finish:custom",
+    "src/a.css:5:custom/old-brand:reflex:custom",
+    "src/b.scss:2:custom/old-brand:reflex:custom",
+    ...[0, 1, 2, 3, 4, 5].map((i) => `src/pad${i}.css:1:custom/no-margin-left:floor:custom`),
+  ].sort(), "each matcher fires once where it should; files/ignores scope; dsaf-ignore waives; tokens and valueNot pass");
+  assert.equal(got.strictExit, 1, "--profile strict: a custom error is Floor and fails the gate");
+  assert.equal(got.defExit, 0, "default profile (wcag22-aa): a custom error is reported at Reflex, like built-in design-system rules");
+  assert.ok(got.def.some((f) => f.ruleId === "custom/no-margin-left" && f.tier === "reflex" && /^profile:/.test(f.demotedBy)));
+  assert.deepEqual(strip(got.par), strip(got.strict), "--jobs 4 equals --jobs 1");
+  assert.equal(got.descriptor?.helpUri, "https://design.example.com/icon", "SARIF carries the custom rule descriptor");
+  assert.deepEqual(got.withCustom, ["custom/icon-name", "custom/no-margin-left", "custom/old-brand", "custom/z-tokens"]);
+  assert.equal(got.restored, true, "with no custom rules the catalogs are exactly the built-in ones again");
+
+  // CLI: overrides, reports in every format, exit codes, and the result cache.
+  const cli = (args) => spawnSync(process.execPath, [cliBin, ...args], { cwd: work, encoding: "utf8", env });
+  const out = join(work, "custom-out");
+  mkdirSync(out, { recursive: true });
+  const run = cli(["check", proj, "--json", "--profile", "strict", "--junit", join(out, "j.xml"), "--gitlab-codequality", join(out, "g.json"), "--findings-ndjson", join(out, "f.ndjson"), "--sarif", join(out, "s.sarif")]);
+  assert.equal(run.status, 1, run.stderr);
+  for (const f of ["j.xml", "g.json", "f.ndjson", "s.sarif"]) assert.match(readFileSync(join(out, f), "utf8"), /custom\/no-margin-left/, `${f} lists the custom finding`);
+  writeConfig({ customRules: rules, rules: { "custom/no-margin-left": "off" } });
+  assert.equal(cli(["check", proj, "--profile", "strict"]).status, 0, "rules: off turns the custom error off");
+  writeConfig({ customRules: rules });
+  const hook = cli(["hook", "check", join(proj, "src/a.css"), "--tier", "all", "--json", "--profile", "strict"]);
+  assert.deepEqual(strip(JSON.parse(hook.stdout).active).map((x) => x.replace(/^[^:]*:/, "")), ["2:custom/no-margin-left:floor:custom", "3:custom/z-tokens:finish:custom", "5:custom/old-brand:reflex:custom"], "dsaf hook check on one stylesheet runs its custom rules");
+  const cacheDir = join(work, "custom-cache");
+  const first = JSON.parse(cli(["check", proj, "--json", "--cache-dir", cacheDir]).stdout);
+  assert.ok(first.ciFindings.some((f) => f.ruleId === "custom/icon-name" && f.message.startsWith("<Icon> needs")));
+  writeConfig({ customRules: rules.map((r) => (r.id === "custom/icon-name" ? { ...r, message: "Name every icon." } : r)) });
+  const second = JSON.parse(cli(["check", proj, "--json", "--cache-dir", cacheDir]).stdout);
+  assert.ok(second.ciFindings.some((f) => f.ruleId === "custom/icon-name" && f.message.startsWith("Name every icon.")), "a cached run after editing a custom rule shows the new result");
+
+  // Invalid configs exit 2 and say which rule, which key and why.
+  for (const [bad, re] of [
+    [{ customRules: [{ ...rules[0], script: "./rule.mjs" }] }, /customRules\[0\] \(custom\/no-margin-left\)\.script: is not supported: custom rules are declarative JSON/],
+    [{ customRules: ["./rules/no-margin.mjs"] }, /customRules\[0\]: must be a rule object, not a string/],
+    [{ customRules: [{ ...rules[0], severity: "high" }] }, /\.severity: unknown key/],
+    [{ customRules: [{ ...rules[0], declaration: { property: "x".repeat(150) } }] }, /\.declaration\.property: is 150 characters long; the limit is 100/],
+    [{ customRules: [{ ...rules[0], declaration: { property: "(a+)+$" } }] }, /not regular expressions/],
+    [{ customRules: [rules[0], rules[0]] }, /customRules\[1\] \(custom\/no-margin-left\)\.id: duplicate id/],
+    [{ customRules: [{ ...rules[0], id: "dsaf/hardcoded-color" }] }, /reserved "dsaf\/" namespace/],
+  ]) {
+    writeConfig(bad);
+    const res = cli(["check", proj]);
+    assert.equal(res.status, 2, `${JSON.stringify(bad).slice(0, 80)}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stdout + res.stderr, re);
+  }
+  writeConfig({ customRules: rules });
 });
 
 // DSAF_TSC = path of a `typescript/bin/tsc` installed outside the repo (CI does this; the repo has no dependencies).

@@ -51,6 +51,7 @@ Any key not listed below fails validation with exit code `2`.
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
+| `customRules` | array of rule objects | `[]` | Project rules declared as data (experimental): a CSS declaration, element or token matcher with a message and a level. Never code. See [Custom rules](custom-rules.md). Lock them with `"customRules"` or a rule id in `locked`. |
 
 All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 

@@ -908,6 +908,13 @@
           "ruleId": {
             "type": "string"
           },
+          "source": {
+            "description": "\"custom\" on findings of a project rule declared in dsaf.config.json customRules (experimental); absent on built-in rules.",
+            "type": "string",
+            "enum": [
+              "custom"
+            ]
+          },
           "tier": {
             "type": "string",
             "enum": [

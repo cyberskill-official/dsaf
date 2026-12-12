@@ -507,7 +507,16 @@
         "active": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "source": {
+                "description": "\"custom\" on findings of a project rule declared in dsaf.config.json customRules (experimental); absent on built-in rules.",
+                "type": "string",
+                "enum": [
+                  "custom"
+                ]
+              }
+            }
           }
         },
         "waived": {

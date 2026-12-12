@@ -9,12 +9,14 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, Worker, isMainThread, receiveMessageOnPort, threadId, workerData } from "node:worker_threads";
 import { isDirectCliEntry } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const WORKER_POOL_VERSION = "2026.12.5";
+export const WORKER_POOL_VERSION = DSAF_VERSION;
 
 // `--jobs auto` sizing. Each worker is a V8 isolate that loads the scanner modules and keeps its own heap: about
 // 80-100 MB of resident memory per worker on a 700-file scan, while the run's serial phases (discovery, the whole-repo
@@ -22,6 +24,26 @@ export const WORKER_POOL_VERSION = "2026.12.5";
 // So `auto` starts one worker per AUTO_FILES_PER_JOB files to scan, at most AUTO_JOBS_MAX and at most cores - 1.
 export const AUTO_FILES_PER_JOB = 200;
 export const AUTO_JOBS_MAX = 4;
+
+// Exec flags that only apply to the main entry when it is an inline script. A worker inherits the parent's exec flags,
+// and with these a worker thread fails to start (ERR_INPUT_TYPE_NOT_ALLOWED); the caller, blocked in `collect()`,
+// would then wait forever. Each takes its value as the next argument unless written `--flag=value`.
+const ENTRY_ONLY_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-pe", "--input-type"]);
+
+/** The parent's exec flags without the ones that only make sense for an inline-script entry. */
+export function workerExecArgv(argv = process.execArgv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    if (ENTRY_ONLY_EXEC_FLAGS.has(eq === -1 ? arg : arg.slice(0, eq))) {
+      if (eq === -1) i++;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
 
 /** Worker count `--jobs auto` uses for `files` files on `cores` cores (default: this machine); 1 means sequential. */
 export function autoJobs(files, cores = availableParallelism()) {
@@ -82,7 +104,7 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
   while (liveWorkers.length < jobs) {
     if (!supervisor) {
       const { port1, port2 } = new MessageChannel();
-      const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false });
+      const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false, execArgv: workerExecArgv() });
       worker.on("exit", () => {
         for (const w of liveWorkers) Atomics.store(w.gone, 0, 1);
         for (const sig of activeSignals) {
@@ -230,6 +252,25 @@ function runSelfTest() {
   assert.equal(workerCount(4, 0), 0, "no files: no workers");
   assert.ok(wantsWorkers("auto") && wantsWorkers(2) && wantsWorkers("3"));
   assert.ok(!wantsWorkers(undefined) && !wantsWorkers(1) && !wantsWorkers("1") && !wantsWorkers(0));
+  // Inline-script flags never reach a worker; everything else does, in order.
+  assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
+  assert.deepEqual(workerExecArgv(["--input-type", "module", "--eval", "code", "--no-warnings", "-p", "1"]), ["--no-warnings"]);
+  assert.deepEqual(workerExecArgv(["--eval=code", "--enable-source-maps"]), ["--enable-source-maps"]);
+  assert.deepEqual(workerExecArgv([]), []);
+  // End to end: a caller that is itself an inline module script gets its results instead of hanging.
+  const inline = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const { startWorkers } = await import(${JSON.stringify(import.meta.url)});
+const out = startWorkers({ moduleUrl: ${JSON.stringify(import.meta.url)}, exportName: "selfTestTask", jobs: 2, payload: {} }).collect();
+console.log("INLINE_WORKERS_OK " + out.length);`,
+    ],
+    { encoding: "utf8", timeout: 60_000 }
+  );
+  assert.equal(inline.status, 0, `workers start under an inline module script: ${inline.error ? inline.error.message : inline.stderr}`);
+  assert.match(inline.stdout, /INLINE_WORKERS_OK 2/);
   for (const badPool of [0, -1, 1.5, "2", NaN]) {
     assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: badPool, payload: {} }), /Invalid worker pool jobs count/);
   }
@@ -274,6 +315,7 @@ if (!isMainThread && workerData?.dsafSupervisor) {
       transferList: [tasks],
       stdout: false,
       stderr: false,
+      execArgv: workerExecArgv(),
       resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB, maxYoungGenerationSizeMb: 16 },
     });
     worker.on("error", () => {}); // reported through `gone`

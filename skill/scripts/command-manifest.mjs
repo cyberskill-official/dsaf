@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Single-Source Command & MCP Tool Manifest.
+ * DSAF — Single-Source Command & MCP Tool Manifest.
  * Pure lightweight metadata with ZERO imports of heavy audit/report/hook modules.
  */
 
@@ -10,8 +10,9 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const MANIFEST_VERSION = "2026.12.5";
+export const MANIFEST_VERSION = DSAF_VERSION;
 
 function canonPathSimple(p) {
   try {
@@ -575,7 +576,7 @@ export function getManifest(version = MANIFEST_VERSION) {
 }
 
 function runSelfTest() {
-  assert.equal(MANIFEST_VERSION, "2026.12.5");
+  assert.equal(MANIFEST_VERSION, DSAF_VERSION);
   assert.equal(isDirectCliEntry(import.meta.url, resolve(fileURLToPath(import.meta.url))), true);
   assert.equal(isDirectCliEntry(import.meta.url, "/nonexistent/dsaf-other.mjs"), false);
 
@@ -583,9 +584,12 @@ function runSelfTest() {
   const staticImports = [...selfSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
   assert.ok(staticImports.length > 0, "Expected Node built-in static imports");
   assert.ok(
-    staticImports.every((spec) => spec.startsWith("node:")),
-    `command-manifest.mjs must import ONLY Node built-ins; found: ${staticImports.join(", ")}`
+    staticImports.every((spec) => spec.startsWith("node:") || spec === "./version.mjs"),
+    `command-manifest.mjs must import ONLY Node built-ins and ./version.mjs; found: ${staticImports.join(", ")}`
   );
+  // version.mjs stays a leaf (one constant, no imports), so importing it here keeps CLI and MCP start-up cheap.
+  const versionSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "version.mjs"), "utf8");
+  assert.equal(/^\s*(?:import|export\s[^\n]*\sfrom)\s/m.test(versionSrc), false, "version.mjs must not import anything");
 
   assert.equal(MCP_TOOL_DEFINITIONS.length, 16, "Expected exactly 16 MCP tool definitions");
   const expectedTools = [

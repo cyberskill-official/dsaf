@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Deterministic Visual Craft, Typography, Multi-Page Consistency,
+ * DSAF — Deterministic Visual Craft, Typography, Multi-Page Consistency,
  * Brand-vs-DESIGN.md Verification & Advisory AI-Slop Engine.
  * Zero external dependencies.
  */
@@ -17,8 +17,9 @@ import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const CRAFT_SLOP_VERSION = "2026.12.5";
+export const CRAFT_SLOP_VERSION = DSAF_VERSION;
 
 const GENERIC_FONT_FAMILIES = new Set([
   "sans-serif",
@@ -1847,7 +1848,7 @@ function hasKeyFromRounded(roundedObj, flatKey) {
 function runSelfTest() {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-craft-slop-test-"));
   try {
-    assert.equal(CRAFT_SLOP_VERSION, "2026.12.5");
+    assert.equal(CRAFT_SLOP_VERSION, DSAF_VERSION);
 
     // 1. isRoundedAwayFromSide + square-callout exemption
     assert.equal(isRoundedAwayFromSide([12, 12, 12, 12], 3), true, "Uniformly rounded card with left border triggers");

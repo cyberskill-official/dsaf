@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Full Repo Isolation, Integrity & Schema Validation Gate (Node ESM).
+ * DSAF — Full Repo Isolation, Integrity & Schema Validation Gate (Node ESM).
  * Verifies Tier 1 (`skill/`) integrity, CLI/MCP manifest parity, command-costs startup budgets,
  * pack-whitelist isolation, calibration fixtures, leak guards (`/Users/`, `file:///`, private terms),
  * zero `.DS_Store`, Vibe Evals self-test, and optional host `~/.gitconfig` SHA-256 preservation.
@@ -435,13 +435,18 @@ function main() {
       process.exit(1);
     }
   }
-  if (!scorecardSrc.includes(`ENGINE_VERSION = "${pkg.version}"`)) {
-    console.error(`ERROR: compute-scorecard.mjs ENGINE_VERSION must match ${pkg.version}`);
+  // skill/scripts/version.mjs is the one literal copy of the version in skill/; every *_VERSION constant aliases it.
+  if (!readFileSync(join(SKILL_DIR, "scripts/version.mjs"), "utf8").includes(`export const DSAF_VERSION = "${pkg.version}";`)) {
+    console.error(`ERROR: skill/scripts/version.mjs DSAF_VERSION must be ${pkg.version}`);
+    process.exit(1);
+  }
+  if (!scorecardSrc.includes("ENGINE_VERSION = DSAF_VERSION")) {
+    console.error(`ERROR: compute-scorecard.mjs ENGINE_VERSION must be DSAF_VERSION (${pkg.version})`);
     process.exit(1);
   }
   if (
     !diffSrc.includes(`engine_version: "${pkg.version}"`) &&
-    !(diffSrc.includes(`DIFF_VERSION = "${pkg.version}"`) && diffSrc.includes("engine_version: DIFF_VERSION"))
+    !(diffSrc.includes("DIFF_VERSION = DSAF_VERSION") && diffSrc.includes("engine_version: DIFF_VERSION"))
   ) {
     console.error(`ERROR: audit-diff.mjs engine_version must match ${pkg.version}`);
     process.exit(1);
@@ -540,30 +545,30 @@ function main() {
   }
 
   const verMap = [
-    ["scripts/check-integrity.mjs", `INTEGRITY_VERSION = "${pkg.version}"`],
-    ["scripts/command-manifest.mjs", `MANIFEST_VERSION = "${pkg.version}"`],
-    ["scripts/ds-manifest.mjs", `DS_MANIFEST_VERSION = "${pkg.version}"`],
-    ["scripts/rule-metadata.mjs", `RULE_METADATA_VERSION = "${pkg.version}"`],
-    ["scripts/config.mjs", `CONFIG_VERSION = "${pkg.version}"`],
-    ["scripts/report-formats.mjs", `REPORT_FORMATS_VERSION = "${pkg.version}"`],
-    ["scripts/worker-pool.mjs", `WORKER_POOL_VERSION = "${pkg.version}"`],
-    ["scripts/term-safe.mjs", `TERM_SAFE_VERSION = "${pkg.version}"`],
-    ["scripts/audit-pipeline.mjs", `PIPELINE_VERSION = "${pkg.version}"`],
+    ["scripts/check-integrity.mjs", "INTEGRITY_VERSION = DSAF_VERSION"],
+    ["scripts/command-manifest.mjs", "MANIFEST_VERSION = DSAF_VERSION"],
+    ["scripts/ds-manifest.mjs", "DS_MANIFEST_VERSION = DSAF_VERSION"],
+    ["scripts/rule-metadata.mjs", "RULE_METADATA_VERSION = DSAF_VERSION"],
+    ["scripts/config.mjs", "CONFIG_VERSION = DSAF_VERSION"],
+    ["scripts/report-formats.mjs", "REPORT_FORMATS_VERSION = DSAF_VERSION"],
+    ["scripts/worker-pool.mjs", "WORKER_POOL_VERSION = DSAF_VERSION"],
+    ["scripts/term-safe.mjs", "TERM_SAFE_VERSION = DSAF_VERSION"],
+    ["scripts/audit-pipeline.mjs", "PIPELINE_VERSION = DSAF_VERSION"],
     ["scripts/audit-pipeline.mjs", "engine_version: PIPELINE_VERSION"],
-    ["scripts/generate-personas.mjs", `PERSONAS_VERSION = "${pkg.version}"`],
-    ["scripts/mcp-server.mjs", `MCP_SERVER_VERSION = "${pkg.version}"`],
-    ["scripts/setup.mjs", `SETUP_VERSION = "${pkg.version}"`],
-    ["scripts/generate-html-report.mjs", `HTML_REPORT_VERSION = "${pkg.version}"`],
-    ["scripts/doctor.mjs", `DOCTOR_VERSION = "${pkg.version}"`],
-    ["scripts/ci-report.mjs", `CI_REPORT_VERSION = "${pkg.version}"`],
-    ["scripts/fix-floor.mjs", `FIX_VERSION = "${pkg.version}"`],
-    ["scripts/generate-guardrails.mjs", `GENERATOR_VERSION = "${pkg.version}"`],
-    ["scripts/update-check.mjs", `UPDATE_CHECK_VERSION = "${pkg.version}"`],
-    ["scripts/update.mjs", `UPDATE_VERSION = "${pkg.version}"`],
-    ["scripts/audit-design-md.mjs", `DESIGN_MD_VERSION = "${pkg.version}"`],
-    ["scripts/audit-craft-slop.mjs", `CRAFT_SLOP_VERSION = "${pkg.version}"`],
-    ["scripts/audit-adoption.mjs", `ADOPTION_VERSION = "${pkg.version}"`],
-    ["scripts/classify-visual-diff.mjs", `CLASSIFIER_VERSION = "${pkg.version}"`],
+    ["scripts/generate-personas.mjs", "PERSONAS_VERSION = DSAF_VERSION"],
+    ["scripts/mcp-server.mjs", "MCP_SERVER_VERSION = DSAF_VERSION"],
+    ["scripts/setup.mjs", "SETUP_VERSION = DSAF_VERSION"],
+    ["scripts/generate-html-report.mjs", "HTML_REPORT_VERSION = DSAF_VERSION"],
+    ["scripts/doctor.mjs", "DOCTOR_VERSION = DSAF_VERSION"],
+    ["scripts/ci-report.mjs", "CI_REPORT_VERSION = DSAF_VERSION"],
+    ["scripts/fix-floor.mjs", "FIX_VERSION = DSAF_VERSION"],
+    ["scripts/generate-guardrails.mjs", "GENERATOR_VERSION = DSAF_VERSION"],
+    ["scripts/update-check.mjs", "UPDATE_CHECK_VERSION = DSAF_VERSION"],
+    ["scripts/update.mjs", "UPDATE_VERSION = DSAF_VERSION"],
+    ["scripts/audit-design-md.mjs", "DESIGN_MD_VERSION = DSAF_VERSION"],
+    ["scripts/audit-craft-slop.mjs", "CRAFT_SLOP_VERSION = DSAF_VERSION"],
+    ["scripts/audit-adoption.mjs", "ADOPTION_VERSION = DSAF_VERSION"],
+    ["scripts/classify-visual-diff.mjs", "CLASSIFIER_VERSION = DSAF_VERSION"],
   ];
   for (const [rel, marker] of verMap) {
     if (!readFileSync(join(SKILL_DIR, rel), "utf8").includes(marker)) {

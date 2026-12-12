@@ -1,6 +1,6 @@
 /**
  * Rule metadata registry (D1).
- * DSAF v2026.12.5 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
+ * DSAF — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
  * Hand-written entries cover the legacy inline rules only; entries of module rules (skill/scripts/rules/) are built from
  * their `meta` by rule-registry.mjs. Merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
  *
@@ -16,9 +16,10 @@
  * since:     first release whose catalog contains the id.
  */
 
-import { MODULE_RULES, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
+import { MODULE_RULES, attachCustomCatalog, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const RULE_METADATA_VERSION = "2026.12.5";
+export const RULE_METADATA_VERSION = DSAF_VERSION;
 
 export const RULE_BASES = ["wcag-failure", "best-practice", "design-system", "engineering", "meta"];
 export const RULE_MATURITIES = ["stable", "experimental", "deprecated"];
@@ -1209,3 +1210,4 @@ export const LEGACY_RULE_METADATA = {
 };
 
 export const RULE_METADATA = mergeModuleEntries(LEGACY_RULE_METADATA, MODULE_RULES, metadataEntryOf, "RULE_METADATA");
+attachCustomCatalog(RULE_METADATA, metadataEntryOf);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Deterministic W3C DTCG Token Validator & Codebase Drift Scanner.
+ * DSAF — Deterministic W3C DTCG Token Validator & Codebase Drift Scanner.
  * Zero external dependencies. Validates $value/$type/{alias}/$ref tokens, Light/Dark
  * mode parity, token-level WCAG 2.2 + APCA-W3 contrast, and scans stylesheets/UI
  * components for hardcoded color drift, property-scoped spacing drift, !important
@@ -23,6 +23,7 @@ import {
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
+import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
   assertFailOn,
@@ -7624,7 +7625,10 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   return out;
 }
 
-export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes }) {
+export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedRead, maxFileBytes, customRulesConfig }) {
+  // The project's custom rules decide which declarations the census collects (declarationPropertyFilter), so the worker
+  // compiles them from the plain-JSON config the caller passed.
+  if (customRulesConfig) syncCustomRules(customRulesConfig);
   const readText = (absPath, maxBytes) => {
     try {
       const fst = statSync(absPath);
@@ -7637,6 +7641,7 @@ export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedR
 }
 
 export function scanTarget(targetPath, options = {}) {
+  if (!options.__c5Part) syncCustomRules(options.config); // project custom rules join the declaration surface
   const cleanScope = options.scope ? String(options.scope).trim() : "";
   const targetRoot = resolve(targetPath);
   if (!existsSync(targetRoot)) throw new Error(`Path not found: ${targetRoot}`);
@@ -8601,6 +8606,7 @@ export function scanTarget(targetPath, options = {}) {
         next: new SharedArrayBuffer(4),
         boundedRead: typeof options.readText === "function",
         maxFileBytes: effectiveMaxCodeBytes,
+        ...(options.config?.customRules?.length > 0 ? { customRulesConfig: { path: options.config.path || null, customRules: options.config.customRules } } : {}),
       },
     });
     if (typeof options.whileWorkersRun === "function") {
@@ -10457,15 +10463,18 @@ export function scanTarget(targetPath, options = {}) {
     }
     for (const [file, decls] of declsByFile) {
       const rec = fileRecordByRel.get(file);
-      const visit = declarationVisitor({
-        filePath: file,
-        findings: rec ? rec.ciFindings : ciActive,
-        lineOf: () => 1,
-        sources: TOKEN_SCAN_DECL_SOURCES,
-        scales: repoScales,
-        matchScale: declMatchScale,
+      // Custom rules scope `files` / `ignores` by the absolute path (relative to their config's directory).
+      withCustomRuleFile(st.isDirectory() ? resolve(resolved, file) : resolved, () => {
+        const visit = declarationVisitor({
+          filePath: file,
+          findings: rec ? rec.ciFindings : ciActive,
+          lineOf: () => 1,
+          sources: TOKEN_SCAN_DECL_SOURCES,
+          scales: repoScales,
+          matchScale: declMatchScale,
+        });
+        for (const d of decls) visit(d);
       });
-      for (const d of decls) visit(d);
     }
   }
   cssCensusAcc.declarations.length = 0;

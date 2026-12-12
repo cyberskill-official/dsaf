@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Tier 1 Skill Integrity & Self-Test Runner.
+ * DSAF — Tier 1 Skill Integrity & Self-Test Runner.
  * Verifies required structure, YAML frontmatter, relative markdown links, Canonical
  * Preview Shell attributes, zero contamination in `skill/`, and all CLI self-tests.
  */
@@ -11,10 +11,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CLI_COMMANDS, cliUsage, isDirectCliEntry } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
-export const INTEGRITY_VERSION = "2026.12.5";
+export const INTEGRITY_VERSION = DSAF_VERSION;
 
 const REQUIRED_FILES = [
   "SKILL.md",
@@ -28,6 +29,7 @@ const REQUIRED_FILES = [
   "resources/preview-shell.html",
   "scripts/audit-pipeline.mjs",
   "scripts/command-manifest.mjs",
+  "scripts/version.mjs",
   "scripts/ds-manifest.mjs",
   "scripts/rule-metadata.mjs",
   "scripts/config.mjs",
@@ -39,6 +41,7 @@ const REQUIRED_FILES = [
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
   "scripts/rule-registry.mjs",
+  "scripts/custom-rules.mjs",
   "scripts/rules/index.mjs",
   "scripts/js-style-objects.mjs",
   "scripts/setup.mjs",
@@ -305,6 +308,7 @@ function main() {
     "term-safe.mjs",
     "rule-api.mjs",
     "rule-registry.mjs",
+    "custom-rules.mjs",
     "recon.mjs",
     "generate-personas.mjs",
     "generate-html-report.mjs",

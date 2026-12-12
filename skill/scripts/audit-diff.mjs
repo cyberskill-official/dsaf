@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — No-Silent-Regression Gate, Churn-Proof Baselines & Receipt Verifier (`audit-diff`).
+ * DSAF — No-Silent-Regression Gate, Churn-Proof Baselines & Receipt Verifier (`audit-diff`).
  * Compares two `dsaf-scores/2` JSON files across system, usability, or visual audits,
  * manages rename/format-proof `dsaf-finding-baseline/2` finding baselines (legacy `dsaf-baseline/1` still read), and verifies SHA-256 evidence receipts.
  * Exits 1 on any unapproved per-criterion score regression or new baselined finding violation.
@@ -18,8 +18,9 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const DIFF_VERSION = "2026.12.5";
+export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
 
 function readDiffJsonBounded(absPath, label) {

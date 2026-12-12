@@ -92,6 +92,56 @@
           },
           "malformed": {
             "type": "array"
+          },
+          "customRules": {
+            "description": "Check custom_rules only: the active project custom rules of dsaf.config.json (experimental).",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "level",
+                "tier",
+                "matcher",
+                "maturity"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string",
+                  "enum": [
+                    "error",
+                    "warn",
+                    "note"
+                  ]
+                },
+                "tier": {
+                  "type": "string",
+                  "enum": [
+                    "floor",
+                    "reflex",
+                    "finish"
+                  ]
+                },
+                "matcher": {
+                  "type": "string",
+                  "enum": [
+                    "declaration",
+                    "element",
+                    "token"
+                  ]
+                },
+                "maturity": {
+                  "type": "string",
+                  "enum": [
+                    "stable",
+                    "experimental"
+                  ]
+                }
+              }
+            }
           }
         }
       }

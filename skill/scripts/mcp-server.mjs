@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
+ * DSAF — Zero-Dependency Lazy-Load Stdio MCP Server & Client Config Installer (`dsaf mcp`).
  * Exposes 16 audit, inspect, manifest, rule-routing, diff-classification & dry-run preview tools
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
@@ -15,8 +15,9 @@ import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:p
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
-export const MCP_SERVER_VERSION = "2026.12.5";
+export const MCP_SERVER_VERSION = DSAF_VERSION;
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const TOOL_DEFINITIONS = MCP_TOOL_DEFINITIONS;
@@ -461,6 +462,7 @@ async function executeTool(name, args = {}) {
         dsCss: safeDsCss,
         reportUnusedIgnores,
         config: cfg,
+        stylesheetCustomRules: true, // custom stylesheet rules run here too, as in `dsaf hook check`
         waivers,
         profile: rawProfile,
         defaultProfile: profile,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
+ * DSAF — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
  * Chains `recon` (incl. Surface Mode), `tokens`, `adoption`, `design-md`, `personas` impact mapping,
  * optional PR diff `classify-visual-diff`, optional live/Storybook/CDP `runtime`,
  * optional 2/3/4-vertex `figma-diff`, optional `audit-diff` (scorecard + churn-proof `--finding-baseline`),
@@ -29,6 +29,7 @@ import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, asser
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
+import { activeCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
@@ -40,9 +41,10 @@ import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-m
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const PIPELINE_VERSION = "2026.12.5";
+const PIPELINE_VERSION = DSAF_VERSION;
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 
 function readBoundedUtf8(absPath, maxBytes, label) {
@@ -385,6 +387,9 @@ const MODULE_PERSONA_GROUP = new Map(MODULE_RULES.filter((r) => r.meta.personaGr
 /** Persona group of a rule id: the module rule's `meta.personaGroup`, else the first group whose rule-id pattern matches; or null. */
 export function personaGroupOf(ruleId) {
   const rule = String(ruleId || "").toLowerCase();
+  // An active project custom rule routes by its own full id (its name may repeat a built-in rule's name).
+  const custom = activeCustomRules().find((r) => r.meta.id === rule);
+  if (custom) return custom.meta.personaGroup;
   return MODULE_PERSONA_GROUP.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? PERSONA_GROUP_PATTERNS.find(([, ruleRe]) => ruleRe && ruleRe.test(rule))?.[0] ?? null;
 }
 

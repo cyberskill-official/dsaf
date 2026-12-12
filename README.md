@@ -189,6 +189,7 @@ DSAF searches upward from the target directory to the repository root (never abo
 
 - `extends` resolves relative paths or installed packages shipping a `dsaf.config.json`.
 - `rules` overrides individual rules to `"off"`, `"warn"`, or `"error"`.
+- `customRules` (experimental) declares project rules as data, such as "no `margin-left` in `src/`", "every `<Icon>` needs a label" or "`--color-brand-old` is retired". They run like built-in rules in every report and in the edit-time hook, and never execute code. See [Custom rules](docs/custom-rules.md).
 - `locked` prevents extending configurations (or `--profile`, `--rule-set`, `--max-file-size`, and explicit `--config` overrides on the command line or via Model Context Protocol) from weakening locked settings; a locked rule may be raised to `"error"`, never lowered.
 - Every audit run embeds `config: { path, hash }` in its JSON output for reproducibility. Run `dsaf config <directory>` to inspect the resolved policy. See [Configuration & Policy](docs/configuration.md) for all keys, precedence rules, and `.dsaf/waivers.json` syntax.
 
@@ -325,7 +326,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyberskill.world/)** or read the Markdown guides in `docs/`:
 
 - **Guides:** [Getting Started](docs/getting-started.md) · [Core Concepts & Architecture](docs/concepts.md) · [Design System & Token Auditing](docs/design-system-auditing.md) · [Browser Verification & Visual Craft](docs/browser-verification.md) · [AI Coding Agents & Model Context Protocol](docs/ai-agents.md)
-- **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
+- **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Custom Rules](docs/custom-rules.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
 - **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (164 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
 - **Contributing & Releases:** [Writing a Rule](docs/writing-a-rule.md) · [Releasing & Compatibility](docs/releasing.md) · [Release Notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **Support:** [Support Guide](SUPPORT.md) · [Issues](https://github.com/cyberskill-official/dsaf/issues) · [Buy Me a Coffee](https://buymeacoffee.com/cyberskill)

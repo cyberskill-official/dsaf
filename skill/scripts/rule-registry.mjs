@@ -87,6 +87,44 @@ export function mergeModuleEntries(legacy, rules, entryOf, catalogName) {
 }
 
 /**
+ * Project custom rules (custom-rules.mjs, `customRules` in dsaf.config.json) join the loaded catalogs at run time, so SARIF,
+ * the gate profile, waivers, `dsaf rules` and personas treat them like built-in rules. Each catalog module attaches its
+ * catalog object once at load with the function that builds a custom rule's entry; setCustomCatalogRules() then adds the
+ * active custom rules' entries and removes the ones it added before. With no custom rule active nothing is added, so the
+ * catalogs (and everything generated from them) are exactly the built-in ones.
+ */
+const CUSTOM_SINKS = [];
+let ACTIVE_CUSTOM = [];
+
+export function attachCustomCatalog(catalog, entryOf) {
+  CUSTOM_SINKS.push({ catalog, entryOf });
+  for (const rule of ACTIVE_CUSTOM) catalog[rule.meta.id] = entryOf(rule);
+}
+
+/** Replace the active custom rules in every attached catalog. Custom ids never shadow a catalog entry they did not add. */
+export function setCustomCatalogRules(rules) {
+  const previous = new Set(ACTIVE_CUSTOM.map((r) => r.meta.id));
+  for (const { catalog } of CUSTOM_SINKS) for (const id of previous) delete catalog[id];
+  for (const rule of rules) {
+    for (const { catalog } of CUSTOM_SINKS) {
+      if (Object.hasOwn(catalog, rule.meta.id)) throw new Error(`custom rule ${rule.meta.id} collides with a built-in rule id`);
+    }
+  }
+  ACTIVE_CUSTOM = [...rules];
+  for (const { catalog, entryOf } of CUSTOM_SINKS) for (const rule of ACTIVE_CUSTOM) catalog[rule.meta.id] = entryOf(rule);
+}
+
+/** The active custom rules (defined rule objects), in declaration order. */
+export function activeCustomCatalogRules() {
+  return [...ACTIVE_CUSTOM];
+}
+
+/** Catalog entry fields of a custom rule: the module entry plus `source: "custom"` and its own help URI. */
+export function customCatalogEntryOf(rule) {
+  return { ...catalogEntryOf(rule), ...metadataEntryOf(rule), helpUri: rule.meta.helpUri, source: "custom" };
+}
+
+/**
  * Self-test: registers a synthetic module rule before the catalogs load and checks that every derived catalog
  * (and the consumers that read them) picks it up exactly once, with no hand-written entry for any module rule.
  */
@@ -199,6 +237,20 @@ async function runSelfTest() {
     assert.ok(md.includes('<a id="zz-synthetic-floor"></a>') && md.includes("Synthetic &lt;kbd> element."), "rules reference lists the synthetic rule");
     assert.equal(ruleCounts().total, Object.keys(LEGACY_RULE_CATALOG).length + ids.length);
   }
+  // Custom rules join the attached catalogs at run time and leave them again; a built-in id is never shadowed.
+  const customRule = defineRule({ meta: { ...syntheticDecl.meta, id: "custom/zz-house", source: "custom", helpUri: "https://example.invalid/house" }, create: () => ({}) });
+  const sizes = () => [RULE_CATALOG, RULE_METADATA, RULE_DOMAIN_META].map((c) => Object.keys(c).length);
+  const before = sizes();
+  setCustomCatalogRules([customRule]);
+  assert.deepEqual(sizes(), before.map((n) => n + 1));
+  assert.equal(RULE_CATALOG["custom/zz-house"].source, "custom");
+  assert.equal(RULE_CATALOG["custom/zz-house"].helpUri, "https://example.invalid/house");
+  assert.deepEqual(activeCustomCatalogRules().map((r) => r.meta.id), ["custom/zz-house"]);
+  setCustomCatalogRules([]);
+  assert.deepEqual(sizes(), before);
+  assert.throws(() => setCustomCatalogRules([defineRule({ meta: { ...customRule.meta, id: "dsaf/named-color" }, create: () => ({}) })]), /collides with a built-in rule id/);
+  assert.ok(Object.hasOwn(RULE_CATALOG, "dsaf/named-color"), "a rejected custom rule leaves the built-in entry alone");
+
   console.log(`RULE_REGISTRY_SELF_TEST_PASSED (${realIds.length} module rules, ${Object.keys(LEGACY_RULE_CATALOG).length} legacy catalog entries)`);
 }
 

@@ -1,0 +1,699 @@
+#!/usr/bin/env node
+/**
+ * Project custom rules: `customRules` in dsaf.config.json (docs/custom-rules.md). Experimental.
+ *
+ * A custom rule is data, never code: a JSON object with an id, a message, a level and exactly one matcher
+ * (`declaration`, `element` or `token`). Nothing in it is evaluated, imported or run. Patterns are literal strings in
+ * which `*` stands for any run of characters (no regular expressions); every string is length-limited and every list is
+ * capped, and the matcher runs in time linear in the pattern and the text. Unknown keys are rejected.
+ *
+ * validateCustomRules() checks a config file's array (config.mjs calls it for every file of an `extends` chain);
+ * mergeCustomRules() merges parents and child by id; syncCustomRules(config) compiles the effective config's rules into
+ * normal defineRule() rules and registers them (rule-api.mjs) and their catalog entries (rule-registry.mjs), replacing
+ * whatever custom rules were active before. Scanners call it with the config they were given, so worker threads,
+ * which receive the config as plain JSON, compile their own copy.
+ */
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
+import { setCustomCatalogRules } from "./rule-registry.mjs";
+import { compileLinearGlob } from "./config.mjs";
+
+export const CUSTOM_RULES_DOCS_URL = "https://dsaf.cyberskill.world/custom-rules";
+
+const RULE_KEYS = ["id", "message", "help", "level", "maturity", "files", "ignores", "declaration", "element", "token"];
+const MATCHERS = ["declaration", "element", "token"];
+const DECLARATION_KEYS = ["property", "value", "valueNot", "requireToken", "sources"];
+const ELEMENT_KEYS = ["name", "attributes", "requireAnyAttribute", "fileKinds"];
+const CONDITION_KEYS = ["name", "present", "absent", "equals", "oneOf"];
+const CONDITION_TESTS = ["present", "absent", "equals", "oneOf"];
+const TOKEN_KEYS = ["name", "replacement"];
+const SOURCES = ["stylesheet", "style-block", "js-object"];
+export const CUSTOM_RULE_FILE_KINDS = Object.freeze(["jsx", "html", "vue", "svelte", "astro", "mdx"]);
+const LEVELS = { error: ["floor", "error"], warn: ["reflex", "warning"], note: ["finish", "note"] };
+const MATURITIES = ["stable", "experimental"];
+const RESERVED_NAMESPACES = new Set(["dsaf", "axe"]);
+// Keys that ask for code: answered with the reason instead of a plain "unknown key".
+const CODE_KEYS = new Set(["script", "module", "path", "require", "import", "create", "fn", "function", "code", "expression", "eval", "exec", "regex", "regexp", "pattern", "plugin", "handler", "visitor", "js"]);
+
+export const CUSTOM_RULE_LIMITS = Object.freeze({ rules: 100, list: 32, id: 80, message: 300, help: 300, name: 100, value: 200, glob: 200, stars: 4 });
+const ID_RE = /^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/;
+const PROPERTY_RE = /^[a-z*-][a-z0-9*-]*$/;
+const ELEMENT_RE = /^[A-Za-z*][A-Za-z0-9_.:*-]*$/;
+const ATTRIBUTE_RE = /^[A-Za-z_:@][A-Za-z0-9_:.@-]*$/;
+const TOKEN_RE = /^(?:--|\$|@)[A-Za-z0-9_*-]+$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+const plainObject = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
+const listOf = (x) => (Array.isArray(x) ? x : [x]);
+const stars = (s) => s.split("*").length - 1;
+
+/**
+ * Check a config file's `customRules` value. Returns a normalized deep copy (lists always arrays, property and token
+ * names as written) or throws `fail(message)` naming the rule index, its id and the key.
+ */
+export function validateCustomRules(value, fail = (msg) => { throw new Error(msg); }) {
+  if (!Array.isArray(value)) fail(`"customRules" must be an array of rule objects`);
+  if (value.length > CUSTOM_RULE_LIMITS.rules) fail(`"customRules" has ${value.length} rules; at most ${CUSTOM_RULE_LIMITS.rules} are allowed`);
+  const seen = new Set();
+  const out = [];
+  value.forEach((raw, i) => {
+    const at = (key) => `customRules[${i}]${raw && typeof raw.id === "string" && ID_RE.test(raw.id) ? ` (${raw.id})` : ""}${key ? `.${key}` : ""}`;
+    const bad = (key, why) => fail(`${at(key)}: ${why}`);
+    if (typeof raw === "string") bad("", `must be a rule object, not a string; custom rules are declarative JSON and never a path to a script`);
+    if (!plainObject(raw)) bad("", "must be a rule object");
+    checkKeys(raw, RULE_KEYS, (k, why) => bad(k, why));
+    const id = text(raw.id, "id", CUSTOM_RULE_LIMITS.id, bad);
+    if (!ID_RE.test(id)) bad("id", `"${id}" must be "<namespace>/<kebab-name>" in lowercase, such as "custom/no-margin-left"`);
+    const namespace = id.slice(0, id.indexOf("/"));
+    if (RESERVED_NAMESPACES.has(namespace)) bad("id", `"${id}" uses the reserved "${namespace}/" namespace of built-in rules; use "custom/" or your organisation's name`);
+    if (seen.has(id)) bad("id", `duplicate id "${id}" (each custom rule id must be unique within a config file)`);
+    seen.add(id);
+    const rule = { id, message: text(raw.message, "message", CUSTOM_RULE_LIMITS.message, bad) };
+    if (raw.help !== undefined) {
+      const help = text(raw.help, "help", CUSTOM_RULE_LIMITS.help, bad);
+      if (!/^https?:\/\/[^\s]+$/.test(help)) bad("help", `must be an http(s) URL`);
+      rule.help = help;
+    }
+    if (!Object.hasOwn(LEVELS, raw.level)) bad("level", `must be one of ${Object.keys(LEVELS).join(", ")}`);
+    rule.level = raw.level;
+    if (raw.maturity !== undefined) {
+      if (!MATURITIES.includes(raw.maturity)) bad("maturity", `must be one of ${MATURITIES.join(", ")}`);
+      rule.maturity = raw.maturity;
+    }
+    for (const k of ["files", "ignores"]) {
+      if (raw[k] === undefined) continue;
+      const globs = list(raw[k], k, bad, (g, key) => {
+        const s = text(g, key, CUSTOM_RULE_LIMITS.glob, bad);
+        if (s.includes("\0")) bad(key, "must not contain a NUL character");
+        return s;
+      });
+      rule[k] = globs;
+    }
+    const kinds = MATCHERS.filter((m) => raw[m] !== undefined);
+    if (kinds.length !== 1) bad("", `needs exactly one matcher: ${MATCHERS.map((m) => `"${m}"`).join(", ")}${kinds.length > 1 ? ` (found ${kinds.join(" and ")})` : ""}`);
+    const kind = kinds[0];
+    const m = raw[kind];
+    if (!plainObject(m)) bad(kind, "must be an object");
+    if (kind === "declaration") {
+      checkKeys(m, DECLARATION_KEYS, (k, why) => bad(`declaration.${k}`, why));
+      if (m.property === undefined) bad("declaration.property", "is required");
+      const d = { property: list(m.property, "declaration.property", bad, (p, key) => pattern(p, key, PROPERTY_RE, "lowercase CSS property names, `-` and `*`", bad)) };
+      for (const k of ["value", "valueNot"]) {
+        if (m[k] !== undefined) d[k] = list(m[k], `declaration.${k}`, bad, (v, key) => valuePattern(v, key, bad));
+      }
+      if (m.requireToken !== undefined) {
+        if (m.requireToken !== true && m.requireToken !== false) bad("declaration.requireToken", "must be true or false");
+        if (m.requireToken) d.requireToken = true;
+      }
+      if (m.sources !== undefined) {
+        d.sources = list(m.sources, "declaration.sources", bad, (s, key) => {
+          if (!SOURCES.includes(s)) bad(key, `must be one of ${SOURCES.join(", ")}`);
+          return s;
+        });
+      }
+      rule.declaration = d;
+    } else if (kind === "element") {
+      checkKeys(m, ELEMENT_KEYS, (k, why) => bad(`element.${k}`, why));
+      if (m.name === undefined) bad("element.name", "is required");
+      const e = { name: list(m.name, "element.name", bad, (n, key) => pattern(n, key, ELEMENT_RE, "tag or component names (letters, digits, `_`, `.`, `:`, `-`) and `*`", bad)) };
+      if (m.attributes !== undefined) {
+        if (!Array.isArray(m.attributes) || m.attributes.length === 0) bad("element.attributes", "must be a non-empty array of conditions");
+        if (m.attributes.length > CUSTOM_RULE_LIMITS.list) bad("element.attributes", `has more than ${CUSTOM_RULE_LIMITS.list} conditions`);
+        e.attributes = m.attributes.map((c, j) => {
+          const key = `element.attributes[${j}]`;
+          if (!plainObject(c)) bad(key, `must be an object such as { "name": "aria-label", "absent": true }`);
+          checkKeys(c, CONDITION_KEYS, (k, why) => bad(`${key}.${k}`, why));
+          const cond = { name: attributeName(c.name, `${key}.name`, bad) };
+          const tests = CONDITION_TESTS.filter((t) => c[t] !== undefined);
+          if (tests.length !== 1) bad(key, `needs exactly one of ${CONDITION_TESTS.join(", ")}`);
+          const t = tests[0];
+          if (t === "present" || t === "absent") {
+            if (c[t] !== true) bad(`${key}.${t}`, "must be true");
+            cond[t] = true;
+          } else if (t === "equals") {
+            cond.equals = text(c.equals, `${key}.equals`, CUSTOM_RULE_LIMITS.value, bad, true);
+          } else {
+            if (!Array.isArray(c.oneOf) || c.oneOf.length === 0) bad(`${key}.oneOf`, "must be a non-empty array of strings");
+            cond.oneOf = list(c.oneOf, `${key}.oneOf`, bad, (v, k2) => text(v, k2, CUSTOM_RULE_LIMITS.value, bad, true));
+          }
+          return cond;
+        });
+      }
+      if (m.requireAnyAttribute !== undefined) {
+        e.requireAnyAttribute = list(m.requireAnyAttribute, "element.requireAnyAttribute", bad, (a, key) => attributeName(a, key, bad));
+      }
+      if (m.fileKinds !== undefined) {
+        e.fileKinds = list(m.fileKinds, "element.fileKinds", bad, (k, key) => {
+          if (!CUSTOM_RULE_FILE_KINDS.includes(k)) bad(key, `must be one of ${CUSTOM_RULE_FILE_KINDS.join(", ")}`);
+          return k;
+        });
+      }
+      rule.element = e;
+    } else {
+      checkKeys(m, TOKEN_KEYS, (k, why) => bad(`token.${k}`, why));
+      if (m.name === undefined) bad("token.name", "is required");
+      const t = { name: list(m.name, "token.name", bad, (n, key) => pattern(n, key, TOKEN_RE, "a CSS custom property (`--name`) or a Sass/Less variable (`$name`, `@name`), with `*`", bad)) };
+      if (m.replacement !== undefined) t.replacement = text(m.replacement, "token.replacement", CUSTOM_RULE_LIMITS.name, bad);
+      rule.token = t;
+    }
+    out.push(rule);
+  });
+  return out;
+}
+
+function checkKeys(obj, allowed, bad) {
+  for (const k of Object.keys(obj)) {
+    if (allowed.includes(k)) continue;
+    if (CODE_KEYS.has(k.toLowerCase())) bad(k, `is not supported: custom rules are declarative JSON and cannot load, import or evaluate code (allowed keys: ${allowed.join(", ")})`);
+    bad(k, `unknown key (allowed: ${allowed.join(", ")})`);
+  }
+}
+
+function text(v, key, max, bad, allowEmpty = false) {
+  if (typeof v !== "string" || (!allowEmpty && !v.trim())) bad(key, allowEmpty ? "must be a string" : "must be a non-empty string");
+  if (v.length > max) bad(key, `is ${v.length} characters long; the limit is ${max}`);
+  if (CONTROL_RE.test(v)) bad(key, "must not contain control characters");
+  return v;
+}
+
+function list(v, key, bad, each) {
+  const arr = listOf(v);
+  if (arr.length === 0) bad(key, "must not be an empty list");
+  if (arr.length > CUSTOM_RULE_LIMITS.list) bad(key, `has ${arr.length} entries; at most ${CUSTOM_RULE_LIMITS.list} are allowed`);
+  return arr.map((x, j) => each(x, Array.isArray(v) ? `${key}[${j}]` : key));
+}
+
+function starLimit(s, key, bad) {
+  if (stars(s) > CUSTOM_RULE_LIMITS.stars) bad(key, `"${s}" has more than ${CUSTOM_RULE_LIMITS.stars} \`*\` wildcards`);
+  if (s.includes("**")) bad(key, `"${s}" has \`**\`; one \`*\` already matches any run of characters`);
+}
+
+function pattern(v, key, re, what, bad) {
+  const s = text(v, key, CUSTOM_RULE_LIMITS.name, bad);
+  if (!re.test(s)) bad(key, `"${s}" is not allowed: only ${what} (patterns are literal text with \`*\` wildcards, not regular expressions)`);
+  starLimit(s, key, bad);
+  return s;
+}
+
+function valuePattern(v, key, bad) {
+  const s = text(v, key, CUSTOM_RULE_LIMITS.value, bad);
+  if (/^\/.+\/[a-z]*$/.test(s)) bad(key, `"${s}" looks like a regular expression; values are literal text with \`*\` wildcards`);
+  starLimit(s, key, bad);
+  return s;
+}
+
+function attributeName(v, key, bad) {
+  const s = text(v, key, CUSTOM_RULE_LIMITS.name, bad);
+  if (!ATTRIBUTE_RE.test(s)) bad(key, `"${s}" is not an attribute name (letters, digits, \`_\`, \`:\`, \`.\`, \`@\`, \`-\`; no wildcards)`);
+  return s;
+}
+
+/**
+ * Merge `own` (one config file's validated customRules) over `base` (what its parents merged): same id replaces,
+ * new ids append. `locked` names (from the parents) protect a parent's rule: locking "customRules" protects all of
+ * them, locking a rule id protects that one. Throws `fail(message)` on a protected redefinition.
+ */
+export function mergeCustomRules(base = [], own = [], locked = [], lockedBy = {}, fail = (msg) => { throw new Error(msg); }) {
+  const out = [...base];
+  for (const rule of own) {
+    const at = out.findIndex((r) => r.id === rule.id);
+    if (at < 0) {
+      out.push(rule);
+      continue;
+    }
+    if (JSON.stringify(out[at]) === JSON.stringify(rule)) continue;
+    const lock = locked.includes(rule.id) ? rule.id : locked.includes("customRules") ? "customRules" : null;
+    if (lock) fail(`custom rule "${rule.id}" is locked by ${Object.hasOwn(lockedBy, lock) ? lockedBy[lock] : "config"} and cannot be redefined`);
+    out[at] = rule;
+  }
+  return out;
+}
+
+/** Star-only glob (`*` = any run of characters, never across nothing else): greedy leftmost search, no backtracking. */
+export function compileStarGlob(pat) {
+  const parts = String(pat).split("*");
+  if (parts.length === 1) return (s) => s === pat;
+  const head = parts[0];
+  const tail = parts[parts.length - 1];
+  const mid = parts.slice(1, -1).filter(Boolean);
+  return (s) => {
+    if (s.length < head.length + tail.length || !s.startsWith(head) || !s.endsWith(tail)) return false;
+    let pos = head.length;
+    const end = s.length - tail.length;
+    for (const part of mid) {
+      const at = s.indexOf(part, pos);
+      if (at < 0 || at + part.length > end) return false;
+      pos = at + part.length;
+    }
+    return true;
+  };
+}
+
+const anyOf = (patterns, map = (x) => x) => {
+  const fns = patterns.map((p) => compileStarGlob(map(p)));
+  return (s) => fns.some((fn) => fn(s));
+};
+
+// A value refers to a token when it reads a custom property, a Sass/Less variable or a token function anywhere.
+const TOKEN_REF_RE = /var\(\s*--|(?:^|[^\w$@.-])[$@][A-Za-z_]|\b(?:theme|token)\(/;
+export const valueUsesToken = (value) => TOKEN_REF_RE.test(String(value));
+
+const CSS_VAR_REF_RE = /var\(\s*(--[A-Za-z0-9_-]+)|-\((--[A-Za-z0-9_-]+)\)/g;
+const SASS_VAR_REF_RE = /(?:^|[^\w$@.-])([$@][A-Za-z_][A-Za-z0-9_-]*)/g;
+
+/** Token names a text refers to: `var(--x)` and Tailwind v4 `-(--x)` always, `$x` / `@x` when `sassToo`. */
+export function tokenRefs(value, sassToo) {
+  const s = String(value);
+  const out = [];
+  for (const m of s.matchAll(CSS_VAR_REF_RE)) out.push(m[1] || m[2]);
+  if (sassToo && /[$@]/.test(s)) for (const m of s.matchAll(SASS_VAR_REF_RE)) out.push(m[1]);
+  return out;
+}
+
+const FILE_KIND_BY_EXT = { ".jsx": "jsx", ".tsx": "jsx", ".js": "jsx", ".ts": "jsx", ".mjs": "jsx", ".cjs": "jsx", ".html": "html", ".htm": "html", ".vue": "vue", ".svelte": "svelte", ".astro": "astro", ".mdx": "mdx" };
+
+// The absolute path of the file being scanned, set by the scanners around one file (scanning is synchronous per thread).
+let CURRENT_FILE = null;
+export function withCustomRuleFile(absPath, fn) {
+  const prev = CURRENT_FILE;
+  CURRENT_FILE = absPath ? resolve(absPath) : null;
+  try {
+    return fn();
+  } finally {
+    CURRENT_FILE = prev;
+  }
+}
+
+/** Compile one validated rule into a defineRule() object. `baseDir`: where `files` / `ignores` are relative to. */
+export function compileCustomRule(def, { baseDir = null } = {}) {
+  const [tier, defaultLevel] = LEVELS[def.level];
+  const kind = MATCHERS.find((m) => def[m] !== undefined);
+  const includeFiles = def.files ? def.files.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
+  const excludeFiles = def.ignores ? def.ignores.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
+  const inScope = (displayPath) => {
+    if (!includeFiles && !excludeFiles) return true;
+    let rel = String(displayPath).replace(/\\/g, "/");
+    if (CURRENT_FILE && baseDir) {
+      const r = relative(baseDir, CURRENT_FILE);
+      rel = r && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r.split(sep).join("/") : null;
+    }
+    if (rel === null) return !includeFiles;
+    if (includeFiles && !includeFiles.some((fn) => fn(rel))) return false;
+    return !(excludeFiles && excludeFiles.some((fn) => fn(rel)));
+  };
+  const message = def.message;
+  const replacement = def.token?.replacement;
+  const domains =
+    kind === "declaration"
+      ? (def.declaration.sources || SOURCES).includes("js-object") ? ["css", "jsx"] : ["css"]
+      : kind === "element"
+      ? [...new Set((def.element.fileKinds || CUSTOM_RULE_FILE_KINDS).map((k) => (k === "html" ? "html" : "jsx")))].sort()
+      : ["css", "html", "jsx", "tokens"];
+  const meta = {
+    id: def.id,
+    tier,
+    defaultLevel,
+    shortDescription: message,
+    help: replacement ? `${message} Use \`${replacement}\` instead.` : message,
+    basis: "design-system",
+    standards: [],
+    rationale: "Project rule declared in dsaf.config.json (customRules).",
+    fixable: false,
+    maturity: def.maturity || "stable",
+    since: "custom",
+    domains,
+    personaGroup: kind === "element" ? "adoption" : "token-drift",
+    source: "custom",
+    helpUri: def.help || CUSTOM_RULES_DOCS_URL,
+  };
+  const short = (v) => (v.length > 80 ? `${v.slice(0, 77)}...` : v);
+
+  if (kind === "declaration") {
+    const d = def.declaration;
+    const propertyMatch = anyOf(d.property);
+    const literalProps = d.property.every((p) => !p.includes("*"));
+    const valueMatch = d.value ? anyOf(d.value, (p) => p.toLowerCase()) : null;
+    const valueNotMatch = d.valueNot ? anyOf(d.valueNot, (p) => p.toLowerCase()) : null;
+    return defineRule({
+      meta,
+      ...(literalProps ? { properties: [...d.property] } : {}),
+      ...(d.sources ? { sources: [...d.sources] } : {}),
+      create(ctx) {
+        if (ctx.filePath !== "" && !inScope(ctx.filePath)) return {};
+        return {
+          declaration(decl) {
+            if (!propertyMatch(decl.property)) return;
+            const value = String(decl.value ?? "").trim();
+            const lower = value.toLowerCase();
+            if (valueMatch && !valueMatch(lower)) return;
+            if (valueNotMatch && valueNotMatch(lower)) return;
+            if (d.requireToken && valueUsesToken(value)) return;
+            ctx.report({ decl, message: `${message} (\`${decl.property}: ${short(value)}\`)` });
+          },
+        };
+      },
+    });
+  }
+
+  if (kind === "element") {
+    const e = def.element;
+    // Native HTML tags are matched in lowercase; a pattern with an uppercase letter names components only (as written).
+    const nameFns = e.name.map((p) => ({ native: p === p.toLowerCase() ? compileStarGlob(p) : () => false, component: compileStarGlob(p) }));
+    const conditions = (e.attributes || []).map((c) => ({ ...c, name: c.name.toLowerCase() }));
+    const requireAny = e.requireAnyAttribute ? e.requireAnyAttribute.map((a) => a.toLowerCase()) : null;
+    const kinds = e.fileKinds ? new Set(e.fileKinds) : null;
+    return defineRule({
+      meta,
+      components: true,
+      create(ctx) {
+        if (ctx.filePath !== "") {
+          // A Lit template of `a.ts` is scanned as `a.ts.vue`: it is still a JS file.
+          const p = String(ctx.filePath);
+          const ext = extname(/\.[cm]?[jt]sx?\.vue$/i.test(p) ? p.slice(0, -4) : p).toLowerCase();
+          if (kinds && !kinds.has(FILE_KIND_BY_EXT[ext])) return {};
+          if (!inScope(ctx.filePath)) return {};
+        }
+        return {
+          element(node) {
+            const native = node.isNative !== false;
+            const name = native ? String(node.tag || "") : String(node.rawTag || node.tag || "");
+            if (!name || !nameFns.some((fn) => (native ? fn.native(name) : fn.component(name)))) return;
+            const byBase = node.byBase || new Map();
+            for (const c of conditions) {
+              const attr = byBase.get(c.name);
+              if (c.present) {
+                if (!attr) return;
+              } else if (c.absent) {
+                if (attr || node.hasSpread) return; // a spread may pass it
+              } else {
+                const v = attrValue(attr);
+                if (v === null) return; // absent or only known at run time: stay silent
+                if (c.equals !== undefined ? v !== c.equals : !c.oneOf.includes(v)) return;
+              }
+            }
+            if (requireAny && (node.hasSpread || requireAny.some((a) => byBase.has(a)))) return;
+            ctx.report({ node, message: `${message} (\`<${name}>\`)` });
+          },
+        };
+      },
+    });
+  }
+
+  const t = def.token;
+  const cssFns = t.name.filter((n) => n.startsWith("--")).map((n) => compileStarGlob(n));
+  // `$x` and `@x` are one variable written in Sass or Less spelling (Less is read through its SCSS projection).
+  const sassFns = t.name.filter((n) => !n.startsWith("--")).map((n) => compileStarGlob(n.slice(1)));
+  const hit = (ref) => (ref.startsWith("--") ? cssFns.some((fn) => fn(ref)) : sassFns.some((fn) => fn(ref.slice(1))));
+  const found = (name) => `${message} (\`${name}\`${replacement ? `; use \`${replacement}\`` : ""})`;
+  return defineRule({
+    meta,
+    components: true,
+    create(ctx) {
+      if (ctx.filePath !== "" && !inScope(ctx.filePath)) return {};
+      return {
+        declaration(decl) {
+          const ref = tokenRefs(decl.value, sassFns.length > 0).find(hit);
+          if (ref) ctx.report({ decl, message: found(ref) });
+        },
+        element(node) {
+          if (cssFns.length === 0 || !node.byBase) return;
+          for (const attr of node.byBase.values()) {
+            const textValue = attr.isDynamic ? String(attr.expr ?? "") : attrValue(attr);
+            if (!textValue || !textValue.includes("--")) continue;
+            const ref = tokenRefs(textValue, false).find(hit);
+            if (ref) ctx.report({ offset: attr.offset ?? node.start, message: found(ref) });
+          }
+        },
+      };
+    },
+  });
+}
+
+let ACTIVE = [];
+let ACTIVE_KEY = "";
+const LISTENERS = [];
+
+/** Called with the active custom rules now and whenever they change (dsaf-hook.mjs keeps its evaluated-rule lists with it). */
+export function onCustomRulesChange(fn) {
+  LISTENERS.push(fn);
+  fn([...ACTIVE]);
+}
+
+/** The active custom rules (compiled rule objects), in declaration order. */
+export function activeCustomRules() {
+  return [...ACTIVE];
+}
+
+/**
+ * Make the custom rules of `config` (an effective config from loadConfig, or any `{ path, customRules }`) the active
+ * ones: registered for the scanners and present in the catalogs. `undefined` leaves the current set alone; `null` or a
+ * config without customRules removes them. Validates again, so a config object built in code gets the same checks.
+ */
+export function syncCustomRules(config) {
+  if (config === undefined) return ACTIVE;
+  const raw = config && Array.isArray(config.customRules) ? config.customRules : [];
+  const baseDir = config && typeof config.path === "string" && config.path ? dirname(config.path) : null;
+  const key = raw.length === 0 ? "" : JSON.stringify([baseDir, raw]);
+  if (key === ACTIVE_KEY) return ACTIVE;
+  const defs = raw.length === 0 ? [] : validateCustomRules(raw, (msg) => { throw new Error(`${config.path || "config"}: ${msg}`); });
+  const compiled = defs.map((d) => compileCustomRule(d, { baseDir }));
+  for (const r of ACTIVE) unregisterRule(r.meta.id);
+  ACTIVE = [];
+  ACTIVE_KEY = "";
+  try {
+    setCustomCatalogRules(compiled);
+    for (const r of compiled) {
+      registerRule(r);
+      ACTIVE.push(r);
+    }
+  } catch (err) {
+    for (const r of ACTIVE) unregisterRule(r.meta.id);
+    ACTIVE = [];
+    setCustomCatalogRules([]);
+    throw err;
+  }
+  ACTIVE_KEY = key;
+  for (const fn of LISTENERS) fn([...ACTIVE]);
+  return ACTIVE;
+}
+
+/** One line per active rule for `dsaf doctor` and `dsaf config`: { id, level, tier, matcher, maturity }. */
+export function describeCustomRules(defs = []) {
+  return defs.map((d) => ({ id: d.id, level: d.level, tier: LEVELS[d.level][0], matcher: MATCHERS.find((m) => d[m] !== undefined), maturity: d.maturity || "stable" }));
+}
+
+const STYLE_SKIP_BLOCK_RE = /^@(?:-[a-z]+-)?(?:keyframes|font-face|property|theme)\b/i;
+
+/**
+ * CSS declarations of a stylesheet (or of the `<style>` blocks of a markup file when `styleBlocks`), for the custom
+ * declaration rules of `dsaf hook check`: { property, value, important, line, source }. Comments are blanked, strings and
+ * parentheses keep their `;`, custom properties, `$`/`@` variable definitions, at-rule headers and the bodies of
+ * keyframes, font-face, @property and @theme are left out, as in the token scan.
+ */
+export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {}) {
+  const src = String(raw);
+  const out = [];
+  if (styleBlocks) {
+    const re = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
+    for (const m of src.matchAll(re)) {
+      const bodyStart = m.index + m[0].indexOf(">") + 1;
+      const lineOffset = src.slice(0, bodyStart).split("\n").length - 1;
+      for (const d of extractStylesheetDeclarations(m[1])) out.push({ ...d, line: d.line + lineOffset, source: "style-block" });
+    }
+    return out;
+  }
+  // Blank comments (keep newlines) so offsets and lines stay put.
+  let s = "";
+  for (let i = 0; i < src.length; ) {
+    if (src[i] === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      const stop = end < 0 ? src.length : end + 2;
+      for (let k = i; k < stop; k++) s += src[k] === "\n" ? "\n" : " ";
+      i = stop;
+    } else if (src[i] === "/" && src[i + 1] === "/" && (i === 0 || /[\s;{}]/.test(src[i - 1]))) {
+      const end = src.indexOf("\n", i);
+      const stop = end < 0 ? src.length : end;
+      s += " ".repeat(stop - i);
+      i = stop;
+    } else if (src[i] === '"' || src[i] === "'") {
+      const q = src[i];
+      let k = i + 1;
+      while (k < src.length && src[k] !== q && src[k] !== "\n") k += src[k] === "\\" ? 2 : 1;
+      s += src.slice(i, k + 1);
+      i = k + 1;
+    } else {
+      s += src[i];
+      i++;
+    }
+  }
+  const stack = []; // true for a block whose declarations are skipped
+  let start = 0;
+  let paren = 0;
+  let quote = null;
+  let line = 1;
+  let startLine = 1;
+  const take = (endIdx) => {
+    const chunk = s.slice(start, endIdx);
+    const lead = chunk.length - chunk.trimStart().length;
+    const declLine = startLine + (chunk.slice(0, lead).split("\n").length - 1);
+    const decl = chunk.trim();
+    if (!decl || stack.length === 0 || stack[stack.length - 1]) return;
+    if (decl.startsWith("@") || decl.startsWith("$") || decl.startsWith("--")) return;
+    const colon = decl.indexOf(":");
+    if (colon < 1) return;
+    const prop = decl.slice(0, colon).trim();
+    if (!/^-?[a-zA-Z][a-zA-Z-]*$/.test(prop)) return;
+    const rawVal = decl.slice(colon + 1).trim();
+    const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
+    if (!val || /^(?:inherit|initial|unset|revert(?:-layer)?)$/i.test(val)) return;
+    out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, source: "stylesheet" });
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\n") line++;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (paren === 0 && (ch === ";" || ch === "{" || ch === "}")) {
+      if (ch === "{") {
+        const header = s.slice(start, i).trim();
+        // `#{...}` interpolation inside a selector or value is not a block.
+        if (header.endsWith("#")) continue;
+        stack.push((stack.length > 0 && stack[stack.length - 1]) || STYLE_SKIP_BLOCK_RE.test(header));
+      } else {
+        take(i);
+        if (ch === "}") stack.pop();
+      }
+      start = i + 1;
+      startLine = line;
+    }
+  }
+  return out;
+}
+
+async function runSelfTest() {
+  const assert = (await import("node:assert/strict")).default;
+  const fail = (msg) => {
+    throw new Error(msg);
+  };
+  const ok = (rules) => validateCustomRules(rules, fail);
+  const rejects = (rules, re) => assert.throws(() => ok(rules), re);
+  const base = { id: "custom/no-margin-left", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } };
+
+  // Validation: precise, declarative only.
+  assert.deepEqual(ok([base])[0].declaration.property, ["margin-left"]);
+  rejects([{ ...base, script: "./rule.js" }], /customRules\[0\] \(custom\/no-margin-left\)\.script: is not supported: custom rules are declarative JSON/);
+  rejects(["./rules/no-margin.mjs"], /customRules\[0\]: must be a rule object, not a string; .*never a path to a script/);
+  rejects([{ ...base, colour: 1 }], /customRules\[0\] \(custom\/no-margin-left\)\.colour: unknown key/);
+  rejects([{ ...base, declaration: { property: "margin-left", regex: "x" } }], /declaration\.regex: is not supported/);
+  rejects([{ ...base, id: "dsaf/named-color" }], /reserved "dsaf\/" namespace/);
+  rejects([{ ...base, id: "NoNamespace" }], /must be "<namespace>\/<kebab-name>"/);
+  rejects([base, { ...base }], /customRules\[1\] \(custom\/no-margin-left\)\.id: duplicate id/);
+  rejects([{ ...base, declaration: { property: "(a+)+$" } }], /declaration\.property: "\(a\+\)\+\$" is not allowed: .*not regular expressions/);
+  rejects([{ ...base, declaration: { property: "a".repeat(101) } }], /declaration\.property: is 101 characters long; the limit is 100/);
+  rejects([{ ...base, declaration: { property: "m*a*r*g*i*n" } }], /more than 4 `\*` wildcards/);
+  rejects([{ ...base, declaration: { property: "margin-left", value: "/^1px$/" } }], /looks like a regular expression/);
+  rejects([{ ...base, level: "fatal" }], /\.level: must be one of error, warn, note/);
+  rejects([{ ...base, element: { name: "Icon" } }], /needs exactly one matcher: .*found declaration and element/);
+  rejects([{ id: "custom/x", message: "m", level: "warn" }], /needs exactly one matcher/);
+  rejects([{ ...base, help: "javascript:alert(1)" }], /\.help: must be an http\(s\) URL/);
+  rejects([{ ...base, message: "a\u001bb" }], /control characters/);
+  rejects(Array.from({ length: 101 }, (_, i) => ({ ...base, id: `custom/r${i}` })), /at most 100/);
+  rejects([{ id: "custom/e", message: "m", level: "error", element: { name: "Icon", attributes: [{ name: "x", present: true, absent: true }] } }], /attributes\[0\]: needs exactly one of present, absent, equals, oneOf/);
+
+  // Star globs: anchored, literal otherwise, linear on adversarial input.
+  const g = compileStarGlob("margin-*");
+  assert.deepEqual(["margin-left", "margin", "margin-", "xmargin-left"].map(g), [true, false, true, false]);
+  assert.deepEqual(["UI.Button", "UI.", "Button"].map(compileStarGlob("UI.*")), [true, true, false]);
+  assert.deepEqual(["a.b", "aXb"].map(compileStarGlob("a.b")), [true, false], "`.` is literal");
+  assert.deepEqual(["abcabd", "abd", "abcab"].map(compileStarGlob("*ab*d")), [true, true, false]);
+  const t0 = Date.now();
+  assert.equal(compileStarGlob("*a*a*a*b")("a".repeat(200000)), false);
+  assert.ok(Date.now() - t0 < 1000, "star globs never backtrack");
+
+  // Merging along extends: same id replaces, locks protect.
+  const parent = ok([base]);
+  const child = ok([{ ...base, level: "error" }, { ...base, id: "custom/b" }]);
+  assert.deepEqual(mergeCustomRules(parent, child).map((r) => `${r.id}:${r.level}`), ["custom/no-margin-left:error", "custom/b:warn"]);
+  assert.throws(() => mergeCustomRules(parent, child, ["customRules"], { customRules: "org.json" }), /custom rule "custom\/no-margin-left" is locked by org\.json/);
+  assert.throws(() => mergeCustomRules(parent, child, ["custom/no-margin-left"], {}), /locked/);
+  assert.doesNotThrow(() => mergeCustomRules(parent, parent, ["customRules"]), "an identical redefinition is not a change");
+
+  // Token references and token-function detection.
+  assert.deepEqual(tokenRefs("bg-[var(--brand-old)] text-(--fg) calc($gap + 1px)", true), ["--brand-old", "--fg", "$gap"]);
+  assert.deepEqual([valueUsesToken("var(--z-modal)"), valueUsesToken("$z-top"), valueUsesToken("theme(spacing.2)"), valueUsesToken("10"), valueUsesToken("user@example")], [true, true, true, false, false]);
+
+  // Declaration extraction for the edit-time scan.
+  const css = "/* a; b */\n.a {\n  margin-left: 4px;\n  --x: 1px;\n  background: url(data:a;b) !important;\n  &:hover { color: red }\n}\n@font-face { font-family: X; }\n$v: 1px;\n";
+  assert.deepEqual(extractStylesheetDeclarations(css).map((d) => `${d.line}:${d.property}:${d.value}:${d.important}`), ["3:margin-left:4px:false", "5:background:url(data:a;b):true", "6:color:red:false"]);
+  const vue = "<template><p/></template>\n<style scoped>\n.a { z-index: 10; }\n</style>\n";
+  assert.deepEqual(extractStylesheetDeclarations(vue, { styleBlocks: true }).map((d) => `${d.line}:${d.property}:${d.source}`), ["3:z-index:style-block"]);
+
+  // Compiled rules: meta, scope and each matcher.
+  const [decl, elem, tok] = ok([
+    { id: "custom/z", message: "z-index through tokens.", level: "error", files: ["src/**"], ignores: ["src/legacy/**"], declaration: { property: "z-index", valueNot: ["auto", "0"], requireToken: true } },
+    { id: "custom/icon-name", message: "Icon needs a name.", level: "warn", element: { name: ["Icon", "*Icon"], requireAnyAttribute: ["aria-label", "aria-hidden"], fileKinds: ["jsx"] } },
+    { id: "custom/old-brand", message: "Deprecated token.", level: "note", token: { name: ["--color-brand-old", "$brand-old"], replacement: "--color-brand" } },
+  ]).map((d) => compileCustomRule(d, { baseDir: "/repo" }));
+  assert.deepEqual([decl.meta.tier, elem.meta.tier, tok.meta.tier], ["floor", "reflex", "finish"]);
+  assert.deepEqual([decl.meta.source, decl.properties, elem.components], ["custom", ["z-index"], true]);
+  const run = (rule, file, visit) => {
+    const findings = [];
+    const handlers = withCustomRuleFile(`/repo/${file}`, () => rule.create({ filePath: file, report: (r) => findings.push(r.message) })) || {};
+    visit(handlers);
+    return findings;
+  };
+  const z = (file, value) => run(decl, file, (h) => h.declaration && h.declaration({ property: "z-index", value }));
+  assert.deepEqual([z("src/a.css", "10").length, z("src/a.css", "var(--z)").length, z("src/a.css", "auto").length, z("src/legacy/a.css", "10").length, z("lib/a.css", "10").length], [1, 0, 0, 0, 0]);
+  const str = (v) => ({ kind: "string", isDynamic: false, staticType: "string", staticVal: v, offset: 0 });
+  const el = (file, node) => run(elem, file, (h) => h.element && h.element({ start: 0, byBase: new Map(), ...node }));
+  assert.equal(el("a.tsx", { isNative: false, rawTag: "Icon", tag: "icon" }).length, 1);
+  assert.equal(el("a.tsx", { isNative: false, rawTag: "StarIcon", tag: "staricon" }).length, 1);
+  assert.equal(el("a.tsx", { isNative: false, rawTag: "Icon", tag: "icon", byBase: new Map([["aria-hidden", str("true")]]) }).length, 0);
+  assert.equal(el("a.tsx", { isNative: false, rawTag: "Icon", tag: "icon", hasSpread: true }).length, 0, "a spread may carry the attribute");
+  assert.equal(el("a.tsx", { isNative: true, tag: "icon" }).length, 0, "component names are case-sensitive; a native <icon> is not <Icon>");
+  assert.equal(el("a.html", { isNative: false, rawTag: "Icon", tag: "icon" }).length, 0, "fileKinds");
+  const tk = (h) => {
+    h.declaration({ property: "color", value: "var(--color-brand-old)" });
+    h.declaration({ property: "color", value: "@brand-old" });
+    h.element({ start: 0, byBase: new Map([["class", str("bg-[var(--color-brand-old)]")]]) });
+  };
+  assert.deepEqual(run(tok, "a.vue", tk), [
+    "Deprecated token. (`--color-brand-old`; use `--color-brand`)",
+    "Deprecated token. (`@brand-old`; use `--color-brand`)",
+    "Deprecated token. (`--color-brand-old`; use `--color-brand`)",
+  ]);
+
+  // Activation: registered, in the catalogs, swapped and removed again.
+  const { registeredRules } = await import("./rule-api.mjs");
+  const { RULE_CATALOG } = await import("./ci-report.mjs");
+  const before = Object.keys(RULE_CATALOG).length;
+  syncCustomRules({ path: "/repo/dsaf.config.json", customRules: [base] });
+  assert.ok(registeredRules().some((r) => r.meta.id === "custom/no-margin-left"));
+  assert.equal(RULE_CATALOG["custom/no-margin-left"].source, "custom");
+  assert.equal(RULE_CATALOG["custom/no-margin-left"].helpUri, CUSTOM_RULES_DOCS_URL);
+  syncCustomRules({ path: "/repo/dsaf.config.json", customRules: [{ ...base, id: "custom/other" }] });
+  assert.ok(!Object.hasOwn(RULE_CATALOG, "custom/no-margin-left") && Object.hasOwn(RULE_CATALOG, "custom/other"));
+  syncCustomRules(undefined);
+  assert.ok(Object.hasOwn(RULE_CATALOG, "custom/other"), "undefined keeps the active set");
+  syncCustomRules(null);
+  assert.equal(Object.keys(RULE_CATALOG).length, before, "no custom rules: the built-in catalog only");
+  assert.ok(!registeredRules().some((r) => r.meta.source === "custom"));
+  assert.throws(() => syncCustomRules({ path: "x.json", customRules: [{ ...base, id: "dsaf/x" }] }), /x\.json: customRules\[0\].*reserved/);
+  console.log("CUSTOM_RULES_SELF_TEST_PASSED (validation, globs, merge, matchers, extraction, activation)");
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes("--self-test")) {
+    runSelfTest().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  } else console.log(`Usage: node skill/scripts/${basename(fileURLToPath(import.meta.url))} --self-test\nProject custom rules (customRules in dsaf.config.json): docs/custom-rules.md.`);
+}

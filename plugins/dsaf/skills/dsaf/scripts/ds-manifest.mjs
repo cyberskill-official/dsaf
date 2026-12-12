@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Design System Machine Manifest (`ds-manifest`) & Concern-Routed Rules (`rules --for`).
+ * DSAF — Design System Machine Manifest (`ds-manifest`) & Concern-Routed Rules (`rules --for`).
  * Tier 0 strictly Read-Only, non-scoring machine contract summarizing topology, tokens,
  * DESIGN.md, components, guardrails, and file-domain + repo-context filtered RULE_CATALOG guidance.
  * Zero external runtime dependencies.
@@ -30,10 +30,13 @@ import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
 import { discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
-import { MODULE_RULES, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { MODULE_RULES, attachCustomCatalog, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { loadConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { RULE_CONTEXT_FLAGS, RULE_DOMAINS } from "./rule-api.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 const {
   RULE_CATALOG,
@@ -46,7 +49,7 @@ const {
   writeValidatedOutputFile,
 } = ciReport;
 
-export const DS_MANIFEST_VERSION = "2026.12.5";
+export const DS_MANIFEST_VERSION = DSAF_VERSION;
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -240,6 +243,7 @@ export const LEGACY_RULE_DOMAIN_META = {
 };
 
 export const RULE_DOMAIN_META = mergeModuleEntries(LEGACY_RULE_DOMAIN_META, MODULE_RULES, domainEntryOf, "RULE_DOMAIN_META");
+attachCustomCatalog(RULE_DOMAIN_META, domainEntryOf);
 
 const TIER_ORDER = { floor: 0, reflex: 1, finish: 2 };
 
@@ -978,6 +982,17 @@ function checkRuleApplicable(rule, meta, activeDomains, ctx) {
 export function getRulesForPaths(targetPath = ".", opts = {}) {
   const snap = gatherRepoSnapshot(targetPath);
   const { absRoot, rootReal, recon, tokenDiscovery, cssProps, designMd, components, contextSignals } = snap;
+  // Project custom rules (dsaf.config.json customRules) are listed like built-in rules. An unreadable config lists none:
+  // `dsaf check` reports it with exit 2.
+  let customCfg = opts.config;
+  if (customCfg === undefined) {
+    try {
+      customCfg = loadConfig(absRoot);
+    } catch {
+      customCfg = null;
+    }
+  }
+  syncCustomRules(customCfg);
 
   const inputPaths = Array.isArray(opts.paths)
     ? opts.paths

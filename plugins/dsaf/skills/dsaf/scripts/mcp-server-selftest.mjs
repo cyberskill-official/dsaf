@@ -923,8 +923,8 @@ export async function runMcpSelfTest({
       const mcpSrc = readFileSync(mcpServerFile, "utf8");
       const staticSpecs = [...mcpSrc.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
       assert.ok(
-        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs"),
-        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs, found: ${staticSpecs.join(", ")}`
+        staticSpecs.every((s) => s.startsWith("node:") || s === "./command-manifest.mjs" || s === "./version.mjs"),
+        `mcp-server.mjs static imports must be ONLY Node built-ins + ./command-manifest.mjs + ./version.mjs, found: ${staticSpecs.join(", ")}`
       );
       const lazyProbe = spawnSync(
         process.execPath,

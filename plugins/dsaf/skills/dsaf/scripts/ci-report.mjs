@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v2026.12.5 — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
+ * DSAF — Shared CI Formatter (SARIF 2.1.0, GitHub Annotations, Dense Agent Output) &
  * 3-Tier Gate / Inline Waiver Engine (`Floor` / `Reflex` / `Finish`).
  * Zero external dependencies.
  */
@@ -14,9 +14,10 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
-import { MODULE_RULES, catalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher } from "./config.mjs";
 import { escCtl } from "./term-safe.mjs";
+import { DSAF_VERSION } from "./version.mjs";
 
 /** One line of a text log: control characters in it come from repository strings (file names, messages) and are made visible. TAB is kept. */
 const escLogLine = (line) => String(line).split("\t").map(escCtl).join("\t");
@@ -89,7 +90,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   );
 }
 
-export const CI_REPORT_VERSION = "2026.12.5";
+export const CI_REPORT_VERSION = DSAF_VERSION;
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function classifyCtrlParenAt(
   src,
@@ -1223,6 +1224,8 @@ export const RULE_CATALOG = mergeModuleEntries(LEGACY_RULE_CATALOG, MODULE_RULES
 for (const rule of Object.values(RULE_CATALOG)) {
   Object.assign(rule, RULE_METADATA[rule.id], { helpUri: ruleHelpUri(rule.id) });
 }
+// Project custom rules (dsaf.config.json `customRules`) join at run time and leave again; none are added without one.
+attachCustomCatalog(RULE_CATALOG, customCatalogEntryOf);
 
 /**
  * Self-test guard against losing rules by accident: lower bounds of the catalog size, in total and per tier. Adding a rule
@@ -22420,7 +22423,7 @@ function runSelfTest() {
 
     // Wave 1 RULE_CATALOG parity & tier enforcement checks
     {
-      assert.equal(CI_REPORT_VERSION, "2026.12.5");
+      assert.equal(CI_REPORT_VERSION, DSAF_VERSION);
       // Rule metadata (rule-metadata.mjs): every catalog rule is classified; wcag-failure rules map to an A/AA criterion.
       for (const id of Object.keys(RULE_METADATA)) {
         assert.ok(Object.prototype.hasOwnProperty.call(RULE_CATALOG, id), `RULE_METADATA key ${id} is not in RULE_CATALOG`);
@@ -23363,7 +23366,7 @@ function runSelfTest() {
 
       // R21-ENG-L1: applyIgnores preserves demotedBy on waived findings so formatSarif keeps demoted Floor waivers as warning/reflex
       assert.equal(r20WaiveWcag.waived[0].demotedBy, "profile:wcag22-aa", "R21-ENG-L1: waived finding preserves demotedBy");
-      const r21SarifWaived = formatSarif(r20WaiveWcag.waived, { version: "2026.12.5" });
+      const r21SarifWaived = formatSarif(r20WaiveWcag.waived, { version: CI_REPORT_VERSION });
       assert.equal(r21SarifWaived.runs[0].results[0].level, "warning", "R21-ENG-L1: SARIF keeps demoted waived rule as warning");
       assert.equal(r21SarifWaived.runs[0].results[0].properties?.tier, "reflex");
 

@@ -9367,6 +9367,53 @@ export function runSelfTest({
         assert.match(r24Help, /--gate post-edit\|pre-edit\|both.*\[--help\]/, "R24-DOC-M3: stdin --help must include both and [--help]");
       }
 
+    // Project custom rules (custom-rules.mjs, docs/custom-rules.md): compiled from the config into module rules, so the
+    // element visitor (custom components too), js-object declarations, dsaf-ignore, unused-ignore bookkeeping, `rules`
+    // overrides, gate profiles, --jobs and the result cache treat them like built-in rules; `stylesheetCustomRules` adds
+    // the edit-time stylesheet pass of `dsaf hook check`.
+    {
+      const crDir = join(scratch, "custom-rules");
+      mkdirSync(join(crDir, ".git"), { recursive: true });
+      mkdirSync(join(crDir, "src"), { recursive: true });
+      const crRules = [
+        { id: "custom/no-legacy-button", message: "Use <Button>.", level: "error", element: { name: "LegacyButton" } },
+        { id: "custom/no-margin-px", message: "Use logical spacing tokens.", level: "warn", files: ["src/**"], declaration: { property: "margin-*", value: "*px" } },
+        { id: "custom/z-tokens", message: "z-index through tokens.", level: "warn", declaration: { property: "z-index", requireToken: true, sources: ["js-object"] } },
+      ];
+      const writeCrConfig = (extra = {}) => writeFileSync(join(crDir, "dsaf.config.json"), JSON.stringify({ customRules: crRules, ...extra }));
+      writeCrConfig();
+      writeFileSync(join(crDir, "src", "a.tsx"), 'export const s = { root: { zIndex: "10", position: "fixed" }, top: { zIndex: "var(--z-top)", position: "fixed" } };\nexport const A = () => (\n  <div>\n    <LegacyButton>Go</LegacyButton>\n  </div>\n);\n');
+      writeFileSync(join(crDir, "src", "b.tsx"), "// dsaf-ignore custom/no-legacy-button -- legacy screen retires next sprint\nexport const B = () => <p>b</p>;\n");
+      writeFileSync(join(crDir, "src", "a.css"), ".a {\n  margin-left: 4px;\n  margin-right: 2px; /* dsaf-ignore custom/no-margin-px -- spacing frozen until the RTL pass */\n  margin-top: 1em;\n}\n");
+      const crCfg = loadConfig(crDir);
+      const ids = (list) => list.filter((f) => f.ruleId.startsWith("custom/")).map((f) => `${f.ruleId}:${f.line}:${f.tier}:${f.source}`).sort();
+      const tsx = checkFile(join(crDir, "src", "a.tsx"), { tier: "all", config: crCfg, displayPath: "src/a.tsx" });
+      assert.deepEqual(ids(tsx.active), ["custom/no-legacy-button:4:floor:custom", "custom/z-tokens:1:reflex:custom"], "component element rule and js-object declaration rule");
+      const cssPlain = checkFile(join(crDir, "src", "a.css"), { tier: "all", config: crCfg });
+      assert.deepEqual(ids(cssPlain.active), [], "stylesheet declarations belong to the token scan unless the edit-time pass is asked for");
+      const cssHook = checkFile(join(crDir, "src", "a.css"), { tier: "all", config: crCfg, stylesheetCustomRules: true });
+      assert.deepEqual(ids(cssHook.active), ["custom/no-margin-px:2:reflex:custom"]);
+      assert.deepEqual(ids(cssHook.waived), ["custom/no-margin-px:3:reflex:custom"], "dsaf-ignore waives a custom finding");
+      assert.equal(cssHook.counts.reflex, cssHook.active.filter((f) => f.tier === "reflex").length);
+      const crRun = (opts) => checkTarget(crDir, { tier: "all", config: crCfg, profile: "strict", ...opts });
+      const strictRun = crRun({ reportUnusedIgnores: true });
+      assert.ok(strictRun.unusedIgnores.some((u) => u.targetRuleId === "custom/no-legacy-button" || String(u.message).includes("custom/no-legacy-button")), "an ignore of a custom rule that waives nothing is unused");
+      assert.equal(ids(crRun({ profile: "wcag22-aa" }).active).find((x) => x.startsWith("custom/no-legacy-button")), "custom/no-legacy-button:4:reflex:custom", "a custom error gates under design-system and strict, not the WCAG profiles");
+      assert.equal(ids(crRun({ profile: "design-system" }).active).find((x) => x.startsWith("custom/no-legacy-button")), "custom/no-legacy-button:4:floor:custom");
+      writeCrConfig({ rules: { "custom/no-legacy-button": "off" } });
+      assert.ok(!ids(crRun({ config: loadConfig(crDir) }).active).some((x) => x.startsWith("custom/no-legacy-button")), "rules: off turns a custom rule off");
+      writeCrConfig();
+      const seqIds = ids(crRun({ jobs: 1 }).active);
+      assert.deepEqual(ids(crRun({ jobs: 2 }).active), seqIds, "--jobs: workers compile the same custom rules from the config JSON");
+      const crCache = join(scratch, "custom-rules-cache");
+      assert.deepEqual(ids(crRun({ cacheDir: crCache }).active), seqIds);
+      crRules[0] = { ...crRules[0], message: "Use the <Button> component." };
+      writeCrConfig();
+      const edited = crRun({ config: loadConfig(crDir), cacheDir: crCache });
+      assert.ok(edited.active.some((f) => f.ruleId === "custom/no-legacy-button" && f.message.startsWith("Use the <Button> component.")), "editing a custom rule changes the cache key");
+      checkFile(join(crDir, "src", "b.tsx"), { tier: "all", config: null }); // leaves no custom rule active for the rest of the run
+    }
+
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
   } finally {

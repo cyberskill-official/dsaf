@@ -28,6 +28,10 @@
  *   rule.properties optional array of lowercase property names: the declaration surface only collects those (memory bound).
  *   rule.sources    optional array of decl sources the rule reads (default: all). A scanner only runs, and counts as having
  *                   evaluated, the rules whose sources it feeds, so `dsaf-ignore` bookkeeping stays per scanner.
+ *   rule.components optional `true`: the element handler also sees custom components and other non-native elements
+ *                   (`node.isNative === false`; read `node.rawTag` for the name as written). Default: native elements only.
+ *   meta.source     "custom" for project rules compiled from dsaf.config.json `customRules` (custom-rules.mjs); their
+ *                   findings carry `source: "custom"`.
  */
 export const DECLARATION_SOURCES = Object.freeze(["stylesheet", "style-block", "js-object"]);
 import { resolve } from "node:path";
@@ -76,11 +80,13 @@ export function defineRule(rule) {
   if (rule.sources !== undefined && (!Array.isArray(rule.sources) || rule.sources.some((x) => !DECLARATION_SOURCES.includes(x)))) {
     throw new Error(`defineRule(${meta.id}): sources must be an array of ${DECLARATION_SOURCES.join(", ")}`);
   }
+  if (rule.components !== undefined && typeof rule.components !== "boolean") throw new Error(`defineRule(${meta.id}): components must be true or false`);
   const defined = Object.freeze({
     meta: Object.freeze({ ...meta }),
     create: rule.create,
     ...(rule.properties ? { properties: Object.freeze([...rule.properties]) } : {}),
     ...(rule.sources ? { sources: Object.freeze([...rule.sources]) } : {}),
+    ...(rule.components ? { components: true } : {}),
   });
   DEFINED_RULES.add(defined);
   return defined;
@@ -122,22 +128,30 @@ export function registeredRules() {
   return [...REGISTRY.values()];
 }
 
+/** Remove a registered rule by id (custom-rules.mjs swaps a project's custom rules in and out); true when it was registered. */
+export function unregisterRule(id) {
+  return REGISTRY.delete(id);
+}
+
 /**
  * Scanner side: one call per file. Returns `visit(node)` that runs every registered rule's `element` handler.
  * `host` is what only the scanner knows: { filePath, findings, lineOf(offset) }.
  */
 export function elementVisitor(host) {
   const handlers = createHandlers("element", host);
+  // A non-native node (custom component) reaches only the rules that opt in with `components: true`.
   return (node) => {
-    for (const handle of handlers) handle(node);
+    const component = Boolean(node) && node.isNative === false;
+    for (const handle of handlers) if (!component || handle.components) handle(node);
   };
 }
 
 /**
  * Scanner side of the declaration surface: one call per file. Returns `visit(decl)` that runs every registered rule's
  * `declaration` handler; `visit.ruleIds` lists the rules that have one (for unused-ignore bookkeeping).
- * `host` is { filePath, findings, lineOf(offset), sources?, scales?, matchScale?(kind, value) }; `sources` (default: all)
- * names what this scanner feeds, and rules reading none of them are left out.
+ * `host` is { filePath, findings, lineOf(offset), sources?, scales?, matchScale?(kind, value), ruleFilter?(rule) }; `sources`
+ * (default: all) names what this scanner feeds, and rules reading none of them are left out; `ruleFilter` narrows the run
+ * to the rules it accepts (the edit-time stylesheet pass runs project custom rules only).
  */
 export function declarationVisitor(host) {
   const ruleIds = [];
@@ -193,6 +207,7 @@ function createHandlers(surface, host, ruleIds = []) {
   for (const rule of REGISTRY.values()) {
     const { id, tier, defaultLevel } = rule.meta;
     if (surface === "declaration" && rule.sources && !rule.sources.some((x) => hostSources.includes(x))) continue;
+    if (typeof host.ruleFilter === "function" && !host.ruleFilter(rule)) continue;
     const created = rule.create({
       filePath: host.filePath,
       scales,
@@ -212,6 +227,7 @@ function createHandlers(surface, host, ruleIds = []) {
           tier,
           severity: defaultLevel,
           message: String(message ?? id),
+          ...(rule.meta.source === "custom" ? { source: "custom" } : {}),
         };
         if (scale && typeof scale === "object") {
           for (const k of SCALE_FIELDS) if (scale[k] !== undefined) finding[k] = Array.isArray(scale[k]) ? [...scale[k]] : scale[k];
@@ -226,7 +242,9 @@ function createHandlers(surface, host, ruleIds = []) {
       // A declaration rule only sees its own `properties` and `sources`: the scanner collects the union for all rules.
       const props = surface === "declaration" && rule.properties ? new Set(rule.properties) : null;
       const srcs = surface === "declaration" && rule.sources ? rule.sources : null;
-      handlers.push(props || srcs ? (decl) => (!props || props.has(decl.property)) && (!srcs || srcs.includes(decl.source)) && handle(decl) : handle);
+      const wrapped = props || srcs ? (decl) => (!props || props.has(decl.property)) && (!srcs || srcs.includes(decl.source)) && handle(decl) : (x) => handle(x);
+      if (surface === "element" && rule.components) wrapped.components = true;
+      handlers.push(wrapped);
       ruleIds.push(id);
     }
   }
@@ -348,6 +366,26 @@ async function runSelfTest() {
   elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1 })({ tag: "h2", start: 0 });
   assert.deepEqual(seenText, [false, true]);
   REGISTRY.delete("acme/text");
+
+  // components: true lets a rule see non-native elements; source "custom" marks findings; ruleFilter narrows a run.
+  const compSeen = [];
+  REGISTRY.set("acme/comp", defineRule({ meta: { ...meta, id: "acme/comp", source: "custom" }, components: true, create: (ctx) => ({ element: (n) => { compSeen.push(`comp:${n.rawTag || n.tag}`); ctx.report({ node: n, message: "c" }); } }) }));
+  REGISTRY.set("acme/native", defineRule({ meta: { ...meta, id: "acme/native" }, create: () => ({ element: (n) => compSeen.push(`native:${n.rawTag || n.tag}`) }) }));
+  const compFindings = [];
+  const visitComp = elementVisitor({ filePath: "a.tsx", findings: compFindings, lineOf: () => 1, ruleFilter: (r) => r.meta.id.startsWith("acme/") });
+  visitComp({ tag: "icon", rawTag: "Icon", isNative: false, start: 0 });
+  visitComp({ tag: "p", isNative: true, start: 0 });
+  assert.deepEqual(compSeen, ["comp:Icon", "comp:p", "native:p"], "only components: true rules see custom components");
+  assert.ok(compFindings.filter((f) => f.ruleId === "acme/comp").every((f) => f.source === "custom"));
+  assert.ok(!findings.some((f) => "source" in f), "findings of other rules carry no source");
+  assert.throws(() => defineRule({ meta, components: "yes", create() {} }), /components must be true or false/);
+  const filtered = elementVisitor({ filePath: "a.tsx", findings: [], lineOf: () => 1, ruleFilter: (r) => r.meta.id === "acme/native" });
+  compSeen.length = 0;
+  filtered({ tag: "p", isNative: true, start: 0 });
+  assert.deepEqual(compSeen, ["native:p"], "ruleFilter runs only the accepted rules");
+  assert.equal(unregisterRule("acme/comp"), true);
+  assert.equal(unregisterRule("acme/comp"), false);
+  REGISTRY.delete("acme/native");
   const { checkFile } = await import("./dsaf-hook.mjs");
   const dir = mkdtempSync(join(tmpdir(), "dsaf-rule-api-"));
   try {

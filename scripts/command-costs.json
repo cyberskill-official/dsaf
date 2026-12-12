@@ -4,7 +4,7 @@
   "description": "Mechanical startup & static import closure budgets for DSAF CLI and lazy-load MCP server.",
   "entrypoints": {
     "bin/dsaf.mjs": {
-      "maxStaticModules": 2,
+      "maxStaticModules": 3,
       "maxStaticBytes": 49152,
       "maxColdStartMs": 750,
       "forbiddenStaticImports": [
@@ -35,25 +35,25 @@
         "version": {
           "args": ["version"],
           "maxColdStartMs": 500,
-          "maxRuntimeModules": 2,
+          "maxRuntimeModules": 3,
           "measuredLocalMs": 28
         },
         "help": {
           "args": ["help"],
           "maxColdStartMs": 500,
-          "maxRuntimeModules": 2,
+          "maxRuntimeModules": 3,
           "measuredLocalMs": 29
         },
         "manifest --json": {
           "args": ["manifest", "--json"],
           "maxColdStartMs": 750,
-          "maxRuntimeModules": 2,
+          "maxRuntimeModules": 3,
           "measuredLocalMs": 58
         }
       }
     },
     "skill/scripts/mcp-server.mjs": {
-      "maxStaticModules": 2,
+      "maxStaticModules": 3,
       "maxStaticBytes": 262144,
       "maxColdStartMs": 600,
       "forbiddenStaticImports": [
@@ -88,7 +88,7 @@
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
           ],
           "maxColdStartMs": 600,
-          "maxRuntimeModules": 2,
+          "maxRuntimeModules": 3,
           "measuredLocalMs": 32
         }
       }
