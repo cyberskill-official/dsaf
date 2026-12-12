@@ -245,7 +245,7 @@ Image-map &lt;area href> has no alt text or accessible name.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.1.1 (Level A); WCAG 2.2 2.4.4 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Each linked region of an image map is announced as a link; without alt text screen readers read the URL or nothing, so users cannot tell where it goes.
 - **Fix:** Give each linked &lt;area> an alt attribute that names its destination (or aria-label / aria-labelledby).
 - **Configure:** `"rules": { "dsaf/a11y-area-alt": "off" }` (or `"warn"` / `"error"`)
@@ -283,7 +283,7 @@ ARIA state (aria-checked, aria-pressed, aria-selected, aria-sort or aria-orienta
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 4.1.2 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Assistive technologies ignore or misreport a state that the role does not define, so the selected, pressed or checked state the author meant is never announced.
 - **Fix:** Use an element or role that supports the state (a &lt;button> for aria-pressed, role='checkbox' or 'switch' for aria-checked, role='tab' or 'option' for aria-selected), or remove the attribute.
 - **Configure:** `"rules": { "dsaf/a11y-aria-allowed-attr": "off" }` (or `"warn"` / `"error"`)
@@ -317,7 +317,7 @@ Valid (`tests/rules/a11y-aria-allowed-attr/valid/button-pressed.html`):
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.3.1 (Level A); WCAG 2.2 4.1.2 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** aria-hidden on &lt;body> removes every element from the accessibility tree, so screen-reader users get an empty page while keyboard focus still moves through it.
 - **Fix:** Remove aria-hidden from &lt;body>; to hide background content behind a modal, use a native &lt;dialog> or set inert / aria-hidden on sibling containers instead.
 - **Configure:** `"rules": { "dsaf/a11y-aria-hidden-body": "off" }` (or `"warn"` / `"error"`)
@@ -651,7 +651,7 @@ Heading has no text content or accessible name.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.3.1 (Level A); WCAG 2.2 2.4.6 (Level AA)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Screen-reader users move through a page heading by heading; an empty heading is announced as a heading with no name, which breaks the outline and wastes a stop.
 - **Fix:** Give every &lt;h1>-&lt;h6> (and role='heading') visible text, or remove the empty heading; use CSS margins for spacing instead of empty headings.
 - **Configure:** `"rules": { "dsaf/a11y-heading-has-content": "off" }` (or `"warn"` / `"error"`)
@@ -761,7 +761,7 @@ export default function Root({ locale, children }) {
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 3.1.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Screen readers pick pronunciation rules from the page language; an unknown tag such as 'english' or 'eng' leaves them guessing or falling back to the wrong voice.
 - **Fix:** Use a registered language tag such as lang='en', lang='en-GB', lang='vi' or lang='zh-Hant-TW' (two-letter code where one exists).
 - **Configure:** `"rules": { "dsaf/a11y-html-lang-valid": "off" }` (or `"warn"` / `"error"`)
@@ -996,7 +996,7 @@ Valid (`tests/rules/a11y-link-name/valid/aria-label.html`):
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.3.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Outside a list, an &lt;li> loses its list-item semantics, so screen readers announce neither the list nor how many items it has.
 - **Fix:** Wrap list items in &lt;ul>, &lt;ol> or &lt;menu> (or give the wrapper role='list'); use a &lt;div> or &lt;span> for content that is not a list item.
 - **Configure:** `"rules": { "dsaf/a11y-listitem": "off" }` (or `"warn"` / `"error"`)
@@ -1070,7 +1070,7 @@ Valid (`tests/rules/a11y-media-has-caption/valid/captions.html`):
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 2.2.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A timed refresh or redirect moves users away while they are still reading or filling in a form, and screen-reader users lose their place without warning.
 - **Fix:** Redirect on the server (HTTP 301/302) or with a delay of 0; for periodic updates, refresh content in place and let users pause it.
 - **Configure:** `"rules": { "dsaf/a11y-meta-refresh": "off" }` (or `"warn"` / `"error"`)
@@ -1111,7 +1111,7 @@ Viewport &lt;meta> disables zoom (user-scalable=no or maximum-scale below 2).
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.4.4 (Level AA)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Low-vision users pinch-zoom text on phones; a viewport that disables zoom or caps it below 200% removes the only way some of them can read the page.
 - **Fix:** Remove user-scalable=no and any maximum-scale below 2 from &lt;meta name='viewport'>; width=device-width, initial-scale=1 is enough.
 - **Configure:** `"rules": { "dsaf/a11y-meta-viewport": "off" }` (or `"warn"` / `"error"`)
@@ -1142,7 +1142,7 @@ onMouseOver/onMouseOut handler without a matching onFocus/onBlur handler.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 2.1.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Content or actions that appear only on mouse hover, such as tooltips and menus, never appear for keyboard and switch users unless focus triggers them too.
 - **Fix:** Pair onMouseOver with onFocus and onMouseOut with onBlur (on* attributes, @mouseover, on:mouseover) so keyboard users get the same hover behaviour.
 - **Configure:** `"rules": { "dsaf/a11y-mouse-events-have-key-events": "off" }` (or `"warn"` / `"error"`)
@@ -1321,7 +1321,7 @@ Valid (`tests/rules/a11y-no-duplicate-id/valid/case-differs.html`):
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.1.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Screen readers announce an unnamed &lt;object> as an unlabelled embedded object, so users cannot tell whether the PDF, video or image it shows matters to them.
 - **Fix:** Name the embedded content with aria-label, aria-labelledby or title, or put a text alternative (or a link to the file) between &lt;object> and &lt;/object>.
 - **Configure:** `"rules": { "dsaf/a11y-object-alt": "off" }` (or `"warn"` / `"error"`)
@@ -1385,7 +1385,7 @@ Element with role='img' (including &lt;svg role='img'>) has no accessible name.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.1.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** role='img' tells screen readers there is an image to describe; it does not take its name from its content, so without a label users hear only 'image'.
 - **Fix:** Name it with aria-label or aria-labelledby (an &lt;svg> may use a non-empty &lt;title> child); if the image is decorative, drop role='img' and add aria-hidden='true'.
 - **Configure:** `"rules": { "dsaf/a11y-role-img-name": "off" }` (or `"warn"` / `"error"`)
@@ -1491,7 +1491,7 @@ Table cell headers attribute refers to an id that is not another cell of the sam
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.3.1 (Level A)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Screen readers announce the cells named in headers when users move through a data table; an id that points nowhere, or outside the table, leaves the cell without its headers.
 - **Fix:** List only ids of &lt;th> or &lt;td> cells in the same &lt;table> in headers (not the cell's own id, and not ids of spans or other tables).
 - **Configure:** `"rules": { "dsaf/a11y-td-headers-attr": "off" }` (or `"warn"` / `"error"`)
@@ -2523,7 +2523,7 @@ DESIGN.md key defined twice in the same YAML mapping or color table.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** YAML forbids a key twice in one mapping and parsers disagree on which value wins, so a DESIGN.md with a repeated key carries two conflicting definitions of the same token.
 - **Fix:** Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins.
 - **Configure:** `"rules": { "dsaf/design-md-duplicate-key": "off" }` (or `"warn"` / `"error"`)
@@ -2650,7 +2650,7 @@ DESIGN.md color value cannot be parsed as a color.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A DESIGN.md color whose value is not a color (a hex with a non-hex digit, a 5-digit hex, an unquoted hex read as a YAML comment) gives agents and exporters no usable color, and every component that references it inherits the defect.
 - **Fix:** Use a quoted 3/4/6/8-digit hex such as "#1d4ed8", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference.
 - **Configure:** `"rules": { "dsaf/design-md-invalid-color": "off" }` (or `"warn"` / `"error"`)
@@ -2713,7 +2713,7 @@ DESIGN.md colors define no primary color.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** The DESIGN.md spec treats primary as the main brand and action color; without it, agents and exporters have to guess which color drives buttons and links.
 - **Fix:** Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`.
 - **Configure:** `"rules": { "dsaf/design-md-missing-primary": "off" }` (or `"warn"` / `"error"`)
@@ -3066,7 +3066,7 @@ DTCG color token value cannot be parsed as a color.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A color token whose value is not a color (a 5-digit hex, an out-of-range channel, a malformed color object) breaks every transform that reads it, so consumers get no color or a wrong one.
 - **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex.
 - **Configure:** `"rules": { "dsaf/dtcg-invalid-color": "off" }` (or `"warn"` / `"error"`)
@@ -3136,7 +3136,7 @@ DTCG dimension token value is not a dimension.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A dimension token whose value is not a number with a unit cannot be converted to CSS or platform units, so spacing and sizing built on it silently fall back.
 - **Fix:** Use a number with a unit ("16px", "1rem"), 0, or a DTCG dimension object { value: &lt;number>, unit: "px" | "rem" }.
 - **Configure:** `"rules": { "dsaf/dtcg-invalid-dimension": "off" }` (or `"warn"` / `"error"`)
@@ -3194,7 +3194,7 @@ Legacy un-prefixed value/type key mixed into a DTCG token file.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** DTCG tools only read $-prefixed properties, so a token written with value/type inside a DTCG file is invisible to them and aliases to it break.
 - **Fix:** Rename "value" to "$value" and "type" to "$type"; DTCG tools ignore keys without the $ prefix.
 - **Configure:** `"rules": { "dsaf/dtcg-legacy-key": "off" }` (or `"warn"` / `"error"`)
@@ -3245,7 +3245,7 @@ DTCG token has no $type on itself or any ancestor group.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Without a $type, tools cannot validate or transform the value, so the token is skipped or guessed at by every exporter.
 - **Fix:** Add "$type" to the token or to its group so tools know how to validate and transform the value.
 - **Configure:** `"rules": { "dsaf/dtcg-missing-type": "off" }` (or `"warn"` / `"error"`)
@@ -3292,7 +3292,7 @@ DTCG alias points at a token of a different $type.
 - **Blocks the gate in profiles:** `strict`
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** An alias to a token of another $type hands, for example, a color to a spacing property, so the generated output is invalid even though the alias resolves.
 - **Fix:** Point the alias at a token of the same $type, or change the token's $type to match its target.
 - **Configure:** `"rules": { "dsaf/dtcg-type-mismatch": "off" }` (or `"warn"` / `"error"`)
@@ -3661,7 +3661,7 @@ Named CSS color (red, blue, ...) used as a value outside token definitions.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** yes
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.
 - **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
 - **Configure:** `"rules": { "dsaf/named-color": "off" }` (or `"warn"` / `"error"`)
@@ -4129,7 +4129,7 @@ Raw font-size literal that is not on the project's type scale.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A font size between the steps of the type scale breaks the typographic hierarchy and multiplies one-off sizes that do not follow scale changes.
 - **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.
 - **Configure:** `"rules": { "dsaf/off-scale-font-size": "off" }` (or `"warn"` / `"error"`)
@@ -4144,7 +4144,7 @@ Border radius literal that is not on the project's radius scale.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A corner radius between the steps of the radius scale (6px between 4px and 8px) makes neighbouring surfaces look almost but not quite alike and does not follow scale changes.
 - **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.
 - **Configure:** `"rules": { "dsaf/off-scale-radius": "off" }` (or `"warn"` / `"error"`)
@@ -4159,7 +4159,7 @@ Spacing literal that is on the 4px grid but not on the project's own spacing sca
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A grid-aligned value between two steps of the spacing scale (10px between 8px and 12px) still forks the rhythm the scale defines and does not follow scale changes.
 - **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports.
 - **Configure:** `"rules": { "dsaf/off-scale-spacing": "off" }` (or `"warn"` / `"error"`)
@@ -4174,7 +4174,7 @@ Raw z-index literal that is not on the project's z-index scale.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A magic z-index outside the layer scale wins or loses against overlays, menus and toasts by accident, and the next fix escalates the number again.
 - **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains.
 - **Configure:** `"rules": { "dsaf/off-scale-z-index": "off" }` (or `"warn"` / `"error"`)
@@ -4979,7 +4979,7 @@ Hardcoded color in a plain JS/TS style object.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A style object exported from a .ts or .js module is applied to components like any stylesheet, so a literal color in it bypasses the token system and does not follow theme or dark-mode changes.
 - **Fix:** Replace the hex or rgb()/hsl()/oklch() literal with a token reference (var(--color-*) or the theme object). An object counts as a style object only when every key is a CSS property or nested selector and it holds at least two CSS properties; values already reported as dsaf/hardcoded-color (style={{}}, sx, styled, css) are not reported again.
 - **Configure:** `"rules": { "dsaf/style-object-color": "off" }` (or `"warn"` / `"error"`)

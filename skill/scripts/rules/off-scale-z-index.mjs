@@ -14,7 +14,7 @@ export default defineRule({
       "A magic z-index outside the layer scale wins or loses against overlays, menus and toasts by accident, and the next fix escalates the number again.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["css", "html"],
   },
   properties: ["z-index"],

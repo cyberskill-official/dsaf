@@ -3348,7 +3348,7 @@ export function runSelfTest({
       assert.equal(twMulti.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 3, "R58 #6: multi-token TW arbitrary colors must emit 3 tailwind-arbitrary findings");
       assert.equal(twMulti.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, "R58 #6: multi-token TW arbitrary colors must not double-count as hardcoded-color");
 
-      // A px font size is an arbitrary type-scale value since 2026.12.5 (dsaf/tailwind-arbitrary); a var() length is not.
+      // A px font size is an arbitrary type-scale value since 2026.12.6 (dsaf/tailwind-arbitrary); a var() length is not.
       const twFont = scanUiContent('<p className="text-[14px] text-[length:var(--fs)] text-(--fs) text-sm" />\n', "TwFont.tsx", { tier: "reflex" });
       assert.deepEqual(twFont.active.map((f) => f.ruleId), ["dsaf/tailwind-arbitrary"], "text-[14px] is reported once; var() and theme font sizes stay clean");
       const twClean = scanUiContent(

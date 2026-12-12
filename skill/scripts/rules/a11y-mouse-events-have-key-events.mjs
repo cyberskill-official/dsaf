@@ -13,7 +13,7 @@ export default defineRule({
     rationale: "Content or actions that appear only on mouse hover, such as tooltips and menus, never appear for keyboard and switch users unless focus triggers them too.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

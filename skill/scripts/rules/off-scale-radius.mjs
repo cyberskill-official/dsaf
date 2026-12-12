@@ -65,7 +65,7 @@ export default defineRule({
       "A corner radius between the steps of the radius scale (6px between 4px and 8px) makes neighbouring surfaces look almost but not quite alike and does not follow scale changes.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["css", "html"],
   },
   properties: RADIUS_PROPERTIES,

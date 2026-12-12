@@ -13,7 +13,7 @@
  * (mergeModuleEntries throws, so the catalogs fail to load).
  */
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BUILTIN_RULES } from "./rules/index.mjs";
 
 /** The registered built-in module rules, in registration order (the same array as rules/index.mjs exports). */
@@ -232,7 +232,7 @@ async function runSelfTest() {
   const docsGen = resolve(fileURLToPath(import.meta.url), "../../../scripts/generate-rule-docs.mjs");
   const { existsSync } = await import("node:fs");
   if (existsSync(docsGen)) {
-    const { renderRuleDocsMarkdown, ruleCounts } = await import(docsGen);
+    const { renderRuleDocsMarkdown, ruleCounts } = await import(pathToFileURL(docsGen).href); // a bare absolute path is not importable on Windows
     const md = renderRuleDocsMarkdown();
     assert.ok(md.includes('<a id="zz-synthetic-floor"></a>') && md.includes("Synthetic &lt;kbd> element."), "rules reference lists the synthetic rule");
     assert.equal(ruleCounts().total, Object.keys(LEGACY_RULE_CATALOG).length + ids.length);

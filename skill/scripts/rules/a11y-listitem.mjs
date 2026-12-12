@@ -18,7 +18,7 @@ export default defineRule({
     rationale: "Outside a list, an <li> loses its list-item semantics, so screen readers announce neither the list nor how many items it has.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

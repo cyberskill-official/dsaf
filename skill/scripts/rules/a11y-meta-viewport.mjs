@@ -36,7 +36,7 @@ export default defineRule({
     rationale: "Low-vision users pinch-zoom text on phones; a viewport that disables zoom or caps it below 200% removes the only way some of them can read the page.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
     personaGroup: "zoom",
   },

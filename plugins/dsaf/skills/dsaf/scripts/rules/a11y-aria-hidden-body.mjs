@@ -16,7 +16,7 @@ export default defineRule({
     rationale: "aria-hidden on <body> removes every element from the accessibility tree, so screen-reader users get an empty page while keyboard focus still moves through it.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

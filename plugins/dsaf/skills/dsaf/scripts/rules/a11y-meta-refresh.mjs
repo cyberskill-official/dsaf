@@ -29,7 +29,7 @@ export default defineRule({
     rationale: "A timed refresh or redirect moves users away while they are still reading or filling in a form, and screen-reader users lose their place without warning.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

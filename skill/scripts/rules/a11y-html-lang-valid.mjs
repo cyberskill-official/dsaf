@@ -51,7 +51,7 @@ export default defineRule({
     rationale: "Screen readers pick pronunciation rules from the page language; an unknown tag such as 'english' or 'eng' leaves them guessing or falling back to the wrong voice.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
     personaGroup: "language",
   },

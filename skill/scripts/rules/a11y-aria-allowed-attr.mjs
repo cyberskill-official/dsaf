@@ -69,7 +69,7 @@ export default defineRule({
     rationale: "Assistive technologies ignore or misreport a state that the role does not define, so the selected, pressed or checked state the author meant is never announced.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

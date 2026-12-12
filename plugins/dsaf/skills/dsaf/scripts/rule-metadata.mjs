@@ -67,7 +67,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "A color token whose value is not a color (a 5-digit hex, an out-of-range channel, a malformed color object) breaks every transform that reads it, so consumers get no color or a wrong one.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/dtcg-invalid-dimension": {
     basis: "design-system",
@@ -75,7 +75,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "A dimension token whose value is not a number with a unit cannot be converted to CSS or platform units, so spacing and sizing built on it silently fall back.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/dtcg-type-mismatch": {
     basis: "design-system",
@@ -83,7 +83,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "An alias to a token of another $type hands, for example, a color to a spacing property, so the generated output is invalid even though the alias resolves.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/no-transition-all": {
     basis: "engineering",
@@ -563,7 +563,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "Without a $type, tools cannot validate or transform the value, so the token is skipped or guessed at by every exporter.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/dtcg-legacy-key": {
     basis: "design-system",
@@ -571,7 +571,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "DTCG tools only read $-prefixed properties, so a token written with value/type inside a DTCG file is invisible to them and aliases to it break.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/design-md-missing-primary": {
     basis: "design-system",
@@ -579,7 +579,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "The DESIGN.md spec treats primary as the main brand and action color; without it, agents and exporters have to guess which color drives buttons and links.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/design-md-invalid-color": {
     basis: "design-system",
@@ -587,7 +587,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "A DESIGN.md color whose value is not a color (a hex with a non-hex digit, a 5-digit hex, an unquoted hex read as a YAML comment) gives agents and exporters no usable color, and every component that references it inherits the defect.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/design-md-duplicate-key": {
     basis: "design-system",
@@ -595,7 +595,7 @@ export const LEGACY_RULE_METADATA = {
     rationale: "YAML forbids a key twice in one mapping and parsers disagree on which value wins, so a DESIGN.md with a repeated key carries two conflicting definitions of the same token.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
   },
   "dsaf/ci-soft-skip": {
     basis: "meta",

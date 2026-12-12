@@ -63,7 +63,7 @@ export default defineRule({
       "A grid-aligned value between two steps of the spacing scale (10px between 8px and 12px) still forks the rhythm the scale defines and does not follow scale changes.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["css", "html"],
   },
   properties: SPACING_PROPERTIES,

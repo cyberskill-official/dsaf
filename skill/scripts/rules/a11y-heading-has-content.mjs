@@ -54,7 +54,7 @@ export default defineRule({
     rationale: "Screen-reader users move through a page heading by heading; an empty heading is announced as a heading with no name, which breaks the outline and wastes a stop.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

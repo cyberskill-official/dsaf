@@ -13,7 +13,7 @@ export default defineRule({
     rationale: "Screen readers announce an unnamed <object> as an unlabelled embedded object, so users cannot tell whether the PDF, video or image it shows matters to them.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

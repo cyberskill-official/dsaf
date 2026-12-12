@@ -105,7 +105,7 @@ export default defineRule({
       "A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.",
     fixable: true,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["css", "html"],
     personaGroup: "color-token",
   },

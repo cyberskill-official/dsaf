@@ -16,7 +16,7 @@ export default defineRule({
     rationale: "Each linked region of an image map is announced as a link; without alt text screen readers read the URL or nothing, so users cannot tell where it goes.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {

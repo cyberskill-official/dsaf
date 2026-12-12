@@ -15,7 +15,7 @@ export default defineRule({
     rationale: "Screen readers announce the cells named in headers when users move through a data table; an id that points nowhere, or outside the table, leaves the cell without its headers.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
     personaGroup: "tables",
   },

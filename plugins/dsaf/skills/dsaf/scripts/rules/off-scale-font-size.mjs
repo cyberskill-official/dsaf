@@ -55,7 +55,7 @@ export default defineRule({
       "A font size between the steps of the type scale breaks the typographic hierarchy and multiplies one-off sizes that do not follow scale changes.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["css", "html"],
   },
   properties: ["font-size", "font"],

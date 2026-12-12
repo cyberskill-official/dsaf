@@ -13,7 +13,7 @@ export default defineRule({
     rationale: "role='img' tells screen readers there is an image to describe; it does not take its name from its content, so without a label users hear only 'image'.",
     fixable: false,
     maturity: "experimental",
-    since: "2026.12.5",
+    since: "2026.12.6",
     domains: ["jsx", "html"],
   },
   create(context) {
