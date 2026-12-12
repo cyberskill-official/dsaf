@@ -5,4 +5,4 @@
  * scripts/bump-version.mjs rewrites the literal on release, and its --check fails if any *_VERSION constant in
  * skill/scripts is not this value.
  */
-export const DSAF_VERSION = "2026.12.5";
+export const DSAF_VERSION = "2026.12.6";

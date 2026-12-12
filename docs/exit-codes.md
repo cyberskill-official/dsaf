@@ -143,7 +143,7 @@ Expressions resolved only at runtime (props, component state, function calls, co
 
 ```bash
 set +e
-npx -y @cyberskill/dsaf@2026.12.5 check . --sarif dsaf.sarif
+npx -y @cyberskill/dsaf@2026.12.6 check . --sarif dsaf.sarif
 code=$?
 set -e
 case "$code" in

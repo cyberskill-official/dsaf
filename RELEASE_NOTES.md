@@ -85,6 +85,27 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - The skill references name Firefox next to Chromium and WebKit for `--browser` and list the 20 WAI-ARIA patterns that are checked, 14 of them with keyboard probes.
 - The website is built with VitePress from `docs/`. The reference pages (configuration, exit codes, CI recipes, network and privacy, Node API, JSON Schemas, rule reference, writing a rule, releasing) are now on the site with a sidebar and search, next to a new getting started page. The demo pages, the schema URLs and the images keep their addresses; their files moved to `docs/public/`.
 
+## v2026.12.6 (2026-12-12)
+
+- Merge pull request #36 from cyberskill-official/feat/audit-recommendations
+- fix(changed-lines): ignore line-ending-only differences
+- fix: label this release's rules since 2026.12.6; Windows import in a self-test
+- fix: review findings, false positives on public repos, four experimental rules
+- refactor: move the remaining self-test suites to sibling files
+- feat: --changed-lines for hook check, MCP and the Action; split oversized scan functions
+- feat: custom declarative rules; refactor scanner phases and version source
+- feat: Less, PostCSS and MDX scanning, --changed-lines, wrapper-aware adoption
+- refactor: single-source rule registration and hook self-test extraction
+- feat: static a11y rules, token autofix and a design-system benchmark ratchet
+- feat(rules): token-drift declaration rules, DTCG validation and DESIGN.md checks
+- Merge pull request #35 from cyberskill-official/docs/add-buy-me-a-coffee
+- docs: add Buy Me a Coffee funding links
+- Merge pull request #34 from cyberskill-official/ci/node-26-and-upload-artifact-doc
+- ci: add Node 26 to verify matrix and update upload-artifact doc
+- Merge pull request #33 from cyberskill-official/docs/fix-plugin-install-and-release-branch-docs
+- docs(plugins): fix Claude plugin install syntax and chore/release-* CI branch doc
+- Merge pull request #32 from cyberskill-official/chore/use-chore-release-branch-prefix
+
 ## v2026.12.5 (2026-12-11)
 
 - Merge pull request #30 from cyberskill-official/chore/merge-commits-only

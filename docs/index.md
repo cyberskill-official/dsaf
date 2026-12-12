@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.5
+      - uses: cyberskill-official/dsaf@v2026.12.6
         with:
           target: .
           fail-on-floor: "true"
@@ -189,7 +189,7 @@ See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, stric
 
 | Version | Scope | Channel |
 |---|---|---|
-| **v2026.12.5** | **168 audit rules** (`89` Floor, `61` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Pre-release (`next`) |
+| **v2026.12.6** | **168 audit rules** (`89` Floor, `61` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Pre-release (`next`) |
 
 On `main` / upcoming release (`Unreleased`), DSAF adds this VitePress documentation site and standalone Claude plugin bundle, replaces the third-party benchmark rows with the repeatable 78-page comparison harness above, moves `dsaf/runtime-contrast` labeled-control borders from `Reflex` to `Finish`, and hardens path containment, config/rule-set propagation, and Continuous Integration workflows.
 
