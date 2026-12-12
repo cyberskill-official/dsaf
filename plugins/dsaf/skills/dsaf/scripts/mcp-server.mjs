@@ -723,7 +723,7 @@ async function executeTool(name, args = {}) {
       const rootDir = optString(args, "rootDir");
       const [{ auditDesignMd }, { findGitRoot }] = await Promise.all([import("./audit-design-md.mjs"), import("./ci-report.mjs")]);
       const effRoot = resolveMcpDesignMdRoot(absTarget, rootDir, findGitRoot);
-      return auditDesignMd(absTarget, { rootDir: effRoot });
+      return auditDesignMd(absTarget, { rootDir: effRoot, specOnly: optBool(args, "specOnly") });
     }
     case "dsaf_adoption": {
       const absTarget = resolve(requireTarget(args));

@@ -1,0 +1,15 @@
+{
+  "$description": "Alias to a DTCG 2025.10 dimension object.",
+  "space": {
+    "$type": "dimension",
+    "base": {
+      "$value": {
+        "value": 8,
+        "unit": "px"
+      }
+    },
+    "gap": {
+      "$value": "{space.base}"
+    }
+  }
+}

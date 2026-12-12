@@ -14,7 +14,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { CLI_COMMANDS, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "../skill/scripts/command-manifest.mjs";
+import { CLI_COMMANDS, cliUsage, MANIFEST_VERSION, MCP_TOOL_DEFINITIONS } from "../skill/scripts/command-manifest.mjs";
 import { renderHtmlReport } from "../skill/scripts/generate-html-report.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -341,7 +341,7 @@ function main() {
     process.exit(2);
   }
   if (values.help) {
-    console.log("Usage: node scripts/verify-repo.mjs [--help]");
+    console.log(cliUsage("Usage: node scripts/verify-repo.mjs [--help]"));
     process.exit(0);
   }
   if (positionals.length > 0) {

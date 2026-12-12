@@ -1,0 +1,4 @@
+/* Literals exactly on the scale are duplicates, not drift (same policy as dsaf/off-grid-spacing); 1.25rem is 20px. */
+.card { font-size: 14px; }
+.card__title { font-size: 20px; }
+.card__body { font-size: 1rem; }

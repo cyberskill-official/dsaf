@@ -161,6 +161,22 @@ export const CLI_COMMANDS = {
   },
 };
 
+/**
+ * A script's usage text as the user invoked it. bin/dsaf.mjs sets DSAF_CLI_COMMAND; when this process is that command's
+ * script, `node <script> [default args]` reads `dsaf <command>`. A direct `node skill/scripts/<file>.mjs` run, or a
+ * script that only inherited the variable from a parent command, keeps the script form.
+ */
+export function cliUsage(text, env = process.env, argv1 = process.argv[1]) {
+  const cmd = env.DSAF_CLI_COMMAND;
+  const entry = cmd && Object.hasOwn(CLI_COMMANDS, cmd) ? CLI_COMMANDS[cmd] : null;
+  if (!entry || !argv1 || !resolve(argv1).replace(/\\/g, "/").endsWith(`/${entry.script}`)) return String(text);
+  const scriptForm = `node ${entry.script}`;
+  const withDefaults = entry.defaultArgs?.length ? `${scriptForm} ${entry.defaultArgs.join(" ")}` : null;
+  let out = String(text);
+  if (withDefaults) out = out.split(withDefaults).join(`dsaf ${cmd}`);
+  return out.split(scriptForm).join(`dsaf ${cmd}`);
+}
+
 export const CHECK_VALUE_FLAGS = new Set([
   "--scope",
   "--out",
@@ -393,6 +409,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         target: { type: "string", description: "Path to DESIGN.md file or workspace directory containing DESIGN.md." },
         rootDir: { type: "string", description: "Optional workspace root directory for path containment and relative reporting." },
+        specOnly: { type: "boolean", description: "Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes); same as --spec-only." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -640,6 +657,19 @@ function runSelfTest() {
   assert.match(helpText, /\bds-manifest\b/);
   assert.match(helpText, /\brules\b/);
   assert.match(helpText, /\binspect\b/);
+
+  // Usage text names `dsaf <command>` only inside that command's own script process.
+  const REPO_ROOT_FOR_TEST = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  const pipeUsage = "Usage: node skill/scripts/audit-pipeline.mjs <target> [--json]";
+  const pipeArgv1 = join(REPO_ROOT_FOR_TEST, "skill/scripts/audit-pipeline.mjs");
+  assert.equal(cliUsage(pipeUsage, { DSAF_CLI_COMMAND: "check" }, pipeArgv1), "Usage: dsaf check <target> [--json]");
+  assert.equal(cliUsage(pipeUsage, {}, pipeArgv1), pipeUsage, "direct node run keeps the script form");
+  assert.equal(cliUsage(pipeUsage, { DSAF_CLI_COMMAND: "tokens" }, pipeArgv1), pipeUsage, "an inherited command of another script changes nothing");
+  assert.equal(
+    cliUsage("  node skill/scripts/ds-manifest.mjs --mode rules [--for <p>]\n  node skill/scripts/ds-manifest.mjs [target]", { DSAF_CLI_COMMAND: "rules" }, join(REPO_ROOT_FOR_TEST, "skill/scripts/ds-manifest.mjs")),
+    "  dsaf rules [--for <p>]\n  dsaf rules [target]",
+    "a command's default arguments are folded into its name"
+  );
 
   const selfPath = fileURLToPath(import.meta.url);
   const jsonRun = spawnSync(process.execPath, [selfPath, "--json"], { encoding: "utf8" });

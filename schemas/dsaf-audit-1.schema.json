@@ -283,6 +283,16 @@
         },
         "failed": {
           "type": "array"
+        },
+        "generatedCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Files left out of discovery because DSAF wrote them (HTML report with the dsaf generator meta, JSON artifacts with a dsaf-* schema, this run's own output paths). Present only when there are some."
+        },
+        "generated": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional. Paths of those files relative to the scanned directory (first 200)."
         }
       }
     },

@@ -14,7 +14,7 @@
 
 **DSAF** is the **Design System Audit Framework** — an end-to-end, zero-dependency framework for auditing design systems, design tokens, component adoption, visual craft, and live accessibility across web front ends. Run it directly from your terminal, inside AI coding agents as an agent skill and Model Context Protocol (MCP) server, or as an automated quality gate on pull requests.
 
-Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.5` ships **141 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
+Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.5` ships **151 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
 
 Explore before installing: [Documentation Site](https://dsaf.cyberskill.world/) · [Sample HTML Audit Report](https://dsaf.cyberskill.world/demo/sample-report.html) · [Interactive Preview Shell Demo](https://dsaf.cyberskill.world/demo/preview-shell.html)
 
@@ -69,7 +69,7 @@ npx @cyberskill/dsaf check .
 npx @cyberskill/dsaf ./apps/web
 ```
 
-`dsaf check` prints the gate verdict (`PASS` or `FAIL`), active `Floor` (blocking) and `Reflex` (warning) finding counts, a `Files:` coverage summary, and the highest-priority findings. Exit code `0` indicates the gate passed and `1` indicates a gate failure; `2` and `3` indicate input errors or incomplete analysis ([exit codes](#exit-codes-and-coverage)). Pass `--json` for full structured output or `--format dense` for compact agent-ready output.
+`dsaf check` prints the gate verdict (`PASS` or `FAIL`), active `Floor` (blocking) and `Reflex` (warning) finding counts, a `Files:` coverage summary, and the five highest-priority findings, each with its message (offending value and nearest token where there is one). When more findings exist it says how many are hidden and prints the `--format dense` command that lists them all, and it suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix. Exit code `0` indicates the gate passed and `1` indicates a gate failure; `2` and `3` indicate input errors or incomplete analysis ([exit codes](#exit-codes-and-coverage)). Pass `--json` for full structured output or `--format dense` for compact agent-ready output.
 
 To write an offline HTML report alongside structured JSON, Markdown, reconnaissance, and token outputs:
 
@@ -323,7 +323,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 - **Guides:** [Getting Started](docs/getting-started.md) · [Core Concepts & Architecture](docs/concepts.md) · [Design System & Token Auditing](docs/design-system-auditing.md) · [Browser Verification & Visual Craft](docs/browser-verification.md) · [AI Coding Agents & Model Context Protocol](docs/ai-agents.md)
 - **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
-- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (141 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
+- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (151 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
 - **Contributing & Releases:** [Writing a Rule](docs/writing-a-rule.md) · [Releasing & Compatibility](docs/releasing.md) · [Release Notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **Support:** [Support Guide](SUPPORT.md) · [Issues](https://github.com/cyberskill-official/dsaf/issues) · [Buy Me a Coffee](https://buymeacoffee.com/cyberskill)
 

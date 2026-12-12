@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const ENGINE_VERSION = "2026.12.5";
 
@@ -1896,7 +1897,7 @@ function main() {
     process.exit(2);
   }
   if (values.help) {
-    console.log("Usage: node skill/scripts/compute-scorecard.mjs --input <scorecard-input.json> [--format markdown|json] [--json] [--strict-na] [--self-test] [--help]");
+    console.log(cliUsage("Usage: node skill/scripts/compute-scorecard.mjs --input <scorecard-input.json> [--format markdown|json] [--json] [--strict-na] [--self-test] [--help]"));
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());

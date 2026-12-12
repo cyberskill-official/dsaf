@@ -23,7 +23,7 @@ In addition to architectural topology, `dsaf recon` identifies the product's pri
 
 ## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
 
-Every one of DSAF's 141 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+Every one of DSAF's 151 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
 
 | Tier | Default severity | Can it be waived? | Role in quality gates |
 |---|---|---|---|
@@ -50,6 +50,23 @@ Design systems break silently when design tools, token packages, documentation, 
 4. **Documented Intent:** Contrast-verified `DESIGN.md` specifications (`dsaf design-md` and `--brand DESIGN.md`).
 
 When Figma exports are unavailable, DSAF automatically degrades to two-vertex (**Defined vs. Shipped**) or three-vertex (**Defined vs. Shipped vs. Documented Intent**) verification without fabricating design data.
+
+### Scale-aware drift: `exact`, `near`, `novel`
+
+Each hardcoded color, spacing, or radius finding is compared with the values the project already defines (CSS custom properties and design tokens) and gets a `scaleClass`. Findings in the `near` and `exact` classes also carry `nearestToken`, and the message shows the distance, for example `(near --color-primary, ΔE=0.0017)`.
+
+Color distance is ΔE<sub>OK</sub>: the Euclidean distance between the two colors in the OKLab color space, with lightness `L` on its native `0` to `1` scale. Identical colors give `0`, black against white gives `1`, and most visibly different pairs fall between `0.02` and `0.5`. Tools that report CIE ΔE values (ΔE76 or CIEDE2000) put lightness on a `0` to `100` scale, so their numbers are roughly 100 times larger and are computed with different formulas: DSAF's `0.0017` and another tool's `0.2` can describe the same pair. Compare DSAF values only with other DSAF values.
+
+| `scaleClass` | Color | Spacing and radius |
+|---|---|---|
+| `exact` | ΔE<sub>OK</sub> at most `0.0001` (or the same 8-bit sRGB value) and alpha within `0.01` of a defined color. | Within `0.01px` of a defined value. |
+| `near` | The closest defined color with ΔE<sub>OK</sub> at most `0.04` and alpha within `0.05`; the message shows `ΔE=<distance>`. | The closest defined value within `2px`; the message shows `Δ=<n>px`. |
+| `novel` | No defined color within ΔE<sub>OK</sub> `0.04`. | No defined value within `2px`. |
+| `unresolved` | The value could not be read as a static color (for example it depends on a runtime variable). | The value could not be converted to pixels. |
+
+A `near` finding usually means the token exists and the hardcoded value is a copy that drifted. A `novel` finding is a value the design system does not have yet.
+
+Files DSAF wrote itself never count as project source or as a token source, wherever they are saved: the HTML report carries a `<meta name="generator" content="dsaf ...">` tag, every JSON artifact starts with a `"schema": "dsaf-..."` key, and the current run's own `--out`, `--html`, `--sarif` and other report paths are left out as well. Such files are counted as `files.generatedCount` and listed in `files.generated` of the JSON output; the `dsaf check` summary reports them as `N DSAF report files ignored`.
 
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
 

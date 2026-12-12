@@ -49,7 +49,8 @@ import {
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, isDesignSystemLibraryName } from "./recon.mjs";
-import { applyConfigRules, compileLinearGlob, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const ADOPTION_VERSION = "2026.12.5";
 
@@ -532,6 +533,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       const realFile = resolvedEntry || safeReal(full);
       if (!isWithinDir(rootReal, realFile)) continue;
       if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
+      if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
       const realRel = toPosix(relative(rootReal, realFile));
       if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
       const rel = toPosix(relative(scanRoot, full));
@@ -3180,7 +3182,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]");
+    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]"));
     process.exit(0);
   }
   if (values["self-test"]) {

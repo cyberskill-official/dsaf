@@ -204,6 +204,27 @@ export const RULE_CATALOG = {
     shortDescription: "Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).",
     help: "Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60).",
   },
+  "dsaf/dtcg-invalid-color": {
+    id: "dsaf/dtcg-invalid-color",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG color token value cannot be parsed as a color.",
+    help: "Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex.",
+  },
+  "dsaf/dtcg-invalid-dimension": {
+    id: "dsaf/dtcg-invalid-dimension",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG dimension token value is not a dimension.",
+    help: "Use a number with a unit (\"16px\", \"1rem\"), 0, or a DTCG dimension object { value: <number>, unit: \"px\" | \"rem\" }.",
+  },
+  "dsaf/dtcg-type-mismatch": {
+    id: "dsaf/dtcg-type-mismatch",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG alias points at a token of a different $type.",
+    help: "Point the alias at a token of the same $type, or change the token's $type to match its target.",
+  },
   "dsaf/no-transition-all": {
     id: "dsaf/no-transition-all",
     tier: "floor",
@@ -408,6 +429,34 @@ export const RULE_CATALOG = {
     defaultLevel: "warning",
     shortDescription: "Tailwind v4 utility has no @theme variable in the namespace that generates it.",
     help: "Declare the value under its Tailwind v4 namespace in @theme (--color-*, --spacing-*, --radius-*, --text-*) or use a utility the theme defines.",
+  },
+  "dsaf/named-color": {
+    id: "dsaf/named-color",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Named CSS color (red, blue, ...) used as a value outside token definitions.",
+    help: "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported.",
+  },
+  "dsaf/off-scale-font-size": {
+    id: "dsaf/off-scale-font-size",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Raw font-size literal that is not on the project's type scale.",
+    help: "Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.",
+  },
+  "dsaf/off-scale-z-index": {
+    id: "dsaf/off-scale-z-index",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Raw z-index literal that is not on the project's z-index scale.",
+    help: "Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported, and values of 9999 or more are left to dsaf/css-proliferation.",
+  },
+  "dsaf/style-object-color": {
+    id: "dsaf/style-object-color",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Hardcoded color in a plain JS/TS style object.",
+    help: "Replace the hex or rgb()/hsl()/oklch() literal with a token reference (var(--color-*) or the theme object). An object counts as a style object only when every key is a CSS property or nested selector and it holds at least two CSS properties; values already reported as dsaf/hardcoded-color (style={{}}, sx, styled, css) are not reported again.",
   },
   "dsaf/waiver-reason-weak": {
     id: "dsaf/waiver-reason-weak",
@@ -618,6 +667,27 @@ export const RULE_CATALOG = {
     defaultLevel: "warning",
     shortDescription: "Token-like hex or CSS dimension literal placed under an unrecognized DESIGN.md YAML key.",
     help: "Move color/dimension values into colors, spacing, rounded, or typography token groups.",
+  },
+  "dsaf/dtcg-missing-type": {
+    id: "dsaf/dtcg-missing-type",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DTCG token has no $type on itself or any ancestor group.",
+    help: "Add \"$type\" to the token or to its group so tools know how to validate and transform the value.",
+  },
+  "dsaf/dtcg-legacy-key": {
+    id: "dsaf/dtcg-legacy-key",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Legacy un-prefixed value/type key mixed into a DTCG token file.",
+    help: "Rename \"value\" to \"$value\" and \"type\" to \"$type\"; DTCG tools ignore keys without the $ prefix.",
+  },
+  "dsaf/design-md-missing-primary": {
+    id: "dsaf/design-md-missing-primary",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DESIGN.md colors define no primary color.",
+    help: "Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`.",
   },
   "dsaf/ci-soft-skip": {
     id: "dsaf/ci-soft-skip",
@@ -22761,7 +22831,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 141, "Expected 141 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
     }
 
     // Wave 7: Mode S Enterprise, Motion Recipe, 5-Way Parity & llms.txt RULE_CATALOG checks (86 -> 95 rules)
@@ -22782,7 +22852,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 141, "Expected 141 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
     }
 
     // Wave 8: WCAG 1.4.10 400% Reflow & Shadow DOM ::part() RULE_CATALOG checks (95 -> 97 rules)
@@ -22796,7 +22866,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 141, "Expected 141 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
     }
 
     // Wave 9: Runtime table headers & 26 static HTML/JSX a11y RULE_CATALOG checks (97 -> 124 rules)
@@ -22835,7 +22905,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, "floor", `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, "error", `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 141, "Expected 141 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
     }
 
     // Audit round 1 regressions: applyIgnores honours profile/config rules, applyGateProfile accepts string ruleSet,

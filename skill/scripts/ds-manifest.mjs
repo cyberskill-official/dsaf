@@ -31,6 +31,7 @@ import { extractChangedFiles } from "./classify-visual-diff.mjs";
 import { discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 const {
   RULE_CATALOG,
@@ -90,6 +91,11 @@ export const RULE_DOMAIN_META = {
   "dsaf/dtcg-circular-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-unresolved-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-contrast-fail": { domains: ["tokens"] },
+  "dsaf/dtcg-invalid-color": { domains: ["tokens"] },
+  "dsaf/dtcg-invalid-dimension": { domains: ["tokens"] },
+  "dsaf/dtcg-type-mismatch": { domains: ["tokens"] },
+  "dsaf/dtcg-missing-type": { domains: ["tokens"] },
+  "dsaf/dtcg-legacy-key": { domains: ["tokens"] },
   "dsaf/no-transition-all": { domains: ["css", "jsx", "html"] },
   "dsaf/no-layout-transition": { domains: ["css", "jsx", "html"] },
   "dsaf/no-100vw": { domains: ["css", "jsx", "html"] },
@@ -130,6 +136,10 @@ export const RULE_DOMAIN_META = {
   "dsaf/off-grid-spacing": { domains: ["css", "jsx", "html"] },
   "dsaf/tailwind-arbitrary": { domains: ["css", "jsx", "html"] },
   "dsaf/tailwind-theme-contract": { domains: ["css", "jsx", "html"] },
+  "dsaf/named-color": { domains: ["css", "html"] },
+  "dsaf/off-scale-font-size": { domains: ["css", "html"] },
+  "dsaf/off-scale-z-index": { domains: ["css", "html"] },
+  "dsaf/style-object-color": { domains: ["jsx"] },
   "dsaf/waiver-reason-weak": { domains: ["css", "jsx", "html", "config"] },
   "dsaf/waiver-expired": { domains: ["config"] },
   "dsaf/waiver-malformed": { domains: ["css", "jsx", "html", "config"] },
@@ -173,6 +183,7 @@ export const RULE_DOMAIN_META = {
   "dsaf/design-md-broken-ref": { domains: ["design-md"] },
   "dsaf/design-md-orphan-token": { domains: ["design-md"] },
   "dsaf/design-md-token-like-ignored": { domains: ["design-md"] },
+  "dsaf/design-md-missing-primary": { domains: ["design-md"] },
   "dsaf/design-md-section-order": { domains: ["design-md"] },
   "dsaf/token-cvd-indistinct": { domains: ["tokens", "design-md"] },
   "dsaf/token-grade-contrast": { domains: ["tokens"] },
@@ -1541,7 +1552,7 @@ function formatOutputPayload(payload, format, repoRoot = null) {
 }
 
 function printHelp() {
-  console.log(`DSAF v${DS_MANIFEST_VERSION} — DS Machine Manifest & Concern-Routed Rules
+  console.log(cliUsage(`DSAF v${DS_MANIFEST_VERSION} — DS Machine Manifest & Concern-Routed Rules
 
 Usage:
   node skill/scripts/ds-manifest.mjs [target] [--json] [--format dense|json|markdown] [--out <file>]
@@ -1560,7 +1571,7 @@ Options:
   --json             Alias for --format json
   --out <file>       Write output cleanly to file
   --self-test        Run deterministic unit tests
-  -h, --help         Show this help`);
+  -h, --help         Show this help`));
 }
 
 function runSelfTest() {

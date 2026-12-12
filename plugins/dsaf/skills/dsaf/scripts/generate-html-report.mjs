@@ -13,6 +13,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { dsafGeneratorMetaTag, isDsafGeneratedText } from "./config.mjs";
 import { safeErr } from "./term-safe.mjs";
 
 export const HTML_REPORT_VERSION = "2026.12.5";
@@ -255,6 +256,7 @@ export function renderHtmlReport(summary, opts = {}) {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  ${dsafGeneratorMetaTag(HTML_REPORT_VERSION)}
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <script>
@@ -961,6 +963,7 @@ function runSelfTest() {
   assert.doesNotMatch(html, /aria-controls=/, "Tabs must omit aria-controls per modern tabs guidance");
   assert.match(html, /clip-path:\s*inset\(50%\)/, "Skip link must hide via clip-path instead of off-screen left coordinate");
   assert.doesNotMatch(html, /left:\s*-9999px/, "Skip link must not trigger mobile clippedTargets via -9999px");
+  assert.ok(isDsafGeneratedText(html.slice(0, 1024), ".html"), "Report must carry the dsaf generator meta in its first bytes so later scans skip it");
 
   const safeHtml = renderHtmlReport(baseSummary, { previewHref: "./preview-shell.html" });
   assert.match(safeHtml, /href="\.\/preview-shell\.html"/, "Relative previewHref must render");

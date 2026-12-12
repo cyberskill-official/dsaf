@@ -11,6 +11,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isDirectCliEntry } from "./ci-report.mjs";
+import { CLI_COMMANDS, cliUsage } from "./command-manifest.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
@@ -40,6 +41,11 @@ const REQUIRED_FILES = [
   "scripts/rule-api.mjs",
   "scripts/rules/index.mjs",
   "scripts/rules/a11y-no-distracting-elements.mjs",
+  "scripts/rules/named-color.mjs",
+  "scripts/rules/off-scale-font-size.mjs",
+  "scripts/rules/off-scale-z-index.mjs",
+  "scripts/rules/style-object-color.mjs",
+  "scripts/js-style-objects.mjs",
   "scripts/setup.mjs",
   "scripts/update-check.mjs",
   "scripts/update.mjs",
@@ -179,7 +185,7 @@ function main() {
     process.exit(2);
   }
   if (values.help) {
-    console.log("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]");
+    console.log(cliUsage("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]"));
     process.exit(0);
   }
   if (positionals.length > 0) {
@@ -322,6 +328,16 @@ function main() {
     if (hRes.status !== 0 || !(hRes.stdout || "").includes("Usage: dsaf")) {
       console.error(`ERROR: bin/dsaf.mjs help failed (status=${hRes.status})`);
       process.exit(1);
+    }
+    // Through the dsaf CLI, every command's --help names `dsaf <command>`, never an internal script path.
+    for (const [cmd, info] of Object.entries(CLI_COMMANDS)) {
+      if (!existsSync(resolve(SKILL_DIR, "..", info.script))) continue; // repository-only scripts are not in npm installs
+      const cmdHelp = spawnSync(process.execPath, [binCliPath, cmd, "--help"], { encoding: "utf8", env: cliEnv, timeout: 60_000 });
+      const helpOut = `${cmdHelp.stdout || ""}${cmdHelp.stderr || ""}`;
+      if (cmdHelp.status !== 0 || /node (?:skill\/)?scripts\/[\w-]+\.mjs/.test(helpOut)) {
+        console.error(`ERROR: dsaf ${cmd} --help must exit 0 and show 'dsaf ${cmd}' usage, not a script path (status=${cmdHelp.status})`);
+        process.exit(1);
+      }
     }
     const badRes = spawnSync(process.execPath, [binCliPath, "version", "--bogus"], { encoding: "utf8", env: cliEnv });
     if (badRes.status !== 2) {

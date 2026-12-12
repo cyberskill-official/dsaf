@@ -1,0 +1,17 @@
+{
+  "$description": "A dimension token aliasing a color.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "600": {
+        "$value": "#1d4ed8"
+      }
+    }
+  },
+  "space": {
+    "$type": "dimension",
+    "md": {
+      "$value": "{color.blue.600}"
+    }
+  }
+}

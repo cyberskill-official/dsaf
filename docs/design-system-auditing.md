@@ -13,7 +13,7 @@ npx @cyberskill/dsaf tokens . --json --out audit-output/tokens.json
 
 ### What `dsaf tokens` checks
 
-- **W3C Design Tokens Community Group (DTCG) conformance:** Validates `$value` and `$type` schemas, resolves `{alias}` and `$ref` chains, and blocks circular (`dsaf/dtcg-circular-ref`) or unresolved (`dsaf/dtcg-unresolved-ref`) references at the `Floor` tier.
+- **W3C Design Tokens Community Group (DTCG) conformance:** Validates `$value` and `$type` schemas, resolves `{alias}` and `$ref` chains, and blocks circular (`dsaf/dtcg-circular-ref`) or unresolved (`dsaf/dtcg-unresolved-ref`) references at the `Floor` tier. Experimental value checks report color tokens that are not colors (`dsaf/dtcg-invalid-color`), dimension tokens that are not dimensions (`dsaf/dtcg-invalid-dimension`), aliases to a token of another `$type` (`dsaf/dtcg-type-mismatch`), tokens with no `$type` (`dsaf/dtcg-missing-type`), and un-prefixed `value`/`type` keys mixed into a DTCG file (`dsaf/dtcg-legacy-key`). Both the string syntax (`"#1d4ed8"`, `"16px"`) and the DTCG 2025.10 object syntax (`{ "colorSpace": "srgb", "components": [...] }`, `{ "value": 16, "unit": "px" }`) are accepted.
 - **Light, dark, and `light-dark()` contrast parity:** Verifies semantic foreground-on-surface pairs meet Web Content Accessibility Guidelines (WCAG) 2.2 Level AA (`4.5:1` minimum for normal text, `3.0:1` for non-text boundaries) and reports Accessible Perceptual Contrast Algorithm (APCA) lightness contrast (`|Lc|`) warnings across both light and dark modes, including `light-dark(lightExpr, darkExpr)` expressions, `oklch()`, and `color(display-p3 ...)` wide-gamut colors.
 - **Role-specific contrast checks:**
   - **Syntax punctuation (`dsaf/token-syntax-contrast`, `Floor`):** Syntax and code punctuation tokens must reach at least `4.5:1` contrast against code surfaces in light and dark themes.
@@ -43,11 +43,14 @@ A root `DESIGN.md` file captures architectural intent that raw color tokens cann
 ```bash
 npx @cyberskill/dsaf design-md .
 npx @cyberskill/dsaf design-md . --fix-order
+npx @cyberskill/dsaf design-md . --spec-only
 npx @cyberskill/dsaf design-md export DESIGN.md --format tailwind-v4 --out src/tokens.css
 npx @cyberskill/dsaf design-md diff main/DESIGN.md feature/DESIGN.md --json
 ```
 
-Beyond frontmatter alias validation and WCAG/APCA contrast checks (`dsaf/design-md-contrast-fail` at `Floor`, `dsaf/design-md-broken-ref` for invalid relative links or `#anchor` targets), DSAF audits seven completeness dimensions:
+Beyond frontmatter alias validation and WCAG/APCA contrast checks (`dsaf/design-md-contrast-fail` at `Floor`, covering semantic color pairs and every component that sets both `textColor` and `backgroundColor`; `dsaf/design-md-broken-ref` for invalid relative links or `#anchor` targets), DSAF warns when `colors` defines no `primary` (`dsaf/design-md-missing-primary`, experimental).
+
+DSAF also runs checks that go beyond the DESIGN.md spec: light/dark parity, interactive state tokens, a reduced-motion contract, RTL guidance, a focus ring contract, and seven completeness dimensions. Each is reported as a `dsaf/design-md-incomplete` note that says it is a DSAF extension. Pass `--spec-only` (MCP: `specOnly: true`) to skip them when you only want conformance with the spec. The seven completeness dimensions are:
 
 1. **Font Substitutes:** Fallback font stacks and optical size/spacing compensation metrics.
 2. **Photography Geometry:** Aspect ratios, cropping (`object-fit`, `object-position`), edge radii, and text-over-image contrast contracts.

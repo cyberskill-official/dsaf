@@ -17,11 +17,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { resolveJobs, startWorkers } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { elementVisitor } from "./rule-api.mjs";
+import { declarationVisitor, elementVisitor } from "./rule-api.mjs";
 import "./rules/index.mjs";
+import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -2521,6 +2522,9 @@ const TW_ARB_COLOR_RE = new RegExp(
 );
 const TW_ARB_SPACE_RE =
   /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\s_]*-?\d+(?:\.\d+)?px\]!?)/gi;
+// Arbitrary px font sizes (text-[11px], text-[length:11px], [font-size:11px]); var()/theme references and rem stay allowed, as for spacing.
+export const TW_ARB_FONT_SIZE_RE =
+  /(?<=^|[\s"'`:!])(text-\[(?:length:)?(?:\d+(?:\.\d+)?|\.\d+)px\](?:\/[^\s"'`;\]]+\]?)?!?|\[font-size:[\s_]*(?:\d+(?:\.\d+)?|\.\d+)px\]!?)/gi;
 const REFLEX_HEX_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const REFLEX_IMP_RE = /!\s*important\b/gi;
 function scanTwHashVariantSpans(src) {
@@ -2629,6 +2633,7 @@ const FLOOR_EVALUATED_RULES = [
 // (dsaf/a11y-landmark-main is Reflex: see REFLEX rule lists / RULE_CATALOG)
 const REFLEX_EVALUATED_RULES_BASE = [
   "dsaf/hardcoded-color",
+  "dsaf/style-object-color",
   "dsaf/important-override",
   "dsaf/tailwind-arbitrary",
   "dsaf/no-unguarded-ime-keydown",
@@ -14712,6 +14717,9 @@ export function projectLitHtmlTemplates(src) {
   return out;
 }
 
+// Modules that define style values rather than use them: tokens.ts, theme/index.ts, colors.js, button.theme.ts ...
+const JS_STYLE_DEFINITION_FILE_RE = /(?:^|\/)(?:design-)?(?:tokens?|themes?|palettes?|colou?rs?)(?:\/|[.-][^/]*$)|[.-](?:tokens?|theme)\.[cm]?[jt]sx?$/i;
+
 export function scanUiContent(raw, filePath, options = {}) {
   const tier = String(options.tier || "floor").toLowerCase();
   const effectiveProfile = options.profile || options.config?.profile || options.defaultProfile || "strict";
@@ -20212,6 +20220,16 @@ export function scanUiContent(raw, filePath, options = {}) {
             message: `Tailwind arbitrary bracket utility \`${m[1]}\`; bind to theme tokens.`,
           });
         }
+        for (const m of twSurface.matchAll(TW_ARB_FONT_SIZE_RE)) {
+          findings.push({
+            file: filePath,
+            line: offsetToLine(twSurface, m.index),
+            ruleId: "dsaf/tailwind-arbitrary",
+            tier: "reflex",
+            severity: "warning",
+            message: `Tailwind arbitrary bracket utility \`${m[1]}\`; bind to theme tokens.`,
+          });
+        }
       }
       scanTwSurfaceWave1({
         twSurface,
@@ -20385,6 +20403,37 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
   }
 
+  // rule-api `declaration` surface, file-scan side: plain JS/TS style objects (rules that read "js-object" declarations).
+  // Token and theme modules define the values; a line that already has a dsaf/hardcoded-color finding (style={{}}, sx,
+  // styled, css) is not reported twice.
+  if (
+    includeReflex &&
+    !isStyle &&
+    !sfcCommentOpts.isMarkupSfc &&
+    !options.litProjection &&
+    !/\.d\.[cm]?ts$/i.test(filePath) &&
+    !JS_STYLE_DEFINITION_FILE_RE.test(String(filePath).replace(/\\/g, "/"))
+  ) {
+    const jsDeclFindings = [];
+    const visitJsDecl = declarationVisitor({ filePath, findings: jsDeclFindings, lineOf: (o) => offsetToLine(cleanComments, o), sources: ["js-object"] });
+    if (visitJsDecl.ruleIds.length > 0 && cleanComments.includes(":")) {
+      let objSurface = cleanComments;
+      const prose = fullMarkupCtx?.proseSpans || [];
+      if (prose.length > 0) {
+        const chars = objSurface.split("");
+        for (const [a, b] of prose) for (let k = a; k < b && k < chars.length; k++) if (chars[k] !== "\n") chars[k] = " ";
+        objSurface = chars.join("");
+      }
+      for (const d of extractJsStyleObjectDeclarations(objSurface)) {
+        visitJsDecl({ property: d.property, rawProperty: d.rawProperty, value: d.value, important: false, start: d.valueStart, line: offsetToLine(cleanComments, d.valueStart), source: "js-object" });
+      }
+      if (jsDeclFindings.length > 0) {
+        const colorLines = new Set(findings.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line));
+        for (const f of jsDeclFindings) if (!colorLines.has(f.line)) findings.push(f);
+      }
+    }
+  }
+
   const LIT_WAIVER_META = new Set(["dsaf/unused-ignore", "dsaf/waiver-malformed", "dsaf/floor-waiver-rejected", "dsaf/waiver-reason-weak"]);
   const litMetaActive = [];
   const litWaived = [];
@@ -20552,6 +20601,8 @@ export function collectUiFiles(targetPath, options = {}) {
   const noteExcluded = (p) => Array.isArray(options.excluded) && options.excluded.push(p);
   const noteSkipped = (p, reason) => Array.isArray(options.skipped) && options.skipped.push({ path: p, reason });
   const noteFailed = (p, reason) => Array.isArray(options.failed) && options.failed.push({ path: p, reason });
+  // DSAF's own HTML report (generator meta) is never project source, wherever it was written.
+  const isGenerated = (full, rel) => isDsafGeneratedFile(full) && (Array.isArray(options.generated) && options.generated.push(rel), true);
   if (st.isFile()) {
     const relFile = basename(abs);
     if (!UI_EXTS.has(extname(abs).toLowerCase()) && Array.isArray(options.skipped)) {
@@ -20609,6 +20660,7 @@ export function collectUiFiles(targetPath, options = {}) {
         noteExcluded(rel);
         continue;
       }
+      if (isGenerated(full, rel)) continue;
       let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
       if (isSym === null) {
         try {
@@ -20710,7 +20762,7 @@ export function collectUiFiles(targetPath, options = {}) {
         if (isSym && !isInsideRoot(realFile)) continue;
         const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
         if (isExcludedRelPath(rel, false) || isExcludedRelPath(realRel, false)) noteExcluded(rel);
-        else {
+        else if (!isGenerated(full, rel)) {
           const fileKey = normKey(realFile);
           if (isSym) {
             symFiles.push({ full, rel, fileKey });
@@ -24695,8 +24747,11 @@ function runSelfTest() {
       assert.equal(twMulti.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 3, "R58 #6: multi-token TW arbitrary colors must emit 3 tailwind-arbitrary findings");
       assert.equal(twMulti.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, "R58 #6: multi-token TW arbitrary colors must not double-count as hardcoded-color");
 
+      // A px font size is an arbitrary type-scale value since 2026.12.5 (dsaf/tailwind-arbitrary); a var() length is not.
+      const twFont = scanUiContent('<p className="text-[14px] text-[length:var(--fs)] text-(--fs) text-sm" />\n', "TwFont.tsx", { tier: "reflex" });
+      assert.deepEqual(twFont.active.map((f) => f.ruleId), ["dsaf/tailwind-arbitrary"], "text-[14px] is reported once; var() and theme font sizes stay clean");
       const twClean = scanUiContent(
-        '<div className="text-[14px] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[light-dark(var(--a),var(--b))]" />\n',
+        '<div className="text-[length:var(--fs)] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[light-dark(var(--a),var(--b))]" />\n',
         "TwClean.tsx",
         { tier: "reflex" },
       );
@@ -31095,12 +31150,14 @@ export function startCheckTarget(target, options = {}) {
   const excluded = [];
   const skipped = [];
   const failed = [];
+  const generated = [];
   const files = collectUiFiles(target, {
     includeDemos: Boolean(options.includeDemos),
     precollectedFiles: options.precollectedFiles,
     excluded,
     skipped,
     failed,
+    generated,
   });
   // D4: `ignores` from dsaf.config.json, matched against paths relative to the config file's directory.
   const cfg = options.config || null;
@@ -31176,10 +31233,10 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, ctx, pool, hasTierTransform }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform }) {
   let analysed = 0;
   let allActive = [];
   let allWaived = [];
@@ -31275,6 +31332,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     skipped: skipped.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
     failedCount: failed.length,
     failed: failed.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
+    // DSAF's own reports found in the target (present only when there are some, so other output stays unchanged).
+    ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
   };
   return {
     filesScanned: files.length,
@@ -31766,6 +31825,7 @@ function main() {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
+    if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (they carry DSAF's generator marker); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {
       console.log(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);

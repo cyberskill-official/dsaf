@@ -1,0 +1,25 @@
+{
+  "$description": "Two components, and a non-numeric component.",
+  "color": {
+    "$type": "color",
+    "a": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          1
+        ]
+      }
+    },
+    "b": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          "red",
+          1
+        ]
+      }
+    }
+  }
+}

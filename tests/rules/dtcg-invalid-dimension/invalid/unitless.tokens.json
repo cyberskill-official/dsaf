@@ -1,0 +1,9 @@
+{
+  "$description": "A non-zero dimension needs a unit.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": 16
+    }
+  }
+}

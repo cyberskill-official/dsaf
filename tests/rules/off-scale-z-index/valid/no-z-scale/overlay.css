@@ -1,0 +1,3 @@
+/* No --z-* tokens: there is no layer scale to drift from. */
+:root { --space-2: 8px; }
+.overlay { z-index: 50; }

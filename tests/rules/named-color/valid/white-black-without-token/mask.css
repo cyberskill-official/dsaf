@@ -1,0 +1,2 @@
+/* No token is exactly white or black: the literals are not duplicates of the design system. */
+.fade { mask-image: linear-gradient(black, transparent); color: white; background: black; }

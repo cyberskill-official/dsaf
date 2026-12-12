@@ -1,0 +1,281 @@
+#!/usr/bin/env node
+/**
+ * Plain JS/TS style objects as CSS declarations, for the `declaration` surface of rule-api.mjs.
+ *
+ *   export const styles = { root: { backgroundColor: "#f1f5f9", borderRadius: 8 } } as const;
+ *
+ * An object literal counts as a style object only when every key is a CSS property (camelCase, vendor-prefixed or a quoted
+ * kebab-case name), a nested selector or at-rule key ("&:hover", ":focus", "@media ..."), or a key whose value is another
+ * object; and it holds at least two CSS property keys, or one CSS property key next to a nested selector. Spreads are
+ * neutral. Anything else (`id`, `label`, `status`, `type`, `x`, methods, TS optional members) disqualifies the object, so
+ * data objects such as `{ label: "red" }`, `{ status: "green" }` or element records stay out.
+ *
+ * Only string literal values are emitted (a template literal without `${}` counts); the caller decides which properties
+ * and values matter. Offsets are into the text given, which must have comments blanked with offsets kept.
+ */
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CSS_PROPERTY_KEYS = new Set(
+  (
+    "accentColor alignContent alignItems alignSelf all animation animationDelay animationDirection animationDuration " +
+    "animationFillMode animationIterationCount animationName animationPlayState animationTimingFunction appearance aspectRatio " +
+    "backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip backgroundColor " +
+    "backgroundImage backgroundOrigin backgroundPosition backgroundRepeat backgroundSize blockSize border borderBlock " +
+    "borderBlockColor borderBlockEnd borderBlockStart borderBottom borderBottomColor borderBottomLeftRadius " +
+    "borderBottomRightRadius borderBottomStyle borderBottomWidth borderCollapse borderColor borderEndEndRadius " +
+    "borderEndStartRadius borderInline borderInlineColor borderInlineEnd borderInlineStart borderLeft borderLeftColor " +
+    "borderLeftStyle borderLeftWidth borderRadius borderRight borderRightColor borderRightStyle borderRightWidth borderSpacing " +
+    "borderStartEndRadius borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius " +
+    "borderTopStyle borderTopWidth borderWidth bottom boxShadow boxSizing caretColor clear clip clipPath color columnGap " +
+    "columnRule columnRuleColor columns content cursor direction display fill fillOpacity filter flex flexBasis " +
+    "flexDirection flexFlow flexGrow flexShrink flexWrap float floodColor font fontFamily fontFeatureSettings fontSize " +
+    "fontStyle fontVariant fontWeight gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd " +
+    "gridColumnGap gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas " +
+    "gridTemplateColumns gridTemplateRows height hyphens inlineSize inset insetBlock insetInline isolation justifyContent " +
+    "justifyItems justifySelf left letterSpacing lightingColor lineClamp lineHeight listStyle listStyleType margin " +
+    "marginBlock marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft " +
+    "marginRight marginTop mask maskImage maxBlockSize maxHeight maxInlineSize maxWidth minBlockSize minHeight " +
+    "minInlineSize minWidth mixBlendMode objectFit objectPosition opacity order outline outlineColor outlineOffset " +
+    "outlineStyle outlineWidth overflow overflowWrap overflowX overflowY overscrollBehavior padding paddingBlock " +
+    "paddingBlockEnd paddingBlockStart paddingBottom paddingInline paddingInlineEnd paddingInlineStart paddingLeft " +
+    "paddingRight paddingTop placeContent placeItems placeSelf pointerEvents position resize right rotate rowGap scale " +
+    "scrollBehavior scrollMargin scrollPadding scrollbarColor scrollbarWidth stopColor stroke strokeDasharray strokeLinecap " +
+    "strokeOpacity strokeWidth tableLayout textAlign textDecoration textDecorationColor textDecorationLine textIndent " +
+    "textOverflow textShadow textTransform textUnderlineOffset top touchAction transform transformOrigin transition " +
+    "transitionDelay transitionDuration transitionProperty transitionTimingFunction translate userSelect verticalAlign " +
+    "visibility whiteSpace width willChange wordBreak wordSpacing wordWrap writingMode zIndex"
+  ).split(" ")
+);
+
+export const toKebabProperty = (key) =>
+  String(key)
+    .replace(/^(Webkit|Moz|O)(?=[A-Z])/, (m) => `-${m.toLowerCase()}`)
+    .replace(/^ms(?=[A-Z])/, "-ms")
+    .replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+
+const toCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+
+function isCssPropertyKey(key, quoted) {
+  if (/^(?:Webkit|Moz|ms)[A-Z][a-zA-Z]+$/.test(key)) return true;
+  if (quoted && /^-?[a-z]+(?:-[a-z]+)+$/.test(key)) return CSS_PROPERTY_KEYS.has(toCamel(key.replace(/^-(?:webkit|moz|ms)-/, "")));
+  return CSS_PROPERTY_KEYS.has(key);
+}
+
+const isNestedSelectorKey = (key) => /^\s*(?:[&:@>+~*[.#]|.*&)/.test(key);
+
+/** Spans of string, template and regex literals, and every balanced `{}` pair in code (not inside a literal). */
+function scanJs(src) {
+  const braces = [];
+  const stack = []; // { kind: "brace", open } | { kind: "tpl-expr" }
+  const modes = ["code"];
+  const brackets = []; // open ( [ { in code, to tell a parameter default `(o = { ... })` from an assignment
+  let lastSig = "";
+  let lastWord = "";
+  let i = 0;
+  const n = src.length;
+  const strEnd = (start, q) => {
+    for (let k = start + 1; k < n; k++) {
+      const c = src[k];
+      if (c === "\\") k++;
+      else if (c === q) return k;
+      else if (c === "\n") return k - 1; // an unterminated quote is JSX prose or broken input: stop at the line end
+    }
+    return n - 1;
+  };
+  const regexEnd = (start) => {
+    let inClass = false;
+    for (let k = start + 1; k < n; k++) {
+      const c = src[k];
+      if (c === "\\") k++;
+      else if (c === "\n") return -1;
+      else if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) return k;
+    }
+    return -1;
+  };
+  while (i < n) {
+    const ch = src[i];
+    if (modes[modes.length - 1] === "tpl") {
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === "`") { modes.pop(); lastSig = "`"; i++; continue; }
+      if (ch === "$" && src[i + 1] === "{") { modes.push("code"); stack.push({ kind: "tpl-expr" }); brackets.push("{"); i += 2; lastSig = "{"; continue; }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; continue; }
+    if (ch === "`") { modes.push("tpl"); i++; continue; }
+    if (ch === "/" && (lastSig === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new)$/.test(lastWord))) {
+      const e = regexEnd(i);
+      if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; continue; }
+    }
+    if (ch === "{") {
+      stack.push({ kind: "brace", open: i, prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=" });
+      brackets.push("{");
+      lastSig = "{";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      const top = stack.pop();
+      brackets.pop();
+      if (top && top.kind === "tpl-expr") {
+        modes.pop();
+        i++;
+        continue;
+      }
+      if (top) braces.push({ open: top.open, close: i, prevSig: top.prevSig, prevWord: top.prevWord, inParen: top.inParen, jsxAttr: top.jsxAttr });
+      lastSig = "}";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let k = i + 1;
+      while (k < n && /[\w$]/.test(src[k])) k++;
+      lastWord = src.slice(i, k);
+      lastSig = "w";
+      i = k;
+      continue;
+    }
+    if (ch === "(" || ch === "[") brackets.push(ch);
+    else if ((ch === ")" || ch === "]") && brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
+    if (!/\s/.test(ch)) {
+      lastSig = ch === "=" && src[i + 1] === ">" ? ">" : ch;
+      if (ch === "=" && src[i + 1] === ">") i++;
+      lastWord = "";
+    }
+    i++;
+  }
+  return braces;
+}
+
+/** Top-level entries of an object body: [{ start, end }] split at depth-0 commas. */
+function splitEntries(src, from, to) {
+  const out = [];
+  let depth = 0;
+  let start = from;
+  for (let k = from; k < to; k++) {
+    const c = src[k];
+    if (c === '"' || c === "'") {
+      for (k++; k < to && src[k] !== c && src[k] !== "\n"; k++) if (src[k] === "\\") k++;
+    } else if (c === "`") {
+      let d = 0;
+      for (k++; k < to; k++) {
+        if (src[k] === "\\") k++;
+        else if (src[k] === "$" && src[k + 1] === "{") { d++; k++; }
+        else if (src[k] === "}" && d > 0) d--;
+        else if (src[k] === "`" && d === 0) break;
+      }
+    } else if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === "," && depth === 0) {
+      out.push({ start, end: k });
+      start = k + 1;
+    }
+  }
+  out.push({ start, end: to });
+  return out;
+}
+
+const ENTRY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)'|(\[[\s\S]*\]))\s*(\??)\s*:\s*/;
+
+/**
+ * Returns [{ property, rawProperty, value, valueStart, quote }] for string-literal values of CSS property keys in
+ * style objects. `property` is kebab-case lowercase; `valueStart` is the offset of the first character inside the quotes.
+ */
+export function extractJsStyleObjectDeclarations(src) {
+  const text = String(src || "");
+  const out = [];
+  for (const b of scanJs(text)) {
+    // `) {` and `=> {` open function bodies; a word other than these keywords before `{` is a statement block or a type.
+    // `(opts = { ... })` is a parameter default: configuration passed in, not a style applied here.
+    // `attr={{ ... }}` is a JSX prop: style={{}} and sx={{}} belong to dsaf/hardcoded-color, other props are not styles.
+    if (b.jsxAttr) continue;
+    if (b.prevSig === ")" || b.prevSig === ">" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
+      continue;
+    }
+    let cssKeys = 0;
+    let nestedKeys = 0;
+    let ok = true;
+    const emitted = [];
+    for (const e of splitEntries(text, b.open + 1, b.close)) {
+      const entry = text.slice(e.start, e.end);
+      if (!entry.trim()) continue;
+      if (/^\s*\.\.\./.test(entry)) continue;
+      const m = ENTRY_RE.exec(entry);
+      if (!m) {
+        // shorthand `{ color }` keeps the object a style object; anything else (methods, statements) does not
+        const sh = /^\s*([A-Za-z_$][\w$]*)\s*$/.exec(entry);
+        if (sh && isCssPropertyKey(sh[1], false)) { cssKeys++; continue; }
+        ok = false;
+        break;
+      }
+      if (m[5] === "?") { ok = false; break; }
+      const valueOff = e.start + m[0].length;
+      const value = text.slice(valueOff, e.end).trim();
+      const quoted = m[2] !== undefined || m[3] !== undefined;
+      const key = m[1] ?? m[2] ?? m[3] ?? m[4];
+      if (m[4] !== undefined || (quoted && isNestedSelectorKey(key))) {
+        if (value.startsWith("{")) { nestedKeys++; continue; }
+        ok = false;
+        break;
+      }
+      if (!isCssPropertyKey(key, quoted)) {
+        if (value.startsWith("{") && !quoted) continue; // `root: { ... }`: a named style group, judged on its own
+        ok = false;
+        break;
+      }
+      cssKeys++;
+      const lit = /^(["'`])((?:\\.|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
+      if (lit && !(lit[1] === "`" && lit[2].includes("${"))) {
+        const rel = text.indexOf(lit[0], valueOff);
+        emitted.push({
+          property: toKebabProperty(key).toLowerCase(),
+          rawProperty: key,
+          value: lit[2],
+          valueStart: rel + 1,
+          quote: lit[1],
+        });
+      }
+    }
+    if (!ok || !(cssKeys >= 2 || (cssKeys >= 1 && nestedKeys >= 1))) continue;
+    out.push(...emitted);
+  }
+  return out.sort((a, b) => a.valueStart - b.valueStart);
+}
+
+async function runSelfTest() {
+  const assert = (await import("node:assert/strict")).default;
+  const props = (src) => extractJsStyleObjectDeclarations(src).map((d) => `${d.property}=${d.value}`);
+  assert.deepEqual(props('export const styles = { root: { backgroundColor: "#f1f5f9", borderRadius: 8 } } as const;'), ["background-color=#f1f5f9"]);
+  assert.deepEqual(props("const s = { color: '#fff', '&:hover': { color: 'red', opacity: 1 } };"), ["color=#fff", "color=red"]);
+  assert.deepEqual(props('const s = { WebkitTextFillColor: "#000", "border-top-color": "#111" };'), ["-webkit-text-fill-color=#000", "border-top-color=#111"]);
+  assert.deepEqual(props("const s = { ...base, color: `#123456`, margin: 0 };"), ["color=#123456"]);
+  assert.deepEqual(props('<Custom Style={{ color: "#dead00", background: "#bad123" }} />'), [], "a JSX prop object is left to the JSX rules");
+  assert.deepEqual(props('function css(opts = { outline: "none", color: "#f0a" }) { return opts; }'), [], "a parameter default is not a style object");
+  assert.deepEqual(props('const s = [fn(), { color: "#f0a", margin: 0 }];'), ["color=#f0a"], "brackets balance across calls");
+  // not style objects
+  assert.deepEqual(props('const id = "#main"; const a = { label: "red" }; const b = { status: "green", color: "#0f0" };'), []);
+  assert.deepEqual(props('const el = { type: "rectangle", x: 0, strokeColor: "#1e1e1e", backgroundColor: "#ffffff" };'), []);
+  assert.deepEqual(props('const one = { color: "#ff0000" };'), [], "a single property is not enough evidence");
+  assert.deepEqual(props('interface P { color?: string; background?: string }\ntype Q = { color: "#fff"; width: "1px" };'), []);
+  assert.deepEqual(props('function f() { color: "#fff", width; }\nconst g = () => { return 1; };'), []);
+  assert.deepEqual(props("const s = { color: `${theme.fg}`, background: tokens.bg };"), [], "interpolations and identifiers are not literals");
+  // strings, templates and regexes do not open braces
+  assert.deepEqual(props('const r = /[{]/; const t = `{ color: "#fff", width: 1 }`; const s = "{ color: \'#fff\', width: 1 }";'), []);
+  const off = extractJsStyleObjectDeclarations('x = { color: "#abc", width: "1px" }')[0];
+  assert.equal('x = { color: "#abc", width: "1px" }'.slice(off.valueStart, off.valueStart + 4), "#abc");
+  console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes("--self-test")) {
+    runSelfTest().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  } else console.log("Usage: node skill/scripts/js-style-objects.mjs --self-test");
+}

@@ -19,7 +19,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -487,6 +487,43 @@ export function ignoreMatcher(config) {
   };
 }
 
+// Files DSAF wrote itself (HTML report, JSON artifacts) are never project source or a token source, wherever the user
+// put them: the HTML report carries `<meta name="generator" content="dsaf ...">` and every JSON artifact starts with
+// `"schema": "dsaf-<kind>/<n>"`. Only the first bytes of .html/.htm/.json files are read.
+export function dsafGeneratorMetaTag(version) {
+  return `<meta name="generator" content="dsaf ${String(version).replace(/[^0-9A-Za-z.+-]/g, "")}" />`;
+}
+const GENERATED_SNIFF_BYTES = 1024;
+const GENERATED_HTML_RE = /<meta\s+name=["']generator["']\s+content=["']dsaf(?:[\s"'])/i;
+const GENERATED_JSON_RE = /^﻿?\s*\{\s*"schema"\s*:\s*"dsaf-[a-z0-9-]+\/\d+"/;
+
+/** True when `head` (the start of a file) carries DSAF's own generator marker. */
+export function isDsafGeneratedText(head, ext) {
+  const e = String(ext || "").toLowerCase();
+  if (e === ".html" || e === ".htm") return GENERATED_HTML_RE.test(String(head || ""));
+  if (e === ".json") return GENERATED_JSON_RE.test(String(head || ""));
+  return false;
+}
+
+/** True when the file at `absPath` is a DSAF report or artifact (see isDsafGeneratedText). Unreadable files are not. */
+export function isDsafGeneratedFile(absPath) {
+  const p = String(absPath || "");
+  const dot = p.lastIndexOf(".");
+  const ext = dot >= 0 ? p.slice(dot).toLowerCase() : "";
+  if (ext !== ".html" && ext !== ".htm" && ext !== ".json") return false;
+  let fd = null;
+  try {
+    fd = openSync(p, "r");
+    const buf = Buffer.alloc(GENERATED_SNIFF_BYTES);
+    const n = readSync(fd, buf, 0, GENERATED_SNIFF_BYTES, 0);
+    return isDsafGeneratedText(buf.toString("utf8", 0, n), ext);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
 export function applyConfigRules(findings, config) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
@@ -750,6 +787,21 @@ function runSelfTest() {
         chmodSync(eaccesDir, 0o755);
       }
     }
+
+    // DSAF's own reports and artifacts are recognised by content, wherever they were written.
+    const gen = join(root, "generated");
+    mkdirSync(gen, { recursive: true });
+    writeFileSync(join(gen, "report.html"), `<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${dsafGeneratorMetaTag("2026.12.5")}\n`);
+    writeFileSync(join(gen, "page.html"), `<!doctype html><head><meta name="generator" content="Hugo 0.120" /></head>`);
+    writeFileSync(join(gen, "tokens.json"), `{\n  "schema": "dsaf-tokens/2",\n  "generated": "x"\n}\n`);
+    writeFileSync(join(gen, "design-tokens.json"), `{ "color": { "schema": "dsaf-tokens/2", "$value": "#fff" } }`);
+    writeFileSync(join(gen, "report.css"), `/* <meta name="generator" content="dsaf 1" /> */`);
+    assert.equal(isDsafGeneratedFile(join(gen, "report.html")), true, "HTML report with the dsaf generator meta");
+    assert.equal(isDsafGeneratedFile(join(gen, "page.html")), false, "another generator is project content");
+    assert.equal(isDsafGeneratedFile(join(gen, "tokens.json")), true, "JSON artifact whose first key is a dsaf schema");
+    assert.equal(isDsafGeneratedFile(join(gen, "design-tokens.json")), false, "a nested schema key is not the artifact marker");
+    assert.equal(isDsafGeneratedFile(join(gen, "report.css")), false, "only .html/.htm/.json are sniffed");
+    assert.equal(isDsafGeneratedFile(join(gen, "missing.html")), false, "unreadable files are not generated");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

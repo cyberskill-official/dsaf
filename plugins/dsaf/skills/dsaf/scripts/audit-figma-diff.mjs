@@ -18,6 +18,7 @@ import { hasDesignTokenEvidence } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_TOKEN_DEPTH = 64;
@@ -12121,9 +12122,9 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage: node skill/scripts/audit-figma-diff.mjs --tokens <tokens.json|dir|tokens-report.json> [--figma <figma-vars.json>] [--runtime <runtime.json>] [--design-md <file>] [--auto-design-md] [--prefix <str>] [--code-connect <dir>] [--json] [--format json|markdown] [--out <file>] [--self-test] [--help]"
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());

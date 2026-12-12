@@ -16,6 +16,7 @@ import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile
 import { auditDesignMd, generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const GENERATOR_VERSION = "2026.12.5";
 
@@ -70,7 +71,10 @@ const TW_ARB_COLOR_RE =
   /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?)/gi;
 const TW_ARB_SPACE_RE =
   /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\\s_]*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
-const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
+// Copy of TW_ARB_FONT_SIZE_RE in dsaf-hook.mjs: arbitrary px font sizes (text-[11px], [font-size:11px]).
+const TW_ARB_FONT_SIZE_RE =
+  /(?<=^|[\\s"'\`:!])(!?text-\\[(?:length:)?(?:\\d+(?:\\.\\d+)?|\\.\\d+)px\\](?:\\/[^\\s"'\`;\\]]+\\]?)?!?|!?\\[font-size:[\\s_]*(?:\\d+(?:\\.\\d+)?|\\.\\d+)px\\]!?)/gi;
+const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source + "|" + TW_ARB_FONT_SIZE_RE.source, "gi");
 
 function findHtmlCommentClose(str, openIdx) {
   if (!str || !str.startsWith("<!--", openIdx)) return -1;
@@ -1607,6 +1611,7 @@ function isHardcodedTwArbitraryColor(tok) {
 function isTwArbitraryViolation(tok) {
   const spRe = new RegExp(TW_ARB_SPACE_RE.source, "i");
   if (spRe.test(String(tok || ""))) return true;
+  if (new RegExp(TW_ARB_FONT_SIZE_RE.source, "i").test(String(tok || ""))) return true;
   return isHardcodedTwArbitraryColor(tok);
 }
 
@@ -15081,7 +15086,7 @@ export const Logo = () => (
       [
         "A2-M non-color / url / var TW brackets pass",
         "R58TwMultiPass.tsx",
-        'export const TwOk = () => <div className="text-[14px] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[hsl(var(--primary))]" />;\n',
+        'export const TwOk = () => <div className="text-[length:var(--fs)] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[hsl(var(--primary))]" />;\n',
       ],
       [
         "R59 #7 tokenized color-mix/light-dark TW pass",
@@ -17602,9 +17607,9 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage: node skill/scripts/generate-guardrails.mjs [target] [--out <dir>] [--stack css|tailwind|react] [--mode S|C|P] [--design-md] [--llms-txt] [--llms-full] [--plugin [--plugin-name <slug>]] [--json] [--self-test] [--help]"
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());

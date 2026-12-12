@@ -1,0 +1,2 @@
+/* white duplicates --color-surface, so it is reported; black has no token with that value. */
+.card { background: white; color: black; }

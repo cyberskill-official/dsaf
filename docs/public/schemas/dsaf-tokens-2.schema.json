@@ -103,6 +103,18 @@
         },
         "missingTypeIssues": {
           "type": "array"
+        },
+        "valueIssues": {
+          "type": "array",
+          "description": "Value-level DTCG defects: invalid_color, invalid_dimension, type_mismatch, legacy_key (each with path, value and details).",
+          "items": {
+            "type": "object",
+            "required": ["type", "path"],
+            "properties": {
+              "type": { "enum": ["invalid_color", "invalid_dimension", "type_mismatch", "legacy_key"] },
+              "path": { "type": "string" }
+            }
+          }
         }
       }
     },
@@ -237,6 +249,9 @@
             "type": "array"
           },
           "missingTypeIssues": {
+            "type": "array"
+          },
+          "valueIssues": {
             "type": "array"
           }
         }

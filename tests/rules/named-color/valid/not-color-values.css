@@ -1,0 +1,5 @@
+/* Names that are not color values: strings, selectors, custom properties, animation and grid names, url fragments. */
+.red-team #feed, .blue { content: "red"; animation-name: red; grid-area: blue; }
+.icon { fill: url(#red); background-image: url("green.png"); }
+:root { --color-red-500: red; --brand: tomato; }
+.alert { color: var(--red); border-color: var(--color-red-500, var(--red)); }

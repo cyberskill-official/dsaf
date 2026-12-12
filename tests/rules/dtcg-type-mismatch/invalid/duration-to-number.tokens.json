@@ -1,0 +1,15 @@
+{
+  "$description": "A duration aliasing a number.",
+  "scale": {
+    "$type": "number",
+    "ratio": {
+      "$value": 1.25
+    }
+  },
+  "motion": {
+    "$type": "duration",
+    "fast": {
+      "$value": "{scale.ratio}"
+    }
+  }
+}

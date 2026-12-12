@@ -1,0 +1,16 @@
+{
+  "$description": "Unknown colorSpace in a DTCG color object.",
+  "color": {
+    "$type": "color",
+    "ink": {
+      "$value": {
+        "colorSpace": "cmyk",
+        "components": [
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  }
+}

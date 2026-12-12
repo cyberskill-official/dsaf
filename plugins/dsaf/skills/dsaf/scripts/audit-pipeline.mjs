@@ -23,9 +23,10 @@ import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
@@ -35,6 +36,7 @@ import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, writ
 import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PIPELINE_VERSION = "2026.12.5";
@@ -92,7 +94,9 @@ export function resolveScopedDir(target, rawScope) {
   return { normScope: safeRel, scopedDir: join(target, safeRel) };
 }
 
-function walkWorkspace(absRoot) {
+// `isRunOutput(absPath)` names this run's own output files; they and every file carrying DSAF's generator marker
+// (config.mjs isDsafGeneratedFile) are left out of discovery and listed, by path relative to the root, in `__generated`.
+function walkWorkspace(absRoot, { isRunOutput = () => false } = {}) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
   const safeReal = (p) => {
@@ -114,6 +118,7 @@ function walkWorkspace(absRoot) {
   const files = [];
   const symFiles = [];
   const failed = [];
+  const generated = [];
 
   while (queue.length > 0 || symQueue.length > 0) {
     let dir;
@@ -172,6 +177,10 @@ function walkWorkspace(absRoot) {
       if (!isFile) continue;
       const fileReal = resolvedReal || join(dirReal, entry.name);
       if (!isWithinRoot(fileReal)) continue;
+      if (isRunOutput(full, fileReal) || isDsafGeneratedFile(full)) {
+        generated.push(rel);
+        continue;
+      }
       const ext = extname(entry.name).toLowerCase();
       const item = { abs: full, full, rel, ext, real: fileReal, isSym, isSymlink: isSym };
       if (isSym) symFiles.push(item);
@@ -180,6 +189,7 @@ function walkWorkspace(absRoot) {
   }
   const combined = files.concat(symFiles);
   Object.defineProperty(combined, "__failed", { value: failed, enumerable: false });
+  Object.defineProperty(combined, "__generated", { value: generated, enumerable: false });
   return combined;
 }
 
@@ -365,7 +375,7 @@ export function mapFindingToPersonas(finding, personas = []) {
       hit = /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/.test(text);
     } else if (/(craft-|slop-ai-tell|multipage-inconsistency)/.test(rule)) {
       hit = /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/.test(text);
-    } else if (/(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|llms-txt-missing)/.test(rule)) {
+    } else if (/(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|llms-txt-missing)/.test(rule)) {
       hit = /maintainer|governance|conformance|motion|rtl|focus|contrast/.test(text);
     } else if (/(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/.test(rule)) {
       hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/.test(text);
@@ -373,7 +383,7 @@ export function mapFindingToPersonas(finding, personas = []) {
       hit = /mobile|390|responsive|table|overflow|hybrid/.test(text);
     } else if (/no-physical-properties/.test(rule)) {
       hit = /international|localization|rtl|diacritic|conformance/.test(text);
-    } else if (/(hardcoded-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/.test(rule)) {
+    } else if (/(hardcoded-color|named-color|style-object-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/.test(rule)) {
       hit = /contrast|dark|token|conformance|low-vision|theme/.test(text);
     } else if (/(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/.test(rule)) {
       hit = /adoption|consumer|conformance|drift|maintainer|governance|token/.test(text);
@@ -381,7 +391,7 @@ export function mapFindingToPersonas(finding, personas = []) {
       hit = /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/.test(text);
     } else if (/(waiver-receipt-drift|new-drift-finding|ci-soft-skip|provenance-stale)/.test(rule)) {
       hit = /maintainer|governance|conformance|drift|consumer|compliance|baseline/.test(text);
-    } else if (/(important|off-grid|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/.test(rule)) {
+    } else if (/(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/.test(rule)) {
       hit = /token|conformance|drift|consumer|visual|maintainer|governance/.test(text);
     } else if (/(transition|layout-transition|autoplay|hidden-at-rest|motion)/.test(rule)) {
       hit = /motion|low-vision|keyboard|visitor|resilience/.test(text);
@@ -1075,7 +1085,31 @@ export function runAuditPipeline(optsArg = {}) {
 
   try {
     // 1. Step 0 Read-Only Recon (in-memory first so failed persona validation never writes partial artifacts)
-    const workspaceFiles = walkWorkspace(target);
+    // This run's own outputs (the files it writes into --out, every explicit report path, a dedicated cache directory)
+    // never count as project files, even before a first run has stamped them; earlier runs are caught by their marker.
+    const runOutputFiles = new Set();
+    const runOutputDirs = [];
+    const outDirKeys = new Set();
+    const addRunOutputPath = (p, into) => {
+      for (const v of new Set([resolve(p), canonicalizeOutputPath(resolve(p))])) into(v);
+    };
+    if (outDir) {
+      addRunOutputPath(outDir, (v) => outDirKeys.add(normCmpPath(v)));
+      for (const reserved of OUT_RESERVED_FILES) addRunOutputPath(join(outDir, reserved), (v) => runOutputFiles.add(normCmpPath(v)));
+    }
+    for (const p of [absSarif, absHtml, ...extraReports.map((r) => r.abs)]) {
+      if (p) addRunOutputPath(p, (v) => runOutputFiles.add(normCmpPath(v)));
+    }
+    if (opts.cacheDir && !isSameOrUnder(resolve(opts.cacheDir), target)) addRunOutputPath(opts.cacheDir, (v) => runOutputDirs.push(v));
+    const isRunOutput = (full, real) =>
+      [full, real].some(
+        (p) =>
+          Boolean(p) &&
+          (runOutputFiles.has(normCmpPath(p)) ||
+            runOutputDirs.some((d) => isSameOrUnder(d, p)) ||
+            (outDirKeys.has(normCmpPath(dirname(p))) && /^annotated-.*\.png$/i.test(basename(p))))
+      );
+    const workspaceFiles = walkWorkspace(target, { isRunOutput });
     const recon = analyzeDirectory(scopedDir, { precollectedFiles: workspaceFiles, readText });
     let rootRecon = null;
     if (normScope) {
@@ -1381,6 +1415,15 @@ export function runAuditPipeline(optsArg = {}) {
     for (const bad of tokens.invalidTokenFiles || []) {
       hookRes.files.failed.push(bad);
       hookRes.files.failedCount++;
+    }
+    // DSAF's own outputs left out of discovery are counted under their own reason, not as analysed or excluded files.
+    const generatedInScope = (workspaceFiles.__generated || [])
+      .filter((rel) => !normScope || rel.startsWith(`${normScope}/`))
+      .map((rel) => (normScope ? rel.slice(normScope.length + 1) : rel)); // relative to the scanned directory, like files.excluded
+    if (generatedInScope.length > 0) {
+      const allGenerated = [...(hookRes.files.generated || []), ...generatedInScope].sort((a, b) => a.localeCompare(b, "en"));
+      hookRes.files.generatedCount = (hookRes.files.generatedCount || 0) + generatedInScope.length;
+      hookRes.files.generated = allGenerated.slice(0, 200);
     }
     textCacheHandle.clear();
     workspaceFiles.length = 0;
@@ -2001,6 +2044,27 @@ export function capSummaryFindings(summary, cap = MAX_FINDINGS_IN_SUMMARY_DEFAUL
   };
 }
 
+const CHECK_SUMMARY_TOP_FINDINGS = 5;
+const CHECK_SUMMARY_MESSAGE_MAX = 140;
+
+/** A finding message on one line: whitespace runs collapsed, cut at a word boundary with "..." past the limit. */
+function oneLineMessage(message, max = CHECK_SUMMARY_MESSAGE_MAX) {
+  const flat = String(message ?? "").replace(/\s+/g, " ").trim();
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max - 3);
+  const atSpace = cut.lastIndexOf(" ");
+  return `${(atSpace > max * 0.6 ? cut.slice(0, atSpace) : cut).replace(/[\s,;:.]+$/, "")}...`;
+}
+
+/** The target as the user would type it in a follow-up command: `.` for the working directory, else a relative or absolute path, quoted when needed. */
+function checkSummaryTargetArg(target) {
+  if (!target) return ".";
+  const abs = resolve(String(target));
+  const rel = relative(process.cwd(), abs);
+  const shown = rel === "" ? "." : rel.startsWith("..") || isAbsolute(rel) ? abs : rel;
+  return /^[A-Za-z0-9._/\\:@+-]+$/.test(shown) ? shown : `'${shown.replace(/'/g, `'\\''`)}'`;
+}
+
 export function renderCheckSummary(summary) {
   const cg = summary.ciGate || { floor: 0, reflex: 0 };
   const r = summary.recon || {};
@@ -2024,22 +2088,37 @@ export function renderCheckSummary(summary) {
     const notAnalysed = [...(cov.failed || []), ...(cov.skipped || [])];
     lines.push(
       `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${cov.excludedCount} excluded by default patterns` +
+        (cov.generatedCount > 0 ? ` · ${cov.generatedCount} DSAF report file${cov.generatedCount === 1 ? "" : "s"} ignored` : "") +
         (cov.analysed === 0 ? " — NO UI FILES WERE ANALYSED; this is not a pass on your code" : "")
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
-  const top = (summary.ciFindings || []).slice(0, 5);
+  const findings = summary.ciFindings || [];
+  const top = findings.slice(0, CHECK_SUMMARY_TOP_FINDINGS);
+  const targetArg = checkSummaryTargetArg(summary.target);
   if (top.length > 0) {
     lines.push("Top findings:");
     for (const f of top) {
       const pTag = f.personaIds?.length ? ` [${f.personaIds.slice(0, 3).join(",")}]` : "";
-      lines.push(`  - [${f.tier}] ${f.ruleId} at ${f.file}:${f.line || 1}${pTag}`);
+      const msg = oneLineMessage(f.message);
+      lines.push(`  - [${f.tier}] ${f.ruleId} at ${f.file}:${f.line || 1}${pTag}${msg ? ` — ${msg}` : ""}`);
+    }
+    const total = Math.max(findings.length, summary.truncated?.total ?? 0);
+    if (total > top.length) {
+      lines.push(`  - … ${total - top.length} more not shown. List all ${total} with messages: \`npx @cyberskill/dsaf check ${targetArg} --format dense\``);
     }
   }
-  if (cg.floor > 0) {
-    lines.push("Next: run `npx @cyberskill/dsaf fix . --dry-run` to preview safe automatic fixes.");
+  // `fix --dry-run` is suggested only when a reported finding would be planned by it: its rule has an automatic fix
+  // (rule-metadata.mjs `fixable`) and, like fix-floor.mjs, the finding is Floor or was not demoted by the profile or
+  // config. The planner itself does not run here, so `check` stays as fast as before.
+  const fixableCount = findings.filter((f) => RULE_METADATA[f?.ruleId]?.fixable === true && (f.tier === "floor" || !f.demotedBy)).length;
+  if (fixableCount > 0) {
+    const profileArg = summary.profile && summary.profile !== DEFAULT_GATE_PROFILE ? ` --profile ${summary.profile}` : "";
+    lines.push(`Next: run \`npx @cyberskill/dsaf fix ${targetArg} --dry-run${profileArg}\` to preview safe automatic fixes (${fixableCount} reported finding${fixableCount === 1 ? " has" : "s have"} one).`);
+  } else if (cg.floor > 0) {
+    lines.push(`Next: no reported rule has an automatic fix. How to fix each rule: ${RULE_DOCS_URL}`);
   } else {
     lines.push("Next: run `npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-output` for an offline HTML report.");
   }
@@ -2223,6 +2302,60 @@ function runSelfTest() {
     const trFinding = floorSummary.ciFindings.find((f) => f.ruleId === "dsaf/no-transition-all");
     assert.ok(trFinding && trFinding.personaIds.length >= 1, "Must map finding to impacted personas");
     assert.match(renderCheckSummary(floorSummary), /Floor blockers: 1/);
+    {
+      // The check summary shows each listed finding's message on its line, says how many findings it hides and how to
+      // list them, and suggests `fix --dry-run` only when a reported finding has an automatic fix.
+      const floorText = renderCheckSummary(floorSummary);
+      assert.match(floorText, /dsaf\/no-transition-all at src\/app\.css:3 \[[^\]]*\] — Disallowed `transition: all 200ms ease`/);
+      assert.match(floorText, /Next: run `npx @cyberskill\/dsaf fix \S+ --dry-run(?: --profile \S+)?` to preview safe automatic fixes \(1 reported finding has one\)\./);
+      const manyFindings = Array.from({ length: 8 }, (_, i) => ({
+        tier: "floor",
+        ruleId: "dsaf/a11y-image-alt",
+        file: `src/c${i}.tsx`,
+        line: 1,
+        message: `\`<img>\` element is missing an \`alt\` attribute.${i === 0 ? ` ${"x".repeat(300)}\nsecond line` : ""}`,
+      }));
+      const noFixText = renderCheckSummary({ ...floorSummary, target: process.cwd(), ciFindings: manyFindings });
+      assert.match(noFixText, /^ {2}- … 3 more not shown\. List all 8 with messages: `npx @cyberskill\/dsaf check \. --format dense`$/m);
+      assert.match(noFixText, /^Next: no reported rule has an automatic fix\. How to fix each rule: https:\/\/\S+$/m);
+      assert.doesNotMatch(noFixText, /fix \S+ --dry-run/, "no dead-end fix hint when nothing is fixable");
+      const longLine = noFixText.split("\n").find((l) => l.includes("src/c0.tsx"));
+      assert.ok(longLine.endsWith("...") && longLine.length < 260 && !longLine.includes("second line"), `long message is cut to one line: ${longLine}`);
+      const demoted = renderCheckSummary({ ...floorSummary, ciFindings: [{ ...trFinding, tier: "reflex", demotedBy: "profile:wcag22-aa" }] });
+      assert.doesNotMatch(demoted, /--dry-run/, "a fixable rule demoted by the profile is not planned by fix, so no fix hint");
+    }
+    {
+      // DSAF never rescans its own output: scan, audit with --html into a non-default directory, scan again.
+      const selfApp = join(scratch, "self-output-app");
+      mkdirSync(join(selfApp, "src"), { recursive: true });
+      writeFileSync(join(selfApp, "package.json"), JSON.stringify({ name: "self-output-app", dependencies: { react: "^19.0.0" } }));
+      writeFileSync(join(selfApp, "src/tokens.css"), ":root { --color-primary: #1e4ed8; --space-2: 8px; }\n");
+      writeFileSync(join(selfApp, "src/button.css"), ".btn { color: #1e4ed9; }\n.alt { color: #654321; margin: 13px; }\n");
+      writeFileSync(join(selfApp, "src/Card.tsx"), 'export const Card = () => <img src="a.png" />;\n');
+      const pick = (s) => ({
+        discovered: s.files.discovered,
+        analysed: s.files.analysed,
+        findings: s.ciFindings.map(({ file, line, ruleId, message, scaleClass, nearestToken }) => ({ file, line, ruleId, message, scaleClass, nearestToken })),
+        definedVars: s.tokens.drift.definedCssVariables,
+      });
+      const first = runAuditPipeline({ target: selfApp });
+      const reportsDir = join(selfApp, "reports-x");
+      runAuditPipeline({ target: selfApp, outDir: reportsDir, htmlPath: join(reportsDir, "report.html"), sarifPath: join(selfApp, "dsaf.sarif") });
+      assert.ok(readFileSync(join(reportsDir, "report.html"), "utf8").includes('<meta name="generator" content="dsaf '), "report carries the generator marker");
+      mkdirSync(join(selfApp, "old"), { recursive: true });
+      cpSync(join(reportsDir, "report.html"), join(selfApp, "old/previous.html"));
+      cpSync(join(reportsDir, "tokens.json"), join(selfApp, "old/tokens.json"));
+      const second = runAuditPipeline({ target: selfApp });
+      assert.deepEqual(pick(second), pick(first), "an earlier report anywhere in the target must not change discovery, findings or the token set");
+      assert.equal(first.files.generatedCount, undefined, "no generatedCount when nothing was left out");
+      assert.equal(second.files.generatedCount, 6);
+      assert.deepEqual(second.files.generated, ["old/previous.html", "old/tokens.json", "reports-x/audit-summary.json", "reports-x/recon.json", "reports-x/report.html", "reports-x/tokens.json"]);
+      assert.match(renderCheckSummary(second), / · 6 DSAF report files ignored/);
+      // The same command again: its own output paths are left out as well (the SARIF file has no in-band marker).
+      const again = runAuditPipeline({ target: selfApp, outDir: reportsDir, htmlPath: join(reportsDir, "report.html"), sarifPath: join(selfApp, "dsaf.sarif") });
+      assert.deepEqual(pick(again), pick(first));
+      assert.ok(again.files.generated.includes("dsaf.sarif") && again.files.generated.includes("reports-x/audit-summary.md"));
+    }
     {
       // Repository strings in the check summary and in fatal errors are escaped; clean output is unchanged.
       const nl = String.fromCharCode(10);
@@ -4267,12 +4400,12 @@ function main() {
   });
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
         "--findings-ndjson writes every finding, one JSON object per line. JSON summaries (--json, --out) list the first 1000 findings (Floor first) and add `truncated: {total, included}` beyond that; --max-findings-in-summary <n> moves the cap, 0 disables it.\n" +
         "--jobs <n|auto> scans files in n worker threads (auto = cores - 1; default 1); findings are identical to the sequential run.\n" +
         EXIT_CODES_HELP + " (--fail-on-new, --fail-on-soft-skip, --fail-on-unanalysed and --fail-on-unused-ignores add their own exit-1 conditions; default --fail-on floor)"
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());

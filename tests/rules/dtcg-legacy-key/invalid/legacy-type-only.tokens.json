@@ -1,0 +1,9 @@
+{
+  "$description": "A $value token typed with an un-prefixed type key.",
+  "color": {
+    "blue": {
+      "$value": "#1d4ed8",
+      "type": "color"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "$description": "Two findings: an alias to an untyped token is also untyped.",
+  "base": {
+    "$value": "8px"
+  },
+  "gap": {
+    "$value": "{base}"
+  }
+}

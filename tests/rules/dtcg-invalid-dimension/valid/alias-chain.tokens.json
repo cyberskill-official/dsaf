@@ -1,0 +1,21 @@
+{
+  "$description": "Aliases to aliases and a mixed-syntax file stay clean.",
+  "space": {
+    "$type": "dimension",
+    "base": {
+      "$value": {
+        "value": 8,
+        "unit": "px"
+      }
+    },
+    "gap": {
+      "$value": "{space.base}"
+    },
+    "gutter": {
+      "$value": "{space.gap}"
+    },
+    "pad": {
+      "$value": "12px"
+    }
+  }
+}

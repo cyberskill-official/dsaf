@@ -1,0 +1,12 @@
+{
+  "$description": "The value of a dimension object must be a number.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": {
+        "value": "16",
+        "unit": "px"
+      }
+    }
+  }
+}

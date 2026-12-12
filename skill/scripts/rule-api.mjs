@@ -10,13 +10,24 @@
  *                     element(node)  once per native HTML element (HTML, JSX, Vue/Svelte templates), in document order
  *                                    (custom components and raw <script> contents are skipped).
  *                                    node: { tag, byBase: Map<attribute base name, attr>, start, isNative, hasSpread, notRendered }
- *   context         { filePath, report({ node?, offset?, message }) }  -- the finding takes id, tier and level from meta
+ *                     declaration(decl)  once per CSS declaration the scanners extract (stylesheets and <style> blocks in the
+ *                                    token scan, plain JS/TS style objects in the file scan), after the repo token scale is known.
+ *                                    decl: { property (lowercase, kebab-case), value (trimmed, !important removed), important,
+ *                                            line, source: "stylesheet" | "style-block" | "js-object", start? }
+ *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
+ *                   declaration rules also get { scales, matchScale(kind, value) }: scales is { colors, spacing, radii,
+ *                   fontSizes, zIndex } (arrays of { name, px | srgb ... }) or null when the scanner has no repo scale;
+ *                   matchScale returns { scaleClass, nearestToken?, scaleCandidates?, scaleDistance? | scaleDistancePx? } or null.
+ *   rule.properties optional array of lowercase property names: the declaration surface only collects those (memory bound).
+ *   rule.sources    optional array of decl sources the rule reads (default: all). A scanner only runs, and counts as having
+ *                   evaluated, the rules whose sources it feeds, so `dsaf-ignore` bookkeeping stays per scanner.
  */
+export const DECLARATION_SOURCES = Object.freeze(["stylesheet", "style-block", "js-object"]);
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const META_KEYS = ["id", "tier", "defaultLevel", "shortDescription", "help", "basis", "standards", "rationale", "fixable", "maturity", "since"];
-const SURFACES = ["element"];
+const SURFACES = ["element", "declaration"];
 const REGISTRY = new Map();
 const DEFINED_RULES = new WeakSet();
 
@@ -28,7 +39,18 @@ export function defineRule(rule) {
   if (missing.length > 0) throw new Error(`defineRule(${meta.id}): meta is missing ${missing.join(", ")}`);
   if (!["floor", "reflex", "finish"].includes(meta.tier)) throw new Error(`defineRule(${meta.id}): meta.tier must be floor, reflex or finish`);
   if (!["error", "warning", "note"].includes(meta.defaultLevel)) throw new Error(`defineRule(${meta.id}): meta.defaultLevel must be error, warning or note`);
-  const defined = Object.freeze({ meta: Object.freeze({ ...meta }), create: rule.create });
+  if (rule.properties !== undefined && (!Array.isArray(rule.properties) || rule.properties.some((p) => typeof p !== "string" || p !== p.toLowerCase()))) {
+    throw new Error(`defineRule(${meta.id}): properties must be an array of lowercase CSS property names`);
+  }
+  if (rule.sources !== undefined && (!Array.isArray(rule.sources) || rule.sources.some((x) => !DECLARATION_SOURCES.includes(x)))) {
+    throw new Error(`defineRule(${meta.id}): sources must be an array of ${DECLARATION_SOURCES.join(", ")}`);
+  }
+  const defined = Object.freeze({
+    meta: Object.freeze({ ...meta }),
+    create: rule.create,
+    ...(rule.properties ? { properties: Object.freeze([...rule.properties]) } : {}),
+    ...(rule.sources ? { sources: Object.freeze([...rule.sources]) } : {}),
+  });
   DEFINED_RULES.add(defined);
   return defined;
 }
@@ -49,31 +71,89 @@ export function registeredRules() {
  * `host` is what only the scanner knows: { filePath, findings, lineOf(offset) }.
  */
 export function elementVisitor(host) {
+  const handlers = createHandlers("element", host);
+  return (node) => {
+    for (const handle of handlers) handle(node);
+  };
+}
+
+/**
+ * Scanner side of the declaration surface: one call per file. Returns `visit(decl)` that runs every registered rule's
+ * `declaration` handler; `visit.ruleIds` lists the rules that have one (for unused-ignore bookkeeping).
+ * `host` is { filePath, findings, lineOf(offset), sources?, scales?, matchScale?(kind, value) }; `sources` (default: all)
+ * names what this scanner feeds, and rules reading none of them are left out.
+ */
+export function declarationVisitor(host) {
+  const ruleIds = [];
+  const handlers = createHandlers("declaration", host, ruleIds);
+  const visit = (decl) => {
+    for (const handle of handlers) handle(decl);
+  };
+  visit.ruleIds = ruleIds;
+  return visit;
+}
+
+/**
+ * Union of `properties` of the rules that handle declarations (the scanner collects only those);
+ * null when a declaration rule declares no `properties` (it wants every property).
+ */
+export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
+  const out = new Set();
+  const probe = { filePath: "", scales: null, matchScale: () => null, report() {} };
+  for (const rule of REGISTRY.values()) {
+    if (rule.sources && !rule.sources.some((x) => sources.includes(x))) continue;
+    const created = rule.create(probe) || {};
+    if (typeof created.declaration !== "function") continue;
+    if (!rule.properties) return null;
+    for (const p of rule.properties) out.add(p);
+  }
+  return out;
+}
+
+const SCALE_FIELDS = ["scaleClass", "nearestToken", "scaleCandidates", "scaleDistance", "scaleDistancePx"];
+
+function createHandlers(surface, host, ruleIds = []) {
   const handlers = [];
+  const scales = host.scales ?? null;
+  const matchScale = typeof host.matchScale === "function" ? host.matchScale : () => null;
+  const hostSources = Array.isArray(host.sources) ? host.sources : DECLARATION_SOURCES;
   for (const rule of REGISTRY.values()) {
     const { id, tier, defaultLevel } = rule.meta;
+    if (surface === "declaration" && rule.sources && !rule.sources.some((x) => hostSources.includes(x))) continue;
     const created = rule.create({
       filePath: host.filePath,
+      scales,
+      matchScale,
       report(arg = {}) {
-        const { node = null, offset, message } = arg && typeof arg === "object" ? arg : {};
-        const resolvedOffset = offset ?? (node ? node.start : 0) ?? 0;
-        host.findings.push({
+        const { node = null, decl = null, offset, line, message, scale } = arg && typeof arg === "object" ? arg : {};
+        const resolvedLine = Number.isInteger(line) && line >= 1
+          ? line
+          : decl && Number.isInteger(decl.line) && offset === undefined
+          ? decl.line
+          : host.lineOf(offset ?? (node ? node.start : decl ? decl.start ?? 0 : 0) ?? 0);
+        const finding = {
           file: host.filePath,
-          line: host.lineOf(resolvedOffset),
+          line: resolvedLine,
           ruleId: id,
           tier,
           severity: defaultLevel,
           message: String(message ?? id),
-        });
+        };
+        if (scale && typeof scale === "object") {
+          for (const k of SCALE_FIELDS) if (scale[k] !== undefined) finding[k] = Array.isArray(scale[k]) ? [...scale[k]] : scale[k];
+        }
+        host.findings.push(finding);
       },
     }) || {};
     const unknown = Object.keys(created).filter((k) => !SURFACES.includes(k));
     if (unknown.length > 0) throw new Error(`rule ${id}: unknown handler '${unknown[0]}' (available: ${SURFACES.join(", ")})`);
-    if (typeof created.element === "function") handlers.push(created.element);
+    if (typeof created[surface] === "function") {
+      const handle = created[surface];
+      handlers.push(surface === "declaration" && rule.sources ? (decl) => rule.sources.includes(decl.source) && handle(decl) : handle);
+      ruleIds.push(id);
+    }
   }
-  return (node) => {
-    for (const handle of handlers) handle(node);
-  };
+  return handlers;
 }
 
 async function runSelfTest() {
@@ -105,8 +185,56 @@ async function runSelfTest() {
     { file: "a.html", line: 5, ruleId: "dsaf/a11y-no-distracting-elements", tier: "floor", severity: "error", message: "Avoid distracting `<marquee>` element." },
     { file: "a.html", line: 10, ruleId: "acme/no-foo", tier: "reflex", severity: "warning", message: "no <foo> in a.html" },
   ]);
-  registerRule({ meta: { ...meta, id: "acme/no-bar" }, create: () => ({ declaration() {} }) });
-  assert.throws(() => elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1 }), /unknown handler 'declaration'/);
+  registerRule({ meta: { ...meta, id: "acme/no-bar" }, create: () => ({ selector() {} }) });
+  assert.throws(() => elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1 }), /unknown handler 'selector'/);
+  REGISTRY.delete("acme/no-bar");
+  assert.throws(() => defineRule({ meta, properties: ["Color"], create() {} }), /lowercase CSS property names/);
+
+  // Declaration surface: handlers get the decl and the scale; report() takes the decl's line and copies scale fields.
+  const declFindings = [];
+  REGISTRY.set("acme/no-red", defineRule({
+    meta: { ...meta, id: "acme/no-red" },
+    properties: ["color"],
+    create: (ctx) => ({
+      declaration(decl) {
+        if (decl.property !== "color" || decl.value !== "red") return;
+        ctx.report({ decl, message: `red in ${ctx.filePath} (${ctx.scales ? ctx.scales.colors.length : "no"} colors)`, scale: ctx.matchScale("color", decl.value) });
+      },
+    }),
+  }));
+  assert.ok(declarationPropertyFilter().has("color"), "the filter is the union of the declaration rules' properties");
+  REGISTRY.set("acme/any-prop", defineRule({ meta: { ...meta, id: "acme/any-prop" }, create: () => ({ declaration() {} }) }));
+  assert.equal(declarationPropertyFilter(), null, "a declaration rule without properties widens the filter to every property");
+  REGISTRY.delete("acme/any-prop");
+  const visitDecl = declarationVisitor({
+    filePath: "a.css",
+    findings: declFindings,
+    lineOf: () => 99,
+    scales: { colors: [{ name: "--red" }] },
+    matchScale: (kind, value) => ({ scaleClass: "exact", nearestToken: `--${value}`, scaleCandidates: ["--red"], ignored: 1 }),
+  });
+  assert.ok(visitDecl.ruleIds.includes("acme/no-red"));
+  assert.ok(!visitDecl.ruleIds.includes("acme/no-foo"), "element-only rules are not declaration rules");
+  visitDecl({ property: "color", value: "blue", line: 3, source: "stylesheet" });
+  visitDecl({ property: "color", value: "red", line: 4, source: "stylesheet" });
+  const mine = declFindings.filter((f) => f.ruleId === "acme/no-red");
+  assert.deepEqual(mine, [{ file: "a.css", line: 4, ruleId: "acme/no-red", tier: "reflex", severity: "warning", message: "red in a.css (1 colors)", scaleClass: "exact", nearestToken: "--red", scaleCandidates: ["--red"] }]);
+  const noScale = [];
+  declarationVisitor({ filePath: "b.ts", findings: noScale, lineOf: (o) => o + 1 })({ property: "color", value: "red", start: 6, source: "js-object" });
+  // Without a scale (the file scan) the context says so, matchScale returns null, and a decl without a line uses lineOf(start).
+  assert.deepEqual(noScale.filter((f) => f.ruleId === "acme/no-red").map((f) => [f.line, f.message, f.scaleClass]), [[7, "red in b.ts (no colors)", undefined]]);
+  REGISTRY.delete("acme/no-red");
+  assert.throws(() => defineRule({ meta, sources: ["css"], create() {} }), /sources must be/);
+  REGISTRY.set("acme/js-only", defineRule({ meta: { ...meta, id: "acme/js-only" }, properties: ["mask-type"], sources: ["js-object"], create: (ctx) => ({ declaration: (d) => ctx.report({ decl: d, message: d.source }) }) }));
+  assert.ok(!declarationPropertyFilter(["stylesheet"]).has("mask-type"), "a stylesheet scanner does not collect properties only js-object rules read");
+  const jsOnly = [];
+  const cssVisit = declarationVisitor({ filePath: "a.css", findings: jsOnly, lineOf: () => 1, sources: ["stylesheet", "style-block"] });
+  assert.ok(!cssVisit.ruleIds.includes("acme/js-only"), "a scanner that does not feed a rule's sources has not evaluated it");
+  const jsVisit = declarationVisitor({ filePath: "a.ts", findings: jsOnly, lineOf: () => 1 });
+  jsVisit({ property: "mask-type", value: "x", line: 2, source: "stylesheet" });
+  jsVisit({ property: "mask-type", value: "x", line: 3, source: "js-object" });
+  assert.deepEqual(jsOnly.filter((f) => f.ruleId === "acme/js-only").map((f) => [f.line, f.message]), [[3, "js-object"]]);
+  REGISTRY.delete("acme/js-only");
   assert.throws(
     () => registerRule(Object.freeze({ meta: Object.freeze({ ...meta, id: "InvalidRuleId", tier: "bogus" }), create: () => ({}) })),
     /invalid meta\.id/,
@@ -144,5 +272,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.exit(1);
     });
   }
-  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, elementVisitor (docs/writing-a-rule.md).");
+  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, elementVisitor, declarationVisitor, declarationPropertyFilter (docs/writing-a-rule.md).");
 }

@@ -10,7 +10,7 @@ DSAF requires **Node.js 20 or later** and ships with **zero npm runtime dependen
 npx @cyberskill/dsaf check .
 ```
 
-Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.5` includes **141 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
+Static checks analyze source code and stylesheets using Node.js alone. Browser verification commands (`dsaf runtime`, `dsaf inspect`, and `--url` / `--storybook` flags) use Playwright when present in your environment ([Browser Verification](browser-verification.md)). Version `2026.12.5` includes **151 audit rules** ([Rule Reference](rules-reference.md)) and **31 commands** ([Command-Line Reference](cli-reference.md)).
 
 ## 1. Run a quick repository check
 
@@ -38,7 +38,7 @@ npx @cyberskill/dsaf audit . --html audit-output/report.html --out ./audit-outpu
 
 ## 3. Read the verdict and exit codes
 
-The terminal summary prints the gate verdict (`PASS` or `FAIL`), active blocking (`Floor`) and warning (`Reflex`) finding counts, a `Files:` coverage summary showing how many files were analyzed, and the top findings. Pass `--json` for full structured output or `--format dense` for compact agent-ready text.
+The terminal summary prints the gate verdict (`PASS` or `FAIL`), active blocking (`Floor`) and warning (`Reflex`) finding counts, a `Files:` coverage summary showing how many files were analyzed, and the top five findings with their messages. When more findings exist, the summary says how many are hidden and prints the `--format dense` command that lists them all. The `Next:` line suggests `dsaf fix --dry-run` only when a reported finding has an automatic fix, and otherwise points to the [rule reference](rules-reference.md). Pass `--json` for full structured output or `--format dense` for compact agent-ready text.
 
 | Exit code | Meaning |
 |---|---|

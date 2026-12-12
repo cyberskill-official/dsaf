@@ -18,6 +18,7 @@ import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./au
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const DESIGN_MD_VERSION = "2026.12.5";
 
@@ -1362,6 +1363,77 @@ function evaluateContrastPairs(parsed) {
   return checks;
 }
 
+// Component foreground/background property names: the DESIGN.md spec's textColor/backgroundColor first, then common spellings.
+const COMPONENT_FG_PROPS = ["textColor", "text-color", "color", "foreground"];
+const COMPONENT_BG_PROPS = ["backgroundColor", "background-color", "background", "bg"];
+
+/**
+ * dsaf/design-md-contrast-fail coverage for components: each component that sets both a text and a background color
+ * (after `{colors.x}` resolution) is checked against WCAG 2.2 AA 4.5:1, like the reference DESIGN.md linter does.
+ */
+function evaluateComponentContrastPairs(parsed) {
+  const checks = [];
+  const comps = parsed.components;
+  if (!comps || typeof comps !== "object" || Array.isArray(comps)) return checks;
+  const rawComps = parsed.rawFrontmatter?.components && typeof parsed.rawFrontmatter.components === "object" ? parsed.rawFrontmatter.components : {};
+  for (const [name, props] of Object.entries(comps)) {
+    if (!props || typeof props !== "object" || Array.isArray(props)) continue;
+    const fgProp = COMPONENT_FG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    const bgProp = COMPONENT_BG_PROPS.find((p) => hasOwn(props, p) && typeof props[p] === "string" && props[p].trim());
+    if (!fgProp || !bgProp) continue;
+    const fgRaw = props[fgProp].trim();
+    const bgRaw = props[bgProp].trim();
+    const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
+    const fgRef = typeof rawProps[fgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[fgProp].trim()) ? rawProps[fgProp].trim() : null;
+    const bgRef = typeof rawProps[bgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[bgProp].trim()) ? rawProps[bgProp].trim() : null;
+    const modes = /\blight-dark\s*\(/i.test(`${fgRaw} ${bgRaw}`) ? ["light", "dark"] : ["default"];
+    for (const mode of modes) {
+      const fgRgba = parseCssColorToRgba(fgRaw, mode === "default" ? null : mode);
+      const bgRgba = parseCssColorToRgba(bgRaw, mode === "default" ? null : mode);
+      if (!fgRgba || !bgRgba) continue;
+      const baseFallbackBg = mode === "dark" ? [11, 17, 32] : [255, 255, 255];
+      const bgRgb = (bgRgba[3] ?? 1) >= 0.999 ? [bgRgba[0], bgRgba[1], bgRgba[2]] : compositeOver(bgRgba, baseFallbackBg);
+      const fgRgb = compositeOver(fgRgba, bgRgb);
+      const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
+      const apcaLc = apcaContrast(fgRgb, bgRgb);
+      checks.push({
+        pair: `component:${name}`,
+        label: `Component ${name}`,
+        mode,
+        component: name,
+        fgKey: `components.${name}.${fgProp}`,
+        bgKey: `components.${name}.${bgProp}`,
+        ...(fgRef ? { fgRef } : {}),
+        ...(bgRef ? { bgRef } : {}),
+        fgHex: rgbaToHex(fgRgba),
+        bgHex: rgbaToHex(bgRgba),
+        wcagRatio,
+        apcaLc,
+        requiredWcag: 4.5,
+        requiredApca: 60,
+        largeOrUi: false,
+        wcagPassNormal: wcagRatio >= 4.5,
+        wcagPassLargeOrUi: wcagRatio >= 3.0,
+        apcaPass: Math.abs(apcaLc) >= 60,
+        passed: wcagRatio >= 4.5,
+        floorOnFail: true,
+        line: parsed.keyLineMap.get(`components.${name}.${fgProp}`) || parsed.keyLineMap.get(`components.${name}`) || 1,
+      });
+    }
+  }
+  return checks;
+}
+
+/** DESIGN.md spec: `colors` should define `primary`. Returns null when present or when no front-matter colors exist. */
+function detectMissingPrimaryColor(parsed) {
+  const fmColors = parsed.frontmatter?.colors;
+  if (!fmColors || typeof fmColors !== "object" || Array.isArray(fmColors)) return null;
+  const keys = Object.keys(flattenCategory(fmColors, ""));
+  if (keys.length === 0) return null;
+  if (keys.some((k) => k.split(".").pop().trim().toLowerCase() === "primary")) return null;
+  return { line: parsed.keyLineMap.get("colors") || 1, keys };
+}
+
 const DESIGN_INTENT_SECTIONS = [
   { id: "font-substitutes", label: "Font Substitutes", pattern: /(?:note\s+on\s+)?font\s+substitutes?/i },
   { id: "photography-geometry", label: "Photography Geometry", pattern: /photography\s+geometry/i },
@@ -1958,7 +2030,10 @@ export function auditDesignMd(targetPath, opts = {}) {
   const fileAbs = resolveDesignMdTarget(targetPath, opts);
   const rawText = readDesignMdBounded(fileAbs);
   const parsed = parseDesignMd(rawText);
-  const contrastChecks = evaluateContrastPairs(parsed);
+  const contrastChecks = [...evaluateContrastPairs(parsed), ...evaluateComponentContrastPairs(parsed)];
+  const missingPrimary = detectMissingPrimaryColor(parsed);
+  // --spec-only: drop the DSAF extension checks (design-md-incomplete) that the DESIGN.md spec itself does not define.
+  const specOnly = Boolean(opts.specOnly);
   const completeness = evaluateCompleteness(parsed, rawText);
   const externalRefErrors = opts.skipExternalRefs ? [] : validateExternalRefs(fileAbs, rawText, opts);
   const orphanTokens = detectOrphanedTokens(parsed, rawText);
@@ -2027,7 +2102,20 @@ export function auditDesignMd(targetPath, opts = {}) {
       mode: c.mode,
       wcagRatio: c.wcagRatio,
       apcaLc: c.apcaLc,
-      message: `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2, APCA Lc ${c.apcaLc}).`,
+      ...(c.component ? { component: c.component } : {}),
+      message: c.component
+        ? `DESIGN.md component contrast fail (${c.mode}): component '${c.component}' ${c.fgKey.split(".").pop()} ${c.fgRef ? `${c.fgRef} ` : ""}(${c.fgHex}) on ${c.bgKey.split(".").pop()} ${c.bgRef ? `${c.bgRef} ` : ""}(${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2 AA, APCA Lc ${c.apcaLc}).`
+        : `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2, APCA Lc ${c.apcaLc}).`,
+    });
+  }
+  if (missingPrimary) {
+    findings.push({
+      file: displayFile,
+      line: missingPrimary.line,
+      ruleId: "dsaf/design-md-missing-primary",
+      tier: "reflex",
+      severity: "warning",
+      message: `DESIGN.md colors define no 'primary' color (found: ${missingPrimary.keys.slice(0, 8).join(", ")}${missingPrimary.keys.length > 8 ? ", ..." : ""}). Expected a 'primary' entry under colors, the spec's main brand and action color.`,
     });
   }
 
@@ -2074,7 +2162,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     });
   }
 
-  for (const gap of completeness.missing) {
+  for (const gap of specOnly ? [] : completeness.missing) {
     findings.push({
       file: displayFile,
       line: 1,
@@ -2082,7 +2170,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       tier: "finish",
       severity: "note",
       gap: gap.id,
-      message: `DESIGN.md incomplete: ${gap.detail}`,
+      message: `DESIGN.md incomplete (DSAF extension beyond the DESIGN.md spec; --spec-only skips it): ${gap.detail}`,
     });
   }
 
@@ -2096,6 +2184,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     version: DESIGN_MD_VERSION,
     file: displayFile,
     designMdFormat: parsed.format,
+    specOnly,
     hasFrontmatter: parsed.hasFrontmatter,
     hasInterleavedYaml: parsed.hasInterleavedYaml,
     hasNumberedSections: parsed.hasNumberedSections,
@@ -2186,6 +2275,12 @@ export function renderDesignMdMarkdown(report) {
   }
 
   lines.push("## Governance & Design-Intent Completeness", "");
+  lines.push(
+    report.specOnly
+      ? "_DSAF extension checks beyond the DESIGN.md spec; reported for reference only, no findings (--spec-only)._"
+      : "_DSAF extension checks beyond the DESIGN.md spec; pass --spec-only to skip their findings._",
+    ""
+  );
   for (const item of report.completeness.present) {
     lines.push(`- [x] ${escMdProseInline(item.label)}`);
   }
@@ -3142,6 +3237,53 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.ok(performance.now() - tHead0 < 2500, "R14-SEC-H3: pathological ATX heading line must parse/fix in <2500ms");
     }
 
+    // Reference-linter parity: component textColor/backgroundColor contrast, missing primary, and --spec-only.
+    {
+      const compMd = join(scratch, "component-contrast-DESIGN.md");
+      writeFileSync(
+        compMd,
+        [
+          "---",
+          "colors:",
+          '  primary: "#1D4ED8"',
+          '  surface: "#FFFFFF"',
+          '  muted: "#E2E8F0"',
+          "components:",
+          "  button-muted:",
+          '    textColor: "{colors.muted}"',
+          '    backgroundColor: "{colors.surface}"',
+          "  button-primary:",
+          '    textColor: "{colors.surface}"',
+          '    backgroundColor: "{colors.primary}"',
+          "---",
+          "# Comp",
+          "",
+        ].join("\n")
+      );
+      const compAudit = auditDesignMd(compMd);
+      const compFails = compAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-contrast-fail");
+      assert.equal(compFails.length, 1, `component contrast: only button-muted fails: ${JSON.stringify(compFails)}`);
+      assert.equal(compFails[0].component, "button-muted");
+      assert.equal(compFails[0].line, 8, "component contrast finding must point at the textColor line");
+      assert.match(compFails[0].message, /'button-muted' textColor \{colors\.muted\} \(#e2e8f0\) on backgroundColor \{colors\.surface\} \(#ffffff\) = 1\.23:1/);
+      assert.equal(compAudit.passed, false);
+      assert.equal(compAudit.findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), false, "primary present");
+      assert.ok(compAudit.findings.some((f) => f.ruleId === "dsaf/design-md-incomplete" && /DSAF extension beyond the DESIGN\.md spec/.test(f.message)));
+      const compSpecOnly = auditDesignMd(compMd, { specOnly: true });
+      assert.equal(compSpecOnly.specOnly, true);
+      assert.equal(compSpecOnly.findings.some((f) => f.ruleId === "dsaf/design-md-incomplete"), false, "--spec-only must drop DSAF extension notes");
+      assert.equal(compSpecOnly.findings.filter((f) => f.ruleId === "dsaf/design-md-contrast-fail").length, 1, "--spec-only keeps spec checks");
+
+      const noPrimaryMd = join(scratch, "no-primary-DESIGN.md");
+      writeFileSync(noPrimaryMd, '---\ncolors:\n  brand: "#1D4ED8"\n  surface: "#FFFFFF"\n---\n# NoPrimary\n');
+      const noPrimary = auditDesignMd(noPrimaryMd).findings.filter((f) => f.ruleId === "dsaf/design-md-missing-primary");
+      assert.equal(noPrimary.length, 1);
+      assert.equal(noPrimary[0].tier, "reflex");
+      const nestedPrimaryMd = join(scratch, "nested-primary-DESIGN.md");
+      writeFileSync(nestedPrimaryMd, '---\ncolors:\n  light:\n    primary: "#1D4ED8"\n  dark:\n    primary: "#60A5FA"\n---\n# Nested\n');
+      assert.equal(auditDesignMd(nestedPrimaryMd).findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), false, "light/dark primary counts");
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {
@@ -3150,13 +3292,14 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
 }
 
 function main() {
-  const DESIGN_MD_HELP = [
+  const DESIGN_MD_HELP = cliUsage([
     "Usage:",
-    "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
+    "  node skill/scripts/audit-design-md.mjs <file-or-dir> [--spec-only] [--fix-order] [--json] [--out <file>] [--self-test] [--help|-h]",
+    "    --spec-only  Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes).",
     "  node skill/scripts/audit-design-md.mjs export <file> [--format dtcg|css|tailwind-v4] [--out <file>] [--help|-h]",
     "  node skill/scripts/audit-design-md.mjs diff <base.md> <head.md> [--json] [--fail-on-regression] [--out <file>] [--help|-h]",
     EXIT_CODES_HELP,
-  ].join("\n");
+  ].join("\n"));
   const argv = process.argv.slice(2);
   const sub = argv[0];
 
@@ -3253,6 +3396,7 @@ function main() {
         json: { type: "boolean", default: false },
         out: { type: "string" },
         "fix-order": { type: "boolean", default: false },
+        "spec-only": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -3313,7 +3457,7 @@ function main() {
       const writeDest = values.out
         ? writeValidatedOutputFile(values.out, fixedText, { label: "--out", rootDir })
         : writeValidatedOutputFile(dmFile, fixedText, { label: "DESIGN.md", rootDir });
-      const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir });
+      const post = auditDesignMd(writeDest, { containmentRoot: values.out ? dirname(writeDest) : rootDir, specOnly: values["spec-only"] });
       const out = values.json ? JSON.stringify(post, null, 2) + "\n" : renderDesignMdMarkdown(post);
       process.stdout.write(out);
       process.exit(post.passed ? 0 : 1);
@@ -3326,7 +3470,7 @@ function main() {
   let report;
   try {
     resolveDesignMdTarget(positionals[0], { rootDir }); // refuse a DESIGN.md symlink that leaves the workspace
-    report = auditDesignMd(positionals[0], { containmentRoot: rootDir });
+    report = auditDesignMd(positionals[0], { containmentRoot: rootDir, specOnly: values["spec-only"] });
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
     process.exit(errorExitCode(err));

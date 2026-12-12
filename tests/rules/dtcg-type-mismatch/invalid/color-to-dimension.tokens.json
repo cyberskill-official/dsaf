@@ -1,0 +1,15 @@
+{
+  "$description": "A color token aliasing a dimension.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "8px"
+    }
+  },
+  "color": {
+    "$type": "color",
+    "text": {
+      "$value": "{space.sm}"
+    }
+  }
+}

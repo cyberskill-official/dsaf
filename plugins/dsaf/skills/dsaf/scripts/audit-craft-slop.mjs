@@ -16,6 +16,7 @@ import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const CRAFT_SLOP_VERSION = "2026.12.5";
 
@@ -2247,10 +2248,10 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]\n" +
         "Exit codes: 0 pass, 1 active Floor findings, 2 usage/input/I/O error, 3 internal error."
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) {

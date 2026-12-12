@@ -1,0 +1,2 @@
+/* expect: 3 */
+.hero { background: linear-gradient(to right, orange, rebeccapurple); box-shadow: 0 1px 2px gray; }

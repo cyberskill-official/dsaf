@@ -14,8 +14,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { errorExitCode, assertWritableOutputFile, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
-import { compileLinearGlob } from "./config.mjs";
+import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -314,6 +315,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
       const rel = relative(rootDir, full).replace(/\\/g, "/");
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
+        if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
         if (isSym) {
           symFiles.push({ full, realKey: normCmp(symReal) });
         } else {
@@ -2533,7 +2535,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node skill/scripts/recon.mjs <repo-dir-or-url> [--out <recon.json>] [--json] [--self-test] [--help]");
+    console.log(cliUsage("Usage: node skill/scripts/recon.mjs <repo-dir-or-url> [--out <recon.json>] [--json] [--self-test] [--help]"));
     process.exit(0);
   }
   if (values["self-test"]) {

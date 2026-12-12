@@ -1,0 +1,14 @@
+{
+  "$description": "A sibling group's $type does not apply.",
+  "color": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    }
+  },
+  "space": {
+    "sm": {
+      "$value": "8px"
+    }
+  }
+}

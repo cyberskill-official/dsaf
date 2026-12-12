@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isDirectCliEntry, runSafeGit, writeValidatedOutputFile } from "./ci-report.mjs";
 import { safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const CLASSIFIER_VERSION = "2026.12.5";
 
@@ -2427,9 +2428,9 @@ function runSelfTest() {
 /* ---------- CLI Entry Point ---------- */
 
 function printUsage() {
-  console.log(
+  console.log(cliUsage(
     "Usage: node skill/scripts/classify-visual-diff.mjs [--base <ref>] [--diff <file>] [--target <dir>] [--json] [--out <file>] [--self-test] [--help|-h]"
-  );
+  ));
 }
 
 function assertNonFlagValue(val, flagName) {

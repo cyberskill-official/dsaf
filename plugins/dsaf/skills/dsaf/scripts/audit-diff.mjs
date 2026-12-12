@@ -17,6 +17,7 @@ import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const DIFF_VERSION = "2026.12.5";
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -2346,7 +2347,7 @@ function main() {
   }
   try {
     if (values.help) {
-      console.log(
+      console.log(cliUsage(
         [
           "Usage:",
           "  node skill/scripts/audit-diff.mjs --baseline <old.json> --current <new.json> [--phase before|after_track_a|after_track_b] [--allow-regressions] [--ratchet-tolerance <n>] [--cross-os-ratchet] [--out <diff.md>] [--json]",
@@ -2362,7 +2363,7 @@ function main() {
           "",
           EXIT_CODES_HELP,
         ].join("\n")
-      );
+      ));
       process.exit(0);
     }
     if (values["self-test"]) process.exit(runSelfTest());

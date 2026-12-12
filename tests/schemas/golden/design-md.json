@@ -3,6 +3,7 @@
   "version": "<version>",
   "file": "<tmp>/repo/DESIGN.md",
   "designMdFormat": "schema-a",
+  "specOnly": false,
   "hasFrontmatter": true,
   "hasInterleavedYaml": false,
   "hasNumberedSections": false,
@@ -119,8 +120,8 @@
   },
   "agentPromptGuideColors": [],
   "contrast": {
-    "pairsEvaluated": 14,
-    "passedCount": 14,
+    "pairsEvaluated": 15,
+    "passedCount": 15,
     "wcagFailures": 0,
     "apcaWarnings": 1,
     "checks": [
@@ -403,6 +404,29 @@
         "passed": true,
         "floorOnFail": true,
         "line": 39
+      },
+      {
+        "pair": "component:button-primary",
+        "label": "Component button-primary",
+        "mode": "default",
+        "component": "button-primary",
+        "fgKey": "components.button-primary.color",
+        "bgKey": "components.button-primary.background",
+        "fgRef": "{colors.on-primary}",
+        "bgRef": "{colors.primary}",
+        "fgHex": "#ffffff",
+        "bgHex": "#1d4ed8",
+        "wcagRatio": 6.7,
+        "apcaLc": -87,
+        "requiredWcag": 4.5,
+        "requiredApca": 60,
+        "largeOrUi": false,
+        "wcagPassNormal": true,
+        "wcagPassLargeOrUi": true,
+        "apcaPass": true,
+        "passed": true,
+        "floorOnFail": true,
+        "line": 51
       }
     ],
     "failingPairs": [],

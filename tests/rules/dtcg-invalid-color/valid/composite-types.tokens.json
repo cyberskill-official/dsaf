@@ -1,0 +1,43 @@
+{
+  "$description": "Composite and non-color types are not color-validated.",
+  "shadow": {
+    "$type": "shadow",
+    "card": {
+      "$value": {
+        "color": "#00000033",
+        "offsetX": "0px",
+        "offsetY": "1px",
+        "blur": "2px",
+        "spread": "0px"
+      }
+    }
+  },
+  "font": {
+    "family": {
+      "$type": "fontFamily",
+      "$value": [
+        "Inter",
+        "sans-serif"
+      ]
+    },
+    "weight": {
+      "$type": "fontWeight",
+      "$value": 600
+    }
+  },
+  "motion": {
+    "$type": "duration",
+    "fast": {
+      "$value": "100ms"
+    }
+  },
+  "ease": {
+    "$type": "cubicBezier",
+    "$value": [
+      0.4,
+      0,
+      0.2,
+      1
+    ]
+  }
+}

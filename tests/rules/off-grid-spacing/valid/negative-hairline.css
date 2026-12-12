@@ -1,0 +1,2 @@
+/* Boundary: a negative nudge up to 4px is an optical adjustment, like a positive one. */
+.icon { margin-top: -3px; margin-left: -0.125rem; }

@@ -1,0 +1,2 @@
+/* -1, 0, 1 and auto order siblings inside one stacking context. */
+.a { z-index: -1; } .b { z-index: 0; } .c { z-index: 1; } .d { z-index: auto; } .e { z-index: inherit; }

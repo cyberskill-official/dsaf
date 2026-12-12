@@ -37,13 +37,84 @@ export default defineRule({
 });
 ```
 
-`create(context)` runs once per scanned file and returns element visitor handlers:
+`create(context)` runs once per scanned file and returns visitor handlers for one or both surfaces:
 
 | Handler | When invoked | Node fields |
 |---|---|---|
 | `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, and Svelte templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`. |
+| `declaration(decl)` | Once per CSS declaration whose property the rule lists in `properties`, from the sources it lists in `sources`. | `decl.property` (lowercase kebab-case, such as `background-color`), `decl.value` (`!important` removed, whitespace collapsed), `decl.important`, `decl.line`, `decl.source`, and for `js-object` also `decl.rawProperty` (the key as written, such as `backgroundColor`) and `decl.start` (offset of the value). |
 
-`context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error; dedicated CSS declaration and token visitors are not yet exposed via `defineRule` and live inside the token and hook scanners.
+`context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location, or `decl` for a declaration). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error.
+
+A declaration rule also sets two top-level fields next to `meta` and `create`. `properties` is the list of lowercase property names the rule reads; the scanners only collect those, so a declaration rule without `properties` makes them collect every declaration. `sources` is the list of declaration sources the rule reads (default: all of them):
+
+| Source | Fed by | Scale |
+|---|---|---|
+| `stylesheet` | Every declaration of a `.css` or `.scss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `# Writing a Rule
+
+Modular static markup rules live individually in `skill/scripts/rules/` and export `defineRule({ meta, create })`. Legacy stylesheet and token rules inside `skill/scripts/dsaf-hook.mjs` migrate into standalone rule modules incrementally whenever modified. Use `skill/scripts/rules/a11y-no-distracting-elements.mjs` as a working reference.
+
+Every new gating rule enters with `maturity: "experimental"` (reported without failing builds outside `--profile strict`) for at least one release cycle; see [CONTRIBUTING.md](https://github.com/cyberskill-official/dsaf/blob/main/CONTRIBUTING.md).
+
+## 1. Create the rule module
+
+Create `skill/scripts/rules/<id-without-dsaf-prefix>.mjs`:
+
+```js
+import { defineRule } from "../rule-api.mjs";
+
+export default defineRule({
+  meta: {
+    id: "dsaf/a11y-no-distracting-elements",
+    tier: "floor",                 // floor | reflex | finish
+    defaultLevel: "error",         // error | warning | note
+    shortDescription: "Deprecated distracting element (<marquee> or <blink>) detected.",
+    help: "Remove <marquee> and <blink>; use calm static presentation or prefers-reduced-motion-guarded transitions.",
+    basis: "wcag-failure",         // wcag-failure | design-system | engineering | best-practice | meta
+    standards: [{ spec: "WCAG 2.2", sc: "2.2.2", level: "A" }],
+    rationale: "Marquee and blink content moves or flashes with no way to stop it, ...",
+    fixable: false,
+    maturity: "stable",            // Use "experimental" for newly introduced rules
+    since: "2026.12.1",            // Release introducing the rule
+  },
+  create(context) {
+    return {
+      element(node) {
+        if (node.tag === "marquee" || node.tag === "blink") {
+          context.report({ node, message: `Avoid distracting \`<${node.tag}>\` element.` });
+        }
+      },
+    };
+  },
+});
+```
+
+`create(context)` runs once per scanned file and returns visitor handlers for one or both surfaces:
+
+| Handler | When invoked | Node fields |
+|---|---|---|
+ variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
+| `style-block` | Declarations of `<style>` blocks in HTML, Vue, Svelte and Astro files, in the same scan. | Yes |
+| `js-object` | String values of CSS-property keys in plain JS/TS style objects (`const styles = { root: { backgroundColor: "#f1f5f9" } }`), in the file scan of `dsaf check` and `dsaf hook check`. Token and theme modules, `.d.ts` files, type positions, parameter defaults and JSX props are skipped. | No |
+
+A scanner counts a rule as evaluated (for `dsaf/unused-ignore`) only when it feeds one of the rule's sources. Declarations in CSS-in-JS templates and inline `style` attributes are not fed.
+
+`context.scales` is the project's token scale, or `null` where the scanner has none: `{ colors, spacing, radii, fontSizes, zIndex }`, where spacing, radius and font-size entries carry `px` and z-index entries carry an integer `value`, and every entry has the token `name`. `context.matchScale(kind, value)` classifies a literal against it (`kind` is `color`, `spacing`, `radius`, `fontSize` or `zIndex`) and returns `{ scaleClass, nearestToken, scaleCandidates, scaleDistance, scaleDistancePx, note }` or `null`; pass it as `report({ decl, message, scale })` to copy those fields onto the finding, and append `note` to the message if you want the `(near --space-3, Δ=1px)` suffix. A rule that needs a scale should return without reporting when the scale is `null` or empty.
+
+```js
+export default defineRule({
+  meta: { id: "acme/no-pure-black", tier: "reflex", defaultLevel: "warning" /* ... */ },
+  properties: ["color", "background-color"],
+  sources: ["stylesheet", "style-block"],
+  create(context) {
+    return {
+      declaration(decl) {
+        if (decl.value === "#000") context.report({ decl, message: "Pure black; use a text token.", scale: context.matchScale("color", "#000") });
+      },
+    };
+  },
+});
+```
 
 Register the new file in:
 - `skill/scripts/rules/index.mjs` (import and array entry)

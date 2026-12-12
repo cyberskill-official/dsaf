@@ -32,6 +32,7 @@ import { hasDesignTokenEvidence } from "./recon.mjs";
 import { collectMcpTargets, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 export const DOCTOR_VERSION = "2026.12.5";
 
@@ -3003,7 +3004,7 @@ async function main() {
     },
   });
   if (values.help) {
-    console.log("Usage: node skill/scripts/doctor.mjs [target-dir] [--scope <subdir>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--ds-css <path>] [--refresh-receipts] [--offline] [--json] [--out <file>] [--self-test] [--help]");
+    console.log(cliUsage("Usage: node skill/scripts/doctor.mjs [target-dir] [--scope <subdir>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--ds-css <path>] [--refresh-receipts] [--offline] [--json] [--out <file>] [--self-test] [--help]"));
     process.exit(0);
   }
   if (values["self-test"]) process.exit(runSelfTest());

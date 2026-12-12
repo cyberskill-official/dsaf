@@ -52,7 +52,7 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_audit` | Unified static, triangulation, and scorecard audit pipeline | `target` (writes to disk only when `outDir` is passed) |
 | `dsaf_tokens` | W3C Design Tokens validation, contrast parity, hardcoded colors, and grid drift | `target` |
 | `dsaf_adoption` | Design system component adoption percentage, property overrides, deprecated properties, and story coverage | `target` |
-| `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness | `target` |
+| `dsaf_design_md` | Validate `DESIGN.md` frontmatter tokens, accessibility contrast, and 7-section completeness (pass `specOnly: true` to skip the DSAF extension checks) | `target` |
 | `dsaf_design_md_export` | Export `DESIGN.md` tokens into W3C DTCG JSON, CSS custom properties, or Tailwind v4 `@theme` | `target` |
 | `dsaf_design_md_diff` | Semantically diff two `DESIGN.md` files for token and contrast regressions | `base`, `head` |
 | `dsaf_figma_diff` | Compare Defined tokens, Designed Figma variables, and Shipped runtime CSS | `tokens` + (`figma` or `runtime`) |

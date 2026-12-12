@@ -1,0 +1,18 @@
+{
+  "$description": "String dimensions with px and rem, and a 0.",
+  "space": {
+    "$type": "dimension",
+    "none": {
+      "$value": 0
+    },
+    "sm": {
+      "$value": "8px"
+    },
+    "md": {
+      "$value": "1rem"
+    },
+    "zero": {
+      "$value": "0"
+    }
+  }
+}

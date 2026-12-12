@@ -1,0 +1,12 @@
+{
+  "$description": "A real group named value and a token named type are not legacy keys or bad values.",
+  "metric": {
+    "$type": "dimension",
+    "value": {
+      "$value": "4px"
+    },
+    "type": {
+      "$value": "2px"
+    }
+  }
+}

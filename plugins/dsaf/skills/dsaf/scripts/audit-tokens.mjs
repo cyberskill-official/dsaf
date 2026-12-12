@@ -21,7 +21,8 @@ import {
   evaluateCvdPaletteDistinctness,
   wcagContrast,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { errorExitCode,
   assertFailOn,
   assertGateProfile,
@@ -83,8 +84,9 @@ import { errorExitCode,
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { startWorkers } from "./worker-pool.mjs";
+import { cliUsage } from "./command-manifest.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -117,16 +119,27 @@ const isFrameworkInternalVar = (v) =>
   /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
 
 const SPACING_RADIUS_CSS_PROP_RE =
-  /^(?:(?:padding|margin|gap|row-gap|column-gap)(?:-(?:top|right|bottom|left|inline|block|start|end)(?:-[a-z]+)?)?|border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius)$/i;
+  /^(?:(?:padding|margin|gap|row-gap|column-gap|grid-gap|grid-row-gap|grid-column-gap)(?:-(?:top|right|bottom|left|inline|block|start|end)(?:-[a-z]+)?)?|border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius)$/i;
 
 const SPACING_RADIUS_JS_PROP_NAMES =
-  "(?:padding(?:Top|Right|Bottom|Left|Inline(?:Start|End)?|Block(?:Start|End)?|-top|-right|-bottom|-left|-inline(?:-start|-end)?|-block(?:-start|-end)?)?|margin(?:Top|Right|Bottom|Left|Inline(?:Start|End)?|Block(?:Start|End)?|-top|-right|-bottom|-left|-inline(?:-start|-end)?|-block(?:-start|-end)?)?|gap|rowGap|row-gap|columnGap|column-gap|border(?:TopLeft|TopRight|BottomLeft|BottomRight|StartStart|StartEnd|EndStart|EndEnd)?Radius|border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius)";
+  "(?:padding(?:Top|Right|Bottom|Left|Inline(?:Start|End)?|Block(?:Start|End)?|-top|-right|-bottom|-left|-inline(?:-start|-end)?|-block(?:-start|-end)?)?|margin(?:Top|Right|Bottom|Left|Inline(?:Start|End)?|Block(?:Start|End)?|-top|-right|-bottom|-left|-inline(?:-start|-end)?|-block(?:-start|-end)?)?|gap|rowGap|row-gap|columnGap|column-gap|gridGap|gridRowGap|gridColumnGap|grid-gap|grid-row-gap|grid-column-gap|border(?:TopLeft|TopRight|BottomLeft|BottomRight|StartStart|StartEnd|EndStart|EndEnd)?Radius|border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius)";
 const SPACING_RADIUS_JS_PROP_RE = new RegExp(
   `(?:(['"])${SPACING_RADIUS_JS_PROP_NAMES}\\1|(?<![a-zA-Z0-9_$-])${SPACING_RADIUS_JS_PROP_NAMES})\\s*:\\s*(["'\`]?)([^"'\`,;}\\n]+)\\2`,
   "g"
 );
 
-const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/gi;
+// Spacing lengths the off-grid rule reads: px, and rem at the 16px root (0.8125rem is 13px). em and % depend on context.
+const SPACING_LEN_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)(px|rem)\b/gi;
+function spacingLengths(valStr) {
+  const out = [];
+  for (const m of String(valStr || "").matchAll(SPACING_LEN_RE)) {
+    const v = Number.parseFloat(m[1]);
+    const isRem = m[2].toLowerCase() === "rem";
+    const px = isRem ? Number((v * 16).toFixed(4)) : v;
+    out.push({ px, label: isRem ? `${m[1]}rem` : `${px}px`, note: isRem ? ` (${px}px)` : "" });
+  }
+  return out;
+}
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
@@ -770,7 +783,13 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
     const nextType = hasDollarType ? node.$type : hasLegacyType ? node.type : inheritedType;
     const hasExtModeLeaf = path.length > 0 && Boolean(getNodeExtModes(node)) && !hasNonMetaObjectChild(node);
     if (hasValue || hasRef || hasExtModeLeaf) {
+      // Legacy (pre-DTCG, un-prefixed) keys on this token; dsaf/dtcg-legacy-key reports them in files that also use `$value`.
+      const legacyKeys = [
+        ...(hasLegacyLeafVal && !hasDollarVal ? ["value"] : []),
+        ...(hasLegacyType && !hasDollarType ? ["type"] : []),
+      ];
       tokens.push({
+        ...(legacyKeys.length > 0 ? { legacyKeys } : {}),
         path: path.join("."),
         type: nextType ?? null,
         value: hasDollarVal ? node.$value : hasLegacyLeafVal ? rawLegacyVal : null,
@@ -991,6 +1010,97 @@ function findThemeModeSegIndex(tok, byPath) {
     const opp = low === "light" ? "dark" : "light";
     return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
   });
+}
+
+// DTCG 2025.10 color spaces (Color module, `colorSpace`), plus the CSS spellings tools commonly emit.
+const DTCG_COLOR_SPACES = new Set([
+  "srgb", "srgb-linear", "hsl", "hwb", "lab", "lch", "oklab", "oklch",
+  "display-p3", "display-p3-linear", "a98-rgb", "prophoto-rgb", "rec2020", "xyz", "xyz-d65", "xyz-d50",
+]);
+const CSS_LENGTH_RE =
+  /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|rem|em|%|vh|vw|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|pt|pc|cm|mm|in|q|dvh|dvw|svh|svw|lvh|lvw|cqw|cqh|cqi|cqb|cqmin|cqmax)$/i;
+const fmtDtcgVal = (v) => {
+  try {
+    const s = JSON.stringify(v);
+    return s === undefined ? String(v) : s.length > 120 ? `${s.slice(0, 117)}...` : s;
+  } catch {
+    return String(v);
+  }
+};
+const hasEmbeddedRef = (s) => /\{[^{}]+\}|\bvar\s*\(/i.test(s);
+
+/** Returns null when `val` is a well-formed DTCG color value, otherwise a short reason. Aliases are handled by the caller. */
+export function dtcgColorValueProblem(val) {
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return "empty string";
+    if (hasEmbeddedRef(s)) return null;
+    if (/^#/.test(s) && !/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)) {
+      return /^#[0-9a-f]*$/i.test(s) ? `${s.length - 1}-digit hex; hex colors need 3, 4, 6 or 8 digits` : "hex color with non-hex characters";
+    }
+    if (!parseCssColorToRgba(s)) return "not a parseable color";
+    const fn = /^(rgba?|hsla?)\s*\(([^()]*)\)$/i.exec(s);
+    if (fn) {
+      const parts = fn[2].split(/[\s,/]+/).filter(Boolean);
+      const isRgb = fn[1].toLowerCase().startsWith("rgb");
+      for (let i = 0; i < Math.min(parts.length, 4); i++) {
+        const p = parts[i];
+        if (p.toLowerCase() === "none") continue;
+        const pct = p.endsWith("%");
+        const n = Number.parseFloat(p);
+        if (!Number.isFinite(n)) continue;
+        if (i === 3) {
+          if (n < 0 || (pct ? n > 100 : n > 1)) return `alpha ${p} is outside 0-1 / 0%-100%`;
+        } else if (isRgb) {
+          if (n < 0 || (pct ? n > 100 : n > 255)) return `channel ${p} is outside 0-255 / 0%-100%`;
+        } else if (i > 0 && (n < 0 || n > 100)) {
+          return `saturation/lightness ${p} is outside 0%-100%`;
+        }
+      }
+    }
+    return null;
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (typeof val.$ref === "string") return null;
+    const cs = val.colorSpace;
+    if (typeof cs !== "string" || !DTCG_COLOR_SPACES.has(cs.trim().toLowerCase())) {
+      return cs === undefined ? "color object without colorSpace" : `unknown colorSpace ${fmtDtcgVal(cs)}`;
+    }
+    const comps = val.components;
+    if (!Array.isArray(comps) || comps.length !== 3) {
+      return `components must be an array of 3 numbers (got ${Array.isArray(comps) ? `${comps.length} items` : fmtDtcgVal(comps)})`;
+    }
+    const badComp = comps.find((c) => !(typeof c === "number" && Number.isFinite(c)) && c !== "none" && !(typeof c === "string" && aliasTarget(c)));
+    if (badComp !== undefined) return `non-numeric component ${fmtDtcgVal(badComp)}`;
+    if (hasOwn(val, "alpha") && !(typeof val.alpha === "number" && val.alpha >= 0 && val.alpha <= 1) && !(typeof val.alpha === "string" && aliasTarget(val.alpha))) {
+      return `alpha ${fmtDtcgVal(val.alpha)} must be a number from 0 to 1`;
+    }
+    if (hasOwn(val, "hex") && !(typeof val.hex === "string" && /^#[0-9a-f]{6}$/i.test(val.hex.trim()))) {
+      return `hex ${fmtDtcgVal(val.hex)} must be a 6-digit hex color`;
+    }
+    return null;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a color`;
+}
+
+/** Returns null when `val` is a well-formed DTCG dimension value, otherwise a short reason. Aliases are handled by the caller. */
+export function dtcgDimensionValueProblem(val) {
+  if (typeof val === "number") return val === 0 ? null : "unitless number; a non-zero dimension needs a unit";
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return "empty string";
+    if (s === "0" || hasEmbeddedRef(s) || /^(?:calc|clamp|min|max)\s*\(/i.test(s) || CSS_LENGTH_RE.test(s)) return null;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return "unitless number; a non-zero dimension needs a unit";
+    return "not a number with a unit";
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (typeof val.$ref === "string") return null;
+    const numOk = (typeof val.value === "number" && Number.isFinite(val.value)) || (typeof val.value === "string" && aliasTarget(val.value));
+    if (!numOk) return `dimension object value ${fmtDtcgVal(val.value)} must be a number`;
+    if (val.unit !== "px" && val.unit !== "rem") return `unit ${fmtDtcgVal(val.unit)} must be "px" or "rem"`;
+    return null;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a dimension`;
 }
 
 export function validateDtcgTokens(source) {
@@ -1400,6 +1510,59 @@ export function validateDtcgTokens(source) {
   const described = tokens.filter((t) => Boolean(t.description));
   const blockingIssues = issues.filter((i) => i.type !== "missing_type");
 
+  // Value-level validation (dsaf/dtcg-invalid-color, -invalid-dimension, -type-mismatch, -legacy-key). Kept out of
+  // blockingIssues so the existing unresolved/circular contract and counts stay unchanged.
+  const valueIssues = [];
+  const lowType = (ty) => (typeof ty === "string" ? ty.trim().toLowerCase() : null);
+  // Un-prefixed `value`/`type` keys are only a defect when mixed into a DTCG set (one that also uses `$value` or `$ref`).
+  const usesDollarSyntax = tokens.some((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value")) && (t.value !== null || t.ref));
+  for (const t of tokens) {
+    if (usesDollarSyntax && Array.isArray(t.legacyKeys) && t.legacyKeys.length > 0) {
+      valueIssues.push({ type: "legacy_key", path: t.path, keys: [...t.legacyKeys], value: t.value });
+    }
+    const valIsObj = t.value && typeof t.value === "object" && !Array.isArray(t.value);
+    const isAlias =
+      aliasTarget(t.value) !== null ||
+      (valIsObj && typeof t.value.$ref === "string") ||
+      (t.value === null && typeof t.ref === "string");
+    if (isAlias) {
+      const declared = lowType(t.type);
+      if (!declared) continue;
+      const targetTypes = new Map();
+      let unresolvedTarget = false;
+      for (const entry of baseRefsByPath.get(t.path) ?? []) {
+        const rts = resolveEntryTargets(entry, t.path, entry.modeKey);
+        if (rts.length === 0) unresolvedTarget = true;
+        for (const rt of rts) {
+          const rty = lowType(typeByPath.get(rt));
+          if (!rty) unresolvedTarget = true;
+          else targetTypes.set(rty, { target: entry.target, resolvedPath: rt, type: typeByPath.get(rt) });
+        }
+      }
+      if (!unresolvedTarget && targetTypes.size > 0 && !targetTypes.has(declared)) {
+        const first = [...targetTypes.values()][0];
+        valueIssues.push({
+          type: "type_mismatch",
+          path: t.path,
+          target: first.target,
+          expectedType: t.type,
+          actualType: first.type,
+          value: t.value ?? t.ref,
+        });
+      }
+      continue;
+    }
+    if (t.value === null || t.value === undefined) continue;
+    const ty = lowType(typeByPath.get(t.path));
+    if (ty === "color") {
+      const reason = dtcgColorValueProblem(t.value);
+      if (reason) valueIssues.push({ type: "invalid_color", path: t.path, value: t.value, reason });
+    } else if (ty === "dimension") {
+      const reason = dtcgDimensionValueProblem(t.value);
+      if (reason) valueIssues.push({ type: "invalid_dimension", path: t.path, value: t.value, reason });
+    }
+  }
+
   return {
     tokenCount: tokens.length,
     typedCount: tokens.filter((t) => Boolean(typeByPath.get(t.path))).length,
@@ -1409,6 +1572,7 @@ export function validateDtcgTokens(source) {
     modernColorCount: modernColors.length,
     blockingIssues,
     missingTypeIssues: issues.filter((i) => i.type === "missing_type"),
+    valueIssues,
   };
 }
 
@@ -5931,8 +6095,7 @@ const NON_THEME_DTCG_LEAF_TYPES = new Set(["fontweight", "fontfamily", "duration
 function countOffGridSpacing(text, isStyleFile) {
   let hits = 0;
   const scanValue = (valStr) => {
-    for (const m of stripCssVarNames(valStr).matchAll(PX_VALUE_RE)) {
-      const n = Number.parseFloat(m[1]);
+    for (const { px: n } of spacingLengths(stripCssVarNames(valStr))) {
       if (isOffGridPxValue(n)) hits++;
     }
   };
@@ -6269,10 +6432,25 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
   const spacing = [];
   const radii = [];
   const fontSizes = [];
+  const zIndex = [];
   const seenColorKeys = new Set();
   const seenSpacingKeys = new Set();
   const seenRadiiKeys = new Set();
   const seenFontSizeKeys = new Set();
+  const seenZIndexKeys = new Set();
+  // Layer tokens: --z-modal, --z-index-toast, --zindex-popover, $z-dropdown, DTCG z.modal / zIndex.modal, holding an integer.
+  const Z_TOKEN_NAME_RE = /(?:^|[-_$.])(?:z|zindex|z-index|zIndex)(?:$|[-_.])/;
+  const addZIndexEntry = (name, raw, source) => {
+    const s = typeof raw === "number" ? String(raw) : String(raw ?? "").trim();
+    if (!/^[-+]?\d+$/.test(s) || !Z_TOKEN_NAME_RE.test(name)) return false;
+    const value = Number(s);
+    const key = `${name}\0${value}`;
+    if (!seenZIndexKeys.has(key)) {
+      seenZIndexKeys.add(key);
+      zIndex.push({ name, source, value });
+    }
+    return true;
+  };
 
   const addColorEntry = (name, sp, rgba, source) => {
     if (!sp || !rgba || (rgba[3] ?? 1) <= 0) return;
@@ -6312,6 +6490,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
         seenModeSet.add(mk);
         const val = m ? resolveTokenModeValue(tok, m) : tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
         if (val == null) continue;
+        if ((typeof val === "number" || typeof val === "string") && addZIndexEntry(tok.path, val, "dtcg")) continue;
         const cssExpr = resolveColorToCssExpr(val, byPath, [tok.path], m);
         const rgba = resolveColorRgba(val, byPath, [tok.path], m);
         if (rgba) {
@@ -6374,6 +6553,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
       for (const rawVal of rawVals) {
         const resolvedExpr = resolveVarExpr(rawVal, [name]);
         if (!resolvedExpr) continue;
+        if (addZIndexEntry(name, resolvedExpr, source)) continue;
         if (/\blight-dark\s*\(/i.test(resolvedExpr)) {
           let addedLd = false;
           for (const ldMode of ["light", "dark"]) {
@@ -6410,7 +6590,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
     }
   }
 
-  return { colors, spacing, radii, fontSizes };
+  return { colors, spacing, radii, fontSizes, zIndex };
 }
 
 function extractColorFromStaticOrRelExpr(rawExpr) {
@@ -6479,13 +6659,43 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
     return "novel";
   }
 
-  if (meta.kind === "spacing" || meta.kind === "radius") {
+  if (meta.kind === "spacing" || meta.kind === "radius" || meta.kind === "fontSize" || meta.kind === "zIndex") {
     const px = meta.px;
     if (!Number.isFinite(px)) {
       finding.scaleClass = "unresolved";
       return "unresolved";
     }
-    const bucket = meta.kind === "radius" ? repoScales.radii : repoScales.spacing;
+    const bucket =
+      meta.kind === "radius"
+        ? repoScales.radii
+        : meta.kind === "fontSize"
+        ? repoScales.fontSizes || []
+        : meta.kind === "zIndex"
+        ? repoScales.zIndex || []
+        : repoScales.spacing;
+    if (meta.kind === "zIndex") {
+      // Layers are unitless and compared exactly or within 2 steps; the distance is reported as scaleDistance.
+      const exact = bucket.filter((e) => e.value === px).map((e) => e.name);
+      if (exact.length > 0) {
+        finding.scaleClass = "exact";
+        finding.nearestToken = exact[0];
+        finding.scaleCandidates = exact;
+        finding.scaleDistance = 0;
+        finding.message = `${finding.message} (exact scale match: ${exact.slice(0, 3).join(", ")})`;
+        return "exact";
+      }
+      let near = null;
+      for (const e of bucket) if (Math.abs(e.value - px) <= 2 && (!near || Math.abs(e.value - px) < Math.abs(near.value - px))) near = e;
+      if (near) {
+        finding.scaleClass = "near";
+        finding.nearestToken = near.name;
+        finding.scaleDistance = Math.abs(near.value - px);
+        finding.message = `${finding.message} (near ${near.name}, Δ=${finding.scaleDistance})`;
+        return "near";
+      }
+      finding.scaleClass = "novel";
+      return "novel";
+    }
     const exactCandidates = [];
     let bestNear = null;
     let bestDiff = Infinity;
@@ -6535,8 +6745,13 @@ function createCssCensusAccumulator() {
     tokenizableDeclarations: 0,
     tokenizedDeclarations: 0,
     unresolvedDynamicDecls: 0,
+    // Declarations for the rule-api `declaration` surface, judged after the scan when the repo scale is known.
+    declarations: [],
+    declFilter: declarationPropertyFilter(TOKEN_SCAN_DECL_SOURCES),
   };
 }
+
+const TOKEN_SCAN_DECL_SOURCES = ["stylesheet", "style-block"];
 
 const CENSUS_GLOBAL_KW_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
 const CENSUS_COLOR_EXACT_PROPS = new Set([
@@ -6663,7 +6878,7 @@ function hasHardcodedCssColorOutsideVar(maskedVal) {
   return false;
 }
 
-function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc) {
+function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
   const addCensusItem = (map, val, file, line) => {
@@ -6764,6 +6979,16 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc) {
     if (!val || CENSUS_GLOBAL_KW_RE.test(val)) return;
     const propLow = prop.toLowerCase();
     const line = lineOffset + offsetToLine(cleaned, declOffset);
+    if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
+      acc.declarations.push({
+        file: rel,
+        line,
+        property: propLow,
+        value: val.replace(/\s+/g, " "),
+        important: val !== rawVal,
+        source: declSource,
+      });
+    }
 
     if (propLow === "z-index") {
       if (!/^auto$/i.test(val)) {
@@ -7033,7 +7258,7 @@ const PRIMITIVE_VAR_NAME_RE = /^--(gray|slate|zinc|neutral|stone|red|orange|ambe
 const CSS_PROP_DEF_RE = /(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g;
 const IMPORTANT_OVERRIDE_RE = /!\s*important\b/gi;
 const IMPORTANT_HINT_RE = /!\s*important\b/i;
-const PX_OR_AT_QUERY_HINT_RE = /px\b|@(?:container|supports)\b/i;
+const PX_OR_AT_QUERY_HINT_RE = /(?:px|rem)\b|@(?:container|supports)\b/i;
 const STYLE_TAG_HINT_RE = /<style\b|dangerouslySetInnerHTML/i;
 const INLINE_STYLE_ATTR_HINT_RE = /(?:style|css|sx)\s*[=:]/i;
 const SVG_HINT_RE = /<(?:svg|path|circle|rect|line|polygon|polyline|ellipse|defs|linearGradient|stop)(?=\s|\/?>)/i;
@@ -7450,6 +7675,7 @@ export function scanTarget(targetPath, options = {}) {
     const visitedDemoDirs = new Set();
     const visitedFiles = new Set();
     const classifyScannedFile = (full, entryName, rel) => {
+      if (isDsafGeneratedFile(full)) return; // DSAF's own report or artifact: never a token source
       const lower = entryName.toLowerCase();
       if (lower.endsWith(".json")) {
         const isHardAuthTokenJson =
@@ -7992,6 +8218,15 @@ export function scanTarget(targetPath, options = {}) {
     } else if (enrichedExtendsIssues.length > 0) {
       combinedDtcg = validateDtcgTokens(mergedTokens);
     }
+    if (combinedDtcg?.valueIssues?.some((iss) => iss.type === "legacy_key")) {
+      // A legacy-only file (Style Dictionary `value`/`type`) next to a DTCG file is not "mixed"; keep legacy_key per file.
+      const dollarFiles = new Set(
+        mergedTokens
+          .filter((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value")) && (t.value !== null || t.ref))
+          .map((t) => dtcgFileByPath.get(t.path))
+      );
+      combinedDtcg.valueIssues = combinedDtcg.valueIssues.filter((iss) => iss.type !== "legacy_key" || dollarFiles.has(dtcgFileByPath.get(iss.path)));
+    }
     const tokensByFile = new Map(parsedTokenFiles.map((pf) => [pf.relTf, []]));
     for (const tok of mergedTokens) {
       const ownerRel = dtcgFileByPath.get(tok.path) || parsedTokenFiles[0].relTf;
@@ -8027,6 +8262,7 @@ export function scanTarget(targetPath, options = {}) {
           modernColorCount: fileLocal.modernColorCount,
           blockingIssues: combinedBlockingForFile,
           missingTypeIssues: combinedMissingTypesForFile,
+          valueIssues: (combinedDtcg?.valueIssues || []).filter((iss) => filePathSet.has(iss.path)),
         });
       }
     }
@@ -8123,6 +8359,58 @@ export function scanTarget(targetPath, options = {}) {
         message: `${issue.type} on token '${issue.path}' -> '${issue.target}'`,
       });
     }
+    // Experimental value-level rules: one finding per token, with the token path, the bad value and what is expected.
+    const dtcgFileOf = (p) => dtcgFileByPath.get(p) || dtcgReports[0]?.file || "tokens.json";
+    for (const issue of combinedDtcg.missingTypeIssues || []) {
+      ciActive.push({
+        file: dtcgFileOf(issue.path),
+        line: 1,
+        ruleId: "dsaf/dtcg-missing-type",
+        tier: "reflex",
+        severity: "warning",
+        message: `Token '${issue.path}' has no $type: none is set on the token or any ancestor group, and it is not an alias to a typed token. Expected "$type" on the token or its group (for example "color" or "dimension").`,
+      });
+    }
+    for (const issue of combinedDtcg.valueIssues || []) {
+      const shown = fmtDtcgVal(issue.value);
+      if (issue.type === "invalid_color") {
+        ciActive.push({
+          file: dtcgFileOf(issue.path),
+          line: 1,
+          ruleId: "dsaf/dtcg-invalid-color",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid color on token '${issue.path}': ${shown} (${issue.reason}). Expected a hex color such as "#1d4ed8", a valid CSS color, or a DTCG color object { "colorSpace": "srgb", "components": [r, g, b], "alpha"?: 0-1, "hex"?: "#rrggbb" }.`,
+        });
+      } else if (issue.type === "invalid_dimension") {
+        ciActive.push({
+          file: dtcgFileOf(issue.path),
+          line: 1,
+          ruleId: "dsaf/dtcg-invalid-dimension",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid dimension on token '${issue.path}': ${shown} (${issue.reason}). Expected a number with a unit such as "16px" or "1rem", 0, or a DTCG dimension object { "value": 16, "unit": "px" | "rem" }.`,
+        });
+      } else if (issue.type === "type_mismatch") {
+        ciActive.push({
+          file: dtcgFileOf(issue.path),
+          line: 1,
+          ruleId: "dsaf/dtcg-type-mismatch",
+          tier: "floor",
+          severity: "error",
+          message: `Alias type mismatch on token '${issue.path}': it has $type '${issue.expectedType}' but ${shown} points at a '${issue.actualType}' token. Expected an alias to a token of $type '${issue.expectedType}'.`,
+        });
+      } else if (issue.type === "legacy_key") {
+        ciActive.push({
+          file: dtcgFileOf(issue.path),
+          line: 1,
+          ruleId: "dsaf/dtcg-legacy-key",
+          tier: "reflex",
+          severity: "warning",
+          message: `Token '${issue.path}' uses legacy key${issue.keys.length > 1 ? "s" : ""} ${issue.keys.map((k) => `"${k}"`).join(", ")} without the $ prefix in a DTCG file. Expected ${issue.keys.map((k) => `"$${k}"`).join(", ")}; DTCG tools ignore un-prefixed keys.`,
+        });
+      }
+    }
   }
   if (dtcgModes?.contrast?.wcagFailures > 0) {
     for (const p of dtcgModes.contrast.failingPairs || []) {
@@ -8161,7 +8449,7 @@ export function scanTarget(targetPath, options = {}) {
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
   const c5ListMaps = [cssVarDefs, scssVarDefs];
-  const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes];
+  const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
     const d = {
@@ -8379,7 +8667,8 @@ export function scanTarget(targetPath, options = {}) {
               rel,
               offsetToLine(commentFreeRaw, blk.bodyStart) - 1,
               false,
-              cssCensusAcc
+              cssCensusAcc,
+              "style-block"
             );
           }
           const maskedStyleInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanBlkTxt), usedVars);
@@ -9183,8 +9472,8 @@ export function scanTarget(targetPath, options = {}) {
         const maskedSlice = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(sliceText), usedVars);
         for (const m of maskedSlice.matchAll(/(?<![a-zA-Z0-9_$@:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
-          for (const pxm of stripCssVarNames(m[2]).matchAll(PX_VALUE_RE)) {
-            const n = Number.parseFloat(pxm[1]);
+          for (const pxm of spacingLengths(stripCssVarNames(m[2]))) {
+            const n = pxm.px;
             if (isOffGridPxValue(n)) {
               fileOffGrid++;
               const finding = {
@@ -9193,7 +9482,7 @@ export function scanTarget(targetPath, options = {}) {
                 ruleId: "dsaf/off-grid-spacing",
                 tier: "reflex",
                 severity: "warning",
-                message: `Off-grid spacing \`${m[1]}: ${n}px\`; use 4px/8px grid token.`,
+                message: `Off-grid spacing \`${m[1]}: ${pxm.label}\`${pxm.note}; use 4px/8px grid token.`,
               };
               driftMetaByFinding.set(finding, {
                 kind: /radius/i.test(m[1]) ? "radius" : "spacing",
@@ -9209,8 +9498,8 @@ export function scanTarget(targetPath, options = {}) {
         for (const d of splitCssStyleDecls(stripRawCssCommentsPreservingLines(attrVal))) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(d.prop)) continue;
           const resolvedVal = extractHtmlStyleValForSpacing(d.val);
-          for (const pxm of stripCssVarNames(resolvedVal).matchAll(PX_VALUE_RE)) {
-            const n = Number.parseFloat(pxm[1]);
+          for (const pxm of spacingLengths(stripCssVarNames(resolvedVal))) {
+            const n = pxm.px;
             if (isOffGridPxValue(n)) {
               fileOffGrid++;
               const finding = {
@@ -9219,7 +9508,7 @@ export function scanTarget(targetPath, options = {}) {
                 ruleId: "dsaf/off-grid-spacing",
                 tier: "reflex",
                 severity: "warning",
-                message: `Off-grid spacing \`${d.prop}: ${n}px\`; use 4px/8px grid token.`,
+                message: `Off-grid spacing \`${d.prop}: ${pxm.label}\`${pxm.note}; use 4px/8px grid token.`,
               };
               driftMetaByFinding.set(finding, {
                 kind: /radius/i.test(d.prop) ? "radius" : "spacing",
@@ -9272,8 +9561,8 @@ export function scanTarget(targetPath, options = {}) {
               }
             }
             const expandedVal = expandedParts.join(" ");
-            for (const pxm of stripCssVarNames(expandedVal).matchAll(PX_VALUE_RE)) {
-              const n = Number.parseFloat(pxm[1]);
+            for (const pxm of spacingLengths(stripCssVarNames(expandedVal))) {
+              const n = pxm.px;
               if (isOffGridPxValue(n)) {
                 fileOffGrid++;
                 const finding = {
@@ -9282,7 +9571,7 @@ export function scanTarget(targetPath, options = {}) {
                   ruleId: "dsaf/off-grid-spacing",
                   tier: "reflex",
                   severity: "warning",
-                  message: `Off-grid spacing \`${m[1]}: ${n}px\`; use 4px/8px grid token.`,
+                  message: `Off-grid spacing \`${m[1]}: ${pxm.label}\`${pxm.note}; use 4px/8px grid token.`,
                 };
                 driftMetaByFinding.set(finding, {
                   kind: /radius/i.test(m[1]) ? "radius" : "spacing",
@@ -9404,8 +9693,8 @@ export function scanTarget(targetPath, options = {}) {
                       ? extractHtmlStyleValForSpacing(valText)
                       : valText
                     : extractSpacingValueBranches(valText);
-                for (const pxm of stripCssVarNames(branchVal).matchAll(PX_VALUE_RE)) {
-                  const n = Number.parseFloat(pxm[1]);
+                for (const pxm of spacingLengths(stripCssVarNames(branchVal))) {
+                  const n = pxm.px;
                   if (isOffGridPxValue(n)) {
                     fileOffGrid++;
                     const finding = {
@@ -9414,7 +9703,7 @@ export function scanTarget(targetPath, options = {}) {
                       ruleId: "dsaf/off-grid-spacing",
                       tier: "reflex",
                       severity: "warning",
-                      message: `Off-grid spacing \`${propName}: ${n}px\`; use 4px/8px grid token.`,
+                      message: `Off-grid spacing \`${propName}: ${pxm.label}\`${pxm.note}; use 4px/8px grid token.`,
                     };
                     driftMetaByFinding.set(finding, {
                       kind: /radius/i.test(propName) ? "radius" : "spacing",
@@ -9561,8 +9850,8 @@ export function scanTarget(targetPath, options = {}) {
               for (const e of extractJsStyleSpacingEntries(jsSpacingSurface.slice(spStart, spEnd), spStart, allowJsxFile)) {
                 if (seenEntryKeys.has(e.index)) continue;
                 seenEntryKeys.add(e.index);
-                for (const pxm of e.val.matchAll(PX_VALUE_RE)) {
-                  const n = Number.parseFloat(pxm[1]);
+                for (const pxm of spacingLengths(e.val)) {
+                  const n = pxm.px;
                   if (isOffGridPxValue(n)) {
                     fileOffGrid++;
                     const finding = {
@@ -9571,7 +9860,7 @@ export function scanTarget(targetPath, options = {}) {
                       ruleId: "dsaf/off-grid-spacing",
                       tier: "reflex",
                       severity: "warning",
-                      message: `Off-grid inline spacing \`${n}px\`; use 4px/8px grid token.`,
+                      message: `Off-grid inline spacing \`${pxm.label}\`${pxm.note}; use 4px/8px grid token.`,
                     };
                     const propSlice = jsSpacingSurface.slice(e.index, Math.min(jsSpacingSurface.length, e.index + 40));
                     driftMetaByFinding.set(finding, {
@@ -9647,6 +9936,19 @@ export function scanTarget(targetPath, options = {}) {
           message: `Tailwind arbitrary bracket utility \`${m[1]}\`.`,
         };
         driftMetaByFinding.set(finding, { kind: "color", expr: rawColorInner });
+        fileCiFindings.push(finding);
+      }
+      for (const m of twScanSurface.matchAll(TW_ARB_FONT_SIZE_RE)) {
+        const pxVal = Number.parseFloat(/(\d+(?:\.\d+)?|\.\d+)px\]/i.exec(m[1])[1]);
+        const finding = {
+          file: rel,
+          line: offsetToLine(twScanSurface, m.index),
+          ruleId: "dsaf/tailwind-arbitrary",
+          tier: "reflex",
+          severity: "warning",
+          message: `Tailwind arbitrary bracket utility \`${m[1]}\`.`,
+        };
+        driftMetaByFinding.set(finding, { kind: "fontSize", px: pxVal, expr: `${pxVal}px` });
         fileCiFindings.push(finding);
       }
       for (const m of twScanSurface.matchAll(TW_ARB_SPACE_RE)) {
@@ -10030,6 +10332,35 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  // rule-api `declaration` surface: the census collected the declarations; judge them now that the repo scale is known.
+  const declMatchScale = (kind, value) => {
+    const probe = { message: "" };
+    classifyDriftFindingAgainstScales(probe, kind === "color" ? { kind, expr: String(value) } : { kind, px: Number(value) }, repoScales);
+    const { message: note, ...fields } = probe;
+    return { ...fields, note };
+  };
+  const declRuleIds = declarationVisitor({ filePath: "", findings: [], lineOf: () => 1, sources: TOKEN_SCAN_DECL_SOURCES }).ruleIds;
+  if (cssCensusAcc.declarations.length > 0 && declRuleIds.length > 0) {
+    const declsByFile = new Map();
+    for (const d of cssCensusAcc.declarations) {
+      if (!declsByFile.has(d.file)) declsByFile.set(d.file, []);
+      declsByFile.get(d.file).push(d);
+    }
+    for (const [file, decls] of declsByFile) {
+      const rec = fileRecordByRel.get(file);
+      const visit = declarationVisitor({
+        filePath: file,
+        findings: rec ? rec.ciFindings : ciActive,
+        lineOf: () => 1,
+        sources: TOKEN_SCAN_DECL_SOURCES,
+        scales: repoScales,
+        matchScale: declMatchScale,
+      });
+      for (const d of decls) visit(d);
+    }
+  }
+  cssCensusAcc.declarations.length = 0;
+
   const tokensEvaluatedRules = [
     "dsaf/hardcoded-color",
     "dsaf/important-override",
@@ -10038,6 +10369,7 @@ export function scanTarget(targetPath, options = {}) {
     "dsaf/semantic-orphan-var",
     "dsaf/css-proliferation",
     "dsaf/tailwind-theme-contract",
+    ...declRuleIds,
   ];
   const effectivePolicyProfile =
     options.profile || options.config?.profile || options.defaultProfile || (options.applyGatePolicy ? DEFAULT_GATE_PROFILE : undefined);
@@ -14117,6 +14449,53 @@ function runSelfTest() {
       assert.equal(r60DimRes.dtcg.tokenCount, 3, "R60 #4: dimension { value, unit } leaf and alias must total 3 tokens");
       assert.equal(r60DimRes.dtcg.blockingIssues.length, 0, "R60 #4: {spacing.md} alias to { value, unit } leaf must resolve");
       assert.equal(r60DimRes.ciFindings.counts.floor, 0, "R60 #4: zero dsaf/dtcg-unresolved-ref Floor findings expected");
+      assert.equal(r60DimRes.dtcg.valueIssues.length, 0, "R60 #4: a legacy-only (Style Dictionary) file is not a mixed DTCG file");
+
+      // DTCG value validation (dsaf/dtcg-invalid-color, -invalid-dimension, -type-mismatch, -missing-type, -legacy-key):
+      // one finding per defect, both value syntaxes clean when well-formed.
+      const dvDir = join(scratch, "dtcg-value-validation");
+      mkdirSync(dvDir, { recursive: true });
+      writeFileSync(
+        join(dvDir, "tokens.json"),
+        JSON.stringify({
+          color: {
+            $type: "color",
+            blue: { 600: { $value: "#1d4ed8" }, bad: { $value: "#1d4ed" } },
+            obj: { $value: { colorSpace: "srgb", components: [0.11, 0.31, 0.85], alpha: 1, hex: "#1d4ed8" } },
+            badObj: { $value: { colorSpace: "cmyk", components: [0, 0, 0] } },
+            legacy: { value: "#1d4ed8", type: "color" },
+          },
+          space: {
+            $type: "dimension",
+            zero: { $value: 0 },
+            px: { $value: "16px" },
+            obj: { $value: { value: 1, unit: "rem" } },
+            sm: { $value: "sixteen" },
+            badUnit: { $value: { value: 16, unit: "em" } },
+            md: { $value: "{color.blue.600}" },
+            lg: { $value: "{space.obj}" },
+          },
+          untyped: { $value: "#ffffff" },
+        })
+      );
+      const dvRes = scanTarget(dvDir);
+      const dvIds = (id) => dvRes.ciFindings.active.filter((f) => f.ruleId === id).map((f) => f.message);
+      assert.equal(dvIds("dsaf/dtcg-invalid-color").length, 2, `DTCG value: 5-digit hex + unknown colorSpace: ${JSON.stringify(dvIds("dsaf/dtcg-invalid-color"))}`);
+      assert.match(dvIds("dsaf/dtcg-invalid-color").join("\n"), /'color\.blue\.bad': "#1d4ed" \(5-digit hex/);
+      assert.equal(dvIds("dsaf/dtcg-invalid-dimension").length, 2, `DTCG value: "sixteen" + unit em: ${JSON.stringify(dvIds("dsaf/dtcg-invalid-dimension"))}`);
+      assert.deepEqual(dvIds("dsaf/dtcg-type-mismatch").length, 1);
+      assert.match(dvIds("dsaf/dtcg-type-mismatch")[0], /'space\.md'.*'dimension'.*\{color\.blue\.600\}.*'color'/);
+      assert.equal(dvIds("dsaf/dtcg-missing-type").length, 1);
+      assert.match(dvIds("dsaf/dtcg-missing-type")[0], /'untyped'/);
+      assert.equal(dvIds("dsaf/dtcg-legacy-key").length, 1);
+      assert.match(dvIds("dsaf/dtcg-legacy-key")[0], /'color\.legacy'.*"value", "type"/);
+      assert.equal(dvRes.dtcg.blockingIssues.length, 0, "DTCG value issues must not leak into blockingIssues");
+      assert.equal(dtcgColorValueProblem("rgb(300 0 0)") !== null, true, "rgb() channel above 255 is invalid");
+      assert.equal(dtcgColorValueProblem("#12") !== null && dtcgColorValueProblem("#ggg") !== null && dtcgColorValueProblem("") !== null, true);
+      assert.equal(dtcgColorValueProblem({ colorSpace: "srgb", components: [1, 1] }) !== null, true, "2 components are invalid");
+      assert.equal(dtcgColorValueProblem({ colorSpace: "srgb", components: [1, "x", 1] }) !== null, true, "non-numeric component is invalid");
+      assert.equal(dtcgColorValueProblem("color-mix(in srgb, {color.blue.600} 50%, white)"), null, "embedded aliases are not judged");
+      assert.equal(dtcgDimensionValueProblem({ value: "16", unit: "px" }) !== null, true, "string dimension value is invalid");
 
       const r60JsxStyleDir = join(scratch, "r60-style-jsx");
       mkdirSync(r60JsxStyleDir, { recursive: true });
@@ -17764,10 +18143,10 @@ function main() {
       process.exit(2);
     }
     if (values.help) {
-      console.log(
+      console.log(cliUsage(
         "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--max-file-size <bytes>] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
           EXIT_CODES_HELP + " (tokens: default --fail-on none; 3 also when a token file is unreadable or invalid JSON)"
-      );
+      ));
       process.exit(0);
     }
     const badSubFlags = [];
@@ -17858,10 +18237,10 @@ function main() {
   }
 
   if (values.help) {
-    console.log(
+    console.log(cliUsage(
       "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--max-file-size <bytes>] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
         EXIT_CODES_HELP + " (tokens: default --fail-on none; 3 also when a token file is unreadable or invalid JSON)"
-    );
+    ));
     process.exit(0);
   }
   if (values["self-test"]) {
@@ -18101,6 +18480,13 @@ function main() {
           console.log(
             `DTCG Modes/Contrast: hasModes=${m.parity.hasModes} (L=${m.parity.lightCount}/D=${m.parity.darkCount}, missD=${m.parity.missingInDark.length}, missL=${m.parity.missingInLight.length}) | pairs=${m.contrast.pairsEvaluated} wcagFail=${m.contrast.wcagFailures} apcaWarn=${m.contrast.apcaWarnings}`
           );
+        }
+        const dtcgFindings = (result.ciFindings.active || []).filter((f) => String(f.ruleId).startsWith("dsaf/dtcg-"));
+        if (dtcgFindings.length > 0) {
+          console.log(`DTCG Findings: ${dtcgFindings.length}`);
+          for (const f of dtcgFindings) {
+            console.log(`  [${String(f.tier).toUpperCase()}] ${f.ruleId} ${escCtl(f.file)}: ${escCtl(f.message)}`);
+          }
         }
       } else {
         console.log("DTCG Tokens: none detected");

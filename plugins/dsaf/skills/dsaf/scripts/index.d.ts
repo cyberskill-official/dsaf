@@ -41,6 +41,9 @@ export interface Coverage {
   skipped: SkippedFile[];
   failedCount: number;
   failed: SkippedFile[];
+  /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
+  generatedCount?: number;
+  generated?: string[];
 }
 
 export interface Verdict {

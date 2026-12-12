@@ -1,0 +1,12 @@
+{
+  "$description": "Groups or tokens named value and type with $value inside are real DTCG tokens.",
+  "metric": {
+    "$type": "color",
+    "value": {
+      "$value": "#1d4ed8"
+    },
+    "type": {
+      "$value": "#0f172a"
+    }
+  }
+}

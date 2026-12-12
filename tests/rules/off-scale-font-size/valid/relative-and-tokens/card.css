@@ -1,0 +1,10 @@
+.a { font-size: 1em; }
+.b { font-size: 0.875em; }
+.c { font-size: 100%; }
+.d { font-size: larger; }
+.e { font: inherit; }
+.f { font-size: var(--font-size-sm); }
+.g { font-size: clamp(var(--font-size-sm), 2vw, var(--font-size-lg)); }
+.h { font-size: calc(var(--font-size-md) * 1.25); }
+.i { line-height: 1.5; width: 280px; }
+@media (min-width: 15px) { .j { font-size: var(--font-size-md); } }
