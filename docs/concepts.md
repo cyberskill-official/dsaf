@@ -68,6 +68,18 @@ A `near` finding usually means the token exists and the hardcoded value is a cop
 
 Files DSAF wrote itself never count as project source or as a token source, wherever they are saved: the HTML report carries a `<meta name="generator" content="dsaf ...">` tag, every JSON artifact starts with a `"schema": "dsaf-..."` key, and the current run's own `--out`, `--html`, `--sarif` and other report paths are left out as well. Such files are counted as `files.generatedCount` and listed in `files.generated` of the JSON output; the `dsaf check` summary reports them as `N DSAF report files ignored`.
 
+### Source file types
+
+The static checks read `.css`, `.scss`, `.less`, `.pcss`, `.postcss`, `.html`, `.htm`, `.js`, `.jsx`, `.ts`, `.tsx`, `.vue`, `.svelte`, `.astro` and `.mdx` files. Three of them are read through the scanner of a language they resemble, with every line and column kept:
+
+| Type | Read as | What is checked | What is not |
+|---|---|---|---|
+| Less (`.less`) | SCSS: `@name: value` is a variable definition like `$name: value`, `@name` a variable reference, `@{name}` interpolation | The stylesheet rules of `.css` and `.scss` files: hardcoded and named colors, off-grid and off-scale spacing, font size, radius and z-index, `!important`, outlines, transitions, physical properties and the rest. Less variables join the token scale. | Mixin and detached-ruleset calls, `:extend`, guards, mixin parameters, maps and detached rulesets, and `~"..."` escapes are skipped. `dsaf fix` does not edit Less files. |
+| PostCSS (`.pcss`, `.postcss`) | CSS | Everything a `.css` file gets. | Plugin syntax that is not CSS (such as `$var` from postcss-simple-vars) is read as plain CSS. |
+| MDX (`.mdx`) | Astro-style markup | The JSX and HTML elements and their attributes: accessibility rules, inline `style` objects and attributes, and `class`/`className` Tailwind checks. | Markdown is not code: frontmatter, `import`/`export` blocks, fenced, indented and inline code, the content of `<code>` elements, autolinks and escapes are skipped, so a code sample showing `<img src="x">` or `color: #fff` is not a finding. The token scan (`dsaf tokens`) does not read MDX, and `dsaf fix` does not edit it. |
+
+Sass indented syntax (`.sass`) and Stylus (`.styl`) have no braces or semicolons, which the scanners rely on, so they are reported as skipped (`unsupported-extension`), as are template languages such as `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor` and `.xhtml`.
+
 ## 5. Deterministic scorecards, maturity ladder, and anti-prose cap
 
 For full design system, usability, and visual audits (`dsaf scorecard`), every criterion (`U01–U18`, `V01–V11`, `DS01–DS12`) uses a discrete `0 / 1 / 2 / N/A` scale:

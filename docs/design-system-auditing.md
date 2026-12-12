@@ -97,6 +97,36 @@ npx @cyberskill/dsaf adoption . --json
 - **Override and spread census:** Counts `{...props}` spreads, inline `style` overrides, and color/spacing utility `className` overrides applied directly onto imported system components, plus `className` clobbering (`dsaf/no-classname-clobber`).
 - **Deprecated property tracking:** Surfaces active uses of deprecated component properties declared in `.dsaf/rules.json` (`dsaf/deprecated-prop-used` at `Reflex`).
 - **Storybook coverage (Design System Mode):** Compares exported components under `src/components/**` and `packages/*/src/**` against `*.stories.*` files to compute `storyCoveragePct` and `missingStories[]` (`dsaf/story-coverage-gap` at `Finish` when below `80%`).
+- **Indirect adoption through local wrappers (informational):** See below. Reported in `indirect` and `adoptionIncludingWrappers`; it never changes `componentAdoptionPct` or `dsaf/adoption-low`.
+
+### Indirect adoption through local wrappers
+
+Many teams wrap design-system components in their own components, for example `export function PrimaryButton(props) { return <Button variant="primary" {...props} />; }`, and then use `<PrimaryButton>` across the app. The direct count sees the one `<Button>` inside the wrapper and nothing at the use sites. `dsaf adoption` now also follows these wrappers, one level deep, and reports the result separately so the headline number stays as it was.
+
+A local component is classified by the root of the JSX it returns:
+
+- It is a design-system wrapper when that root is a design-system component, resolved the same way as direct uses (named, aliased and namespace imports of a design-system source).
+- It is a raw wrapper when that root is a native `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `<table>`, for example a local `Button` built on `<button>`. These are listed as local components that bypass the design system, which is usually the part worth acting on.
+- Otherwise it is neither. A component whose root is a `<div>`, `<main>` or other layout element is not a wrapper, however many design-system components it contains further down.
+
+The root may sit inside transparent wrappers that have exactly one element child and no text or expression children: a fragment, `Fragment`, `Suspense`, `StrictMode`, an `ErrorBoundary`, any `*Provider`, `Tooltip` or `TooltipTrigger`. Components can be function declarations, arrow functions or function expressions, optionally inside `memo()` or `forwardRef()`, exported by name, by default, or not at all. When the body has several `return` statements or a ternary (`cond ? <A /> : <B />`), every branch must render the same design-system component or the same native element; `null`, `false` and `undefined` branches are ignored. Returns inside nested functions (callbacks, `map`) do not count.
+
+Uses are counted wherever the wrapper is rendered as JSX in a scanned `.jsx` or `.tsx` file: in its own file, or after an import through a relative path, the `@/`, `~/`, `#/` and `$lib/` aliases, or barrel re-exports (`export { X } from`, `export { default as X } from`, `export * from`). Each use adds one indirect instance attributed to the underlying design-system component, or one indirect raw element for a raw wrapper.
+
+The JSON gains two fields, additive in `dsaf-adoption/1`:
+
+- `indirect`: `wrappers[]` (`name`, `file`, `line`, `component`, `source`, `instances`, `files`), `rawWrappers[]` (with `element` instead of `component`), `unresolved[]` (with a `reason`), `byComponent[]`, the totals `dsInstances` and `rawHtmlInstances`, `localComponentsAnalysed`, `filesSkipped` and `depth` (always `1`).
+- `adoptionIncludingWrappers`: `(dsInstances + indirect.dsInstances) / (totalOpportunities + indirect.dsInstances + indirect.rawHtmlInstances)` as a percentage, or `null` with no opportunities. The direct counts already include each wrapper's own root element once, and that is kept.
+
+The text report adds an "Indirect adoption through local wrappers (informational)" section when any wrapper is found. The wrapper-inclusive number is informational for now: gating, `dsaf/adoption-low`, `summary` and the audit pipeline still use `componentAdoptionPct`.
+
+Limits, chosen for precision over recall:
+
+- One level only. A wrapper of a wrapper (`DangerButton` rendering `<PrimaryButton>`) is listed under `unresolved` with its use count and is not attributed. The inner wrapper's use inside it is still counted.
+- Components whose branches disagree, or with a `return` value that is not JSX, `null` or a ternary of those (`return children`, `return renderItem()`), are `unresolved` when another branch renders a design-system component or raw element, and are ignored otherwise.
+- TSX and JSX only. Vue and Svelte single-file components are not analysed as wrappers, and kebab-case uses in Vue templates are not counted. Class components, higher-order components other than `memo` and `forwardRef`, `React.createElement` calls and dynamic re-exports are not followed.
+- Path aliases other than the ones listed above (custom `tsconfig` `paths`) are not resolved, and with `--scope` only files inside the scope are read.
+- Files inside design-system directories (such as `components/ui/`) are part of the design system itself; imports from them already count as direct design-system uses.
 
 ## 5. Executable guardrails, `llms.txt`, and standalone plugins (`dsaf guardrails`)
 

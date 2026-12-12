@@ -16,7 +16,7 @@ import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
-import { resolveJobs, startWorkers } from "./worker-pool.mjs";
+import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
 import "./rules/index.mjs";
@@ -227,9 +227,458 @@ function fillFindingColumns(raw, lists) {
   }
 }
 
-const UI_EXTS = new Set([".css", ".scss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro"]);
+const UI_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".astro", ".mdx"]);
 // UI-looking source types the checker does not parse. They are reported as skipped, never silently "passed".
-const UNSUPPORTED_UI_EXTS = new Set([".less", ".sass", ".styl", ".pcss", ".mdx", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml"]);
+// `.sass` (indented syntax: no braces or semicolons) and `.styl` need a real parser; the masking scanners assume braces.
+const UNSUPPORTED_UI_EXTS = new Set([".sass", ".styl", ".hbs", ".erb", ".php", ".twig", ".cshtml", ".razor", ".xhtml"]);
+
+// Source dialects scanned through an existing path. Each projection keeps every offset (and so every line and column):
+// characters are only swapped one for one or blanked to spaces, and newlines are never touched.
+// Less is read as SCSS, PostCSS (.pcss, .postcss) as CSS, and MDX as Astro-style markup.
+const DIALECT_SCAN_EXT = new Map([
+  [".less", ".scss"],
+  [".pcss", ".css"],
+  [".postcss", ".css"],
+  [".mdx", ".astro"],
+]);
+// At-rules that can be followed by `:` (`@page :first`) or that a Less variable must never shadow. Any other
+// `@name` followed by `:` at the start of a statement is a Less variable definition.
+const LESS_AT_RULE_NAMES = new Set([
+  "media", "import", "supports", "font-face", "keyframes", "-webkit-keyframes", "-moz-keyframes", "-o-keyframes",
+  "plugin", "namespace", "charset", "page", "layer", "container",
+]);
+
+/**
+ * Project Less source onto SCSS with identical offsets: `@name: v` definitions become `$name: v`, `@name` references
+ * `$name`, `@{name}` interpolation `#{name}`, and the `~` of `~"..."` escapes a space. Mixin and detached-ruleset calls,
+ * statement-level function calls (`each(...)`), `:extend` statements, maps and detached rulesets (`@r: { ... }`),
+ * mixin parameter lists and `when` guards are blanked. With `blankVarDefs`, variable definition statements are
+ * blanked too (the edit-time scan reads them as definitions, not as usage). `restoreNames(text)` turns projected
+ * names in a message back into Less spelling.
+ */
+export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
+  const src = String(raw || "");
+  const c = stripCommentsPreservingLines(src, { isCssOnly: true, allowJsx: false, filePath: "projection.less" });
+  const out = src.split("");
+  const n = c.length;
+  // Only code characters are blanked, so comments (and the dsaf-ignore directives in them) survive.
+  const blank = (a, b) => {
+    for (let k = Math.max(0, a); k < b && k < n; k++) if (c[k] === src[k] && c[k] !== "\n" && c[k] !== "\r") out[k] = " ";
+  };
+  const atKeyword = new Set();
+  const atRefs = [];
+  const varNames = new Set();
+  const blocks = [];
+  let maskedDepth = 0;
+  const skipSpace = (k, end) => {
+    while (k < end && /\s/.test(c[k])) k++;
+    return k;
+  };
+  // The matching `)` of the `(` at `open` (strings skipped), or -1.
+  const closeParen = (open, end) => {
+    let d = 0;
+    let q = null;
+    for (let k = open; k < end; k++) {
+      const ch = c[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (ch === q || ch === "\n") q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") d++;
+      else if (ch === ")" && --d === 0) return k;
+    }
+    return -1;
+  };
+  const handleStmt = (s, e, term) => {
+    if (maskedDepth > 0) return false;
+    const f = skipSpace(s, e);
+    if (f >= e) return false;
+    const txt = c.slice(f, e);
+    const withTerm = term === ";" ? e + 1 : e;
+    if (txt[0] === "@" && txt[1] !== "{" && txt[1] !== "@") {
+      const m = /^@([A-Za-z_-][\w-]*)/.exec(txt);
+      if (!m) return false;
+      const name = m[1].toLowerCase();
+      const after = txt.slice(m[0].length);
+      if (!LESS_AT_RULE_NAMES.has(name) && /^\s*:/.test(after)) {
+        if (term === "{") return true; // map or detached ruleset: blanked whole when its block closes
+        varNames.add(m[1]);
+        atKeyword.add(f);
+        out[f] = "$";
+        if (blankVarDefs) blank(f, withTerm);
+        return false;
+      }
+      if (!LESS_AT_RULE_NAMES.has(name) && /^\s*\(/.test(after) && term !== "{") {
+        blank(f, withTerm); // detached ruleset call `@r();`
+        return false;
+      }
+      atKeyword.add(f);
+      if (name === "import") {
+        const p = skipSpace(f + m[0].length, e);
+        if (c[p] === "(") {
+          const pe = closeParen(p, e);
+          if (pe !== -1) blank(p, pe + 1); // `@import (reference) "x";` options
+        }
+      }
+      return false;
+    }
+    if (term !== "{") {
+      // Mixin and namespace calls (`.m();`, `#ns > .m() !important;`), `&:extend(...)`, and statement-level calls
+      // (`each(@list, { ... });`) are not declarations.
+      if (/^[.#&]/.test(txt) || /^[A-Za-z_-][\w-]*\s*\(/.test(txt)) blank(f, withTerm);
+      return false;
+    }
+    // Ruleset header: blank `when` guards and mixin parameter lists.
+    let depth = 0;
+    let q = null;
+    for (let k = f; k < e; k++) {
+      const ch = c[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (depth === 0 && /\s/.test(ch) && /^\s+when\b/.test(c.slice(k, k + 8))) {
+        blank(k, e);
+        e = k;
+        break;
+      }
+    }
+    for (const pm of c.slice(f, e).matchAll(/(?<!:)[.#][A-Za-z_-][\w-]*\s*\(/g)) {
+      const open = f + pm.index + pm[0].length - 1;
+      const close = closeParen(open, e);
+      if (close !== -1) {
+        blank(open, close + 1);
+        if (blocks.length > 0) blocks[blocks.length - 1].hasMixinDef = true;
+      }
+    }
+    return false;
+  };
+  let stmtStart = 0;
+  let paren = 0;
+  let q = null;
+  let closeBraceAt = 0; // next `}` at or after the last lookup (-1: none left), so unclosed `@{` stays linear
+  for (let i = 0; i < n; i++) {
+    const ch = c[i];
+    if (q) {
+      if (ch === "\\") i++;
+      else if (ch === q || (ch === "\n" && q !== "`")) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      if (i > 0 && c[i - 1] === "~") out[i - 1] = " ";
+      q = ch;
+      continue;
+    }
+    if (ch === "@") {
+      atRefs.push(i);
+      if (c[i + 1] === "{") {
+        if (closeBraceAt !== -1 && closeBraceAt < i + 2) closeBraceAt = c.indexOf("}", i + 2);
+        const close = closeBraceAt;
+        if (close !== -1 && close - i < 256 && !/[;{\n]/.test(c.slice(i + 2, close))) i = close;
+      }
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (paren === 0 && (ch === ";" || ch === "{" || ch === "}")) {
+      if (ch === "}") {
+        handleStmt(stmtStart, i, "}");
+        const blk = blocks.pop();
+        if (blk && blk.masked) {
+          maskedDepth--;
+          if (maskedDepth === 0) blank(blk.start, i + 1);
+        } else if (blk && blk.hasMixinDef && /^#[A-Za-z_-][\w-]*\s*$/.test(c.slice(blk.start, blk.headerEnd))) {
+          out[blk.start] = "%"; // a `#namespace { .mixin() { ... } }` emits no CSS: read it as a Sass placeholder, not an id
+        }
+      } else if (ch === "{") {
+        const masked = handleStmt(stmtStart, i, "{");
+        blocks.push({ masked: masked || maskedDepth > 0, start: skipSpace(stmtStart, i), headerEnd: i, hasMixinDef: false });
+        if (masked || maskedDepth > 0) maskedDepth++;
+      } else {
+        handleStmt(stmtStart, i, ";");
+      }
+      stmtStart = i + 1;
+    }
+  }
+  if (q === null) handleStmt(stmtStart, n, "");
+  for (const i of atRefs) {
+    if (atKeyword.has(i) || out[i] !== "@") continue;
+    const next = c[i + 1];
+    if (next === "{") out[i] = "#";
+    else if (next === "@") out[i] = " ";
+    else if (next && /[A-Za-z_-]/.test(next)) {
+      out[i] = "$";
+      const m = /^[A-Za-z_-][\w-]*/.exec(c.slice(i + 1, i + 200));
+      if (m) varNames.add(m[0]);
+    }
+  }
+  const text = out.join("");
+  const restoreNames = (msg) =>
+    String(msg).replace(/\$([A-Za-z_-][\w-]*)|#\{([A-Za-z_-][\w-]*)\}/g, (all, v, interp) =>
+      v !== undefined ? (varNames.has(v) ? `@${v}` : all) : `@{${interp}}`
+    );
+  return { text, restoreNames };
+}
+
+const MDX_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+
+/**
+ * Project MDX onto Astro-style markup with identical offsets, keeping the JSX and HTML elements and their prose
+ * children and blanking what is Markdown or module code: YAML frontmatter, `import`/`export` blocks, fenced code
+ * blocks, indented code blocks outside elements, inline code spans (their text becomes `x`, so an element whose only
+ * content is code still has text), the content of `<code>` elements, autolinks (`<https://...>`), backslash escapes,
+ * thematic breaks, and an opening `<` right after a word character (a type such as `Promise<object>` in prose, not an
+ * element; `<br>` excepted). `{...}` expressions and HTML comments are kept, so `dsaf-ignore` directives written in
+ * them still apply.
+ */
+export function projectMdxAsAstro(raw) {
+  const s = String(raw || "");
+  const n = s.length;
+  const out = s.split("");
+  const fill = (a, b, ch = " ") => {
+    for (let k = Math.max(0, a); k < b && k < n; k++) if (out[k] !== "\n" && out[k] !== "\r") out[k] = ch;
+  };
+  const lineEnd = (k) => {
+    const e = s.indexOf("\n", k);
+    return e === -1 ? n : e;
+  };
+  // End (exclusive) of a JS expression opened by `{` at `open`, or -1. Scans share one step budget, so a file full of
+  // unclosed `{` stays linear (past the budget, a `{` is read as text).
+  let exprBudget = 32 * n + 100_000;
+  const exprEnd = (open) => {
+    let d = 0;
+    const stack = [];
+    let q = null;
+    for (let k = open; k < n; k++) {
+      if (--exprBudget < 0) return -1;
+      const ch = s[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (q === "`" && ch === "$" && s[k + 1] === "{") {
+          stack.push(d);
+          d++;
+          q = null;
+          k++;
+        } else if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "*") {
+        const e = s.indexOf("*/", k + 2);
+        if (e === -1) return -1;
+        k = e + 1;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "/") {
+        k = lineEnd(k) - 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") q = ch;
+      else if (ch === "{") d++;
+      else if (ch === "}") {
+        d--;
+        if (stack.length > 0 && d === stack[stack.length - 1]) {
+          stack.pop();
+          q = "`";
+        } else if (d === 0) return k + 1;
+      }
+    }
+    return -1;
+  };
+  // End (exclusive) of a tag opened at `open`, with quoted and `{...}` attribute values skipped, or -1.
+  const tagEnd = (open) => {
+    let q = null;
+    for (let k = open + 1; k < n; k++) {
+      const ch = s[k];
+      if (q) {
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "{") {
+        const e = exprEnd(k);
+        if (e === -1) return -1;
+        k = e - 1;
+      } else if (ch === ">") return k + 1;
+      else if (ch === "<") return -1;
+      else if (ch === "\n" && /^\n[ \t]*\r?\n/.test(s.slice(k, k + 64))) return -1;
+    }
+    return -1;
+  };
+  // Paragraph breaks (blank lines) in order, and a cache of the next backtick run of each length, so code-span lookups
+  // stay linear in the file size.
+  const breaks = [];
+  for (const m of s.matchAll(/\n[ \t]*\r?(?=\n)/g)) breaks.push(m.index);
+  let breakIdx = 0;
+  const paragraphEnd = (k) => {
+    while (breakIdx < breaks.length && breaks[breakIdx] < k) breakIdx++;
+    return breakIdx < breaks.length ? breaks[breakIdx] : n;
+  };
+  const runCache = new Map();
+  const nextRun = (run, k) => {
+    const c0 = runCache.get(run);
+    if (c0 && k >= c0.from && (c0.at === -1 || k <= c0.at)) return c0.at;
+    const at = s.indexOf(run, k);
+    runCache.set(run, { from: k, at });
+    return at;
+  };
+  let i = 0;
+  const fm = /^\uFEFF?---[ \t]*\r?\n/.exec(s);
+  if (fm) {
+    const close = /\r?\n---[ \t]*(?=\r?\n|$)/.exec(s.slice(fm[0].length));
+    if (close) {
+      i = fm[0].length + close.index + close[0].length;
+      fill(0, i);
+    }
+  }
+  let atLineStart = i === 0 || s[i - 1] === "\n";
+  let depth = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "\n") {
+      atLineStart = true;
+      i++;
+      continue;
+    }
+    if (atLineStart) {
+      atLineStart = false;
+      let j = i;
+      while (j < n && (s[j] === " " || s[j] === "\t")) j++;
+      const fence = /^(`{3,}|~{3,})/.exec(s.slice(j, j + 256));
+      if (fence) {
+        const mark = fence[1];
+        let k = lineEnd(j);
+        let end = n;
+        while (k < n) {
+          const ls = k + 1;
+          const le = lineEnd(ls);
+          const line = s.slice(ls, le).replace(/\r$/, "");
+          if (new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`).test(line)) {
+            end = le;
+            break;
+          }
+          k = le;
+        }
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      if (depth === 0 && j === i && /^(?:import|export)[\s{*]/.test(s.slice(i, i + 7))) {
+        const blankLine = /\n[ \t]*\r?\n/.exec(s.slice(i));
+        const end = blankLine ? i + blankLine.index : n;
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      // An indented code block (CommonMark and MDX 1): outside elements, after a blank line, indented 4+ columns.
+      if (depth === 0 && (j - i >= 4 || s.slice(i, j).includes("\t")) && j < lineEnd(j) && /(?:^|\n)[ \t]*\r?\n$/.test(s.slice(Math.max(0, i - 256), i))) {
+        let end = lineEnd(j);
+        while (end < n) {
+          const nl = /^\n((?:    |\t)[^\n]*|[ \t]*\r?)(?=\n|$)/.exec(s.slice(end, end + 4096));
+          if (!nl) break;
+          end += nl[0].length;
+        }
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      if (/^(?:-{3,}|\*{3,}|_{3,}|={3,})[ \t]*\r?$/.test(s.slice(j, lineEnd(j)))) {
+        fill(j, lineEnd(j));
+        i = lineEnd(j);
+        continue;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n && /[!-/:-@[-`{-~]/.test(s[i + 1])) {
+      fill(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let L = 1;
+      while (s[i + L] === "`") L++;
+      const run = "`".repeat(L);
+      let k = i + L;
+      let close = -1;
+      const paraEnd = paragraphEnd(i + L);
+      while (k < paraEnd) {
+        const at = nextRun(run, k);
+        if (at === -1 || at >= paraEnd) break; // a code span does not cross a paragraph break
+        if (s[at + L] !== "`" && s[at - 1] !== "`") {
+          close = at;
+          break;
+        }
+        k = at + L;
+        while (s[k] === "`") k++;
+      }
+      if (close === -1) {
+        i += L;
+        continue;
+      }
+      fill(i, i + L);
+      fill(i + L, close, "x");
+      fill(close, close + L);
+      i = close + L;
+      continue;
+    }
+    if (ch === "{") {
+      const e = exprEnd(i);
+      if (e === -1) fill(i, i + 1);
+      i = e === -1 ? i + 1 : e;
+      continue;
+    }
+    if (ch === "<") {
+      if (s.startsWith("<!--", i)) {
+        const e = s.indexOf("-->", i + 4);
+        i = e === -1 ? n : e + 3;
+        continue;
+      }
+      const head = s.slice(i, i + 512);
+      const auto = /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@/]+@[^\s<>]+)>/.exec(head);
+      if (auto) {
+        fill(i, i + auto[0].length);
+        i += auto[0].length;
+        continue;
+      }
+      const tm = /^<(\/?)([A-Za-z][\w.:-]*)?/.exec(head);
+      const prev = i > 0 ? s[i - 1] : "";
+      const isTagStart = tm && (tm[2] || s[i + tm[0].length] === ">");
+      if (!isTagStart || (/[\w$]/.test(prev) && tm[1] !== "/" && !/^w?br$/i.test(tm[2] || ""))) {
+        fill(i, i + 1);
+        i++;
+        continue;
+      }
+      const e = tagEnd(i);
+      if (e === -1) {
+        fill(i, i + 1);
+        i++;
+        continue;
+      }
+      const name = (tm[2] || "").toLowerCase();
+      const closing = tm[1] === "/";
+      const selfClosing = /\/\s*>$/.test(s.slice(i, e)) || MDX_VOID_TAGS.has(name);
+      if (closing) depth = Math.max(0, depth - 1);
+      else if (!selfClosing) depth++;
+      i = e;
+      if (name === "code" && !closing && !selfClosing) {
+        const cm = /<\/code\s*>/i.exec(s.slice(i));
+        if (cm) {
+          fill(i, i + cm.index);
+          i += cm.index;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
 const cmpPath = (a, b) => (a < b ? -1 : a > b ? 1 : 0); // code-point order: identical on every machine and locale
 
 /**
@@ -14791,7 +15240,27 @@ export function projectLitHtmlTemplates(src) {
 // Modules that define style values rather than use them: tokens.ts, theme/index.ts, colors.js, button.theme.ts ...
 const JS_STYLE_DEFINITION_FILE_RE = /(?:^|\/)(?:design-)?(?:tokens?|themes?|palettes?|colou?rs?)(?:\/|[.-][^/]*$)|[.-](?:tokens?|theme)\.[cm]?[jt]sx?$/i;
 
+// Scan a dialect file (DIALECT_SCAN_EXT) through the path of the language it is projected onto, under an alias path
+// with that extension appended (so every extension-driven branch takes the right mode), then report the real path.
+function scanDialectContent(raw, filePath, options, ext) {
+  const less = ext === ".less" ? projectLessAsScss(raw, { blankVarDefs: true }) : null;
+  const text = less ? less.text : ext === ".mdx" ? projectMdxAsAstro(raw) : String(raw || "");
+  const alias = `${filePath}${DIALECT_SCAN_EXT.get(ext)}`;
+  const res = scanUiContent(text, alias, options);
+  for (const key of ["active", "waived", "unusedIgnores"]) {
+    for (const f of Array.isArray(res[key]) ? res[key] : []) {
+      if (!f || typeof f !== "object") continue;
+      if (f.file === alias) f.file = filePath;
+      if (less && typeof f.message === "string") f.message = less.restoreNames(f.message);
+    }
+  }
+  res.file = filePath;
+  return res;
+}
+
 export function scanUiContent(raw, filePath, options = {}) {
+  const dialectExt = extname(String(filePath || "")).toLowerCase();
+  if (DIALECT_SCAN_EXT.has(dialectExt)) return scanDialectContent(raw, filePath, options, dialectExt);
   const tier = String(options.tier || "floor").toLowerCase();
   const effectiveProfile = options.profile || options.config?.profile || options.defaultProfile || "strict";
   const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
@@ -21652,7 +22121,9 @@ async function runSelfTest() {
     isTw100vwCore,
     maskTailwindQuotedContentPreservingLines,
     parseFlagArgs,
+    projectLessAsScss,
     projectLitHtmlTemplates,
+    projectMdxAsAstro,
     runHookStdin,
     scanUiContent,
     splitTailwindVariants,
@@ -21783,7 +22254,7 @@ function parseFlagArgs(argv) {
       tierExplicit: argv.some((a) => a === "--tier" || a.startsWith("--tier=")),
       gateExplicit: argv.some((a) => a === "--gate" || a.startsWith("--gate=")),
       sarifMaxResults: parseSarifMaxResults(values["sarif-max-results"]),
-      jobs: resolveJobs(values.jobs),
+      jobs: parseJobs(values.jobs),
       changed: values.changed,
       cacheDir: values["cache-dir"] || (values.cache ? ".dsaf/cache" : null),
       profile: values.profile === undefined ? undefined : assertGateProfile(String(values.profile)),
@@ -22115,7 +22586,7 @@ export function startCheckTarget(target, options = {}) {
       JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks])
     ).digest("hex");
   }
-  const jobs = Math.min(Number(options.jobs) || 1, files.length);
+  const jobs = workerCount(options.jobs, files.length); // `auto` is sized by the file count (worker-pool.mjs autoJobs)
   // Workers read from disk themselves: the caller's readText cache is a function and stays in this thread.
   const pool =
     jobs > 1

@@ -15105,11 +15105,14 @@ export function formatSarif(findings, opts = {}) {
         },
       ],
       partialFingerprints: { "dsafFinding/v1": sarifFingerprint(seenIdentity, ruleId, artifactLocation.uri, f.selector || msgText) },
+      // --changed-lines: SARIF's own comparison field; "unchanged" results do not gate the run.
+      ...(f.scope === "pre-existing" ? { baselineState: "unchanged" } : f.scope === "changed" || f.scope === "project" ? { baselineState: "new" } : {}),
       properties: {
         tier: effTier,
         ...(f.selector ? { selector: f.selector } : {}),
         ...(Array.isArray(f.states) && f.states.length ? { states: f.states } : {}),
         ...(f.demotedBy ? { demotedBy: f.demotedBy } : {}),
+        ...(typeof f.scope === "string" ? { scope: f.scope } : {}),
       },
     };
   });
@@ -15219,8 +15222,10 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
       const rawSev = typeof f.severity === "string" ? f.severity.trim() : "";
       const effSev = effTier === "floor" ? "error" : rawSev || cat?.defaultLevel || "warning";
       const sev = effSev.toLowerCase();
-      const cmd = sev === "error" ? "error" : sev === "note" || sev === "info" ? "notice" : "warning";
-      const tierStr = effSev ? effTier.toUpperCase() : "REFLEX";
+      // --changed-lines: a pre-existing finding does not gate, so it is a notice whatever its tier.
+      const preExisting = f.scope === "pre-existing";
+      const cmd = preExisting ? "notice" : sev === "error" ? "error" : sev === "note" || sev === "info" ? "notice" : "warning";
+      const tierStr = (effSev ? effTier.toUpperCase() : "REFLEX") + (preExisting ? ", pre-existing" : "");
       const msgText = String(f.message ?? "").trim() || cat?.shortDescription || ruleId;
       const msg = escapeGithubData(`[${tierStr}] ${msgText}`);
       const col = Number.isInteger(f.column) && f.column >= 1 ? `,col=${f.column}` : "";
@@ -15387,6 +15392,7 @@ function formatDenseFindingLine(f, repoRoot, opts = {}) {
   const parts = [tier, ruleId, loc];
   if (f?.file && f?.storyId) parts.push(`story=${denseOneLine(f.storyId)}`);
   if (f?.file && f?.route) parts.push(`route=${denseOneLine(f.route)}`);
+  if (f?.scope === "pre-existing") parts.push("scope=pre-existing");
   if (Array.isArray(f?.personaIds) && f.personaIds.length > 0) {
     parts.push(`p=${f.personaIds.join(",")}`);
   }
@@ -15495,6 +15501,12 @@ function appendDensePayloadSections(lines, payload) {
   if (bd) {
     lines.push(
       `BASELINE|pass=${Boolean(bd.passed)}|new=${bd.newCount ?? 0}|baselined=${bd.baselinedCount ?? 0}|resolved=${bd.resolvedCount ?? 0}|total=${bd.totalCurrent ?? 0}`
+    );
+  }
+  const cl = payload.changedLines;
+  if (cl && typeof cl === "object") {
+    lines.push(
+      `CHANGED_LINES|base=${denseOneLine(cl.baseRef)}|files=${cl.changedFiles ?? 0}|changed=${cl.changedCount ?? 0}|project=${cl.projectCount ?? 0}|preExisting=${cl.preExistingCount ?? 0}|preExistingFloor=${cl.preExistingByTier?.floor ?? 0}`
     );
   }
   if (payload.personas?.items) {

@@ -6,7 +6,7 @@ Measured 2026-12-12. Corpus labelled 2026-12-12. Strict counts Floor and Reflex 
 
 | Task | Strict detected | Strict false positives | Loose detected | Loose false positives | Located within 2 lines (strict) |
 |---|---|---|---|---|---|
-| T1 CSS token drift (hard-coded color, spacing, type size, radius, z-index, !important) | 26/28 | 0/18 | 26/28 | 0/18 | 26/28 |
+| T1 CSS token drift (hard-coded color, spacing, type size, radius, z-index, !important) | 27/28 | 0/18 | 27/28 | 0/18 | 27/28 |
 | T2 Tailwind arbitrary values | 7/7 | 0/4 | 7/7 | 0/4 | 7/7 |
 | T3 Static accessibility in markup (JSX, HTML, Vue, Svelte) | 40/40 | 0/26 | 40/40 | 0/26 | 40/40 |
 | T4 W3C DTCG token file validation | 8/8 | 0/4 | 8/8 | 0/4 | 0/8 |
@@ -16,14 +16,13 @@ T5 Component adoption counts: count accuracy **1** over 10 counts. Measured 9 de
 
 ## T1 CSS token drift (hard-coded color, spacing, type size, radius, z-index, !important)
 
-By set (strict): core 20/20 detected, 0/12 false positives; ext 6/8 detected, 0/6 false positives.
+By set (strict): core 20/20 detected, 0/12 false positives; ext 7/8 detected, 0/6 false positives.
 
-- Strict misses: `t1-e01`, `t1-e05`.
+- Strict misses: `t1-e05`.
 - Strict false positives: none.
-- Loose misses: `t1-e01`, `t1-e05`.
+- Loose misses: `t1-e05`.
 - Loose false positives: none.
 - Contested cases (not scored, strict): `t1-x01:defect:not-flagged`, `t1-x02:clean:flagged`, `t1-x03:defect:flagged`.
-- Files the checker skipped or failed to read: `t1-css-ext/e01-less-hex.less`, `t1-css-ext/ec02-less-tokens.less`.
 
 ## T2 Tailwind arbitrary values
 

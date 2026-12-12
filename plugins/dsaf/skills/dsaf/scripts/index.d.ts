@@ -23,6 +23,8 @@ export interface Finding {
   selector?: string;
   states?: string[];
   engine?: string;
+  /** Present only with `changedLines`: "pre-existing" findings are reported but do not gate. */
+  scope?: "changed" | "pre-existing" | "project";
   [key: string]: unknown;
 }
 
@@ -159,6 +161,8 @@ export interface AuditOptions {
   failOnUnusedIgnores?: boolean;
   findingBaselinePath?: string;
   changed?: string;
+  /** Git ref: gate only findings on lines added or modified since the merge base of this ref and HEAD (`--changed-lines`). */
+  changedLines?: string;
   ratchetTolerance?: number;
   crossOsRatchet?: boolean;
   /** Other `dsaf audit` flags in camelCase; accepted, not yet part of the promise. */

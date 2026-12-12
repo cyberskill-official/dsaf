@@ -207,7 +207,7 @@ DSAF searches upward from the target directory to the repository root (never abo
 | `2` | Usage, configuration, or input error (unknown flag, missing target, invalid `dsaf.config.json` or `.dsaf/waivers.json`, unwritable output, broken configuration lock). |
 | `3` | Incomplete execution: an in-scope file failed to read or analyze, a token JSON file failed to parse, or analysis crashed, exceeded depth limits, or terminated a worker. Never treat exit `3` as a pass; set `DSAF_DEBUG=1` for stack traces. |
 
-Every audit reports `files: { discovered, analysed, excluded[], skipped[{path, reason}], failed[{path, reason}] }` with exact `excludedCount`, `skippedCount`, and `failedCount` totals (individual lists cap at 200 entries). Files are skipped with explicit reasons when they exceed the file size limit (default 1 MB via `maxFileSize`, `DSAF_MAX_FILE_BYTES`, or `--max-file-size`), exceed the per-file timeout (`10s` / `DSAF_FILE_TIMEOUT_MS`), are binary, or use unsupported template formats (`.less`, `.sass`, `.styl`, `.pcss`, `.mdx`, `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`). UTF-16 sources are decoded automatically, and `SOURCE_DATE_EPOCH` yields byte-identical JSON timestamps.
+Every audit reports `files: { discovered, analysed, excluded[], skipped[{path, reason}], failed[{path, reason}] }` with exact `excludedCount`, `skippedCount`, and `failedCount` totals (individual lists cap at 200 entries). Files are skipped with explicit reasons when they exceed the file size limit (default 1 MB via `maxFileSize`, `DSAF_MAX_FILE_BYTES`, or `--max-file-size`), exceed the per-file timeout (`10s` / `DSAF_FILE_TIMEOUT_MS`), are binary, or use unsupported formats (`.sass`, `.styl`, `.hbs`, `.erb`, `.php`, `.twig`, `.cshtml`, `.razor`, `.xhtml`). Less (`.less`, read as SCSS), PostCSS (`.pcss`, `.postcss`, read as CSS) and MDX (`.mdx`, its JSX and HTML elements only) are analysed; see [source file types](docs/concepts.md#source-file-types). UTF-16 sources are decoded automatically, and `SOURCE_DATE_EPOCH` yields byte-identical JSON timestamps.
 
 Attribute values resolved only at runtime (`aria-label={props.label}`) are not guessed: DSAF tracks them in `Unknown values:` (`unknownValues: { count, byRule }` in JSON) while following local constants and relative module exports ([details](docs/exit-codes.md)).
 
@@ -219,10 +219,11 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--profile <name>`, `--rule-set <version>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`, `runtime`, `baseline write`, `baseline prune`, `diff` | Select the gate profile and rule-set compatibility pin; baselines record both values. |
 | `--config <file>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Use an explicit `dsaf.config.json` path instead of upward discovery. |
 | `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Fail with exit `1` if zero files were analyzed or any file was skipped. |
-| `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run per-file static and token scans across worker threads (`auto` = CPU cores minus one; sequential fallback on worker heap exhaustion). |
+| `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Run per-file static and token scans across worker threads (`auto` = one worker per 200 files, at most 4 and at most CPU cores minus one; sequential fallback on worker heap exhaustion). |
 | `--findings-ndjson <file>` | `check`, `audit` | Stream the complete, uncapped finding list as newline-delimited JSON. |
 | `--max-findings-in-summary <n>` | `check`, `audit` | Limit inline JSON summary findings (default `1000`; `0` for unlimited). |
 | `--changed <git-ref>` | `hook check`, `check`, `audit` | On `hook check`, scans only files modified since the reference. On `check` and `audit`, scans all files and classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`). |
+| `--changed-lines <git-ref>` | `check`, `audit` | Gate only findings on lines added or modified since the merge base of the reference and `HEAD` (working tree and untracked files included); other findings stay in every report marked `pre-existing` and do not fail the run. Needs Git history back to the merge base. |
 | `--cache`, `--cache-dir <dir>` | `hook check`, `check`, `audit` | Reuse keyed per-file scan results from `.dsaf/cache` (add to `.gitignore`) or a custom directory. |
 | `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (plus `hook stdin`, `tokens` for `--report-unused-ignores`) | `--report-unused-ignores` lists inline `dsaf-ignore` comments that suppress nothing (`dsaf/unused-ignore`); `--fail-on-unused-ignores` implies it and fails with exit `1` when any are active. |
 | `--max-file-size <bytes>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Override the per-file byte ceiling (default `1000000`; `0` for unlimited). |
@@ -268,7 +269,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 
 | Command | Purpose |
 |---|---|
-| `dsaf check [path]` | Fast summary gate (`dsaf audit --compact`); supports profiles, rule-set pins, `--changed`, `--finding-baseline`, `--jobs`, `--cache`, `--json`, and `--format dense`. |
+| `dsaf check [path]` | Fast summary gate (`dsaf audit --compact`); supports profiles, rule-set pins, `--changed`, `--changed-lines`, `--finding-baseline`, `--jobs`, `--cache`, `--json`, and `--format dense`. |
 | `dsaf audit <target>` | Complete read-only audit pipeline emitting HTML reports, SARIF 2.1.0, JUnit XML, GitLab Code Quality, metrics, WCAG summaries, and `--out` bundles. |
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and safe replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
@@ -282,7 +283,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf tokens <dir-or-file>` | Validate W3C Design Tokens, light/dark parity, role contrast, scale-aware drift, CSS census, and exports (`dtcg\|css\|tailwind-v4\|ios-swift\|android-xml`). |
 | `dsaf design-md <file-or-dir>` | Validate `DESIGN.md` frontmatter and 7 design-intent sections, export token formats, diff versions, verify anchors, and fix section order. |
 | `dsaf figma-diff` | Compare 2, 3, or 4 design system vertices across Figma exports, W3C tokens, `DESIGN.md`, and live shipped CSS (`--auto-design-md`). |
-| `dsaf adoption <target>` | Measure opportunity-weighted component adoption vs. native HTML elements, `{...props}` overrides, `deprecatedProps`, and Mode S `storyCoveragePct`. |
+| `dsaf adoption <target>` | Measure opportunity-weighted component adoption vs. native HTML elements, `{...props}` overrides, `deprecatedProps`, and Mode S `storyCoveragePct`, plus informational indirect adoption through local wrapper components (one level deep, TSX/JSX). |
 | `dsaf ds-manifest [target]` | Emit a non-scoring machine-readable design system contract (`dsaf-ds-manifest/1`). |
 | `dsaf personas [target]` | Generate a signal-driven Persona Matrix and merge `.dsaf/personas.custom.json`. |
 

@@ -52,7 +52,7 @@ export default defineRule({
 
 | Handler | When invoked | Node fields |
 |---|---|---|
-| `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, and Svelte templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`, `node.isVoid`, `node.parent` (the enclosing element in the same file, or `null`), `node.children` (direct child elements). |
+| `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, Svelte, Astro and MDX templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`, `node.isVoid`, `node.parent` (the enclosing element in the same file, or `null`), `node.children` (direct child elements). |
 | `declaration(decl)` | Once per CSS declaration whose property the rule lists in `properties`, from the sources it lists in `sources`. | `decl.property` (lowercase kebab-case, such as `background-color`), `decl.value` (`!important` removed, whitespace collapsed), `decl.important`, `decl.line`, `decl.source`, and for `js-object` also `decl.rawProperty` (the key as written, such as `backgroundColor`) and `decl.start` (offset of the value). |
 
 `context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location, or `decl` for a declaration). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error.
@@ -63,7 +63,7 @@ A declaration rule also sets two top-level fields next to `meta` and `create`. `
 
 | Source | Fed by | Scale |
 |---|---|---|
-| `stylesheet` | Every declaration of a `.css` or `.scss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `$` variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
+| `stylesheet` | Every declaration of a `.css`, `.scss`, `.less` (read as SCSS), `.pcss` or `.postcss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `$` variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
 | `style-block` | Declarations of `<style>` blocks in HTML, Vue, Svelte and Astro files, in the same scan. | Yes |
 | `js-object` | String values of CSS-property keys in plain JS/TS style objects (`const styles = { root: { backgroundColor: "#f1f5f9" } }`), in the file scan of `dsaf check` and `dsaf hook check`. Token and theme modules, `.d.ts` files, type positions, parameter defaults and JSX props are skipped. | No |
 

@@ -90,6 +90,11 @@ export function tokenFixLiteral(finding) {
 /** Stylesheet regions of a file the token fix may edit, or `unsupported` with a reason. */
 export function tokenFixStyleRegions(raw, filePath) {
   const fp = String(filePath || "");
+  if (/\.less$/i.test(fp)) {
+    // Less is checked (through its SCSS projection) but never edited: variables, operations, guards and mixin
+    // arguments make a literal swap unsafe without a Less parser.
+    return { regions: [], unsupported: "Less files are not edited by the token fix; replace the literal by hand" };
+  }
   if (STYLE_FILE_RE.test(fp)) {
     return { regions: [{ start: 0, end: raw.length, dialect: /\.scss$/i.test(fp) ? "scss" : "css" }] };
   }

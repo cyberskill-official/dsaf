@@ -23,7 +23,7 @@ import { findingFixPlannable } from "./token-fix.mjs";
 import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
-import { resolveJobs } from "./worker-pool.mjs";
+import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -32,7 +32,7 @@ import { MODULE_RULES } from "./rule-registry.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
-import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
+import { classifyVisualDiff, gitChangedLines, parseAddedLines, runGitDiff } from "./classify-visual-diff.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, writeFindingBaseline } from "./audit-diff.mjs";
@@ -458,6 +458,72 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
   return rtArgs;
 }
 
+// --changed-lines: findings about the project rather than a source line. They are never demoted to pre-existing.
+const CHANGED_LINES_PROJECT_RULES = new Set([
+  "dsaf/new-drift-finding",
+  "dsaf/regression-detected",
+  "dsaf/ci-soft-skip",
+  "dsaf/runtime-check-failed",
+  "dsaf/waiver-receipt-drift",
+  "dsaf/provenance-stale",
+  "dsaf/manifest-coverage-gap",
+]);
+
+/**
+ * --changed-lines: sets `scope` on every finding, in place. "changed": on an added or modified line, or a file-level
+ * finding in a new or edited file; "pre-existing": anywhere else in a file that exists; "project": not tied to a source
+ * line (project-level rules, runtime findings, central waivers, paths that are not a file under the target).
+ * File-level findings: no line, or line 1 of a .json file (DTCG token findings carry no real line).
+ * Returns per-scope counts by tier.
+ */
+export function classifyFindingsByChangedLines(findings, changed, target, { isProjectFinding = () => false } = {}) {
+  const counts = { changed: 0, preExisting: 0, project: 0, preExistingByTier: { floor: 0, reflex: 0, finish: 0 } };
+  const isFileCache = new Map();
+  const isFile = (abs) => {
+    if (!isFileCache.has(abs)) {
+      let ok = false;
+      try {
+        ok = statSync(abs).isFile();
+      } catch {}
+      isFileCache.set(abs, ok);
+    }
+    return isFileCache.get(abs);
+  };
+  for (const f of findings) {
+    const raw = String(f.file || "").replace(/\\/g, "/");
+    const abs = raw ? resolve(target, raw) : "";
+    const rel = abs ? relative(target, abs).replace(/\\/g, "/") : "";
+    let scope;
+    if (
+      CHANGED_LINES_PROJECT_RULES.has(f.ruleId) ||
+      isProjectFinding(f) ||
+      !rel ||
+      rel === ".." ||
+      rel.startsWith("../") ||
+      isAbsolute(rel) ||
+      rel === ".dsaf/waivers.json" ||
+      !isFile(abs)
+    ) {
+      scope = "project";
+    } else {
+      const entry = changed.files.get(rel);
+      const line = Number(f.line);
+      const fileLevel = !Number.isInteger(line) || line < 1 || (line === 1 && /\.json$/i.test(rel));
+      if (!entry) scope = "pre-existing";
+      else if (entry.lines === "all") scope = "changed";
+      else if (fileLevel) scope = entry.lines.size > 0 ? "changed" : "pre-existing";
+      else scope = entry.lines.has(line) ? "changed" : "pre-existing";
+    }
+    f.scope = scope;
+    if (scope === "pre-existing") {
+      counts.preExisting++;
+      if (Object.hasOwn(counts.preExistingByTier, f.tier)) counts.preExistingByTier[f.tier]++;
+    } else if (scope === "changed") counts.changed++;
+    else counts.project++;
+  }
+  return counts;
+}
+
 export function runAuditPipeline(optsArg = {}) {
   const opts = optsArg ?? {};
   if (typeof opts !== "object" || Array.isArray(opts)) {
@@ -494,6 +560,7 @@ export function runAuditPipeline(optsArg = {}) {
     ["browser", "--browser"],
     ["findingBaselinePath", "--finding-baseline"],
     ["changed", "--changed"],
+    ["changedLines", "--changed-lines"],
   ];
   for (const [prop, flag] of optStringChecks) {
     const val = opts[prop];
@@ -690,6 +757,8 @@ export function runAuditPipeline(optsArg = {}) {
       changedFiles: classified.changedFiles,
     };
   }
+  // --changed-lines: computed before any scan, so a bad ref or a non-git target fails fast (exit 2), never gates nothing.
+  const changedLineMap = opts.changedLines ? gitChangedLines(target, String(opts.changedLines).trim()) : null;
   if (opts.baselinePath && opts.currentPath) {
     const scoreDocs = [];
     for (const [bPath, bLabel] of [
@@ -1193,7 +1262,7 @@ export function runAuditPipeline(optsArg = {}) {
     };
     // C5: with --jobs > 1 the per-file hook phase starts now in worker threads and runs while this thread does the
     // whole-repo phases (tokens, adoption, parity, ...); it is collected where the sequential scan used to run.
-    finishHookWorkers = Number(opts.jobs) > 1 ? startCheckTarget(hookTarget, hookOptions) : null;
+    finishHookWorkers = wantsWorkers(opts.jobs) ? startCheckTarget(hookTarget, hookOptions) : null;
 
     // 2. Token & Drift Audit + Component Adoption Scan
     // C5: with --jobs > 1 the token scan's per-file loop runs in workers too and the adoption scan (independent of
@@ -1672,6 +1741,16 @@ export function runAuditPipeline(optsArg = {}) {
     for (const f of ciFindingsList) f.personaIds = mapFindingToPersonas(f, personaLoaded.list);
     const rawFindingsWithPersonas = ciFindingsList;
 
+    // --changed-lines: mark every finding; only "pre-existing" ones are left out of the gate below.
+    if (changedLineMap) {
+      const rtKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
+      const rtKeys = new Set(rtRawFindings.map(rtKey));
+      classifyFindingsByChangedLines(rawFindingsWithPersonas, changedLineMap, target, {
+        isProjectFinding: (f) => rtKeys.has(rtKey(f)),
+      });
+    }
+    const isGating = (f) => f.scope !== "pre-existing";
+
     let findingBaselineDiff = null;
     let effectiveFindings = rawFindingsWithPersonas;
     if (findingBaselineDoc) {
@@ -1700,12 +1779,22 @@ export function runAuditPipeline(optsArg = {}) {
         resolvedBaselineEntries: bDiff.resolvedBaselineEntries,
         ...(bDiff.ratchet ? { ratchet: bDiff.ratchet } : {}),
       };
+      // --changed-lines + baseline: a finding gates only when it is both not baselined and not pre-existing, so
+      // --fail-on-new is re-decided over the new findings that gate (same rule and ratchet tolerance as the diff).
+      if (changedLineMap) {
+        const newGating = bDiff.newFindings.filter(isGating);
+        const newFloor = newGating.filter((f) => String(f.tier || "").toLowerCase() === "floor").length;
+        const newAdvisory = newGating.length - newFloor;
+        const allowed = bDiff.ratchet?.newAllowed ?? 0;
+        findingBaselineDiff.passed = newFloor === 0 && (newAdvisory === 0 || (allowed > 0 && newAdvisory <= allowed));
+        findingBaselineDiff.newOnChangedLinesCount = newGating.length;
+      }
       if (scopeNew) {
         effectiveFindings = bDiff.newFindings;
       }
       // dsaf/new-drift-finding: one Reflex summary per run for the new Floor/Reflex findings. It is added after the diff,
       // so a baseline can neither hide it nor match it; any gate it could fail is already failed by the findings it counts.
-      const drift = bDiff.newFindings.filter((f) => f.tier === "floor" || f.tier === "reflex");
+      const drift = bDiff.newFindings.filter((f) => (f.tier === "floor" || f.tier === "reflex") && isGating(f));
       if (drift.length > 0) {
         const fbRel = relative(target, resolve(opts.findingBaselinePath)).replace(/\\/g, "/");
         const [driftSummary] = applyConfigRules(
@@ -1731,6 +1820,7 @@ export function runAuditPipeline(optsArg = {}) {
         );
         if (driftSummary) {
           driftSummary.personaIds = mapFindingToPersonas(driftSummary, personaLoaded.list);
+          if (changedLineMap) driftSummary.scope = "project";
           const rank = TIER_RANK[driftSummary.tier] ?? 9;
           const at = effectiveFindings.findIndex((f) => (TIER_RANK[f.tier] ?? 9) >= rank);
           effectiveFindings = [...effectiveFindings.slice(0, at === -1 ? effectiveFindings.length : at), driftSummary, ...effectiveFindings.slice(at === -1 ? effectiveFindings.length : at)];
@@ -1759,18 +1849,39 @@ export function runAuditPipeline(optsArg = {}) {
       regressionPassed ||
       !effectiveFindings.some((f) => f.ruleId === "dsaf/regression-detected" && blocksByFailOn(f.tier));
 
+    // --changed-lines: pre-existing findings stay in every output but are left out of the gate counts.
+    const gatingFindings = changedLineMap ? effectiveFindings.filter(isGating) : effectiveFindings;
+    let changedLines = null;
+    if (changedLineMap) {
+      const byScope = { changed: 0, "pre-existing": 0, project: 0 };
+      const preExistingByTier = { floor: 0, reflex: 0, finish: 0 };
+      for (const f of effectiveFindings) {
+        byScope[f.scope] = (byScope[f.scope] || 0) + 1;
+        if (f.scope === "pre-existing" && Object.hasOwn(preExistingByTier, f.tier)) preExistingByTier[f.tier]++;
+      }
+      changedLines = {
+        baseRef: changedLineMap.baseRef,
+        mergeBase: changedLineMap.mergeBase,
+        changedFiles: changedLineMap.files.size,
+        changedCount: byScope.changed,
+        preExistingCount: byScope["pre-existing"],
+        projectCount: byScope.project,
+        preExistingByTier,
+      };
+    }
     const ciGate = {
-      floor: effectiveFindings.filter((f) => f.tier === "floor").length,
-      reflex: effectiveFindings.filter((f) => f.tier === "reflex").length,
-      finish: effectiveFindings.filter((f) => f.tier === "finish").length,
+      floor: gatingFindings.filter((f) => f.tier === "floor").length,
+      reflex: gatingFindings.filter((f) => f.tier === "reflex").length,
+      finish: gatingFindings.filter((f) => f.tier === "finish").length,
       waived: waivedTotal,
       waiversExpired: centralWaivers.summary.expired,
       waiversExpiringSoon: centralWaivers.summary.expiringSoon,
-      unusedIgnores: effectiveFindings.filter(
+      unusedIgnores: gatingFindings.filter(
         (f) => f.ruleId === "dsaf/unused-ignore" || (f.ruleId === "dsaf/waiver-malformed" && Boolean(f.targetRuleId))
       ).length,
       // Debt hidden by --finding-baseline stays visible to reviewers (Floor included), whatever --scope-new filters out.
       ...(findingBaselineDiff ? { baselined: findingBaselineDiff.baselinedByTier } : {}),
+      ...(changedLines ? { preExisting: changedLines.preExistingByTier } : {}),
     };
     const isProtectedBranch =
       opts.isProtectedBranch !== undefined
@@ -1933,6 +2044,7 @@ export function runAuditPipeline(optsArg = {}) {
       },
       ...(diffClassification ? { diffClassification } : {}),
       ...(findingBaselineDiff ? { findingBaselineDiff } : {}),
+      ...(changedLines ? { changedLines } : {}),
       parity: {
         componentParity: compParity.applicable
           ? { totalComponents: compParity.totalComponents, fullParityCount: compParity.fullParityCount, passed: compParity.allPassed }
@@ -2082,6 +2194,12 @@ export function renderCheckSummary(summary) {
     `DSAF Check (${status}) — Mode ${r.recommendedMode || "P"} (${r.surfaceMode || "persuade"}) · Compliance: ${complianceStr}${adoptPart}${diffPart}${basePart}`,
     `Floor blockers: ${cg.floor} · Reflex warnings: ${cg.reflex} · Personas checked: ${summary.personas?.count ?? 0}`,
   ];
+  const cl = summary.changedLines;
+  if (cl) {
+    lines.push(
+      `Changed lines since ${cl.baseRef}: ${cl.changedCount} finding(s) on changed lines · ${cl.projectCount} project-level (always gate) · ${cl.preExistingCount} pre-existing, not gated (${cl.preExistingByTier?.floor ?? 0} Floor)`
+    );
+  }
   const cov = summary.files;
   if (cov) {
     const notAnalysed = [...(cov.failed || []), ...(cov.skipped || [])];
@@ -2095,14 +2213,17 @@ export function renderCheckSummary(summary) {
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
   const findings = summary.ciFindings || [];
-  const top = findings.slice(0, CHECK_SUMMARY_TOP_FINDINGS);
+  // --changed-lines: gating findings first (stable), pre-existing ones after them.
+  const topPool = cl ? [...findings.filter((f) => f.scope !== "pre-existing"), ...findings.filter((f) => f.scope === "pre-existing")] : findings;
+  const top = topPool.slice(0, CHECK_SUMMARY_TOP_FINDINGS);
   const targetArg = checkSummaryTargetArg(summary.target);
   if (top.length > 0) {
     lines.push("Top findings:");
     for (const f of top) {
       const pTag = f.personaIds?.length ? ` [${f.personaIds.slice(0, 3).join(",")}]` : "";
       const msg = oneLineMessage(f.message);
-      lines.push(`  - [${f.tier}] ${f.ruleId} at ${f.file}:${f.line || 1}${pTag}${msg ? ` — ${msg}` : ""}`);
+      const scopeTag = f.scope === "pre-existing" ? " (pre-existing)" : "";
+      lines.push(`  - [${f.tier}] ${f.ruleId} at ${f.file}:${f.line || 1}${scopeTag}${pTag}${msg ? ` — ${msg}` : ""}`);
     }
     const total = Math.max(findings.length, summary.truncated?.total ?? 0);
     if (total > top.length) {
@@ -2244,6 +2365,16 @@ export function renderAuditMarkdown(summary) {
       "",
       `- **Summary:** New=${fb.newCount} · Baselined=${fb.baselinedCount} (Floor=${fb.baselinedByTier?.floor ?? 0} · Reflex=${fb.baselinedByTier?.reflex ?? 0} · Finish=${fb.baselinedByTier?.finish ?? 0}) · Moved=${fb.movedCount ?? 0} · Resolved=${fb.resolvedCount} (scope=${fb.scopeNew ? "new" : "all"})`,
       ...(fb.notice ? [`- **Note:** ${escMdInline(fb.notice)}`] : []),
+      ""
+    );
+  }
+  if (summary.changedLines) {
+    const cl = summary.changedLines;
+    lines.push(
+      "## Changed lines",
+      "",
+      `- **Base:** ${formatMdCodeSpan(cl.baseRef, false)} (merge base ${formatMdCodeSpan(String(cl.mergeBase || "").slice(0, 12), false)}, ${cl.changedFiles} changed file(s))`,
+      `- **Summary:** On changed lines=${cl.changedCount} · Project-level (always gate)=${cl.projectCount} · Pre-existing (not gated)=${cl.preExistingCount} (Floor=${cl.preExistingByTier?.floor ?? 0} · Reflex=${cl.preExistingByTier?.reflex ?? 0} · Finish=${cl.preExistingByTier?.finish ?? 0})`,
       ""
     );
   }
@@ -4348,11 +4479,177 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       );
     }
 
-    console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5)");
+    selfTestChangedLines(scratch);
+
+    console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + adoption + DESIGN.md + personas + html + figma-diff + SARIF + Wave 2 + Wave 3 + Wave 5 + changed-lines)");
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** --changed-lines: a throwaway git repository with committed, renamed, unstaged and untracked changes. */
+function selfTestChangedLines(scratch) {
+  // Hunk parsing: counted bodies (a "+++ b/x" content line is not a header), CRLF, quoted paths, pure deletions.
+  const parsed = parseAddedLines(
+    [
+      "diff --git a/a.tsx b/a.tsx",
+      "--- a/a.tsx",
+      "+++ b/a.tsx",
+      "@@ -4 +4 @@\r",
+      "-old\r",
+      "+++ b/fake.tsx\r",
+      "@@ -9,2 +8,0 @@",
+      "-x",
+      "-y",
+      "@@ -20,0 +20,2 @@",
+      "+a",
+      "+b",
+      'diff --git "a/sp ace\\303\\251.tsx" "b/sp ace\\303\\251.tsx"',
+      '+++ "b/sp ace\\303\\251.tsx"',
+      "@@ -1 +1 @@",
+      "-q",
+      "+r",
+    ].join("\n")
+  );
+  assert.deepEqual([...parsed.keys()], ["a.tsx", "sp aceé.tsx"]);
+  assert.deepEqual([...parsed.get("a.tsx")], [4, 20, 21], "a pure deletion adds no line; a body line that looks like a header is skipped");
+  assert.deepEqual([...parsed.get("sp aceé.tsx")], [1]);
+
+  const plSelf = fileURLToPath(import.meta.url);
+  const repo = join(scratch, "changed-lines-repo");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  const git = (...args) => {
+    const res = spawnSync("git", ["-C", repo, "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+    return res.stdout;
+  };
+  const img = (src, alt = false) => `    <img src="${src}"${alt ? ' alt=""' : ""} />`;
+  const page = (mid) => ["export function A() {", "  return <div>", img("a.png"), mid, img("b.png"), "  </div>;", "}", ""].join("\n");
+  writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "cl-app", dependencies: { react: "^19.0.0" } }));
+  writeFileSync(join(repo, "src/A.tsx"), page("    <p>ok</p>"));
+  writeFileSync(join(repo, "src/Keep.tsx"), ["export const K = () => (", "  <div>", img("k.png"), "  </div>", ");", ""].join("\r\n"));
+  git("init", "-q");
+  git("checkout", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "-q", "-m", "init");
+  git("checkout", "-q", "-b", "feature");
+  // Committed on the branch: line 4 gains a third finding; Keep.tsx is renamed unchanged (git mv).
+  writeFileSync(join(repo, "src/A.tsx"), page(img("c.png")));
+  git("mv", "src/Keep.tsx", "src/Kept.tsx");
+  git("commit", "-q", "-am", "feature");
+  // Untracked: a new file with a space and a non-ASCII letter in its name (fourth finding).
+  const newFile = "src/B new é.tsx";
+  writeFileSync(join(repo, newFile), `export const B = () => <img src="d.png" />;\n`);
+
+  const run = (...extra) => spawnSync(process.execPath, [plSelf, repo, "--json", ...extra], { encoding: "utf8" });
+  const imgFindings = (doc) => doc.ciFindings.filter((f) => f.ruleId === "dsaf/a11y-image-alt");
+
+  const plain = run();
+  assert.equal(plain.status, 1);
+  const plainJson = JSON.parse(plain.stdout);
+  assert.equal(plainJson.ciGate.floor, 5, "without --changed-lines every finding gates as before");
+  assert.equal(plainJson.changedLines, undefined);
+  assert.equal(plainJson.ciFindings.some((f) => "scope" in f), false, "no scope field without --changed-lines");
+
+  const ndjsonPath = join(scratch, "cl-findings.ndjson");
+  const sarifPath = join(scratch, "cl.sarif");
+  const junitPath = join(scratch, "cl-junit.xml");
+  const scoped = run("--changed-lines", "main", "--findings-ndjson", ndjsonPath, "--sarif", sarifPath, "--junit", junitPath);
+  assert.equal(scoped.status, 1, scoped.stderr);
+  const scopedJson = JSON.parse(scoped.stdout);
+  const scopeOf = (doc) => Object.fromEntries(imgFindings(doc).map((f) => [`${f.file}:${f.line}`, f.scope]));
+  assert.deepEqual(scopeOf(scopedJson), {
+    "src/A.tsx:3": "pre-existing",
+    "src/A.tsx:4": "changed",
+    "src/A.tsx:5": "pre-existing",
+    [`${newFile}:1`]: "changed",
+    "src/Kept.tsx:3": "pre-existing",
+  });
+  assert.equal(scopedJson.ciGate.floor, 2, "only the two findings on changed lines gate");
+  assert.deepEqual(scopedJson.ciGate.preExisting, { floor: 3, reflex: 0, finish: 0 });
+  assert.equal(scopedJson.changedLines.baseRef, "main");
+  assert.equal(scopedJson.changedLines.changedCount, 2);
+  assert.equal(scopedJson.changedLines.preExistingCount, 3);
+  assert.match(scopedJson.changedLines.mergeBase, /^[0-9a-f]{40,64}$/);
+  const ndjson = readFileSync(ndjsonPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(ndjson.filter((f) => f.scope === "pre-existing").length, 3);
+  assert.equal(ndjson.filter((f) => f.scope === "changed").length, 2);
+  const sarifResults = JSON.parse(readFileSync(sarifPath, "utf8")).runs[0].results;
+  assert.equal(sarifResults.filter((r) => r.baselineState === "unchanged" && r.properties.scope === "pre-existing").length, 3);
+  assert.equal(sarifResults.filter((r) => r.baselineState === "new").length, sarifResults.length - 3);
+  const junit = readFileSync(junitPath, "utf8");
+  assert.match(junit, /<testsuites name="DSAF" tests="\d+" failures="2">/, "pre-existing Floor findings are not JUnit failures");
+  assert.match(junit, /\[floor, pre-existing\]/);
+  const compact = spawnSync(process.execPath, [plSelf, repo, "--compact", "--changed-lines", "main"], { encoding: "utf8" });
+  assert.match(compact.stdout, /Changed lines since main: 2 finding\(s\) on changed lines · 0 project-level \(always gate\) · 3 pre-existing, not gated \(3 Floor\)/);
+  assert.match(compact.stdout, /src\/A\.tsx:3 \(pre-existing\)/);
+  const dense = spawnSync(process.execPath, [plSelf, repo, "--format", "dense", "--changed-lines", "main"], { encoding: "utf8" });
+  assert.match(dense.stdout, /^CHANGED_LINES\|base=main\|files=3\|changed=2\|project=0\|preExisting=3\|preExistingFloor=3$/m);
+  assert.match(dense.stdout, /src\/A\.tsx:3\|scope=pre-existing/);
+
+  // Fixing only the new findings passes the gate; the old ones are still reported.
+  writeFileSync(join(repo, "src/A.tsx"), page(img("c.png", true)));
+  writeFileSync(join(repo, newFile), `export const B = () => <img src="d.png" alt="" />;\n`);
+  const fixedRun = run("--changed-lines", "main");
+  assert.equal(fixedRun.status, 0, "only pre-existing findings left: exit 0");
+  const fixedJson = JSON.parse(fixedRun.stdout);
+  assert.equal(fixedJson.passed, true);
+  assert.equal(imgFindings(fixedJson).length, 3);
+  assert.equal(run().status, 1, "the same tree without the flag still fails on the old findings");
+
+  // Uncommitted (unstaged) edit of a committed line: it gates against HEAD too.
+  writeFileSync(join(repo, "src/A.tsx"), page(img("c.png", true)).replace(img("b.png"), img("e.png")));
+  const dirty = JSON.parse(run("--changed-lines", "HEAD").stdout);
+  assert.deepEqual(
+    imgFindings(dirty).filter((f) => f.scope === "changed").map((f) => `${f.file}:${f.line}`),
+    ["src/A.tsx:5"],
+    "against HEAD: the unstaged line 5 edit is changed; the committed rename and the committed line 4 are not"
+  );
+  assert.equal(dirty.ciGate.floor, 1);
+
+  // Errors: unknown ref, a directory outside git, an invalid ref. All exit 2 with a clear message, before any scan.
+  const unknown = run("--changed-lines", "no-such-branch");
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /--changed-lines no-such-branch: unknown git ref/);
+  const noGit = mkdtempSync(join(tmpdir(), "dsaf-cl-nogit-"));
+  try {
+    writeFileSync(join(noGit, "a.tsx"), `export const A = () => <img src="a.png" />;\n`);
+    const outside = spawnSync(process.execPath, [plSelf, noGit, "--json", "--changed-lines", "main"], { encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(noGit) } });
+    assert.equal(outside.status, 2);
+    assert.match(outside.stderr, /not inside a git work tree/);
+  } finally {
+    rmSync(noGit, { recursive: true, force: true });
+  }
+  assert.throws(() => runAuditPipeline({ target: repo, changedLines: "--evil" }), /Invalid --changed-lines ref/);
+
+  // Baseline combination: a finding gates only when it is on a changed line and not baselined.
+  writeFileSync(join(repo, "src/A.tsx"), page(img("c.png")));
+  writeFileSync(join(repo, newFile), `export const B = () => <img src="d.png" />;\n`);
+  const baselineFile = join(scratch, "cl-baseline.json");
+  git("stash", "-q", "--include-untracked");
+  git("checkout", "-q", "main");
+  const writeB = spawnSync(process.execPath, [join(SCRIPT_DIR, "audit-diff.mjs"), "write", repo, "--out", baselineFile, "--json"], { encoding: "utf8" });
+  assert.equal(writeB.status, 0, writeB.stderr);
+  git("checkout", "-q", "feature");
+  git("stash", "pop", "-q");
+  const blArgs = ["--finding-baseline", baselineFile, "--scope-new", "--fail-on-new"];
+  // Against main: c.png (line 4) and d.png (new file) are new and on changed lines -> fail-on-new fails.
+  const blMain = run(...blArgs, "--changed-lines", "main");
+  assert.equal(blMain.status, 1);
+  const blMainJson = JSON.parse(blMain.stdout);
+  assert.equal(blMainJson.findingBaselineDiff.newOnChangedLinesCount, 2);
+  assert.ok(blMainJson.ciVerdict.gateFailures.includes("fail-on-new"));
+  // Against HEAD with the new file fixed: c.png is new to the baseline but committed (pre-existing vs HEAD) -> passes.
+  writeFileSync(join(repo, newFile), `export const B = () => <img src="d.png" alt="" />;\n`);
+  const blHead = run(...blArgs, "--changed-lines", "HEAD");
+  assert.equal(blHead.status, 0, blHead.stdout.slice(0, 400));
+  const blHeadJson = JSON.parse(blHead.stdout);
+  assert.equal(blHeadJson.findingBaselineDiff.newCount, 1, "the baseline still counts c.png as new");
+  assert.equal(blHeadJson.findingBaselineDiff.newOnChangedLinesCount, 0);
+  assert.equal(blHeadJson.findingBaselineDiff.passed, true);
+  assert.equal(imgFindings(blHeadJson).map((f) => f.scope).join(), "pre-existing", "--scope-new keeps only the unbaselined finding, marked pre-existing");
+  assert.equal(run(...blArgs).status, 1, "without --changed-lines the baseline gate fails on c.png as before");
 }
 
 const PIPELINE_CLI_OPTIONS = {
@@ -4414,6 +4711,7 @@ const PIPELINE_CLI_OPTIONS = {
   "cross-os-ratchet": { type: "boolean", default: false },
   "max-file-size": { type: "string" },
   changed: { type: "string" },
+  "changed-lines": { type: "string" },
   out: { type: "string" },
   html: { type: "string" },
   "preview-href": { type: "string" },
@@ -4433,9 +4731,10 @@ function main() {
 
   if (values.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
         "--findings-ndjson writes every finding, one JSON object per line. JSON summaries (--json, --out) list the first 1000 findings (Floor first) and add `truncated: {total, included}` beyond that; --max-findings-in-summary <n> moves the cap, 0 disables it.\n" +
-        "--jobs <n|auto> scans files in n worker threads (auto = cores - 1; default 1); findings are identical to the sequential run.\n" +
+        "--changed-lines <git-ref> gates only findings on lines added or modified since the merge base of <git-ref> and HEAD (working tree and untracked files included); other findings stay in every output as scope \"pre-existing\" and do not fail the run.\n" +
+        "--jobs <n|auto> scans files in n worker threads (auto = one per 200 files, at most 4 and at most cores - 1; default 1); findings are identical to the sequential run.\n" +
         EXIT_CODES_HELP + " (--fail-on-new, --fail-on-soft-skip, --fail-on-unanalysed and --fail-on-unused-ignores add their own exit-1 conditions; default --fail-on floor)"
     ));
     process.exit(0);
@@ -4447,7 +4746,7 @@ function main() {
   let jobs;
   let cliMaxFileBytes;
   try {
-    jobs = resolveJobs(values.jobs);
+    jobs = parseJobs(values.jobs);
     if (values["max-findings-in-summary"] !== undefined) {
       if (!/^\d+$/.test(String(values["max-findings-in-summary"]).trim())) throw new Error(`Invalid --max-findings-in-summary '${values["max-findings-in-summary"]}'. Expected a whole number (0 disables the cap).`);
       maxFindingsInSummary = Number(values["max-findings-in-summary"]);
@@ -4530,6 +4829,7 @@ function main() {
     ["finding-baseline", "--finding-baseline"],
     ["ratchet-tolerance", "--ratchet-tolerance"],
     ["changed", "--changed"],
+    ["changed-lines", "--changed-lines"],
     ["cache-dir", "--cache-dir"],
     ["config", "--config"],
     ["out", "--out"],
@@ -4663,6 +4963,7 @@ function main() {
     crossOsRatchet: values["cross-os-ratchet"],
     ...(cliMaxFileBytes !== undefined ? { maxFileBytes: cliMaxFileBytes } : {}),
     changed: values.changed,
+    changedLines: values["changed-lines"],
     outDir: values.out,
   });
 

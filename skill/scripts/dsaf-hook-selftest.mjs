@@ -42,7 +42,9 @@ export function runSelfTest({
   isTw100vwCore,
   maskTailwindQuotedContentPreservingLines,
   parseFlagArgs,
+  projectLessAsScss,
   projectLitHtmlTemplates,
+  projectMdxAsAstro,
   runHookStdin,
   scanUiContent,
   splitTailwindVariants,
@@ -50,6 +52,85 @@ export function runSelfTest({
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-hook-test-"));
   process.env.DSAF_CACHE_KEY = "self-test-cache-key"; // keeps the self-test (and the CLIs it spawns) from creating the per-user key file
   try {
+    // Dialects: Less is scanned as its SCSS projection, PostCSS as CSS, MDX as Astro-style markup. The projections keep
+    // every offset, so findings keep their line and column; unsupported types stay "skipped".
+    {
+      const lessSrc = [
+        "// dsaf tokens",
+        "@brand: #1d4ed8;",
+        "@import (reference) \"x.less\";",
+        ".m(@a; @b: 2px) when (iscolor(@a)) { border: @b solid @a; }",
+        ".@{prefix}-btn {",
+        "  .m(@brand; 4px) !important;",
+        "  &:extend(.base all);",
+        "  color: fade(@brand, 50%);",
+        "  width: ~\"calc(100% - @{gap})\";",
+        "  padding: (@gap / 2);",
+        "  background:   #9a3412;",
+        "  outline: none;",
+        "}",
+        "",
+      ].join("\n");
+      const proj = projectLessAsScss(lessSrc);
+      assert.equal(proj.text.length, lessSrc.length, "Less projection keeps every offset");
+      assert.deepEqual(proj.text.split("\n").map((l) => l.length), lessSrc.split("\n").map((l) => l.length), "Less projection keeps every line length");
+      assert.match(proj.text, /^\$brand: #1d4ed8;$/m, "Less variable definition reads as a Sass variable");
+      assert.match(proj.text, /\.#\{prefix\}-btn \{/, "selector interpolation reads as Sass interpolation");
+      assert.match(proj.text, /color: fade\(\$brand, 50%\);/, "variable references read as Sass variables");
+      assert.doesNotMatch(proj.text, /!important|:extend|when|\(reference\)/, "mixin calls, guards, extends and import options are blanked");
+      assert.equal(proj.restoreNames("value `$brand` and #{prefix}"), "value `@brand` and @{prefix}", "messages name Less variables in Less spelling");
+      assert.equal(projectLessAsScss("#gradient {\n  .h(@a: #555) { color: @a; }\n}\n#main { color: red; }\n").text, `%gradient {\n  .h${" ".repeat(10)} { color: $a; }\n}\n#main { color: red; }\n`, "a Less namespace of mixins is not an id selector");
+      const lessRes = scanUiContent(lessSrc, "src/button.less", { tier: "all" });
+      assert.equal(lessRes.file, "src/button.less");
+      const lessHits = lessRes.active.map((f) => `${f.file}:${f.line}:${f.column}:${f.ruleId}`).sort();
+      assert.deepEqual(
+        lessHits,
+        ["src/button.less:11:17:dsaf/hardcoded-color", "src/button.less:12:3:dsaf/no-outline-none-naked"],
+        `Less findings at their source position, none on definitions or Less-only syntax: ${JSON.stringify(lessHits)}`
+      );
+      const ignoredLess = scanUiContent("// dsaf-ignore dsaf/hardcoded-color -- legacy palette value\n.a { color: #123456; }\n", "a.less", { tier: "all" });
+      assert.deepEqual([ignoredLess.active.length, ignoredLess.waived.length], [0, 1], "dsaf-ignore comments apply in Less files");
+      const pcssHits = scanUiContent(".a {\n  & .b { transition: all 1s; }\n}\n", "a.pcss").active.map((f) => `${f.file}:${f.line}:${f.ruleId}`);
+      assert.deepEqual(pcssHits, ["a.pcss:2:dsaf/no-transition-all"], "PostCSS is scanned as CSS");
+
+      const mdxSrc = [
+        "---",
+        "title: <img src=x> #fff",
+        "---",
+        "import { Note } from \"./note\";",
+        "export const color = \"#fff\";",
+        "",
+        "# Heading #fff",
+        "",
+        "Use `<img src=\"x\">` or `color: #fff`, see <https://example.com>. It's a Promise<object> type.",
+        "",
+        "<!-- <img src=\"c\"> -->",
+        "",
+        "```html",
+        "<img src=\"/a.png\">",
+        "```",
+        "",
+        "{/* <img src=\"e\"> */}",
+        "",
+        "<a href=\"/docs\">`code`</a>",
+        "",
+        "Text <img src=\"/real.png\" /> end.",
+        "",
+      ].join("\n");
+      const mdxProj = projectMdxAsAstro(mdxSrc);
+      assert.equal(mdxProj.length, mdxSrc.length, "MDX projection keeps every offset");
+      const mdxRes = scanUiContent(mdxSrc, "docs/page.mdx", { tier: "all" });
+      const mdxHits = mdxRes.active.map((f) => `${f.file}:${f.line}:${f.column}:${f.ruleId}`);
+      assert.deepEqual(mdxHits, ["docs/page.mdx:21:6:dsaf/a11y-image-alt"], `only the real element in MDX is checked: ${JSON.stringify(mdxHits)}`);
+
+      const dialectDir = join(scratch, "dialect-coverage");
+      mkdirSync(dialectDir, { recursive: true });
+      for (const f of ["a.less", "b.pcss", "c.postcss", "d.mdx", "e.sass", "f.styl"]) writeFileSync(join(dialectDir, f), "\n");
+      const dialectSkipped = [];
+      assert.deepEqual(collectUiFiles(dialectDir, { skipped: dialectSkipped }).map((f) => f.rel), ["a.less", "b.pcss", "c.postcss", "d.mdx"]);
+      assert.deepEqual(dialectSkipped.map((x) => `${x.path}:${x.reason}`), ["e.sass:unsupported-extension", "f.styl:unsupported-extension"]);
+    }
+
     // 1. Floor violations & safe non-violations (line-height, :focus:not(:focus-visible))
     const badCss = join(scratch, "bad.css");
     writeFileSync(
@@ -7867,7 +7948,7 @@ export function runSelfTest({
       const covDir = mkdtempSync(join(tmpdir(), "dsaf-cov-"));
       try {
         writeFileSync(join(covDir, "utf16.css"), Buffer.from("\ufeff.a { transition: all 0.3s; }\n", "utf16le"));
-        writeFileSync(join(covDir, "legacy.less"), ".a { transition: all 0.3s; }\n");
+        writeFileSync(join(covDir, "legacy.styl"), ".a\n  transition all 0.3s\n");
         writeFileSync(join(covDir, "bin.css"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
         writeFileSync(join(covDir, "big.css"), ".b { color: red; }\n".repeat(200));
         const cov = checkTarget(covDir, { tier: "floor", maxFileBytes: 1000 });
@@ -7875,7 +7956,7 @@ export function runSelfTest({
         assert.equal(cov.files.analysed, 1);
         assert.deepEqual(
           cov.files.skipped.map((x) => `${x.path}:${x.reason.split(" ")[0]}`),
-          ["big.css:too-large", "bin.css:binary-content", "legacy.less:unsupported-extension"]
+          ["big.css:too-large", "bin.css:binary-content", "legacy.styl:unsupported-extension"]
         );
         assert.equal(cov.files.failedCount, 0);
       } finally {
@@ -8160,6 +8241,8 @@ export function runSelfTest({
         assert.ok(c5Seq.active.length >= 36, `C5 fixture must produce findings, got ${c5Seq.active.length}`);
         assert.deepEqual(c5Par, c5Seq, "C5: jobs=4 must equal jobs=1 finding for finding, in the same order");
         assert.deepEqual(checkTarget(c5Dir, { ...c5Opts, jobs: 2, endWorkerForTest: true }), c5Seq, "C5: lost worker threads fall back to the sequential scan");
+        // `auto` is sized by the file count (worker-pool.mjs autoJobs): this 27-file fixture runs sequentially, same result.
+        assert.deepEqual(checkTarget(c5Dir, { ...c5Opts, jobs: "auto" }), c5Seq, "C5: jobs 'auto' must equal jobs=1");
         assert.deepEqual(
           c5Par.files.skipped.map((x) => `${x.path}:${x.reason.split(" ")[0]}`),
           ["big.css:too-large", "bin.css:binary-content", "slow.css:timeout"],

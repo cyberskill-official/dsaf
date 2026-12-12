@@ -176,16 +176,45 @@ pipeline {
 
 With the Warnings Next Generation plugin installed, add `recordIssues tool: sarif(pattern: 'dsaf.sarif')` in `post.always` to display SARIF annotations directly on builds.
 
+## Pull request gating on changed lines
+
+`--changed-lines <git-ref>` gates only findings on lines the pull request adds or modifies; every other finding is still reported, marked `pre-existing` ([details](cli-reference.md#changed-lines-gating)). It needs the base branch and enough history to compute the merge base, so set `fetch-depth: 0` (a shallow clone fails with exit `2` instead of gating nothing).
+
+```yaml
+name: DSAF changed lines
+on: pull_request
+
+jobs:
+  dsaf:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: DSAF check (changed lines only)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: npx -y @cyberskill/dsaf@2026.12.5 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
+```
+
+On GitLab CI, set `GIT_DEPTH: 0` and pass `--changed-lines "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"`. The flag combines with `--finding-baseline <file> --scope-new --fail-on-new`: a finding then gates only when it is on a changed line and not baselined.
+
 ## Common pipeline enhancements
 
 | Goal | Recommended flag or command |
 |---|---|
 | Keep existing rules steady across CLI upgrades | Pass `--rule-set 2026.12` (or set `"ruleSet"` in `dsaf.config.json`) so newly added rules never block existing builds. |
+| Fail only on findings a pull request introduces, with no baseline file | Pass `--changed-lines origin/<base-branch>` and check out enough history to reach the merge base ([recipe](#pull-request-gating-on-changed-lines)). |
 | Fail only on newly introduced findings | Generate a baseline with `dsaf baseline write . --out .dsaf/baseline.json`, then pass `--finding-baseline .dsaf/baseline.json --scope-new --fail-on-new`. |
 | Write a baseline under a non-default gate | Pass `--profile strict` or `--rule-set 2026.12` to `dsaf baseline write`; prune resolved entries with `dsaf baseline prune . --finding-baseline .dsaf/baseline.json`. |
 | Fail on stale `dsaf-ignore` comments | Add `--fail-on-unused-ignores`. |
 | Audit expiring or expired waivers | Run `dsaf waivers list --expiring --days 30` (or add `--json`). |
-| Speed up large monorepos | Pass `--jobs auto` (cores minus one) or `--jobs <n>`. |
+| Speed up large monorepos | Pass `--jobs auto` (one worker per 200 files, at most 4 and at most cores minus one; each worker adds about 80 to 100 MB of memory) or `--jobs <n>`. |
 | Cache per-file scan results between runs | Pass `--cache`, persist `.dsaf/cache` in your CI cache step (never commit it), and set a secret `DSAF_CACHE_KEY` across runners. |
 | Scope fast hooks to changed files | Run `dsaf hook check . --changed origin/main` (requires sufficient Git fetch depth). On `check`/`audit`, `--changed <baseRef>` scans all files and reports visual-impact diff classification. |
 | Fail on skipped or zero analyzed files | Add `--fail-on-unanalysed`. |

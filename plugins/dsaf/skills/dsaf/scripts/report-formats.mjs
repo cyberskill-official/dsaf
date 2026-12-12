@@ -173,6 +173,7 @@ function toRows(findings, opts = {}) {
       fingerprint: r.partialFingerprints["dsafFinding/v1"],
       basis: (Object.prototype.hasOwnProperty.call(catalog, r.ruleId) && catalog[r.ruleId].basis) || "unclassified",
       criteria: wcagCriteria(r.ruleId, list[i], catalog),
+      ...(typeof list[i]?.scope === "string" ? { scope: list[i].scope } : {}),
       ...(compiledOwners ? { owners: ownersFor(path, compiledOwners).map(maskOwnerEmail) } : {}),
     };
   });
@@ -212,19 +213,21 @@ export function formatJUnit(findings, opts = {}) {
     arr.push(r);
   }
   const out = ['<?xml version="1.0" encoding="UTF-8"?>'];
-  const failures = rows.filter((r) => r.tier === "floor").length;
+  // --changed-lines: a pre-existing Floor finding does not gate, so it is not a <failure>.
+  const isFailure = (r) => r.tier === "floor" && r.scope !== "pre-existing";
+  const failures = rows.filter(isFailure).length;
   out.push(`<testsuites name="DSAF" tests="${rows.length || 1}" failures="${failures}">`);
   if (rows.length === 0) {
     out.push('  <testsuite name="DSAF" tests="1" failures="0">', '    <testcase classname="DSAF" name="no findings"/>', "  </testsuite>");
   }
   for (const path of [...byFile.keys()].sort()) {
     const cases = byFile.get(path).sort((a, b) => a.line - b.line || (a.ruleId < b.ruleId ? -1 : a.ruleId > b.ruleId ? 1 : 0));
-    out.push(`  <testsuite name="${escXml(path)}" tests="${cases.length}" failures="${cases.filter((r) => r.tier === "floor").length}">`);
+    out.push(`  <testsuite name="${escXml(path)}" tests="${cases.length}" failures="${cases.filter(isFailure).length}">`);
     for (const r of cases) {
       const owners = r.owners?.length ? ` owners="${escXml(r.owners.join(" "))}"` : "";
-      const text = escXml(`${r.path}:${r.line} ${r.ruleId} [${r.tier}] ${r.message}`);
+      const text = escXml(`${r.path}:${r.line} ${r.ruleId} [${r.tier}${r.scope === "pre-existing" ? ", pre-existing" : ""}] ${r.message}`);
       out.push(`    <testcase classname="${escXml(path)}" name="${escXml(`${r.ruleId} (line ${r.line})`)}" file="${escXml(path)}" line="${r.line}"${owners}>`);
-      out.push(r.tier === "floor" ? `      <failure message="${escXml(r.message)}" type="${escXml(r.ruleId)}">${text}</failure>` : `      <system-out>${text}</system-out>`);
+      out.push(isFailure(r) ? `      <failure message="${escXml(r.message)}" type="${escXml(r.ruleId)}">${text}</failure>` : `      <system-out>${text}</system-out>`);
       out.push("    </testcase>");
     }
     out.push("  </testsuite>");
@@ -246,6 +249,7 @@ export function formatGitLabCodeQuality(findings, opts = {}) {
     severity: GITLAB_SEVERITY[r.tier] || "minor",
     location: { path: r.path, lines: { begin: r.line } },
     ...(r.owners ? { owners: r.owners } : {}),
+    ...(r.scope ? { scope: r.scope } : {}),
   }));
 }
 

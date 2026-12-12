@@ -16,13 +16,53 @@ import { isDirectCliEntry } from "./command-manifest.mjs";
 
 export const WORKER_POOL_VERSION = "2026.12.5";
 
-/** `--jobs` value: undefined/1 = sequential, `auto` = cores - 1 (at least 1), otherwise a whole number >= 1. */
-export function resolveJobs(value) {
+// `--jobs auto` sizing. Each worker is a V8 isolate that loads the scanner modules and keeps its own heap: about
+// 80-100 MB of resident memory per worker on a 700-file scan, while the run's serial phases (discovery, the whole-repo
+// token, adoption and report phases) cap the speed-up: on that scan 3 workers were as fast as 11, at half the memory.
+// So `auto` starts one worker per AUTO_FILES_PER_JOB files to scan, at most AUTO_JOBS_MAX and at most cores - 1.
+export const AUTO_FILES_PER_JOB = 200;
+export const AUTO_JOBS_MAX = 4;
+
+/** Worker count `--jobs auto` uses for `files` files on `cores` cores (default: this machine); 1 means sequential. */
+export function autoJobs(files, cores = availableParallelism()) {
+  const byCores = Math.max(1, Math.floor(cores) - 1);
+  const byFiles = Number.isFinite(files) ? Math.max(1, Math.floor(files / AUTO_FILES_PER_JOB)) : AUTO_JOBS_MAX;
+  return Math.min(byCores, byFiles, AUTO_JOBS_MAX);
+}
+
+/** Validate a `--jobs` value and keep `auto` as the string "auto" (it is sized later, once the file count is known). */
+export function parseJobs(value) {
   if (value === undefined || value === null) return 1;
   const raw = String(value).trim().toLowerCase();
-  if (raw === "auto") return Math.max(1, availableParallelism() - 1);
+  if (raw === "auto") return "auto";
   if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`Invalid --jobs '${value}'. Expected a whole number >= 1 or 'auto'.`);
   return Number(raw);
+}
+
+/**
+ * `--jobs` value as a worker count: undefined = 1 (sequential), a whole number >= 1 as given, `auto` = autoJobs()
+ * for `files` files (without `files`: the most `auto` would ever start on this machine).
+ */
+export function resolveJobs(value, { files, cores } = {}) {
+  const jobs = parseJobs(value);
+  return jobs === "auto" ? autoJobs(files, cores) : jobs;
+}
+
+/** True when `jobs` (a parseJobs result or a caller's raw option) may start workers: `auto` or a number above 1. */
+export function wantsWorkers(jobs) {
+  return String(jobs ?? "").trim().toLowerCase() === "auto" || Number(jobs) > 1;
+}
+
+/**
+ * Worker count for a scan of `fileCount` files, from a caller's raw `jobs` option: `auto` is sized by autoJobs(), any
+ * other value as before (`Number(jobs) || 1`), and never more workers than files. A result of 0 or 1 means sequential.
+ * `auto` also uses the threads an open batch already runs (the hook phase of `check` while its token scan starts):
+ * they are loaded and idle once their own share is done, so using them costs no new heap.
+ */
+export function workerCount(jobs, fileCount, cores) {
+  const auto = String(jobs ?? "").trim().toLowerCase() === "auto";
+  const n = auto ? Math.max(autoJobs(fileCount, cores), Math.min(liveWorkers.length, autoJobs(undefined, cores))) : Number(jobs) || 1;
+  return Math.min(n, fileCount);
 }
 
 /**
@@ -155,8 +195,41 @@ export function selfTestTask({ next, count, failAt }, index) {
 function runSelfTest() {
   assert.equal(resolveJobs(undefined), 1);
   assert.equal(resolveJobs("4"), 4);
-  assert.ok(resolveJobs("auto") >= 1);
-  for (const bad of ["0", "-1", "1.5", "many", ""]) assert.throws(() => resolveJobs(bad), /Invalid --jobs/);
+  assert.ok(resolveJobs("auto") >= 1 && resolveJobs("auto") <= AUTO_JOBS_MAX);
+  for (const bad of ["0", "-1", "1.5", "many", ""]) {
+    assert.throws(() => resolveJobs(bad), /Invalid --jobs/);
+    assert.throws(() => parseJobs(bad), /Invalid --jobs/);
+  }
+  // `auto`: one worker per 200 files, at most 4 and at most cores - 1 (small projects stay sequential).
+  const autoCases = [
+    // [files, cores, expected]
+    [0, 12, 1], [10, 12, 1], [199, 12, 1], [399, 12, 1], [400, 12, 2], [714, 12, 3], [800, 12, 4], [20_000, 12, 4],
+    [714, 1, 1], [714, 2, 1], [714, 3, 2], [714, 4, 3], [20_000, 4, 3], [20_000, 64, 4], [100, 64, 1],
+  ];
+  for (const [files, cores, want] of autoCases) {
+    assert.equal(autoJobs(files, cores), want, `autoJobs(${files} files, ${cores} cores)`);
+    assert.equal(resolveJobs("auto", { files, cores }), want);
+    assert.equal(resolveJobs(" AUTO ", { files, cores }), want);
+    assert.equal(workerCount("auto", files, cores), Math.min(want, files), `workerCount(auto, ${files}, ${cores})`);
+  }
+  assert.equal(autoJobs(undefined, 12), AUTO_JOBS_MAX, "auto without a file count: the most it would start");
+  assert.equal(autoJobs(undefined, 2), 1);
+  // explicit numbers are honoured as given (only capped by the file count at the call site, as before)
+  for (const cores of [1, 2, 12, 64]) {
+    for (const n of [1, 2, 7, 16]) {
+      assert.equal(resolveJobs(String(n), { files: 10, cores }), n);
+      assert.equal(parseJobs(n), n);
+      assert.equal(workerCount(n, 714, cores), n);
+      assert.equal(workerCount(String(n), 3, cores), Math.min(n, 3));
+    }
+  }
+  assert.equal(parseJobs(undefined), 1);
+  assert.equal(parseJobs("Auto"), "auto");
+  assert.equal(workerCount(undefined, 50), 1);
+  assert.equal(workerCount(0, 50), 1, "a library caller's 0 stays sequential, as before");
+  assert.equal(workerCount(4, 0), 0, "no files: no workers");
+  assert.ok(wantsWorkers("auto") && wantsWorkers(2) && wantsWorkers("3"));
+  assert.ok(!wantsWorkers(undefined) && !wantsWorkers(1) && !wantsWorkers("1") && !wantsWorkers(0));
   for (const badPool of [0, -1, 1.5, "2", NaN]) {
     assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: badPool, payload: {} }), /Invalid worker pool jobs count/);
   }
@@ -172,7 +245,12 @@ function runSelfTest() {
   // C3: overlapping batches run on the same threads; once every batch is collected the threads are gone.
   const ids = (jobs) => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs, payload: {} });
   const [a, b] = [ids(3), ids(2)];
+  assert.equal(workerCount("auto", 50, 12), 3, "auto uses the threads an open batch already runs");
+  assert.equal(workerCount("auto", 2, 12), 2, "... never more than files");
+  assert.equal(workerCount("auto", 50, 2), 1, "... nor more than auto would start on this machine");
+  assert.equal(workerCount(1, 50, 12), 1, "an explicit 1 stays sequential");
   const [idsB, idsA] = [b.collect(), a.collect()];
+  assert.equal(workerCount("auto", 50, 12), 1, "with no open batch, auto is sized by the file count");
   assert.deepEqual(idsB, idsA.slice(0, 2), "a batch started while another is open reuses its threads");
   assert.equal(liveWorkers.length, 0, "threads end with the last open batch");
   // a thread that ends without answering fails its batch (and any batch sharing it) instead of blocking collect()

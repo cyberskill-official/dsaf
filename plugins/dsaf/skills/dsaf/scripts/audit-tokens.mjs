@@ -21,7 +21,7 @@ import {
   evaluateCvdPaletteDistinctness,
   wcagContrast,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
@@ -86,7 +86,7 @@ import { errorExitCode,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
-import { startWorkers } from "./worker-pool.mjs";
+import { startWorkers, workerCount } from "./worker-pool.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 
 const SKIP_DIRS = new Set([
@@ -114,7 +114,9 @@ const SKIP_DIRS = new Set([
   ".venv",
 ]);
 
-const CODE_EXTS = new Set([".css", ".scss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
+// `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
+const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
+const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
 
 const isFrameworkInternalVar = (v) =>
   /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
@@ -7550,8 +7552,8 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     const lower = cf.toLowerCase();
     const text = stripCommentsPreservingLines(
       raw,
-      /\.s?css$/.test(lower)
-        ? { filePath: cf, allowJsx: false }
+      STYLE_SHEET_FILE_RE.test(lower)
+        ? { filePath: cf, allowJsx: false, isCssOnly: true }
         : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: lower.endsWith(".astro") }
     );
     for (const m of text.matchAll(defRe)) defined.add(m[1]);
@@ -8384,7 +8386,13 @@ export function scanTarget(targetPath, options = {}) {
         if (typeof dsRaw !== "string") continue;
         const cleanDs = stripCommentsPreservingLines(dsRaw, { filePath: chosen, allowJsx: false });
         for (const tv of extractAtThemeVars(cleanDs, themeFacts)) themeVars.add(tv);
-        extractCssAndScssTokenValues(cleanDs, chosen.toLowerCase().endsWith(".scss"), cssVarDefs, scssVarDefs, cssVarDefMeta);
+        extractCssAndScssTokenValues(
+          chosen.toLowerCase().endsWith(".less") ? projectLessAsScss(cleanDs).text : cleanDs,
+          /\.(?:scss|less)$/i.test(chosen),
+          cssVarDefs,
+          scssVarDefs,
+          cssVarDefMeta
+        );
         const maskedDs = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanDs), new Set());
         for (const m of maskedDs.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
           const name = `--${m[1]}`;
@@ -8579,7 +8587,7 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
   let c5Merged = false;
-  const c5Jobs = c5Part ? 1 : Math.min(Number(options.jobs) || 1, c5Files.length);
+  const c5Jobs = c5Part ? 1 : workerCount(options.jobs, c5Files.length); // `auto` is sized by the file count (worker-pool.mjs autoJobs)
   if (c5Jobs > 1) {
     const c5Pool = startWorkers({
       moduleUrl: import.meta.url,
@@ -8618,8 +8626,10 @@ export function scanTarget(targetPath, options = {}) {
   }
   for (const cf of c5Part ? c5PartFiles() : c5Merged ? [] : c5Files) {
     try {
-    const raw = readCodeText(cf);
+    let raw = readCodeText(cf);
     if (typeof raw !== "string") continue;
+    // Less is scanned as its SCSS projection: same offsets, `@name` variables read as `$name`.
+    if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
     const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
@@ -8629,7 +8639,7 @@ export function scanTarget(targetPath, options = {}) {
       continue;
     }
     const lowerCf = cf.toLowerCase();
-    const isStyle = lowerCf.endsWith(".css") || lowerCf.endsWith(".scss");
+    const isStyle = STYLE_SHEET_FILE_RE.test(lowerCf);
     const markupOpts = isStyle
       ? null
       : {
@@ -8641,10 +8651,10 @@ export function scanTarget(targetPath, options = {}) {
         };
     const allowJsxFile = !isStyle && !markupOpts?.isMarkupSfc && !isNonJsxPath(rel);
     const hasCommentHint = isStyle
-      ? raw.includes("/*") || (lowerCf.endsWith(".scss") && raw.includes("//"))
+      ? raw.includes("/*") || (/\.(?:scss|less)$/.test(lowerCf) && raw.includes("//"))
       : raw.includes("/*") || raw.includes("//") || raw.includes("<!--");
     const commentFreeRaw = hasCommentHint
-      ? stripCommentsPreservingLines(raw, isStyle ? { filePath: rel, allowJsx: false } : markupOpts || {})
+      ? stripCommentsPreservingLines(raw, isStyle ? { filePath: rel, allowJsx: false, isCssOnly: true } : markupOpts || {})
       : raw;
     let cachedMarkupSrc = null;
     let cachedMarkupCtx = null;
@@ -8660,7 +8670,7 @@ export function scanTarget(targetPath, options = {}) {
     const rawJsxStyleStarts = new Set();
     let rawCssInJsRanges = [];
     let rawMarkupCtx = null;
-    const isScssFile = isStyle && lowerCf.endsWith(".scss");
+    const isScssFile = isStyle && /\.(?:scss|less)$/.test(lowerCf);
     const hasCssCustomPropHint = commentFreeRaw.includes("--");
     const hasScssVarHint = isScssFile && commentFreeRaw.includes("$");
     const hasCssInJsHint = !isStyle && CSS_IN_JS_HINT_RE.test(commentFreeRaw);
@@ -10542,6 +10552,12 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  // Findings in Less files name variables in Less spelling, not in the SCSS spelling of the projection they were read from.
+  for (const f of [...finalCiActive, ...finalCiWaived]) {
+    if (f && typeof f.message === "string" && /\.less$/i.test(String(f.file || "")) && /\$|#\{/.test(f.message)) {
+      f.message = f.message.replace(/\$([A-Za-z_-][\w-]*)/g, "@$1").replace(/#\{([A-Za-z_-][\w-]*)\}/g, "@{$1}");
+    }
+  }
   const ciCounts = {
     floor: finalCiActive.filter((x) => x.tier === "floor").length,
     reflex: finalCiActive.filter((x) => x.tier === "reflex").length,
@@ -11802,6 +11818,38 @@ function runSelfTest() {
       assert.equal(badCli.status, 3, "invalid token JSON must exit 3");
       assert.equal(JSON.parse(badCli.stdout).target, ".", "A6: no absolute target in tokens JSON");
       assert.equal(spawnSync(process.execPath, [tokSelf, badDir, "--fail-on", "all"], { encoding: "utf8" }).status, 2);
+    }
+
+    // Less and PostCSS files are scanned (Less through its SCSS projection): Less variable definitions are
+    // definitions, values built from `@name` are tokenized, and drift keeps its line and column.
+    {
+      const lessDir = join(scratch, "less-dialect");
+      mkdirSync(lessDir, { recursive: true });
+      writeFileSync(join(lessDir, "tokens.less"), "// tokens\n@color-primary: #1d4ed8;\n@danger: darken(#b91c1c, 5%);\n@gap: 8px;\n@map: { accent: #123456; }\n");
+      writeFileSync(
+        join(lessDir, "button.less"),
+        [
+          "@import (reference) \"./tokens.less\";",
+          ".mixin(@c; @w: 2px) when (iscolor(@c)) { border: @w solid @c; }",
+          ".btn {",
+          "  .mixin(@color-primary; 4px) !important;",
+          "  color: fade(@color-primary, 50%);",
+          "  padding: (@gap / 2);",
+          "  width: ~\"calc(100% - @{gap})\";",
+          "  background: #9a3412;",
+          "}",
+          "",
+        ].join("\n")
+      );
+      writeFileSync(join(lessDir, "card.pcss"), ".card {\n  & .title { color: #0f0f0f; }\n}\n");
+      const lessRes = scanTarget(lessDir);
+      assert.equal(lessRes.filesScanned.uiAndStyle, 3, "Less and PostCSS files are scanned");
+      const colorHits = lessRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => `${f.file}:${f.line}`);
+      assert.deepEqual(colorHits.sort(), ["button.less:8", "card.pcss:2"], `Less drift only, on its line: ${JSON.stringify(colorHits)}`);
+      assert.ok(
+        !lessRes.ciFindings.active.some((f) => f.file === "tokens.less" || (f.file === "button.less" && f.line !== 8)),
+        `no finding on Less definitions or variable-built values: ${JSON.stringify(lessRes.ciFindings.active.map((f) => [f.file, f.line, f.ruleId]))}`
+      );
     }
 
     // 2. Broken / circular DTCG detection

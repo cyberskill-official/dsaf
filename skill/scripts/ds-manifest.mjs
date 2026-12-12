@@ -735,7 +735,7 @@ export function classifyFilePath(relPath) {
     return { path: norm, domain: "tokens", subKind: "json-tokens" };
   }
 
-  if (ext === ".css" || ext === ".scss" || ext === ".sass" || ext === ".less") {
+  if (ext === ".css" || ext === ".scss" || ext === ".sass" || ext === ".less" || ext === ".pcss" || ext === ".postcss") {
     const isDedicatedTokenSheet =
       /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(?:css|scss|sass|less)$/i.test(lowerNorm) ||
       /(^|\/)(?:tokens|design-tokens|theme|themes)\/[^/]+\.(?:css|scss|sass|less)$/i.test(lowerNorm);
@@ -753,7 +753,7 @@ export function classifyFilePath(relPath) {
     return { path: norm, domain: "config", subKind: ext ? ext.slice(1) : "config" };
   }
 
-  if (ext === ".tsx" || ext === ".jsx" || ext === ".vue" || ext === ".svelte" || ext === ".astro" || ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+  if (ext === ".tsx" || ext === ".jsx" || ext === ".vue" || ext === ".svelte" || ext === ".astro" || ext === ".mdx" || ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
     if (/\.config\.[^/]+$/i.test(lowerBase)) {
       return { path: norm, domain: "config", subKind: "config" };
     }

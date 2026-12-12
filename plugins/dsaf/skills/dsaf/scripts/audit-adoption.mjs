@@ -1059,6 +1059,675 @@ function isNonEmptyStyleValue(attr, ext) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Wrapper-aware adoption (informational, one level deep, TSX/JSX only).
+// A local component is a design-system wrapper when the JSX it returns has a design-system component at its root
+// (after transparent wrappers such as fragments, providers, Suspense or a tooltip with exactly one element child),
+// and a raw wrapper when that root is a native element with a design-system equivalent. Every return branch must
+// agree (null/false/undefined branches are ignored); anything else is "neither" or, when it is close, "unresolved".
+// ---------------------------------------------------------------------------
+
+const WRAPPER_CODE_EXTS = new Set([".tsx", ".jsx"]);
+const WRAPPER_CONTROL_WORDS = new Set(["if", "for", "while", "switch", "catch", "with"]);
+const WRAPPER_BLOCK_WORDS = new Set(["else", "try", "finally", "do", "catch"]);
+const WRAPPER_MAX_REEXPORT_HOPS = 4;
+
+function isTransparentWrapperTag(name) {
+  if (name === "") return true; // <>...</>
+  if (/^(?:React\.)?(?:Fragment|Suspense|StrictMode)$/.test(name)) return true;
+  if (/(?:^|\.)(?:[A-Za-z0-9_$]*Provider|ErrorBoundary)$/.test(name)) return true;
+  return /^(?:Tooltip|TooltipTrigger|Tooltip\.Root|Tooltip\.Trigger)$/.test(name);
+}
+
+/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text. */
+function buildWrapperScanMask(src, markupCtx) {
+  const mask = new Uint8Array(src.length);
+  for (const [a, b] of markupCtx.jsStringSpans) mask.fill(1, a, b);
+  for (const [a, b] of markupCtx.proseSpans) mask.fill(3, a, b);
+  const tagAt = new Map();
+  for (const t of markupCtx.openTags) {
+    if (t.end > t.start) mask.fill(2, t.start, t.end);
+    tagAt.set(t.start, t);
+  }
+  return { src, mask, tagAt };
+}
+
+function wsSkip(ctx, p) {
+  while (p < ctx.src.length && /\s/.test(ctx.src[p])) p++;
+  return p;
+}
+
+/** Index of the delimiter closing the one at openIdx, counting only unmasked code. -1 when unbalanced. */
+function wrapperMatchDelim(ctx, openIdx, open, close) {
+  const { src, mask, tagAt } = ctx;
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (mask[i] === 2) {
+      const t = tagAt.get(i);
+      if (t) i = t.end - 1;
+      continue;
+    }
+    if (mask[i]) continue;
+    const ch = src[i];
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Skip a TS generic argument list starting at '<'. Returns the index after '>' or -1. */
+function wrapperSkipGeneric(src, p) {
+  let depth = 0;
+  for (let i = p; i < src.length && i < p + 400; i++) {
+    if (src[i] === "<") depth++;
+    else if (src[i] === ">" && src[i - 1] !== "=") {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (src[i] === ";") return -1;
+  }
+  return -1;
+}
+
+/** Extent and direct children of a JSX element whose open tag is `tag`. */
+function wrapperElementInfo(ctx, tag) {
+  if (tag.selfClosing) return { end: tag.end, children: [], hasText: false, hasExpr: false };
+  const { src, mask, tagAt } = ctx;
+  let depth = 1;
+  const children = [];
+  let hasText = false;
+  let hasExpr = false;
+  let i = tag.end;
+  while (i < src.length) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      if (!t) {
+        i++;
+        continue;
+      }
+      if (depth === 1) children.push(t);
+      if (!t.selfClosing) depth++;
+      i = t.end;
+      continue;
+    }
+    if (m) {
+      if (depth === 1 && /\S/.test(src[i])) hasText = true;
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (ch === "{") {
+      const e = wrapperMatchDelim(ctx, i, "{", "}");
+      if (e === -1) return null;
+      if (depth === 1 && /\S/.test(src.slice(i + 1, e))) hasExpr = true;
+      i = e + 1;
+      continue;
+    }
+    if (ch === "<" && src[i + 1] === "/") {
+      const gt = src.indexOf(">", i);
+      if (gt === -1) return null;
+      depth--;
+      i = gt + 1;
+      if (depth === 0) return { end: i, children, hasText, hasExpr };
+      continue;
+    }
+    if (depth === 1 && /\S/.test(ch)) hasText = true;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Parse a returned expression at p into branches: a JSX element, a nullish literal, or a ternary of those.
+ * Returns { branches: [{ tag } | { nullish: true }], end } or null when the expression is not one of these shapes.
+ */
+function wrapperParseBranches(ctx, p, depth = 0) {
+  if (depth > 8) return null;
+  const { src, mask, tagAt } = ctx;
+  const start = wsSkip(ctx, p);
+  let q = start;
+  let parens = 0;
+  while (src[q] === "(" && !mask[q]) {
+    parens++;
+    q = wsSkip(ctx, q + 1);
+  }
+  const closeParens = (pos) => {
+    let r = pos;
+    for (let k = 0; k < parens; k++) {
+      r = wsSkip(ctx, r);
+      if (src[r] !== ")") return -1;
+      r++;
+    }
+    return r;
+  };
+  if (src[q] === "<" && tagAt.has(q)) {
+    const tag = tagAt.get(q);
+    const info = wrapperElementInfo(ctx, tag);
+    if (!info) return null;
+    const end = closeParens(info.end);
+    if (end === -1) return null;
+    if (tag.rawTag === "" && info.children.length === 0 && !info.hasText && !info.hasExpr) return { branches: [{ nullish: true }], end };
+    return { branches: [{ tag }], end };
+  }
+  const lit = /^(?:null|false|undefined)(?![\w$])/.exec(src.slice(q, q + 10));
+  if (lit) {
+    const end = closeParens(q + lit[0].length);
+    if (end === -1) return null;
+    return { branches: [{ nullish: true }], end };
+  }
+  // Ternary: <cond> ? <branch> : <branch>
+  for (const from of parens > 0 ? [q, start] : [start]) {
+    let d = 0;
+    let qm = -1;
+    for (let i = from; i < src.length && i < from + 600; i++) {
+      const m = mask[i];
+      if (m === 2) break;
+      if (m) continue;
+      const ch = src[i];
+      if (ch === "(" || ch === "[" || ch === "{") d++;
+      else if (ch === ")" || ch === "]" || ch === "}") {
+        d--;
+        if (d < 0) break;
+      } else if (d === 0 && ch === ";") break;
+      else if (d === 0 && ch === "?" && src[i + 1] !== "." && src[i + 1] !== "?" && src[i - 1] !== "?") {
+        qm = i;
+        break;
+      }
+    }
+    if (qm === -1) continue;
+    const cons = wrapperParseBranches(ctx, qm + 1, depth + 1);
+    if (!cons) continue;
+    const colon = wsSkip(ctx, cons.end);
+    if (src[colon] !== ":") continue;
+    const alt = wrapperParseBranches(ctx, colon + 1, depth + 1);
+    if (!alt) continue;
+    if (from === q) {
+      const end = closeParens(alt.end);
+      if (end === -1) continue;
+      return { branches: [...cons.branches, ...alt.branches], end };
+    }
+    return { branches: [...cons.branches, ...alt.branches], end: alt.end };
+  }
+  return null;
+}
+
+/** Positions of `return` statements that belong to the function body [start, end) itself, not to nested functions. */
+function wrapperTopLevelReturns(ctx, start, end) {
+  const { src, mask, tagAt } = ctx;
+  const out = [];
+  const braceStack = [];
+  const parenStack = [];
+  let prevSig = "{";
+  let prevWord = "";
+  let lastParenOpen = -1;
+  const wordBefore = (idx) => {
+    let k = idx - 1;
+    while (k >= 0 && /\s/.test(src[k])) k--;
+    let j = k;
+    while (j >= 0 && /[\w$]/.test(src[j])) j--;
+    return src.slice(j + 1, k + 1);
+  };
+  const classifyBrace = () => {
+    if (prevSig === "=>") return "fn";
+    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(wordBefore(lastParenOpen)) ? "block" : "fn";
+    if (prevSig === "word" && WRAPPER_BLOCK_WORDS.has(prevWord)) return "block";
+    if (prevSig === "{" || prevSig === "}" || prevSig === ";") return "block";
+    return "obj";
+  };
+  let i = start;
+  while (i < end) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      i = t ? t.end : i + 1;
+      prevSig = ">";
+      continue;
+    }
+    if (m) {
+      prevSig = m === 1 ? '"' : "text";
+      i++;
+      continue;
+    }
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < end && /[\w$]/.test(src[j])) j++;
+      const w = src.slice(i, j);
+      if (w === "return" && src[i - 1] !== "." && braceStack.every((k) => k === "block")) out.push(i);
+      prevSig = "word";
+      prevWord = w;
+      i = j;
+      continue;
+    }
+    if (ch === "=" && src[i + 1] === ">") {
+      prevSig = "=>";
+      i += 2;
+      continue;
+    }
+    if (ch === "(") parenStack.push(i);
+    else if (ch === ")") lastParenOpen = parenStack.length ? parenStack.pop() : -1;
+    else if (ch === "{") braceStack.push(classifyBrace());
+    else if (ch === "}") braceStack.pop();
+    prevSig = ch;
+    i++;
+  }
+  return out;
+}
+
+/** Parse a function expression (optionally inside memo()/forwardRef()) at p into its body. */
+function wrapperParseFunctionExpr(ctx, p) {
+  const { src } = ctx;
+  let q = wsSkip(ctx, p);
+  for (let hops = 0; hops < 3; hops++) {
+    const hm = /^(?:React\s*\.\s*)?(?:memo|forwardRef)\b\s*/.exec(src.slice(q, q + 40));
+    if (!hm) break;
+    q += hm[0].length;
+    if (src[q] === "<") {
+      const g = wrapperSkipGeneric(src, q);
+      if (g === -1) return null;
+      q = wsSkip(ctx, g);
+    }
+    if (src[q] !== "(") return null;
+    q = wsSkip(ctx, q + 1);
+  }
+  const asyncM = /^async\s+/.exec(src.slice(q, q + 10));
+  if (asyncM) q += asyncM[0].length;
+  const bodyFrom = (pos) => {
+    const b = wsSkip(ctx, pos);
+    if (src[b] === "{") {
+      const close = wrapperMatchDelim(ctx, b, "{", "}");
+      return close === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: close };
+    }
+    return { kind: "expr", exprStart: b };
+  };
+  const fnM = /^function\b\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*/.exec(src.slice(q, q + 80));
+  if (fnM) {
+    q += fnM[0].length;
+    if (src[q] === "<") {
+      const g = wrapperSkipGeneric(src, q);
+      if (g === -1) return null;
+      q = wsSkip(ctx, g);
+    }
+    if (src[q] !== "(") return null;
+    const close = wrapperMatchDelim(ctx, q, "(", ")");
+    if (close === -1) return null;
+    let b = close + 1;
+    while (b < src.length && b < close + 300 && (src[b] !== "{" || ctx.mask[b])) b++;
+    if (src[b] !== "{") return null;
+    const bodyClose = wrapperMatchDelim(ctx, b, "{", "}");
+    return bodyClose === -1 ? null : { kind: "block", bodyStart: b + 1, bodyEnd: bodyClose };
+  }
+  if (src[q] === "<") {
+    const g = wrapperSkipGeneric(src, q);
+    if (g === -1) return null;
+    q = wsSkip(ctx, g);
+  }
+  let afterParams;
+  if (src[q] === "(") {
+    const close = wrapperMatchDelim(ctx, q, "(", ")");
+    if (close === -1) return null;
+    afterParams = wsSkip(ctx, close + 1);
+    if (src[afterParams] === ":") {
+      const arrow = src.indexOf("=>", afterParams);
+      if (arrow === -1 || arrow > afterParams + 300) return null;
+      afterParams = arrow;
+    }
+  } else {
+    const idM = /^[A-Za-z_$][\w$]*\s*/.exec(src.slice(q, q + 80));
+    if (!idM) return null;
+    afterParams = q + idM[0].length;
+  }
+  if (!src.startsWith("=>", afterParams)) return null;
+  return bodyFrom(afterParams + 2);
+}
+
+/** Find component definitions and export bindings in one TSX/JSX module. */
+function wrapperFindDefinitions(ctx, relPath) {
+  const { src, mask } = ctx;
+  const defs = new Map(); // localName -> { localName, displayName, offset, body }
+  const exports = new Map(); // exportName -> localName
+  const at = (m, kwRe) => {
+    const rel = m[0].search(kwRe);
+    return m.index + (rel < 0 ? 0 : rel);
+  };
+  const addDef = (localName, displayName, offset, body) => {
+    if (!body || defs.has(localName)) return;
+    defs.set(localName, { localName, displayName, offset, body });
+  };
+  const fileStem = componentNameFromFile(relPath) || "Default";
+
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+(default[ \t]+)?)?(?:async[ \t]+)?function[ \t]+([A-Z][\w$]*)[ \t]*(?=[(<])/g)) {
+    const off = at(m, /function/);
+    if (mask[off]) continue;
+    addDef(m[3], m[3], off, wrapperParseFunctionExpr(ctx, off));
+    if (m[1]) exports.set(m[2] ? "default" : m[3], m[3]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?:async[ \t]+)?function[ \t]*(?=[(<])/g)) {
+    const off = at(m, /function/);
+    if (mask[off]) continue;
+    addDef("default", fileStem, off, wrapperParseFunctionExpr(ctx, off));
+    exports.set("default", "default");
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*(export[ \t]+)?(?:const|let|var)[ \t]+([A-Z][\w$]*)[ \t]*(?::[^=\n;]+)?=(?![=>])/g)) {
+    const off = at(m, /(?:const|let|var)/);
+    if (mask[off]) continue;
+    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    if (!body) continue;
+    addDef(m[2], m[2], off, body);
+    if (m[1]) exports.set(m[2], m[2]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?=(?:React\s*\.\s*)?(?:memo|forwardRef)\b|\(|async\b)/g)) {
+    const off = at(m, /export/);
+    if (mask[off]) continue;
+    const body = wrapperParseFunctionExpr(ctx, m.index + m[0].length);
+    if (!body) continue;
+    addDef("default", fileStem, off, body);
+    exports.set("default", "default");
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]+default[ \t]+(?:(?:React\s*\.\s*)?(?:memo|forwardRef)\s*\(\s*)?([A-Z][\w$]*)\s*\)?\s*(?:;|$|\r?\n)/gm)) {
+    const off = at(m, /export/);
+    if (mask[off] || exports.has("default")) continue;
+    exports.set("default", m[1]);
+  }
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}]*)\}(?![ \t]*from\b)/g)) {
+    const off = at(m, /export/);
+    if (mask[off]) continue;
+    for (const item of m[1].split(",")) {
+      const clean = item.trim();
+      if (!clean || /^type\s/.test(clean)) continue;
+      const asM = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(clean);
+      if (asM) exports.set(asM[2] || asM[1], asM[1]);
+    }
+  }
+  return { defs, exports };
+}
+
+/** Classify one returned JSX root, looking through transparent wrappers that have exactly one element child. */
+function wrapperClassifyRoot(ctx, tag, resolveDsTag, hops = 0) {
+  const name = tag.rawTag;
+  if (isTransparentWrapperTag(name) && hops < 6) {
+    const info = wrapperElementInfo(ctx, tag);
+    if (info && info.children.length === 1 && !info.hasText && !info.hasExpr) {
+      return wrapperClassifyRoot(ctx, info.children[0], resolveDsTag, hops + 1);
+    }
+    if (name === "" || /Fragment$/.test(name)) return { kind: "none" };
+  }
+  if (!name) return { kind: "none" };
+  if (name === name.toLowerCase()) {
+    return RAW_HTML_INTERACTIVE_TAGS.has(name) ? { kind: "raw", element: name } : { kind: "none" };
+  }
+  const ds = resolveDsTag(name);
+  if (ds) return { kind: "ds", component: ds.canonicalName, source: ds.source };
+  if (/^[A-Z]/.test(name)) return { kind: "ref", name };
+  return { kind: "none" };
+}
+
+/** Classify a component definition from its body: an array of branch results, or null when not a JSX-returning component. */
+function wrapperClassifyDefinition(ctx, body, resolveDsTag) {
+  const results = [];
+  let unparsable = 0;
+  const addParsed = (parsed) => {
+    for (const b of parsed.branches) {
+      if (b.nullish) continue;
+      results.push(wrapperClassifyRoot(ctx, b.tag, resolveDsTag));
+    }
+  };
+  if (body.kind === "expr") {
+    const parsed = wrapperParseBranches(ctx, body.exprStart);
+    if (!parsed) return null;
+    addParsed(parsed);
+  } else {
+    const returns = wrapperTopLevelReturns(ctx, body.bodyStart, body.bodyEnd);
+    if (returns.length === 0) return null;
+    for (const r of returns) {
+      const parsed = wrapperParseBranches(ctx, r + 6);
+      if (!parsed) unparsable++;
+      else addParsed(parsed);
+    }
+  }
+  if (results.length === 0) return null;
+  return { results, unparsable };
+}
+
+/** Combine branch results (refs already resolved to { kind: "wrapperRef" } or { kind: "none" }) into one verdict. */
+function wrapperCombine(results, unparsable) {
+  const kinds = new Set(results.map((r) => r.kind));
+  const interesting = results.filter((r) => r.kind !== "none");
+  if (interesting.length === 0) return { kind: "none" };
+  const refs = results.filter((r) => r.kind === "wrapperRef");
+  if (refs.length > 0) {
+    return { kind: "unresolved", reason: `renders local wrapper ${refs[0].name}; wrappers of wrappers are not followed (one level only)` };
+  }
+  if (unparsable > 0) return { kind: "unresolved", reason: "a return value could not be analysed" };
+  if (kinds.size > 1) return { kind: "unresolved", reason: "return branches render different kinds of root" };
+  if (kinds.has("ds")) {
+    const ids = new Set(results.map((r) => `${r.component}\u0000${r.source}`));
+    if (ids.size > 1) {
+      return { kind: "unresolved", reason: `return branches render different design-system components (${[...new Set(results.map((r) => r.component))].join(", ")})` };
+    }
+    return { kind: "ds", component: results[0].component, source: results[0].source };
+  }
+  const els = new Set(results.map((r) => r.element));
+  if (els.size > 1) return { kind: "unresolved", reason: `return branches render different native elements (${[...els].join(", ")})` };
+  return { kind: "raw", element: results[0].element };
+}
+
+/**
+ * Collects local component definitions and their JSX uses across consumer files, then resolves wrappers one level
+ * deep. Imports are followed through relative paths, the path aliases resolveImportToRelPath understands, and
+ * barrel re-exports.
+ */
+function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readTextFn, maxFileBytes }) {
+  // resolveImportToRelPath compares against the real root, so resolve from real paths (macOS tmpdir is a symlink).
+  const scanRoot = canonSimple(scanRootIn);
+  const files = new Map(); // rel -> { abs, defs, exports, reExports, imports, tagUses }
+  const lazyMisses = new Set();
+
+  const analyseFile = ({ rel, src, markupCtx, imports, resolveDsTag }) => {
+    const abs = join(scanRoot, rel);
+    const ctx = buildWrapperScanMask(src, markupCtx);
+    const { defs, exports } = wrapperFindDefinitions(ctx, rel);
+    for (const def of defs.values()) {
+      def.line = offsetToLine(src, def.offset);
+      def.verdict = wrapperClassifyDefinition(ctx, def.body, resolveDsTag);
+      delete def.body;
+    }
+    const tagUses = new Map();
+    for (const t of markupCtx.openTags) {
+      const nm = t.rawTag;
+      if (!nm || !/^[A-Z]/.test(nm) || resolveDsTag(nm)) continue;
+      tagUses.set(nm, (tagUses.get(nm) || 0) + 1);
+    }
+    let reExports = [];
+    try {
+      reExports = extractExportedComponentsFromFile(src, rel, src, markupCtx).reExports || [];
+    } catch {
+      reExports = [];
+    }
+    files.set(rel, {
+      abs,
+      defs,
+      exports,
+      reExports,
+      imports: imports.map((imp) => ({ ...imp, resolvedRel: resolveImportToRelPath(abs, imp.source, scanRoot, existingRelSet) })),
+      tagUses,
+    });
+  };
+
+  // Barrels and other modules that were not analysed as consumer files: only their re-exports matter.
+  const getFile = (rel) => {
+    if (files.has(rel)) return files.get(rel);
+    if (lazyMisses.has(rel)) return null;
+    const abs = join(scanRoot, rel);
+    const raw = readTextWithCache(abs, readTextFn, maxFileBytes);
+    const ext = extname(rel).toLowerCase();
+    const scanned = raw === null || !/^\.(?:[jt]sx?)$/.test(ext) ? null : cleanAndMarkupOrNull(raw, { filePath: rel });
+    if (!scanned) {
+      lazyMisses.add(rel);
+      return null;
+    }
+    const { cleanComments, markupCtx } = scanned;
+    const ctx = buildWrapperScanMask(cleanComments, markupCtx);
+    const { exports } = wrapperFindDefinitions(ctx, rel);
+    let reExports = [];
+    try {
+      reExports = extractExportedComponentsFromFile(cleanComments, rel, cleanComments, markupCtx).reExports || [];
+    } catch {
+      reExports = [];
+    }
+    const imports = parseScriptImports(cleanComments, ext, markupCtx).map((imp) => ({
+      ...imp,
+      resolvedRel: resolveImportToRelPath(abs, imp.source, scanRoot, existingRelSet),
+    }));
+    const info = { abs, defs: new Map(), exports, reExports, imports, tagUses: new Map() };
+    files.set(rel, info);
+    return info;
+  };
+
+  /** Resolve `exportName` of module `rel` to a definition key `${rel}::${localName}`, or null. */
+  const resolveExport = (rel, exportName, hops = 0) => {
+    if (!rel || hops > WRAPPER_MAX_REEXPORT_HOPS) return null;
+    const info = getFile(rel);
+    if (!info) return null;
+    const local = info.exports.get(exportName);
+    if (local !== undefined) {
+      if (info.defs.has(local)) return `${rel}::${local}`;
+      for (const imp of info.imports) {
+        if (!imp.resolvedRel) continue;
+        if (imp.defaultName === local) return resolveExport(imp.resolvedRel, "default", hops + 1);
+        const nm = imp.named.find((n) => n.local === local);
+        if (nm) return resolveExport(imp.resolvedRel, nm.imported, hops + 1);
+      }
+      return null;
+    }
+    for (const re of info.reExports) {
+      if (re.exported !== exportName && re.exported !== "*") continue;
+      const target = resolveImportToRelPath(info.abs, re.fromSpec, scanRoot, existingRelSet);
+      if (!target) continue;
+      const hit = resolveExport(target, re.exported === "*" ? exportName : re.imported, hops + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  /** Resolve a JSX tag name used in module `rel` to a definition key, or null when it is not a local component. */
+  const resolveLocalTag = (rel, info, tagName) => {
+    const dot = tagName.indexOf(".");
+    if (dot > 0) {
+      const ns = tagName.slice(0, dot);
+      const member = tagName.slice(dot + 1);
+      if (member.includes(".")) return null;
+      const imp = info.imports.find((i) => i.namespaceName === ns && i.resolvedRel);
+      return imp ? resolveExport(imp.resolvedRel, member) : null;
+    }
+    for (const imp of info.imports) {
+      if (!imp.resolvedRel) continue;
+      if (imp.defaultName === tagName) return resolveExport(imp.resolvedRel, "default");
+      const nm = imp.named.find((n) => n.local === tagName);
+      if (nm) return resolveExport(imp.resolvedRel, nm.imported);
+    }
+    if (info.defs.has(tagName)) return `${rel}::${tagName}`;
+    return null;
+  };
+
+  const getDef = (key) => {
+    if (!key) return null;
+    const sep = key.lastIndexOf("::");
+    return files.get(key.slice(0, sep))?.defs.get(key.slice(sep + 2)) || null;
+  };
+
+  const finalVerdict = (key, visiting = new Set()) => {
+    const def = getDef(key);
+    if (!def) return { kind: "none" };
+    if (def.final) return def.final;
+    if (!def.verdict) {
+      def.final = { kind: "none" };
+      return def.final;
+    }
+    if (visiting.has(key)) return { kind: "none" };
+    visiting.add(key);
+    const rel = key.slice(0, key.lastIndexOf("::"));
+    const info = files.get(rel);
+    const results = def.verdict.results.map((r) => {
+      if (r.kind !== "ref") return r;
+      const refKey = resolveLocalTag(rel, info, r.name);
+      if (!refKey || refKey === key) return { kind: "none" };
+      const inner = finalVerdict(refKey, visiting);
+      return inner.kind === "none" ? { kind: "none" } : { kind: "wrapperRef", name: r.name };
+    });
+    visiting.delete(key);
+    def.final = wrapperCombine(results, def.verdict.unparsable);
+    return def.final;
+  };
+
+  const finalize = () => {
+    let analysed = 0;
+    for (const [rel, info] of files) {
+      for (const def of info.defs.values()) {
+        analysed++;
+        finalVerdict(`${rel}::${def.localName}`);
+        def.instances = 0;
+        def.useFiles = new Set();
+      }
+    }
+    for (const [rel, info] of [...files]) {
+      for (const [tagName, count] of info.tagUses) {
+        const key = resolveLocalTag(rel, info, tagName);
+        const def = getDef(key);
+        if (!def || !def.final || def.final.kind === "none") continue;
+        def.instances += count;
+        def.useFiles.add(rel);
+      }
+    }
+    const wrappers = [];
+    const rawWrappers = [];
+    const unresolved = [];
+    const byComponent = new Map();
+    let dsInstances = 0;
+    let rawHtmlInstances = 0;
+    for (const [rel, info] of files) {
+      for (const def of info.defs.values()) {
+        const v = def.final;
+        if (!v || v.kind === "none") continue;
+        const base = { name: def.displayName, file: rel, line: def.line };
+        const usage = { instances: def.instances, files: [...def.useFiles].sort() };
+        if (v.kind === "ds") {
+          wrappers.push({ ...base, component: v.component, source: v.source, ...usage });
+          dsInstances += def.instances;
+          if (def.instances > 0) byComponent.set(v.component, (byComponent.get(v.component) || 0) + def.instances);
+        } else if (v.kind === "raw") {
+          rawWrappers.push({ ...base, element: v.element, ...usage });
+          rawHtmlInstances += def.instances;
+        } else {
+          unresolved.push({ ...base, reason: v.reason, ...usage });
+        }
+      }
+    }
+    const order = (a, b) => b.instances - a.instances || a.file.localeCompare(b.file, "en") || a.name.localeCompare(b.name, "en");
+    return {
+      depth: 1,
+      localComponentsAnalysed: analysed,
+      dsInstances,
+      rawHtmlInstances,
+      byComponent: [...byComponent.entries()]
+        .map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "en")),
+      wrappers: wrappers.sort(order),
+      rawWrappers: rawWrappers.sort(order),
+      unresolved: unresolved.sort(order),
+    };
+  };
+
+  return { analyseFile, finalize };
+}
+
 /**
  * Scan a directory or file for DS component adoption, prop usage & overrides,
  * deprecated prop hits, and Mode S Storybook story coverage.
@@ -1436,6 +2105,9 @@ export function scanAdoption(targetPath, opts = {}) {
     : opts.config?.profile ||
       (opts.defaultProfile ? assertGateProfile(String(opts.defaultProfile)) : opts.applyGatePolicy ? DEFAULT_GATE_PROFILE : "strict");
 
+  const wrapperCollector = createWrapperCollector({ scanRoot, existingRelSet, readTextFn, maxFileBytes: effectiveMaxFileBytes });
+  let wrapperFilesSkipped = 0;
+
   for (const f of codeFiles) {
     const ext = extname(f.rel).toLowerCase();
     if (!CODE_EXTS.has(ext)) continue;
@@ -1634,6 +2306,21 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
 
+    if (WRAPPER_CODE_EXTS.has(ext)) {
+      try {
+        wrapperCollector.analyseFile({
+          rel: f.rel,
+          src: cleanComments,
+          markupCtx,
+          imports: imports.filter((imp) => !isDsImportSource(f.abs, imp.source)),
+          resolveDsTag,
+        });
+      } catch (err) {
+        if (err?.code !== "DSAF_TOO_DEEP" && !(err instanceof RangeError)) throw err;
+        wrapperFilesSkipped++;
+      }
+    }
+
     if (fileDeprecatedFindings.length > 0 || raw.includes("dsaf-ignore")) {
       const applied = applyIgnores(fileDeprecatedFindings, raw, f.rel, {
         evaluatedRules: ["dsaf/deprecated-prop-used"],
@@ -1650,6 +2337,12 @@ export function scanAdoption(targetPath, opts = {}) {
 
   const totalOpportunities = dsInstances + rawHtmlInstances;
   const componentAdoptionPct = totalOpportunities > 0 ? Number(((dsInstances / totalOpportunities) * 100).toFixed(1)) : null;
+
+  // Informational only: never feeds componentAdoptionPct or dsaf/adoption-low.
+  const indirect = { ...wrapperCollector.finalize(), filesSkipped: wrapperFilesSkipped };
+  const wrapperOpportunities = totalOpportunities + indirect.dsInstances + indirect.rawHtmlInstances;
+  const adoptionIncludingWrappers =
+    wrapperOpportunities > 0 ? Number((((dsInstances + indirect.dsInstances) / wrapperOpportunities) * 100).toFixed(1)) : null;
 
   const components = [...componentBreakdownMap.values()]
     .map((c) => {
@@ -1837,6 +2530,8 @@ export function scanAdoption(targetPath, opts = {}) {
     totalOpportunities,
     components,
     rawHtmlBreakdown,
+    adoptionIncludingWrappers,
+    indirect,
     propCensus: {
       perComponent: perComponentProps,
       propsSpreadCount,
@@ -2421,6 +3116,28 @@ export function renderAdoptionMarkdown(report) {
     lines.push("");
   }
 
+  const ind = report.indirect;
+  if (ind && (ind.wrappers?.length || ind.rawWrappers?.length || ind.unresolved?.length)) {
+    const inclStr = report.adoptionIncludingWrappers == null ? "N/A" : `${report.adoptionIncludingWrappers}%`;
+    lines.push("## Indirect adoption through local wrappers (informational)", "");
+    lines.push(
+      `- **Adoption including wrappers:** **${inclStr}** (direct ${adoptStr}; +${ind.dsInstances} design-system instances and +${ind.rawHtmlInstances} raw elements through local wrappers, one level deep; gating still uses the direct number)`
+    );
+    const fmtList = (items, fmt) => items.slice(0, 10).map(fmt).join(", ") + (items.length > 10 ? ` (+${items.length - 10} more)` : "");
+    if (ind.wrappers?.length) {
+      lines.push(`- **Design-system wrappers (${ind.wrappers.length}):** ${fmtList(ind.wrappers, (w) => `${formatMdCodeSpan(w.name, false)} -> ${formatMdCodeSpan(w.component, false)} x${w.instances}`)}`);
+    }
+    if (ind.rawWrappers?.length) {
+      lines.push(
+        `- **Local components that bypass the design system (${ind.rawWrappers.length}):** ${fmtList(ind.rawWrappers, (w) => `${formatMdCodeSpan(w.name, false)} (${formatMdCodeSpan(`<${w.element}>`, false)}, ${formatMdCodeSpan(`${w.file}:${w.line}`, false)}) x${w.instances}`)}`
+      );
+    }
+    if (ind.unresolved?.length) {
+      lines.push(`- **Unresolved (${ind.unresolved.length}):** ${fmtList(ind.unresolved, (u) => `${formatMdCodeSpan(u.name, false)} (${escMdProseInline(u.reason)})`)}`);
+    }
+    lines.push("");
+  }
+
   if (report.storyCoverage?.applicable) {
     lines.push("## Mode S Story Coverage", "");
     if (report.missingStories && report.missingStories.length > 0) {
@@ -2441,6 +3158,191 @@ export function renderAdoptionMarkdown(report) {
   }
 
   return lines.join("\n");
+}
+
+/** Wrapper-aware (indirect) adoption: detection, use counting, limits, and proof that the direct numbers are unchanged. */
+function runWrapperSelfTest(scratch) {
+  const write = (root, rel, text) => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  };
+  const pkg = JSON.stringify({ name: "wrap-app", private: true, dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } });
+
+  // W1. The T5 benchmark project, inline: direct counts stay 9 / 7 / 56.3% and every pre-existing field is still emitted.
+  const t5 = join(scratch, "wrap-t5");
+  write(t5, "package.json", JSON.stringify({ name: "acme-portal", private: true, dependencies: { react: "^19.0.0", "@acme/ui": "^3.0.0" } }));
+  write(t5, "src/components/LegacyTextarea.tsx", `export function LegacyTextarea(props: any) {\n  return <textarea rows={4} {...props} />;\n}\n`);
+  write(t5, "src/components/PrimaryButton.tsx", `import { Button } from "@acme/ui";\n\nexport function PrimaryButton(props: any) {\n  return <Button variant="primary" {...props} />;\n}\n`);
+  write(
+    t5,
+    "src/pages/Billing.tsx",
+    `import { Button, Input, Modal } from "@acme/ui";\n\nexport function Billing(props: any) {\n  return (\n    <main>\n      <h1>Billing</h1>\n      <Input name="card" label="Card number" />\n      <Input name="cvc" label="CVC" />\n      <Button onClick={props.onPay}>Pay</Button>\n      <button type="button" className="link" onClick={props.onCancel}>Cancel</button>\n      <Modal open={props.open} title="Confirm">\n        <Button variant="danger" onClick={props.onConfirm}>Confirm</Button>\n      </Modal>\n    </main>\n  );\n}\n`
+  );
+  write(
+    t5,
+    "src/pages/Profile.tsx",
+    `import { Button as Btn } from "@acme/ui";\nimport * as UI from "@acme/ui";\n\nexport function Profile(props: any) {\n  return (\n    <form>\n      <UI.Input name="name" label="Name" />\n      <input type="text" name="nickname" aria-label="Nickname" />\n      <select name="tz" aria-label="Time zone">\n        <option>UTC</option>\n      </select>\n      <Btn type="submit">Save</Btn>\n      <button type="reset">Reset</button>\n    </form>\n  );\n}\n`
+  );
+  write(
+    t5,
+    "src/pages/Reports.tsx",
+    `import { Table } from "@acme/ui";\nimport { PrimaryButton } from "../components/PrimaryButton";\n\nexport function Reports(props: any) {\n  return (\n    <section>\n      <Table rows={props.rows} />\n      <table>\n        <tbody>\n          <tr><td>Legacy</td></tr>\n        </tbody>\n      </table>\n      <PrimaryButton onClick={props.onExport}>Export</PrimaryButton>\n      <dialog open={props.help}>Help</dialog>\n    </section>\n  );\n}\n`
+  );
+  const t5r = scanAdoption(t5);
+  assert.equal(t5r.dsInstances, 9, "W1: direct design-system instances unchanged (T5 truth 9)");
+  assert.equal(t5r.rawHtmlInstances, 7, "W1: raw elements unchanged (T5 truth 7)");
+  assert.equal(t5r.componentAdoptionPct, 56.3, "W1: headline adoption unchanged (T5 truth 56.3%)");
+  assert.equal(t5r.summary.componentAdoptionPct, 56.3, "W1: summary adoption unchanged");
+  const preExistingKeys = [
+    "schema", "version", "target", "scope", "mode", "passed", "filesScanned", "componentAdoptionPct", "dsInstances",
+    "rawHtmlInstances", "totalOpportunities", "components", "rawHtmlBreakdown", "propCensus", "propsSpreadCount",
+    "inlineStyleOverrides", "classNameColorSpacingOverrides", "deprecatedPropHits", "storyCoverage", "storyCoveragePct",
+    "exportedComponentsCount", "coveredComponentsCount", "missingStories", "protectedFilesSkipped", "engineeringDiscipline",
+    "rulesConfig", "summary", "findings", "waivedFindings",
+  ];
+  assert.deepEqual(
+    Object.keys(t5r).sort(),
+    [...preExistingKeys, "adoptionIncludingWrappers", "indirect"].sort(),
+    "W1: every pre-existing top-level field is kept; only adoptionIncludingWrappers and indirect are added"
+  );
+  assert.deepEqual(
+    t5r.indirect.wrappers.map((w) => [w.name, w.component, w.instances]),
+    [["PrimaryButton", "Button", 1]],
+    "W1: T5's PrimaryButton is a Button wrapper used once"
+  );
+  assert.deepEqual(t5r.indirect.rawWrappers.map((w) => [w.name, w.element, w.instances]), [["LegacyTextarea", "textarea", 0]]);
+  assert.equal(t5r.adoptionIncludingWrappers, 58.8, "W1: (9 + 1) / (16 + 1) = 58.8%");
+
+  // W2. Wrapper detection and use counting across files.
+  const app = join(scratch, "wrap-app");
+  write(app, "package.json", pkg);
+  // Alias import of the design-system package inside the wrapper; used 3 times from 2 files.
+  write(app, "src/components/PrimaryButton.tsx", `import { Button as DsButton } from "@acme/ui";\nexport function PrimaryButton(props: any) {\n  return <DsButton variant="primary" {...props} />;\n}\n`);
+  // Namespace import + forwardRef with generics.
+  write(
+    app,
+    "src/components/Field.tsx",
+    `import * as React from "react";\nimport * as UI from "@acme/ui";\nexport const Field = React.forwardRef<HTMLInputElement, { label: string }>((props, ref) => (\n  <UI.Input ref={ref} {...props} />\n));\n`
+  );
+  // memo(function) + default export + fragment + a null branch.
+  write(
+    app,
+    "src/components/Card.tsx",
+    `import { memo } from "react";\nimport { Card as C } from "@acme/ui";\nconst FancyCard = memo(function FancyCard(props: any) {\n  if (!props.show) return null;\n  const label = props.items.map((i: any) => { return i.name; });\n  return (\n    <>\n      <C {...props}>{label}</C>\n    </>\n  );\n});\nexport default FancyCard;\n`
+  );
+  // Raw wrapper: a local button built on <button>.
+  write(app, "src/components/RawButton.tsx", `export function RawButton(props: any) {\n  return <button className="btn" {...props} />;\n}\n`);
+  // Not a wrapper: the design-system component sits inside a larger layout.
+  write(
+    app,
+    "src/components/SettingsPanel.tsx",
+    `import { Button } from "@acme/ui";\nexport function SettingsPanel() {\n  return (\n    <div className="panel">\n      <h2>Settings</h2>\n      <Button>Save</Button>\n    </div>\n  );\n}\n`
+  );
+  // Transparent tooltip around a single design-system child.
+  write(
+    app,
+    "src/components/TipButton.tsx",
+    `import { Button, Tooltip } from "@acme/ui";\nexport const TipButton = (props: any) => (\n  <Tooltip content="Don't (worry)">\n    <Button {...props} />\n  </Tooltip>\n);\n`
+  );
+  // Ternary where both branches agree, and one where they do not.
+  write(
+    app,
+    "src/components/Toggle.tsx",
+    `import { Switch, Button } from "@acme/ui";\nexport function Toggle({ on }: any) {\n  return on ? <Switch checked /> : <Switch />;\n}\nexport function Mixed({ a }: any) {\n  return a ? <Button /> : <div />;\n}\n`
+  );
+  // Wrapper of a wrapper: reported as unresolved, never attributed.
+  write(app, "src/components/BigFancy.tsx", `import Fancy from "./Card";\nexport function BigFancy(props: any) {\n  return <Fancy size="lg" {...props} />;\n}\n`);
+  // Barrel re-exports.
+  write(app, "src/components/index.ts", `export { RawButton } from "./RawButton";\nexport * from "./TipButton";\n`);
+  write(
+    app,
+    "src/pages/Home.tsx",
+    [
+      `import { PrimaryButton } from "../components/PrimaryButton";`,
+      `import Fancy from "@/components/Card";`,
+      `import { RawButton, TipButton } from "../components";`,
+      `import { Field } from "../components/Field";`,
+      `import { SettingsPanel } from "../components/SettingsPanel";`,
+      `import { BigFancy } from "../components/BigFancy";`,
+      `export function Home() {`,
+      `  return (`,
+      `    <main>`,
+      `      <PrimaryButton>A</PrimaryButton>`,
+      `      <PrimaryButton>B</PrimaryButton>`,
+      `      <Fancy show items={[]} />`,
+      `      <RawButton />`,
+      `      <TipButton />`,
+      `      <Field label="Name" />`,
+      `      <SettingsPanel />`,
+      `      <BigFancy />`,
+      `    </main>`,
+      `  );`,
+      `}`,
+    ].join("\n") + "\n"
+  );
+  write(
+    app,
+    "src/pages/About.tsx",
+    `import { PrimaryButton } from "../components/PrimaryButton";\nimport { Toggle } from "../components/Toggle";\nexport const About = () => (\n  <section>\n    <PrimaryButton>C</PrimaryButton>\n    <Toggle on />\n  </section>\n);\n`
+  );
+  const wr = scanAdoption(app);
+  const byName = new Map(wr.indirect.wrappers.map((w) => [w.name, w]));
+  assert.deepEqual(
+    [...byName.keys()].sort(),
+    ["FancyCard", "Field", "PrimaryButton", "TipButton", "Toggle"],
+    `W2: design-system wrappers detected (got ${[...byName.keys()].join(", ")})`
+  );
+  const pb = byName.get("PrimaryButton");
+  assert.equal(pb.component, "Button", "W2: alias import resolves to the canonical design-system name");
+  assert.equal(pb.source, "@acme/ui");
+  assert.equal(pb.instances, 3, "W2: PrimaryButton used three times");
+  assert.deepEqual(pb.files, ["src/pages/About.tsx", "src/pages/Home.tsx"], "W2: from two files");
+  assert.equal(byName.get("Field").component, "Input", "W2: namespace import + forwardRef");
+  assert.equal(byName.get("Field").instances, 1);
+  assert.equal(byName.get("FancyCard").component, "Card", "W2: memo + fragment + null branch");
+  assert.equal(byName.get("FancyCard").instances, 2, "W2: default export imported as Fancy (Home) plus the use inside BigFancy");
+  assert.equal(byName.get("TipButton").component, "Button", "W2: tooltip with one element child is transparent");
+  assert.equal(byName.get("TipButton").instances, 1, "W2: TipButton resolved through `export *` in a barrel");
+  assert.equal(byName.get("Toggle").component, "Switch", "W2: agreeing ternary branches");
+  assert.deepEqual(
+    wr.indirect.rawWrappers.map((w) => [w.name, w.element, w.instances, w.files]),
+    [["RawButton", "button", 1, ["src/pages/Home.tsx"]]],
+    "W2: raw wrapper used once through a named barrel re-export"
+  );
+  const unresolved = new Map(wr.indirect.unresolved.map((u) => [u.name, u]));
+  assert.deepEqual([...unresolved.keys()].sort(), ["BigFancy", "Mixed"], "W2: wrapper-of-wrapper and mixed branches are unresolved");
+  assert.match(unresolved.get("BigFancy").reason, /one level/);
+  assert.equal(unresolved.get("BigFancy").instances, 1, "W2: unresolved wrappers still report their use count");
+  assert.equal(wr.indirect.wrappers.some((w) => w.name === "SettingsPanel") || unresolved.has("SettingsPanel"), false, "W2: a layout that merely contains a DS component is not a wrapper");
+  assert.equal(wr.indirect.dsInstances, 8, "W2: 3 PrimaryButton + 2 FancyCard + 1 Field + 1 TipButton + 1 Toggle");
+  assert.equal(wr.indirect.rawHtmlInstances, 1);
+  assert.deepEqual(wr.indirect.byComponent, [
+    { name: "Button", count: 4 },
+    { name: "Card", count: 2 },
+    { name: "Input", count: 1 },
+    { name: "Switch", count: 1 },
+  ]);
+  assert.equal(wr.dsInstances, 9, "W2: direct counts are computed exactly as before");
+  assert.equal(wr.rawHtmlInstances, 1);
+  assert.equal(wr.componentAdoptionPct, 90);
+  assert.equal(wr.adoptionIncludingWrappers, 89.5, "W2: (9 + 8) / (10 + 8 + 1)");
+  const md = renderAdoptionMarkdown(wr);
+  assert.match(md, /Indirect adoption through local wrappers/, "W2: text output has the wrapper section");
+  assert.match(md, /RawButton/, "W2: text output lists raw wrappers");
+
+  // W3. Gating keeps the direct percentage: 40% direct fires dsaf/adoption-low even though wrappers lift it to 70%.
+  const gate = join(scratch, "wrap-gate");
+  write(gate, "package.json", pkg);
+  write(gate, "src/components/Primary.tsx", `import { Button } from "@acme/ui";\nexport const Primary = (p: any) => <Button {...p} />;\n`);
+  write(
+    gate,
+    "src/pages/Page.tsx",
+    `import { Button } from "@acme/ui";\nimport { Primary } from "../components/Primary";\nexport function Page() {\n  return (\n    <main>\n      <Button /><Button /><Button />\n      <button /><button /><button /><button /><button /><button />\n      ${"<Primary />".repeat(10)}\n    </main>\n  );\n}\n`
+  );
+  const gr = scanAdoption(gate);
+  assert.equal(gr.componentAdoptionPct, 40, "W3: direct adoption 4/10");
+  assert.equal(gr.adoptionIncludingWrappers, 70, "W3: wrapper-inclusive 14/20");
+  assert.equal(gr.findings.some((f) => f.ruleId === "dsaf/adoption-low" && f.componentAdoptionPct === 40), true, "W3: dsaf/adoption-low still uses the direct percentage");
 }
 
 function runSelfTest() {
@@ -3148,8 +4050,10 @@ function runSelfTest() {
       );
     }
 
+    runWrapperSelfTest(scratch);
+
     console.log(
-      `ADOPTION_SELF_TEST_PASSED (v${ADOPTION_VERSION} React/TSX + Vue/Svelte + overrides/deprecatedProps + Mode S storyCoverage)`
+      `ADOPTION_SELF_TEST_PASSED (v${ADOPTION_VERSION} React/TSX + Vue/Svelte + overrides/deprecatedProps + Mode S storyCoverage + wrapper-aware indirect adoption)`
     );
     return 0;
   } finally {

@@ -62,7 +62,7 @@ From `benchmarks/design-system/scorecard.json`, strict scoring:
 
 | Task | Detected | False positives on clean controls | Misses |
 |---|---|---|---|
-| T1 token drift | 26 of 28 | 0 of 18 | `t1-e01` (Less file, not read), `t1-e05` (negative off-scale margin) |
+| T1 token drift | 27 of 28 | 0 of 18 | `t1-e05` (negative off-scale margin) |
 | T2 Tailwind arbitrary values | 7 of 7 | 0 of 4 | none |
 | T3 static accessibility | 40 of 40 | 0 of 26 | none |
 | T4 DTCG token files | 8 of 8 | 0 of 4 | none |
@@ -103,7 +103,7 @@ Not measured: @lapidist/design-lint 8.0.0 (its tokens could not be loaded after 
 
 ### Where DSAF trails
 
-- T1 token drift: the lint stack detected 27 of 28; the published DSAF build detected 19, and this release line detects 26, so DSAF still trails it by one case. DSAF does not read Less files.
+- T1 token drift: the lint stack detected 27 of 28 and the published DSAF build 19. This release line also detects 27, now that it reads Less files, so DSAF trails only on the blind measurement; it still misses the negative off-scale margin.
 - T7 DESIGN.md lint: the reference linter found 6 of 6 and Buoy 5 of 6. The published DSAF build found 2 of 6 at warning level; this release line finds 4 of 6, because out-of-order and duplicated sections are still reported only as notes.
 - T4 DTCG token files and T2 Tailwind: on the blind measurement the published DSAF build detected fewer defects than the lint stack (3 against 6 on T4, 6 against 7 on T2). This release line detects all of them, but that result is not blind.
 - Speed: on the corpus, Biome and oxlint (written in Rust) finished in about 0.04 seconds against about 0.25 seconds for DSAF, and on a real repository oxlint (0.06 seconds) and Biome (0.37 seconds) were also faster than DSAF (3.5 seconds), though they check far fewer things.

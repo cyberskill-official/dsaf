@@ -42,6 +42,8 @@ Opt-in conditions operate independently of `--fail-on`: passing `--fail-on none`
 
 Passing `--finding-baseline` without `--scope-new` still fails on baselined `Floor` findings under `--fail-on floor`. To gate strictly on newly introduced findings, pass `--finding-baseline <file> --scope-new --fail-on-new` ([Continuous Integration Recipes](ci-recipes.md)).
 
+With `--changed-lines <git-ref>` (`check`, `audit`), findings on lines the change did not touch are marked `pre-existing` and do not count toward `--fail-on`, `--fail-on-unused-ignores` or `--fail-on-new`; project-level findings still count. The mode exits `2` before scanning when the target is not in a Git work tree, the reference is unknown, or the clone is too shallow to reach the merge base ([Changed-lines gating](cli-reference.md#changed-lines-gating)).
+
 A soft skip also exits `1` automatically on protected branches (`GITHUB_REF_PROTECTED=true`, or `GITHUB_REF_NAME` matching `main`, `master`, or `release/...`).
 
 ## 2. Behavior when Playwright is absent
@@ -132,6 +134,9 @@ Expressions resolved only at runtime (props, component state, function calls, co
 | Expired entry in `.dsaf/waivers.json` | — | `0` (`dsaf/waiver-expired` Reflex); `1` with `--fail-on reflex` |
 | Unparseable token JSON | — | `3` (`dsaf tokens`: `3`) |
 | `--changed HEAD` on a `logic-only` diff | — | `0` (classifies diff without skipping files) |
+| `--changed-lines main` with Floor findings only on untouched lines | Not applicable | `0` (findings reported as `pre-existing`) |
+| `--changed-lines main` with a Floor finding on an added line | Not applicable | `1` |
+| `--changed-lines` outside a Git work tree, with an unknown reference, or without a reachable merge base | Not applicable | `2` |
 | `--url index.html` without Playwright | — | `2`; `0` with `--allow-soft-skip` (`status: "soft_skip"`) (`dsaf runtime`: `2`) |
 
 ## 8. Handling exit codes in shell scripts

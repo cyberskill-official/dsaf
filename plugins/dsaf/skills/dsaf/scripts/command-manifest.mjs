@@ -216,6 +216,7 @@ export const CHECK_VALUE_FLAGS = new Set([
   "--finding-baseline",
   "--ratchet-tolerance",
   "--changed",
+  "--changed-lines",
   "--profile",
   "--rule-set",
   "--max-file-size",
@@ -418,7 +419,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_adoption",
-    description: "Scan React/JSX/Vue/Svelte files for design system component adoption percentage, property overrides, deprecated properties, and Mode S Storybook coverage.",
+    description: "Scan React/JSX/Vue/Svelte files for design system component adoption percentage, property overrides, deprecated properties, and Mode S Storybook coverage. Also reports informational indirect adoption through local wrapper components (indirect, adoptionIncludingWrappers).",
     inputSchema: {
       type: "object",
       properties: {
@@ -643,6 +644,7 @@ function runSelfTest() {
   assert.ok(manifest.cli.checkValueFlags.includes("--ratchet-tolerance"));
   assert.ok(manifest.cli.checkValueFlags.includes("--max-accent-area"));
   assert.ok(manifest.cli.checkValueFlags.includes("--changed"));
+  assert.ok(manifest.cli.checkValueFlags.includes("--changed-lines"));
   assert.ok(manifest.cli.checkValueFlags.includes("--profile"));
   assert.ok(manifest.cli.checkValueFlags.includes("--rule-set"));
   assert.ok(manifest.cli.checkValueFlags.includes("--config"));

@@ -23,7 +23,7 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | `tokens` | `dsaf tokens <dir-or-file> [--fail-on <tier>] [--sarif <file>] [--format json\|sarif\|dense] [--export dtcg\|css\|tailwind-v4\|ios-swift\|android-xml] [--out <file>]` / `dsaf tokens export [dir-or-file] [--format dtcg\|css\|tailwind-v4\|ios-swift\|android-xml] [--out <file>]` — Validates W3C Design Tokens, light/dark parity, role contrast, scale-aware drift, and stylesheet proliferation. |
 | `design-md` | `dsaf design-md <file-or-dir> [--spec-only] [--fix-order] [--json] [--out <file>]` / `design-md export <file> --format dtcg\|css\|tailwind-v4 [--out <file>]` / `design-md diff <base.md> <head.md> [--fail-on-regression] [--json] [--out <file>]` — Validates `DESIGN.md` frontmatter and 7 design-intent sections, resolves anchors, diffs versions, and exports token formats. `--spec-only` skips the DSAF extension checks that the DESIGN.md spec does not define (the `dsaf/design-md-incomplete` notes). |
 | `figma-diff` | `dsaf figma-diff --tokens <file-or-dir> (--figma <file> \| --runtime <file>) [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--auto-design-md] [--format json\|markdown]` — Compares 2, 3, or 4 vertices between Figma variables, W3C tokens, `DESIGN.md`, and shipped runtime styles (requires `--figma`, `--runtime`, or both). |
-| `adoption` | `dsaf adoption <target> [--scope <subpath>] [--config <file>] [--profile <name>] [--rule-set <ver>] [--max-file-size <bytes>] [--json] [--out <file>]` — Measures opportunity-weighted component adoption vs. native HTML elements, `{...props}` overrides, `deprecatedProps`, and Mode S `storyCoveragePct`. |
+| `adoption` | `dsaf adoption <target> [--scope <subpath>] [--config <file>] [--profile <name>] [--rule-set <ver>] [--max-file-size <bytes>] [--json] [--out <file>]` — Measures opportunity-weighted component adoption vs. native HTML elements, `{...props}` overrides, `deprecatedProps`, and Mode S `storyCoveragePct`. Also reports informational indirect adoption through local TSX/JSX wrapper components, one level deep (`indirect`, `adoptionIncludingWrappers`, and a list of local components that bypass the design system); gating keeps using `componentAdoptionPct`. See [indirect adoption through local wrappers](design-system-auditing.md#indirect-adoption-through-local-wrappers). |
 | `ds-manifest` | `dsaf ds-manifest [target] [--format markdown\|json\|dense]` — Emits a non-scoring machine-readable design system contract (`dsaf-ds-manifest/1`). |
 | `personas` | `dsaf personas [target] [--depth auto\|quick\|deep] [--json]` — Generates the signal-driven Multi-Axis Persona Matrix and merges `.dsaf/personas.custom.json`. |
 
@@ -71,14 +71,43 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 | `--rule-set <version>` | `check`, `audit`, `fix`, `doctor`, `hook check`, `hook stdin`, `tokens`, `adoption`, `runtime`, `baseline`, `diff` | Pins gating rules to those introduced in or before `<version>` (for example `2026.12`). |
 | `--config <file>` | `check`, `audit`, `fix`, `doctor`, `hook check`, `hook stdin`, `tokens`, `adoption` | Overrides upward discovery with an explicit `dsaf.config.json`. |
 | `--format <fmt>` | `check`, `audit` (`markdown\|json\|sarif\|dense`), `tokens` (`json\|sarif\|dense`), `tokens export` (`dtcg\|css\|tailwind-v4\|ios-swift\|android-xml`), `design-md export` (`dtcg\|css\|tailwind-v4`), `figma-diff` (`json\|markdown`), `scorecard` (`markdown\|json`), `ds-manifest` (`markdown\|json\|dense`), `rules` (`markdown\|json\|dense`), `hook check` (`dense`), `hook stdin` (`claude\|cursor\|codex`) | Chooses the output format (`dense` cuts agent payload size by >= 50% without dropping finding fields). |
-| `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Enables multi-threaded worker execution (`auto` = cores minus one). |
+| `--jobs <n\|auto>` | `check`, `audit`, `hook check` | Enables multi-threaded worker execution. `auto` starts one worker per 200 files to scan, at most 4 and at most CPU cores minus one (under 400 files it runs sequentially); `<n>` starts exactly `n` workers (never more than files). See [Worker threads](#worker-threads). |
 | `--cache`, `--cache-dir <dir>` | `check`, `audit`, `hook check` | Reuses keyed per-file scan results from `.dsaf/cache` or a custom directory. |
 | `--fail-on-unanalysed` | `check`, `audit`, `hook check` | Exits `1` when zero files were analyzed or any file was skipped. |
 | `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (`--report-unused-ignores` also applies to `hook stdin` and `tokens`) | Reports or fails (`exit 1`) on `dsaf-ignore` comments that suppress nothing. |
 | `--finding-baseline <file>`, `--scope-new`, `--fail-on-new` | `check`, `audit` | Compares active findings against a churn-proof baseline and fails only on unbaselined findings. |
+| `--changed-lines <git-ref>` | `check`, `audit` | Gates only findings on lines added or modified since the merge base of `<git-ref>` and `HEAD` (committed, staged, unstaged and untracked changes). Every other finding is still reported with `scope: "pre-existing"` and does not affect the exit code. No baseline file needed. See [Changed-lines gating](#changed-lines-gating). |
 | `--allow-soft-skip`, `--fail-on-soft-skip` | `check`, `audit` | Controls behavior when browser flags (`--url`, `--storybook`, `--cdp`) are passed without Playwright installed. |
 | `--sarif-max-results <n>` | `check`, `audit`, `hook check`, `tokens` | Caps total SARIF 2.1.0 results written to the report. |
 | `--max-findings-in-summary <n>`, `--findings-ndjson <file>` | `check`, `audit` | Controls Markdown/summary finding limits and streams uncapped findings to newline-delimited JSON. |
+
+### Changed-lines gating
+
+`dsaf check . --changed-lines origin/main` fails a pull request only for problems on the lines it adds or modifies. DSAF computes the merge base of the reference and `HEAD`, then diffs that commit against the working tree, so committed, staged and unstaged edits all count, and untracked files count as new. It runs a constant five Git commands per run with the same hardened Git invocation as `--changed`, whatever the number of files.
+
+Each finding gets a `scope`:
+
+| `scope` | Meaning | Gates? |
+|---|---|---|
+| `changed` | The finding's line was added or modified, or the file is new (added or untracked: every line is new). A file-level finding (no line, or line 1 of a `.json` file such as DTCG token findings) is `changed` when its file has at least one changed hunk. | Yes |
+| `pre-existing` | The finding sits in an existing file on a line the diff did not touch, including every line of a file that was only renamed. | No |
+| `project` | The finding is about the project rather than a source line: `dsaf/new-drift-finding`, `dsaf/regression-detected`, `dsaf/ci-soft-skip`, runtime (browser) findings, `dsaf/waiver-receipt-drift`, `dsaf/provenance-stale`, `dsaf/manifest-coverage-gap`, central waiver findings in `.dsaf/waivers.json`, and any finding whose path is not a file under the target (adoption totals, for example). This mode never demotes them. | Yes |
+
+`ciGate` counts only gating findings and adds `ciGate.preExisting` (by tier); `changedLines` in the JSON summary gives the base reference, merge base and the count per scope. Every finding stays in every output: JSON and `--findings-ndjson` carry `scope`; SARIF sets `baselineState` (`unchanged` for pre-existing, `new` otherwise) and `properties.scope`; JUnit does not report a pre-existing Floor finding as a `<failure>`; GitLab Code Quality entries carry `scope`; `--github` annotations turn pre-existing findings into notices; `--format dense` adds a `CHANGED_LINES|...` line and `scope=pre-existing` on those findings; the text summary prints how many findings were on changed lines and how many were pre-existing.
+
+With `--finding-baseline`, a finding gates only when it is both on a changed line and not baselined: `--fail-on-new` fails only for new findings on changed lines (`findingBaselineDiff.newOnChangedLinesCount`), and `dsaf/new-drift-finding` counts only those. `--scope-new` still drops baselined findings from the output. Without `--changed-lines`, nothing changes and no finding has a `scope` field.
+
+The mode fails with exit `2` and a message, before any scan, when the target is not inside a Git work tree, the reference is unknown or invalid, or no merge base is reachable (a shallow clone: fetch the base branch with enough history, for example `actions/checkout` with `fetch-depth: 0`). It never falls back to gating nothing.
+
+Limits: a deleted line marks no line as changed. A finding anchored on an unchanged line whose cause was introduced on a changed line below it (a multi-line JSX element whose opening line did not change, for example) is reported as pre-existing. A file renamed without `git mv` or `git add` shows up as a new untracked file, so all of its findings gate. `dsaf hook check` does not take `--changed-lines`; use `--changed` there to limit the scan to changed files.
+
+### Worker threads
+
+`--jobs` runs the per-file part of `check`, `audit` and `hook check` in worker threads. Findings and their order are the same for every job count. Each worker is a separate V8 heap that loads the scanners, so it adds roughly 80 to 100 MB of peak memory, and discovery, the whole-repository token and adoption phases and the report stay on one thread, so the speed-up levels off after a few workers.
+
+`--jobs auto` therefore sizes the pool by the workload: one worker per 200 files to scan, at most 4, and at most CPU cores minus one. A project under 400 files runs sequentially, and a 2-core CI runner always does. The token scan of `check` reuses the threads the hook phase already started instead of starting its own. `--jobs <n>` starts exactly `n` workers (never more than there are files), whatever the core count.
+
+As an example, not a guarantee: on a 12-core Apple-silicon laptop scanning a public repository with 714 analysed files, one job took about 3.8 s with about 0.48 GB peak memory, `--jobs auto` (3 workers) about 2.1 s with about 0.7 GB, and 11 workers (what `auto` used to start on that machine) about 2.5 s with 1.4 GB. On four copies of the same repository (about 2,900 files), one job took about 12 s and 0.5 GB, 4 workers about 5.8 s and 0.9 GB, and 6 workers about 5.5 s and 1.2 GB.
 
 ## 7. Environment variables
 

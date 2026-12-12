@@ -77,6 +77,64 @@
         },
         "unusedIgnores": {
           "type": "number"
+        },
+        "preExisting": {
+          "description": "Present only with --changed-lines: findings by tier that are reported but left out of the gate because they are not on a changed line.",
+          "type": "object",
+          "properties": {
+            "floor": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reflex": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "finish": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "changedLines": {
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included).",
+      "type": "object",
+      "required": [
+        "baseRef",
+        "mergeBase",
+        "changedFiles",
+        "changedCount",
+        "preExistingCount",
+        "projectCount",
+        "preExistingByTier"
+      ],
+      "properties": {
+        "baseRef": {
+          "type": "string"
+        },
+        "mergeBase": {
+          "type": "string"
+        },
+        "changedFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preExistingCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "projectCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preExistingByTier": {
+          "type": "object"
         }
       }
     },
@@ -875,6 +933,15 @@
           },
           "demotedBy": {
             "type": "string"
+          },
+          "scope": {
+            "description": "Present only with --changed-lines. changed: on an added or modified line (or a file-level finding in a new or edited file); pre-existing: elsewhere, reported but not gated; project: not tied to a source line, gates as without the flag.",
+            "type": "string",
+            "enum": [
+              "changed",
+              "pre-existing",
+              "project"
+            ]
           },
           "scaleClass": {
             "type": "string"
