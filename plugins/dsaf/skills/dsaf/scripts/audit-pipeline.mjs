@@ -33,7 +33,8 @@ import { activeCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
-import { classifyVisualDiff, gitChangedLines, parseAddedLines, runGitDiff } from "./classify-visual-diff.mjs";
+import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
+import { classifyFindingsByChangedLines, gitChangedLines, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, writeFindingBaseline } from "./audit-diff.mjs";
@@ -463,71 +464,7 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
   return rtArgs;
 }
 
-// --changed-lines: findings about the project rather than a source line. They are never demoted to pre-existing.
-const CHANGED_LINES_PROJECT_RULES = new Set([
-  "dsaf/new-drift-finding",
-  "dsaf/regression-detected",
-  "dsaf/ci-soft-skip",
-  "dsaf/runtime-check-failed",
-  "dsaf/waiver-receipt-drift",
-  "dsaf/provenance-stale",
-  "dsaf/manifest-coverage-gap",
-]);
-
-/**
- * --changed-lines: sets `scope` on every finding, in place. "changed": on an added or modified line, or a file-level
- * finding in a new or edited file; "pre-existing": anywhere else in a file that exists; "project": not tied to a source
- * line (project-level rules, runtime findings, central waivers, paths that are not a file under the target).
- * File-level findings: no line, or line 1 of a .json file (DTCG token findings carry no real line).
- * Returns per-scope counts by tier.
- */
-export function classifyFindingsByChangedLines(findings, changed, target, { isProjectFinding = () => false } = {}) {
-  const counts = { changed: 0, preExisting: 0, project: 0, preExistingByTier: { floor: 0, reflex: 0, finish: 0 } };
-  const isFileCache = new Map();
-  const isFile = (abs) => {
-    if (!isFileCache.has(abs)) {
-      let ok = false;
-      try {
-        ok = statSync(abs).isFile();
-      } catch {}
-      isFileCache.set(abs, ok);
-    }
-    return isFileCache.get(abs);
-  };
-  for (const f of findings) {
-    const raw = String(f.file || "").replace(/\\/g, "/");
-    const abs = raw ? resolve(target, raw) : "";
-    const rel = abs ? relative(target, abs).replace(/\\/g, "/") : "";
-    let scope;
-    if (
-      CHANGED_LINES_PROJECT_RULES.has(f.ruleId) ||
-      isProjectFinding(f) ||
-      !rel ||
-      rel === ".." ||
-      rel.startsWith("../") ||
-      isAbsolute(rel) ||
-      rel === ".dsaf/waivers.json" ||
-      !isFile(abs)
-    ) {
-      scope = "project";
-    } else {
-      const entry = changed.files.get(rel);
-      const line = Number(f.line);
-      const fileLevel = !Number.isInteger(line) || line < 1 || (line === 1 && /\.json$/i.test(rel));
-      if (!entry) scope = "pre-existing";
-      else if (entry.lines === "all") scope = "changed";
-      else if (fileLevel) scope = entry.lines.size > 0 ? "changed" : "pre-existing";
-      else scope = entry.lines.has(line) ? "changed" : "pre-existing";
-    }
-    f.scope = scope;
-    if (scope === "pre-existing") {
-      counts.preExisting++;
-      if (Object.hasOwn(counts.preExistingByTier, f.tier)) counts.preExistingByTier[f.tier]++;
-    } else if (scope === "changed") counts.changed++;
-    else counts.project++;
-  }
-  return counts;
-}
+export { classifyFindingsByChangedLines } from "./changed-lines.mjs";
 
 export function runAuditPipeline(optsArg = {}) {
   const opts = optsArg ?? {};
@@ -1856,24 +1793,7 @@ export function runAuditPipeline(optsArg = {}) {
 
     // --changed-lines: pre-existing findings stay in every output but are left out of the gate counts.
     const gatingFindings = changedLineMap ? effectiveFindings.filter(isGating) : effectiveFindings;
-    let changedLines = null;
-    if (changedLineMap) {
-      const byScope = { changed: 0, "pre-existing": 0, project: 0 };
-      const preExistingByTier = { floor: 0, reflex: 0, finish: 0 };
-      for (const f of effectiveFindings) {
-        byScope[f.scope] = (byScope[f.scope] || 0) + 1;
-        if (f.scope === "pre-existing" && Object.hasOwn(preExistingByTier, f.tier)) preExistingByTier[f.tier]++;
-      }
-      changedLines = {
-        baseRef: changedLineMap.baseRef,
-        mergeBase: changedLineMap.mergeBase,
-        changedFiles: changedLineMap.files.size,
-        changedCount: byScope.changed,
-        preExistingCount: byScope["pre-existing"],
-        projectCount: byScope.project,
-        preExistingByTier,
-      };
-    }
+    const changedLines = changedLineMap ? summarizeChangedLines(effectiveFindings, changedLineMap) : null;
     const ciGate = {
       floor: gatingFindings.filter((f) => f.tier === "floor").length,
       reflex: gatingFindings.filter((f) => f.tier === "reflex").length,
@@ -3541,7 +3461,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmPipeDir, "DESIGN.md"),
         `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Bad Spec"
 colors:
   canvas: "#ffffff"
@@ -3574,7 +3494,7 @@ colors:
       writeFileSync(
         dmExtSpec,
         `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Good External Spec"
 colors:
   canvas: "#ffffff"
@@ -4495,32 +4415,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
 
 /** --changed-lines: a throwaway git repository with committed, renamed, unstaged and untracked changes. */
 function selfTestChangedLines(scratch) {
-  // Hunk parsing: counted bodies (a "+++ b/x" content line is not a header), CRLF, quoted paths, pure deletions.
-  const parsed = parseAddedLines(
-    [
-      "diff --git a/a.tsx b/a.tsx",
-      "--- a/a.tsx",
-      "+++ b/a.tsx",
-      "@@ -4 +4 @@\r",
-      "-old\r",
-      "+++ b/fake.tsx\r",
-      "@@ -9,2 +8,0 @@",
-      "-x",
-      "-y",
-      "@@ -20,0 +20,2 @@",
-      "+a",
-      "+b",
-      'diff --git "a/sp ace\\303\\251.tsx" "b/sp ace\\303\\251.tsx"',
-      '+++ "b/sp ace\\303\\251.tsx"',
-      "@@ -1 +1 @@",
-      "-q",
-      "+r",
-    ].join("\n")
-  );
-  assert.deepEqual([...parsed.keys()], ["a.tsx", "sp aceé.tsx"]);
-  assert.deepEqual([...parsed.get("a.tsx")], [4, 20, 21], "a pure deletion adds no line; a body line that looks like a header is skipped");
-  assert.deepEqual([...parsed.get("sp aceé.tsx")], [1]);
-
+  // Diff parsing and the classification rules have unit tests in changed-lines.mjs --self-test.
   const plSelf = fileURLToPath(import.meta.url);
   const repo = join(scratch, "changed-lines-repo");
   mkdirSync(join(repo, "src"), { recursive: true });

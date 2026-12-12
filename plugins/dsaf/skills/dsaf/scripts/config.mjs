@@ -831,7 +831,7 @@ function runSelfTest() {
     // DSAF's own reports and artifacts are recognised by content, wherever they were written.
     const gen = join(root, "generated");
     mkdirSync(gen, { recursive: true });
-    writeFileSync(join(gen, "report.html"), `<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${dsafGeneratorMetaTag("2026.12.5")}\n`);
+    writeFileSync(join(gen, "report.html"), `<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${dsafGeneratorMetaTag(CONFIG_VERSION)}\n`);
     writeFileSync(join(gen, "page.html"), `<!doctype html><head><meta name="generator" content="Hugo 0.120" /></head>`);
     writeFileSync(join(gen, "tokens.json"), `{\n  "schema": "dsaf-tokens/2",\n  "generated": "x"\n}\n`);
     writeFileSync(join(gen, "design-tokens.json"), `{ "color": { "schema": "dsaf-tokens/2", "$value": "#fff" } }`);

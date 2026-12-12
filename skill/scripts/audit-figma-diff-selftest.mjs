@@ -5152,7 +5152,7 @@ export function runSelfTest({
       writeFileSync(
         v4DesignMd,
         `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "V4 Spec"
 colors:
   canvas: "#ffffff"

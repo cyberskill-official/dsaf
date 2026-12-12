@@ -234,6 +234,15 @@
           },
           "demotedBy": {
             "type": "string"
+          },
+          "scope": {
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "type": "string",
+            "enum": [
+              "changed",
+              "pre-existing",
+              "project"
+            ]
           }
         }
       }
@@ -295,6 +304,15 @@
           },
           "demotedBy": {
             "type": "string"
+          },
+          "scope": {
+            "description": "Present only with --changed-lines <git-ref>: \"changed\" (on an added or modified line, gates), \"pre-existing\" (elsewhere in the file, listed but does not gate) or \"project\" (not tied to a source line, gates).",
+            "type": "string",
+            "enum": [
+              "changed",
+              "pre-existing",
+              "project"
+            ]
           }
         }
       }
@@ -318,6 +336,46 @@
         },
         "files": {
           "type": "integer"
+        }
+      }
+    },
+    "changedLines": {
+      "description": "Present only with --changed-lines <git-ref>: findings are compared with the lines added or modified since the merge base of the ref and HEAD (working tree and untracked files included). Findings marked pre-existing are left out of the gate.",
+      "type": "object",
+      "required": [
+        "baseRef",
+        "mergeBase",
+        "changedFiles",
+        "changedCount",
+        "preExistingCount",
+        "projectCount",
+        "preExistingByTier"
+      ],
+      "properties": {
+        "baseRef": {
+          "type": "string"
+        },
+        "mergeBase": {
+          "type": "string"
+        },
+        "changedFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preExistingCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "projectCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preExistingByTier": {
+          "type": "object"
         }
       }
     }

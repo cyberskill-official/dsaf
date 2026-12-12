@@ -65,6 +65,8 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_inspect` | Inspect a live DOM element (box model, typography, WCAG/APCA contrast, CSS variables, ARIA) | `target`, `cdp`, or `sample` |
 | `dsaf_doctor` | Workspace health diagnostic for guardrails, tokens, hooks, receipts, and runtime prerequisites | `target` |
 
+`dsaf_audit` and `dsaf_hook_check` also take an optional `changedLines` string, the CLI's `--changed-lines <git-ref>`: pass a ref such as `origin/main` and only findings on lines added or modified since the merge base of that ref and `HEAD` (working tree and untracked files included) gate. Every other finding stays in the result with `scope: "pre-existing"`, and the result gains a `changedLines` block with the counts. The ref follows the CLI rule (non-empty, no leading `-`, no whitespace). An invalid ref, an unknown ref, a missing merge base or a target outside a git work tree is returned as a tool error before any scan. An agent that has just edited a few files can call `dsaf_hook_check` with `changedLines: "HEAD"` to see only what its own edits introduced.
+
 To register only the Model Context Protocol entry without copying skill files:
 
 ```bash

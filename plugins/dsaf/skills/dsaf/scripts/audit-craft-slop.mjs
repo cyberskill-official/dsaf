@@ -2000,7 +2000,7 @@ function runSelfTest() {
     writeFileSync(
       designMdPath,
       `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Acme Brand"
 colors:
   canvas: "#ffffff"

@@ -1,4 +1,4 @@
-# DSAF Vibe Evals (`v2026.12.5`)
+# DSAF Vibe Evals
 
 Offline paired prompt benchmark for **DSAF (Design System Audit Framework)**. Evaluates pairs of generated user interface implementations — a **Baseline** output versus a **DSAF-Hardened** output answering the exact same prompt — using DSAF's deterministic analyzers. The built-in corpus contains `12` pairs spanning all four Surface Modes (`Persuade`, `Operate`, `Read`, `Experience`), light and dark themes, right-to-left (`RTL`) layouts, Input Method Editor (`IME`) composition handling, and autonomous AI agent lifecycle states (`thinking`, `streaming`, `waiting-for-approval`, `stop`).
 
@@ -88,7 +88,7 @@ When `craft-snapshot.json` is omitted, [`evaluate.mjs`](./evaluate.mjs) derives 
 
 | Export | Description |
 |---|---|
-| `VIBE_EVALS_VERSION` | `"2026.12.5"` |
+| `VIBE_EVALS_VERSION` | `DSAF_VERSION` from `skill/scripts/version.mjs` |
 | `VIBE_EVALS_SCHEMA` | `"dsaf-vibe-evals/1"` |
 | `FAIR_EVALUATOR_INVARIANTS` | Array of the five evaluator invariants (`id`, `description`). |
 | `loadVibePrompts(promptsPath)` | Loads and validates the prompt corpus (defaults to sibling `prompts.json`). |

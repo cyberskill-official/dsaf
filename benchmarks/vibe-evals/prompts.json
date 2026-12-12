@@ -1,6 +1,5 @@
 {
   "schema": "dsaf-vibe-prompts/1",
-  "version": "2026.12.5",
   "prompts": [
     {
       "id": "persuade-pricing-hero",

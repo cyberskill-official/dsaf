@@ -2410,7 +2410,7 @@ function runSelfTest() {
       writeFileSync(
         join(dmFailRepo, "DESIGN.md"),
         `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Bad Contrast"
 colors:
   canvas: "#ffffff"
@@ -2442,7 +2442,7 @@ colors:
       writeFileSync(
         join(dmGoodRepo, "DESIGN.md"),
         `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Good Contrast"
 colors:
   canvas: "#ffffff"

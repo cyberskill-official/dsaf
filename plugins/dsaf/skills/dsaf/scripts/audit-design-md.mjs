@@ -2744,7 +2744,7 @@ function runSelfTest() {
     writeFileSync(
       schemaAPath,
       `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Acme UI"
 description: "Editorial workspace system"
 colors:
@@ -2836,7 +2836,7 @@ Verify prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-visi
     writeFileSync(
       failPath,
       `---
-version: "2026.12.5"
+version: "1.0.0"
 name: "Low Contrast System"
 colors:
   canvas: "#ffffff"

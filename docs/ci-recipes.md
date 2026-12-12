@@ -47,7 +47,7 @@ jobs:
 
 Run `dsaf setup --with-ci` to generate `.github/workflows/dsaf-gate.yml` pinned to the exact installed release (pass `--track-latest` to use the floating `@v2026` tag instead). Outputs `audit-summary.json` and `audit-summary.md` are placed in `out-dir` (default `dsaf-audit-output`), and the SARIF report is written to `sarif-file` (default `dsaf.sarif`).
 
-Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. Fatal failures (`audit-exit` or `doctor-exit` `>= 2`, or a missing `audit-summary.json` / `doctor.json`) fail immediately with exit code `2` or `3` before SARIF upload, pull request comment, or the final Floor gate step. With `fail-on-floor: "true"`, the final gate step exits `1` when the audit (or `doctor`, with `run-doctor`) exited `1` or reported a Floor finding; the audit's own exit code appears in the error message.
+Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `changed-lines` (a git ref such as `origin/main`: only findings on lines the pull request adds or modifies fail the gate, the rest are reported as pre-existing; needs `fetch-depth: 0`, see [Pull request gating on changed lines](#pull-request-gating-on-changed-lines)), `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. Fatal failures (`audit-exit` or `doctor-exit` `>= 2`, or a missing `audit-summary.json` / `doctor.json`) fail immediately with exit code `2` or `3` before SARIF upload, pull request comment, or the final Floor gate step. With `fail-on-floor: "true"`, the final gate step exits `1` when the audit (or `doctor`, with `run-doctor`) exited `1` or reported a Floor finding; the audit's own exit code appears in the error message.
 
 ### Direct command-line workflow (custom report uploads)
 
@@ -201,6 +201,20 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: npx -y @cyberskill/dsaf@2026.12.5 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
 ```
+
+The composite Action takes the same option as its `changed-lines` input. It passes the value to `dsaf audit` through an environment variable, and the checkout still needs the full history:
+
+```yaml
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: cyberskill-official/dsaf@v2026.12.5
+        with:
+          target: .
+          changed-lines: origin/${{ github.base_ref }}
+```
+
+For a pre-commit or agent hook, `dsaf hook check <dir> --changed <git-ref> --changed-lines <git-ref>` is the fast path: `--changed` scans only the changed files and `--changed-lines` gates only on the changed lines inside them.
 
 On GitLab CI, set `GIT_DEPTH: 0` and pass `--changed-lines "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"`. The flag combines with `--finding-baseline <file> --scope-new --fail-on-new`: a finding then gates only when it is on a changed line and not baselined.
 

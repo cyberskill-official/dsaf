@@ -53,14 +53,14 @@ When Figma exports are unavailable, DSAF automatically degrades to two-vertex (*
 
 ### Scale-aware drift: `exact`, `near`, `novel`
 
-Each hardcoded color, spacing, or radius finding is compared with the values the project already defines (CSS custom properties and design tokens) and gets a `scaleClass`. Findings in the `near` and `exact` classes also carry `nearestToken`, and the message shows the distance, for example `(near --color-primary, ΔE=0.0017)`.
+Each hardcoded color, spacing, or radius finding is compared with the values the project already defines (CSS custom properties and design tokens) and gets a `scaleClass`. Findings in the `near` and `exact` classes also carry `nearestToken`, and the message shows the distance, for example `(near --color-primary, ΔE_OK=0.0017)`.
 
 Color distance is ΔE<sub>OK</sub>: the Euclidean distance between the two colors in the OKLab color space, with lightness `L` on its native `0` to `1` scale. Identical colors give `0`, black against white gives `1`, and most visibly different pairs fall between `0.02` and `0.5`. Tools that report CIE ΔE values (ΔE76 or CIEDE2000) put lightness on a `0` to `100` scale, so their numbers are roughly 100 times larger and are computed with different formulas: DSAF's `0.0017` and another tool's `0.2` can describe the same pair. Compare DSAF values only with other DSAF values.
 
 | `scaleClass` | Color | Spacing and radius |
 |---|---|---|
 | `exact` | ΔE<sub>OK</sub> at most `0.0001` (or the same 8-bit sRGB value) and alpha within `0.01` of a defined color. | Within `0.01px` of a defined value. |
-| `near` | The closest defined color with ΔE<sub>OK</sub> at most `0.04` and alpha within `0.05`; the message shows `ΔE=<distance>`. | The closest defined value within `2px`; the message shows `Δ=<n>px`. |
+| `near` | The closest defined color with ΔE<sub>OK</sub> at most `0.04` and alpha within `0.05`; the message shows `ΔE_OK=<distance>`. | The closest defined value within `2px`; the message shows `Δ=<n>px`. |
 | `novel` | No defined color within ΔE<sub>OK</sub> `0.04`. | No defined value within `2px`. |
 | `unresolved` | The value could not be read as a static color (for example it depends on a runtime variable). | The value could not be converted to pixels. |
 

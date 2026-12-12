@@ -3,7 +3,8 @@
  * Repository-only Spec-from-Config generator (`scripts/generate-rule-docs.mjs`).
  * Generates `docs/rules-reference.md` directly from `RULE_CATALOG` and `RULE_DOMAIN_META`
  * so documentation never drifts from code rules (`--check` exits 1 on drift). It also writes the rule counts quoted in
- * README.md, docs/ and skill/SKILL.md (COUNT_TARGETS), and refuses to drop a rule id that the committed reference lists
+ * README.md, docs/ and skill/SKILL.md (COUNT_TARGETS, with the current version from skill/scripts/version.mjs where a
+ * sentence quotes it), and refuses to drop a rule id that the committed reference lists
  * unless `--allow-rule-removal` is given, so a rule lost by accident fails instead of silently shrinking the catalog.
  *
  * Each rule also gets a detail section (the SARIF `helpUri` target): rationale, basis, success criteria, maturity,
@@ -15,8 +16,9 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { CI_REPORT_VERSION, GATE_PROFILES, RULE_CATALOG, ruleGatesInProfile } from "../skill/scripts/ci-report.mjs";
+import { GATE_PROFILES, RULE_CATALOG, ruleGatesInProfile } from "../skill/scripts/ci-report.mjs";
 import { RULE_DOMAIN_META } from "../skill/scripts/ds-manifest.mjs";
+import { DSAF_VERSION } from "../skill/scripts/version.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
@@ -88,35 +90,37 @@ export function ruleCounts(catalog = RULE_CATALOG) {
 
 /**
  * Rule counts quoted in prose, as { file, text } where `{total}`, `{floor}`, `{reflex}` and `{finish}` stand for the
- * numbers. Each text must occur exactly once in its file (with any numbers); the generator rewrites the numbers.
+ * numbers and `{version}` for DSAF_VERSION. Each text must occur exactly once in its file (with any numbers); the generator rewrites the numbers.
  * Rewording one of these sentences means updating its entry here.
  */
 export const COUNT_TARGETS = [
-  { file: "README.md", text: "ships **{total} audit rules**" },
+  { file: "README.md", text: "Version `v{version}` ships **{total} audit rules**" },
   { file: "README.md", text: "[Rule Reference ({total} Rules)]" },
-  { file: "docs/index.md", text: "**{total} audit rules** (`{floor}` Floor, `{reflex}` Reflex, `{finish}` Finish)" },
-  { file: "docs/getting-started.md", text: "includes **{total} audit rules**" },
+  { file: "docs/index.md", text: "| **v{version}** | **{total} audit rules** (`{floor}` Floor, `{reflex}` Reflex, `{finish}` Finish)" },
+  { file: "docs/getting-started.md", text: "Version `{version}` includes **{total} audit rules**" },
   { file: "docs/concepts.md", text: "Every one of DSAF's {total} rules" },
   { file: "skill/SKILL.md", text: "across {total} Floor/Reflex/Finish rules" },
 ];
 
+const VERSION_PATTERN = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?";
 const escRe = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * Files whose quoted counts differ from `counts`, as [{ file, path, content }] with the rewritten content.
  * Throws when a target text is missing or occurs more than once.
  */
-export function staleCountedDocs(counts = ruleCounts(), { root = REPO_ROOT, targets = COUNT_TARGETS } = {}) {
+export function staleCountedDocs(counts = { ...ruleCounts(), version: DSAF_VERSION }, { root = REPO_ROOT, targets = COUNT_TARGETS } = {}) {
+  const values = { version: DSAF_VERSION, ...counts };
   const byFile = new Map();
   for (const t of targets) {
     const path = resolve(root, t.file);
     if (!byFile.has(t.file)) byFile.set(t.file, { path, before: readFileSync(path, "utf8") });
     const entry = byFile.get(t.file);
     entry.after ??= entry.before;
-    const re = new RegExp(t.text.split(/\{(total|floor|reflex|finish)\}/).map((part, i) => (i % 2 ? "\\d+" : escRe(part))).join(""), "g");
+    const re = new RegExp(t.text.split(/\{(total|floor|reflex|finish|version)\}/).map((part, i) => (i % 2 ? (part === "version" ? VERSION_PATTERN : "\\d+") : escRe(part))).join(""), "g");
     const hits = entry.after.match(re) || [];
     if (hits.length !== 1) throw new Error(`${t.file}: expected exactly one "${t.text}" (found ${hits.length}); update COUNT_TARGETS in scripts/generate-rule-docs.mjs if the sentence was reworded`);
-    entry.after = entry.after.replace(re, () => t.text.replace(/\{(total|floor|reflex|finish)\}/g, (_, k) => String(counts[k])));
+    entry.after = entry.after.replace(re, () => t.text.replace(/\{(total|floor|reflex|finish|version)\}/g, (_, k) => String(values[k])));
   }
   return [...byFile].filter(([, e]) => e.after !== e.before).map(([file, e]) => ({ file, path: e.path, content: e.after }));
 }
@@ -139,13 +143,13 @@ export function renderRuleDocsMarkdown({ fixturesDir = FIXTURES_DIR } = {}) {
 
   const lines = [
     "---",
-    `title: Rule Reference (v${CI_REPORT_VERSION})`,
+    "title: Rule Reference",
     "editLink: false",
     "---",
     "",
     "<!-- AUTO-GENERATED by scripts/generate-rule-docs.mjs — DO NOT EDIT BY HAND. Run `node scripts/generate-rule-docs.mjs` to update. -->",
     "",
-    `# Rule Reference — Design System Audit Framework (v${CI_REPORT_VERSION})`,
+    "# Rule Reference — Design System Audit Framework",
     "",
     `This page is generated directly from the rule catalog in code. It lists ${entries.length} rules across three enforcement tiers: ${byTier.floor.length} Floor (blocking), ${byTier.reflex.length} Reflex (warning), and ${byTier.finish.length} Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.`,
     "",
@@ -239,7 +243,7 @@ function main() {
 
   const outPath = values.out ? resolve(values.out) : DEFAULT_OUT;
   const generated = renderRuleDocsMarkdown();
-  const counts = ruleCounts();
+  const counts = { ...ruleCounts(), version: DSAF_VERSION };
   // Quoted counts belong to the repository docs, so only the default output updates them.
   let staleCounts;
   try {
@@ -263,7 +267,7 @@ function main() {
       process.exit(1);
     }
     if (staleCounts.length > 0) {
-      console.error(`ERROR: the rule counts quoted in ${staleCounts.map((d) => d.file).join(", ")} differ from RULE_CATALOG (${counts.total} rules: ${counts.floor} Floor, ${counts.reflex} Reflex, ${counts.finish} Finish). Run: node scripts/generate-rule-docs.mjs`);
+      console.error(`ERROR: the rule counts quoted in ${staleCounts.map((d) => d.file).join(", ")} differ from RULE_CATALOG or version.mjs (v${counts.version}, ${counts.total} rules: ${counts.floor} Floor, ${counts.reflex} Reflex, ${counts.finish} Finish). Run: node scripts/generate-rule-docs.mjs`);
       process.exit(1);
     }
     console.log(`DOCS_RULES_REFERENCE_UP_TO_DATE (${counts.total} rules)`);

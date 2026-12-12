@@ -449,6 +449,15 @@ async function executeTool(name, args = {}) {
         import("./ci-report.mjs"),
       ]);
       const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
+      // changedLines: the CLI's --changed-lines; changed-lines.mjs is loaded only when it is given.
+      const rawChangedLines = optString(args, "changedLines");
+      let changedLinesMod = null;
+      let changedLineMap = null;
+      const hookBaseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
+      if (rawChangedLines !== undefined) {
+        changedLinesMod = await import("./changed-lines.mjs");
+        changedLineMap = changedLinesMod.gitChangedLines(hookBaseDir, changedLinesMod.assertSafeGitRef(rawChangedLines, "changedLines"));
+      }
       const gateNeedsAll = failOn === "reflex" || failOn === "finish";
       const listTier = failOn === undefined || rawTier !== undefined ? (rawTier || "floor") : gateNeedsAll ? "all" : "floor";
       const analysisTier =
@@ -470,6 +479,15 @@ async function executeTool(name, args = {}) {
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
       const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
+      let gateCounts = hookRes.counts;
+      let changedLinesSummary = null;
+      if (changedLineMap) {
+        changedLinesMod.classifyFindingsByChangedLines(hookRes.active, changedLineMap, hookBaseDir);
+        changedLinesMod.classifyFindingsByChangedLines(hookRes.unusedIgnores || [], changedLineMap, hookBaseDir);
+        const pre = changedLinesMod.preExistingTierCounts(hookRes.active);
+        gateCounts = { ...hookRes.counts, floor: hookRes.counts.floor - pre.floor, reflex: hookRes.counts.reflex - pre.reflex, finish: hookRes.counts.finish - pre.finish };
+        changedLinesSummary = changedLinesMod.summarizeChangedLines(hookRes.active, changedLineMap);
+      }
       const allActive =
         listTier === analysisTier
           ? hookRes.active
@@ -499,13 +517,14 @@ async function executeTool(name, args = {}) {
       const unanalysed = cov.analysed === 0 || cov.skippedCount > 0;
       const blocking =
         failOn !== undefined
-          ? failOnBlockingCount(failOn, hookRes.counts)
+          ? failOnBlockingCount(failOn, gateCounts)
           : listTier === "all"
-          ? hookRes.counts.floor + hookRes.counts.reflex
+          ? gateCounts.floor + gateCounts.reflex
           : listTier === "reflex"
-          ? hookRes.counts.reflex
-          : hookRes.counts.floor;
-      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && (hookRes.unusedIgnores?.length || 0) > 0);
+          ? gateCounts.reflex
+          : gateCounts.floor;
+      const gatingUnusedCount = (hookRes.unusedIgnores || []).filter((f) => f.scope !== "pre-existing").length;
+      const gateFailed = blocking > 0 || (failOnUnanalysed && unanalysed) || (failOnUnusedIgnores && gatingUnusedCount > 0);
       const passed = !gateFailed && cov.failedCount === 0;
       return {
         schema: "dsaf-hook/1",
@@ -522,6 +541,7 @@ async function executeTool(name, args = {}) {
         findings: allActive,
         waived: displayWaived,
         waivers: displayWaivers,
+        ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
       };
     }
     case "dsaf_figma_diff": {
@@ -568,6 +588,8 @@ async function executeTool(name, args = {}) {
       const figmaPath = optString(args, "figmaPath");
       const outDir = optString(args, "outDir");
       const dsCss = optStringArray(args, "dsCss");
+      const rawChangedLines = optString(args, "changedLines");
+      const changedLines = rawChangedLines !== undefined ? (await import("./changed-lines.mjs")).assertSafeGitRef(rawChangedLines, "changedLines") : undefined;
       const { assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
       const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
@@ -662,6 +684,7 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         ...(reqFailOnUnanalysed !== undefined ? { failOnUnanalysed: reqFailOnUnanalysed } : {}),
+        ...(changedLines !== undefined ? { changedLines } : {}),
       });
       return {
         ...auditRes,

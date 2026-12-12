@@ -8336,6 +8336,78 @@ export function runSelfTest({
           assert.equal(c5Cli("--changed", "--output=x").status, 2);
           assert.equal(c5Cli("--changed", "HEAD -p").status, 2);
 
+          // --changed-lines: same findings as the full run, each with a scope; only the changed ones gate.
+          const c7Key = (f) => `${f.ruleId}|${f.file}|${f.line}`;
+          const c7Run = c5Cli("--changed-lines", "HEAD");
+          const c7 = JSON.parse(c7Run.stdout);
+          assert.deepEqual(c7.active.map(c7Key), c6Full.active.map(c7Key), "--changed-lines lists every finding of the full run");
+          assert.ok(!("changedLines" in c6Full) && c6Full.active.every((f) => !("scope" in f)), "no scope or changedLines without the flag");
+          const c7IsChangedFile = (f) => f.file === "pkg1/c1.css" || f.file === "pkg2/new.css";
+          assert.deepEqual(c7.active.filter((f) => f.scope === "changed").map(c7Key), c7.active.filter(c7IsChangedFile).map(c7Key));
+          assert.ok(c7.active.filter((f) => !c7IsChangedFile(f)).every((f) => f.scope === "pre-existing" || f.scope === "project"));
+          assert.equal(c7.changedLines.baseRef, "HEAD");
+          assert.equal(c7.changedLines.changedCount, c7.active.filter(c7IsChangedFile).length);
+          assert.ok(c7.changedLines.changedCount > 0 && c7.changedLines.preExistingCount > 0);
+          assert.equal(c7Run.status, 1, "findings on changed lines fail the gate");
+          // --changed + --changed-lines: only changed files are scanned, and all of their findings are on changed lines here.
+          const c7Both = JSON.parse(c5Cli("--changed", "HEAD", "--changed-lines", "HEAD").stdout);
+          assert.deepEqual(c7Both.changed, { ref: "HEAD", files: 2 });
+          assert.equal(c7Both.changedLines.preExistingCount, 0);
+          assert.deepEqual(c7Both.active.map(c7Key), c6Changed.active.map(c7Key));
+          for (const bad of [["no-such-ref", /unknown git ref/], ["--output=x", /ambiguous|requires a value/], ["HEAD -p", /Invalid --changed-lines ref/]]) {
+            const r = c5Cli("--changed-lines", bad[0]);
+            assert.equal(r.status, 2, `--changed-lines ${bad[0]} exits 2`);
+            assert.match(r.stderr + r.stdout, bad[1]);
+            assert.doesNotMatch(r.stdout, /dsaf-hook\/1/, "a bad --changed-lines ref fails before scanning");
+          }
+          const c7Repo = mkdtempSync(join(tmpdir(), "dsaf-hook-changed-lines-"));
+          try {
+            const c7Git = (...a) => spawnSync("git", ["-C", c7Repo, "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8" });
+            c7Git("init", "-q");
+            writeFileSync(join(c7Repo, "a.css"), ".old:focus { outline: none; }\n");
+            c7Git("add", "-A");
+            assert.equal(c7Git("commit", "-q", "-m", "init").status, 0);
+            const c7Cli = (...extra) => spawnSync(process.execPath, [c5Self, "check", c7Repo, "--changed-lines", "HEAD", ...extra], { encoding: "utf8" });
+            writeFileSync(join(c7Repo, "a.css"), ".old:focus { outline: none; }\n.new { color: inherit; }\n");
+            const c7Clean = c7Cli();
+            assert.equal(c7Clean.status, 0, `a clean change passes although the file has a pre-existing Floor finding: ${c7Clean.stdout}${c7Clean.stderr}`);
+            assert.match(c7Clean.stdout, /^DSAF_HOOK_CHANGED_LINES: base=HEAD files=1 changed=0 project=0 preExisting=1 /m);
+            assert.match(c7Clean.stdout, /a\.css:1 .*\(pre-existing\)$/m);
+            assert.match(c7Clean.stdout, /^DSAF_HOOK_PASSED$/m);
+            const c7Dense = c7Cli("--format", "dense");
+            assert.equal(c7Dense.status, 0);
+            assert.match(c7Dense.stdout, /^CHANGED_LINES\|base=HEAD\|files=1\|changed=0\|project=0\|preExisting=1\|preExistingFloor=1$/m);
+            assert.match(c7Dense.stdout, /\|a\.css:1\|scope=pre-existing\|/);
+            const c7SarifPath = join(c7Repo, "out.sarif");
+            assert.equal(c7Cli("--sarif", c7SarifPath).status, 0);
+            const c7Sarif = JSON.parse(readFileSync(c7SarifPath, "utf8"));
+            rmSync(c7SarifPath);
+            assert.deepEqual(c7Sarif.runs[0].results.map((r) => `${r.baselineState}:${r.properties?.scope}`), ["unchanged:pre-existing"]);
+            assert.equal(c7Cli("--fail-on", "floor").status, 0, "--fail-on counts only gating findings");
+            writeFileSync(join(c7Repo, "a.css"), ".old:focus { outline: none; }\n.new:focus { outline: none; }\n");
+            const c7Dirty = JSON.parse(c7Cli("--json").stdout);
+            assert.equal(c7Dirty.passed, false);
+            assert.deepEqual(c7Dirty.active.map((f) => `${f.line}:${f.scope}`), ["1:pre-existing", "2:changed"]);
+            assert.equal(c7Cli().status, 1);
+            assert.equal(c7Cli(join(c7Repo, "a.css")).status, 2, "an extra positional is still rejected");
+            const c7File = spawnSync(process.execPath, [c5Self, "check", join(c7Repo, "a.css"), "--changed-lines", "HEAD", "--json"], { encoding: "utf8" });
+            assert.equal(c7File.status, 1, "a file target classifies against its directory");
+            assert.deepEqual(JSON.parse(c7File.stdout).active.map((f) => f.scope), ["pre-existing", "changed"]);
+            const c7Stdin = spawnSync(process.execPath, [c5Self, "stdin", "--changed-lines", "HEAD"], { encoding: "utf8", input: "{}" });
+            assert.equal(c7Stdin.status, 2, "stdin mode does not take --changed-lines");
+          } finally {
+            rmSync(c7Repo, { recursive: true, force: true });
+          }
+          const c7NoGit = mkdtempSync(join(tmpdir(), "dsaf-hook-nogit-"));
+          try {
+            writeFileSync(join(c7NoGit, "a.css"), ".x:focus { outline: none; }\n");
+            const r = spawnSync(process.execPath, [c5Self, "check", c7NoGit, "--changed-lines", "HEAD"], { encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(c7NoGit) } });
+            assert.equal(r.status, 2);
+            assert.match(r.stderr, /not inside a git work tree/);
+          } finally {
+            rmSync(c7NoGit, { recursive: true, force: true });
+          }
+
           const c6Sentinel = join(c5Dir, "evil-hook-git.sentinel");
           const c6Sh = join(c5Dir, "evil-hook-git.sh");
           const c6SentinelGit = c6Sentinel.replace(/\\/g, "/");
@@ -8352,6 +8424,8 @@ export function runSelfTest({
           const c6Iso = JSON.parse(c5Cli("--changed", "HEAD").stdout);
           assert.deepEqual(c6Iso.changed, { ref: "HEAD", files: 2 });
           assert.equal(existsSync(c6Sentinel), false, "gitChangedFiles must not execute core.fsmonitor or diff.x.textconv");
+          assert.equal(JSON.parse(c5Cli("--changed-lines", "HEAD").stdout).changedLines.baseRef, "HEAD");
+          assert.equal(existsSync(c6Sentinel), false, "gitChangedLines must not execute core.fsmonitor or diff.x.textconv");
         } finally {
           rmSync(c6Cache, { recursive: true, force: true });
         }

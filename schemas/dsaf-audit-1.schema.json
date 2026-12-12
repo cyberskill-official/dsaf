@@ -960,7 +960,8 @@
             "type": "array"
           },
           "scaleDistance": {
-            "type": "number"
+            "type": "number",
+            "description": "Color distance to nearestToken as ΔE_OK: Euclidean distance in OKLab with lightness on its 0 to 1 scale (0 = identical; values from CIELAB-based ΔE formulas are roughly 100 times larger)."
           },
           "storyCoveragePct": {
             "type": "number"

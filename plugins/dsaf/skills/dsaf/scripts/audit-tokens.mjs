@@ -6664,7 +6664,9 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
       finding.scaleClass = "near";
       finding.nearestToken = bestNear.name;
       finding.scaleDistance = Number(bestNearDelta.toFixed(4));
-      finding.message = `${finding.message} (near ${bestNear.name}, ΔE=${finding.scaleDistance})`;
+      // ΔE_OK names the metric (OKLab distance, lightness 0 to 1): tools that report CIELAB-style ΔE print values about
+      // 100 times larger for the same pair of colors, so a bare "ΔE" invites a wrong comparison.
+      finding.message = `${finding.message} (near ${bestNear.name}, ΔE_OK=${finding.scaleDistance})`;
       return "near";
     }
     finding.scaleClass = "novel";
