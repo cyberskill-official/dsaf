@@ -446,6 +446,7 @@ export async function runMcpSelfTest({
       ["dsaf_fix_preview", { target: scratch, rule: "bad" }],
       ["dsaf_fix_preview", { target: scratch, maxFiles: "2" }],
       ["dsaf_fix_preview", { target: scratch, maxFiles: 0 }],
+      ["dsaf_fix_preview", { target: scratch, allowNear: "yes" }],
       ["dsaf_personas", { target: scratch, max: -1 }],
       ["dsaf_personas", { target: scratch, depth: "invalid" }],
       ["dsaf_figma_diff", { tokens: join(scratch, "src/tokens.css"), figma: 123 }],
@@ -456,6 +457,29 @@ export async function runMcpSelfTest({
     ]) {
       const badCall = await dispatch({ jsonrpc: "2.0", id: 925, method: "tools/call", params: { name: toolName, arguments: badArgs } });
       assert.equal(badCall.result.isError, true, `${toolName} must reject invalid args`);
+    }
+
+    // dsaf_fix_preview allowNear: a near token match is listed in manualSkipped by default and planned with
+    // allowNear: true; the preview stays read-only either way.
+    {
+      const nearDir = join(scratch, "fix-preview-near");
+      mkdirSync(join(nearDir, ".git"), { recursive: true });
+      writeFileSync(join(nearDir, "tokens.css"), ":root { --color-brand: #1d4ed8; }\n");
+      const nearCss = ".card { color: #1e4ed9; }\n";
+      writeFileSync(join(nearDir, "app.css"), nearCss);
+      const previewNear = async (extra) => {
+        const res = await dispatch({ jsonrpc: "2.0", id: 926, method: "tools/call", params: { name: "dsaf_fix_preview", arguments: { target: nearDir, ...extra } } });
+        assert.notEqual(res.result.isError, true, `dsaf_fix_preview failed: ${JSON.stringify(res.result)}`);
+        return JSON.parse(res.result.content[0].text);
+      };
+      const nearPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/hardcoded-color");
+      const nearDefault = await previewNear({});
+      assert.equal(nearPatches(nearDefault).length, 0, "near match is not planned by default");
+      assert.ok(nearDefault.manualSkipped.some((m) => /near match .*--allow-near/.test(m.reason)), "near match is listed with the opt-in");
+      const nearOn = await previewNear({ allowNear: true });
+      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
+      assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand\) \(near token match\)/);
+      assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
     }
 
     // R16-A1-01/02

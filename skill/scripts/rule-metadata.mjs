@@ -1,7 +1,8 @@
 /**
  * Rule metadata registry (D1).
  * DSAF v2026.12.5 — Standards mapping, basis, rationale, fixability, maturity and first release for every RULE_CATALOG id.
- * Pure data with ZERO imports; merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
+ * Hand-written entries cover the legacy inline rules only; entries of module rules (skill/scripts/rules/) are built from
+ * their `meta` by rule-registry.mjs. Merged into `RULE_CATALOG` by `ci-report.mjs` (whose --self-test validates it).
  *
  * basis:
  *   "wcag-failure"  violating the rule is a failure of a WCAG 2.2 Level A or AA success criterion
@@ -14,6 +15,8 @@
  * maturity:  "stable" | "experimental" | "deprecated" (deprecated = catalogued but no emitter exists).
  * since:     first release whose catalog contains the id.
  */
+
+import { MODULE_RULES, mergeModuleEntries, metadataEntryOf } from "./rule-registry.mjs";
 
 export const RULE_METADATA_VERSION = "2026.12.5";
 
@@ -31,7 +34,8 @@ export function ruleHelpUri(ruleId) {
   return `${RULE_DOCS_URL}#${ruleDocsAnchor(ruleId)}`;
 }
 
-export const RULE_METADATA = {
+/** Hand-written metadata of the legacy inline rules (a module rule takes its metadata from `meta`). */
+export const LEGACY_RULE_METADATA = {
   "dsaf/dtcg-circular-ref": {
     basis: "design-system",
     standards: [],
@@ -303,46 +307,6 @@ export const RULE_METADATA = {
     fixable: false,
     maturity: "experimental",
     since: "2026.12.1",
-  },
-  "dsaf/named-color": {
-    basis: "design-system",
-    standards: [],
-    rationale: "A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.",
-    fixable: true,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/off-scale-font-size": {
-    basis: "design-system",
-    standards: [],
-    rationale: "A font size between the steps of the type scale breaks the typographic hierarchy and multiplies one-off sizes that do not follow scale changes.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/off-scale-spacing": {
-    basis: "design-system",
-    standards: [],
-    rationale: "A grid-aligned value between two steps of the spacing scale (10px between 8px and 12px) still forks the rhythm the scale defines and does not follow scale changes.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/off-scale-z-index": {
-    basis: "design-system",
-    standards: [],
-    rationale: "A magic z-index outside the layer scale wins or loses against overlays, menus and toasts by accident, and the next fix escalates the number again.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/style-object-color": {
-    basis: "design-system",
-    standards: [],
-    rationale: "A style object exported from a .ts or .js module is applied to components like any stylesheet, so a literal color in it bypasses the token system and does not follow theme or dark-mode changes.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
   },
   "dsaf/waiver-expired": {
     basis: "meta",
@@ -1144,14 +1108,6 @@ export const RULE_METADATA = {
     maturity: "stable",
     since: "2026.12.1",
   },
-  "dsaf/a11y-no-distracting-elements": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "2.2.2", level: "A" }],
-    rationale: "Marquee and blink content moves or flashes with no way to stop it, distracting users with attention or cognitive disabilities.",
-    fixable: false,
-    maturity: "stable",
-    since: "2026.12.1",
-  },
   "dsaf/a11y-media-has-caption": {
     // Markup cannot tell a silent video, burnt-in captions or a transcript from a real WCAG 1.2.2 failure
     // (ACT eac66b / f51b46 passed examples share their markup with failed ones), so this is advice, not a gate.
@@ -1250,109 +1206,6 @@ export const RULE_METADATA = {
     maturity: "stable",
     since: "2026.12.1",
   },
-  "dsaf/a11y-html-lang-valid": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "3.1.1", level: "A" }],
-    rationale: "Screen readers pick pronunciation rules from the page language; an unknown tag such as 'english' or 'eng' leaves them guessing or falling back to the wrong voice.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-meta-viewport": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "1.4.4", level: "AA" }],
-    rationale: "Low-vision users pinch-zoom text on phones; a viewport that disables zoom or caps it below 200% removes the only way some of them can read the page.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-meta-refresh": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "2.2.1", level: "A" }],
-    rationale: "A timed refresh or redirect moves users away while they are still reading or filling in a form, and screen-reader users lose their place without warning.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-heading-has-content": {
-    basis: "wcag-failure",
-    standards: [
-      { spec: "WCAG 2.2", sc: "1.3.1", level: "A" },
-      { spec: "WCAG 2.2", sc: "2.4.6", level: "AA" },
-    ],
-    rationale: "Screen-reader users navigate by headings; an empty heading is announced as a heading with no name, which breaks the outline and wastes a navigation stop.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-mouse-events-have-key-events": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "2.1.1", level: "A" }],
-    rationale: "Content or actions that appear only on mouse hover, such as tooltips and menus, never appear for keyboard and switch users unless focus triggers them too.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-area-alt": {
-    basis: "wcag-failure",
-    standards: [
-      { spec: "WCAG 2.2", sc: "1.1.1", level: "A" },
-      { spec: "WCAG 2.2", sc: "2.4.4", level: "A" },
-    ],
-    rationale: "Each linked region of an image map is announced as a link; without alt text screen readers read the URL or nothing, so users cannot tell where it goes.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-role-img-name": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "1.1.1", level: "A" }],
-    rationale: "role='img' tells screen readers there is an image to describe; it does not take its name from its content, so without a label users hear only 'image'.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-aria-allowed-attr": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "4.1.2", level: "A" }],
-    rationale: "Assistive technologies ignore or misreport a state that the role does not define, so the selected, pressed or checked state the author meant is never announced.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-object-alt": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "1.1.1", level: "A" }],
-    rationale: "Screen readers announce an unnamed <object> as an unlabelled embedded object, so users cannot tell whether the PDF, video or image it shows matters to them.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-listitem": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "1.3.1", level: "A" }],
-    rationale: "Outside a list, an <li> loses its list-item semantics, so screen readers announce neither the list nor how many items it has.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-td-headers-attr": {
-    basis: "wcag-failure",
-    standards: [{ spec: "WCAG 2.2", sc: "1.3.1", level: "A" }],
-    rationale: "Screen readers announce the cells named in headers when users move through a data table; an id that points nowhere, or outside the table, leaves the cell without its headers.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
-  "dsaf/a11y-aria-hidden-body": {
-    basis: "wcag-failure",
-    standards: [
-      { spec: "WCAG 2.2", sc: "1.3.1", level: "A" },
-      { spec: "WCAG 2.2", sc: "4.1.2", level: "A" },
-    ],
-    rationale: "aria-hidden on <body> removes every element from the accessibility tree, so screen-reader users get an empty page while keyboard focus still moves through it.",
-    fixable: false,
-    maturity: "experimental",
-    since: "2026.12.5",
-  },
 };
+
+export const RULE_METADATA = mergeModuleEntries(LEGACY_RULE_METADATA, MODULE_RULES, metadataEntryOf, "RULE_METADATA");

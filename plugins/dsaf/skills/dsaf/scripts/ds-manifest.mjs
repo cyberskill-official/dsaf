@@ -30,6 +30,8 @@ import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
 import { discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
+import { MODULE_RULES, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { RULE_CONTEXT_FLAGS, RULE_DOMAINS } from "./rule-api.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 
@@ -86,8 +88,9 @@ const CONFIG_BASENAME_RE =
 /**
  * Deterministic routing metadata covering every rule in `RULE_CATALOG`.
  * Each rule specifies the file domains where it applies and optional repo context guards.
+ * Hand-written entries cover the legacy inline rules; module rules add theirs from `meta.domains` / `meta.requiresContext`.
  */
-export const RULE_DOMAIN_META = {
+export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/dtcg-circular-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-unresolved-ref": { domains: ["tokens", "design-md"] },
   "dsaf/dtcg-contrast-fail": { domains: ["tokens"] },
@@ -136,11 +139,6 @@ export const RULE_DOMAIN_META = {
   "dsaf/off-grid-spacing": { domains: ["css", "jsx", "html"] },
   "dsaf/tailwind-arbitrary": { domains: ["css", "jsx", "html"] },
   "dsaf/tailwind-theme-contract": { domains: ["css", "jsx", "html"] },
-  "dsaf/named-color": { domains: ["css", "html"] },
-  "dsaf/off-scale-font-size": { domains: ["css", "html"] },
-  "dsaf/off-scale-spacing": { domains: ["css", "html"] },
-  "dsaf/off-scale-z-index": { domains: ["css", "html"] },
-  "dsaf/style-object-color": { domains: ["jsx"] },
   "dsaf/waiver-reason-weak": { domains: ["css", "jsx", "html", "config"] },
   "dsaf/waiver-expired": { domains: ["config"] },
   "dsaf/waiver-malformed": { domains: ["css", "jsx", "html", "config"] },
@@ -227,7 +225,6 @@ export const RULE_DOMAIN_META = {
   "dsaf/a11y-aria-valid-attr-value": { domains: ["jsx", "html"] },
   "dsaf/a11y-aria-required-attr": { domains: ["jsx", "html"] },
   "dsaf/a11y-aria-hidden-focus": { domains: ["jsx", "html"] },
-  "dsaf/a11y-no-distracting-elements": { domains: ["jsx", "html"] },
   "dsaf/a11y-media-has-caption": { domains: ["jsx", "html"] },
   "dsaf/a11y-frame-title": { domains: ["jsx", "html"] },
   "dsaf/a11y-no-duplicate-id": { domains: ["jsx", "html"] },
@@ -240,19 +237,9 @@ export const RULE_DOMAIN_META = {
   "dsaf/a11y-landmark-unique": { domains: ["jsx", "html"] },
   "dsaf/a11y-landmark-main": { domains: ["jsx", "html"] },
   "dsaf/a11y-heading-order": { domains: ["jsx", "html"] },
-  "dsaf/a11y-html-lang-valid": { domains: ["jsx", "html"] },
-  "dsaf/a11y-meta-viewport": { domains: ["jsx", "html"] },
-  "dsaf/a11y-meta-refresh": { domains: ["jsx", "html"] },
-  "dsaf/a11y-heading-has-content": { domains: ["jsx", "html"] },
-  "dsaf/a11y-mouse-events-have-key-events": { domains: ["jsx", "html"] },
-  "dsaf/a11y-area-alt": { domains: ["jsx", "html"] },
-  "dsaf/a11y-role-img-name": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-allowed-attr": { domains: ["jsx", "html"] },
-  "dsaf/a11y-object-alt": { domains: ["jsx", "html"] },
-  "dsaf/a11y-listitem": { domains: ["jsx", "html"] },
-  "dsaf/a11y-td-headers-attr": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-hidden-body": { domains: ["jsx", "html"] },
 };
+
+export const RULE_DOMAIN_META = mergeModuleEntries(LEGACY_RULE_DOMAIN_META, MODULE_RULES, domainEntryOf, "RULE_DOMAIN_META");
 
 const TIER_ORDER = { floor: 0, reflex: 1, finish: 2 };
 
@@ -1596,6 +1583,11 @@ function runSelfTest() {
     }
     for (const ruleId of Object.keys(RULE_DOMAIN_META)) {
       assert.ok(Object.hasOwn(RULE_CATALOG, ruleId), `Orphan RULE_DOMAIN_META entry for ${ruleId}`);
+    }
+    // Domains and context flags are the values meta.domains / meta.requiresContext accept (rule-api.mjs).
+    for (const [ruleId, meta] of Object.entries(RULE_DOMAIN_META)) {
+      assert.deepEqual(meta.domains.filter((d) => !RULE_DOMAINS.includes(d)), [], `${ruleId}: unknown domain`);
+      assert.deepEqual(Object.keys(meta.requiresContext || {}).filter((k) => !RULE_CONTEXT_FLAGS.includes(k)), [], `${ruleId}: unknown context flag`);
     }
 
     // 1. Build realistic synthetic Mode C repo with tokens, DESIGN.md, DS components, RTL, and guardrails

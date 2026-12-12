@@ -14,12 +14,14 @@
  *      `rgba(#fff, .5)` or `color.adjust()` need a literal at compile time).
  * `audit-tokens.mjs` computes rules 1 to 4 where it computes the token match and stores the result on the finding as
  * `tokenFix`; `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and re-checks the position on
- * the file it is about to write, with the same functions.
+ * the file it is about to write, with the same functions. `findingFixPlannable` extends the same finding-level
+ * contract to `dsaf/focus-outline-keyboard-only`, whose rule is fixable but whose CSS `:focus` findings are not.
  * Zero external dependencies.
  */
 
 import { extractRealStyleBlocks, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
+import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 
 export const TOKEN_FIX_RULES = new Set(["dsaf/hardcoded-color", "dsaf/named-color"]);
 export const TOKEN_FIX_NEAR_FLAG = "--allow-near";
@@ -43,6 +45,40 @@ export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
       typeof tf.replacement === "string" &&
       (tf.match === "exact" || (allowNear && tf.match === "near"))
   );
+}
+
+// Rules whose findings say, on their own, whether `dsaf fix` patches them (a rule-level `fixable` flag cannot):
+// the token rules through `tokenFix`, and `dsaf/focus-outline-keyboard-only` through the form its message reports.
+// `dsaf/no-transition-all` and `dsaf/no-100vw` are not here: their CSS, inline-style-attribute and JSX style-object
+// findings share one message, so their fixable form cannot be told from the finding without running the planner.
+export const FOCUS_KEYBOARD_ONLY_RULE = "dsaf/focus-outline-keyboard-only";
+export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE]);
+
+/**
+ * True when `dsaf fix` patches this `dsaf/focus-outline-keyboard-only` finding: a Tailwind class or `@apply` token
+ * whose utility is a ring (`focus:ring-2` becomes `focus-visible:ring-2`). CSS `:focus` rules and `focus:outline-*`
+ * tokens are manual.
+ */
+export function isFocusKeyboardOnlyFixPlannable(finding) {
+  if (finding?.ruleId !== FOCUS_KEYBOARD_ONLY_RULE) return false;
+  const m = /utility `([^`\n]{1,300})` triggers on mouse click/.exec(String(finding.message || ""));
+  if (!m) return false;
+  const tok = m[1];
+  const parts = splitTwTokenParts(tok);
+  if (!parts.valid || !/^(?:inset-)?ring(?:-|$)/i.test(parts.core)) return false;
+  const segs = splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, parts.coreStart - 1)));
+  return segs.some((s) => s.seg.replace(/^!+/, "").toLowerCase() === "focus");
+}
+
+/**
+ * Finding-level fix predicate shared by the `dsaf check` hint and the `dsaf fix` planner: true or false for the rules
+ * in FINDING_LEVEL_FIX_RULES, null for other rules (only their rule-level `fixable` flag decides).
+ */
+export function findingFixPlannable(finding, { allowNear = false } = {}) {
+  const id = finding?.ruleId;
+  if (TOKEN_FIX_RULES.has(id)) return isTokenFixPlannable(finding, { allowNear });
+  if (id === FOCUS_KEYBOARD_ONLY_RULE) return isFocusKeyboardOnlyFixPlannable(finding);
+  return null;
 }
 
 /** The literal a color finding reports: the first backticked span of its message. */

@@ -14,6 +14,8 @@ export default defineRule({
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
+    domains: ["jsx", "html"],
+    personaGroup: "motion-media",
   },
   create(context) {
     return {

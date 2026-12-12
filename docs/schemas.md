@@ -64,7 +64,7 @@ When a `--json` invocation fails with exit code `2` or `3` prior to producing re
 | `dsaf-inspect/1` | `schemas/dsaf-inspect-1.schema.json` | `dsaf inspect <target>/index.html --selector h1 --json` (requires Playwright) |
 | `dsaf-runtime-actions/1` | `schemas/dsaf-runtime-actions-1.schema.json` | User-authored input for `dsaf runtime --actions <file>` ([Action States](configuration.md#action-states-for-dsaf-runtime)); closed schema rejecting unknown step keys |
 
-`dsaf integrity --json` executes all embedded script self-tests (~2 minutes) and runs under `DSAF_SCHEMA_SLOW=1`. Browser schemas (`dsaf-runtime/2`, `dsaf-inspect/1`) validate when Playwright is resolvable via `NODE_PATH`.
+`dsaf integrity --json` executes all embedded script self-tests (~4 minutes) and runs under `DSAF_SCHEMA_SLOW=1`. Browser schemas (`dsaf-runtime/2`, `dsaf-inspect/1`) validate when Playwright is resolvable via `NODE_PATH`.
 
 ## Formats outside this directory
 

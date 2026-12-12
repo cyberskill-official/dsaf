@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { isTokenFixPlannable, TOKEN_FIX_RULES } from "./token-fix.mjs";
+import { findingFixPlannable } from "./token-fix.mjs";
 import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
@@ -28,6 +28,8 @@ import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadE
 import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
+import { MODULE_RULES } from "./rule-registry.mjs";
+import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, parseArgs as parseRuntimeArgs, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
@@ -348,58 +350,52 @@ function loadOrGeneratePersonas(target, recon) {
   return { source: "generated:auto", list: gen.personas || [] };
 }
 
+/**
+ * Persona groups as [name, rule-id pattern, persona-text pattern], in the order the rule-id patterns are tried (names:
+ * RULE_PERSONA_GROUPS in rule-api.mjs). A built-in module rule that sets `meta.personaGroup` takes that group instead.
+ */
+export const PERSONA_GROUP_PATTERNS = [
+  ["runtime", /(runtime-check|runtime-disabled-hover|runtime-disabled-cursor|runtime-modal-stack|runtime-forced-colors|runtime-focus-obscured|runtime-label-in-name|runtime-pointer-cancellation|runtime-wai-aria-fail|runtime-broken-image|runtime-script-error|runtime-focus-pixel-fail|runtime-text-spacing-clip|runtime-zoom-200-clip|runtime-reflow-400-overflow|runtime-ios-input-zoom|runtime-invalid-disabled-distinction|runtime-zero-js-fail)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/],
+  ["tables", /(runtime-table-headers|a11y-table-headers)/, /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/],
+  ["language", /a11y-html-has-lang/, /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/],
+  ["motion-media", /a11y-media-has-caption/, /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/],
+  ["zoom", null, /low-vision|mobile|390|responsive|zoom|screen reader|conformance/],
+  ["forms", /(a11y-label|a11y-select-name|a11y-autocomplete-valid)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/],
+  ["a11y", /a11y-/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/],
+  ["theme-runtime", /(runtime-dark-light-patch|runtime-theme-scope-leak)/, /contrast|dark|token|conformance|low-vision|theme/],
+  ["i18n-text", /runtime-diacritic-clip|bilingual-parity-gap/, /international|localization|rtl|diacritic|typography|conformance/],
+  ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
+  ["brand", /(design-md-contrast-fail|design-md-broken-ref|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
+  ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
+  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
+  ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
+  ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],
+  ["color-token", /(hardcoded-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/, /contrast|dark|token|conformance|low-vision|theme/],
+  ["adoption", /(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/, /adoption|consumer|conformance|drift|maintainer|governance|token/],
+  ["stories", /(story-coverage-gap|component-parity-gap)/, /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
+  ["governance", /(waiver-receipt-drift|new-drift-finding|ci-soft-skip|provenance-stale)/, /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
+  ["token-drift", /(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/, /token|conformance|drift|consumer|visual|maintainer|governance/],
+  ["motion", /(transition|layout-transition|autoplay|hidden-at-rest|motion)/, /motion|low-vision|keyboard|visitor|resilience/],
+];
+const PERSONA_TEXT_BY_GROUP = new Map(PERSONA_GROUP_PATTERNS.map(([name, , textRe]) => [name, textRe]));
+// Keyed by the rule name without its namespace, so `dsaf/<name>` and the same name from another engine route alike.
+const MODULE_PERSONA_GROUP = new Map(MODULE_RULES.filter((r) => r.meta.personaGroup).map((r) => [r.meta.id.slice(r.meta.id.indexOf("/") + 1), r.meta.personaGroup]));
+
+/** Persona group of a rule id: the module rule's `meta.personaGroup`, else the first group whose rule-id pattern matches; or null. */
+export function personaGroupOf(ruleId) {
+  const rule = String(ruleId || "").toLowerCase();
+  return MODULE_PERSONA_GROUP.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? PERSONA_GROUP_PATTERNS.find(([, ruleRe]) => ruleRe && ruleRe.test(rule))?.[0] ?? null;
+}
+
 export function mapFindingToPersonas(finding, personas = []) {
-  const rule = String(finding?.ruleId || "").toLowerCase();
+  const group = personaGroupOf(finding?.ruleId);
+  const textRe = group ? PERSONA_TEXT_BY_GROUP.get(group) : null;
   const matchedIds = [];
+  if (!textRe) return matchedIds;
   for (const p of personas) {
     const text = `${p.axis || ""} ${p.name || ""} ${(Array.isArray(p.expectations) ? p.expectations : []).join(" ")} ${(Array.isArray(p.failureModes) ? p.failureModes : []).join(" ")} ${p.source || ""}`.toLowerCase();
-    let hit = false;
-    if (/(runtime-check|runtime-disabled-hover|runtime-disabled-cursor|runtime-modal-stack|runtime-forced-colors|runtime-focus-obscured|runtime-label-in-name|runtime-pointer-cancellation|runtime-wai-aria-fail|runtime-broken-image|runtime-script-error|runtime-focus-pixel-fail|runtime-text-spacing-clip|runtime-zoom-200-clip|runtime-reflow-400-overflow|runtime-ios-input-zoom|runtime-invalid-disabled-distinction|runtime-zero-js-fail)/.test(rule)) {
-      hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/.test(text);
-    } else if (/(runtime-table-headers|a11y-table-headers|a11y-td-headers-attr)/.test(rule)) {
-      hit = /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/.test(text);
-    } else if (/a11y-html-(?:has-lang|lang-valid)/.test(rule)) {
-      hit = /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/.test(text);
-    } else if (/(a11y-no-distracting-elements|a11y-media-has-caption)/.test(rule)) {
-      hit = /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/.test(text);
-    } else if (/a11y-meta-viewport/.test(rule)) {
-      hit = /low-vision|mobile|390|responsive|zoom|screen reader|conformance/.test(text);
-    } else if (/(a11y-label|a11y-select-name|a11y-autocomplete-valid)/.test(rule)) {
-      hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/.test(text);
-    } else if (/a11y-/.test(rule)) {
-      hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/.test(text);
-    } else if (/(runtime-dark-light-patch|runtime-theme-scope-leak)/.test(rule)) {
-      hit = /contrast|dark|token|conformance|low-vision|theme/.test(text);
-    } else if (/runtime-diacritic-clip|bilingual-parity-gap/.test(rule)) {
-      hit = /international|localization|rtl|diacritic|typography|conformance/.test(text);
-    } else if (/regression-detected/.test(rule)) {
-      hit = /maintainer|governance|conformance|consumer|visual|keyboard/.test(text);
-    } else if (/(design-md-contrast-fail|design-md-broken-ref|brand-drift-fail)/.test(rule)) {
-      hit = /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/.test(text);
-    } else if (/(craft-|slop-ai-tell|multipage-inconsistency)/.test(rule)) {
-      hit = /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/.test(text);
-    } else if (/(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|llms-txt-missing)/.test(rule)) {
-      hit = /maintainer|governance|conformance|motion|rtl|focus|contrast/.test(text);
-    } else if (/(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/.test(rule)) {
-      hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/.test(text);
-    } else if (/no-100vw/.test(rule)) {
-      hit = /mobile|390|responsive|table|overflow|hybrid/.test(text);
-    } else if (/no-physical-properties/.test(rule)) {
-      hit = /international|localization|rtl|diacritic|conformance/.test(text);
-    } else if (/(hardcoded-color|named-color|style-object-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/.test(rule)) {
-      hit = /contrast|dark|token|conformance|low-vision|theme/.test(text);
-    } else if (/(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/.test(rule)) {
-      hit = /adoption|consumer|conformance|drift|maintainer|governance|token/.test(text);
-    } else if (/(story-coverage-gap|component-parity-gap)/.test(rule)) {
-      hit = /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/.test(text);
-    } else if (/(waiver-receipt-drift|new-drift-finding|ci-soft-skip|provenance-stale)/.test(rule)) {
-      hit = /maintainer|governance|conformance|drift|consumer|compliance|baseline/.test(text);
-    } else if (/(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/.test(rule)) {
-      hit = /token|conformance|drift|consumer|visual|maintainer|governance/.test(text);
-    } else if (/(transition|layout-transition|autoplay|hidden-at-rest|motion)/.test(rule)) {
-      hit = /motion|low-vision|keyboard|visitor|resilience/.test(text);
-    }
-    if (hit) matchedIds.push(p.id);
+    if (textRe.test(text)) matchedIds.push(p.id);
   }
   return matchedIds;
 }
@@ -2115,13 +2111,16 @@ export function renderCheckSummary(summary) {
   }
   // `fix --dry-run` is suggested only when a reported finding would be planned by it: its rule has an automatic fix
   // (rule-metadata.mjs `fixable`) and, like fix-floor.mjs, the finding is Floor or was not demoted by the profile or
-  // config. A hardcoded color is planned only when its own `tokenFix` marker says so (token-fix.mjs, the predicate
-  // fix-floor.mjs uses). The planner itself does not run here, so `check` stays as fast as before.
-  const fixableCount = findings.filter((f) =>
-    TOKEN_FIX_RULES.has(f?.ruleId)
-      ? !f.demotedBy && isTokenFixPlannable(f)
-      : RULE_METADATA[f?.ruleId]?.fixable === true && (f.tier === "floor" || !f.demotedBy)
-  ).length;
+  // config. For rules whose findings tell their own fixable form (a hardcoded color's `tokenFix` marker, a
+  // focus-outline-keyboard-only Tailwind ring token versus a CSS `:focus` rule), the finding-level predicate
+  // fix-floor.mjs plans with decides (token-fix.mjs `findingFixPlannable`). The planner itself does not run here, so
+  // `check` stays as fast as before.
+  const fixableCount = findings.filter((f) => {
+    const own = findingFixPlannable(f);
+    if (own === false) return false;
+    if (own === true) return f.tier === "floor" || !f.demotedBy;
+    return RULE_METADATA[f?.ruleId]?.fixable === true && (f.tier === "floor" || !f.demotedBy);
+  }).length;
   if (fixableCount > 0) {
     const profileArg = summary.profile && summary.profile !== DEFAULT_GATE_PROFILE ? ` --profile ${summary.profile}` : "";
     lines.push(`Next: run \`npx @cyberskill/dsaf fix ${targetArg} --dry-run${profileArg}\` to preview safe automatic fixes (${fixableCount} reported finding${fixableCount === 1 ? " has" : "s have"} one).`);
@@ -2339,6 +2338,15 @@ function runSelfTest() {
       assert.doesNotMatch(hintFor([colorF]), /--dry-run/, "a color finding without a marker is not planned");
       assert.doesNotMatch(hintFor([{ ...safeExact, tokenFix: { ...safeExact.tokenFix, match: "near" } }]), /--dry-run/, "near matches need --allow-near");
       assert.doesNotMatch(hintFor([{ ...colorF, tokenFix: { match: "exact", safe: false, reason: "ambiguous" } }]), /--dry-run/, "a skipped token match is not counted");
+      // focus-outline-keyboard-only: only the Tailwind/@apply ring forms fix-floor.mjs patches are counted.
+      const focF = (message) => ({ tier: "reflex", ruleId: "dsaf/focus-outline-keyboard-only", file: "src/a.tsx", line: 1, message });
+      const focCss = focF("CSS `:focus` sets visible focus styling on `.btn:focus` without a `:focus-visible` sibling.");
+      const focOutline = focF("Focus utility `focus:outline-2` triggers on mouse click without `focus-visible:` sibling; use `focus-visible:*`.");
+      const focRing = focF("Focus utility `focus:ring-2` triggers on mouse click without `focus-visible:` sibling; use `focus-visible:*`.");
+      const focApply = focF("`@apply` focus utility `focus:ring-blue-500` triggers on mouse click; use `focus-visible:*`.");
+      assert.doesNotMatch(hintFor([focCss, focOutline]), /--dry-run/, "CSS :focus rules and focus:outline-* tokens are manual, so no fix hint");
+      assert.match(hintFor([focCss, focOutline, focRing, focApply]), /fix \S+ --dry-run.*\(2 reported findings have one\)/, "only ring tokens are counted");
+      assert.doesNotMatch(hintFor([{ ...focRing, demotedBy: "profile:wcag22-aa" }]), /--dry-run/, "a demoted ring finding is not counted");
     }
     {
       // DSAF never rescans its own output: scan, audit with --html into a non-default directory, scan again.
@@ -3018,6 +3026,14 @@ function runSelfTest() {
       );
       assert.equal(existsSync(r37AbortOut), false, "R36 A1-L1: mismatched weights must not create --out");
 
+      // Persona groups: the pattern table names exactly RULE_PERSONA_GROUPS (the values meta.personaGroup accepts), in order,
+      // and module rules route by meta.personaGroup (dsaf/a11y-meta-viewport matches no rule-id pattern).
+      {
+        assert.deepEqual(PERSONA_GROUP_PATTERNS.map(([name]) => name), [...RULE_PERSONA_GROUPS]);
+        assert.equal(personaGroupOf("dsaf/a11y-meta-viewport"), "zoom");
+        assert.equal(personaGroupOf("DSAF/Named-Color"), "color-token");
+        assert.equal(personaGroupOf("dsaf/a11y-area-alt"), "a11y", "a module rule without personaGroup routes by its id");
+      }
       // Round 42 (R41-A3-M4 mapFindingToPersonas coverage for guardrail & waiver rules):
       const r42Personas = [
         { id: "P01", name: "Checkout Flow Visitor", axis: "layout", expectations: ["responsive layout"] },

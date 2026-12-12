@@ -10,8 +10,7 @@ import { existsSync, readdirSync, readFileSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { isDirectCliEntry } from "./ci-report.mjs";
-import { CLI_COMMANDS, cliUsage } from "./command-manifest.mjs";
+import { CLI_COMMANDS, cliUsage, isDirectCliEntry } from "./command-manifest.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
@@ -39,25 +38,8 @@ const REQUIRED_FILES = [
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
+  "scripts/rule-registry.mjs",
   "scripts/rules/index.mjs",
-  "scripts/rules/a11y-area-alt.mjs",
-  "scripts/rules/a11y-aria-allowed-attr.mjs",
-  "scripts/rules/a11y-aria-hidden-body.mjs",
-  "scripts/rules/a11y-heading-has-content.mjs",
-  "scripts/rules/a11y-html-lang-valid.mjs",
-  "scripts/rules/a11y-listitem.mjs",
-  "scripts/rules/a11y-meta-refresh.mjs",
-  "scripts/rules/a11y-meta-viewport.mjs",
-  "scripts/rules/a11y-mouse-events-have-key-events.mjs",
-  "scripts/rules/a11y-no-distracting-elements.mjs",
-  "scripts/rules/a11y-object-alt.mjs",
-  "scripts/rules/a11y-role-img-name.mjs",
-  "scripts/rules/a11y-td-headers-attr.mjs",
-  "scripts/rules/named-color.mjs",
-  "scripts/rules/off-scale-font-size.mjs",
-  "scripts/rules/off-scale-spacing.mjs",
-  "scripts/rules/off-scale-z-index.mjs",
-  "scripts/rules/style-object-color.mjs",
   "scripts/js-style-objects.mjs",
   "scripts/setup.mjs",
   "scripts/update-check.mjs",
@@ -81,10 +63,19 @@ const REQUIRED_FILES = [
   "scripts/generate-guardrails.mjs",
   "scripts/ci-report.mjs",
   "scripts/dsaf-hook.mjs",
+  "scripts/dsaf-hook-selftest.mjs",
   "scripts/install-skill.mjs",
   "scripts/doctor.mjs",
   "scripts/check-integrity.mjs",
 ];
+
+/**
+ * Rule files that `rules/index.mjs` registers (`export { default as x } from "./<file>.mjs";`), as skill-relative paths.
+ * The rule files are required through the index, so registering a rule there is all REQUIRED_FILES needs.
+ */
+export function registeredRuleFiles(indexSource) {
+  return [...String(indexSource).matchAll(/^export\s*\{\s*default\s+as\s+[A-Za-z_$][\w$]*\s*\}\s*from\s*"\.\/([a-z0-9][a-z0-9-]*\.mjs)";/gm)].map((m) => `scripts/rules/${m[1]}`);
+}
 
 export function findContamination(text) {
   const s = String(text || "");
@@ -237,6 +228,20 @@ function main() {
       process.exit(1);
     }
   }
+  const ruleFiles = registeredRuleFiles(readFileSync(join(SKILL_DIR, "scripts/rules/index.mjs"), "utf8"));
+  for (const rel of ruleFiles) {
+    if (!existsSync(join(SKILL_DIR, rel))) {
+      console.error(`ERROR: missing required file skill/${rel} (registered in skill/scripts/rules/index.mjs)`);
+      process.exit(1);
+    }
+  }
+  const strayRuleFiles = readdirSync(join(SKILL_DIR, "scripts/rules"))
+    .filter((name) => name.endsWith(".mjs") && name !== "index.mjs" && !ruleFiles.includes(`scripts/rules/${name}`))
+    .sort();
+  if (strayRuleFiles.length > 0) {
+    console.error(`ERROR: skill/scripts/rules/${strayRuleFiles[0]} is not registered in skill/scripts/rules/index.mjs (add export { default as <name> } from "./<file>.mjs"; there, or move a helper module out of rules/)`);
+    process.exit(1);
+  }
   const skillMd = readFileSync(join(SKILL_DIR, "SKILL.md"), "utf8");
   const fmMatch = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMd);
   if (!fmMatch || !/^name:[ \t]*(?:["']dsaf["']|dsaf)(?:[ \t]+#.*)?[ \t]*$/m.test(fmMatch[1])) {
@@ -295,6 +300,7 @@ function main() {
     "worker-pool.mjs",
     "term-safe.mjs",
     "rule-api.mjs",
+    "rule-registry.mjs",
     "recon.mjs",
     "generate-personas.mjs",
     "generate-html-report.mjs",

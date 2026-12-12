@@ -5,6 +5,9 @@ import { attrHasValue, attrIsTrue, attrValue, defineRule } from "../rule-api.mjs
 const CONTENT_ATTR_RE = /^(?:dangerouslysetinnerhtml|innerhtml|innertext|textcontent|children|v-html|v-text|v-t|x-html|x-text|\[[^\]]+\])$/;
 // In plain HTML, Vue and Svelte templates, an `id`, `data-*` or htmx attribute marks an element that script fills in.
 const SCRIPT_TARGET_ATTR_RE = /^(?:id|data-[\w-]*|hx-[\w-]*)$/;
+// In any file, an element handle (JSX `ref`, Vue `ref`/`:ref`, Svelte `bind:this`) or `contenteditable` means content
+// can be written at runtime, so an empty heading in the markup is not evidence of an empty heading on the page.
+const RUNTIME_FILLED_ATTR_RE = /^(?:ref|this|contenteditable)$/;
 const PRESENTATIONAL = new Set(["presentation", "none"]);
 
 function firstRole(node) {
@@ -52,6 +55,7 @@ export default defineRule({
     fixable: false,
     maturity: "experimental",
     since: "2026.12.5",
+    domains: ["jsx", "html"],
   },
   create(context) {
     const markupTemplate = /\.(?:html?|vue|svelte|astro)$/i.test(context.filePath || "");
@@ -66,7 +70,7 @@ export default defineRule({
         if (attrIsTrue(byBase.get("aria-hidden")) || byBase.get("aria-hidden")?.isDynamic) return;
         if (attrHasValue(byBase.get("aria-label")) || attrHasValue(byBase.get("aria-labelledby")) || attrHasValue(byBase.get("title"))) return;
         const names = [...byBase.keys()];
-        if (names.some((k) => CONTENT_ATTR_RE.test(k))) return;
+        if (names.some((k) => CONTENT_ATTR_RE.test(k) || RUNTIME_FILLED_ATTR_RE.test(k))) return;
         if (markupTemplate && names.some((k) => SCRIPT_TARGET_ATTR_RE.test(k))) return;
         if (context.hasTextContent(node) || hasNamedDescendant(node)) return;
         const label = isHeadingTag ? `<${node.tag}>` : `<${node.tag} role="heading">`;

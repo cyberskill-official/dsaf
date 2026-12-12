@@ -5,7 +5,8 @@
  * The older rules are still inline branches in dsaf-hook.mjs and move here one at a time.
  *
  *   meta            the RULE_CATALOG + RULE_METADATA shape: id, tier, defaultLevel, shortDescription, help,
- *                   basis, standards, rationale, fixable, maturity, since
+ *                   basis, standards, rationale, fixable, maturity, since; plus routing (domains, required for built-in
+ *                   rules; requiresContext) and personaGroup. Built-in rules' catalog entries derive from it (rule-registry.mjs).
  *   create(context) returns handlers by scan surface. Surfaces wired today:
  *                     element(node)  once per native HTML element (HTML, JSX, Vue/Svelte templates), in document order
  *                                    (custom components and raw <script> contents are skipped).
@@ -33,6 +34,18 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const META_KEYS = ["id", "tier", "defaultLevel", "shortDescription", "help", "basis", "standards", "rationale", "fixable", "maturity", "since"];
+/** File domains a rule applies to (`meta.domains`, routed by `dsaf rules --for`; RULE_DOMAIN_META in ds-manifest.mjs). */
+export const RULE_DOMAINS = Object.freeze(["tokens", "design-md", "css", "jsx", "html", "config"]);
+/** Repository context a rule needs before `dsaf rules` lists it (`meta.requiresContext`, each flag `true`). */
+export const RULE_CONTEXT_FLAGS = Object.freeze(["rtl", "semanticTokens", "dsComponents", "dsComponentsOrConfig", "modeS", "designMdOrDomain"]);
+/**
+ * Persona groups of mapFindingToPersonas (audit-pipeline.mjs), in the order their rule-id patterns are tried. A rule whose
+ * id no pattern matches (or matches the wrong group) names its group in `meta.personaGroup`.
+ */
+export const RULE_PERSONA_GROUPS = Object.freeze([
+  "runtime", "tables", "language", "motion-media", "zoom", "forms", "a11y", "theme-runtime", "i18n-text", "regression", "brand",
+  "craft", "design-md-contract", "keyboard", "overflow", "rtl", "color-token", "adoption", "stories", "governance", "token-drift", "motion",
+]);
 const SURFACES = ["element", "declaration"];
 const REGISTRY = new Map();
 const DEFINED_RULES = new WeakSet();
@@ -45,6 +58,18 @@ export function defineRule(rule) {
   if (missing.length > 0) throw new Error(`defineRule(${meta.id}): meta is missing ${missing.join(", ")}`);
   if (!["floor", "reflex", "finish"].includes(meta.tier)) throw new Error(`defineRule(${meta.id}): meta.tier must be floor, reflex or finish`);
   if (!["error", "warning", "note"].includes(meta.defaultLevel)) throw new Error(`defineRule(${meta.id}): meta.defaultLevel must be error, warning or note`);
+  if (meta.domains !== undefined && (!Array.isArray(meta.domains) || meta.domains.length === 0 || meta.domains.some((d) => !RULE_DOMAINS.includes(d)) || new Set(meta.domains).size !== meta.domains.length)) {
+    throw new Error(`defineRule(${meta.id}): meta.domains must be a non-empty array of distinct ${RULE_DOMAINS.join(", ")}`);
+  }
+  if (meta.requiresContext !== undefined) {
+    const ctx = meta.requiresContext;
+    if (!ctx || typeof ctx !== "object" || Array.isArray(ctx) || Object.keys(ctx).length === 0 || Object.entries(ctx).some(([k, v]) => !RULE_CONTEXT_FLAGS.includes(k) || v !== true)) {
+      throw new Error(`defineRule(${meta.id}): meta.requiresContext must be an object of ${RULE_CONTEXT_FLAGS.join(", ")} set to true`);
+    }
+  }
+  if (meta.personaGroup !== undefined && !RULE_PERSONA_GROUPS.includes(meta.personaGroup)) {
+    throw new Error(`defineRule(${meta.id}): meta.personaGroup must be one of ${RULE_PERSONA_GROUPS.join(", ")}`);
+  }
   if (rule.properties !== undefined && (!Array.isArray(rule.properties) || rule.properties.some((p) => typeof p !== "string" || p !== p.toLowerCase()))) {
     throw new Error(`defineRule(${meta.id}): properties must be an array of lowercase CSS property names`);
   }
@@ -141,6 +166,23 @@ export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
   return out;
 }
 
+/**
+ * Ids of the `rules` (default: registered) of `tier` that the per-file scan of `dsaf check` and `dsaf hook check` evaluates:
+ * element rules, and declaration rules that read `js-object` (the token scan feeds the other sources). dsaf-hook.mjs adds
+ * them to its evaluated-rule lists, so a `dsaf-ignore` of such a rule that waives nothing is reported as unused.
+ */
+export function fileScanRuleIds(tier, rules = registeredRules()) {
+  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, report() {} };
+  const out = [];
+  for (const rule of rules) {
+    if (rule.meta.tier !== tier) continue;
+    const created = rule.create(probe) || {};
+    const readsJsObjects = typeof created.declaration === "function" && (!rule.sources || rule.sources.includes("js-object"));
+    if (typeof created.element === "function" || readsJsObjects) out.push(rule.meta.id);
+  }
+  return out;
+}
+
 const SCALE_FIELDS = ["scaleClass", "nearestToken", "scaleCandidates", "scaleDistance", "scaleDistancePx"];
 
 function createHandlers(surface, host, ruleIds = []) {
@@ -199,17 +241,23 @@ async function runSelfTest() {
   assert.throws(() => defineRule({ meta: { ...meta, rationale: undefined }, create() {} }), /missing rationale/);
   assert.throws(() => defineRule({ meta: { ...meta, tier: "blocker" }, create() {} }), /meta\.tier/);
 
-  // Built-in rules are registered by rules/index.mjs, and their meta must equal the catalogue entry (docs and SARIF read the catalogue).
+  // Routing and persona fields are optional for defineRule and validated when present.
+  assert.throws(() => defineRule({ meta: { ...meta, domains: [] }, create() {} }), /meta\.domains/);
+  assert.throws(() => defineRule({ meta: { ...meta, domains: ["css", "scss"] }, create() {} }), /meta\.domains/);
+  assert.throws(() => defineRule({ meta: { ...meta, domains: ["css", "css"] }, create() {} }), /meta\.domains/);
+  assert.throws(() => defineRule({ meta: { ...meta, requiresContext: { rtl: false } }, create() {} }), /meta\.requiresContext/);
+  assert.throws(() => defineRule({ meta: { ...meta, requiresContext: { darkMode: true } }, create() {} }), /meta\.requiresContext/);
+  assert.throws(() => defineRule({ meta: { ...meta, personaGroup: "everyone" }, create() {} }), /meta\.personaGroup/);
+  assert.equal(defineRule({ meta: { ...meta, domains: ["css"], requiresContext: { rtl: true }, personaGroup: "rtl" }, create() {} }).meta.personaGroup, "rtl");
+
+  // Built-in rules are registered by rules/index.mjs. Their catalog entries are derived from meta (rule-registry.mjs --self-test).
   const { BUILTIN_RULES } = await import("./rules/index.mjs");
-  const { RULE_CATALOG } = await import("./ci-report.mjs");
   assert.ok(BUILTIN_RULES.length >= 1);
   assert.deepEqual(registeredRules().map((r) => r.meta.id), BUILTIN_RULES.map((r) => r.meta.id));
-  for (const rule of BUILTIN_RULES) {
-    const entry = RULE_CATALOG[rule.meta.id];
-    assert.ok(entry, `${rule.meta.id} is not in RULE_CATALOG`);
-    for (const key of META_KEYS) assert.deepEqual(rule.meta[key], entry[key], `${rule.meta.id}: meta.${key} differs from RULE_CATALOG / RULE_METADATA`);
-  }
+  for (const rule of BUILTIN_RULES) assert.ok(Array.isArray(rule.meta.domains), `${rule.meta.id}: built-in rules declare meta.domains`);
   assert.throws(() => registerRule(BUILTIN_RULES[0]), /already registered/);
+  assert.ok(fileScanRuleIds("floor").includes("dsaf/a11y-no-distracting-elements"));
+  assert.deepEqual(fileScanRuleIds("reflex"), ["dsaf/style-object-color"], "only js-object declaration rules join the file scan's Reflex list");
 
   // A rule registered from outside takes part in the same visit; findings carry meta's id, tier and level.
   registerRule({ meta, create: (ctx) => ({ element: (node) => node.tag === "foo" && ctx.report({ node, message: `no <foo> in ${ctx.filePath}` }) }) });
@@ -321,5 +369,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.exit(1);
     });
   }
-  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, elementVisitor, declarationVisitor, declarationPropertyFilter, attrValue, attrHasValue, attrIsTrue (docs/writing-a-rule.md).");
+  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, fileScanRuleIds, elementVisitor, declarationVisitor, declarationPropertyFilter, attrValue, attrHasValue, attrIsTrue (docs/writing-a-rule.md).");
 }

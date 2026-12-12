@@ -52,6 +52,8 @@ export default defineRule({
     fixable: false,
     maturity: "experimental",
     since: "2026.12.5",
+    domains: ["jsx", "html"],
+    personaGroup: "language",
   },
   create(context) {
     return {

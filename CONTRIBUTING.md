@@ -12,12 +12,14 @@ Thank you for helping improve DSAF. Please review the guidelines below before su
 DSAF has zero npm runtime dependencies in the root package and requires **Node.js 20 or later**.
 
 ```bash
-npm test                                    # Full repository integrity and test suite (~2 minutes)
+npm test                                    # Full repository integrity and test suite (~8 minutes)
 node skill/scripts/<script>.mjs --self-test # Run a single script's self-test suite
 node benchmarks/accuracy/run-act.mjs --check # Verify W3C ACT accuracy does not regress
 node benchmarks/accuracy/run-forensic.mjs --check # Verify forensic static accuracy does not regress
 node benchmarks/design-system/run.mjs --check # Verify design-system drift detection does not regress
 ```
+
+Most scripts keep their `--self-test` suite inside the script. The edit-time hook is the exception: its suite lives in `skill/scripts/dsaf-hook-selftest.mjs`, which `dsaf-hook.mjs` loads only for `--self-test`, so normal hook runs never parse it. Add hook assertions there; the suite receives the hook's internal functions through the object built in `runSelfTest()` in `dsaf-hook.mjs`, so a new internal a test needs is added to that object and to the destructured parameter list. Both files ship in the package, and `dsaf integrity` requires both.
 
 Browser verification tests resolve `playwright` and `axe-core` externally (set `NODE_PATH` to a directory containing both packages).
 
@@ -27,7 +29,7 @@ The documentation website is a standalone VitePress application under `docs/` wi
 
 1. **Test coverage:** Include at least one failing fixture and one clean control fixture for any rule change (in `tests/rules/`, the script's `--self-test`, or `benchmarks/accuracy/`).
 2. **New rule maturity:** New gating rules ship with `maturity: "experimental"` for at least one release before blocking outside `--profile strict`. See [Writing a Rule](docs/writing-a-rule.md).
-3. **Rule metadata and reference docs:** Register metadata in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`, then regenerate `docs/rules-reference.md` via `node scripts/generate-rule-docs.mjs`.
+3. **Rule metadata and reference docs:** A rule module (`skill/scripts/rules/`) carries its own metadata in `meta` and is registered with one line in `skill/scripts/rules/index.mjs`; legacy inline rules keep hand-written entries in `skill/scripts/rule-metadata.mjs`, `RULE_CATALOG`, and `RULE_DOMAIN_META`. Then regenerate `docs/rules-reference.md` and the quoted rule counts via `node scripts/generate-rule-docs.mjs`.
 4. **Release notes:** Add an entry in `RELEASE_NOTES.md`; changes affecting what blocks a gate belong under "Behaviour change".
 5. **Checks passing:** `npm test`, `node benchmarks/accuracy/run-act.mjs --check`, `node benchmarks/accuracy/run-forensic.mjs --check`, and `node benchmarks/design-system/run.mjs --check` must pass cleanly.
 

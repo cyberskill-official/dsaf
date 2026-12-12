@@ -96,7 +96,7 @@ import {
   stripQuotedAttrValues,
 } from "./dsaf-hook.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { buildTokenFixEdits, isTokenFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
+import { buildTokenFixEdits, findingFixPlannable, isTokenFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
 
 export const FIX_VERSION = "2026.12.5";
 
@@ -1925,7 +1925,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const videoLines = lineSet("dsaf/no-autoplay-unmuted");
   const hoverDisLines = lineSet("dsaf/no-hover-on-disabled");
   const disCurLines = lineSet("dsaf/disabled-cursor");
-  const focKeyLines = lineSet("dsaf/focus-outline-keyboard-only");
+  // Only the finding forms `findingFixPlannable` accepts (Tailwind/`@apply` ring tokens), the same predicate the
+  // `check` hint counts with; CSS `:focus` rules stay in the manual list.
+  const focKeyLines = new Set(
+    wantedFindings.filter((f) => f.ruleId === "dsaf/focus-outline-keyboard-only" && findingFixPlannable(f) === true).map((f) => f.line)
+  );
   const autoFocusLines = lineSet("dsaf/a11y-no-autofocus");
   const posTabLines = lineSet("dsaf/a11y-positive-tabindex");
   const htmlLangLines = lineSet("dsaf/a11y-html-has-lang");
@@ -7282,6 +7286,34 @@ function runSelfTest() {
       const tkScan = scanTarget(tk, {});
       const plannable = tkScan.ciFindings.active.filter((f) => !f.demotedBy && isTokenFixPlannable(f));
       assert.equal(plannable.length, tkPatches.length, `hint predicate (${plannable.length}) must equal planned token patches (${tkPatches.length})`);
+
+      // Same contract for dsaf/focus-outline-keyboard-only: the rule is fixable, but only Tailwind/@apply ring tokens
+      // are patched. CSS `:focus` rules and focus:outline-* tokens must count neither in the hint nor in the plan.
+      const fk = join(scratch, "focus-key-hint");
+      mkdirSync(join(fk, ".git"), { recursive: true });
+      mkdirSync(join(fk, "src"), { recursive: true });
+      writeFileSync(
+        join(fk, "src/Btn.tsx"),
+        [
+          'export const B = () => <button className="px-2 focus:ring-2 focus:ring-blue-500">a</button>;',
+          'export const C = () => <a className="focus:outline-2 focus:outline-blue-500" href="#">b</a>;',
+          'export const D = () => <i className="focus:ring-1 focus:outline-2" tabIndex={0}>c</i>;',
+          "",
+        ].join("\n")
+      );
+      writeFileSync(join(fk, "src/btn.css"), ".btn:focus { outline: 2px solid #1d4ed8; }\n.link { @apply focus:ring-2; }\n");
+      const fkBase = checkTarget(fk, { tier: "all", profile: "strict" });
+      const fkFindings = fkBase.active.filter((f) => f.ruleId === "dsaf/focus-outline-keyboard-only" && !f.demotedBy);
+      assert.ok(fkFindings.some((f) => /^CSS `:focus`/.test(f.message) && findingFixPlannable(f) === false), "CSS :focus finding is not plannable");
+      assert.ok(fkFindings.some((f) => /`focus:outline-2`/.test(f.message) && findingFixPlannable(f) === false), "focus:outline-* finding is not plannable");
+      const fkHint = fkFindings.filter((f) => findingFixPlannable(f) === true);
+      const fkPlan = planFloorFixes(fk, { dsCss: false, profile: "strict", rules: ["focus-outline-keyboard-only"] });
+      const fkPatches = fkPlan.files.flatMap((f) => f.patches.filter((p) => p.ruleId === "dsaf/focus-outline-keyboard-only"));
+      assert.equal(fkHint.length, 4, `focus hint: expected 4 ring-token findings, got ${fkHint.length}`);
+      assert.equal(fkHint.length, fkPatches.length, `focus hint predicate (${fkHint.length}) must equal planned focus patches (${fkPatches.length})`);
+      const fkManual = fkPlan.manualSkipped.filter((m) => m.ruleId === "dsaf/focus-outline-keyboard-only").map((m) => `${m.file}:${m.line}`);
+      // L3's focus:outline-2 is not listed: once its focus:ring-1 sibling becomes focus-visible:, the finding clears.
+      assert.deepEqual([...new Set(fkManual)].sort(), ["src/Btn.tsx:2", "src/btn.css:1"], `focus findings the hint does not count are manual: ${JSON.stringify(fkManual)}`);
 
       // --allow-near adds the near match; --rule hardcoded-color lists novel colors too.
       const nearPlan = planFloorFixes(tk, { dsCss: false, allowNear: true });

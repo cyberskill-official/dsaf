@@ -335,7 +335,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 The published npm package (`package.json#files`) ships only `bin/`, `skill/`, `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
 
-Run the full integrity suite (roughly two minutes, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
+Run the full integrity suite (roughly eight minutes on a recent laptop, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
 
 ```bash
 git clone https://github.com/cyberskill-official/dsaf.git

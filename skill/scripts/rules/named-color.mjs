@@ -106,6 +106,8 @@ export default defineRule({
     fixable: true,
     maturity: "experimental",
     since: "2026.12.5",
+    domains: ["css", "html"],
+    personaGroup: "color-token",
   },
   properties: COLOR_PROPERTIES,
   sources: ["stylesheet", "style-block"], // object values are often data, not styles; see dsaf/style-object-color

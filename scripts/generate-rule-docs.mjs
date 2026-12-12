@@ -2,7 +2,9 @@
 /**
  * Repository-only Spec-from-Config generator (`scripts/generate-rule-docs.mjs`).
  * Generates `docs/rules-reference.md` directly from `RULE_CATALOG` and `RULE_DOMAIN_META`
- * so documentation never drifts from code rules (`--check` exits 1 on drift).
+ * so documentation never drifts from code rules (`--check` exits 1 on drift). It also writes the rule counts quoted in
+ * README.md, docs/ and skill/SKILL.md (COUNT_TARGETS), and refuses to drop a rule id that the committed reference lists
+ * unless `--allow-rule-removal` is given, so a rule lost by accident fails instead of silently shrinking the catalog.
  *
  * Each rule also gets a detail section (the SARIF `helpUri` target): rationale, basis, success criteria, maturity,
  * since, gate profiles, how to configure or waive it, and one invalid + one valid example when
@@ -71,6 +73,57 @@ function escCell(val) {
     .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ")
     .trim();
+}
+
+/** Rule counts of the catalog: { total, floor, reflex, finish }. */
+export function ruleCounts(catalog = RULE_CATALOG) {
+  const counts = { total: 0, floor: 0, reflex: 0, finish: 0 };
+  for (const r of Object.values(catalog)) {
+    const t = String(r.tier || "reflex").toLowerCase();
+    counts.total += 1;
+    counts[t in counts ? t : "reflex"] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Rule counts quoted in prose, as { file, text } where `{total}`, `{floor}`, `{reflex}` and `{finish}` stand for the
+ * numbers. Each text must occur exactly once in its file (with any numbers); the generator rewrites the numbers.
+ * Rewording one of these sentences means updating its entry here.
+ */
+export const COUNT_TARGETS = [
+  { file: "README.md", text: "ships **{total} audit rules**" },
+  { file: "README.md", text: "[Rule Reference ({total} Rules)]" },
+  { file: "docs/index.md", text: "**{total} audit rules** (`{floor}` Floor, `{reflex}` Reflex, `{finish}` Finish)" },
+  { file: "docs/getting-started.md", text: "includes **{total} audit rules**" },
+  { file: "docs/concepts.md", text: "Every one of DSAF's {total} rules" },
+  { file: "skill/SKILL.md", text: "across {total} Floor/Reflex/Finish rules" },
+];
+
+const escRe = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Files whose quoted counts differ from `counts`, as [{ file, path, content }] with the rewritten content.
+ * Throws when a target text is missing or occurs more than once.
+ */
+export function staleCountedDocs(counts = ruleCounts(), { root = REPO_ROOT, targets = COUNT_TARGETS } = {}) {
+  const byFile = new Map();
+  for (const t of targets) {
+    const path = resolve(root, t.file);
+    if (!byFile.has(t.file)) byFile.set(t.file, { path, before: readFileSync(path, "utf8") });
+    const entry = byFile.get(t.file);
+    entry.after ??= entry.before;
+    const re = new RegExp(t.text.split(/\{(total|floor|reflex|finish)\}/).map((part, i) => (i % 2 ? "\\d+" : escRe(part))).join(""), "g");
+    const hits = entry.after.match(re) || [];
+    if (hits.length !== 1) throw new Error(`${t.file}: expected exactly one "${t.text}" (found ${hits.length}); update COUNT_TARGETS in scripts/generate-rule-docs.mjs if the sentence was reworded`);
+    entry.after = entry.after.replace(re, () => t.text.replace(/\{(total|floor|reflex|finish)\}/g, (_, k) => String(counts[k])));
+  }
+  return [...byFile].filter(([, e]) => e.after !== e.before).map(([file, e]) => ({ file, path: e.path, content: e.after }));
+}
+
+/** Rule ids listed by a rendered reference (its `### \`<id>\`` detail headings). */
+export function documentedRuleIds(markdown) {
+  return [...String(markdown).matchAll(/^### `([^`]+)`$/gm)].map((m) => m[1]);
 }
 
 export function renderRuleDocsMarkdown({ fixturesDir = FIXTURES_DIR } = {}) {
@@ -170,6 +223,7 @@ function main() {
       options: {
         out: { type: "string" },
         check: { type: "boolean", default: false },
+        "allow-rule-removal": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     }));
@@ -179,25 +233,46 @@ function main() {
   }
 
   if (values.help) {
-    console.log("Usage: node scripts/generate-rule-docs.mjs [--out docs/rules-reference.md] [--check] [--help]");
+    console.log("Usage: node scripts/generate-rule-docs.mjs [--out docs/rules-reference.md] [--check] [--allow-rule-removal] [--help]");
     process.exit(0);
   }
 
   const outPath = values.out ? resolve(values.out) : DEFAULT_OUT;
   const generated = renderRuleDocsMarkdown();
+  const counts = ruleCounts();
+  // Quoted counts belong to the repository docs, so only the default output updates them.
+  let staleCounts;
+  try {
+    staleCounts = values.out ? [] : staleCountedDocs(counts);
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+  const existing = existsSync(outPath) ? readFileSync(outPath, "utf8") : null;
+  const generatedIds = new Set(documentedRuleIds(generated));
+  const removed = existing === null ? [] : documentedRuleIds(existing).filter((id) => !generatedIds.has(id));
 
   if (values.check) {
-    if (!existsSync(outPath)) {
+    if (existing === null) {
       console.error(`ERROR: Missing ${outPath}. Run: node scripts/generate-rule-docs.mjs`);
       process.exit(1);
     }
-    const existing = readFileSync(outPath, "utf8");
     if (existing !== generated) {
-      console.error(`ERROR: ${outPath} is out of date with RULE_CATALOG. Run: node scripts/generate-rule-docs.mjs`);
+      const lost = removed.length > 0 ? ` The catalog no longer has ${removed.join(", ")}; if that is intended, run it with --allow-rule-removal.` : "";
+      console.error(`ERROR: ${outPath} is out of date with RULE_CATALOG. Run: node scripts/generate-rule-docs.mjs${lost}`);
       process.exit(1);
     }
-    console.log(`DOCS_RULES_REFERENCE_UP_TO_DATE (${Object.keys(RULE_CATALOG).length} rules)`);
+    if (staleCounts.length > 0) {
+      console.error(`ERROR: the rule counts quoted in ${staleCounts.map((d) => d.file).join(", ")} differ from RULE_CATALOG (${counts.total} rules: ${counts.floor} Floor, ${counts.reflex} Reflex, ${counts.finish} Finish). Run: node scripts/generate-rule-docs.mjs`);
+      process.exit(1);
+    }
+    console.log(`DOCS_RULES_REFERENCE_UP_TO_DATE (${counts.total} rules)`);
     process.exit(0);
+  }
+
+  if (removed.length > 0 && !values["allow-rule-removal"]) {
+    console.error(`ERROR: RULE_CATALOG no longer has ${removed.join(", ")}, which ${relative(REPO_ROOT, outPath)} lists. If removing them is intended, run: node scripts/generate-rule-docs.mjs --allow-rule-removal`);
+    process.exit(1);
   }
 
   const assertNoSymlink = (targetPath) => {
@@ -225,7 +300,12 @@ function main() {
   assertNoSymlink(outPath);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, generated, "utf8");
-  console.log(`GENERATED_RULE_DOCS: ${outPath} (${Object.keys(RULE_CATALOG).length} rules)`);
+  for (const doc of staleCounts) {
+    assertNoSymlink(doc.path);
+    writeFileSync(doc.path, doc.content, "utf8");
+    console.log(`UPDATED_RULE_COUNTS: ${doc.file}`);
+  }
+  console.log(`GENERATED_RULE_DOCS: ${outPath} (${counts.total} rules)`);
 }
 
 function canonScriptPath(p) {

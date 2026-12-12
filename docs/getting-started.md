@@ -100,6 +100,8 @@ Which forms each fixable rule patches:
 | `dsaf/no-autoplay-unmuted` | `<video autoplay>` in HTML, JSX/TSX, Vue and Svelte | Reactive `muted` bindings |
 | `dsaf/hardcoded-color`, `dsaf/named-color` | See below | Every candidate that fails a safety rule |
 
+The "Next: run fix" hint that `dsaf check` prints counts a finding only when `dsaf fix` would patch it. For `dsaf/focus-outline-keyboard-only`, `dsaf/hardcoded-color` and `dsaf/named-color` that is decided per finding, with the same check the planner uses, so a CSS `:focus` rule or a color without a safe token match is not counted. For the other rules the hint goes by the rule, because one message covers both their patched and their manual forms, so it can count an inline style object that the dry run then lists as manual.
+
 ### Replacing hardcoded colors with tokens
 
 A plain `dsaf fix <target> --dry-run` also plans replacing a hardcoded color (`dsaf/hardcoded-color`, `dsaf/named-color`) with `var(--token)`. Use `--rule dsaf/hardcoded-color` or `--rule dsaf/named-color` to plan only these. The replacement is made only when every safety rule holds:

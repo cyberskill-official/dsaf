@@ -64,6 +64,7 @@ export default defineRule({
     fixable: false,
     maturity: "experimental",
     since: "2026.12.5",
+    domains: ["css", "html"],
   },
   properties: SPACING_PROPERTIES,
   sources: ["stylesheet", "style-block"],
