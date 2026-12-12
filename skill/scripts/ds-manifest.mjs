@@ -138,6 +138,7 @@ export const RULE_DOMAIN_META = {
   "dsaf/tailwind-theme-contract": { domains: ["css", "jsx", "html"] },
   "dsaf/named-color": { domains: ["css", "html"] },
   "dsaf/off-scale-font-size": { domains: ["css", "html"] },
+  "dsaf/off-scale-spacing": { domains: ["css", "html"] },
   "dsaf/off-scale-z-index": { domains: ["css", "html"] },
   "dsaf/style-object-color": { domains: ["jsx"] },
   "dsaf/waiver-reason-weak": { domains: ["css", "jsx", "html", "config"] },
@@ -239,6 +240,18 @@ export const RULE_DOMAIN_META = {
   "dsaf/a11y-landmark-unique": { domains: ["jsx", "html"] },
   "dsaf/a11y-landmark-main": { domains: ["jsx", "html"] },
   "dsaf/a11y-heading-order": { domains: ["jsx", "html"] },
+  "dsaf/a11y-html-lang-valid": { domains: ["jsx", "html"] },
+  "dsaf/a11y-meta-viewport": { domains: ["jsx", "html"] },
+  "dsaf/a11y-meta-refresh": { domains: ["jsx", "html"] },
+  "dsaf/a11y-heading-has-content": { domains: ["jsx", "html"] },
+  "dsaf/a11y-mouse-events-have-key-events": { domains: ["jsx", "html"] },
+  "dsaf/a11y-area-alt": { domains: ["jsx", "html"] },
+  "dsaf/a11y-role-img-name": { domains: ["jsx", "html"] },
+  "dsaf/a11y-aria-allowed-attr": { domains: ["jsx", "html"] },
+  "dsaf/a11y-object-alt": { domains: ["jsx", "html"] },
+  "dsaf/a11y-listitem": { domains: ["jsx", "html"] },
+  "dsaf/a11y-td-headers-attr": { domains: ["jsx", "html"] },
+  "dsaf/a11y-aria-hidden-body": { domains: ["jsx", "html"] },
 };
 
 const TIER_ORDER = { floor: 0, reflex: 1, finish: 2 };

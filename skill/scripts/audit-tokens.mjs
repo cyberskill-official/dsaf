@@ -23,6 +23,7 @@ import {
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
+import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
   assertFailOn,
   assertGateProfile,
@@ -6363,12 +6364,14 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs) {
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
   let pDepth = 0;
   let stmtStart = 0;
+  // Enclosing block preludes of each custom-property definition (token fix: theme and scope safety).
+  const preludeStack = [];
   const recordStmt = (rawStmt) => {
     const stmt = rawStmt.trim();
     if (!stmt) return;
@@ -6381,6 +6384,10 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       if (!val) return;
       if (!cssVarDefs.has(name)) cssVarDefs.set(name, []);
       cssVarDefs.get(name).push(val);
+      if (cssVarDefMeta) {
+        if (!cssVarDefMeta.has(name)) cssVarDefMeta.set(name, []);
+        cssVarDefMeta.get(name).push({ value: val, scope: preludeStack.join("\u0001") });
+      }
     } else if (isScss && stmt.startsWith("$")) {
       const colonIdx = stmt.indexOf(":");
       if (colonIdx === -1) return;
@@ -6420,6 +6427,8 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
     }
     if (pDepth === 0 && (ch === ";" || ch === "{" || ch === "}")) {
       if (ch === ";" || ch === "}") recordStmt(s.slice(stmtStart, i));
+      if (ch === "{") preludeStack.push(s.slice(stmtStart, i).replace(/\s+/g, " ").trim());
+      else if (ch === "}") preludeStack.pop();
       stmtStart = i + 1;
     }
     i++;
@@ -6729,6 +6738,72 @@ function classifyDriftFindingAgainstScales(finding, meta, repoScales) {
 
   finding.scaleClass = "novel";
   return "novel";
+}
+
+function annotateTokenFixes({ fileRecords, driftMetaByFinding, repoScales, cssVarDefMeta, scriptVarDefs, absOfRel, readCodeText }) {
+  const isStaticColor = (v) => {
+    const val = String(v || "").trim();
+    if (!val || /\b(?:var|env|attr|light-dark)\s*\(/i.test(val)) return false;
+    return Boolean(parseCssColorToRgba(val, null));
+  };
+  const entriesByName = new Map();
+  for (const c of repoScales.colors) {
+    if (!entriesByName.has(c.name)) entriesByName.set(c.name, []);
+    entriesByName.get(c.name).push(c);
+  }
+  const sameValue = (a, b) => a.srgb && b.srgb && a.srgb.every((x, k) => x === b.srgb[k]) && Math.abs((a.alpha ?? 1) - (b.alpha ?? 1)) <= 0.01;
+  const pendingByFile = new Map();
+  for (const rec of fileRecords) {
+    for (const f of rec.ciFindings) {
+      if (!TOKEN_FIX_RULES.has(f.ruleId) || (f.scaleClass !== "exact" && f.scaleClass !== "near")) continue;
+      const literal = driftMetaByFinding.get(f)?.expr || tokenFixLiteral(f);
+      let names;
+      if (f.scaleClass === "exact") {
+        names = Array.isArray(f.scaleCandidates) && f.scaleCandidates.length > 0 ? f.scaleCandidates : [f.nearestToken];
+      } else {
+        const own = entriesByName.get(f.nearestToken) || [];
+        names = [f.nearestToken];
+        if (own.length === 1) {
+          for (const c of repoScales.colors) if (!names.includes(c.name) && sameValue(c, own[0])) names.push(c.name);
+        }
+      }
+      const verdict = tokenFixTokenVerdict({
+        names: names.filter(Boolean),
+        defsOf: (n) => cssVarDefMeta.get(n) || [],
+        scriptDefsOf: (n) => (scriptVarDefs.get(n) || []).length,
+        dtcgModesOf: (n) => (entriesByName.get(n) || []).length,
+        isStaticColor,
+      });
+      f.tokenFix = {
+        match: f.scaleClass,
+        literal,
+        ...(verdict.token ? { token: verdict.token } : {}),
+        ...(f.scaleClass === "near" && typeof f.scaleDistance === "number" ? { deltaE: f.scaleDistance } : {}),
+        safe: verdict.safe,
+        ...(verdict.safe ? { replacement: verdict.replacement } : { reason: verdict.reason }),
+      };
+      if (verdict.safe) {
+        if (!pendingByFile.has(rec.rel)) pendingByFile.set(rec.rel, []);
+        pendingByFile.get(rec.rel).push(f);
+      }
+    }
+  }
+  for (const [rel, findings] of pendingByFile) {
+    const abs = absOfRel(rel);
+    let raw = null;
+    try {
+      raw = abs ? readCodeText(abs) : null;
+    } catch {
+      raw = null;
+    }
+    const verdicts = typeof raw === "string" ? tokenFixPositionVerdicts(raw, abs, findings) : null;
+    for (const f of findings) {
+      const pos = verdicts?.get(f);
+      if (pos?.safe) continue;
+      const { replacement: _r, ...rest } = f.tokenFix;
+      f.tokenFix = { ...rest, safe: false, reason: pos?.reason || "file could not be re-read" };
+    }
+  }
 }
 
 function createCssCensusAccumulator() {
@@ -8284,6 +8359,9 @@ export function scanTarget(targetPath, options = {}) {
   const codeFileRealSet = rawDsCssList.length > 0 ? new Set(codeFiles.map((f) => safeReal(f) || f)) : null;
   const cssVarDefs = new Map();
   const scssVarDefs = new Map();
+  // Token fix (token-fix.mjs): scope of every custom-property definition, and definitions set from markup or script.
+  const cssVarDefMeta = new Map();
+  const scriptVarDefs = new Map();
   const cssCensusAcc = createCssCensusAccumulator();
   const driftMetaByFinding = new WeakMap();
   let unresolvedDynamicCount = 0;
@@ -8306,7 +8384,7 @@ export function scanTarget(targetPath, options = {}) {
         if (typeof dsRaw !== "string") continue;
         const cleanDs = stripCommentsPreservingLines(dsRaw, { filePath: chosen, allowJsx: false });
         for (const tv of extractAtThemeVars(cleanDs, themeFacts)) themeVars.add(tv);
-        extractCssAndScssTokenValues(cleanDs, chosen.toLowerCase().endsWith(".scss"), cssVarDefs, scssVarDefs);
+        extractCssAndScssTokenValues(cleanDs, chosen.toLowerCase().endsWith(".scss"), cssVarDefs, scssVarDefs, cssVarDefMeta);
         const maskedDs = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanDs), new Set());
         for (const m of maskedDs.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
           const name = `--${m[1]}`;
@@ -8448,7 +8526,7 @@ export function scanTarget(targetPath, options = {}) {
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
-  const c5ListMaps = [cssVarDefs, scssVarDefs];
+  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
@@ -8606,7 +8684,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs);
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta);
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, 0, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -8625,6 +8703,24 @@ export function scanTarget(targetPath, options = {}) {
     } else {
       rawMarkupCtx = getMarkupCtx(commentFreeRaw);
       rawCssInJsRanges = hasCssInJsHint ? extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx, allowJsxFile) : [];
+      if (commentFreeRaw.includes("--")) {
+        // Token fix (token-fix.mjs): a custom property set from markup or script (CSS-in-JS template, inline style,
+        // style object key, setProperty, Svelte style: directive) is a second definition the token may take.
+        const noteScriptDef = (name) => {
+          if (isFrameworkInternalVar(name)) return;
+          if (!scriptVarDefs.has(name)) scriptVarDefs.set(name, []);
+          scriptVarDefs.get(name).push(rel);
+        };
+        for (const tr of rawCssInJsRanges) {
+          for (const m of commentFreeRaw.slice(tr.start, tr.end).matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:(?!:)/g)) noteScriptDef(m[1]);
+        }
+        for (const m of commentFreeRaw.matchAll(/(["'`])(--[a-zA-Z0-9_-]+)\1\s*:|setProperty\(\s*["'`](--[a-zA-Z0-9_-]+)|\bstyle:(--[a-zA-Z0-9_-]+)/g)) {
+          noteScriptDef(m[2] || m[3] || m[4]);
+        }
+        for (const m of commentFreeRaw.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+          for (const d of String(m[1] ?? m[2] ?? "").matchAll(/(?<![\w-])(--[a-zA-Z0-9_-]+)\s*:/g)) noteScriptDef(d[1]);
+        }
+      }
       if (hasCssCustomPropHint || hasStyleTagHint) {
         for (const tr of rawCssInJsRanges) {
           if (!commentFreeRaw.slice(tr.start, tr.end).includes("--") && !AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw.slice(tr.start, tr.end))) continue;
@@ -8660,7 +8756,7 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs);
+          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta);
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,
@@ -10236,6 +10332,9 @@ export function scanTarget(targetPath, options = {}) {
     else ciActive.push(finding);
   };
   for (const zs of cssCensusAcc.zIndexSpikes) {
+    // With a z-index scale, an off-scale spike is reported at Reflex by dsaf/off-scale-z-index; skip the Finish duplicate.
+    const zScale = repoScales.zIndex || [];
+    if (zScale.length > 0 && !zScale.some((t) => t.value === zs.numericValue)) continue;
     pushProliferationFinding(
       zs.file,
       zs.line,
@@ -10360,6 +10459,21 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
   cssCensusAcc.declarations.length = 0;
+
+  // Token fix marker (token-fix.mjs): computed here, where the token match is, so `dsaf check` and `dsaf fix` agree.
+  annotateTokenFixes({
+    fileRecords,
+    driftMetaByFinding,
+    repoScales,
+    cssVarDefMeta,
+    scriptVarDefs,
+    absOfRel: (() => {
+      const m = new Map();
+      for (const cf of c5Files) m.set(st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf), cf);
+      return (rel) => m.get(rel) || null;
+    })(),
+    readCodeText,
+  });
 
   const tokensEvaluatedRules = [
     "dsaf/hardcoded-color",

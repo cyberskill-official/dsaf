@@ -400,7 +400,7 @@ export const RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Hardcoded color literal outside token definitions.",
-    help: "Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore.",
+    help: "Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html <style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.",
   },
   "dsaf/important-override": {
     id: "dsaf/important-override",
@@ -435,7 +435,7 @@ export const RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Named CSS color (red, blue, ...) used as a value outside token definitions.",
-    help: "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported.",
+    help: "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html <style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.",
   },
   "dsaf/off-scale-font-size": {
     id: "dsaf/off-scale-font-size",
@@ -444,12 +444,19 @@ export const RULE_CATALOG = {
     shortDescription: "Raw font-size literal that is not on the project's type scale.",
     help: "Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.",
   },
+  "dsaf/off-scale-spacing": {
+    id: "dsaf/off-scale-spacing",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "Spacing literal that is on the 4px grid but not on the project's own spacing scale.",
+    help: "Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports.",
+  },
   "dsaf/off-scale-z-index": {
     id: "dsaf/off-scale-z-index",
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Raw z-index literal that is not on the project's z-index scale.",
-    help: "Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported, and values of 9999 or more are left to dsaf/css-proliferation.",
+    help: "Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains.",
   },
   "dsaf/style-object-color": {
     id: "dsaf/style-object-color",
@@ -1247,6 +1254,90 @@ export const RULE_CATALOG = {
     defaultLevel: "error",
     shortDescription: "Heading level skips one or more outline levels (e.g. <h1> to <h4>).",
     help: "Increment heading levels sequentially (h1 -> h2 -> h3) without skipping levels.",
+  },
+  "dsaf/a11y-html-lang-valid": {
+    id: "dsaf/a11y-html-lang-valid",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "<html lang> value is not a valid BCP 47 language tag.",
+    help: "Use a registered language tag such as lang='en', lang='en-GB', lang='vi' or lang='zh-Hant-TW' (two-letter code where one exists).",
+  },
+  "dsaf/a11y-meta-viewport": {
+    id: "dsaf/a11y-meta-viewport",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "Viewport <meta> disables zoom (user-scalable=no or maximum-scale below 2).",
+    help: "Remove user-scalable=no and any maximum-scale below 2 from <meta name='viewport'>; width=device-width, initial-scale=1 is enough.",
+  },
+  "dsaf/a11y-meta-refresh": {
+    id: "dsaf/a11y-meta-refresh",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "<meta http-equiv='refresh'> refreshes or redirects the page after a delay.",
+    help: "Redirect on the server (HTTP 301/302) or with a delay of 0; for periodic updates, refresh content in place and let users pause it.",
+  },
+  "dsaf/a11y-heading-has-content": {
+    id: "dsaf/a11y-heading-has-content",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "Heading has no text content or accessible name.",
+    help: "Give every <h1>-<h6> (and role='heading') visible text, or remove the empty heading; use CSS margins for spacing instead of empty headings.",
+  },
+  "dsaf/a11y-mouse-events-have-key-events": {
+    id: "dsaf/a11y-mouse-events-have-key-events",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "onMouseOver/onMouseOut handler without a matching onFocus/onBlur handler.",
+    help: "Pair onMouseOver with onFocus and onMouseOut with onBlur (on* attributes, @mouseover, on:mouseover) so keyboard users get the same hover behaviour.",
+  },
+  "dsaf/a11y-area-alt": {
+    id: "dsaf/a11y-area-alt",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "Image-map <area href> has no alt text or accessible name.",
+    help: "Give each linked <area> an alt attribute that names its destination (or aria-label / aria-labelledby).",
+  },
+  "dsaf/a11y-role-img-name": {
+    id: "dsaf/a11y-role-img-name",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "Element with role='img' (including <svg role='img'>) has no accessible name.",
+    help: "Name it with aria-label or aria-labelledby (an <svg> may use a non-empty <title> child); if the image is decorative, drop role='img' and add aria-hidden='true'.",
+  },
+  "dsaf/a11y-aria-allowed-attr": {
+    id: "dsaf/a11y-aria-allowed-attr",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "ARIA state (aria-checked, aria-pressed, aria-selected, aria-sort or aria-orientation) not supported by the element's role.",
+    help: "Use an element or role that supports the state (a <button> for aria-pressed, role='checkbox' or 'switch' for aria-checked, role='tab' or 'option' for aria-selected), or remove the attribute.",
+  },
+  "dsaf/a11y-object-alt": {
+    id: "dsaf/a11y-object-alt",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "<object> has no accessible name and no fallback content.",
+    help: "Name the embedded content with aria-label, aria-labelledby or title, or put a text alternative (or a link to the file) between <object> and </object>.",
+  },
+  "dsaf/a11y-listitem": {
+    id: "dsaf/a11y-listitem",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "<li> is not contained in a <ul>, <ol> or <menu>.",
+    help: "Wrap list items in <ul>, <ol> or <menu> (or give the wrapper role='list'); use a <div> or <span> for content that is not a list item.",
+  },
+  "dsaf/a11y-td-headers-attr": {
+    id: "dsaf/a11y-td-headers-attr",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "Table cell headers attribute refers to an id that is not another cell of the same table.",
+    help: "List only ids of <th> or <td> cells in the same <table> in headers (not the cell's own id, and not ids of spans or other tables).",
+  },
+  "dsaf/a11y-aria-hidden-body": {
+    id: "dsaf/a11y-aria-hidden-body",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "<body> has aria-hidden='true'.",
+    help: "Remove aria-hidden from <body>; to hide background content behind a modal, use a native <dialog> or set inert / aria-hidden on sibling containers instead.",
   },
 };
 
@@ -22831,7 +22922,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 164, "Expected 164 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 5 declaration rules + 6 DTCG/DESIGN.md rules + 12 static a11y rules)");
     }
 
     // Wave 7: Mode S Enterprise, Motion Recipe, 5-Way Parity & llms.txt RULE_CATALOG checks (86 -> 95 rules)
@@ -22852,7 +22943,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 164, "Expected 164 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 5 declaration rules + 6 DTCG/DESIGN.md rules + 12 static a11y rules)");
     }
 
     // Wave 8: WCAG 1.4.10 400% Reflow & Shadow DOM ::part() RULE_CATALOG checks (95 -> 97 rules)
@@ -22866,7 +22957,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, tier, `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, level, `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 164, "Expected 164 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 5 declaration rules + 6 DTCG/DESIGN.md rules + 12 static a11y rules)");
     }
 
     // Wave 9: Runtime table headers & 26 static HTML/JSX a11y RULE_CATALOG checks (97 -> 124 rules)
@@ -22905,7 +22996,7 @@ function runSelfTest() {
         assert.equal(RULE_CATALOG[id].tier, "floor", `Tier mismatch for ${id}`);
         assert.equal(RULE_CATALOG[id].defaultLevel, "error", `Level mismatch for ${id}`);
       }
-      assert.equal(Object.keys(RULE_CATALOG).length, 151, "Expected 151 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 4 declaration rules + 6 DTCG/DESIGN.md rules)");
+      assert.equal(Object.keys(RULE_CATALOG).length, 164, "Expected 164 catalog rules (124 + 13 runtime ids for A1/B5 + landmark-main split + 2 waiver ids for D5 + tailwind-theme-contract for B7 + 5 declaration rules + 6 DTCG/DESIGN.md rules + 12 static a11y rules)");
     }
 
     // Audit round 1 regressions: applyIgnores honours profile/config rules, applyGateProfile accepts string ruleSet,

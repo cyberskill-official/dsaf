@@ -5,7 +5,8 @@
  * (`dsaf/no-transition-all`, `dsaf/no-100vw`, `dsaf/no-outline-none-naked`,
  * `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
  * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
- * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang`)
+ * `dsaf/a11y-no-autofocus`, `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang`) and replaces hardcoded colors
+ * with their token (`dsaf/hardcoded-color`, `dsaf/named-color`; safety rules in token-fix.mjs)
  * while respecting `.dsaf/rules.json` protectedFiles, config/profile locks, and dry-run previews.
  * Zero external dependencies.
  */
@@ -94,6 +95,8 @@ import {
   stripNotPseudo,
   stripQuotedAttrValues,
 } from "./dsaf-hook.mjs";
+import { scanTarget } from "./audit-tokens.mjs";
+import { buildTokenFixEdits, isTokenFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
 
 export const FIX_VERSION = "2026.12.5";
 
@@ -109,6 +112,8 @@ const ALLOWED_FIXED_RULES = new Set([
   "dsaf/a11y-no-autofocus",
   "dsaf/a11y-positive-tabindex",
   "dsaf/a11y-html-has-lang",
+  "dsaf/hardcoded-color",
+  "dsaf/named-color",
 ]);
 
 function findRulesContexts(startDir, boundaryDir = null) {
@@ -1836,7 +1841,7 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
   return [attrStart, wsRightEnd];
 }
 
-function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000) {
+function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000, fixOpts = {}) {
   const fileCap = typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
   const fileSt = statSync(absFile);
   if (!fileSt.isFile() || fileSt.size > fileCap) return null;
@@ -1862,6 +1867,26 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const lineSet = (ruleId) => new Set(wantedFindings.filter((f) => f.ruleId === ruleId).map((f) => f.line));
   const edits = [];
   const skipped = [];
+
+  // Token replacement (token-fix.mjs): hardcoded colors whose finding carries a safe `tokenFix` marker. Its skips are
+  // kept apart so the Floor re-scan below (which cannot see token findings) does not drop them.
+  const tokenFindings = wantedFindings.filter((f) => TOKEN_FIX_RULES.has(f.ruleId));
+  const tokenSkipped = [];
+  if (tokenFindings.length > 0) {
+    const tok = buildTokenFixEdits(raw, absFile, tokenFindings, { allowNear: Boolean(fixOpts.allowNear) });
+    edits.push(...tok.edits);
+    tokenSkipped.push(...tok.skipped);
+    if (ruleFilter) {
+      for (const f of tokenFindings) {
+        if (f.tokenFix) continue;
+        tokenSkipped.push({
+          line: f.line,
+          ruleId: f.ruleId,
+          reason: f.scaleClass === "unresolved" ? "token fix: the value is not a static color" : "token fix: no token has this value",
+        });
+      }
+    }
+  }
 
   const cssSlices = [];
   const styleRanges = [];
@@ -3286,6 +3311,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
   const findingCounts = new Map();
   for (const f of wantedFindings) {
+    if (TOKEN_FIX_RULES.has(f.ruleId)) continue;
     if (f.tier === "reflex" && !ruleFilter) continue;
     const key = `${f.ruleId}:${f.line}`;
     findingCounts.set(key, (findingCounts.get(key) || 0) + 1);
@@ -3304,7 +3330,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
   }
 
-  if (edits.length === 0 && skipped.length === 0) return null;
+  if (edits.length === 0 && skipped.length === 0 && tokenSkipped.length === 0) return null;
   const { content: newContent, applied } = applyReplacements(raw, edits);
   if (newContent !== raw && skipped.length > 0) {
     const remaining = scanUiContent(newContent, relDisplay, { tier: "all", externalCssBlocks }).active.filter(
@@ -3374,6 +3400,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       skipped.push(...keptSkipped);
     }
   }
+  skipped.push(...tokenSkipped);
   return {
     file: absFile,
     rel: relDisplay,
@@ -3383,6 +3410,32 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     changed: newContent !== raw,
     newContent,
   };
+}
+
+// Token-fix candidates that were not planned: counts by reason, then up to 20 entries (near matches first, since a
+// flag applies them). The full list is in --json `manualSkipped`.
+function printTokenFixSkips(manualSkipped) {
+  const tok = (manualSkipped || []).filter((m) => String(m.reason || "").startsWith("token fix: "));
+  if (tok.length === 0) return;
+  const byReason = new Map();
+  for (const m of tok) {
+    const r = String(m.reason)
+      .slice("token fix: ".length)
+      .replace(/\(.*$/, "")
+      .replace(/--[\w-]+/g, "<token>")
+      .replace(/\d+ (times|tokens)/, "N $1")
+      .trim();
+    byReason.set(r, (byReason.get(r) || 0) + 1);
+  }
+  console.log(`  token fix skipped: ${tok.length}`);
+  for (const [r, n] of [...byReason].sort((a, b) => b[1] - a[1])) console.log(`    ${n} x ${escCtl(r)}`);
+  const shown = [...tok].sort((a, b) => Number(!/near match/.test(a.reason)) - Number(!/near match/.test(b.reason))).slice(0, 20);
+  for (const m of shown) console.log(`    - ${escCtl(m.file)}:L${m.line} [${m.ruleId}] ${escCtl(m.reason.slice("token fix: ".length))}`);
+  if (tok.length > shown.length) console.log(`    - ... ${tok.length - shown.length} more in --json manualSkipped`);
+}
+
+function isGateProfileDemotion(demotedBy) {
+  return typeof demotedBy === "string" && demotedBy.startsWith("profile:") && !demotedBy.startsWith("profile:config");
 }
 
 function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
@@ -3461,14 +3514,54 @@ export function planFloorFixes(target = ".", options = {}) {
   };
   for (const f of baseline.active) {
     if (isCentralWaiverFile(f.file)) continue;
+    if (TOKEN_FIX_RULES.has(f.ruleId)) continue; // token findings come from the token scan below
     if (f.tier === "floor") floorFiles.add(f.file);
     const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+    // A rule named with --rule is planned even when the gate profile reports it at Reflex (for example
+    // a11y-positive-tabindex under wcag22-aa): naming it is the request. A config or rule-set demotion still excludes it.
+    const namedDespiteProfile = Boolean(ruleFilter?.has(f.ruleId) && isGateProfileDemotion(f.demotedBy));
     const keepForFix =
       f.tier === "floor" ||
-      (!f.demotedBy && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
+      ((!f.demotedBy || namedDespiteProfile) && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
     if (!keepForFix) continue;
     if (!findingsByFile.has(f.file)) findingsByFile.set(f.file, []);
     findingsByFile.get(f.file).push(f);
+  }
+
+  // Token replacement: hardcoded-color and named-color findings come from the token scan, which computes the
+  // `tokenFix` marker (token-fix.mjs). They are Reflex by nature, so a config "warn" does not exclude them; a profile
+  // or rule-set demotion, a config "off" and waivers do.
+  const tokenRulesWanted = [...TOKEN_FIX_RULES].filter((r) => !ruleFilter || ruleFilter.has(r));
+  if (tokenRulesWanted.length > 0) {
+    const tokenScan = scanTarget(target, {
+      dsCss: options.dsCss === false ? [] : options.dsCss,
+      config: options.config || null,
+      profile: options.profile,
+      defaultProfile: options.defaultProfile,
+      ruleSet: options.ruleSet,
+      ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
+    });
+    let tokenFindings = (tokenScan?.ciFindings?.active || []).filter((f) => tokenRulesWanted.includes(f.ruleId));
+    if (options.waivers && tokenFindings.length > 0) {
+      const wvProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
+      const wvRuleSet =
+        options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
+      const wvRoot = existsSync(absTarget) && statSync(absTarget).isDirectory() ? absTarget : dirname(absTarget);
+      tokenFindings = applyCentralWaivers(tokenFindings, options.waivers, {
+        allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+        profile: wvProfile,
+        ruleSet: wvRuleSet,
+        config: options.config,
+        reportRoot: wvRoot,
+        absPath: (f) => absByRel.get(f.file) || resolve(wvRoot, String(f.file || "")),
+      }).active;
+    }
+    for (const f of tokenFindings) {
+      if (f.demotedBy || isCentralWaiverFile(f.file) || !absByRel.has(f.file)) continue;
+      if (!f.tokenFix && !ruleFilter) continue;
+      if (!findingsByFile.has(f.file)) findingsByFile.set(f.file, []);
+      findingsByFile.get(f.file).push(f);
+    }
   }
 
   const filePlans = [];
@@ -3507,7 +3600,7 @@ export function planFloorFixes(target = ".", options = {}) {
       protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
       continue;
     }
-    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes);
+    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, { allowNear: Boolean(options.allowNear) });
     if (!plan) continue;
     if (plan.skipped.length > 0) {
       const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
@@ -3603,9 +3696,10 @@ export function planFloorFixes(target = ".", options = {}) {
       orderFindings = orderFindings.filter((f) => {
         if (f.ruleId !== "dsaf/design-md-section-order") return false;
         const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+        const namedDespiteProfile = Boolean(ruleFilter?.has(f.ruleId) && isGateProfileDemotion(f.demotedBy));
         return (
           f.tier === "floor" ||
-          (!f.demotedBy && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)))
+          ((!f.demotedBy || namedDespiteProfile) && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)))
         );
       });
       if (orderFindings.length > 0) {
@@ -7102,6 +7196,138 @@ function runSelfTest() {
       assert.throws(() => planFloorFixes(r21RulesDir), /2 MB/i, "R21-SEC-L1: >2 MB .dsaf/rules.json must throw 2 MB limit error");
     }
 
+    // Token replacement (token-fix.mjs): each safety rule is one case; the hint predicate must agree with the planner.
+    {
+      const tk = join(scratch, "token-fix");
+      mkdirSync(join(tk, ".git"), { recursive: true });
+      mkdirSync(join(tk, "src"), { recursive: true });
+      writeFileSync(
+        join(tk, "src/tokens.css"),
+        [
+          ":root {",
+          "  --color-brand: #1d4ed8;",
+          "  --text-color: #ffffff;",
+          "  --spinner-color: #ffffff;",
+          "  --color-ink: #0f172a;",
+          "  --color-accent: #e11d48;",
+          "  --color-warn: #f59e0b;",
+          "  --color-sky: #0ea5e9;",
+          "  --surface: light-dark(#fafafa, #111111);",
+          "}",
+          '[data-theme="dark"] { --color-ink: #f8fafc; }',
+          "@media (prefers-color-scheme: dark) { :root { --color-warn: #b45309; } }",
+          ".panel { --scoped-blue: #2563eb; }",
+          "@theme { --color-mint: #10b981; }",
+          "",
+        ].join("\n")
+      );
+      const tkScss = join(tk, "src/app.scss");
+      const tkScssSrc = [
+        ".card {",
+        "  color: #1d4ed8;",
+        "  border-color: #1e4ed9;",
+        "  background: #fff;",
+        "  outline-color: #0f172a;",
+        "  /* legacy #1d4ed8 */",
+        "  box-shadow: 0 0 0 1px var(--ring, #1d4ed8);",
+        "  border-left-color: darken(#1d4ed8, 10%);",
+        "  background-image: linear-gradient(#1d4ed8, #e11d48);",
+        "  caret-color: rgba(#e11d48, 0.5);",
+        "  text-decoration-color: #f59e0b;",
+        "  column-rule-color: #2563eb;",
+        "  fill: #fafafa;",
+        "  stroke: #10b981;",
+        "  border-top-color: #0ea5e9;",
+        "  accent-color: #123456;",
+        "}",
+        '.label::before { content: "#1d4ed8"; color: #E11D48; }',
+        ".tok { --local-gap: 4px; color: #e11d48; }",
+        "",
+      ].join("\n");
+      writeFileSync(tkScss, tkScssSrc);
+      writeFileSync(join(tk, "src/Sky.tsx"), 'export const Sky = () => <div style={{ "--color-sky": "#000000" }}>x</div>;\n');
+      const tkVue = join(tk, "src/Card.vue");
+      writeFileSync(tkVue, '<template>\n  <div class="c" style="color: #e11d48">x</div>\n</template>\n<style scoped>\n.c { color: #1d4ed8; }\n</style>\n');
+      const tkSvelte = join(tk, "src/Card.svelte");
+      writeFileSync(tkSvelte, '<div class="c">x</div>\n<style>\n.c { border-color: #e11d48; }\n</style>\n');
+
+      const tkPlan = planFloorFixes(tk, { dsCss: false });
+      const tkPatches = tkPlan.files.flatMap((f) => f.patches.map((p) => `${f.rel}:${p.line}:${p.summary}`));
+      const scssPatches = tkPatches.filter((x) => x.startsWith("src/app.scss:"));
+      // applied: exact match (L2), gradient arguments (L9 x2), Tailwind @theme token (L14), case-insensitive hex (L18)
+      assert.deepEqual(
+        scssPatches.map((x) => x.split(":").slice(0, 2).join(":")).sort(),
+        ["src/app.scss:14", "src/app.scss:18", "src/app.scss:2", "src/app.scss:9", "src/app.scss:9"].sort(),
+        `token fix: unexpected app.scss patches ${JSON.stringify(tkPatches)}`
+      );
+      assert.ok(tkPatches.some((x) => x === "src/Card.vue:5:Replace #1d4ed8 with var(--color-brand) (exact token match)"), "token fix: Vue <style> block");
+      assert.ok(tkPatches.some((x) => x.startsWith("src/Card.svelte:3:Replace #e11d48 with var(--color-accent)")), "token fix: Svelte <style> block");
+      const tkSkip = (file, line) =>
+        tkPlan.manualSkipped.filter((m) => m.file === file && m.line === line && String(m.reason).startsWith("token fix: ")).map((m) => m.reason).join(" | ");
+      assert.match(tkSkip("src/app.scss", 3), /near match .*--allow-near/, "rule 1: near matches are listed with the flag that applies them");
+      assert.match(tkSkip("src/app.scss", 4), /ambiguous: 2 tokens share this value \(--text-color, --spinner-color\)/, "rule 2: ambiguous value");
+      assert.match(tkSkip("src/app.scss", 5), /--color-ink is defined 2 times/, "rule 3: theme-block redefinition");
+      assert.match(tkSkip("src/app.scss", 11), /--color-warn is defined 2 times/, "rule 3: media-query redefinition");
+      assert.match(tkSkip("src/app.scss", 12), /defined only under `\.panel`/, "rule 3: token not defined at :root");
+      assert.match(tkSkip("src/app.scss", 13), /--surface is not a static color/, "rule 3: light-dark() token");
+      assert.match(tkSkip("src/app.scss", 15), /--color-sky is defined 2 times/, "rule 3: token also set from a style object");
+      assert.match(tkSkip("src/app.scss", 7), /fallback of var\(\)/, "rule 4: var() fallback");
+      assert.match(tkSkip("src/app.scss", 8), /argument of darken\(\)/, "rule 4: Sass function argument");
+      assert.match(tkSkip("src/app.scss", 10), /argument of rgba\(\)/, "rule 4: Sass rgba(#hex, a)");
+      assert.match(tkSkip("src/app.scss", 19), /block that defines custom properties/, "rule 4: token/theme block");
+      assert.match(tkSkip("src/Card.vue", 2), /not inside a stylesheet or <style> block/, "rule 5: inline style attribute is not edited");
+      assert.equal(tkSkip("src/app.scss", 16), "", "novel colors are not listed without --rule");
+
+      // The check hint and the planner use one predicate: the plannable markers equal the planned token patches.
+      const tkScan = scanTarget(tk, {});
+      const plannable = tkScan.ciFindings.active.filter((f) => !f.demotedBy && isTokenFixPlannable(f));
+      assert.equal(plannable.length, tkPatches.length, `hint predicate (${plannable.length}) must equal planned token patches (${tkPatches.length})`);
+
+      // --allow-near adds the near match; --rule hardcoded-color lists novel colors too.
+      const nearPlan = planFloorFixes(tk, { dsCss: false, allowNear: true });
+      assert.ok(
+        nearPlan.files.some((f) => f.rel === "src/app.scss" && f.patches.some((p) => p.line === 3 && /#1e4ed9 with var\(--color-brand\) \(near/.test(p.summary))),
+        "--allow-near applies the near match"
+      );
+      const rulePlan = planFloorFixes(tk, { dsCss: false, rules: ["hardcoded-color"] });
+      assert.ok(rulePlan.manualSkipped.some((m) => m.file === "src/app.scss" && m.line === 16 && /no token has this value/.test(m.reason)));
+      assert.ok(rulePlan.files.every((f) => f.patches.every((p) => p.ruleId === "dsaf/hardcoded-color")));
+
+      // Apply with backup: hazards untouched, exact literals replaced; a second run plans nothing.
+      const tkApplied = applyFloorFixes(tk, { dryRun: false, dsCss: false, backup: true });
+      assert.equal(tkApplied.patchesApplied, tkPatches.length);
+      assert.ok(existsSync(`${tkScss}.dsaf.bak`) && readFileSync(`${tkScss}.dsaf.bak`, "utf8") === tkScssSrc, "backup keeps the original");
+      const tkOut = readFileSync(tkScss, "utf8");
+      assert.match(tkOut, /^ {2}color: var\(--color-brand\);$/m);
+      assert.match(tkOut, /linear-gradient\(var\(--color-brand\), var\(--color-accent\)\)/);
+      assert.match(tkOut, /content: "#1d4ed8"; color: var\(--color-accent\);/, "rule 4: string untouched");
+      assert.match(tkOut, /\/\* legacy #1d4ed8 \*\//, "rule 4: comment untouched");
+      assert.match(tkOut, /var\(--ring, #1d4ed8\)/);
+      assert.match(tkOut, /darken\(#1d4ed8, 10%\)/);
+      assert.match(tkOut, /rgba\(#e11d48, 0\.5\)/);
+      assert.match(tkOut, /border-color: #1e4ed9;/, "rule 1: near match not applied by default");
+      assert.match(tkOut, /background: #fff;/);
+      assert.match(readFileSync(join(tk, "src/tokens.css"), "utf8"), /--color-brand: #1d4ed8;/, "token definitions untouched");
+      assert.match(readFileSync(tkVue, "utf8"), /style="color: #e11d48"/);
+      const tkAgain = planFloorFixes(tk, { dsCss: false });
+      assert.equal(tkAgain.patchesPlanned, 0, "idempotent: a second run plans zero patches");
+      assert.equal(planFloorFixes(tk, { dsCss: false, maxFiles: 0, allowNear: true }).filesPlanned, 0, "--max-files 0 caps token fixes too");
+    }
+
+    // JSX tabIndex/autoFocus: a rule named with --rule is planned even when the default profile reports it at Reflex.
+    {
+      const jx = join(scratch, "jsx-tab");
+      mkdirSync(join(jx, ".git"), { recursive: true });
+      writeFileSync(join(jx, "App.tsx"), 'export const App = () => <main><button tabIndex={5}>Go</button><input aria-label="q" autoFocus /></main>;\n');
+      assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa" }).patchesPlanned, 0, "default profile: a11y-positive-tabindex is Reflex, not planned without --rule");
+      const jxTab = planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["dsaf/a11y-positive-tabindex"] });
+      assert.equal(jxTab.patchesPlanned, 1);
+      assert.match(jxTab.files[0].patches[0].summary, /tabIndex=5 with 0/);
+      const jxAf = planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-no-autofocus"] });
+      assert.match(jxAf.files[0].patches[0].summary, /Remove autoFocus attribute/);
+      assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-positive-tabindex"], config: { rules: { "dsaf/a11y-positive-tabindex": "warn" } } }).patchesPlanned, 0, "config warn still excludes");
+    }
+
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;
   } finally {
@@ -7122,6 +7348,7 @@ if (isDirectCliEntry(import.meta.url)) {
         rule: { type: "string", multiple: true, default: [] },
         "max-files": { type: "string" },
         "ignore-protected": { type: "boolean", default: false },
+        "allow-near": { type: "boolean", default: false },
         "ds-css": { type: "string", multiple: true, default: [] },
         profile: { type: "string" },
         "rule-set": { type: "string" },
@@ -7142,8 +7369,17 @@ if (isDirectCliEntry(import.meta.url)) {
       [
         `DSAF v${FIX_VERSION} — Safe Floor Auto-Remediator`,
         "Usage:",
-        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
+        "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--allow-near] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
         "  dsaf fix --self-test",
+        "",
+        "Plans Floor fixes, every non-demoted finding of a fixable rule, and token replacements: a hardcoded color",
+        "(dsaf/hardcoded-color, dsaf/named-color) in a stylesheet or a .vue/.svelte/.html <style> block becomes",
+        "var(--token) when exactly one CSS custom property, defined once at :root (or Tailwind @theme) to a static color,",
+        "has the same value, and the literal is a plain property value (not a string, comment, url(), var() fallback,",
+        "token or theme block, or Sass/Less function argument). Skipped candidates are listed with the reason.",
+        "  --rule <id>     Plan only this rule (repeatable), e.g. --rule hardcoded-color. A named rule is planned even",
+        "                  when the gate profile reports it at Reflex.",
+        `  ${TOKEN_FIX_NEAR_FLAG}    Also replace near color matches (the color changes slightly to the token's value).`,
       ].join("\n")
     );
     process.exit(0);
@@ -7238,6 +7474,7 @@ if (isDirectCliEntry(import.meta.url)) {
           dryRun: false,
           backup: values.backup,
           rules: values.rule,
+          allowNear: values["allow-near"],
           maxFiles,
           ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],
@@ -7250,6 +7487,7 @@ if (isDirectCliEntry(import.meta.url)) {
         })
       : planFloorFixes(target, {
           rules: values.rule,
+          allowNear: values["allow-near"],
           maxFiles,
           ...(reqMaxFileBytes !== undefined ? { maxFileBytes: reqMaxFileBytes } : {}),
           ignoreProtected: values["ignore-protected"],
@@ -7269,8 +7507,10 @@ if (isDirectCliEntry(import.meta.url)) {
         console.log(`  ${escCtl(f.rel)} (${f.patchCount} patch(es))`);
         for (const p of f.patches) console.log(`    - L${p.line} [${p.ruleId}] ${escCtl(p.summary)}`);
       }
+      printTokenFixSkips(out.manualSkipped);
     } else {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
+      printTokenFixSkips(out.manualSkipped);
     }
     exitAfterStdoutFlush(out.dryRun || out.afterFloor === 0 ? 0 : 1);
   } catch (err) {

@@ -1,0 +1,4 @@
+/* Brand blue used to be #1e4ed9 before the 2025 refresh. */
+.link {
+  color: var(--color-primary);
+}

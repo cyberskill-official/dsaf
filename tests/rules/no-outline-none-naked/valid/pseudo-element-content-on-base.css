@@ -1,0 +1,14 @@
+.tab::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border: 2px solid transparent;
+}
+
+.tab:focus-visible {
+  outline: none;
+}
+
+.tab:focus-visible::after {
+  border-color: var(--focus-ring);
+}

@@ -94,7 +94,7 @@ const SCANNERS = {
 const scannerOf = (ruleDir) => (existsSync(join(ruleDir, "_scanner")) ? readFileSync(join(ruleDir, "_scanner"), "utf8").trim() : "hook");
 
 // Ratchet: number of static rules with at least 3 valid + 3 invalid fixtures. Raise it when you complete a rule; never lower it.
-const MIN_COMPLETE_RULES = 112;
+const MIN_COMPLETE_RULES = 131;
 const NOT_STATIC = JSON.parse(readFileSync(join(HERE, "NOT_STATIC.json"), "utf8"));
 
 // Directory fixtures (a small repo) only exist for the non-hook scanners.

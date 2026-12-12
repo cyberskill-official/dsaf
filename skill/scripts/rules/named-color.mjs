@@ -1,7 +1,7 @@
 import { defineRule } from "../rule-api.mjs";
 
 // CSS Color 4 named colors (transparent and currentColor are keywords, not literals, and are never reported).
-const NAMED_COLORS = new Set(
+export const NAMED_COLORS = new Set(
   (
     "aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown " +
     "burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan " +
@@ -22,7 +22,7 @@ const NAMED_COLORS = new Set(
 
 // Properties whose value is (or contains) a color. Other properties (animation-name, grid-area, content, transition ...)
 // can hold the same words as names and are not read.
-const COLOR_PROPERTIES = [
+export const COLOR_PROPERTIES = [
   "color", "background-color", "border-color", "border-top-color", "border-right-color", "border-bottom-color",
   "border-left-color", "border-inline-color", "border-inline-start-color", "border-inline-end-color", "border-block-color",
   "border-block-start-color", "border-block-end-color", "outline-color", "fill", "stroke", "caret-color", "accent-color",
@@ -98,12 +98,12 @@ export default defineRule({
     defaultLevel: "warning",
     shortDescription: "Named CSS color (red, blue, ...) used as a value outside token definitions.",
     help:
-      "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported.",
+      "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html <style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.",
     basis: "design-system",
     standards: [],
     rationale:
       "A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.",
-    fixable: false,
+    fixable: true,
     maturity: "experimental",
     since: "2026.12.5",
   },

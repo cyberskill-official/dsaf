@@ -28,7 +28,7 @@ Every push to `main` or `chore/release-*` and every pull request targeting `main
 | `verify` | `9` (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`) | Full `npm test` isolation suite, VitePress theme dogfooding, and packed tarball install test |
 | `runtime-playwright` | `1` | Live browser verification across sample demos and fixtures, VitePress build and home, getting-started, and rules-reference browser audits, runtime rule coverage, Ajv + Playwright JSON Schema suite (`tests/schemas/run.mjs`), forensic runtime ratchet, and TypeScript public API type check |
 | `action-smoke` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution |
-| `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT) and static forensic accuracy ratchets (`benchmarks/accuracy/run-act.mjs --check` and `benchmarks/accuracy/run-forensic.mjs --check`) |
+| `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT), static forensic and design-system drift accuracy ratchets (`benchmarks/accuracy/run-act.mjs --check`, `benchmarks/accuracy/run-forensic.mjs --check` and `benchmarks/design-system/run.mjs --check`) |
 
 Repository rulesets require all 12 checks to pass via pull request before merging into `main`.
 

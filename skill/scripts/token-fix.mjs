@@ -1,0 +1,526 @@
+/**
+ * DSAF token-replacement autofix: shared safety rules for `dsaf fix` and the `dsaf check` hint.
+ *
+ * A hardcoded color (`dsaf/hardcoded-color`, `dsaf/named-color`) is replaced with `var(--token)` only when:
+ *   1. the literal equals the token's value (`scaleClass: "exact"`); `near` matches change the rendered color and
+ *      are applied only with `--allow-near`;
+ *   2. exactly one token has that value (no guessing between tokens that share it);
+ *   3. the token is a CSS custom property defined once in the project, at global scope (`:root`, `html`, `:host`,
+ *      Tailwind `@theme`), to a static color: a token that a theme block, media query, inline style or script
+ *      redefines can equal the literal in one theme and differ in another;
+ *   4. the literal is a value component of a real property declaration in a stylesheet or a `<style>` block, outside
+ *      strings, comments, `url()`, `var()` fallbacks, token or theme blocks, and arguments of functions other than
+ *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
+ *      `rgba(#fff, .5)` or `color.adjust()` need a literal at compile time).
+ * `audit-tokens.mjs` computes rules 1 to 4 where it computes the token match and stores the result on the finding as
+ * `tokenFix`; `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and re-checks the position on
+ * the file it is about to write, with the same functions.
+ * Zero external dependencies.
+ */
+
+import { extractRealStyleBlocks, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
+
+export const TOKEN_FIX_RULES = new Set(["dsaf/hardcoded-color", "dsaf/named-color"]);
+export const TOKEN_FIX_NEAR_FLAG = "--allow-near";
+
+const COLOR_PROPERTY_SET = new Set(COLOR_PROPERTIES);
+const SAFE_WRAPPER_FN_RE = /^(?:-webkit-|-moz-|-o-)?(?:repeating-)?(?:linear|radial|conic)-gradient$|^(?:color-mix|light-dark|drop-shadow)$/;
+const COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)$/;
+// At-rules whose declarations apply to matched elements like a top-level rule does.
+const TRANSPARENT_AT_RULE_RE = /^@(?:media|supports|layer|container|scope|starting-style|document)\b/i;
+const STYLE_FILE_RE = /\.(?:css|scss|pcss|postcss)$/i;
+const MARKUP_FILE_RE = /\.(?:vue|svelte|html?)$/i;
+
+/** True when `dsaf fix` plans this finding (and the `check` hint counts it). One predicate for both. */
+export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
+  const tf = finding?.tokenFix;
+  return Boolean(
+    finding &&
+      TOKEN_FIX_RULES.has(finding.ruleId) &&
+      tf &&
+      tf.safe === true &&
+      typeof tf.replacement === "string" &&
+      (tf.match === "exact" || (allowNear && tf.match === "near"))
+  );
+}
+
+/** The literal a color finding reports: the first backticked span of its message. */
+export function tokenFixLiteral(finding) {
+  const m = /`([^`\n]{1,200})`/.exec(String(finding?.message || ""));
+  return m ? m[1] : null;
+}
+
+/** Stylesheet regions of a file the token fix may edit, or `unsupported` with a reason. */
+export function tokenFixStyleRegions(raw, filePath) {
+  const fp = String(filePath || "");
+  if (STYLE_FILE_RE.test(fp)) {
+    return { regions: [{ start: 0, end: raw.length, dialect: /\.scss$/i.test(fp) ? "scss" : "css" }] };
+  }
+  if (!MARKUP_FILE_RE.test(fp)) {
+    return { regions: [], unsupported: "file type not covered by the token fix (stylesheets and <style> blocks in .vue, .svelte and .html only)" };
+  }
+  const markupOpts = {
+    filePath: fp,
+    isMarkupSfc: true,
+    braceExprs: !/\.(?:html?|vue)$/i.test(fp),
+    mustacheExprs: /\.vue$/i.test(fp),
+    isAstro: false,
+  };
+  const clean = stripCommentsPreservingLines(raw, markupOpts);
+  const regions = [];
+  for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
+    if (blk.isJsxStyle || blk.isDangerousHtml) continue;
+    const openTag = raw.slice(blk.openStart, blk.openEnd);
+    const langM = /\blang\s*=\s*["']([^"']*)["']/i.exec(openTag);
+    const lang = langM ? langM[1].trim().toLowerCase() : "css";
+    if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
+    regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
+  }
+  return { regions };
+}
+
+function skipString(text, i, end) {
+  const q = text[i];
+  let k = i + 1;
+  while (k < end && text[k] !== q && text[k] !== "\n") k += text[k] === "\\" ? 2 : 1;
+  return Math.min(end, k + 1);
+}
+
+function skipBalanced(text, open, end, dialect) {
+  let depth = 0;
+  for (let k = open; k < end; k++) {
+    const c = text[k];
+    if (c === '"' || c === "'") {
+      k = skipString(text, k, end) - 1;
+    } else if (c === "/" && text[k + 1] === "*") {
+      const ce = text.indexOf("*/", k + 2);
+      k = ce === -1 || ce >= end ? end : ce + 1;
+    } else if (dialect === "scss" && c === "/" && text[k + 1] === "/" && text[k - 1] !== ":") {
+      const nl = text.indexOf("\n", k);
+      k = nl === -1 || nl >= end ? end : nl;
+    } else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return k + 1;
+  }
+  return end;
+}
+
+/**
+ * Walk one stylesheet region and return every color literal in a declaration value, with its safety verdict, plus
+ * the spans the scanner never reads (strings, comments, url(), custom-property and Sass-variable values).
+ */
+export function collectColorLiteralSites(text, start = 0, end = text.length, dialect = "css") {
+  const sites = [];
+  const ignored = [];
+  const blocks = [];
+  const stack = [];
+  let stmtStart = start;
+  let depth = 0;
+
+  const addSite = (site, block) => {
+    site.block = block;
+    sites.push(site);
+  };
+
+  const contextReason = () => {
+    if (stack.length === 0) return "not inside a style rule";
+    for (const b of stack) {
+      if (b.prelude.startsWith("@") && !TRANSPARENT_AT_RULE_RE.test(b.prelude)) {
+        return `inside ${b.prelude.split(/[\s({]/)[0]}`;
+      }
+    }
+    if (!stack.some((b) => !b.prelude.startsWith("@"))) return "not inside a style rule";
+    if (/:\s*$/.test(stack[stack.length - 1].prelude)) return "Sass nested property";
+    return null;
+  };
+
+  const analyzeValue = (vs, ve, property, ctxReason, block) => {
+    const fnStack = [];
+    for (let j = vs; j < ve; ) {
+      const c = text[j];
+      if (c === '"' || c === "'") {
+        const e = skipString(text, j, ve);
+        ignored.push([j, e]);
+        j = e;
+        continue;
+      }
+      if (c === "/" && text[j + 1] === "*") {
+        const ce = text.indexOf("*/", j + 2);
+        const e = ce === -1 || ce >= ve ? ve : ce + 2;
+        ignored.push([j, e]);
+        j = e;
+        continue;
+      }
+      if (c === "(") {
+        fnStack.push({ name: "", close: skipBalanced(text, j, ve, dialect) - 1 });
+        j++;
+        continue;
+      }
+      if (c === ")") {
+        fnStack.pop();
+        j++;
+        continue;
+      }
+      if (c === "#") {
+        const m = /^#([0-9a-fA-F]+)(?![\w-])/.exec(text.slice(j, Math.min(ve, j + 12)));
+        const prev = j > vs ? text[j - 1] : " ";
+        if (m && [3, 4, 6, 8].includes(m[1].length) && !/[\w&]/.test(prev)) {
+          addSite({ kind: "hex", start: j, end: j + m[0].length, property, reason: siteReason(ctxReason, fnStack) }, block);
+          j += m[0].length;
+          continue;
+        }
+        j++;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(c) || (c === "-" && /[A-Za-z_-]/.test(text[j + 1] || ""))) {
+        let k = j + 1;
+        while (k < ve && (/[\w-]/.test(text[k]) || (text[k] === "." && /[A-Za-z_]/.test(text[k + 1] || "")))) k++;
+        const word = text.slice(j, k);
+        const prev = j > vs ? text[j - 1] : " ";
+        let n = k;
+        while (n < ve && (text[n] === " " || text[n] === "\t")) n++;
+        if (text[n] === "(") {
+          const name = word.toLowerCase();
+          const close = skipBalanced(text, n, ve, dialect);
+          if (name === "url") {
+            ignored.push([j, close]);
+            j = close;
+            continue;
+          }
+          const inner = text.slice(n + 1, close - 1);
+          if (COLOR_FN_RE.test(name) && !/[$#@]|var\s*\(|env\s*\(|\bfrom\b/i.test(inner)) {
+            addSite({ kind: "function", start: j, end: close, property, reason: siteReason(ctxReason, fnStack) }, block);
+            j = close;
+            continue;
+          }
+          fnStack.push({ name, close: close - 1 });
+          j = n + 1;
+          continue;
+        }
+        if (!/[$@.#\w-]/.test(prev) && NAMED_COLORS.has(word.toLowerCase())) {
+          const reason = siteReason(ctxReason, fnStack) || (COLOR_PROPERTY_SET.has(property) ? null : `named color in non-color property \`${property}\``);
+          addSite({ kind: "named", start: j, end: k, property, reason }, block);
+        }
+        j = k;
+        continue;
+      }
+      j++;
+    }
+  };
+
+  const handleStatement = (s, e) => {
+    let i = s;
+    for (;;) {
+      while (i < e && /\s/.test(text[i])) i++;
+      if (text[i] === "/" && text[i + 1] === "*") {
+        const ce = text.indexOf("*/", i + 2);
+        i = ce === -1 || ce >= e ? e : ce + 2;
+      } else if (dialect === "scss" && text[i] === "/" && text[i + 1] === "/") {
+        const nl = text.indexOf("\n", i);
+        i = nl === -1 || nl >= e ? e : nl;
+      } else break;
+    }
+    if (i >= e) return;
+    // first top-level colon
+    let colon = -1;
+    for (let k = i; k < e; k++) {
+      const c = text[k];
+      if (c === "/" && text[k + 1] === "*") {
+        const ce = text.indexOf("*/", k + 2);
+        k = ce === -1 || ce >= e ? e : ce + 1;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        k = skipString(text, k, e) - 1;
+        continue;
+      }
+      if (c === "(") {
+        k = skipBalanced(text, k, e, dialect) - 1;
+        continue;
+      }
+      if (c === ":") {
+        colon = k;
+        break;
+      }
+    }
+    const block = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (colon === -1) {
+      if (text[i] === "@") analyzeValue(i, e, "", `inside ${text.slice(i).split(/[\s(;{]/)[0]} arguments`, block);
+      return;
+    }
+    const name = text.slice(i, colon).trim();
+    if (name.startsWith("--") || name.startsWith("$") || name.startsWith("@")) {
+      if (name.startsWith("--") && block) block.definesCustomProps = true;
+      ignored.push([colon + 1, e]);
+      return;
+    }
+    const property = name.toLowerCase();
+    let ctxReason = contextReason();
+    if (!ctxReason && !/^-?[a-z][a-z0-9-]*$/.test(property)) ctxReason = "not a plain property declaration";
+    const value = text.slice(colon + 1, e);
+    if (!ctxReason && value.includes("#{")) ctxReason = "Sass interpolation in the value";
+    if (!ctxReason && dialect === "scss" && (/\$/.test(value) || /\s[+*%]\s/.test(value))) ctxReason = "value is a Sass expression";
+    analyzeValue(colon + 1, e, property, ctxReason, block);
+  };
+
+  for (let i = start; i < end; ) {
+    const c = text[i];
+    if (c === "/" && text[i + 1] === "*") {
+      const ce = text.indexOf("*/", i + 2);
+      const e = ce === -1 || ce >= end ? end : ce + 2;
+      ignored.push([i, e]);
+      i = e;
+      continue;
+    }
+    if (dialect === "scss" && c === "/" && text[i + 1] === "/" && text[i - 1] !== ":") {
+      const nl = text.indexOf("\n", i);
+      const e = nl === -1 || nl >= end ? end : nl;
+      ignored.push([i, e]);
+      i = e;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      i = skipString(text, i, end);
+      continue;
+    }
+    if (c === "#" && text[i + 1] === "{") {
+      let d = 0;
+      let k = i + 1;
+      for (; k < end; k++) {
+        if (text[k] === "{") d++;
+        else if (text[k] === "}" && --d === 0) break;
+      }
+      i = k + 1;
+      continue;
+    }
+    if (c === "(") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (c === ")") {
+      depth = Math.max(0, depth - 1);
+      i++;
+      continue;
+    }
+    if (depth === 0 && c === "{") {
+      const b = { prelude: text.slice(stmtStart, i).replace(/\/\*[\s\S]*?\*\//g, " ").trim(), definesCustomProps: false };
+      blocks.push(b);
+      stack.push(b);
+      stmtStart = i + 1;
+      i++;
+      continue;
+    }
+    if (depth === 0 && (c === ";" || c === "}")) {
+      handleStatement(stmtStart, i);
+      if (c === "}") stack.pop();
+      stmtStart = i + 1;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  handleStatement(stmtStart, end);
+
+  for (const site of sites) {
+    if (!site.reason && site.block?.definesCustomProps) {
+      site.reason = "declaration sits in a block that defines custom properties (token or theme block)";
+    }
+    delete site.block;
+  }
+  return { sites, ignored };
+}
+
+function siteReason(ctxReason, fnStack) {
+  if (ctxReason) return ctxReason;
+  for (const f of fnStack) {
+    if (f.name === "var") return "fallback of var()";
+    if (f.name === "") return "inside parentheses (Sass or Less expression)";
+    if (!SAFE_WRAPPER_FN_RE.test(f.name)) return `argument of ${f.name}()`;
+  }
+  return null;
+}
+
+function lineStartOffsets(raw) {
+  const starts = [0];
+  for (let i = 0; i < raw.length; i++) if (raw[i] === "\n") starts.push(i + 1);
+  return starts;
+}
+
+function literalOccurrences(raw, lineStart, lineEnd, literal) {
+  const out = [];
+  const hay = raw.slice(lineStart, lineEnd).toLowerCase();
+  const needle = literal.toLowerCase();
+  if (!needle) return out;
+  for (let k = hay.indexOf(needle); k !== -1; k = hay.indexOf(needle, k + 1)) {
+    const before = k > 0 ? hay[k - 1] : " ";
+    const after = hay[k + needle.length] ?? " ";
+    if (needle.startsWith("#") ? /[\w&]/.test(before) : /[\w$@.#-]/.test(before)) continue;
+    if (!needle.endsWith(")") && /[\w-]/.test(after)) continue;
+    out.push(lineStart + k);
+  }
+  return out;
+}
+
+/**
+ * Position verdicts for the color findings of one file. Returns a Map finding -> { safe, reason?, start?, end? }.
+ * A literal is pinpointed when the findings with that literal on a line are exactly as many as its occurrences there
+ * (outside strings, comments, url() and token definitions); otherwise the verdict is a skip.
+ */
+export function tokenFixPositionVerdicts(raw, filePath, findings) {
+  const out = new Map();
+  const { regions, unsupported } = tokenFixStyleRegions(raw, filePath);
+  if (unsupported) {
+    for (const f of findings) out.set(f, { safe: false, reason: unsupported });
+    return out;
+  }
+  const sites = [];
+  const ignored = [];
+  for (const r of regions) {
+    const res = collectColorLiteralSites(raw, r.start, r.end, r.dialect);
+    sites.push(...res.sites);
+    ignored.push(...res.ignored);
+  }
+  const siteByStart = new Map(sites.map((s) => [s.start, s]));
+  const inIgnored = (pos) => ignored.some(([a, b]) => pos >= a && pos < b);
+  const inRegion = (pos) => regions.some((r) => pos >= r.start && pos < r.end);
+  const starts = lineStartOffsets(raw);
+  const groups = new Map();
+  for (const f of findings) {
+    const literal = f.tokenFix?.literal || tokenFixLiteral(f);
+    const key = `${f.line}\0${String(literal || "").toLowerCase()}`;
+    if (!groups.has(key)) groups.set(key, { line: f.line, literal, findings: [] });
+    groups.get(key).findings.push(f);
+  }
+  for (const g of groups.values()) {
+    const lineIdx = (Number(g.line) || 1) - 1;
+    if (!g.literal || lineIdx < 0 || lineIdx >= starts.length) {
+      for (const f of g.findings) out.set(f, { safe: false, reason: "could not locate the literal" });
+      continue;
+    }
+    const lineStart = starts[lineIdx];
+    const lineEnd = lineIdx + 1 < starts.length ? starts[lineIdx + 1] - 1 : raw.length;
+    const occ = literalOccurrences(raw, lineStart, lineEnd, g.literal).filter((p) => !inIgnored(p));
+    if (occ.length !== g.findings.length) {
+      for (const f of g.findings) out.set(f, { safe: false, reason: "could not pinpoint the literal on its line" });
+      continue;
+    }
+    g.findings.forEach((f, idx) => {
+      const pos = occ[idx];
+      const site = siteByStart.get(pos);
+      if (!site || site.end - site.start !== g.literal.length) {
+        out.set(f, { safe: false, reason: inRegion(pos) ? "not a property value" : "not inside a stylesheet or <style> block (inline style, markup or script)" });
+      } else if (site.reason) {
+        out.set(f, { safe: false, reason: site.reason });
+      } else {
+        out.set(f, { safe: true, start: site.start, end: site.end });
+      }
+    });
+  }
+  return out;
+}
+
+/**
+ * Token-level verdict (rules 1 to 3) for one color finding.
+ *   names:       token names with the finding's value (exact candidates, or the near token and its equal-valued twins)
+ *   defsOf(name) -> [{ value, scope }]  CSS custom-property definitions found in stylesheets and <style> blocks
+ *   scriptDefsOf(name) -> number        definitions set from markup or script (inline style, style objects, CSS-in-JS)
+ *   dtcgModesOf(path) -> number         distinct values a DTCG token has across modes
+ *   isStaticColor(value) -> boolean
+ */
+export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
+  const cssNames = new Map();
+  const others = [];
+  const canon = (n) => (n.startsWith("--") ? n : n.startsWith("$") ? n : `--${n.replace(/[.\s/]+/g, "-")}`);
+  for (const n of names || []) {
+    if (n.startsWith("--")) cssNames.set(n.toLowerCase(), n);
+  }
+  for (const n of names || []) {
+    if (n.startsWith("--")) continue;
+    if (!n.startsWith("$") && cssNames.has(canon(n).toLowerCase())) {
+      if ((dtcgModesOf?.(n) ?? 1) > 1) {
+        return { safe: false, token: cssNames.get(canon(n).toLowerCase()), reason: `token ${n} has more than one mode value (theme-dependent)` };
+      }
+      continue;
+    }
+    others.push(n);
+  }
+  const distinct = [...cssNames.values(), ...others];
+  if (distinct.length === 0) return { safe: false, reason: "no token has this value" };
+  if (distinct.length > 1) {
+    const shown = distinct.slice(0, 4).join(", ") + (distinct.length > 4 ? ", ..." : "");
+    return { safe: false, reason: `ambiguous: ${distinct.length} tokens share this value (${shown})` };
+  }
+  const token = distinct[0];
+  if (token.startsWith("$")) return { safe: false, token, reason: `${token} is a Sass variable; the fix writes only var(--token)` };
+  if (!token.startsWith("--")) return { safe: false, token, reason: `${token} is defined only as a design token file entry; its CSS custom property name is not known` };
+  const defs = defsOf(token) || [];
+  const scriptDefs = scriptDefsOf?.(token) ?? 0;
+  if (defs.length + scriptDefs !== 1 || defs.length !== 1) {
+    return {
+      safe: false,
+      token,
+      reason: `${token} is defined ${defs.length + scriptDefs} times (theme block, media query, inline style or another file); replacing could change another theme`,
+    };
+  }
+  const def = defs[0];
+  if (!isGlobalTokenScope(def.scope)) {
+    const shownScope = String(def.scope || "").split("\u0001").join(" > ") || "(top level)";
+    return { safe: false, token, reason: `${token} is defined only under \`${shownScope}\`, not :root` };
+  }
+  if (!isStaticColor(def.value)) {
+    return { safe: false, token, reason: `${token} is not a static color (${String(def.value).slice(0, 40)})` };
+  }
+  return { safe: true, token, replacement: `var(${token})` };
+}
+
+/** `:root`, `html`, `:host` (also inside `@layer`) or Tailwind `@theme` / `@theme static`. */
+export function isGlobalTokenScope(scope) {
+  const parts = String(scope ?? "").split("\u0001").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  const inner = parts[parts.length - 1];
+  for (const p of parts.slice(0, -1)) {
+    if (!/^@layer\b/i.test(p)) return false;
+  }
+  if (/^@theme(?:\s+static)?$/i.test(inner)) return true;
+  return inner.split(",").every((sel) => /^(?::root|html|:host)$/i.test(sel.trim()));
+}
+
+/** Patches for one file: `findings` already carry `tokenFix`; positions are re-checked on `raw`. */
+export function buildTokenFixEdits(raw, filePath, findings, { allowNear = false } = {}) {
+  const edits = [];
+  const skipped = [];
+  const verdicts = tokenFixPositionVerdicts(raw, filePath, findings);
+  for (const f of findings) {
+    const tf = f.tokenFix;
+    const pos = verdicts.get(f);
+    if (!tf) {
+      continue;
+    }
+    if (!tf.safe) {
+      skipped.push({ line: f.line, ruleId: f.ruleId, reason: `token fix: ${tf.reason}` });
+      continue;
+    }
+    if (tf.match === "near" && !allowNear) {
+      skipped.push({
+        line: f.line,
+        ruleId: f.ruleId,
+        reason: `token fix: near match (${tf.literal} -> ${tf.token}${tf.deltaE !== undefined ? `, deltaE=${tf.deltaE}` : ""}) changes the rendered color; pass ${TOKEN_FIX_NEAR_FLAG} to apply`,
+      });
+      continue;
+    }
+    if (!pos?.safe) {
+      skipped.push({ line: f.line, ruleId: f.ruleId, reason: `token fix: ${pos?.reason || "could not locate the literal"}` });
+      continue;
+    }
+    edits.push({
+      start: pos.start,
+      end: pos.end,
+      replacement: tf.replacement,
+      ruleId: f.ruleId,
+      line: f.line,
+      summary: `Replace ${raw.slice(pos.start, pos.end)} with ${tf.replacement} (${tf.match} token match)`,
+    });
+  }
+  return { edits, skipped };
+}

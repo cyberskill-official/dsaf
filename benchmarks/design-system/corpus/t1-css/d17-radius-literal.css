@@ -1,0 +1,4 @@
+.avatar {
+  border-radius: 5px;
+  background: var(--color-surface);
+}

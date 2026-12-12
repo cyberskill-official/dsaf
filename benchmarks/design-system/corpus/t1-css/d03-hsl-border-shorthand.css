@@ -1,0 +1,4 @@
+.field {
+  border: 1px solid hsl(215 20% 65%);
+  border-radius: var(--radius-sm);
+}

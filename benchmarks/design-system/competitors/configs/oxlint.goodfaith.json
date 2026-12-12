@@ -1,0 +1,1 @@
+{ "plugins": ["jsx-a11y"], "categories": { "correctness": "error", "suspicious": "error", "pedantic": "error", "style": "error", "restriction": "error" } }

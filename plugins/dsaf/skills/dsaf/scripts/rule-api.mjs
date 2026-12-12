@@ -9,12 +9,18 @@
  *   create(context) returns handlers by scan surface. Surfaces wired today:
  *                     element(node)  once per native HTML element (HTML, JSX, Vue/Svelte templates), in document order
  *                                    (custom components and raw <script> contents are skipped).
- *                                    node: { tag, byBase: Map<attribute base name, attr>, start, isNative, hasSpread, notRendered }
+ *                                    node: { tag, byBase: Map<attribute base name, attr>, start, isNative, hasSpread, notRendered,
+ *                                            isVoid, parent, children }  (parent: the enclosing element in the same file, native,
+ *                                            custom component or fragment, or null; children: direct child elements of any kind;
+ *                                            both carry isNative / isCustomComponent / tag / byBase)
+ *                                    attr: { kind, isDynamic, staticVal, offset }; read it with attrValue / attrHasValue / attrIsTrue.
  *                     declaration(decl)  once per CSS declaration the scanners extract (stylesheets and <style> blocks in the
  *                                    token scan, plain JS/TS style objects in the file scan), after the repo token scale is known.
  *                                    decl: { property (lowercase, kebab-case), value (trimmed, !important removed), important,
  *                                            line, source: "stylesheet" | "style-block" | "js-object", start? }
  *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
+ *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
+ *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
  *                   declaration rules also get { scales, matchScale(kind, value) }: scales is { colors, spacing, radii,
  *                   fontSizes, zIndex } (arrays of { name, px | srgb ... }) or null when the scanner has no repo scale;
  *                   matchScale returns { scaleClass, nearestToken?, scaleCandidates?, scaleDistance? | scaleDistancePx? } or null.
@@ -53,6 +59,31 @@ export function defineRule(rule) {
   });
   DEFINED_RULES.add(defined);
   return defined;
+}
+
+/** Static string value of a parsed attribute (`""` for a bare boolean attribute), or null when absent or dynamic. */
+export function attrValue(attr) {
+  if (!attr || attr.isDynamic) return null;
+  if (attr.kind === "boolean") return "";
+  if (attr.staticType === "string" || attr.staticType === "number" || attr.staticType === "boolean") return String(attr.staticVal);
+  return null;
+}
+
+/** True when the attribute is dynamic or has a non-empty static value. */
+export function attrHasValue(attr) {
+  if (!attr) return false;
+  if (attr.isDynamic) return true;
+  if (attr.kind === "boolean" || attr.staticType === "nullish" || attr.staticVal === false) return false;
+  return String(attr.staticVal ?? "").trim().length > 0;
+}
+
+/** True when the attribute is statically `true` (bare boolean attribute, `"true"`, or `{true}`). */
+export function attrIsTrue(attr) {
+  if (!attr) return false;
+  if (attr.kind === "boolean") return true;
+  if (attr.isDynamic) return false;
+  if (attr.staticVal === true) return true;
+  return typeof attr.staticVal === "string" && attr.staticVal.trim().toLowerCase() === "true";
 }
 
 export function registerRule(rule) {
@@ -99,7 +130,7 @@ export function declarationVisitor(host) {
  */
 export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
   const out = new Set();
-  const probe = { filePath: "", scales: null, matchScale: () => null, report() {} };
+  const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, report() {} };
   for (const rule of REGISTRY.values()) {
     if (rule.sources && !rule.sources.some((x) => sources.includes(x))) continue;
     const created = rule.create(probe) || {};
@@ -124,6 +155,7 @@ function createHandlers(surface, host, ruleIds = []) {
       filePath: host.filePath,
       scales,
       matchScale,
+      hasTextContent: typeof host.hasTextContent === "function" ? host.hasTextContent : () => true,
       report(arg = {}) {
         const { node = null, decl = null, offset, line, message, scale } = arg && typeof arg === "object" ? arg : {};
         const resolvedLine = Number.isInteger(line) && line >= 1
@@ -149,7 +181,10 @@ function createHandlers(surface, host, ruleIds = []) {
     if (unknown.length > 0) throw new Error(`rule ${id}: unknown handler '${unknown[0]}' (available: ${SURFACES.join(", ")})`);
     if (typeof created[surface] === "function") {
       const handle = created[surface];
-      handlers.push(surface === "declaration" && rule.sources ? (decl) => rule.sources.includes(decl.source) && handle(decl) : handle);
+      // A declaration rule only sees its own `properties` and `sources`: the scanner collects the union for all rules.
+      const props = surface === "declaration" && rule.properties ? new Set(rule.properties) : null;
+      const srcs = surface === "declaration" && rule.sources ? rule.sources : null;
+      handlers.push(props || srcs ? (decl) => (!props || props.has(decl.property)) && (!srcs || srcs.includes(decl.source)) && handle(decl) : handle);
       ruleIds.push(id);
     }
   }
@@ -232,6 +267,7 @@ async function runSelfTest() {
   assert.ok(!cssVisit.ruleIds.includes("acme/js-only"), "a scanner that does not feed a rule's sources has not evaluated it");
   const jsVisit = declarationVisitor({ filePath: "a.ts", findings: jsOnly, lineOf: () => 1 });
   jsVisit({ property: "mask-type", value: "x", line: 2, source: "stylesheet" });
+  jsVisit({ property: "color", value: "x", line: 4, source: "js-object" }); // not in the rule's properties
   jsVisit({ property: "mask-type", value: "x", line: 3, source: "js-object" });
   assert.deepEqual(jsOnly.filter((f) => f.ruleId === "acme/js-only").map((f) => [f.line, f.message]), [[3, "js-object"]]);
   REGISTRY.delete("acme/js-only");
@@ -251,6 +287,19 @@ async function runSelfTest() {
   elementVisitor({ filePath: "a.html", findings: defFindings, lineOf: (o) => o + 1 })({ tag: "div", start: 7 });
   assert.equal(defFindings.find((f) => f.ruleId === "acme/report-default")?.line, 1);
   REGISTRY.delete("acme/report-default");
+
+  // Attribute helpers and the element context's hasTextContent (the scanner's answer, or true without one).
+  const str = (v) => ({ kind: "string", isDynamic: false, isStatic: true, staticType: "string", staticVal: v, offset: 0 });
+  const dyn = { kind: "expr", isDynamic: true, isStatic: false, expr: "x", offset: 0 };
+  assert.deepEqual([attrValue(str(" en ")), attrValue({ kind: "boolean", staticVal: true }), attrValue(dyn), attrValue(undefined)], [" en ", "", null, null]);
+  assert.deepEqual([attrHasValue(str("  ")), attrHasValue(str("x")), attrHasValue(dyn), attrHasValue(null)], [false, true, true, false]);
+  assert.deepEqual([attrIsTrue(str("TRUE")), attrIsTrue(str("false")), attrIsTrue({ kind: "boolean" }), attrIsTrue(dyn)], [true, false, true, false]);
+  const seenText = [];
+  REGISTRY.set("acme/text", defineRule({ meta: { ...meta, id: "acme/text" }, create: (ctx) => ({ element: (n) => seenText.push(ctx.hasTextContent(n)) }) }));
+  elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1, hasTextContent: (n) => n.tag === "p" })({ tag: "h2", start: 0 });
+  elementVisitor({ filePath: "a.html", findings: [], lineOf: () => 1 })({ tag: "h2", start: 0 });
+  assert.deepEqual(seenText, [false, true]);
+  REGISTRY.delete("acme/text");
   const { checkFile } = await import("./dsaf-hook.mjs");
   const dir = mkdtempSync(join(tmpdir(), "dsaf-rule-api-"));
   try {
@@ -272,5 +321,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.exit(1);
     });
   }
-  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, elementVisitor, declarationVisitor, declarationPropertyFilter (docs/writing-a-rule.md).");
+  else console.log("Usage: node skill/scripts/rule-api.mjs --self-test\nLibrary: defineRule, registerRule, registeredRules, elementVisitor, declarationVisitor, declarationPropertyFilter, attrValue, attrHasValue, attrIsTrue (docs/writing-a-rule.md).");
 }

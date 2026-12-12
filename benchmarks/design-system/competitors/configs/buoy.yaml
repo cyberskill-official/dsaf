@@ -1,0 +1,14 @@
+project:
+  name: bench
+sources:
+  tokens:
+    enabled: true
+    files:
+      - corpus/_tokens/acme.tokens.json
+      - corpus/t1-css/tokens.css
+      - corpus/t2-tailwind/src/app.css
+  figma:
+    enabled: false
+output:
+  format: table
+  colors: false

@@ -1,0 +1,3 @@
+/* Component variables and a single --gap are not a spacing scale. */
+:root { --card-padding: 16px; --toolbar-gap: 8px; --gap: 12px; --space-1: 4px; --space-2: 8px; }
+.toolbar { gap: 10px; padding: 20px; }

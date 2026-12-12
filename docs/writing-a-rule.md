@@ -41,59 +41,18 @@ export default defineRule({
 
 | Handler | When invoked | Node fields |
 |---|---|---|
-| `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, and Svelte templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`. |
+| `element(node)` | Once per native HTML element across HTML, JSX/TSX, Vue, and Svelte templates in document order (custom components and raw `<script>` contents are skipped). | `node.tag` (lowercase native HTML tag name), `node.byBase` (`Map` from attribute name to parsed attribute), `node.start` (character offset), `node.isNative` (`true` for visited native elements), `node.hasSpread` (whether JSX spread props exist), `node.notRendered`, `node.isVoid`, `node.parent` (the enclosing element in the same file, or `null`), `node.children` (direct child elements). |
 | `declaration(decl)` | Once per CSS declaration whose property the rule lists in `properties`, from the sources it lists in `sources`. | `decl.property` (lowercase kebab-case, such as `background-color`), `decl.value` (`!important` removed, whitespace collapsed), `decl.important`, `decl.line`, `decl.source`, and for `js-object` also `decl.rawProperty` (the key as written, such as `backgroundColor`) and `decl.start` (offset of the value). |
 
 `context.filePath` holds the normalized file path, and `context.report({ node, message })` emits a finding anchored at the element's line (pass `offset` instead of `node` to target another location, or `decl` for a declaration). Rule identifier, tier, and severity always derive from `meta`. Returning an unknown handler throws an error.
+
+`node.parent` and the entries of `node.children` can be native elements, custom components or fragments, so check their `isNative` (and `isCustomComponent`) before trusting `tag`: a component may render anything, and a rule that needs the real parent or content should stay silent when it meets one. `node.parent` is `null` at the root of a component's markup, where the parent lives in another file. Read attribute values with the helpers exported from `rule-api.mjs` rather than the parsed attribute's fields: `attrValue(attr)` returns the static string (`""` for a bare boolean attribute) or `null` when the attribute is absent or dynamic, `attrHasValue(attr)` is true for a dynamic or non-empty value, and `attrIsTrue(attr)` is true for a static `true`. Report at an attribute with `context.report({ offset: attr.offset, message })`. Element rules also get `context.hasTextContent(node)`, which is true when the element renders non-whitespace text or a template expression (`{x}`, `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants.
 
 A declaration rule also sets two top-level fields next to `meta` and `create`. `properties` is the list of lowercase property names the rule reads; the scanners only collect those, so a declaration rule without `properties` makes them collect every declaration. `sources` is the list of declaration sources the rule reads (default: all of them):
 
 | Source | Fed by | Scale |
 |---|---|---|
-| `stylesheet` | Every declaration of a `.css` or `.scss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `# Writing a Rule
-
-Modular static markup rules live individually in `skill/scripts/rules/` and export `defineRule({ meta, create })`. Legacy stylesheet and token rules inside `skill/scripts/dsaf-hook.mjs` migrate into standalone rule modules incrementally whenever modified. Use `skill/scripts/rules/a11y-no-distracting-elements.mjs` as a working reference.
-
-Every new gating rule enters with `maturity: "experimental"` (reported without failing builds outside `--profile strict`) for at least one release cycle; see [CONTRIBUTING.md](https://github.com/cyberskill-official/dsaf/blob/main/CONTRIBUTING.md).
-
-## 1. Create the rule module
-
-Create `skill/scripts/rules/<id-without-dsaf-prefix>.mjs`:
-
-```js
-import { defineRule } from "../rule-api.mjs";
-
-export default defineRule({
-  meta: {
-    id: "dsaf/a11y-no-distracting-elements",
-    tier: "floor",                 // floor | reflex | finish
-    defaultLevel: "error",         // error | warning | note
-    shortDescription: "Deprecated distracting element (<marquee> or <blink>) detected.",
-    help: "Remove <marquee> and <blink>; use calm static presentation or prefers-reduced-motion-guarded transitions.",
-    basis: "wcag-failure",         // wcag-failure | design-system | engineering | best-practice | meta
-    standards: [{ spec: "WCAG 2.2", sc: "2.2.2", level: "A" }],
-    rationale: "Marquee and blink content moves or flashes with no way to stop it, ...",
-    fixable: false,
-    maturity: "stable",            // Use "experimental" for newly introduced rules
-    since: "2026.12.1",            // Release introducing the rule
-  },
-  create(context) {
-    return {
-      element(node) {
-        if (node.tag === "marquee" || node.tag === "blink") {
-          context.report({ node, message: `Avoid distracting \`<${node.tag}>\` element.` });
-        }
-      },
-    };
-  },
-});
-```
-
-`create(context)` runs once per scanned file and returns visitor handlers for one or both surfaces:
-
-| Handler | When invoked | Node fields |
-|---|---|---|
- variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
+| `stylesheet` | Every declaration of a `.css` or `.scss` file, in the token scan of `dsaf check` and `dsaf tokens` (after custom properties, `$` variables, `@theme`, `@property`, keyframes and font-face blocks are left out). | Yes |
 | `style-block` | Declarations of `<style>` blocks in HTML, Vue, Svelte and Astro files, in the same scan. | Yes |
 | `js-object` | String values of CSS-property keys in plain JS/TS style objects (`const styles = { root: { backgroundColor: "#f1f5f9" } }`), in the file scan of `dsaf check` and `dsaf hook check`. Token and theme modules, `.d.ts` files, type positions, parameter defaults and JSX props are skipped. | No |
 
@@ -150,6 +109,7 @@ node scripts/generate-rule-docs.mjs            # Regenerates docs/rules-referenc
 node skill/scripts/rule-api.mjs --self-test
 node skill/scripts/dsaf-hook.mjs --self-test
 node benchmarks/accuracy/run-act.mjs --check   # Must not regress W3C ACT accuracy
+node benchmarks/design-system/run.mjs --check  # Must not regress design-system drift detection
 DSAF_NO_UPDATE_CHECK=1 npm test
 ```
 

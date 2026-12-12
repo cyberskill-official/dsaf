@@ -1,0 +1,3 @@
+.hover-surface {
+  background: color-mix(in oklab, var(--color-primary) 12%, var(--color-bg));
+}

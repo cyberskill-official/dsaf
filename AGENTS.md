@@ -26,6 +26,7 @@
 npm test                                         # Full integrity, self-tests, schemas, API & leak guards
 node benchmarks/accuracy/run-act.mjs --check
 node benchmarks/accuracy/run-forensic.mjs --check
+node benchmarks/design-system/run.mjs --check
 node scripts/bump-version.mjs --check
 node scripts/sync-claude-plugin.mjs --check
 npm --prefix docs ci && npm --prefix docs run build

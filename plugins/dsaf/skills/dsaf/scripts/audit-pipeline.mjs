@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
+import { isTokenFixPlannable, TOKEN_FIX_RULES } from "./token-fix.mjs";
 import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
@@ -355,12 +356,14 @@ export function mapFindingToPersonas(finding, personas = []) {
     let hit = false;
     if (/(runtime-check|runtime-disabled-hover|runtime-disabled-cursor|runtime-modal-stack|runtime-forced-colors|runtime-focus-obscured|runtime-label-in-name|runtime-pointer-cancellation|runtime-wai-aria-fail|runtime-broken-image|runtime-script-error|runtime-focus-pixel-fail|runtime-text-spacing-clip|runtime-zoom-200-clip|runtime-reflow-400-overflow|runtime-ios-input-zoom|runtime-invalid-disabled-distinction|runtime-zero-js-fail)/.test(rule)) {
       hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/.test(text);
-    } else if (/(runtime-table-headers|a11y-table-headers)/.test(rule)) {
+    } else if (/(runtime-table-headers|a11y-table-headers|a11y-td-headers-attr)/.test(rule)) {
       hit = /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/.test(text);
-    } else if (/a11y-html-has-lang/.test(rule)) {
+    } else if (/a11y-html-(?:has-lang|lang-valid)/.test(rule)) {
       hit = /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/.test(text);
     } else if (/(a11y-no-distracting-elements|a11y-media-has-caption)/.test(rule)) {
       hit = /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/.test(text);
+    } else if (/a11y-meta-viewport/.test(rule)) {
+      hit = /low-vision|mobile|390|responsive|zoom|screen reader|conformance/.test(text);
     } else if (/(a11y-label|a11y-select-name|a11y-autocomplete-valid)/.test(rule)) {
       hit = /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/.test(text);
     } else if (/a11y-/.test(rule)) {
@@ -2112,8 +2115,13 @@ export function renderCheckSummary(summary) {
   }
   // `fix --dry-run` is suggested only when a reported finding would be planned by it: its rule has an automatic fix
   // (rule-metadata.mjs `fixable`) and, like fix-floor.mjs, the finding is Floor or was not demoted by the profile or
-  // config. The planner itself does not run here, so `check` stays as fast as before.
-  const fixableCount = findings.filter((f) => RULE_METADATA[f?.ruleId]?.fixable === true && (f.tier === "floor" || !f.demotedBy)).length;
+  // config. A hardcoded color is planned only when its own `tokenFix` marker says so (token-fix.mjs, the predicate
+  // fix-floor.mjs uses). The planner itself does not run here, so `check` stays as fast as before.
+  const fixableCount = findings.filter((f) =>
+    TOKEN_FIX_RULES.has(f?.ruleId)
+      ? !f.demotedBy && isTokenFixPlannable(f)
+      : RULE_METADATA[f?.ruleId]?.fixable === true && (f.tier === "floor" || !f.demotedBy)
+  ).length;
   if (fixableCount > 0) {
     const profileArg = summary.profile && summary.profile !== DEFAULT_GATE_PROFILE ? ` --profile ${summary.profile}` : "";
     lines.push(`Next: run \`npx @cyberskill/dsaf fix ${targetArg} --dry-run${profileArg}\` to preview safe automatic fixes (${fixableCount} reported finding${fixableCount === 1 ? " has" : "s have"} one).`);
@@ -2323,6 +2331,14 @@ function runSelfTest() {
       assert.ok(longLine.endsWith("...") && longLine.length < 260 && !longLine.includes("second line"), `long message is cut to one line: ${longLine}`);
       const demoted = renderCheckSummary({ ...floorSummary, ciFindings: [{ ...trFinding, tier: "reflex", demotedBy: "profile:wcag22-aa" }] });
       assert.doesNotMatch(demoted, /--dry-run/, "a fixable rule demoted by the profile is not planned by fix, so no fix hint");
+      // Token fix: a color finding counts only when its own tokenFix marker is plannable (token-fix.mjs predicate).
+      const colorF = { tier: "reflex", ruleId: "dsaf/hardcoded-color", file: "src/a.css", line: 2, message: "Hardcoded hex color `#1d4ed8` outside token definitions." };
+      const safeExact = { ...colorF, tokenFix: { match: "exact", literal: "#1d4ed8", token: "--brand", safe: true, replacement: "var(--brand)" } };
+      const hintFor = (fs) => renderCheckSummary({ ...floorSummary, ciGate: { floor: 0, reflex: fs.length }, ciFindings: fs });
+      assert.match(hintFor([safeExact]), /fix \S+ --dry-run.*\(1 reported finding has one\)/, "a safe exact token match is planned, so the hint is shown");
+      assert.doesNotMatch(hintFor([colorF]), /--dry-run/, "a color finding without a marker is not planned");
+      assert.doesNotMatch(hintFor([{ ...safeExact, tokenFix: { ...safeExact.tokenFix, match: "near" } }]), /--dry-run/, "near matches need --allow-near");
+      assert.doesNotMatch(hintFor([{ ...colorF, tokenFix: { match: "exact", safe: false, reason: "ambiguous" } }]), /--dry-run/, "a skipped token match is not counted");
     }
     {
       // DSAF never rescans its own output: scan, audit with --html into a non-default directory, scan again.

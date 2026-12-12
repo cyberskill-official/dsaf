@@ -904,6 +904,41 @@
           },
           "scaleDistancePx": {
             "type": "number"
+          },
+          "tokenFix": {
+            "description": "Present on dsaf/hardcoded-color and dsaf/named-color findings with an exact or near token match. safe is true when dsaf fix replaces the literal with replacement (near matches only with --allow-near); otherwise reason says why it is skipped.",
+            "type": "object",
+            "required": [
+              "match",
+              "safe"
+            ],
+            "properties": {
+              "match": {
+                "type": "string",
+                "enum": [
+                  "exact",
+                  "near"
+                ]
+              },
+              "literal": {
+                "type": "string"
+              },
+              "token": {
+                "type": "string"
+              },
+              "deltaE": {
+                "type": "number"
+              },
+              "safe": {
+                "type": "boolean"
+              },
+              "replacement": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
           }
         }
       }

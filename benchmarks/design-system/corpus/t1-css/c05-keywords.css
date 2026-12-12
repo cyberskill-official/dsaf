@@ -1,0 +1,8 @@
+.ghost {
+  color: inherit;
+  background: transparent;
+  border-color: currentColor;
+  margin: 0 auto;
+  padding: 0;
+  fill: none;
+}

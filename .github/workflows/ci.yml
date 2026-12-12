@@ -200,12 +200,16 @@ jobs:
         run: node benchmarks/accuracy/run-act.mjs --check
       - name: Forensic static accuracy ratchet (fails when worse than the committed scorecard)
         run: node benchmarks/accuracy/run-forensic.mjs --check
-      - name: Regenerate scorecard (ACT + forensic) and publish it to the job summary
+      - name: Design-system drift ratchet (fails when worse than the committed scorecard)
+        run: node benchmarks/design-system/run.mjs --check
+      - name: Regenerate scorecard (ACT + forensic + design-system) and publish it to the job summary
         if: always()
         run: |
           node benchmarks/accuracy/run-act.mjs
           node benchmarks/accuracy/run-forensic.mjs
+          node benchmarks/design-system/run.mjs --write
           cat benchmarks/accuracy/SCORECARD.md >> "$GITHUB_STEP_SUMMARY"
+          cat benchmarks/design-system/SCORECARD.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -213,3 +217,5 @@ jobs:
           path: |
             benchmarks/accuracy/scorecard.json
             benchmarks/accuracy/SCORECARD.md
+            benchmarks/design-system/scorecard.json
+            benchmarks/design-system/SCORECARD.md

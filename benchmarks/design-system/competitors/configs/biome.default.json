@@ -1,0 +1,1 @@
+{ "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json", "formatter": { "enabled": false }, "assist": { "enabled": false }, "linter": { "enabled": true, "rules": { "recommended": true } }, "html": { "linter": { "enabled": true } } }

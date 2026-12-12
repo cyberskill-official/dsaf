@@ -2629,6 +2629,18 @@ const FLOOR_EVALUATED_RULES = [
   "dsaf/a11y-table-headers",
   "dsaf/a11y-landmark-unique",
   "dsaf/a11y-heading-order",
+  "dsaf/a11y-html-lang-valid",
+  "dsaf/a11y-meta-viewport",
+  "dsaf/a11y-meta-refresh",
+  "dsaf/a11y-heading-has-content",
+  "dsaf/a11y-mouse-events-have-key-events",
+  "dsaf/a11y-area-alt",
+  "dsaf/a11y-role-img-name",
+  "dsaf/a11y-aria-allowed-attr",
+  "dsaf/a11y-object-alt",
+  "dsaf/a11y-listitem",
+  "dsaf/a11y-td-headers-attr",
+  "dsaf/a11y-aria-hidden-body",
 ];
 // (dsaf/a11y-landmark-main is Reflex: see REFLEX rule lists / RULE_CATALOG)
 const REFLEX_EVALUATED_RULES_BASE = [
@@ -9184,6 +9196,65 @@ function collapseFocusFvUncached(sel) {
     .replace(/((?<!\\):focus-visible):focus(?![a-z-])/gi, "$1");
 }
 
+/**
+ * dsaf/no-outline-none-naked: a focus rule may draw its replacement indicator on its own `::before`/`::after`
+ * (`&:focus-visible { outline: none; &::after { content: ""; border: 3px solid ... } }`, nested or written flat).
+ * Returns `(selector, blk) => boolean`: true when every comma branch of `selector` has a pseudo-element block
+ * (same branch + `::before`/`::after`, under conditions the target block also has) that renders (`content` other than
+ * none/normal there or on the same pseudo-element without the focus state, no `display: none`) and draws a visible
+ * border, box-shadow or outline.
+ */
+export function createPseudoFocusIndicatorIndex(cssBlocks) {
+  const PSEUDO_RE = /::?(?:before|after)$/i;
+  const stripFocus = (sel) => sel.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "");
+  const contentOf = (body) => {
+    let val = null;
+    for (const m of String(body || "").matchAll(/(?<![a-zA-Z0-9_$@-])content\s*:\s*((?:"[^"]*"|'[^']*'|[^;{}"'])*)/gi)) val = m[1].trim();
+    return val;
+  };
+  const rendersContent = (val) => val !== null && val !== "" && !/^(?:none|normal)(?:\s*!\s*important)?$/i.test(val);
+  const hasDisplayNone = (body) => /(?<![a-zA-Z0-9_$@-])display\s*:\s*none\b/i.test(String(body || ""));
+  const contentBases = new Set();
+  const candidates = [];
+  for (const b of cssBlocks || []) {
+    if (!b || b.inKeyframes) continue;
+    const sel = b.resolvedSelector || b.selector || "";
+    if (!/::?(?:before|after)/i.test(sel)) continue;
+    const content = contentOf(b.body);
+    for (const raw of splitTopLevelCommas(sel)) {
+      const branch = normalizeCssSelectorCase(raw.trim());
+      const pm = PSEUDO_RE.exec(branch);
+      if (!pm) continue;
+      const pseudo = pm[0].replace(/^:+/, "::").toLowerCase();
+      const base = branch.slice(0, pm.index);
+      if (rendersContent(content)) contentBases.add(`${stripFocus(base)}${pseudo}`);
+      candidates.push({ blk: b, base, pseudo, branchSel: `${base}${pseudo}`, content });
+    }
+  }
+  if (candidates.length === 0) return () => false;
+  const covered = new Map();
+  for (const c of candidates) {
+    if (hasDisplayNone(c.blk.body)) continue;
+    if (!rendersContent(c.content) && !contentBases.has(`${stripFocus(c.base)}${c.pseudo}`)) continue;
+    if (!hasVisibleFocusIndicator(c.blk.body, c.branchSel)) continue;
+    if (!covered.has(c.base)) covered.set(c.base, []);
+    covered.get(c.base).push(c.blk);
+  }
+  const condsCover = (cand, target) => {
+    const req = Array.isArray(cand?.conditions) ? cand.conditions : [];
+    const have = new Set(Array.isArray(target?.conditions) ? target.conditions : []);
+    return req.every((x) => have.has(x));
+  };
+  return (selector, blk) => {
+    const branches = splitTopLevelCommas(String(selector || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean);
+    // Only a focus-state rule qualifies: a pseudo-element border on `.btn::after` is decoration, not a focus indicator.
+    return (
+      branches.length > 0 &&
+      branches.every((br) => /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(br) && (covered.get(br) || []).some((cand) => condsCover(cand, blk)))
+    );
+  };
+}
+
 export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
   const combinedFocusBlocks = [...cssBlocks, ...(Array.isArray(externalBlocks) ? externalBlocks : [])];
   const externalBlockSet = new Set(Array.isArray(externalBlocks) ? externalBlocks : []);
@@ -12603,6 +12674,19 @@ const A11Y_NON_INTERACTIVE_TAGS = new Set([
   "svg",
   "canvas",
 ]);
+// dsaf/a11y-click-events-have-key-events: advice for surfaces a native <button> or <a> cannot replace.
+const A11Y_CLICK_KEY_CANVAS_ADVICE =
+  "a drawing surface cannot become a `<button>`, so make it focusable (`tabIndex={0}`) and handle the keys that match each pointer action, or provide an equivalent keyboard-operable control next to it.";
+const A11Y_CLICK_KEY_CONTAINER_ADVICE = "keep the element and put a native `<button>` or `<a>` inside it, or add a keyboard handler and make it focusable.";
+const A11Y_CLICK_KEY_ADVICE = {
+  canvas: A11Y_CLICK_KEY_CANVAS_ADVICE,
+  li: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+  tr: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+  td: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+  th: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+  dt: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+  dd: A11Y_CLICK_KEY_CONTAINER_ADVICE,
+};
 
 const A11Y_INTERACTIVE_ROLES = new Set([
   "button",
@@ -13936,7 +14020,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     );
   };
 
-  const visitRuleElement = elementVisitor({ filePath, findings, lineOf: (offset) => offsetToLine(nonStyleClean, offset) });
+  const visitRuleElement = elementVisitor({ filePath, findings, lineOf: (offset) => offsetToLine(nonStyleClean, offset), hasTextContent: hasNonEmptyTextOrExpr });
   const seenIds = new Map();
   const declScopes = !isMarkupSfc && headingCandidateCount >= 2 ? computeJsTopDeclIds(nonStyleClean, markupCtx, openTags) : null;
   let prevHeadingScope = null;
@@ -14223,7 +14307,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
           pushA11y(
             nd,
             "dsaf/a11y-click-events-have-key-events",
-            `Clickable \`<${tag}>\` lacks a keyboard handler (\`onKeyDown\`/\`onKeyUp\`); prefer a native \`<button>\` or \`<a>\`.`
+            `Clickable \`<${tag}>\` lacks a keyboard handler (\`onKeyDown\`/\`onKeyUp\`); ${A11Y_CLICK_KEY_ADVICE[tag] || "prefer a native `<button>` or `<a>`."}`
           );
         }
       }
@@ -15184,7 +15268,9 @@ export function scanUiContent(raw, filePath, options = {}) {
     if (outRemovals.length > 0) {
       const outMatch = outRemovals[outRemovals.length - 1];
       const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
-      const hasReplacement = hasVisibleFocusIndicator(focusBody, effSelector, borderSupp);
+      const hasReplacement =
+        hasVisibleFocusIndicator(focusBody, effSelector, borderSupp) ||
+        (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk));
       if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
         findings.push({
           file: filePath,
@@ -15686,9 +15772,10 @@ export function scanUiContent(raw, filePath, options = {}) {
         ? scopedChecker
         : unscopedChecker;
 
+      const pseudoFocusIndicator = createPseudoFocusIndicatorIndex(cssBlocks);
       for (const blk of cssBlocks) {
         const effSelector = blk.resolvedSelector || blk.selector;
-        checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone);
+        checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator });
       }
     }
 
@@ -24732,6 +24819,16 @@ function runSelfTest() {
       assert.ok(upperKill.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), "R57 A2-H3: uppercase [OUTLINE-STYLE:none] must still trigger");
       const upperVis = scanUiContent(".btn:focus-visible { outline: none; @apply focus-visible:[OUTLINE:2px_solid_blue]; }\n", "upperVis.css", { tier: "floor" });
       assert.equal(upperVis.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, "R57 A2-H3: uppercase [OUTLINE:2px_solid_blue] must satisfy visible focus");
+      // A focus rule may draw its indicator on its own nested ::after/::before; a pseudo-element without one, or a non-focus rule, still fails.
+      const pseudoOutline = (css) => scanUiContent(css, "pseudo.scss", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").map((f) => f.line);
+      assert.deepEqual(pseudoOutline('.b {\n  &:focus-visible {\n    outline: none;\n    &::after { content: ""; position: absolute; inset: -4px; border: 3px solid var(--f); }\n  }\n}\n'), []);
+      assert.deepEqual(pseudoOutline('.b {\n  &:focus-visible {\n    outline: none;\n    &::after { content: ""; position: absolute; inset: -4px; background: var(--f); }\n  }\n}\n'), [3]);
+      assert.deepEqual(pseudoOutline('.b {\n  outline: none;\n  &::after { content: ""; border: 1px solid red; }\n}\n'), [2]);
+      assert.match(
+        scanUiContent("export const C = ({ draw }) => <canvas onClick={draw} />;\n", "Paint.tsx", { tier: "floor" }).active.find((f) => f.ruleId === "dsaf/a11y-click-events-have-key-events")?.message || "",
+        /drawing surface cannot become a `<button>`/,
+        "a clickable <canvas> gets keyboard advice that fits a drawing surface"
+      );
       const tsCast = scanUiContent('export const f = (x: unknown) => { const el = <HTMLElement>x; return "outline: none"; };\n', "Helper.ts", { tier: "all" });
       assert.equal(tsCast.active.length, 0, "R57 A4-H3: .ts angle-bracket type assertion must not corrupt JSX scanner");
     }

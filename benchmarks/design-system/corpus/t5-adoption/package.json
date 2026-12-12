@@ -1,0 +1,8 @@
+{
+  "name": "acme-portal",
+  "private": true,
+  "dependencies": {
+    "react": "^19.0.0",
+    "@acme/ui": "^3.0.0"
+  }
+}

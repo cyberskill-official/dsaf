@@ -1,0 +1,20 @@
+{
+  "color": {
+    "$type": "color",
+    "bg": { "$value": "#ffffff" },
+    "surface": { "$value": "#f8fafc" },
+    "text": { "$value": "#0f172a" },
+    "muted": { "$value": "#475569" },
+    "primary": { "$value": "#1d4ed8" },
+    "border": { "$value": "#cbd5e1" },
+    "danger": { "$value": "#b91c1c" }
+  },
+  "space": {
+    "$type": "dimension",
+    "1": { "$value": "4px" }, "2": { "$value": "8px" }, "3": { "$value": "12px" },
+    "4": { "$value": "16px" }, "6": { "$value": "24px" }, "8": { "$value": "32px" }
+  },
+  "radius": { "$type": "dimension", "sm": { "$value": "4px" }, "md": { "$value": "8px" } },
+  "font-size": { "$type": "dimension", "sm": { "$value": "14px" }, "md": { "$value": "16px" }, "lg": { "$value": "20px" } },
+  "z": { "modal": { "$type": "number", "$value": 400 } }
+}

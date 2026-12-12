@@ -1,0 +1,8 @@
+{
+  "name": "tw-app",
+  "private": true,
+  "dependencies": {
+    "tailwindcss": "^4.0.0",
+    "react": "^19.0.0"
+  }
+}

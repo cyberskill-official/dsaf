@@ -7,15 +7,18 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework (v2026.12.5)
 
-This page is generated directly from the rule catalog in code. It lists 151 rules across three enforcement tiers: 75 Floor (blocking), 58 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 164 rules across three enforcement tiers: 87 Floor (blocking), 59 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
-## Floor rules — blocking gate failures (75)
+## Floor rules — blocking gate failures (87)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Error / Exit 1**
 
 | Rule ID | Level | Domains | Context | Description and fix |
 |---|---|---|---|---|
 | [`dsaf/a11y-anchor-is-valid`](#a11y-anchor-is-valid) | `error` | `jsx`, `html` | `always` | Anchor &lt;a> uses an invalid or placeholder href ('', '#', or 'javascript:'). **Fix:** Provide a valid destination URL on &lt;a href>, or use a &lt;button type='button'> for in-page actions. |
+| [`dsaf/a11y-area-alt`](#a11y-area-alt) | `error` | `jsx`, `html` | `always` | Image-map &lt;area href> has no alt text or accessible name. **Fix:** Give each linked &lt;area> an alt attribute that names its destination (or aria-label / aria-labelledby). |
+| [`dsaf/a11y-aria-allowed-attr`](#a11y-aria-allowed-attr) | `error` | `jsx`, `html` | `always` | ARIA state (aria-checked, aria-pressed, aria-selected, aria-sort or aria-orientation) not supported by the element's role. **Fix:** Use an element or role that supports the state (a &lt;button> for aria-pressed, role='checkbox' or 'switch' for aria-checked, role='tab' or 'option' for aria-selected), or remove the attribute. |
+| [`dsaf/a11y-aria-hidden-body`](#a11y-aria-hidden-body) | `error` | `jsx`, `html` | `always` | &lt;body> has aria-hidden='true'. **Fix:** Remove aria-hidden from &lt;body>; to hide background content behind a modal, use a native &lt;dialog> or set inert / aria-hidden on sibling containers instead. |
 | [`dsaf/a11y-aria-hidden-focus`](#a11y-aria-hidden-focus) | `error` | `jsx`, `html` | `always` | Focusable element is nested inside an aria-hidden='true' container. **Fix:** Remove focusable controls from aria-hidden='true' subtrees or set tabindex='-1' and inert. |
 | [`dsaf/a11y-aria-props`](#a11y-aria-props) | `error` | `jsx`, `html` | `always` | Invalid or misspelled aria-* attribute name. **Fix:** Replace with a valid WAI-ARIA 1.2 aria-* attribute name. |
 | [`dsaf/a11y-aria-required-attr`](#a11y-aria-required-attr) | `error` | `jsx`, `html` | `always` | Element with ARIA role is missing one or more required ARIA attributes. **Fix:** Add the required ARIA state/property attributes for the declared role (e.g. aria-checked for checkbox/switch, aria-expanded for combobox). |
@@ -26,21 +29,30 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/a11y-click-events-have-key-events`](#a11y-click-events-have-key-events) | `error` | `jsx`, `html` | `always` | Clickable non-interactive element lacks a keyboard event handler. **Fix:** Use a native &lt;button>/&lt;a> element, or pair onClick with onKeyDown/onKeyUp/onKeyPress. |
 | [`dsaf/a11y-document-title`](#a11y-document-title) | `error` | `jsx`, `html` | `always` | HTML document is missing a non-empty &lt;title> element. **Fix:** Add a descriptive, non-empty &lt;title> inside &lt;head>. |
 | [`dsaf/a11y-frame-title`](#a11y-frame-title) | `error` | `jsx`, `html` | `always` | &lt;iframe> element is missing a non-empty title or accessible name. **Fix:** Add a descriptive title attribute (or aria-label / aria-labelledby) to every non-hidden &lt;iframe>. |
+| [`dsaf/a11y-heading-has-content`](#a11y-heading-has-content) | `error` | `jsx`, `html` | `always` | Heading has no text content or accessible name. **Fix:** Give every &lt;h1>-&lt;h6> (and role='heading') visible text, or remove the empty heading; use CSS margins for spacing instead of empty headings. |
 | [`dsaf/a11y-heading-order`](#a11y-heading-order) | `error` | `jsx`, `html` | `always` | Heading level skips one or more outline levels (e.g. &lt;h1> to &lt;h4>). **Fix:** Increment heading levels sequentially (h1 -> h2 -> h3) without skipping levels. |
 | [`dsaf/a11y-html-has-lang`](#a11y-html-has-lang) | `error` | `jsx`, `html` | `always` | &lt;html> document element is missing a non-empty lang attribute. **Fix:** Set a valid BCP 47 language code on &lt;html> (e.g. &lt;html lang='en'>). |
+| [`dsaf/a11y-html-lang-valid`](#a11y-html-lang-valid) | `error` | `jsx`, `html` | `always` | &lt;html lang> value is not a valid BCP 47 language tag. **Fix:** Use a registered language tag such as lang='en', lang='en-GB', lang='vi' or lang='zh-Hant-TW' (two-letter code where one exists). |
 | [`dsaf/a11y-image-alt`](#a11y-image-alt) | `error` | `jsx`, `html` | `always` | &lt;img> element is missing an alt attribute. **Fix:** Provide descriptive alt text on &lt;img>, or alt='' / aria-hidden='true' / role='presentation' for decorative images. |
 | [`dsaf/a11y-interactive-supports-focus`](#a11y-interactive-supports-focus) | `error` | `jsx`, `html` | `always` | Element with an interactive ARIA role is not focusable (missing tabindex). **Fix:** Use a natively focusable HTML element or add tabIndex={0} / tabindex='0' alongside keyboard handlers. |
 | [`dsaf/a11y-label`](#a11y-label) | `error` | `jsx`, `html` | `always` | Form control (&lt;input>/&lt;textarea>) lacks an accessible label, or &lt;label> is unassociated. **Fix:** Associate a &lt;label for/htmlFor='id'>, wrap the control in &lt;label>, or add aria-label / aria-labelledby. |
 | [`dsaf/a11y-landmark-unique`](#a11y-landmark-unique) | `error` | `jsx`, `html` | `always` | Multiple &lt;nav> landmarks without unique accessible names. **Fix:** Give each &lt;nav> a distinct aria-label / aria-labelledby when more than one exists. |
 | [`dsaf/a11y-link-name`](#a11y-link-name) | `error` | `jsx`, `html` | `always` | &lt;a href> link lacks discernible text or an accessible name. **Fix:** Provide descriptive link text, aria-label, aria-labelledby, or an accessible image/icon label inside &lt;a>. |
+| [`dsaf/a11y-listitem`](#a11y-listitem) | `error` | `jsx`, `html` | `always` | &lt;li> is not contained in a &lt;ul>, &lt;ol> or &lt;menu>. **Fix:** Wrap list items in &lt;ul>, &lt;ol> or &lt;menu> (or give the wrapper role='list'); use a &lt;div> or &lt;span> for content that is not a list item. |
 | [`dsaf/a11y-media-has-caption`](#a11y-media-has-caption) | `error` | `jsx`, `html` | `always` | Unmuted &lt;video> element is missing a captions/subtitles &lt;track>. **Fix:** Add &lt;track kind='captions' src='...' /> (or mark decorative/ambient video as muted). |
+| [`dsaf/a11y-meta-refresh`](#a11y-meta-refresh) | `error` | `jsx`, `html` | `always` | &lt;meta http-equiv='refresh'> refreshes or redirects the page after a delay. **Fix:** Redirect on the server (HTTP 301/302) or with a delay of 0; for periodic updates, refresh content in place and let users pause it. |
+| [`dsaf/a11y-meta-viewport`](#a11y-meta-viewport) | `error` | `jsx`, `html` | `always` | Viewport &lt;meta> disables zoom (user-scalable=no or maximum-scale below 2). **Fix:** Remove user-scalable=no and any maximum-scale below 2 from &lt;meta name='viewport'>; width=device-width, initial-scale=1 is enough. |
+| [`dsaf/a11y-mouse-events-have-key-events`](#a11y-mouse-events-have-key-events) | `error` | `jsx`, `html` | `always` | onMouseOver/onMouseOut handler without a matching onFocus/onBlur handler. **Fix:** Pair onMouseOver with onFocus and onMouseOut with onBlur (on* attributes, @mouseover, on:mouseover) so keyboard users get the same hover behaviour. |
 | [`dsaf/a11y-nested-interactive`](#a11y-nested-interactive) | `error` | `jsx`, `html` | `always` | Interactive element nested inside another interactive &lt;a> or &lt;button>. **Fix:** Flatten nested interactive controls so buttons, links, and inputs are siblings rather than ancestors/descendants. |
 | [`dsaf/a11y-no-autofocus`](#a11y-no-autofocus) | `error` | `jsx`, `html` | `always` | autoFocus / autofocus attribute unexpectedly moves user focus on mount. **Fix:** Remove autofocus / autoFocus unless focus transfer is explicitly triggered by user action in a modal/dialog. |
 | [`dsaf/a11y-no-distracting-elements`](#a11y-no-distracting-elements) | `error` | `jsx`, `html` | `always` | Deprecated distracting element (&lt;marquee> or &lt;blink>) detected. **Fix:** Remove &lt;marquee> and &lt;blink>; use calm static presentation or prefers-reduced-motion-guarded transitions. |
 | [`dsaf/a11y-no-duplicate-id`](#a11y-no-duplicate-id) | `error` | `jsx`, `html` | `always` | Duplicate static id attribute detected within the same file. **Fix:** Ensure every id attribute in a document/template is unique so label/ARIA references resolve unambiguously. |
+| [`dsaf/a11y-object-alt`](#a11y-object-alt) | `error` | `jsx`, `html` | `always` | &lt;object> has no accessible name and no fallback content. **Fix:** Name the embedded content with aria-label, aria-labelledby or title, or put a text alternative (or a link to the file) between &lt;object> and &lt;/object>. |
 | [`dsaf/a11y-positive-tabindex`](#a11y-positive-tabindex) | `error` | `jsx`, `html` | `always` | Positive tabindex (> 0) disrupts natural keyboard focus order. **Fix:** Use tabindex='0' or tabindex='-1' and rely on DOM order instead of positive tabindex values. |
+| [`dsaf/a11y-role-img-name`](#a11y-role-img-name) | `error` | `jsx`, `html` | `always` | Element with role='img' (including &lt;svg role='img'>) has no accessible name. **Fix:** Name it with aria-label or aria-labelledby (an &lt;svg> may use a non-empty &lt;title> child); if the image is decorative, drop role='img' and add aria-hidden='true'. |
 | [`dsaf/a11y-select-name`](#a11y-select-name) | `error` | `jsx`, `html` | `always` | &lt;select> element is missing an accessible label or name. **Fix:** Associate a &lt;label for/htmlFor='id'>, wrap &lt;select> in &lt;label>, or provide aria-label / aria-labelledby. |
 | [`dsaf/a11y-table-headers`](#a11y-table-headers) | `error` | `jsx`, `html` | `always` | Data &lt;table> contains &lt;td> cells without any &lt;th> or header role. **Fix:** Add &lt;th> header cells (or role='columnheader'/'rowheader') to data tables, or role='presentation' for layout tables. |
+| [`dsaf/a11y-td-headers-attr`](#a11y-td-headers-attr) | `error` | `jsx`, `html` | `always` | Table cell headers attribute refers to an id that is not another cell of the same table. **Fix:** List only ids of &lt;th> or &lt;td> cells in the same &lt;table> in headers (not the cell's own id, and not ids of spans or other tables). |
 | [`dsaf/brand-drift-fail`](#brand-drift-fail) | `error` | `design-md`, `css`, `jsx`, `html` | `designMdOrDomain` | Live rendered colors, fonts, or radii drift from DESIGN.md tokens. **Fix:** Align rendered UI styles to DESIGN.md semantic colors, typography stacks, and rounded scale tokens. |
 | [`dsaf/design-md-broken-ref`](#design-md-broken-ref) | `error` | `design-md` | `always` | DESIGN.md links to a missing local file or nonexistent heading/HTML anchor. **Fix:** Fix broken relative paths or #anchor fragments referenced inside DESIGN.md. |
 | [`dsaf/design-md-contrast-fail`](#design-md-contrast-fail) | `error` | `design-md` | `always` | DESIGN.md semantic color pair fails WCAG 2.2 AA contrast. **Fix:** Fix DESIGN.md token contrast pairs so body text >= 4.5:1 and large/UI pairs >= 3.0:1 in Light and Dark modes. |
@@ -91,7 +103,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/runtime-zoom-200-clip`](#runtime-zoom-200-clip) | `error` | `css`, `jsx`, `html` | `always` | Page overflows horizontally or clips interactive controls at WCAG 1.4.4 200% font-size zoom. **Fix:** Use rem/em fluid layouts instead of fixed px widths/heights so content reflows cleanly when root font size doubles to 32px. |
 | [`dsaf/token-syntax-contrast`](#token-syntax-contrast) | `error` | `tokens` | `always` | Syntax punctuation token fails WCAG 2.2 AA (4.5:1) contrast. **Fix:** Raise syntax-punctuation / code-punctuation contrast against code and page surfaces to >= 4.5:1 in Light and Dark. |
 
-## Reflex rules — warnings requiring review or waiver (58)
+## Reflex rules — warnings requiring review or waiver (59)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Warning**
 
@@ -119,11 +131,11 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/dtcg-missing-type`](#dtcg-missing-type) | `warning` | `tokens` | `always` | DTCG token has no $type on itself or any ancestor group. **Fix:** Add "$type" to the token or to its group so tools know how to validate and transform the value. |
 | [`dsaf/duplicate-animation-lib`](#duplicate-animation-lib) | `warning` | `config`, `jsx` | `modeS` | Multiple competing runtime animation libraries declared in the same design system package. **Fix:** Standardize on a single motion library (or CSS motion tokens) to keep bundle weight and timing consistent. |
 | [`dsaf/focus-outline-keyboard-only`](#focus-outline-keyboard-only) | `warning` | `css`, `jsx`, `html` | `always` | Focus ring triggers on pointer :focus without :focus-visible. **Fix:** Pair or replace :focus / focus:ring-* with :focus-visible / focus-visible:ring-* for keyboard-only rings. |
-| [`dsaf/hardcoded-color`](#hardcoded-color) | `warning` | `css`, `jsx`, `html` | `always` | Hardcoded color literal outside token definitions. **Fix:** Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore. |
+| [`dsaf/hardcoded-color`](#hardcoded-color) | `warning` | `css`, `jsx`, `html` | `always` | Hardcoded color literal outside token definitions. **Fix:** Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
 | [`dsaf/important-override`](#important-override) | `warning` | `css`, `jsx`, `html` | `always` | !important specificity override detected. **Fix:** Resolve specificity via layers/tokens or document concrete waiver reason. |
 | [`dsaf/motion-raw-timing`](#motion-raw-timing) | `warning` | `css`, `jsx` | `always` | Raw transition/animation duration or cubic-bezier timing literal used where motion tokens exist. **Fix:** Replace hardcoded transition/animation durations and easings with semantic var(--motion-*) / var(--duration-*) tokens. |
 | [`dsaf/multipage-inconsistency`](#multipage-inconsistency) | `warning` | `jsx`, `html` | `always` | Color palette, typography scale, radius, or spacing diverges across audited routes. **Fix:** Share canonical semantic tokens and typography/spacing scales uniformly across routes. |
-| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. |
+| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
 | [`dsaf/new-drift-finding`](#new-drift-finding) | `warning` | `config` | `always` | New unbaselined design system or UI drift finding introduced relative to baseline. **Fix:** Resolve the newly introduced drift finding or review and update the finding baseline. |
 | [`dsaf/no-classname-clobber`](#no-classname-clobber) | `warning` | `jsx` | `always` | Component accepts className prop but renders static className. **Fix:** Merge incoming className with component defaults instead of overwriting caller classes. |
 | [`dsaf/no-component-color-override`](#no-component-color-override) | `warning` | `jsx` | `dsComponents` | Direct color class or inline style overrides imported DS component. **Fix:** Use documented DS component variants/props rather than overriding colors externally. |
@@ -134,7 +146,8 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/no-useless-hover`](#no-useless-hover) | `warning` | `jsx`, `html` | `always` | hover:* utility applied to non-interactive element. **Fix:** Remove hover:* from static elements or use an interactive element/group trigger. |
 | [`dsaf/off-grid-spacing`](#off-grid-spacing) | `warning` | `css`, `jsx`, `html` | `always` | Off-grid px spacing outside 4px/8px rhythm. **Fix:** Use spacing scale tokens or add explicit reflex optical-nudge reason. |
 | [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
-| [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported, and values of 9999 or more are left to dsaf/css-proliferation. |
+| [`dsaf/off-scale-spacing`](#off-scale-spacing) | `warning` | `css`, `html` | `always` | Spacing literal that is on the 4px grid but not on the project's own spacing scale. **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports. |
+| [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains. |
 | [`dsaf/optional-peer-leak`](#optional-peer-leak) | `warning` | `jsx` | `modeS` | Core DS entrypoint statically imports a peerDependenciesMeta optional package without isolation. **Fix:** Lazy-import or isolate optional peer dependencies in dedicated sub-path adapters so core consumers never bundle unused peers. |
 | [`dsaf/provenance-stale`](#provenance-stale) | `warning` | `tokens`, `config` | `always` | Compiled token/CSS/JS bundle SHA-256 provenance does not match current source tokens. **Fix:** Rebuild design token outputs and refresh provenance hashes before release. |
 | [`dsaf/runtime-dark-light-patch`](#runtime-dark-light-patch) | `warning` | `css`, `jsx`, `html`, `tokens` | `always` | Bright un-themed light patch detected on dark-mode page surface. **Fix:** Bind container and widget backgrounds to semantic dark-mode surface tokens rather than inheriting white defaults. |
@@ -216,6 +229,115 @@ Valid (`tests/rules/a11y-anchor-is-valid/valid/dynamic.jsx`):
 
 ```jsx
 export const L = ({ to }) => <a href={to}>Docs</a>;
+```
+
+<a id="a11y-area-alt"></a>
+
+### `dsaf/a11y-area-alt`
+
+Image-map &lt;area href> has no alt text or accessible name.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.1.1 (Level A); WCAG 2.2 2.4.4 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Each linked region of an image map is announced as a link; without alt text screen readers read the URL or nothing, so users cannot tell where it goes.
+- **Fix:** Give each linked &lt;area> an alt attribute that names its destination (or aria-label / aria-labelledby).
+- **Configure:** `"rules": { "dsaf/a11y-area-alt": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-area-alt/invalid/empty-alt.jsx`):
+
+```jsx
+export function FloorMap() {
+  return (
+    <map name="floor">
+      <area shape="rect" coords="0,0,80,80" href="/kitchen" alt="" />
+    </map>
+  );
+}
+```
+
+Valid (`tests/rules/a11y-area-alt/valid/alt-text.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>Map</title></head><body><main>
+<img src="/floor.png" alt="Floor plan" usemap="#floor">
+<map name="floor"><area shape="rect" coords="0,0,80,80" href="/kitchen" alt="Kitchen"></map>
+</main></body></html>
+```
+
+<a id="a11y-aria-allowed-attr"></a>
+
+### `dsaf/a11y-aria-allowed-attr`
+
+ARIA state (aria-checked, aria-pressed, aria-selected, aria-sort or aria-orientation) not supported by the element's role.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 4.1.2 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Assistive technologies ignore or misreport a state that the role does not define, so the selected, pressed or checked state the author meant is never announced.
+- **Fix:** Use an element or role that supports the state (a &lt;button> for aria-pressed, role='checkbox' or 'switch' for aria-checked, role='tab' or 'option' for aria-selected), or remove the attribute.
+- **Configure:** `"rules": { "dsaf/a11y-aria-allowed-attr": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-aria-allowed-attr/invalid/button-sort.vue`):
+
+```vue
+<template>
+  <button type="button" aria-sort="ascending">Year</button>
+</template>
+```
+
+Valid (`tests/rules/a11y-aria-allowed-attr/valid/button-pressed.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body><main>
+<button type="button" aria-pressed="false">Bold</button>
+<div aria-busy="true" aria-live="polite">Loading</div>
+</main></body></html>
+```
+
+<a id="a11y-aria-hidden-body"></a>
+
+### `dsaf/a11y-aria-hidden-body`
+
+&lt;body> has aria-hidden='true'.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.3.1 (Level A); WCAG 2.2 4.1.2 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** aria-hidden on &lt;body> removes every element from the accessibility tree, so screen-reader users get an empty page while keyboard focus still moves through it.
+- **Fix:** Remove aria-hidden from &lt;body>; to hide background content behind a modal, use a native &lt;dialog> or set inert / aria-hidden on sibling containers instead.
+- **Configure:** `"rules": { "dsaf/a11y-aria-hidden-body": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-aria-hidden-body/invalid/body-hidden.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body aria-hidden="true"><main><p>Hello</p></main></body></html>
+```
+
+Valid (`tests/rules/a11y-aria-hidden-body/valid/false-and-dynamic.tsx`):
+
+```tsx
+export default function RootLayout({ children, modal }: { children: React.ReactNode; modal: boolean }) {
+  return (
+    <html lang="en">
+      <body aria-hidden="false">
+        <div aria-hidden={modal}>{children}</div>
+      </body>
+    </html>
+  );
+}
 ```
 
 <a id="a11y-aria-hidden-focus"></a>
@@ -432,10 +554,12 @@ Clickable non-interactive element lacks a keyboard event handler.
 - **Configure:** `"rules": { "dsaf/a11y-click-events-have-key-events": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-click-events-have-key-events/invalid/div.jsx`):
+Invalid (`tests/rules/a11y-click-events-have-key-events/invalid/canvas.tsx`):
 
-```jsx
-export const B = ({ go }) => <div onClick={go}>Go</div>;
+```tsx
+export function Sketch({ onPaint }) {
+  return <canvas width={300} height={200} onClick={onPaint} />;
+}
 ```
 
 Valid (`tests/rules/a11y-click-events-have-key-events/valid/aria-hidden-backdrop.jsx`):
@@ -513,6 +637,44 @@ Valid (`tests/rules/a11y-frame-title/valid/aria-hidden.html`):
 <iframe src="track.html" aria-hidden="true" tabindex="-1"></iframe>
 ```
 
+<a id="a11y-heading-has-content"></a>
+
+### `dsaf/a11y-heading-has-content`
+
+Heading has no text content or accessible name.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.3.1 (Level A); WCAG 2.2 2.4.6 (Level AA)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Screen-reader users navigate by headings; an empty heading is announced as a heading with no name, which breaks the outline and wastes a navigation stop.
+- **Fix:** Give every &lt;h1>-&lt;h6> (and role='heading') visible text, or remove the empty heading; use CSS margins for spacing instead of empty headings.
+- **Configure:** `"rules": { "dsaf/a11y-heading-has-content": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-heading-has-content/invalid/decorative-image.vue`):
+
+```vue
+<template>
+  <h1><img src="/logo.svg" alt=""></h1>
+</template>
+```
+
+Valid (`tests/rules/a11y-heading-has-content/valid/aria-label-and-raw-html.jsx`):
+
+```jsx
+export function Headings({ html, props }) {
+  return (
+    <>
+      <h2 aria-label="Account settings" />
+      <h3 dangerouslySetInnerHTML={{ __html: html }} />
+      <h4 {...props} />
+    </>
+  );
+}
+```
+
 <a id="a11y-heading-order"></a>
 
 ### `dsaf/a11y-heading-order`
@@ -583,6 +745,36 @@ Valid (`tests/rules/a11y-html-has-lang/valid/dynamic-lang.jsx`):
 export default function Root({ locale, children }) {
   return <html lang={locale}><body>{children}</body></html>;
 }
+```
+
+<a id="a11y-html-lang-valid"></a>
+
+### `dsaf/a11y-html-lang-valid`
+
+&lt;html lang> value is not a valid BCP 47 language tag.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 3.1.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Screen readers pick pronunciation rules from the page language; an unknown tag such as 'english' or 'eng' leaves them guessing or falling back to the wrong voice.
+- **Fix:** Use a registered language tag such as lang='en', lang='en-GB', lang='vi' or lang='zh-Hant-TW' (two-letter code where one exists).
+- **Configure:** `"rules": { "dsaf/a11y-html-lang-valid": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-html-lang-valid/invalid/english-word.html`):
+
+```html
+<!doctype html>
+<html lang="english"><head><title>Home</title></head><body><main><p>Hello</p></main></body></html>
+```
+
+Valid (`tests/rules/a11y-html-lang-valid/valid/brazilian-portuguese.html`):
+
+```html
+<!doctype html>
+<html lang="pt-BR"><head><title>Início</title></head><body><main><p>Olá</p></main></body></html>
 ```
 
 <a id="a11y-image-alt"></a>
@@ -790,6 +982,52 @@ Valid (`tests/rules/a11y-link-name/valid/aria-label.html`):
 <a href="/home" aria-label="Home"><svg aria-hidden="true" width="16" height="16"></svg></a>
 ```
 
+<a id="a11y-listitem"></a>
+
+### `dsaf/a11y-listitem`
+
+&lt;li> is not contained in a &lt;ul>, &lt;ol> or &lt;menu>.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.3.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Outside a list, an &lt;li> loses its list-item semantics, so screen readers announce neither the list nor how many items it has.
+- **Fix:** Wrap list items in &lt;ul>, &lt;ol> or &lt;menu> (or give the wrapper role='list'); use a &lt;div> or &lt;span> for content that is not a list item.
+- **Configure:** `"rules": { "dsaf/a11y-listitem": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-listitem/invalid/div-parent.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body><main>
+<div class="menu"><li>Home</li><li>About</li></div>
+</main></body></html>
+```
+
+Valid (`tests/rules/a11y-listitem/valid/component-root.jsx`):
+
+```jsx
+export function NavItem({ href, label }) {
+  return (
+    <li>
+      <a href={href}>{label}</a>
+    </li>
+  );
+}
+export function Items({ items }) {
+  return (
+    <>
+      {items.map((i) => (
+        <li key={i}>{i}</li>
+      ))}
+    </>
+  );
+}
+```
+
 <a id="a11y-media-has-caption"></a>
 
 ### `dsaf/a11y-media-has-caption`
@@ -816,6 +1054,112 @@ Valid (`tests/rules/a11y-media-has-caption/valid/captions.html`):
 
 ```html
 <video controls src="talk.mp4"><track kind="captions" src="talk.vtt" srclang="en"></video>
+```
+
+<a id="a11y-meta-refresh"></a>
+
+### `dsaf/a11y-meta-refresh`
+
+&lt;meta http-equiv='refresh'> refreshes or redirects the page after a delay.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 2.2.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A timed refresh or redirect moves users away while they are still reading or filling in a form, and screen-reader users lose their place without warning.
+- **Fix:** Redirect on the server (HTTP 301/302) or with a delay of 0; for periodic updates, refresh content in place and let users pause it.
+- **Configure:** `"rules": { "dsaf/a11y-meta-refresh": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-meta-refresh/invalid/jsx-http-equiv.tsx`):
+
+```tsx
+export function Redirecting() {
+  return (
+    <head>
+      <meta httpEquiv="refresh" content="10;url=https://example.com/new" />
+    </head>
+  );
+}
+```
+
+Valid (`tests/rules/a11y-meta-refresh/valid/content-security-policy.tsx`):
+
+```tsx
+export function Head() {
+  return (
+    <head>
+      <meta httpEquiv="content-security-policy" content="default-src 'self'" />
+      <meta httpEquiv="refresh" content="foo; url=/x" />
+    </head>
+  );
+}
+```
+
+<a id="a11y-meta-viewport"></a>
+
+### `dsaf/a11y-meta-viewport`
+
+Viewport &lt;meta> disables zoom (user-scalable=no or maximum-scale below 2).
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.4.4 (Level AA)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Low-vision users pinch-zoom text on phones; a viewport that disables zoom or caps it below 200% removes the only way some of them can read the page.
+- **Fix:** Remove user-scalable=no and any maximum-scale below 2 from &lt;meta name='viewport'>; width=device-width, initial-scale=1 is enough.
+- **Configure:** `"rules": { "dsaf/a11y-meta-viewport": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-meta-viewport/invalid/maximum-scale-1-5.vue`):
+
+```vue
+<template>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1.5">
+</template>
+```
+
+Valid (`tests/rules/a11y-meta-viewport/valid/device-width.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>App</title><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main><p>Hi</p></main></body></html>
+```
+
+<a id="a11y-mouse-events-have-key-events"></a>
+
+### `dsaf/a11y-mouse-events-have-key-events`
+
+onMouseOver/onMouseOut handler without a matching onFocus/onBlur handler.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 2.1.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Content or actions that appear only on mouse hover, such as tooltips and menus, never appear for keyboard and switch users unless focus triggers them too.
+- **Fix:** Pair onMouseOver with onFocus and onMouseOut with onBlur (on* attributes, @mouseover, on:mouseover) so keyboard users get the same hover behaviour.
+- **Configure:** `"rules": { "dsaf/a11y-mouse-events-have-key-events": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-mouse-events-have-key-events/invalid/inline-handlers.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body><main>
+<button type="button" onmouseover="showTip()">Info</button>
+</main></body></html>
+```
+
+Valid (`tests/rules/a11y-mouse-events-have-key-events/valid/focusin-focusout.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body><main>
+<div onmouseover="show()" onmouseout="hide()" onfocusin="show()" onfocusout="hide()"><button type="button">Info</button></div>
+</main></body></html>
 ```
 
 <a id="a11y-nested-interactive"></a>
@@ -934,6 +1278,42 @@ Valid (`tests/rules/a11y-no-duplicate-id/valid/case-differs.html`):
 <div id="Panel">B</div>
 ```
 
+<a id="a11y-object-alt"></a>
+
+### `dsaf/a11y-object-alt`
+
+&lt;object> has no accessible name and no fallback content.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.1.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Screen readers announce an unnamed &lt;object> as an unlabelled embedded object, so users cannot tell whether the PDF, video or image it shows matters to them.
+- **Fix:** Name the embedded content with aria-label, aria-labelledby or title, or put a text alternative (or a link to the file) between &lt;object> and &lt;/object>.
+- **Configure:** `"rules": { "dsaf/a11y-object-alt": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-object-alt/invalid/empty-title.jsx`):
+
+```jsx
+export function Clip() {
+  return <object data="/clip.mp4" title="" />;
+}
+```
+
+Valid (`tests/rules/a11y-object-alt/valid/fallback.jsx`):
+
+```jsx
+export function Report() {
+  return (
+    <object data="/report.pdf" type="application/pdf">
+      <a href="/report.pdf">Download the annual report (PDF)</a>
+    </object>
+  );
+}
+```
+
 <a id="a11y-positive-tabindex"></a>
 
 ### `dsaf/a11y-positive-tabindex`
@@ -960,6 +1340,45 @@ Valid (`tests/rules/a11y-positive-tabindex/valid/dynamic.jsx`):
 
 ```jsx
 export const A = ({ i }) => <div tabIndex={i}>Focusable</div>;
+```
+
+<a id="a11y-role-img-name"></a>
+
+### `dsaf/a11y-role-img-name`
+
+Element with role='img' (including &lt;svg role='img'>) has no accessible name.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.1.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** role='img' tells screen readers there is an image to describe; it does not take its name from its content, so without a label users hear only 'image'.
+- **Fix:** Name it with aria-label or aria-labelledby (an &lt;svg> may use a non-empty &lt;title> child); if the image is decorative, drop role='img' and add aria-hidden='true'.
+- **Configure:** `"rules": { "dsaf/a11y-role-img-name": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-role-img-name/invalid/div-sparkline.jsx`):
+
+```jsx
+export function Trend() {
+  return <div role="img" className="sparkline" />;
+}
+```
+
+Valid (`tests/rules/a11y-role-img-name/valid/decorative-svg.tsx`):
+
+```tsx
+export function Icons({ title }: { title?: string }) {
+  return (
+    <>
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" /></svg>
+      <svg role="presentation" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" /></svg>
+      <svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z" /></svg>
+      <svg role="img" viewBox="0 0 24 24">{title && <title>{title}</title>}</svg>
+    </>
+  );
+}
 ```
 
 <a id="a11y-select-name"></a>
@@ -1027,6 +1446,52 @@ Valid (`tests/rules/a11y-table-headers/valid/columnheader-role.html`):
 
 ```html
 <table><tr><td role="columnheader">Name</td><td role="columnheader">Qty</td></tr><tr><td>Bolt</td><td>4</td></tr></table>
+```
+
+<a id="a11y-td-headers-attr"></a>
+
+### `dsaf/a11y-td-headers-attr`
+
+Table cell headers attribute refers to an id that is not another cell of the same table.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.3.1 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Screen readers announce the cells named in headers when users move through a data table; an id that points nowhere, or outside the table, leaves the cell without its headers.
+- **Fix:** List only ids of &lt;th> or &lt;td> cells in the same &lt;table> in headers (not the cell's own id, and not ids of spans or other tables).
+- **Configure:** `"rules": { "dsaf/a11y-td-headers-attr": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-td-headers-attr/invalid/other-table.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>T</title></head><body><main>
+<table><tr><th id="h1">Projects</th></tr></table>
+<table><tr><td headers="h1">15%</td><td>x</td></tr></table>
+</main></body></html>
+```
+
+Valid (`tests/rules/a11y-td-headers-attr/valid/dynamic-ids.jsx`):
+
+```jsx
+export function Grid({ cols, rows }) {
+  return (
+    <table>
+      <thead>
+        <tr>{cols.map((c) => <th key={c} id={`col-${c}`}>{c}</th>)}</tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th id="row-1">Row</th>
+          <td headers="col-a row-1">1</td>
+        </tr>
+      </tbody>
+    </table>
+  );
+}
 ```
 
 <a id="adoption-low"></a>
@@ -2861,9 +3326,9 @@ Hardcoded color literal outside token definitions.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A hard-coded colour bypasses the token system, so it does not follow theme, dark-mode or brand changes.
-- **Fix:** Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore.
+- **Fix:** Bind to a semantic CSS var() / DTCG token, or waive reflex with dsaf-ignore. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
 - **Configure:** `"rules": { "dsaf/hardcoded-color": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/hardcoded-color -- <reason>` or a central waiver.
 
@@ -3050,9 +3515,9 @@ Named CSS color (red, blue, ...) used as a value outside token definitions.
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
-- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.
-- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported.
+- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
 - **Configure:** `"rules": { "dsaf/named-color": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/named-color -- <reason>` or a central waiver.
 
@@ -3525,6 +3990,21 @@ Raw font-size literal that is not on the project's type scale.
 - **Configure:** `"rules": { "dsaf/off-scale-font-size": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/off-scale-font-size -- <reason>` or a central waiver.
 
+<a id="off-scale-spacing"></a>
+
+### `dsaf/off-scale-spacing`
+
+Spacing literal that is on the 4px grid but not on the project's own spacing scale.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A grid-aligned value between two steps of the spacing scale (10px between 8px and 12px) still forks the rhythm the scale defines and does not follow scale changes.
+- **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports.
+- **Configure:** `"rules": { "dsaf/off-scale-spacing": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/off-scale-spacing -- <reason>` or a central waiver.
+
 <a id="off-scale-z-index"></a>
 
 ### `dsaf/off-scale-z-index`
@@ -3536,7 +4016,7 @@ Raw z-index literal that is not on the project's z-index scale.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A magic z-index outside the layer scale wins or loses against overlays, menus and toasts by accident, and the next fix escalates the number again.
-- **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported, and values of 9999 or more are left to dsaf/css-proliferation.
+- **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains.
 - **Configure:** `"rules": { "dsaf/off-scale-z-index": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/off-scale-z-index -- <reason>` or a central waiver.
 

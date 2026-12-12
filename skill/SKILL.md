@@ -1,6 +1,6 @@
 ---
 name: dsaf
-description: "DSAF v2026.12.5 (Design System Audit Framework). Audits design systems (Mode S), product conformance (Mode C), and standalone product UI/UX (Mode P) across Persuade, Operate, Read, and Experience Surface Modes, starting with Step 0 read-only reconnaissance. Verifies with deterministic Node.js scripts and optional Playwright: W3C Design Tokens (DTCG), light/dark contrast, color vision deficiency simulation, DESIGN.md validation/export/diff, Figma triangulation, static accessibility, browser focus/zoom/reflow/WAI-ARIA probes, visual craft, baselines, SARIF 2.1.0, and safe fixes across 151 Floor/Reflex/Finish rules, Dual-Track previews, and a 16-tool stdio Model Context Protocol server."
+description: "DSAF v2026.12.5 (Design System Audit Framework). Audits design systems (Mode S), product conformance (Mode C), and standalone product UI/UX (Mode P) across Persuade, Operate, Read, and Experience Surface Modes, starting with Step 0 read-only reconnaissance. Verifies with deterministic Node.js scripts and optional Playwright: W3C Design Tokens (DTCG), light/dark contrast, color vision deficiency simulation, DESIGN.md validation/export/diff, Figma triangulation, static accessibility, browser focus/zoom/reflow/WAI-ARIA probes, visual craft, baselines, SARIF 2.1.0, and safe fixes across 164 Floor/Reflex/Finish rules, Dual-Track previews, and a 16-tool stdio Model Context Protocol server."
 ---
 
 # DSAF — Design System Audit Framework (`v2026.12.5`)

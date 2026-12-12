@@ -1,0 +1,94 @@
+{
+ "policyVersion": 1,
+ "name": "bench",
+ "revision": "2026.12.1",
+ "project": {
+  "include": [
+   "corpus/t1-css/**",
+   "corpus/t1-css-ext/**",
+   "corpus/t2-tailwind/**",
+   "corpus/t3-a11y/**",
+   "corpus/t3-a11y-ext/**",
+   "corpus/t5-adoption/**"
+  ],
+  "exclude": [
+   "**/tokens.css",
+   "corpus/t2-tailwind/src/app.css"
+  ]
+ },
+ "designSystem": {
+  "paths": [
+   "corpus/t5-adoption/src/ds/**"
+  ],
+  "importSources": [
+   "@acme/ui"
+  ]
+ },
+ "tokens": {
+  "sources": [
+   "corpus/t1-css/tokens.css"
+  ],
+  "allowedPrefixes": [
+   "--color-",
+   "--space-",
+   "--radius-",
+   "--font-size-",
+   "--z-",
+   "--shadow-"
+  ]
+ },
+ "rules": [
+  {
+   "id": "color",
+   "version": 1,
+   "title": "No hardcoded colors",
+   "category": "mandatory",
+   "description": "No hardcoded colors",
+   "rationale": "Benchmark good-faith policy.",
+   "verify": {
+    "by": "check",
+    "check": "no-hardcoded-color"
+   },
+   "remediation": "Use the design token or design-system component."
+  },
+  {
+   "id": "spacing",
+   "version": 1,
+   "title": "Spacing scale",
+   "category": "mandatory",
+   "description": "Spacing scale",
+   "rationale": "Benchmark good-faith policy.",
+   "verify": {
+    "by": "check",
+    "check": "spacing-scale"
+   },
+   "remediation": "Use the design token or design-system component."
+  },
+  {
+   "id": "tokens",
+   "version": 1,
+   "title": "Token usage",
+   "category": "mandatory",
+   "description": "Token usage",
+   "rationale": "Benchmark good-faith policy.",
+   "verify": {
+    "by": "check",
+    "check": "token-usage"
+   },
+   "remediation": "Use the design token or design-system component."
+  },
+  {
+   "id": "important",
+   "version": 1,
+   "title": "No !important",
+   "category": "mandatory",
+   "description": "No !important",
+   "rationale": "Benchmark good-faith policy.",
+   "verify": {
+    "by": "check",
+    "check": "no-important"
+   },
+   "remediation": "Use the design token or design-system component."
+  }
+ ]
+}
