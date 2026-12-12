@@ -83,7 +83,7 @@ Passing a directory path directly (`npx @cyberskill/dsaf ./apps/web`) acts as sh
 
 ### Changed-lines gating
 
-`dsaf check . --changed-lines origin/main` fails a pull request only for problems in the code it adds, modifies or deletes. DSAF computes the merge base of the reference and `HEAD`, then diffs that commit against the working tree, so committed, staged and unstaged edits all count, and untracked files count as new. It runs a constant five Git commands per run with the same hardened Git invocation as `--changed`, whatever the number of files.
+`dsaf check . --changed-lines origin/main` fails a pull request only for problems in the code it adds, modifies or deletes. DSAF computes the merge base of the reference and `HEAD`, then diffs that commit against the working tree, so committed, staged and unstaged edits all count, and untracked files count as new. It runs a constant five Git commands per run with the same hardened Git invocation as `--changed`, whatever the number of files. A line whose only difference is its line ending is not a changed line, so a checkout with LF in the repository and CRLF in the working tree (`core.autocrlf`, the Git for Windows default) is compared line by line like any other.
 
 Each finding gets a `scope`:
 

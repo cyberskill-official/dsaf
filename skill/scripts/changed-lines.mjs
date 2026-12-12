@@ -150,7 +150,10 @@ export function gitChangedLines(dir, baseRef) {
   }
   const mergeBase = mb.out.trim();
   // runSafeGit only injects --no-ext-diff/--no-textconv when "diff" is the first argument; here "-c ..." comes first.
-  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--relative", "--no-color", "-M", "--src-prefix=a/", "--dst-prefix=b/", mergeBase];
+  // --ignore-cr-at-eol: runSafeGit does not read the system and user git config, so a checkout made with core.autocrlf
+  // (the Git for Windows default: LF in the repository, CRLF in the work tree) would otherwise differ on every line of a
+  // touched file. A line that changed only in its line ending has not changed for this purpose.
+  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--relative", "--no-color", "-M", "--ignore-cr-at-eol", "--src-prefix=a/", "--dst-prefix=b/", mergeBase];
   const ns = git([...diffArgs.slice(0, 1), "-z", "--name-status", ...diffArgs.slice(1), "--", "."]);
   if (!ns.ok) throw new Error(`--changed-lines ${ref}: git diff failed (${safeErr(ns.err)})`);
   const patch = git([...diffArgs, "--unified=0", "--", "."]);
@@ -417,6 +420,31 @@ function selfTestGitScenarios() {
   }
 }
 
+/** A checkout with LF in the repository and CRLF in the work tree (core.autocrlf, the Git for Windows default). */
+function selfTestGitLineEndings() {
+  const repo = mkdtempSync(join(tmpdir(), "dsaf-changed-lines-crlf-"));
+  try {
+    // The commits are made with core.autocrlf=true on every platform; gitChangedLines reads neither system nor user config.
+    const git = (...a) =>
+      spawnSync("git", ["-C", repo, "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=true", ...a], { encoding: "utf8" });
+    const put = (name, lines) => writeFileSync(join(repo, name), lines.join("\r\n") + "\r\n");
+    assert.equal(git("init", "-q").status, 0);
+    put("mod.tsx", ["export const M = () => (", "  <div>", '    <img src="m.png" />', "    <p>a</p>", "  </div>", ");"]);
+    put("keep.tsx", ["export const K = () => (", '  <img src="k.png" />', ");"]);
+    assert.equal(git("add", "-A").status, 0);
+    assert.equal(git("commit", "-q", "-m", "init").status, 0);
+    assert.equal(git("show", "HEAD:mod.tsx").stdout.includes("\r"), false, "the committed blob has LF line endings");
+    put("mod.tsx", ["export const M = () => (", "  <div>", '    <img src="m.png" />', "    <p>b</p>", "  </div>", ");"]);
+    assert.equal(git("mv", "keep.tsx", "kept.tsx").status, 0);
+    const changed = gitChangedLines(repo, "HEAD");
+    assert.deepEqual([...changed.files.get("mod.tsx").lines], [4], "only the edited line is changed, not every CRLF line");
+    assert.equal(changed.files.get("kept.tsx")?.status, "renamed");
+    assert.equal(changed.files.get("kept.tsx").lines.size, 0, "a renamed CRLF file has no changed lines");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 export function runSelfTest() {
   const parsed = parseChangedLines(
     [
@@ -517,7 +545,8 @@ export function runSelfTest() {
   });
   assert.deepEqual(preExistingTierCounts(fs), { floor: 2, reflex: 0, finish: 0 });
   selfTestGitScenarios();
-  console.log("CHANGED_LINES_SELF_TEST_PASSED (diff parsing + deletions + spans + ref rule + scope classification + git scenarios)");
+  selfTestGitLineEndings();
+  console.log("CHANGED_LINES_SELF_TEST_PASSED (diff parsing + deletions + spans + ref rule + scope classification + git scenarios + CRLF work tree)");
   return 0;
 }
 
