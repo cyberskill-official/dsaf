@@ -8393,6 +8393,21 @@ export function runSelfTest({
             const c7File = spawnSync(process.execPath, [c5Self, "check", join(c7Repo, "a.css"), "--changed-lines", "HEAD", "--json"], { encoding: "utf8" });
             assert.equal(c7File.status, 1, "a file target classifies against its directory");
             assert.deepEqual(JSON.parse(c7File.stdout).active.map((f) => f.scope), ["pre-existing", "changed"]);
+            // A diff that breaks a multi-line element gates although the finding's own line did not change:
+            // the alt line deleted from <img>, the aria-label line replaced inside <button>.
+            const c7Page = (attrs) => ["export const Page = () => (", "  <main>", "    <img", '      src="a.png"', ...attrs.img, "    />", "    <button", ...attrs.button, "    >", "      <svg />", "    </button>", "  </main>", ");", ""].join("\n");
+            writeFileSync(join(c7Repo, "Page.tsx"), c7Page({ img: ['      alt="A chart"'], button: ['      aria-label="Close"'] }));
+            c7Git("add", "-A");
+            assert.equal(c7Git("commit", "-q", "-m", "page").status, 0);
+            writeFileSync(join(c7Repo, "Page.tsx"), c7Page({ img: [], button: ['      data-x="1"'] }));
+            const c7Multi = c7Cli("--json");
+            const c7MultiJson = JSON.parse(c7Multi.stdout);
+            assert.deepEqual(
+              c7MultiJson.active.filter((f) => f.file === "Page.tsx").map((f) => `${f.ruleId}:${f.scope}`),
+              ["dsaf/a11y-image-alt:changed", "dsaf/a11y-button-name:changed"],
+              "an edit inside a multi-line tag gates the tag's finding"
+            );
+            assert.equal(c7Multi.status, 1);
             const c7Stdin = spawnSync(process.execPath, [c5Self, "stdin", "--changed-lines", "HEAD"], { encoding: "utf8", input: "{}" });
             assert.equal(c7Stdin.status, 2, "stdin mode does not take --changed-lines");
           } finally {
@@ -9485,6 +9500,63 @@ export function runSelfTest({
       writeCrConfig();
       const edited = crRun({ config: loadConfig(crDir), cacheDir: crCache });
       assert.ok(edited.active.some((f) => f.ruleId === "custom/no-legacy-button" && f.message.startsWith("Use the <Button> component.")), "editing a custom rule changes the cache key");
+
+      // A dsaf-ignore consumed by the stylesheet pass is not also reported unused; one that waives nothing is, once.
+      const cssUnused = checkFile(join(crDir, "src", "a.css"), { tier: "all", config: crCfg, stylesheetCustomRules: true, reportUnusedIgnores: true });
+      assert.deepEqual(ids(cssUnused.waived), ["custom/no-margin-px:3:reflex:custom"]);
+      assert.deepEqual([cssUnused.unusedIgnores.length, cssUnused.active.filter((f) => f.ruleId === "dsaf/unused-ignore").length, cssUnused.counts.unusedIgnores], [0, 0, 0], "a waiver the stylesheet pass used is not unused");
+      writeFileSync(join(crDir, "src", "e.css"), ".e {\n  /* dsaf-ignore custom/no-margin-px -- spacing frozen until the RTL pass */\n  padding: 2px;\n}\n");
+      const cssStale = checkFile(join(crDir, "src", "e.css"), { tier: "all", config: crCfg, stylesheetCustomRules: true, reportUnusedIgnores: true });
+      assert.deepEqual(cssStale.unusedIgnores.map((u) => `${u.ruleId}:${u.targetRuleId}:${u.line}`), ["dsaf/unused-ignore:custom/no-margin-px:2"], "an ignore of a custom rule that matches nothing is unused exactly once");
+      rmSync(join(crDir, "src", "e.css"));
+
+      // Sass `#{...}` / Less `@{...}` interpolation does not close the enclosing block for the stylesheet pass.
+      writeFileSync(join(crDir, "src", "i.scss"), ".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n");
+      writeFileSync(join(crDir, "src", "i.less"), ".@{name} {\n  @{prop}: 1px;\n  margin-left: 1px;\n  .x-@{name} { margin-left: 2px; }\n}\n.l { margin-left: 4px; }\n");
+      const interpLines = (f) => checkFile(join(crDir, "src", f), { tier: "all", config: crCfg, stylesheetCustomRules: true }).active.filter((x) => x.ruleId === "custom/no-margin-px").map((x) => x.line);
+      assert.deepEqual(interpLines("i.scss"), [5, 9, 12], "declarations after a Sass interpolation inside a block");
+      assert.deepEqual(interpLines("i.less"), [3, 4, 6], "declarations after a Less interpolation inside a block");
+      rmSync(join(crDir, "src", "i.scss"));
+      rmSync(join(crDir, "src", "i.less"));
+
+      // The pre-edit agent hook runs custom rules (element and stylesheet) like the post-edit hook, for Write, Edit and MultiEdit.
+      const crHook = (event, toolInput, opts = {}) => {
+        const out = runHookStdin(JSON.stringify({ hook_event_name: event, cwd: crDir, tool_input: toolInput }), { tier: "all", profile: "strict", ...opts });
+        const text = String(out.hookSpecificOutput?.additionalContext || "");
+        return text.split("\n").filter((l) => /custom\/|dsaf\/unused-ignore/.test(l)).sort();
+      };
+      const crTsx = join(crDir, "src", "c.tsx");
+      const crTsxNew = "export const C = () => <LegacyButton>Go</LegacyButton>;\n";
+      writeFileSync(crTsx, "export const C = () => <p>Go</p>;\n");
+      const preTsx = [
+        crHook("PreToolUse", { file_path: crTsx, content: crTsxNew }),
+        crHook("PreToolUse", { file_path: crTsx, old_string: "<p>Go</p>", new_string: "<LegacyButton>Go</LegacyButton>" }),
+        crHook("PreToolUse", { file_path: crTsx, edits: [{ old_string: "<p>Go</p>", new_string: "<LegacyButton>Go</LegacyButton>" }] }),
+      ];
+      writeFileSync(crTsx, crTsxNew);
+      const postTsx = crHook("PostToolUse", { file_path: crTsx, content: crTsxNew });
+      assert.equal(postTsx.length, 1);
+      assert.match(postTsx[0], /\[FLOOR\] custom\/no-legacy-button \(line 1\)/);
+      assert.deepEqual(preTsx, [postTsx, postTsx, postTsx], "pre-edit Write, Edit and MultiEdit report the custom element finding");
+      const crCss = join(crDir, "src", "d.css");
+      const crCssNew = ".d {\n  margin-left: 4px;\n}\n";
+      writeFileSync(crCss, ".d {\n  margin-top: 1em;\n}\n");
+      const preCss = [
+        crHook("PreToolUse", { file_path: crCss, content: crCssNew }),
+        crHook("PreToolUse", { file_path: crCss, old_string: "margin-top: 1em", new_string: "margin-left: 4px" }),
+        crHook("PreToolUse", { file_path: crCss, edits: [{ old_string: "margin-top: 1em", new_string: "margin-left: 4px" }] }),
+      ];
+      writeFileSync(crCss, crCssNew);
+      const postCss = crHook("PostToolUse", { file_path: crCss, content: crCssNew });
+      assert.equal(postCss.length, 1);
+      assert.match(postCss[0], /custom\/no-margin-px \(line 2\)/);
+      assert.deepEqual(preCss, [postCss, postCss, postCss], "pre-edit Write, Edit and MultiEdit report the custom stylesheet finding");
+      const aCss = readFileSync(join(crDir, "src", "a.css"), "utf8");
+      for (const ev of ["PreToolUse", "PostToolUse"]) {
+        assert.ok(!crHook(ev, { file_path: join(crDir, "src", "a.css"), content: aCss }, { reportUnusedIgnores: true }).some((l) => l.includes("dsaf/unused-ignore")), `${ev}: a used stylesheet waiver is not unused`);
+      }
+      rmSync(crTsx);
+      rmSync(crCss);
       checkFile(join(crDir, "src", "b.tsx"), { tier: "all", config: null }); // leaves no custom rule active for the rest of the run
     }
 

@@ -21,9 +21,9 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
@@ -506,17 +506,63 @@ export function ignoreMatcher(config) {
   };
 }
 
-// Files DSAF wrote itself (HTML report, JSON artifacts) are never project source or a token source, wherever the user
-// put them: the HTML report carries `<meta name="generator" content="dsaf ...">` and every JSON artifact starts with
-// `"schema": "dsaf-<kind>/<n>"`. Only the first bytes of .html/.htm/.json files are read.
+// Files DSAF wrote itself (HTML report, JSON artifacts) are never project source or a token source. The generator marker
+// alone (`<meta name="generator" content="dsaf ...">` in an HTML file, a first `"schema": "dsaf-<kind>/<n>"` key in a
+// JSON file) is one line anyone can add, so it never exempts a file by itself. A marked file is left out only with
+// evidence that DSAF wrote it (classifyDsafGeneratedFile):
+//   1. it lies under the output directory of the current run (`outDirs`), or under a directory named `audit-output` or
+//      `dsaf-audit-output` (the default output directory names);
+//   2. or its content has the full shape of a DSAF report or artifact (the exact report head and page structure for HTML,
+//      a complete document of a known DSAF schema for JSON) AND another file of the same directory is a DSAF run artifact
+//      with the full shape too, one of the two being a run artifact name of `--out` (audit-summary.json, recon.json,
+//      tokens.json, runtime.json, figma-diff.json) holding the schema of that name.
+// Anything else that carries the marker is scanned like any other file.
 export function dsafGeneratorMetaTag(version) {
   return `<meta name="generator" content="dsaf ${String(version).replace(/[^0-9A-Za-z.+-]/g, "")}" />`;
 }
 const GENERATED_SNIFF_BYTES = 1024;
+const GENERATED_FULL_READ_MAX = 64 * 1024 * 1024;
 const GENERATED_HTML_RE = /<meta\s+name=["']generator["']\s+content=["']dsaf(?:[\s"'])/i;
 const GENERATED_JSON_RE = /^﻿?\s*\{\s*"schema"\s*:\s*"dsaf-[a-z0-9-]+\/\d+"/;
+/** Directory names DSAF writes its output to by default. */
+export const DSAF_DEFAULT_OUTPUT_DIR_NAMES = Object.freeze(["audit-output", "dsaf-audit-output"]);
+// The head generate-html-report.mjs writes, byte for byte up to the generator meta, and the page landmarks it always has.
+const REPORT_HTML_HEAD_RE = /^﻿?<!doctype html>\n<html lang="en">\n<head>\n {2}<meta charset="utf-8" \/>\n {2}<meta name="generator" content="dsaf [0-9A-Za-z.+-]+" \/>\n/;
+const REPORT_HTML_BODY_MARKS = [
+  '<a class="skip-link" href="#main-content">Skip to main content</a>',
+  '<header class="topbar">',
+  "<span>DSAF Audit Report</span>",
+  '<main class="wrap" id="main-content">',
+  '<section class="report-head">',
+];
+// Required top-level keys of the DSAF documents a run writes to disk (from schemas/*.schema.json; the config self-test
+// keeps them in step). A JSON file is a complete DSAF document when its schema is one of these and every key is present.
+export const DSAF_DOCUMENT_REQUIRED_KEYS = Object.freeze({
+  "dsaf-audit/1": ["engine_version","generated","dataTier","target","passed","ciGate","ciVerdict","profile","files","recon","tokens","personas","runtime","figmaDiff","designMd","regressionDiff","adoption","parity","ciFindings"],
+  "dsaf-recon/1": ["generated","target","kind","filesScanned","recommendedMode","topologyLabel","surfaceMode","surfaceModeRationale","estimatedMaturity","recommendedDataTier","t2MockRequired","cloudEnvKeysDetected","cloudSdkDeps","stack","counts","samples"],
+  "dsaf-tokens/2": ["generated","target","filesScanned","invalidTokenFiles","coverageStatus","dtcg","dtcgModes","dtcgFiles","drift","ciFindings"],
+  "dsaf-runtime/2": ["browser","axeLoaded","cdpAttached","files","wiringDiff","screenshotDiff","lighthouse","multiPageConsistency","brandDrift","craftQuality","slopScore","disabledAudit","forcedColors","wcag22Probes","modalEscapeStack","forensicResilience","annotatedScreenshots","findings","allPassed","needsReview","profile","failOn"],
+  "dsaf-figma-diff/1": ["generated","triangulationStatus","summary","matchedTokens","valueDrift","designOnlyTokens","codeOnlyTokens","codeConnect","shippedSummary"],
+  "dsaf-adoption/1": ["version","target","scope","mode","passed","filesScanned","componentAdoptionPct","dsInstances","rawHtmlInstances","totalOpportunities","components","rawHtmlBreakdown","propCensus","propsSpreadCount","inlineStyleOverrides","classNameColorSpacingOverrides","deprecatedPropHits","storyCoverage","storyCoveragePct","exportedComponentsCount","coveredComponentsCount","missingStories","protectedFilesSkipped","engineeringDiscipline","rulesConfig","summary","findings","waivedFindings"],
+  "dsaf-design-md/1": ["version","file","designMdFormat","hasFrontmatter","hasInterleavedYaml","hasNumberedSections","metadata","tokens","aliases","agentPromptGuideColors","contrast","externalRefs","orphanTokens","ignoredTokenLikes","sectionOrderViolations","completeness","findings","summary","passed"],
+  "dsaf-hook/1": ["target","tier","passed","profile","coverageStatus","files","counts","waivers","active","findings","waived","unusedIgnores"],
+  "dsaf-metrics/1": ["toolVersion","generated","profile","passed","verdict","files","findings"],
+  "dsaf-wcag-summary/1": ["toolVersion","standard","disclaimer","evidence","totals","criteria"],
+  "dsaf-craft-slop/1": ["version","passed","grayOnColor","concentricRadius","controlRhythm","typographyCraft","aiSlop","multiPageConsistency","brandDrift","findings"],
+  "dsaf-ds-manifest/1": ["version","generated","target","topology","tokens","designMd","components","guardrails","activeRulesSummary"],
+  "dsaf-personas/1": ["version","generated","target","repository","depth","uncapped","maxCap","signalsMatched","customPersonaCount","recommendedMode","surfaceMode","t2MockRequired","personaCount","personas","seededJourneys","cognitiveWalkthroughQuestions","syntheticEdgeDatasets","epistemicRules"],
+  "dsaf-scores/2": ["engine_version","generated","type","profile","weights","review_provenance","waivers","na_justifications","naWarnings","phases","deltas","criterion_deltas","criteria"],
+});
+// Run artifact names of `--out` and the schema each holds.
+const DSAF_RUN_ARTIFACT_SCHEMAS = Object.freeze({
+  "audit-summary.json": "dsaf-audit/1",
+  "recon.json": "dsaf-recon/1",
+  "tokens.json": "dsaf-tokens/2",
+  "runtime.json": "dsaf-runtime/2",
+  "figma-diff.json": "dsaf-figma-diff/1",
+});
 
-/** True when `head` (the start of a file) carries DSAF's own generator marker. */
+/** True when `head` (the start of a file) carries DSAF's own generator marker. The marker alone is not evidence; see above. */
 export function isDsafGeneratedText(head, ext) {
   const e = String(ext || "").toLowerCase();
   if (e === ".html" || e === ".htm") return GENERATED_HTML_RE.test(String(head || ""));
@@ -524,23 +570,118 @@ export function isDsafGeneratedText(head, ext) {
   return false;
 }
 
-/** True when the file at `absPath` is a DSAF report or artifact (see isDsafGeneratedText). Unreadable files are not. */
-export function isDsafGeneratedFile(absPath) {
-  const p = String(absPath || "");
+function generatedExt(p) {
   const dot = p.lastIndexOf(".");
-  const ext = dot >= 0 ? p.slice(dot).toLowerCase() : "";
-  if (ext !== ".html" && ext !== ".htm" && ext !== ".json") return false;
+  const slash = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+  return dot > slash ? p.slice(dot).toLowerCase() : "";
+}
+
+function readGeneratedHead(p) {
   let fd = null;
   try {
     fd = openSync(p, "r");
     const buf = Buffer.alloc(GENERATED_SNIFF_BYTES);
     const n = readSync(fd, buf, 0, GENERATED_SNIFF_BYTES, 0);
-    return isDsafGeneratedText(buf.toString("utf8", 0, n), ext);
+    return buf.toString("utf8", 0, n);
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== null) closeSync(fd);
   }
+}
+
+function readGeneratedFull(p) {
+  try {
+    const st = statSync(p);
+    if (!st.isFile() || st.size > GENERATED_FULL_READ_MAX) return null;
+    return readFileSync(p, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** True when `text` has the full shape of DSAF's HTML report (exact head, page landmarks, closing tag). */
+export function isDsafReportHtmlShape(text) {
+  const t = String(text || "");
+  return REPORT_HTML_HEAD_RE.test(t) && REPORT_HTML_BODY_MARKS.every((m) => t.includes(m)) && /<\/html>\s*$/.test(t);
+}
+
+/** The schema of `text` when it is a complete DSAF document of a known kind (every required key present), else null. */
+export function dsafDocumentSchema(text) {
+  const t = String(text || "");
+  if (!GENERATED_JSON_RE.test(t)) return null;
+  let doc;
+  try {
+    doc = JSON.parse(t.replace(/^﻿/, ""));
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc) || typeof doc.schema !== "string") return null;
+  const req = Object.prototype.hasOwnProperty.call(DSAF_DOCUMENT_REQUIRED_KEYS, doc.schema) ? DSAF_DOCUMENT_REQUIRED_KEYS[doc.schema] : null;
+  if (!req) return null;
+  return req.every((k) => Object.prototype.hasOwnProperty.call(doc, k)) ? doc.schema : null;
+}
+
+/** "report" | "artifact" | "document" when the file has the full shape of DSAF output, else null. */
+function dsafFullShape(p, ext) {
+  const text = readGeneratedFull(p);
+  if (text === null) return null;
+  if (ext === ".html" || ext === ".htm") return isDsafReportHtmlShape(text) ? "report" : null;
+  const schema = dsafDocumentSchema(text);
+  if (!schema) return null;
+  const expected = DSAF_RUN_ARTIFACT_SCHEMAS[basename(p)];
+  return expected === schema ? "artifact" : expected ? null : "document";
+}
+
+const pathSegments = (p) => String(p).split(/[\\/]+/).filter(Boolean);
+const isSameOrUnderPath = (parent, child) => {
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const norm = (x) => (ci ? resolve(x).toLowerCase() : resolve(x));
+  const rel = relative(norm(parent), norm(child));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+
+/**
+ * Why the file at `absPath` is DSAF output, or null when it is project content. `outDirs` are the output directories of
+ * the current run. Returns `{ reason, underRunOutput }` where reason is `run-output-dir`, `default-output-dir` or
+ * `beside-run-artifacts`; `underRunOutput` is true only for the first. Unreadable files are project content (null).
+ */
+export function classifyDsafGeneratedFile(absPath, { outDirs = [] } = {}) {
+  const p = String(absPath || "");
+  const ext = generatedExt(p);
+  if (ext !== ".html" && ext !== ".htm" && ext !== ".json") return null;
+  const head = readGeneratedHead(p);
+  if (head === null || !isDsafGeneratedText(head, ext)) return null;
+  if ((outDirs || []).some((d) => d && isSameOrUnderPath(d, p))) return { reason: "run-output-dir", underRunOutput: true };
+  if (pathSegments(dirname(p)).some((seg) => DSAF_DEFAULT_OUTPUT_DIR_NAMES.includes(seg))) return { reason: "default-output-dir", underRunOutput: false };
+  const own = dsafFullShape(p, ext);
+  if (!own) return null;
+  const dir = dirname(p);
+  const self = basename(p);
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const ownIsArtifact = own === "artifact";
+  for (const name of names.sort()) {
+    if (name === self) continue;
+    const isArtifactName = Object.prototype.hasOwnProperty.call(DSAF_RUN_ARTIFACT_SCHEMAS, name);
+    if (!ownIsArtifact && !isArtifactName) continue; // at least one of the pair must be a run artifact of --out
+    const sExt = generatedExt(name);
+    if (sExt !== ".html" && sExt !== ".htm" && sExt !== ".json") continue;
+    const sibling = join(dir, name);
+    const sHead = readGeneratedHead(sibling);
+    if (sHead === null || !isDsafGeneratedText(sHead, sExt)) continue;
+    if (dsafFullShape(sibling, sExt)) return { reason: "beside-run-artifacts", underRunOutput: false };
+  }
+  return null;
+}
+
+/** True when the file at `absPath` is DSAF output by the evidence rules of classifyDsafGeneratedFile. */
+export function isDsafGeneratedFile(absPath, options = {}) {
+  return classifyDsafGeneratedFile(absPath, options) !== null;
 }
 
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
@@ -828,20 +969,71 @@ function runSelfTest() {
       }
     }
 
-    // DSAF's own reports and artifacts are recognised by content, wherever they were written.
+    // DSAF's own reports and artifacts: the generator marker alone never exempts a file; location or full shape plus a
+    // sibling run artifact does.
     const gen = join(root, "generated");
     mkdirSync(gen, { recursive: true });
-    writeFileSync(join(gen, "report.html"), `<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8" />\n  ${dsafGeneratorMetaTag(CONFIG_VERSION)}\n`);
-    writeFileSync(join(gen, "page.html"), `<!doctype html><head><meta name="generator" content="Hugo 0.120" /></head>`);
-    writeFileSync(join(gen, "tokens.json"), `{\n  "schema": "dsaf-tokens/2",\n  "generated": "x"\n}\n`);
+    const fullReport = (v = CONFIG_VERSION) =>
+      `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  ${dsafGeneratorMetaTag(v)}\n  <title>r</title>\n</head>\n<body>\n  <a class="skip-link" href="#main-content">Skip to main content</a>\n  <header class="topbar"><span>DSAF Audit Report</span></header>\n  <main class="wrap" id="main-content">\n    <section class="report-head"></section>\n  </main>\n</body>\n</html>\n`;
+    const fullDoc = (schema, extra = {}) => {
+      const doc = { schema };
+      for (const k of DSAF_DOCUMENT_REQUIRED_KEYS[schema]) doc[k] = null;
+      return JSON.stringify({ ...doc, ...extra }, null, 2) + "\n";
+    };
+    // 1. The reviewer's reproduction: one marker line in a hand-written page is not evidence.
+    writeFileSync(join(gen, "page.html"), `<!doctype html><html lang="en"><head><meta name="generator" content="dsaf"><title>x</title></head><body><img src="a.png"></body></html>`);
+    assert.equal(isDsafGeneratedFile(join(gen, "page.html")), false, "a marker line alone does not exempt a page");
+    writeFileSync(join(gen, "hugo.html"), `<!doctype html><head><meta name="generator" content="Hugo 0.120" /></head>`);
+    assert.equal(isDsafGeneratedFile(join(gen, "hugo.html")), false, "another generator is project content");
+    // A full report shape on its own, or a lone complete artifact, is still not evidence.
+    writeFileSync(join(gen, "report.html"), fullReport());
+    assert.equal(isDsafReportHtmlShape(readFileSync(join(gen, "report.html"), "utf8")), true);
+    assert.equal(isDsafGeneratedFile(join(gen, "report.html")), false, "full report shape without a sibling run artifact is scanned");
     writeFileSync(join(gen, "design-tokens.json"), `{ "color": { "schema": "dsaf-tokens/2", "$value": "#fff" } }`);
-    writeFileSync(join(gen, "report.css"), `/* <meta name="generator" content="dsaf 1" /> */`);
-    assert.equal(isDsafGeneratedFile(join(gen, "report.html")), true, "HTML report with the dsaf generator meta");
-    assert.equal(isDsafGeneratedFile(join(gen, "page.html")), false, "another generator is project content");
-    assert.equal(isDsafGeneratedFile(join(gen, "tokens.json")), true, "JSON artifact whose first key is a dsaf schema");
     assert.equal(isDsafGeneratedFile(join(gen, "design-tokens.json")), false, "a nested schema key is not the artifact marker");
+    writeFileSync(join(gen, "report.css"), `/* <meta name="generator" content="dsaf 1" /> */`);
     assert.equal(isDsafGeneratedFile(join(gen, "report.css")), false, "only .html/.htm/.json are sniffed");
     assert.equal(isDsafGeneratedFile(join(gen, "missing.html")), false, "unreadable files are not generated");
+    // A first-key-only artifact next to the full report is not a complete document, so neither is excluded.
+    writeFileSync(join(gen, "tokens.json"), `{\n  "schema": "dsaf-tokens/2",\n  "generated": "x"\n}\n`);
+    assert.equal(dsafDocumentSchema(readFileSync(join(gen, "tokens.json"), "utf8")), null, "first key only is not a complete document");
+    assert.equal(isDsafGeneratedFile(join(gen, "report.html")), false);
+    assert.equal(isDsafGeneratedFile(join(gen, "tokens.json")), false);
+    // 2. A complete tokens.json next to the full report: both are DSAF output (a report copied with its artifacts).
+    writeFileSync(join(gen, "tokens.json"), fullDoc("dsaf-tokens/2"));
+    assert.deepEqual(classifyDsafGeneratedFile(join(gen, "report.html")), { reason: "beside-run-artifacts", underRunOutput: false });
+    assert.equal(isDsafGeneratedFile(join(gen, "tokens.json")), true);
+    assert.equal(isDsafGeneratedFile(join(gen, "page.html")), false, "the marker-only page next to real artifacts is still scanned");
+    // A run artifact name holding another schema is not the artifact of that name.
+    const wrong = join(root, "wrong-kind");
+    mkdirSync(wrong, { recursive: true });
+    writeFileSync(join(wrong, "report.html"), fullReport());
+    writeFileSync(join(wrong, "recon.json"), fullDoc("dsaf-tokens/2"));
+    assert.equal(isDsafGeneratedFile(join(wrong, "report.html")), false, "recon.json must hold dsaf-recon/1");
+    // A full report shape under a version string with other characters is not the exact head.
+    writeFileSync(join(wrong, "recon.json"), fullDoc("dsaf-recon/1"));
+    writeFileSync(join(wrong, "report.html"), fullReport().replace(/content="dsaf [^"]*"/, 'content="dsaf"'));
+    assert.equal(isDsafGeneratedFile(join(wrong, "report.html")), false, "the exact generator content format is part of the shape");
+    // 3. Location: this run's output directory, or a directory with the default output name, on the marker.
+    const custom = join(root, "custom-out");
+    mkdirSync(custom, { recursive: true });
+    writeFileSync(join(custom, "summary.html"), `<html><head><meta name="generator" content="dsaf 1" /></head></html>`);
+    assert.deepEqual(classifyDsafGeneratedFile(join(custom, "summary.html"), { outDirs: [custom] }), { reason: "run-output-dir", underRunOutput: true });
+    assert.equal(isDsafGeneratedFile(join(custom, "summary.html")), false, "without the run's --out it is project content");
+    const defOut = join(root, "app", "audit-output", "old");
+    mkdirSync(defOut, { recursive: true });
+    writeFileSync(join(defOut, "r.html"), `<html><head><meta name="generator" content="dsaf 1" /></head></html>`);
+    assert.deepEqual(classifyDsafGeneratedFile(join(defOut, "r.html")), { reason: "default-output-dir", underRunOutput: false });
+    // The required keys kept here match the published schemas.
+    const schemaDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "schemas");
+    if (existsSync(schemaDir)) {
+      for (const [schema, keys] of Object.entries(DSAF_DOCUMENT_REQUIRED_KEYS)) {
+        const m = /^dsaf-(.+)\/(\d+)$/.exec(schema);
+        const file = join(schemaDir, `dsaf-${m[1]}-${m[2]}.schema.json`);
+        const published = JSON.parse(readFileSync(file, "utf8")).required.filter((k) => k !== "schema");
+        assert.deepEqual([...keys].sort(), [...published].sort(), `required keys of ${schema} match ${file}`);
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

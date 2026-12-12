@@ -5638,8 +5638,9 @@ export function runSelfTest({
       assert.equal(cc.uniqueZIndexes.arbitrarySpikes.length, 1);
       assert.equal(cc.uniqueZIndexes.arbitrarySpikes[0].numericValue, 9999);
       assert.equal(cc.uniqueBoxShadows.count, 2);
-      assert.equal(cc.uniqueBorderRadii.count, 2);
-      assert.equal(cc.uniqueFontSizes.count, 2);
+      // Raw literals only: var(--radius-md) and var(--fs-base) are token references, not proliferation.
+      assert.equal(cc.uniqueBorderRadii.count, 1);
+      assert.equal(cc.uniqueFontSizes.count, 1);
       assert.equal(cc.uniqueFontFamilies.count, 1);
       assert.equal(cc.uniqueDurations.count, 1);
       assert.equal(cc.uniqueTimingFunctions.count, 1);
@@ -5659,6 +5660,55 @@ export function runSelfTest({
       const prolifFindings = censusRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/css-proliferation");
       assert.ok(prolifFindings.length >= 4, `Expected >=4 dsaf/css-proliferation findings (z>=9999, >10 z-indexes, 2 specificity spikes): ${JSON.stringify(prolifFindings)}`);
       assert.equal(prolifFindings.every((f) => f.tier === "finish"), true);
+
+      // D1. SCSS/Less nesting: `&-suffix`, `&:hover`, `&::after` and `&.x` extend the parent compound; the radius and
+      // font-size counts take raw literals only and anchor on a literal line.
+      const nestDir = join(w1bDir, "css-census-nesting");
+      mkdirSync(nestDir, { recursive: true });
+      writeFileSync(
+        join(nestDir, "table.scss"),
+        [
+          ".ant-table {",
+          "  &-thead > tr {",
+          "    > th { white-space: pre; }",
+          "  }",
+          "  &-row:hover &-cell::after { content: ''; }",
+          "  &.is-active .body .cell .inner { color: inherit; }",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const nestCc = scanTarget(nestDir).drift.cssCensus;
+      assert.equal(nestCc.specificitySpikes.count, 1, `only the 4-compound selector is a spike: ${JSON.stringify(nestCc.specificitySpikes)}`);
+      assert.equal(nestCc.specificitySpikes.items[0].depth, 4, "`&.is-active .body .cell .inner` is .ant-table.is-active .body .cell .inner");
+      const radDir = join(w1bDir, "css-census-raw-literals");
+      mkdirSync(radDir, { recursive: true });
+      const radLines = [":root { --radius-a: 2px; }"];
+      for (let k = 0; k < 12; k++) radLines.push(`.t${k} { border-radius: var(--radius-${k}); font-size: var(--fs-${k}); }`);
+      radLines.push(".kw { border-radius: inherit; font-size: larger; }");
+      for (let k = 1; k <= 9; k++) radLines.push(`.r${k} { border-radius: ${k + 1}px; }`);
+      writeFileSync(join(radDir, "radii.css"), radLines.join("\n") + "\n");
+      const radRes = scanTarget(radDir);
+      assert.equal(radRes.drift.cssCensus.uniqueBorderRadii.count, 9, "token references and keywords are not counted");
+      assert.equal(radRes.drift.cssCensus.uniqueFontSizes.count, 0);
+      const radNote = radRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/css-proliferation" && /border-radius proliferation/.test(f.message));
+      assert.equal(radNote.length, 1);
+      assert.equal(radNote[0].line, 15, "anchored on the first literal, not on a var() line");
+      assert.ok(!radRes.ciFindings.active.some((f) => /font-size proliferation/.test(f.message)));
+
+      // D2. With a z-index scale, a spike line keeps only the dsaf/off-scale-z-index finding while that rule is on; with
+      // the rule off by config, or newer than a pinned rule set, the css-proliferation spike note is reported again.
+      const zSpikeDir = join(w1bDir, "z-spike-scale");
+      mkdirSync(zSpikeDir, { recursive: true });
+      writeFileSync(join(zSpikeDir, "app.css"), ":root { --z-dropdown: 1000; --z-modal: 1100; --z-toast: 1200; }\n.a { z-index: 99999; }\n");
+      const zLine2 = (res, rule) => res.ciFindings.active.filter((f) => f.ruleId === rule && f.line === 2).length;
+      const zOn = scanTarget(zSpikeDir);
+      assert.equal(zLine2(zOn, "dsaf/off-scale-z-index"), 1);
+      assert.equal(zLine2(zOn, "dsaf/css-proliferation"), 0, "the spike note is not repeated next to an active off-scale finding");
+      const zOff = scanTarget(zSpikeDir, { config: { rules: { "dsaf/off-scale-z-index": "off" } }, applyGatePolicy: true });
+      assert.equal(zLine2(zOff, "dsaf/off-scale-z-index"), 0);
+      assert.equal(zLine2(zOff, "dsaf/css-proliferation"), 1, "rule off by config: the spike is still reported");
+      const zPinned = scanTarget(zSpikeDir, { ruleSet: "2026.12.1", applyGatePolicy: true });
+      assert.equal(zLine2(zPinned, "dsaf/css-proliferation"), 1, "rule newer than the pinned rule set: the spike note is reported");
 
       // E. Inline waiver on dsaf/css-proliferation + syntax-punctuation fallback to page surface + status/subtle roles
       const waiveProlifDir = join(w1bDir, "waive-prolif");

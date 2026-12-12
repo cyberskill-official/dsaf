@@ -63,6 +63,7 @@ import {
   findOutlineRemovals,
   getTwUtilityPart,
   hasVisibleFocusIndicator,
+  collectCssDisabledPointerOffSubjects,
   isCssControlHoverWithoutDisabledGuard,
   isCssDisabledSelector,
   isDisabledTwVariantSeg,
@@ -1948,6 +1949,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
+  const hoverPointerOffSubjects = docHasDisabledCss
+    ? collectCssDisabledPointerOffSubjects([...parsedSlices.flatMap((p) => p.cssBlocks), ...(externalCssBlocks || [])])
+    : null;
   const allUnscopedDocBlocks = parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
   const allScopedDocBlocks = parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
   const unscopedChecker = createFocusSafetyChecker(allUnscopedDocBlocks, externalCssBlocks);
@@ -2646,7 +2650,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       for (const blk of cssBlocks) {
         if (blk.inKeyframes || blk.inStartingStyle) continue;
         const effSel = blk.resolvedSelector || blk.selector || "";
-        if (!isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss)) continue;
+        if (!isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss, hoverPointerOffSubjects)) continue;
         const cleanSpan = slice.text.slice(blk.selectorStart, blk.bodyStart - 1);
         const leadingWs = cleanSpan.length - cleanSpan.trimStart().length;
         const trailingWs = cleanSpan.length - cleanSpan.trimEnd().length;

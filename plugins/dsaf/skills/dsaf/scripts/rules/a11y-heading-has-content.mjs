@@ -51,7 +51,7 @@ export default defineRule({
       { spec: "WCAG 2.2", sc: "1.3.1", level: "A" },
       { spec: "WCAG 2.2", sc: "2.4.6", level: "AA" },
     ],
-    rationale: "Screen-reader users navigate by headings; an empty heading is announced as a heading with no name, which breaks the outline and wastes a navigation stop.",
+    rationale: "Screen-reader users move through a page heading by heading; an empty heading is announced as a heading with no name, which breaks the outline and wastes a stop.",
     fixable: false,
     maturity: "experimental",
     since: "2026.12.5",

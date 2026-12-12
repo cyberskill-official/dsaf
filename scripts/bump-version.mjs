@@ -17,7 +17,8 @@
  * version.mjs differs from package.json, or when any `*_VERSION` constant in skill/scripts is not `DSAF_VERSION`.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -86,17 +87,46 @@ function* walk(abs) {
  * generated plugin copies (what --check compares with VERSION_LITERAL_FILES). With `rewrite`: only the listed files,
  * without the lines a generator owns (what the bump changes).
  */
-function occurrences(version, { rewrite = false } = {}) {
+/**
+ * The repository's files under `root`, as { mode, files } with absolute paths. In a git work tree whose top level is
+ * `root`: tracked files plus untracked files that are not ignored (`git ls-files --cached --others --exclude-standard`),
+ * so build output such as audit-output/ is left out while a new, not yet committed file is still seen. Elsewhere (a
+ * release tarball, a scratch copy without .git): every file under `root`, walked as before.
+ * SKIP_DIRS and GENERATED_DIRS apply in both modes.
+ */
+export function repoFiles(root = ROOT) {
+  const keep = (rel) => {
+    const parts = rel.split("/");
+    return !GENERATED_DIRS.has(parts[0]) && !parts.some((p) => SKIP_DIRS.has(p));
+  };
+  let top = "";
+  try {
+    top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    top = "";
+  }
+  if (top && realpathSync(top) === realpathSync(root)) {
+    const out = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const rels = [...new Set(out.split("\0").filter(Boolean))].sort().filter(keep);
+    const files = rels.map((rel) => join(root, rel)).filter((f) => existsSync(f) && lstatSync(f).isFile());
+    return { mode: "git ls-files (tracked + untracked, not ignored)", files };
+  }
+  const files = readdirSync(root)
+    .sort()
+    .filter((name) => !SKIP_DIRS.has(name) && !GENERATED_DIRS.has(name))
+    .flatMap((name) => [...walk(join(root, name))]);
+  return { mode: "directory walk (not a git work tree)", files };
+}
+
+function occurrences(version, { rewrite = false, root = ROOT } = {}) {
   const hits = [];
   const verMatchRe = makeVersionRe(version, false);
-  const files = rewrite
-    ? Object.keys(VERSION_LITERAL_FILES).map((rel) => join(ROOT, rel)).filter((f) => existsSync(f))
-    : readdirSync(ROOT)
-        .sort()
-        .filter((name) => !SKIP_DIRS.has(name) && !GENERATED_DIRS.has(name))
-        .flatMap((name) => [...walk(join(ROOT, name))]);
-  for (const file of files) {
-    const rel = relative(ROOT, file).split("\\").join("/");
+  const listed = rewrite
+    ? { mode: "VERSION_LITERAL_FILES", files: Object.keys(VERSION_LITERAL_FILES).map((rel) => join(root, rel)).filter((f) => existsSync(f)) }
+    : repoFiles(root);
+  hits.mode = listed.mode;
+  for (const file of listed.files) {
+    const rel = relative(root, file).split("\\").join("/");
     if (SKIP_FILES.has(rel) || !TEXT_EXT.test(rel)) continue;
     const lines = readFileSync(file, "utf8").split("\n");
     const idx = lines.flatMap((l, i) => (verMatchRe.test(l) && !SKIP_LINE.test(l) && !(rewrite && GENERATED_LINE.test(l)) ? [i] : []));
@@ -268,6 +298,7 @@ function main() {
         "release-notes": { type: "boolean", default: false },
         "no-sync": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
+        "self-test": { type: "boolean", default: false },
       },
     }));
   } catch (err) {
@@ -275,6 +306,10 @@ function main() {
     process.exit(2);
   }
 
+  if (values["self-test"]) {
+    selfTest();
+    process.exit(0);
+  }
   const current = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
   if (values.help) {
     console.log(
@@ -289,7 +324,7 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files, exactly VERSION_LITERAL_FILES (plugins/ and .claude-plugin/ are generated); ${constants} *_VERSION constants in skill/scripts alias DSAF_VERSION`
+      `BUMP_VERSION_CHECK: ${current} appears on ${hits.reduce((n, h) => n + h.idx.length, 0)} lines in ${hits.length} files, exactly VERSION_LITERAL_FILES (plugins/ and .claude-plugin/ are generated); ${constants} *_VERSION constants in skill/scripts alias DSAF_VERSION; files from ${hits.mode}`
     );
     process.exit(0);
   }
@@ -341,6 +376,38 @@ function main() {
   } else {
     console.log("Skipped plugin/rule-docs sync (--no-sync).");
   }
+}
+
+/**
+ * Which files the allowlist check sees, in a throwaway repository: ignored build output does not count, an untracked
+ * file that is not ignored does, and without .git every file is walked as before. Needs git on PATH.
+ */
+function selfTest() {
+  const v = "1.2.3";
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-bump-selftest-")));
+  const check = (root) => checkVersionLiteralFiles(occurrences(v, { root }), v).filter((e) => !e.includes("is in VERSION_LITERAL_FILES"));
+  try {
+    mkdirSync(join(dir, "audit-output"));
+    mkdirSync(join(dir, "docs"));
+    writeFileSync(join(dir, ".gitignore"), "audit-output/\n");
+    writeFileSync(join(dir, "package.json"), `{ "version": "${v}" }\n`);
+    writeFileSync(join(dir, "audit-output", "audit-summary.json"), `{ "engine_version": "${v}" }\n`);
+    // Without .git: the walk sees the ignored file too (unchanged behaviour outside a work tree).
+    const walked = occurrences(v, { root: dir });
+    if (!walked.mode.startsWith("directory walk")) throw new Error(`expected directory walk, got ${walked.mode}`);
+    if (!check(dir).some((e) => e.startsWith("audit-output/audit-summary.json "))) throw new Error("walk mode must see audit-output/");
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["add", "package.json", ".gitignore"], { cwd: dir, stdio: "ignore" });
+    const tracked = occurrences(v, { root: dir });
+    if (!tracked.mode.startsWith("git ls-files")) throw new Error(`expected git ls-files, got ${tracked.mode}`);
+    if (check(dir).length !== 0) throw new Error(`ignored audit-output/ must not fail the check: ${check(dir).join("; ")}`);
+    writeFileSync(join(dir, "docs", "x.md"), `Install @cyberskill/dsaf@${v}.\n`);
+    const errs = check(dir);
+    if (errs.length !== 1 || !errs[0].startsWith("docs/x.md contains")) throw new Error(`untracked docs/x.md must fail by name: ${errs.join("; ")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught; no git: directory walk)");
 }
 
 main();

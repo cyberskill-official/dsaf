@@ -67,7 +67,7 @@ export default defineRule({
     domains: ["css", "html"],
   },
   properties: SPACING_PROPERTIES,
-  sources: ["stylesheet", "style-block"],
+  sources: ["stylesheet", "style-block", "css-template"],
   create(context) {
     const steps = spacingScaleOf(context.scales?.spacing);
     return {

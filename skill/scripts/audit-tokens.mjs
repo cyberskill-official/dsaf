@@ -32,6 +32,7 @@ import { errorExitCode,
   failOnBlockingCount,
   loadWaivers,
   parseRuleSet,
+  ruleIsNewerThan,
   parseSarifMaxResults,
   portableTargetPath,
   applyIgnores,
@@ -118,6 +119,8 @@ const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx"
 const isFrameworkInternalVar = (v) =>
   /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
 
+// Properties dsaf/off-grid-spacing reads: padding, margin, gap and border radii (a radius off the 4px grid is reported
+// here; dsaf/off-scale-radius covers grid-aligned radii that miss the project's radius scale and stays silent on these).
 const SPACING_RADIUS_CSS_PROP_RE =
   /^(?:(?:padding|margin|gap|row-gap|column-gap|grid-gap|grid-row-gap|grid-column-gap)(?:-(?:top|right|bottom|left|inline|block|start|end)(?:-[a-z]+)?)?|border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius)$/i;
 
@@ -6435,7 +6438,7 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
   recordStmt(s.slice(stmtStart));
 }
 
-function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
+function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
   const colors = [];
   const spacing = [];
   const radii = [];
@@ -6598,7 +6601,141 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs) {
     }
   }
 
+  // Tailwind config theme scales (tailwindConfigScales): `theme.fontSize` / `theme.extend.fontSize`, `borderRadius`.
+  for (const e of extra.fontSizes || []) addDimEntry(fontSizes, seenFontSizeKeys, e.name, e, e.source || "tailwind-config");
+  for (const e of extra.radii || []) addDimEntry(radii, seenRadiiKeys, e.name, e, e.source || "tailwind-config");
+
   return { colors, spacing, radii, fontSizes, zIndex };
+}
+
+// Project config files read for theme scales and variable uses: tailwind.config.* and postcss.config.* in the scan root,
+// and when the scan root lies inside a git repository, in its parent directories up to the repository root (the nearest
+// directory holding .git), stopping at the first directory that has a Tailwind config.
+const TAILWIND_CONFIG_NAME_RE = /^tailwind\.config\.(?:js|cjs|mjs|ts|cts|mts)$/;
+const POSTCSS_CONFIG_NAME_RE = /^(?:postcss\.config\.(?:js|cjs|mjs|ts|cts|mts)|\.postcssrc(?:\.(?:json|js|cjs|mjs|yml|yaml))?)$/;
+export function findProjectConfigFiles(startDir) {
+  const out = { tailwind: [], postcss: [] };
+  const chain = [];
+  let gitRootFound = false;
+  for (let dir = startDir, i = 0; dir && i < 32; i++) {
+    chain.push(dir);
+    if (existsSync(join(dir, ".git"))) {
+      gitRootFound = true;
+      break;
+    }
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  for (const dir of gitRootFound ? chain : chain.slice(0, 1)) {
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      break;
+    }
+    for (const n of names.sort()) {
+      if (TAILWIND_CONFIG_NAME_RE.test(n)) out.tailwind.push(join(dir, n));
+      else if (POSTCSS_CONFIG_NAME_RE.test(n)) out.postcss.push(join(dir, n));
+    }
+    if (out.tailwind.length > 0) break;
+  }
+  return out;
+}
+
+/** Index of the brace or bracket closing the one at `open`, skipping strings and comments; -1 when unbalanced. */
+function matchJsBracket(src, open) {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === "`") {
+      for (i++; i < src.length && src[i] !== c; i++) if (src[i] === "\\") i++;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 1;
+      continue;
+    }
+    if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Top-level `key: value` entries of the object literal body `body` (strings, nesting and comments respected). */
+function splitJsObjectEntries(body) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '"' || c === "'" || c === "`") {
+      for (i++; i < body.length && body[i] !== c; i++) if (body[i] === "\\") i++;
+      continue;
+    }
+    if (c === "/" && body[i + 1] === "/") {
+      while (i < body.length && body[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && body[i + 1] === "*") {
+      const end = body.indexOf("*/", i + 2);
+      i = end < 0 ? body.length : end + 1;
+      continue;
+    }
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  const entries = [];
+  for (const part of parts) {
+    const m = /^\s*(?:\/\/[^\n]*\n\s*|\/\*[\s\S]*?\*\/\s*)*(?:(["'])((?:(?!\1).)+)\1|([A-Za-z_$][\w$-]*))\s*:\s*([\s\S]*?)\s*$/.exec(part);
+    if (m) entries.push({ key: m[2] ?? m[3], value: m[4] });
+  }
+  return entries;
+}
+
+/**
+ * Font-size and border-radius scales of a Tailwind config (`theme.fontSize`, `theme.extend.fontSize`, and the same for
+ * `borderRadius`): string values and the `[size, { lineHeight }]` / `[size, lineHeight]` tuple form; px and rem (16px).
+ * Values built from functions, variables or spreads are left out.
+ */
+export function tailwindConfigScales(text, file = "tailwind.config") {
+  const src = String(text || "");
+  const out = { fontSizes: [], radii: [] };
+  for (const [key, bucket] of [
+    ["fontSize", out.fontSizes],
+    ["borderRadius", out.radii],
+  ]) {
+    const re = new RegExp(String.raw`(?:^|[\s{,])["']?${key}["']?\s*:\s*\{`, "g");
+    let m;
+    while ((m = re.exec(src))) {
+      const open = m.index + m[0].length - 1;
+      const close = matchJsBracket(src, open);
+      if (close < 0) continue;
+      for (const { key: name, value } of splitJsObjectEntries(src.slice(open + 1, close))) {
+        const first = /^\[?\s*(["'`])([^"'`$]+)\1/.exec(value);
+        if (!first) continue;
+        const dim = parseCssLengthToPx(first[2].trim());
+        if (!dim || !(dim.px > 0)) continue;
+        bucket.push({ name: `${key}.${name}`, px: dim.px, rem: dim.rem, source: "tailwind-config", file });
+      }
+      re.lastIndex = close;
+    }
+  }
+  return out;
 }
 
 function extractColorFromStaticOrRelExpr(rawExpr) {
@@ -6827,9 +6964,39 @@ function createCssCensusAccumulator() {
   };
 }
 
-const TOKEN_SCAN_DECL_SOURCES = ["stylesheet", "style-block"];
+const TOKEN_SCAN_DECL_SOURCES = ["stylesheet", "style-block", "css-template"];
+
+// rule-api `css-template` source: declarations of CSS-in-JS tagged templates (styled.x`...`, css`...`), with `${...}`
+// interpolations blanked (lines kept). Only the declarations are collected: the census counts, spikes and specificity notes
+// stay stylesheet and style-block only.
+function collectCssTemplateDeclarations(src, ranges, rel, allowJsx, acc) {
+  const filter = declarationPropertyFilter(["css-template"]);
+  if (filter && filter.size === 0) return;
+  for (const tr of ranges) {
+    const clean = stripCssCommentsInTemplatePreservingLines(src.slice(tr.start, tr.end), allowJsx);
+    const chars = clean.split("");
+    for (let k = 0; k < clean.length; k++) {
+      if (clean[k] === "\\" && k + 1 < clean.length) {
+        k++;
+        continue;
+      }
+      if (clean[k] === "$" && clean[k + 1] === "{") {
+        const end = findBalIdx(clean, k + 1, "{", "}", clean.length, allowJsx);
+        if (end === -1) break;
+        maskRangePreservingLines(chars, k, end + 1);
+        k = end;
+      }
+    }
+    const tplAcc = { ...createCssCensusAccumulator(), declarations: acc.declarations, declFilter: filter };
+    // A trailing `;` closes a last declaration written without one; it adds no line.
+    analyzeCssCensusChunk(chars.join("") + ";", rel, offsetToLine(src, tr.start) - 1, false, tplAcc, "css-template");
+  }
+}
 
 const CENSUS_GLOBAL_KW_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
+// A value made only of literal lengths or percentages (`6px`, `0.875rem`, `4px 8px / 2px`, `50%`): no var(), no Sass or
+// Less variable, no function, no keyword.
+const CENSUS_RAW_LENGTHS_RE = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?(?:\s*\/?\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?)*$/i;
 const CENSUS_COLOR_EXACT_PROPS = new Set([
   "color",
   "background-color",
@@ -7021,12 +7188,17 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       const noWhere = maskZeroSpecWhere(noAttr);
       const hasId = /#[a-zA-Z_-][a-zA-Z0-9_-]*/.test(noWhere);
       const flat = maskParensForCombinators(noAttr);
-      const parts = flat.split(/(?:\s*[>+~]\s*|\s+)/).filter((p) => Boolean(p) && p !== "&");
+      const allParts = flat.split(/(?:\s*[>+~]\s*|\s+)/).filter(Boolean);
+      // SCSS/Less `&`: the compound holding it (`&`, `&-suffix`, `&:hover`, `&.x`, `&::after`) is the parent selector with
+      // its last compound extended, so it adds the parent's depth and no compound of its own; the other compounds add one
+      // each (`.a { &-b > tr { > th {} } }` is `.a-b > tr > th`, depth 3).
+      const parts = allParts.filter((p) => !p.includes("&"));
+      const ampParts = allParts.length - parts.length;
       const localDepth = Math.max(1, parts.length);
       const effDepth =
         parentDepth > 0
           ? sel.includes("&")
-            ? parentDepth + parts.length
+            ? parentDepth * Math.max(1, ampParts) + parts.length
             : parentDepth + localDepth
           : localDepth;
       if (effDepth > maxDepth) maxDepth = effDepth;
@@ -7081,9 +7253,10 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     if (propLow === "box-shadow") {
       if (!/^none$/i.test(val)) addCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
-      addCensusItem(acc.uniqueBorderRadii, val, rel, line);
+      // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
+      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
-      addCensusItem(acc.uniqueFontSizes, val, rel, line);
+      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
       addCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
@@ -8717,6 +8890,7 @@ export function scanTarget(targetPath, options = {}) {
     } else {
       rawMarkupCtx = getMarkupCtx(commentFreeRaw);
       rawCssInJsRanges = hasCssInJsHint ? extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx, allowJsxFile) : [];
+      if (rawCssInJsRanges.length > 0) collectCssTemplateDeclarations(commentFreeRaw, rawCssInJsRanges, rel, allowJsxFile, cssCensusAcc);
       if (commentFreeRaw.includes("--")) {
         // Token fix (token-fix.mjs): a custom property set from markup or script (CSS-in-JS template, inline style,
         // style object key, setProperty, Svelte style: directive) is a second definition the token may take.
@@ -10285,7 +10459,16 @@ export function scanTarget(targetPath, options = {}) {
   const totalColorDecls = colorTokenRefs + hardcodedColorHits + twArbitraryColors;
   const tokenCompliancePct = totalColorDecls > 0 ? Number(((colorTokenRefs / totalColorDecls) * 100).toFixed(1)) : null;
 
-  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs);
+  const projectConfigFiles = findProjectConfigFiles(st.isDirectory() ? resolved : dirname(resolved));
+  const tailwindScaleExtra = { fontSizes: [], radii: [] };
+  for (const cfgFile of projectConfigFiles.tailwind) {
+    const cfgText = readText(cfgFile, 2_000_000);
+    if (typeof cfgText !== "string") continue;
+    const sc = tailwindConfigScales(cfgText, basename(cfgFile));
+    tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
+    tailwindScaleExtra.radii.push(...sc.radii);
+  }
+  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra);
   const scaleClassification = {
     exact: 0,
     near: 0,
@@ -10345,16 +10528,26 @@ export function scanTarget(targetPath, options = {}) {
     if (rec) rec.ciFindings.push(finding);
     else ciActive.push(finding);
   };
-  for (const zs of cssCensusAcc.zIndexSpikes) {
-    // With a z-index scale, an off-scale spike is reported at Reflex by dsaf/off-scale-z-index; skip the Finish duplicate.
-    const zScale = repoScales.zIndex || [];
-    if (zScale.length > 0 && !zScale.some((t) => t.value === zs.numericValue)) continue;
-    pushProliferationFinding(
-      zs.file,
-      zs.line,
-      `Arbitrary z-index spike \`z-index: ${zs.value}\` (>= 9999); replace with a z-index scale token.`
-    );
-  }
+  // z-index spike notes are pushed after the declaration rules ran (pushZIndexSpikeNotes below): a spike line that
+  // dsaf/off-scale-z-index reports, with that rule switched on, keeps only that finding.
+  const pushZIndexSpikeNotes = () => {
+    const pinned =
+      options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
+    const zRuleOn =
+      options.config?.rules?.["dsaf/off-scale-z-index"] !== "off" && !(pinned && ruleIsNewerThan("dsaf/off-scale-z-index", pinned));
+    for (const zs of cssCensusAcc.zIndexSpikes) {
+      const rec = fileRecordByRel.get(zs.file);
+      const covered =
+        zRuleOn &&
+        (rec ? rec.ciFindings : ciActive).some((f) => f.ruleId === "dsaf/off-scale-z-index" && f.file === zs.file && f.line === zs.line);
+      if (covered) continue;
+      pushProliferationFinding(
+        zs.file,
+        zs.line,
+        `Arbitrary z-index spike \`z-index: ${zs.value}\` (>= 9999); replace with a z-index scale token.`
+      );
+    }
+  };
   if (zIndexValues.length > 10) {
     const firstZ = cssCensusAcc.uniqueZIndexes.values().next().value;
     pushProliferationFinding(
@@ -10476,6 +10669,7 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
   cssCensusAcc.declarations.length = 0;
+  pushZIndexSpikeNotes();
 
   // Token fix marker (token-fix.mjs): computed here, where the token match is, so `dsaf check` and `dsaf fix` agree.
   annotateTokenFixes({

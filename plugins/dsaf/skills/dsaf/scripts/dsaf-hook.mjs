@@ -4346,6 +4346,69 @@ export function findAtApplyOutlineRemovals(body) {
   return out;
 }
 
+// dsaf/no-outline-none-naked: visible focus indicators other than a ring, outline or border. A focused (or
+// roving-focus highlighted) state that changes the background, adds an underline or a box shadow is a visible
+// indicator; a text color change alone is not.
+const TW_ALT_FOCUS_STATE_COND_RE =
+  /^data-(?:\[\s*(?:highlighted|focus|focused|focus-visible)(?:\s*=\s*["']?true["']?)?\s*\]|highlighted|focus|focused|focus-visible)$/i;
+const TW_ALT_FOCUS_SHADOW_CORE_RE = /^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?$/i;
+
+function isTwAltFocusIndicatorCore(core) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  if (/^underline$/i.test(c) || TW_ALT_FOCUS_SHADOW_CORE_RE.test(c)) return true;
+  // Border colours stay with the ring/border analysis above, which checks that a border width is live.
+  if (/^bg-(?:transparent|inherit|none|current)(?:\/|$)/i.test(c)) return false;
+  if (/^bg-[^\s/]+\/(?:0|\[0(?:\.0+)?%?\])$/i.test(c)) return false;
+  return isTwColorUtilityCore(c, new Set(["bg"]));
+}
+
+function collectTwAltFocusIndicators(chunks) {
+  const out = [];
+  for (const chunk of chunks) {
+    const str = String(chunk || "");
+    if (!str || !/(?:focus|data-)/i.test(str)) continue;
+    for (const { tok } of scanTwTokensWithOffsets(str)) {
+      const parts = splitTwTokenParts(tok);
+      if (!parts.valid || parts.variantCount === 0 || !isTwAltFocusIndicatorCore(parts.core)) continue;
+      const info = splitTailwindVariants(tok);
+      if (info.relScope !== null || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
+      const stateConds = [...info.condPrefixes].filter((c) => TW_ALT_FOCUS_STATE_COND_RE.test(c));
+      if (info.focusKind === "focus" || info.focusKind === "focus-visible") {
+        out.push({ otherConds: [...info.condPrefixes] });
+      } else if (info.focusKind === null && stateConds.length === 1) {
+        out.push({ otherConds: [...info.condPrefixes].filter((c) => c !== stateConds[0]) });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A focus utility definition (`@utility app-focus { @apply focus-visible:outline-none ring-2 }`, or a single-class
+ * rule named `*focus*`/`*ring*` inside `@layer`) whose own `@apply` draws a ring or outline: the block is the
+ * replacement indicator that call sites apply under a focus state, so its outline removal is not naked.
+ */
+function isTwFocusUtilityDefinitionWithRing(effSelector, blk, applyTexts) {
+  const sel = String(effSelector || "").trim();
+  const utilM = /^@utility\s+([A-Za-z0-9_-]+)\s*$/.exec(sel);
+  const layerM = blk && blk.layer != null && !utilM ? /^\.([A-Za-z0-9_-]+)$/.exec(sel) : null;
+  const name = (utilM || layerM)?.[1] || "";
+  if (!name || !/focus|ring/i.test(name)) return false;
+  const visRe = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY})$`, "i");
+  return applyTexts.some((txt) =>
+    scanTwTokensWithOffsets(String(txt || "")).some(({ tok }) => {
+      const parts = splitTwTokenParts(tok);
+      return parts.valid && visRe.test(parts.core) && !isInvisibleTwFocusUtility(tok);
+    })
+  );
+}
+
+function twAltFocusIndicatorCovers(alt, rem) {
+  if (rem.relScope !== null || (rem.targetPrefixes && rem.targetPrefixes.size > 0)) return false;
+  if (rem.focusKind !== null && rem.focusKind !== "focus" && rem.focusKind !== "focus-visible") return false;
+  return alt.otherConds.every((c) => rem.condPrefixes.has(c));
+}
+
 export function analyzeTailwindOutline(classes, extraReplacementClasses = "", prevSameRuleClasses = "", options = {}) {
   const s = String(classes || "");
   const forceMainImportant = Boolean(options?.forceMainImportant);
@@ -4681,6 +4744,10 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
   };
   const activeRemovals = removals.filter((rem) => !rem.isSafeNotFocusVisible);
   let uncovered = activeRemovals.filter((rem) => !replacements.some((rep) => coversRemoval(rep, rem)));
+  if (uncovered.length > 0) {
+    const altIndicators = collectTwAltFocusIndicators([s, prevSameRuleClasses, extraReplacementClasses]);
+    if (altIndicators.length > 0) uncovered = uncovered.filter((rem) => !altIndicators.some((alt) => twAltFocusIndicatorCovers(alt, rem)));
+  }
   if (uncovered.length > 0 && Array.isArray(options?.siblingAltGroups) && options.siblingAltGroups.length > 0) {
     uncovered = uncovered.filter(
       (u) =>
@@ -6447,7 +6514,9 @@ function createClassAttrEmitters(attrScan) {
     };
   };
 
+  let exprGroupSeq = 0;
   const emitExprLits = (exprLits, extraUncond = "", extraAltGroups = []) => {
+    const exprGroup = ++exprGroupSeq;
     const dirSib = attrScan.activeTagForEmit ? (svelteSiblingsByTag.get(attrScan.activeTagForEmit) || []).join(" ") : "";
     const combinedExtra = joinSibs(extraUncond, dirSib);
     const exprAltGroups = Array.isArray(exprLits.altGroups) ? exprLits.altGroups : [];
@@ -6499,6 +6568,7 @@ function createClassAttrEmitters(attrScan) {
         unconditional: lit.unconditional,
         isJsString: Boolean(lit.isJsString),
         siblingClasses,
+        exprGroup,
         ...(sibAlts.length > 0 ? { siblingAltGroups: sibAlts } : {}),
         ...(attrLevelAlts.length > 0 ? { attrAltGroups: attrLevelAlts } : {}),
       });
@@ -11373,7 +11443,33 @@ export function isSelfHoverTwSeg(seg) {
   return String(seg || "").replace(/^!+/, "").trim().toLowerCase() === "hover";
 }
 
-/** Check whether a Tailwind utility token list has disabled:* paired with unguarded hover:*. */
+/**
+ * A `group-`/`peer-` prefixed disabled variant (`group-disabled`, `peer-data-[disabled]`, `group-aria-disabled/name`):
+ * only used to recognise `*:pointer-events-none`, never to trigger the rule.
+ */
+function isRelativeDisabledTwVariantSeg(seg) {
+  const clean = String(seg || "").replace(/^!+/, "").trim().toLowerCase();
+  const m = /^(?:group|peer)-(.+?)(?:\/[a-z0-9_-]+)?$/.exec(clean);
+  return Boolean(m) && isDisabledTwVariantSeg(m[1]);
+}
+
+/**
+ * True for `disabled:pointer-events-none` and its `aria-disabled:`, `data-[disabled]:`, `group-disabled:` and
+ * `peer-disabled:` forms: with pointer events off in the disabled state, `:hover` cannot match the disabled control.
+ */
+function isTwDisabledPointerOffToken(tok) {
+  const parts = splitTwTokenParts(tok);
+  if (!parts.valid || parts.variantCount === 0) return false;
+  const coreLow = parts.core.toLowerCase().replace(/^!+|!+$/g, "");
+  if (coreLow !== "pointer-events-none" && !/^\[\s*pointer-events\s*:\s*none\s*\]$/.test(coreLow)) return false;
+  const varSegs = splitTwColonSegmentsRaw(String(tok).slice(0, Math.max(0, parts.coreStart - 1)));
+  return varSegs.length > 0 && varSegs.every((s) => isDisabledTwVariantSeg(s.seg) || isRelativeDisabledTwVariantSeg(s.seg));
+}
+
+/**
+ * Check whether a Tailwind utility token list has disabled:* paired with unguarded hover:*.
+ * A disabled-state `pointer-events-none` (see isTwDisabledPointerOffToken) counts as a hover guard.
+ */
 export function analyzeTwHoverDisabledTokens(tokens) {
   let hasDisabled = false;
   let hasHoverGuard = false;
@@ -11387,6 +11483,7 @@ export function analyzeTwHoverDisabledTokens(tokens) {
     const hasEnGuard = varSegs.some((s) => isEnabledTwGuardSeg(s.seg));
     const hoverSeg = varSegs.find((s) => isSelfHoverTwSeg(s.seg));
     if (hasDisSeg) hasDisabled = true;
+    if (isTwDisabledPointerOffToken(tok)) hasHoverGuard = true;
     if (hoverSeg && (hasDisSeg || hasEnGuard)) {
       hasHoverGuard = true;
     } else if (hoverSeg) {
@@ -11426,7 +11523,36 @@ export function isCssDisabledSelector(effSelector, requireAllBranches = false) {
   return requireAllBranches ? branches.every(fn) : branches.some(fn);
 }
 
-export function isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss) {
+const DISABLED_CSS_SELECTOR_GLOBAL_RE = new RegExp(DISABLED_CSS_SELECTOR_RE.source, "gi");
+const normalizeCssSubjectKey = (sel) =>
+  String(sel || "")
+    .replace(/\s*([>+~])\s*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\*$/, "");
+
+/**
+ * Subjects whose disabled state turns pointer events off: `.btn:disabled { pointer-events: none }` yields `.btn`
+ * (also `[disabled]`, `[aria-disabled="true"]`, `[data-disabled]`, `.is-disabled`); a bare `:disabled` rule yields
+ * "" (every subject). `:hover` cannot match those subjects while they are disabled.
+ */
+export function collectCssDisabledPointerOffSubjects(blocks) {
+  const keys = new Set();
+  for (const b of blocks || []) {
+    if (!b || b.inKeyframes) continue;
+    const sel = b.resolvedSelector || b.selector || "";
+    if (!isCssDisabledSelector(sel, false)) continue;
+    const body = maskCssQuotedStringsPreservingLines(String(b.body || ""));
+    if (!/(?<![a-zA-Z0-9_-])pointer-events\s*:\s*none(?![a-zA-Z0-9_-])/i.test(body)) continue;
+    for (const br of splitTopLevelCommas(String(sel))) {
+      if (!DISABLED_CSS_SELECTOR_RE.test(stripNotPseudo(br))) continue;
+      keys.add(normalizeCssSubjectKey(br.replace(DISABLED_CSS_SELECTOR_GLOBAL_RE, "")));
+    }
+  }
+  return keys;
+}
+
+export function isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss, pointerOffSubjects = null) {
   if (!docHasDisabledCss) return false;
   const branches = splitTopLevelCommas(String(effSelector || ""));
   return branches.some((br) => {
@@ -11434,6 +11560,10 @@ export function isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisable
     if (!/(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(noNot)) return false;
     if (DISABLED_CSS_SELECTOR_RE.test(noNot)) return false;
     if (!CONTROL_CSS_SELECTOR_RE.test(noNot)) return false;
+    if (pointerOffSubjects && pointerOffSubjects.size > 0) {
+      const subject = normalizeCssSubjectKey(br.replace(/(?<!\\):hover(?![a-zA-Z0-9_-])/gi, ""));
+      if (pointerOffSubjects.has("") || pointerOffSubjects.has(subject)) return false;
+    }
     return !HOVER_DISABLED_GUARD_RE.test(br);
   });
 }
@@ -12681,6 +12811,8 @@ function checkCssBlocksWave1({
 }) {
   const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
   const docHasDisabledCss = allDocBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false));
+  const pointerOffSubjects =
+    includeFloor && docHasDisabledCss ? collectCssDisabledPointerOffSubjects([...allDocBlocks, ...(externalBlocks || [])]) : null;
   const unscopedFvKeys = includeReflex ? collectFocusVisibleSiblingKeys([...allUnscopedDocBlocks, ...externalBlocks]) : null;
   const scopedFvKeys =
     includeReflex && allScopedDocBlocks.length > 0
@@ -12708,7 +12840,7 @@ function checkCssBlocksWave1({
       const docHeaderOffset = slice.baseOffset + selStart + (nonWsRel >= 0 ? nonWsRel : 0);
 
       // 1b (Floor): CSS :hover on button/control lacking :not(:disabled) when disabled styling exists in file
-      if (includeFloor && isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss)) {
+      if (includeFloor && isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss, pointerOffSubjects)) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, docHeaderOffset),
@@ -14748,6 +14880,64 @@ function checkA11yNodes(a11yScan) {
   }
 }
 
+// dsaf/a11y-document-title: the framework, not this file, supplies `<title>` when the file exports Next.js App
+// Router metadata with a top-level `title` (or `generateMetadata`), when the HTML shell holds a head placeholder
+// (`%sveltekit.head%`, Nuxt's `{{ HEAD }}`), or when `<head>` renders a component, a slot or an expression child
+// (Remix `<Meta />`, `{children}`) that can carry the title.
+// Component names that render an icon, not text: `Icon`, `IconX`, `XIcon`, `x-icon`, `Svg*`.
+const A11Y_ICON_COMPONENT_RE = /^(?:[Ii]con(?:[A-Z_-].*)?|.*(?:[a-z0-9]Icon|[-_]icon)|Svg[A-Z].*)$/;
+const NEXT_GENERATE_METADATA_RE = /\bexport\s+(?:(?:async\s+)?function\s+generateMetadata\b|(?:const|let|var)\s+generateMetadata\b)/;
+const NEXT_METADATA_EXPORT_RE = /\bexport\s+(?:const|let|var)\s+metadata\b(?:\s*:\s*[A-Za-z_$][\w$.<>\s]*)?\s*=\s*\{/;
+const HTML_HEAD_PLACEHOLDER_RE = /%sveltekit\.head%|\{\{\s*HEAD\s*\}\}/;
+
+function hasTopLevelTitleKey(src, openIdx) {
+  let depth = 0;
+  let q = null;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (q) {
+      if (ch === "\\") i++;
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      if (depth === 1 && /^["']title["']\s*:/.test(src.slice(i, i + 12))) return true;
+      q = ch;
+    } else if (ch === "{" || ch === "[" || ch === "(") depth++;
+    else if (ch === "}" || ch === "]" || ch === ")") {
+      depth--;
+      if (depth === 0) return false;
+    } else if (depth === 1 && /[\s,{]/.test(src[i - 1] || " ")) {
+      if (/^title\s*[:,}]/.test(src.slice(i, i + 8)) || src.startsWith("...", i)) return true;
+    }
+  }
+  return false;
+}
+
+function isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDocFile, allowJsxForFile, checkStrippedTextOrExpr }) {
+  if (isHtmlDocFile) {
+    const headSlice =
+      docHeadNode && docHeadNode.closeStart > docHeadNode.end ? nonStyleClean.slice(docHeadNode.end, docHeadNode.closeStart) : nonStyleClean;
+    return HTML_HEAD_PLACEHOLDER_RE.test(headSlice);
+  }
+  if (allowJsxForFile) {
+    if (NEXT_GENERATE_METADATA_RE.test(nonStyleClean)) return true;
+    const metaM = NEXT_METADATA_EXPORT_RE.exec(nonStyleClean);
+    if (metaM && hasTopLevelTitleKey(nonStyleClean, metaM.index + metaM[0].length - 1)) return true;
+  }
+  if (!docHeadNode || docHeadNode.isVoid || docHeadNode.closeStart <= docHeadNode.end) return false;
+  if (docHeadNode.children.some((ch) => ch.isCustomComponent || (!ch.isNative && ch.tag !== "") || (ch.isNative && ch.tag === "slot"))) {
+    return true;
+  }
+  const chars = nonStyleClean.slice(docHeadNode.end, docHeadNode.closeStart).split("");
+  for (const ch of docHeadNode.children) {
+    const a = Math.max(0, ch.start - docHeadNode.end);
+    const b = Math.min(chars.length, Math.max(ch.end, ch.closeEnd || 0) - docHeadNode.end);
+    for (let i = a; i < b; i++) chars[i] = " ";
+  }
+  return checkStrippedTextOrExpr(chars.join(""));
+}
+
 function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null }) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return;
@@ -14988,6 +15178,11 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       const ch = stack.pop();
       if (isAttrAriaTrue(ch.byBase.get("aria-hidden"))) continue;
       if (ch.hasSpread) return true;
+      // A component (`<FormattedMessage id="..." />`, `<Trans>`, a Vue or Svelte component) or a slot can render the
+      // text, so the name cannot be judged from this file; an icon component (`<GithubIcon />`, `<Icon name="x" />`)
+      // is treated like an unnamed `<svg>`, as is a component marked `aria-hidden` (skipped above).
+      if (ch.isNative && ch.tag === "slot") return true;
+      if (!ch.isNative && ch.tag !== "" && !A11Y_ICON_COMPONENT_RE.test(String(ch.rawTag || ch.tag).split(/[.:]/).pop())) return true;
       if (ch.isNative && ch.tag === "img") {
         const alt = ch.byBase.get("alt");
         if (hasNonEmptyOrDynamicAttr(alt)) return true;
@@ -15115,7 +15310,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   if (docHtmlNode || docHeadNode) {
     const titleNodes = nodes.filter((nd) => !nd.inRawScript && !nd.inSvg && nd.isNative && nd.tag === "title");
     const hasValidTitle = titleNodes.some((tn) => tn.hasSpread || hasNonEmptyTextOrExpr(tn));
-    if (!hasValidTitle) {
+    if (!hasValidTitle && !isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDocFile, allowJsxForFile, checkStrippedTextOrExpr })) {
       const targetNode = titleNodes[0] || docHeadNode || docHtmlNode;
       pushA11y(targetNode, "dsaf/a11y-document-title", "HTML document is missing a non-empty `<title>` element.");
     }
@@ -16141,6 +16336,9 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
               });
             return !uCovered;
           });
+          if (effectiveUncovered.length > 0 && isTwFocusUtilityDefinitionWithRing(effSelector, blk, [prevApplyText, cleanAppText, afterApplyText])) {
+            effectiveUncovered.length = 0;
+          }
           if (effectiveUncovered.length > 0) {
             findings.push({
               file: filePath,
@@ -16571,6 +16769,39 @@ function scanTailwindFloor(ctx) {
   }
   // 4b. Tailwind outline-none / outline-0 / outline-hidden / [outline:none] without visible replacement
   const extractedAttrs = tailwindSpans;
+  // A string of the same class expression that is only added while focused (`focus && "ring-2 ..."`, the focus
+  // state of a Headless UI render prop) and draws a ring or outline, directly or through a focus utility that the
+  // analysed stylesheets define with one, is the replacement indicator.
+  const focusUtilityRingCache = new Map();
+  const isFocusUtilityWithRing = (name) => {
+    if (!/focus/i.test(name)) return false;
+    if (focusUtilityRingCache.has(name)) return focusUtilityRingCache.get(name);
+    const blocks = [...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks];
+    const found = blocks.some((b) => {
+      const sel = String(b?.resolvedSelector || b?.selector || "").trim();
+      if (sel !== `@utility ${name}` && sel !== `.${name}`) return false;
+      return isTwFocusUtilityDefinitionWithRing(`@utility ${name}`, b, extractAtApplyStatements(String(b.body || "")).map((st) => st.body));
+    });
+    focusUtilityRingCache.set(name, found);
+    return found;
+  };
+  const FOCUS_COND_BEFORE_STRING_RE = /(?<![!\w$.])[A-Za-z_$][\w$]*(?:\.[\w$]+)*\s*(?:&&|\?)\s*["'`]$/;
+  const twVisibleRingCoreRe = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY})$`, "i");
+  const hasFocusConditionalRingSibling = (attr, uncovered) => {
+    if (attr.exprGroup === undefined || !Array.isArray(uncovered) || uncovered.length === 0) return false;
+    if (uncovered.some((u) => u.relScope !== null || (u.targetPrefixes && u.targetPrefixes.size > 0))) return false;
+    return extractedAttrs.some((other) => {
+      if (other === attr || other.exprGroup !== attr.exprGroup || other.unconditional) return false;
+      const before = nonStyleClean.slice(Math.max(0, other.contentStart - 80), other.contentStart);
+      const condM = FOCUS_COND_BEFORE_STRING_RE.exec(before);
+      if (!condM || !/focus/i.test(condM[0].replace(/\s*(?:&&|\?)\s*["'`]$/, "").split(".").pop())) return false;
+      return scanTwTokensWithOffsets(scanTwFloorSpan(other)).some(({ tok }) => {
+        const parts = splitTwTokenParts(tok);
+        if (!parts.valid || isInvisibleTwFocusUtility(tok)) return false;
+        return twVisibleRingCoreRe.test(parts.core) || isFocusUtilityWithRing(parts.core);
+      });
+    });
+  };
   for (let si = 0; si < extractedAttrs.length; si++) {
     const attr = extractedAttrs[si];
     const decMap = twDecMaps[si];
@@ -16587,7 +16818,7 @@ function scanTailwindFloor(ctx) {
         )
       : undefined;
     const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings, "", { siblingAltGroups: maskedAltGroups });
-    if (twOut.hasRemoval && twOut.naked) {
+    if (twOut.hasRemoval && twOut.naked && !hasFocusConditionalRingSibling(attr, twOut.uncovered)) {
       findings.push({
         file: filePath,
         line: offsetToLine(nonStyleClean, attr.contentStart + mapRawTokOff(decMap, twOut.firstRemoval.tokIdx)),
@@ -21565,7 +21796,19 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   if (found.length === 0) return res;
   const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config });
   const own = new Set(visit.ruleIds);
-  let active = applied.active.filter((f) => own.has(f.ruleId));
+  // A dsaf-ignore this pass waived or rejected is not unused, although the main scan (which lists the custom rule as
+  // evaluated but saw no stylesheet finding for it) reported it so; its rejection notice is kept, as in `dsaf check`.
+  const rejectNotice = (f) => (f.ruleId === "dsaf/floor-waiver-rejected" || f.ruleId === "dsaf/waiver-reason-weak") && own.has(f.targetRuleId);
+  const consumed = new Set([
+    ...applied.waived.filter((f) => own.has(f.ruleId)).map((f) => `${f.ruleId}\u0000${f.waiverLine}`),
+    ...applied.active.filter(rejectNotice).map((f) => `${f.targetRuleId}\u0000${f.line}`),
+  ]);
+  const stillUnused = (f) => !(f?.ruleId === "dsaf/unused-ignore" && consumed.has(`${f.targetRuleId}\u0000${f.line}`));
+  if (consumed.size > 0 && (res.unusedIgnores || []).some((f) => !stillUnused(f))) {
+    res = { ...res, active: res.active.filter(stillUnused), unusedIgnores: res.unusedIgnores.filter(stillUnused) };
+    res.counts = { ...(res.counts || {}), finish: res.active.filter((f) => f.tier === "finish").length, unusedIgnores: res.unusedIgnores.length };
+  }
+  let active = applied.active.filter((f) => own.has(f.ruleId) || rejectNotice(f));
   let waived = applied.waived.filter((f) => own.has(f.ruleId));
   const profile = options.profile || options.config?.profile || "strict";
   if (profile !== "strict" || options.ruleSet) {
@@ -21602,8 +21845,10 @@ export function collectUiFiles(targetPath, options = {}) {
   const noteExcluded = (p) => Array.isArray(options.excluded) && options.excluded.push(p);
   const noteSkipped = (p, reason) => Array.isArray(options.skipped) && options.skipped.push({ path: p, reason });
   const noteFailed = (p, reason) => Array.isArray(options.failed) && options.failed.push({ path: p, reason });
-  // DSAF's own HTML report (generator meta) is never project source, wherever it was written.
-  const isGenerated = (full, rel) => isDsafGeneratedFile(full) && (Array.isArray(options.generated) && options.generated.push(rel), true);
+  // A file shown to be DSAF output (config.mjs classifyDsafGeneratedFile: the generator marker alone is not enough) is
+  // left out, listed in `generated`, and, as this scan has no output directory of its own, also counted as not analysed.
+  const isGenerated = (full, rel) =>
+    isDsafGeneratedFile(full) && (Array.isArray(options.generated) && options.generated.push(rel), noteSkipped(rel, "dsaf-output"), true);
   if (st.isFile()) {
     const relFile = basename(abs);
     if (!UI_EXTS.has(extname(abs).toLowerCase()) && Array.isArray(options.skipped)) {
@@ -22215,7 +22460,10 @@ export function runHookStdin(rawStdin, options = {}) {
         dsCss: options.dsCss,
         dsCssBaseDirs: dsDirs,
       });
-      res = scanUiContent(proposedContent, basename(filePath), {
+      // Same custom-rule handling as checkFile on the post-edit branch: the config's rules, scoped by the target's path,
+      // plus the stylesheet pass, so pre-edit and post-edit report the same custom findings for the same content.
+      syncCustomRules(cfg);
+      const preOpts = {
         tier: stdinScanTier,
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
         rtl: Boolean(options.rtl),
@@ -22227,7 +22475,10 @@ export function runHookStdin(rawStdin, options = {}) {
         config: cfg,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
-      });
+      };
+      res = withCustomRuleFile(filePath, () =>
+        appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
+      );
     } catch (err) {
       return emitHookAnalysisError(err);
     }
@@ -23697,7 +23948,7 @@ function main() {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
-    if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (they carry DSAF's generator marker); list in --json files.generated`);
+    if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {
       console.log(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);

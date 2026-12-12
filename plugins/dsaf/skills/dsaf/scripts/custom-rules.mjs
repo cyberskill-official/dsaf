@@ -549,6 +549,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     if (!val || /^(?:inherit|initial|unset|revert(?:-layer)?)$/i.test(val)) return;
     out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, source: "stylesheet" });
   };
+  let interp = 0; // depth inside Sass `#{...}` / Less `@{...}` interpolation, whose braces neither open nor close a block
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "\n") line++;
@@ -557,14 +558,21 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
       else if (ch === quote) quote = null;
       continue;
     }
+    if (ch === "{" && (interp > 0 || s[i - 1] === "#" || s[i - 1] === "@")) {
+      interp++;
+      continue;
+    }
+    if (interp > 0) {
+      if (ch === "}") interp--;
+      else if (ch === '"' || ch === "'") quote = ch;
+      continue;
+    }
     if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "(") paren++;
     else if (ch === ")") paren = Math.max(0, paren - 1);
     else if (paren === 0 && (ch === ";" || ch === "{" || ch === "}")) {
       if (ch === "{") {
         const header = s.slice(start, i).trim();
-        // `#{...}` interpolation inside a selector or value is not a block.
-        if (header.endsWith("#")) continue;
         stack.push((stack.length > 0 && stack[stack.length - 1]) || STYLE_SKIP_BLOCK_RE.test(header));
       } else {
         take(i);
@@ -634,6 +642,11 @@ async function runSelfTest() {
   assert.deepEqual(extractStylesheetDeclarations(css).map((d) => `${d.line}:${d.property}:${d.value}:${d.important}`), ["3:margin-left:4px:false", "5:background:url(data:a;b):true", "6:color:red:false"]);
   const vue = "<template><p/></template>\n<style scoped>\n.a { z-index: 10; }\n</style>\n";
   assert.deepEqual(extractStylesheetDeclarations(vue, { styleBlocks: true }).map((d) => `${d.line}:${d.property}:${d.source}`), ["3:z-index:style-block"]);
+  // Interpolation braces (Sass `#{...}`, Less `@{...}`, nested, inside parentheses) never open or close a block.
+  const ml = (src) => extractStylesheetDeclarations(src).filter((d) => d.property === "margin-left").map((d) => d.line);
+  assert.deepEqual(ml(".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n"), [5, 9, 12]);
+  assert.deepEqual(ml(".e {\n  width: #{map-get($m, #{$k})}px;\n  margin-left: 4px;\n  .f-#{$a}-#{$b} { margin-left: 5px; }\n}\n.g { content: \"#{$s}}\"; margin-left: 8px; }\n.h { margin-left: if($c, #{$a}, 9px); }\n"), [3, 4, 6, 7]);
+  assert.deepEqual(ml(".@{name} {\n  @{prop}: 1px;\n  margin-left: 1px;\n  .x-@{name} { margin-left: 2px; }\n}\n.j { background: url(\"@{base}/i.png\"); margin-left: 3px; }\n"), [3, 4, 6]);
 
   // Compiled rules: meta, scope and each matcher.
   const [decl, elem, tok] = ok([

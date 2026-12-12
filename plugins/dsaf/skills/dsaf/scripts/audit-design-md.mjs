@@ -11,7 +11,8 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
-import { parseCssColorToRgba } from "./audit-tokens.mjs";
+import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
@@ -172,7 +173,8 @@ function findYamlColonIndex(line) {
 
 const MAX_YAML_DEPTH = 64;
 
-function parseYamlScalar(rawVal, depth = 0) {
+// `dup` ({ path, line, out }) collects keys repeated inside a flow map such as `{ a: 1, a: 2 }` (dsaf/design-md-duplicate-key).
+function parseYamlScalar(rawVal, depth = 0, dup = null) {
   const s = stripYamlTrailingComment(String(rawVal || "")).trim();
   if (!s) return "";
   if (depth > MAX_YAML_DEPTH) return s;
@@ -201,14 +203,16 @@ function parseYamlScalar(rawVal, depth = 0) {
       if (cIdx === -1) continue;
       const k = unquoteYamlKey(item.slice(0, cIdx));
       if (!k || DANGEROUS_KEYS.has(k)) continue;
-      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1);
+      const kPath = dup ? `${dup.path}.${k}` : "";
+      if (dup && hasOwn(out, k)) dup.out.push({ path: kPath, key: k, line: dup.line, firstLine: dup.line });
+      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1, dup ? { ...dup, path: kPath } : null);
     }
     return out;
   }
   if (s.startsWith("[") && s.endsWith("]")) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
-    return splitYamlTopLevel(inner, ",").map((item) => parseYamlScalar(item, depth + 1));
+    return splitYamlTopLevel(inner, ",").map((item, i) => parseYamlScalar(item, depth + 1, dup ? { ...dup, path: `${dup.path}[${i}]` } : null));
   }
   if (s === "true") return true;
   if (s === "false") return false;
@@ -233,6 +237,9 @@ function parseYamlLines(lines, startLineOffset = 2) {
   }
 
   const keyLineMap = new Map();
+  // dsaf/design-md-duplicate-key: a key repeated within one mapping. Each mapping (and each list item's map) keeps its
+  // own `seen` table, so the same key in sibling maps or in different list items is not a duplicate.
+  const duplicateKeys = [];
 
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
@@ -316,8 +323,10 @@ function parseYamlLines(lines, startLineOffset = 2) {
         const k = unquoteYamlKey(afterDash.slice(0, cIdx));
         const valRaw = afterDash.slice(cIdx + 1).trim();
         const itemPath = `${pathPrefix}[${arr.length}]`;
+        const itemSeen = new Map();
         if (k && !DANGEROUS_KEYS.has(k)) {
           keyLineMap.set(`${itemPath}.${k}`, ent.lineNo);
+          itemSeen.set(k, ent.lineNo);
         }
         if (!valRaw) {
           if (i + 1 < entries.length && entries[i + 1].indent > seqIndent + 1) {
@@ -329,11 +338,11 @@ function parseYamlLines(lines, startLineOffset = 2) {
             i++;
           }
         } else {
-          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw);
+          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw, 0, { path: `${itemPath}.${k}`, line: ent.lineNo, out: duplicateKeys });
           i++;
         }
         if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
-          const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1);
+          const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1, itemSeen);
           if (restMap.value && typeof restMap.value === "object" && !Array.isArray(restMap.value)) {
             for (const [rk, rv] of Object.entries(restMap.value)) {
               if (!DANGEROUS_KEYS.has(rk)) obj[rk] = rv;
@@ -350,13 +359,14 @@ function parseYamlLines(lines, startLineOffset = 2) {
     return { value: arr, nextIdx: i };
   }
 
-  function parseMapping(idx, mapIndent, pathPrefix, depth = 0) {
+  function parseMapping(idx, mapIndent, pathPrefix, depth = 0, seenInit = null) {
     if (depth > MAX_YAML_DEPTH) {
       let skipIdx = idx;
       while (skipIdx < entries.length && entries[skipIdx].indent >= mapIndent) skipIdx++;
       return { value: {}, nextIdx: skipIdx };
     }
     const obj = {};
+    const seen = seenInit || new Map();
     let i = idx;
     while (i < entries.length) {
       const ent = entries[i];
@@ -375,6 +385,8 @@ function parseYamlLines(lines, startLineOffset = 2) {
       const valRaw = ent.text.slice(cIdx + 1).trim();
       const childPath = pathPrefix ? `${pathPrefix}.${key}` : key;
       if (key && !DANGEROUS_KEYS.has(key)) {
+        if (seen.has(key)) duplicateKeys.push({ path: childPath, key, line: ent.lineNo, firstLine: seen.get(key) });
+        else seen.set(key, ent.lineNo);
         keyLineMap.set(childPath, ent.lineNo);
       }
       if (/^[|>][+-]?$/.test(valRaw)) {
@@ -391,7 +403,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
           i++;
         }
       } else {
-        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw);
+        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw, 0, { path: childPath, line: ent.lineNo, out: duplicateKeys });
         i++;
       }
     }
@@ -402,6 +414,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
   return {
     data: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {},
     keyLineMap,
+    duplicateKeys,
   };
 }
 
@@ -768,6 +781,8 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
 
   const mergedData = {};
   const mergedLines = new Map();
+  const duplicateKeys = [];
+  const guessedColorRanges = [];
   let blockCount = 0;
   for (const blk of blocks) {
     const parsed = parseYamlLines(blk.lines, blk.startLine);
@@ -781,17 +796,22 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
       for (const [kp, ln] of parsed.keyLineMap.entries()) {
         if (!mergedLines.has(kp)) mergedLines.set(kp, ln);
       }
+      duplicateKeys.push(...parsed.duplicateKeys);
     } else {
-      const targetCat = inferHeadingYamlCategory(enclosing?.title) || "colors";
+      const headingCat = inferHeadingYamlCategory(enclosing?.title);
+      const targetCat = headingCat || "colors";
+      // A block filed under colors only by default (no schema key, no color heading) may be any YAML, such as a CI file.
+      if (!headingCat) guessedColorRanges.push([blk.startLine, blk.startLine + blk.lines.length]);
       if (!mergedData[targetCat] || typeof mergedData[targetCat] !== "object") mergedData[targetCat] = {};
       deepMergeYamlInto(mergedData[targetCat], parsed.data);
       for (const [kp, ln] of parsed.keyLineMap.entries()) {
         const prefixed = `${targetCat}.${kp}`;
         if (!mergedLines.has(prefixed)) mergedLines.set(prefixed, ln);
       }
+      for (const d of parsed.duplicateKeys) duplicateKeys.push({ ...d, path: `${targetCat}.${d.path}` });
     }
   }
-  return { mergedData, mergedLines, blockCount };
+  return { mergedData, mergedLines, blockCount, duplicateKeys, guessedColorRanges };
 }
 
 function stripTrailingHeadingHashes(s) {
@@ -930,6 +950,10 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
   const inferredColorLines = new Map();
   const inferredSpacingObj = {};
   const inferredRoundedObj = {};
+  // Schema B counterpart of dsaf/design-md-duplicate-key: one token name given two different hex values in the same
+  // table of a color section. The table ends at the first line that is not a `|` row.
+  const tableDuplicates = [];
+  const tableSeen = new Map();
 
   const recordInferredColor = (role, hex, lineNo) => {
     if (!role) return;
@@ -951,6 +975,7 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     const lineNo = bodyStartLine + i;
     const inApg = Boolean(apgHeading && i >= apgHeading.startIdx && i < apgHeading.endIdx);
     const inSection = inApg || inColorOrGuideSection(i);
+    if (!/^\s*\|/.test(rawLine)) tableSeen.clear();
 
     // Dimension tokens inside Markdown bullets/code (e.g. - `spacing-md`: `16px` or - `rounded-md`: `8px`)
     if (rawLine.length <= 4096 && rawLine.includes(":")) {
@@ -985,6 +1010,12 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
       extractedColors.push(item);
       if (inApg) agentPromptGuideColors.push(item);
       if (inSection && role) recordInferredColor(role, hex, lineNo);
+      const tableKey = label.toLowerCase();
+      if (inSection && tableKey) {
+        const first = tableSeen.get(tableKey);
+        if (!first) tableSeen.set(tableKey, { line: lineNo, hex });
+        else if (first.hex.toLowerCase() !== hex.toLowerCase()) tableDuplicates.push({ label, line: lineNo, hex, firstLine: first.line, firstHex: first.hex });
+      }
       continue;
     }
     INLINE_HEX_RE.lastIndex = 0;
@@ -1066,14 +1097,15 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     inferredColorLines,
     inferredSpacingObj,
     inferredRoundedObj,
+    tableDuplicates,
   };
 }
 
 export function parseDesignMd(markdownText) {
   const { hasFrontmatter, yamlLines, bodyText, bodyStartLine } = splitFrontmatter(markdownText);
-  const { data: frontmatterRaw, keyLineMap: fmLines } = hasFrontmatter
+  const { data: frontmatterRaw, keyLineMap: fmLines, duplicateKeys: fmDuplicateKeys } = hasFrontmatter
     ? parseYamlLines(yamlLines, 2)
-    : { data: {}, keyLineMap: new Map() };
+    : { data: {}, keyLineMap: new Map(), duplicateKeys: [] };
 
   const { headings, numberedSections } = parseMarkdownSections(bodyText, bodyStartLine);
   const interleaved = extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings);
@@ -1094,6 +1126,7 @@ export function parseDesignMd(markdownText) {
     inferredColorLines,
     inferredSpacingObj,
     inferredRoundedObj,
+    tableDuplicates,
   } = extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings);
 
   const isPlainMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
@@ -1166,6 +1199,9 @@ export function parseDesignMd(markdownText) {
     extractedColors,
     bodyText,
     keyLineMap: effectiveKeyLines,
+    duplicateKeys: [...fmDuplicateKeys, ...interleaved.duplicateKeys],
+    tableDuplicates,
+    guessedColorRanges: interleaved.guessedColorRanges,
   };
 }
 
@@ -1227,6 +1263,9 @@ function lookupColorCandidate(modeMap, candidates, mode) {
     for (const v of variations) {
       if (modeMap.has(v)) {
         const entry = modeMap.get(v);
+        // An invalid color (dsaf/design-md-invalid-color) holds this role: skip the pair rather than measure garbage or
+        // silently fall through to another candidate the author did not mean.
+        if (designMdColorProblem(entry.raw)) return { ...entry, invalid: true };
         const rgba = parseCssColorToRgba(entry.raw, mode === "default" ? null : mode);
         if (rgba) return { ...entry, rgba, hex: rgbaToHex(rgba) };
       }
@@ -1319,7 +1358,7 @@ function evaluateContrastPairs(parsed) {
     for (const spec of SEMANTIC_PAIR_SPECS) {
       const fg = lookupColorCandidate(bucket.map, spec.fgCandidates, mode);
       const bg = lookupColorCandidate(bucket.map, spec.bgCandidates, mode);
-      if (!fg || !bg) continue;
+      if (!fg || !bg || fg.invalid || bg.invalid) continue;
       if (fg.key === bg.key) continue;
       const sig = `${mode}|${spec.name}|${fg.key}|${bg.key}`;
       if (seenPairs.has(sig)) continue;
@@ -1380,6 +1419,8 @@ function evaluateComponentContrastPairs(parsed) {
     if (!fgProp || !bgProp) continue;
     const fgRaw = props[fgProp].trim();
     const bgRaw = props[bgProp].trim();
+    // Values are already alias-resolved, so this also skips a component whose {colors.x} points at an invalid color.
+    if (designMdColorProblem(fgRaw) || designMdColorProblem(bgRaw)) continue;
     const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
     const fgRef = typeof rawProps[fgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[fgProp].trim()) ? rawProps[fgProp].trim() : null;
     const bgRef = typeof rawProps[bgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[bgProp].trim()) ? rawProps[bgProp].trim() : null;
@@ -1419,6 +1460,117 @@ function evaluateComponentContrastPairs(parsed) {
     }
   }
   return checks;
+}
+
+// CSS-wide keywords and currentColor are valid wherever a color is (a component `color: inherit`), though not colors.
+const CSS_COLOR_KEYWORDS_OK = new Set(["currentcolor", "inherit", "initial", "unset", "revert", "revert-layer", "none"]);
+
+/**
+ * dsaf/design-md-invalid-color: null when `val` is a usable color value, otherwise a short reason. Reuses the DTCG
+ * string validator of dsaf/dtcg-invalid-color (hex of 3/4/6/8 digits, CSS color functions, named colors; values that
+ * embed a `{ref}` or var() are left to the alias rules). Non-string, non-number values are the caller's business.
+ */
+function designMdColorProblem(val) {
+  if (typeof val === "number") return `the number ${val} is not a color; quote a hex value and give it a leading #`;
+  if (typeof val === "boolean") return `${val} is not a color`;
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (CSS_COLOR_KEYWORDS_OK.has(s.toLowerCase())) return null;
+  return dtcgColorValueProblem(s);
+}
+
+// Color-typed component properties: the contrast pair props plus border colors.
+const COMPONENT_COLOR_PROPS = new Set([...COMPONENT_FG_PROPS, ...COMPONENT_BG_PROPS, "borderColor", "border-color"]);
+// Keys that describe a color token rather than hold its value (`primary: { value: "#...", description: "..." }`).
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
+// `background` / `bg` are shorthands: an image, a gradient or several layers are valid CSS but not a single color.
+const BG_SHORTHAND_PROPS = new Set(["background", "bg"]);
+const NON_COLOR_BG_RE = /\b(?:url|image|image-set|cross-fade|element|(?:repeating-)?(?:linear|radial|conic)-gradient)\s*\(/i;
+const hasTopLevelSpace = (s) => {
+  let depth = 0;
+  for (const ch of s) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && /\s/.test(ch)) return true;
+  }
+  return false;
+};
+
+/**
+ * dsaf/design-md-invalid-color: entries of the front-matter `colors` map, and color-typed component properties, whose
+ * value is neither a color nor a reference. A `{colors.x}` reference is never reported here (the target is checked
+ * itself, and an unresolved one is dsaf/dtcg-unresolved-ref); a reference outside `colors` is reported when it
+ * resolves to a value that is not a color. An unquoted `#f7f9fag` is a YAML comment, so the key has no value: that
+ * is reported too, from the source line.
+ */
+function detectInvalidColors(parsed, allLines) {
+  const out = [];
+  const raw = parsed.rawFrontmatter || {};
+  const resolvedRoot = parsed.frontmatter || {};
+  const isMap = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const lineOf = (path) => parsed.keyLineMap.get(path) || 1;
+  const check = (path, rawVal, resolvedVal, prop) => {
+    if (isMap(rawVal) && Object.keys(rawVal).length === 0) {
+      // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.
+      const ln = parsed.keyLineMap.get(path);
+      const src = ln ? String(allLines[ln - 1] || "") : "";
+      const m = /:\s+(#[0-9a-f]{2,}[0-9a-z]*)\s*$/i.exec(src);
+      if (m && m[1].length <= 12) {
+        out.push({ path, line: ln, value: m[1], reason: "unquoted and not a valid hex color, so YAML reads it as a comment and the key has no value" });
+      }
+      return;
+    }
+    if (typeof rawVal === "string") {
+      const s = rawVal.trim();
+      if (!s) {
+        // An unquoted valid hex (`ink: #0f172a`) reaches here as "" (the scalar parser drops it as a comment): not ours.
+        const ln = parsed.keyLineMap.get(path);
+        if (ln && /:\s+#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})(?:\s+#.*)?\s*$/i.test(String(allLines[ln - 1] || ""))) return;
+      }
+      const exact = ALIAS_EXACT_RE.exec(s);
+      if (exact) {
+        if (/^colors\./.test(exact[1])) return;
+        if (typeof resolvedVal === "string" && resolvedVal.trim() === s) return; // unresolved: dsaf/dtcg-unresolved-ref
+        const reason = typeof resolvedVal === "string" || typeof resolvedVal === "number" ? designMdColorProblem(resolvedVal) : null;
+        if (reason) out.push({ path, line: lineOf(path), value: s, resolved: resolvedVal, reason });
+        return;
+      }
+      if (/\{[^{}]+\}/.test(s)) return;
+      if (prop && BG_SHORTHAND_PROPS.has(prop) && (NON_COLOR_BG_RE.test(s) || hasTopLevelSpace(s))) return;
+    }
+    const reason = designMdColorProblem(rawVal);
+    if (reason) out.push({ path, line: lineOf(path), value: rawVal, reason });
+  };
+
+  const walkColors = (rawNode, resNode, prefix, depth) => {
+    if (depth > MAX_TOKEN_NESTING_DEPTH) return;
+    for (const [k, v] of Object.entries(rawNode)) {
+      if (DANGEROUS_KEYS.has(k) || COLOR_META_KEY_RE.test(k) || Array.isArray(v) || v === null) continue;
+      const path = `${prefix}.${k}`;
+      const resV = isMap(resNode) ? resNode[k] : undefined;
+      if (isMap(v) && Object.keys(v).length > 0) walkColors(v, resV, path, depth + 1);
+      else check(path, v, resV, null);
+    }
+  };
+  if (isMap(raw.colors)) walkColors(raw.colors, resolvedRoot.colors, "colors", 0);
+
+  const walkComponent = (rawNode, resNode, prefix, depth) => {
+    if (depth > 4) return;
+    for (const [k, v] of Object.entries(rawNode)) {
+      if (DANGEROUS_KEYS.has(k) || v === null || Array.isArray(v)) continue;
+      const path = `${prefix}.${k}`;
+      const resV = isMap(resNode) ? resNode[k] : undefined;
+      if (COMPONENT_COLOR_PROPS.has(k)) check(path, v, resV, k);
+      else if (isMap(v)) walkComponent(v, resV, path, depth + 1);
+    }
+  };
+  if (isMap(raw.components)) {
+    for (const [name, props] of Object.entries(raw.components)) {
+      if (!DANGEROUS_KEYS.has(name) && isMap(props)) walkComponent(props, resolvedRoot.components?.[name], `components.${name}`, 0);
+    }
+  }
+  const guessed = parsed.guessedColorRanges || [];
+  return out.filter((ic) => !guessed.some(([from, to]) => ic.line >= from && ic.line < to));
 }
 
 /** DESIGN.md spec: `colors` should define `primary`. Returns null when present or when no front-matter colors exist. */
@@ -2029,6 +2181,7 @@ export function auditDesignMd(targetPath, opts = {}) {
   const parsed = parseDesignMd(rawText);
   const contrastChecks = [...evaluateContrastPairs(parsed), ...evaluateComponentContrastPairs(parsed)];
   const missingPrimary = detectMissingPrimaryColor(parsed);
+  const invalidColors = detectInvalidColors(parsed, String(rawText || "").replace(/\r\n/g, "\n").replace(/^﻿/, "").split("\n"));
   // --spec-only: drop the DSAF extension checks (design-md-incomplete) that the DESIGN.md spec itself does not define.
   const specOnly = Boolean(opts.specOnly);
   const completeness = evaluateCompleteness(parsed, rawText);
@@ -2040,6 +2193,7 @@ export function auditDesignMd(targetPath, opts = {}) {
   const cvdInputs = [];
   for (const bucket of buildModeColorEntries(parsed.colors, parsed.keyLineMap)) {
     for (const [lowK, entry] of bucket.map.entries()) {
+      if (designMdColorProblem(entry.raw)) continue;
       const rgba = parseCssColorToRgba(entry.raw, bucket.mode === "default" ? null : bucket.mode);
       if (rgba && (rgba[3] ?? 1) >= 0.85) {
         cvdInputs.push({ key: lowK, rgb: [rgba[0], rgba[1], rgba[2]], hex: rgbaToHex(rgba), line: entry.line || 1, mode: bucket.mode });
@@ -2073,6 +2227,42 @@ export function auditDesignMd(targetPath, opts = {}) {
       tier: "floor",
       severity: "error",
       message: `Circular DESIGN.md alias cycle at '${ca.path}': ${ca.cycle.join(" -> ")}.`,
+    });
+  }
+  const showVal = (v) => (typeof v === "string" ? JSON.stringify(v.length > 80 ? `${v.slice(0, 77)}...` : v) : String(v));
+  for (const ic of invalidColors) {
+    const via = ic.resolved !== undefined ? `, which resolves to ${showVal(ic.resolved)}` : "";
+    findings.push({
+      file: displayFile,
+      line: ic.line || 1,
+      ruleId: "dsaf/design-md-invalid-color",
+      tier: "floor",
+      severity: "error",
+      path: ic.path,
+      message: `Invalid color at '${ic.path}': ${showVal(ic.value)}${via} (${ic.reason}). Expected a hex color such as "#1d4ed8" (3, 4, 6 or 8 digits), a CSS color function such as rgb(), hsl() or oklch(), a named color, or a {colors.x} reference. Contrast checks that use it are skipped.`,
+    });
+  }
+  for (const dk of parsed.duplicateKeys) {
+    const parent = dk.path.includes(".") ? dk.path.slice(0, dk.path.lastIndexOf(".")) : "";
+    const where = dk.firstLine === dk.line ? "earlier on the same line" : `first defined at line ${dk.firstLine}`;
+    findings.push({
+      file: displayFile,
+      line: dk.line || 1,
+      ruleId: "dsaf/design-md-duplicate-key",
+      tier: "reflex",
+      severity: "warning",
+      path: dk.path,
+      message: `Duplicate key '${dk.key}' in ${parent ? `'${parent}'` : "the YAML root"} (${where}). YAML forbids a key twice in one mapping and parsers disagree on which value wins (this audit keeps the last); remove or rename one of them.`,
+    });
+  }
+  for (const td of parsed.tableDuplicates) {
+    findings.push({
+      file: displayFile,
+      line: td.line || 1,
+      ruleId: "dsaf/design-md-duplicate-key",
+      tier: "reflex",
+      severity: "warning",
+      message: `Color '${td.label}' is defined twice in the same table: ${td.hex} here and ${td.firstHex} at line ${td.firstLine}. Keep one value or give the second row its own name.`,
     });
   }
   for (const refErr of externalRefErrors) {
@@ -2175,6 +2365,8 @@ export function auditDesignMd(targetPath, opts = {}) {
   const reflexFindings = findings.filter((f) => f.tier === "reflex").length;
   const finishFindings = findings.filter((f) => f.tier === "finish").length;
   const apcaWarnings = contrastChecks.filter((c) => !c.apcaPass).length;
+  // An experimental rule reports at its tier but does not fail the audit (dsaf/design-md-invalid-color for now).
+  const blockingFloor = findings.filter((f) => f.tier === "floor" && RULE_METADATA[f.ruleId]?.maturity !== "experimental").length;
 
   return {
     schema: "dsaf-design-md/1",
@@ -2225,7 +2417,7 @@ export function auditDesignMd(targetPath, opts = {}) {
     completeness,
     findings,
     summary: {
-      passed: floorFindings === 0,
+      passed: blockingFloor === 0,
       floorFindings,
       reflexFindings,
       finishFindings,
@@ -2236,7 +2428,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       unresolvedAliases: parsed.unresolvedAliases.length,
       circularAliases: parsed.circularAliases.length,
     },
-    passed: floorFindings === 0,
+    passed: blockingFloor === 0,
   };
 }
 

@@ -1,0 +1,2 @@
+/* 0.375rem is 6px: one component of the shorthand is off the scale. */
+.chip { border-radius: 0.375rem 8px; }

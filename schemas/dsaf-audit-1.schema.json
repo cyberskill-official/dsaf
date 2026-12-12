@@ -345,7 +345,12 @@
         "generatedCount": {
           "type": "integer",
           "minimum": 1,
-          "description": "Optional. Files left out of discovery because DSAF wrote them (HTML report with the dsaf generator meta, JSON artifacts with a dsaf-* schema, this run's own output paths). Present only when there are some."
+          "description": "Optional. Files left out of discovery because DSAF wrote them: this run's own output paths, marked files under this run's output directory or a directory named audit-output, and marked files whose content has the full shape of a DSAF report or artifact next to another DSAF run artifact. Present only when there are some."
+        },
+        "generatedUnanalysedCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. How many of the generated files are not under this run's output directory; they are also listed in skipped (reason dsaf-output) and count as not analysed. Present only when there are some."
         },
         "generated": {
           "type": "array",

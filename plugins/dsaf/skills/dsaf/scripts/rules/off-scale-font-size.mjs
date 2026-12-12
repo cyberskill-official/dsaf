@@ -21,6 +21,26 @@ export function absoluteFontSize(property, value) {
   return null;
 }
 
+// A type scale step: --font-size-sm, --fs-12, $font-size-lg, --text-xl (Tailwind v4 @theme), --type-size-2. A component
+// variable that ends in the property name (--va-checkbox-font-size, --card-font-size) is not a step of a scale. Tokens from
+// a DTCG file or a Tailwind config theme (source dtcg / tailwind-config) are scale steps whatever their name.
+const SCALE_STEP_NAME_RE = /(?:^|[-_$.])(?:font-?size|fs|text-?size|type-?size|typography-size|text)s?[-_.][a-z0-9]/i;
+/** Fewest distinct font sizes that make a type scale, as for dsaf/off-scale-spacing; one stray variable is not a contract. */
+export const MIN_SCALE_STEPS = 3;
+
+/** The project's type scale: token-like entries only, distinct px values sorted; null when it has fewer than MIN_SCALE_STEPS. */
+export function fontSizeScaleOf(entries) {
+  const byPx = new Map();
+  for (const e of Array.isArray(entries) ? entries : []) {
+    if (!e || !Number.isFinite(e.px) || e.px <= 0) continue;
+    const tokenLike = e.source === "dtcg" || e.source === "tailwind-config" || SCALE_STEP_NAME_RE.test(String(e.name || ""));
+    if (!tokenLike) continue;
+    if (!byPx.has(e.px)) byPx.set(e.px, e);
+  }
+  const steps = [...byPx.values()].sort((a, b) => a.px - b.px);
+  return steps.length >= MIN_SCALE_STEPS ? steps : null;
+}
+
 export default defineRule({
   meta: {
     id: "dsaf/off-scale-font-size",
@@ -28,7 +48,7 @@ export default defineRule({
     defaultLevel: "warning",
     shortDescription: "Raw font-size literal that is not on the project's type scale.",
     help:
-      "Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.",
+      "Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.",
     basis: "design-system",
     standards: [],
     rationale:
@@ -39,12 +59,12 @@ export default defineRule({
     domains: ["css", "html"],
   },
   properties: ["font-size", "font"],
-  sources: ["stylesheet", "style-block"],
+  sources: ["stylesheet", "style-block", "css-template"],
   create(context) {
     return {
       declaration(decl) {
-        const scale = context.scales?.fontSizes;
-        if (!Array.isArray(scale) || scale.length === 0) return; // no type scale, no contract to drift from
+        const scale = fontSizeScaleOf(context.scales?.fontSizes);
+        if (!scale) return; // no type scale, no contract to drift from
         const size = absoluteFontSize(decl.property, decl.value);
         if (!size || size.px === 0) return;
         if (scale.some((t) => Math.abs(t.px - size.px) <= 0.01)) return; // on the scale: a duplicate, not drift

@@ -23,7 +23,7 @@ In addition to architectural topology, `dsaf recon` identifies the product's pri
 
 ## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
 
-Every one of DSAF's 164 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+Every one of DSAF's 168 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
 
 | Tier | Default severity | Can it be waived? | Role in quality gates |
 |---|---|---|---|
@@ -66,7 +66,7 @@ Color distance is ΔE<sub>OK</sub>: the Euclidean distance between the two color
 
 A `near` finding usually means the token exists and the hardcoded value is a copy that drifted. A `novel` finding is a value the design system does not have yet.
 
-Files DSAF wrote itself never count as project source or as a token source, wherever they are saved: the HTML report carries a `<meta name="generator" content="dsaf ...">` tag, every JSON artifact starts with a `"schema": "dsaf-..."` key, and the current run's own `--out`, `--html`, `--sarif` and other report paths are left out as well. Such files are counted as `files.generatedCount` and listed in `files.generated` of the JSON output; the `dsaf check` summary reports them as `N DSAF report files ignored`.
+Files DSAF wrote itself never count as project source or as a token source, but the generator marker alone (a `<meta name="generator" content="dsaf ...">` tag in an HTML file, a first `"schema": "dsaf-..."` key in a JSON file) is one line anyone can add, so it never exempts a file by itself. A marked file is left out only when it lies under the current run's `--out` directory or under a directory named `audit-output` or `dsaf-audit-output`, or when its content has the full shape of DSAF output (the exact head and page structure of the HTML report, or a complete document of a DSAF schema with every required key) and another file in the same directory is a DSAF run artifact with the full shape too, one of the two being an `--out` artifact name (`audit-summary.json`, `recon.json`, `tokens.json`, `runtime.json`, `figma-diff.json`) holding the schema of that name. Any other marked file is scanned like the rest of the project. The current run's own `--out`, `--html`, `--sarif` and other report paths are always left out. Left-out files are counted as `files.generatedCount` and listed in `files.generated` of the JSON output, and the `dsaf check` summary reports them as `N DSAF report files ignored`. Those not under the current run's output directory are also listed in `files.skipped` with reason `dsaf-output` and counted in `files.generatedUnanalysedCount`: they make coverage `partial`, so `--fail-on-unanalysed` fails on them. A hand-made page with a copied report head next to a copied summary is therefore left out of the findings, but it is never a silent pass.
 
 ### Source file types
 

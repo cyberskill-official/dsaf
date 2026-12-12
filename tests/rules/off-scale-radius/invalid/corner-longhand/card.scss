@@ -1,0 +1,4 @@
+// 10px sits between --radius-md (8px) and --radius-lg (14px); nested SCSS.
+.card {
+  &__header { border-top-left-radius: 10px; }
+}

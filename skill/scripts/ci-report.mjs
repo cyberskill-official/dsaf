@@ -662,6 +662,20 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "DESIGN.md colors define no primary color.",
     help: "Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`.",
   },
+  "dsaf/design-md-invalid-color": {
+    id: "dsaf/design-md-invalid-color",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DESIGN.md color value cannot be parsed as a color.",
+    help: "Use a quoted 3/4/6/8-digit hex such as \"#1d4ed8\", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference.",
+  },
+  "dsaf/design-md-duplicate-key": {
+    id: "dsaf/design-md-duplicate-key",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DESIGN.md key defined twice in the same YAML mapping or color table.",
+    help: "Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins.",
+  },
   "dsaf/ci-soft-skip": {
     id: "dsaf/ci-soft-skip",
     tier: "reflex",
@@ -1391,7 +1405,7 @@ export function parseRuleSet(value) {
   return m.slice(1).filter((p) => p !== undefined).map(Number);
 }
 
-function ruleIsNewerThan(ruleId, ruleSet) {
+export function ruleIsNewerThan(ruleId, ruleSet) {
   const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId].since : null;
   const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
   if (!m) return false;

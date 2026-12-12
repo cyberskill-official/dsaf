@@ -30,7 +30,7 @@ inputs:
     required: false
     default: ""
   changed-lines:
-    description: "Optional git ref, e.g. origin/main on a pull request. Only findings on lines added or modified since the merge base of the ref and HEAD fail the gate; the others are reported as pre-existing. Needs actions/checkout with fetch-depth: 0. Empty audits every line."
+    description: "Optional git ref, e.g. origin/main on a pull request. Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD fail the gate; the others are reported as pre-existing. Needs actions/checkout with fetch-depth: 0 and dsaf >= 2026.12.6. Empty audits every line."
     required: false
     default: ""
   extra-reports:
@@ -416,6 +416,14 @@ runs:
               else
                 CLI_BIN="$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"
               fi
+            fi
+          fi
+          if [ "$CLI_READY" -eq 1 ] && [ -n "${DSAF_CHANGED_LINES:-}" ]; then
+            # An older pinned dsaf-version rejects --changed-lines with a message that does not name this input.
+            if ! node "$CLI_BIN" audit --help 2>/dev/null | grep -q -- "--changed-lines"; then
+              echo "::error::The changed-lines input needs dsaf >= 2026.12.6; the dsaf-version in use does not support --changed-lines. Raise dsaf-version or clear changed-lines."
+              CLI_READY=0
+              AUDIT_EXIT=2
             fi
           fi
           if [ "$CLI_READY" -eq 1 ]; then

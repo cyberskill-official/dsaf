@@ -7,9 +7,9 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 164 rules across three enforcement tiers: 87 Floor (blocking), 59 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 168 rules across three enforcement tiers: 89 Floor (blocking), 61 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
-## Floor rules — blocking gate failures (87)
+## Floor rules — blocking gate failures (89)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Error / Exit 1**
 
@@ -45,6 +45,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/a11y-mouse-events-have-key-events`](#a11y-mouse-events-have-key-events) | `error` | `jsx`, `html` | `always` | onMouseOver/onMouseOut handler without a matching onFocus/onBlur handler. **Fix:** Pair onMouseOver with onFocus and onMouseOut with onBlur (on* attributes, @mouseover, on:mouseover) so keyboard users get the same hover behaviour. |
 | [`dsaf/a11y-nested-interactive`](#a11y-nested-interactive) | `error` | `jsx`, `html` | `always` | Interactive element nested inside another interactive &lt;a> or &lt;button>. **Fix:** Flatten nested interactive controls so buttons, links, and inputs are siblings rather than ancestors/descendants. |
 | [`dsaf/a11y-no-autofocus`](#a11y-no-autofocus) | `error` | `jsx`, `html` | `always` | autoFocus / autofocus attribute unexpectedly moves user focus on mount. **Fix:** Remove autofocus / autoFocus unless focus transfer is explicitly triggered by user action in a modal/dialog. |
+| [`dsaf/a11y-no-autoplay-audio`](#a11y-no-autoplay-audio) | `error` | `jsx`, `html` | `always` | Autoplaying &lt;audio> without controls or muted. **Fix:** Remove autoplay from &lt;audio>, add the native controls attribute so users can pause or mute it, or start it muted. |
 | [`dsaf/a11y-no-distracting-elements`](#a11y-no-distracting-elements) | `error` | `jsx`, `html` | `always` | Deprecated distracting element (&lt;marquee> or &lt;blink>) detected. **Fix:** Remove &lt;marquee> and &lt;blink>; use calm static presentation or prefers-reduced-motion-guarded transitions. |
 | [`dsaf/a11y-no-duplicate-id`](#a11y-no-duplicate-id) | `error` | `jsx`, `html` | `always` | Duplicate static id attribute detected within the same file. **Fix:** Ensure every id attribute in a document/template is unique so label/ARIA references resolve unambiguously. |
 | [`dsaf/a11y-object-alt`](#a11y-object-alt) | `error` | `jsx`, `html` | `always` | &lt;object> has no accessible name and no fallback content. **Fix:** Name the embedded content with aria-label, aria-labelledby or title, or put a text alternative (or a link to the file) between &lt;object> and &lt;/object>. |
@@ -56,6 +57,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/brand-drift-fail`](#brand-drift-fail) | `error` | `design-md`, `css`, `jsx`, `html` | `designMdOrDomain` | Live rendered colors, fonts, or radii drift from DESIGN.md tokens. **Fix:** Align rendered UI styles to DESIGN.md semantic colors, typography stacks, and rounded scale tokens. |
 | [`dsaf/design-md-broken-ref`](#design-md-broken-ref) | `error` | `design-md` | `always` | DESIGN.md links to a missing local file or nonexistent heading/HTML anchor. **Fix:** Fix broken relative paths or #anchor fragments referenced inside DESIGN.md. |
 | [`dsaf/design-md-contrast-fail`](#design-md-contrast-fail) | `error` | `design-md` | `always` | DESIGN.md semantic color pair fails WCAG 2.2 AA contrast. **Fix:** Fix DESIGN.md token contrast pairs so body text >= 4.5:1 and large/UI pairs >= 3.0:1 in Light and Dark modes. |
+| [`dsaf/design-md-invalid-color`](#design-md-invalid-color) | `error` | `design-md` | `always` | DESIGN.md color value cannot be parsed as a color. **Fix:** Use a quoted 3/4/6/8-digit hex such as "#1d4ed8", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference. |
 | [`dsaf/dtcg-circular-ref`](#dtcg-circular-ref) | `error` | `tokens`, `design-md` | `always` | Circular DTCG token reference detected. **Fix:** Break alias/$ref cycles in your W3C DTCG token graph. |
 | [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60). |
 | [`dsaf/dtcg-invalid-color`](#dtcg-invalid-color) | `error` | `tokens` | `always` | DTCG color token value cannot be parsed as a color. **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex. |
@@ -103,7 +105,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/runtime-zoom-200-clip`](#runtime-zoom-200-clip) | `error` | `css`, `jsx`, `html` | `always` | Page overflows horizontally or clips interactive controls at WCAG 1.4.4 200% font-size zoom. **Fix:** Use rem/em fluid layouts instead of fixed px widths/heights so content reflows cleanly when root font size doubles to 32px. |
 | [`dsaf/token-syntax-contrast`](#token-syntax-contrast) | `error` | `tokens` | `always` | Syntax punctuation token fails WCAG 2.2 AA (4.5:1) contrast. **Fix:** Raise syntax-punctuation / code-punctuation contrast against code and page surfaces to >= 4.5:1 in Light and Dark. |
 
-## Reflex rules — warnings requiring review or waiver (59)
+## Reflex rules — warnings requiring review or waiver (61)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Warning**
 
@@ -124,6 +126,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/craft-tight-leading`](#craft-tight-leading) | `warning` | `css`, `jsx`, `html` | `always` | Multi-line prose line-height/font-size ratio is below 1.35. **Fix:** Increase multi-line body copy line-height to >= 1.4..1.65 for comfortable vertical tracking. |
 | [`dsaf/craft-tiny-text`](#craft-tiny-text) | `warning` | `css`, `jsx`, `html` | `always` | Visible UI or body text renders smaller than 11px. **Fix:** Raise readable text sizes to >= 12px (and >= 16px on coarse mobile inputs/body). |
 | [`dsaf/deprecated-prop-used`](#deprecated-prop-used) | `warning` | `jsx`, `config` | `dsComponentsOrConfig` | Deprecated design system component prop usage detected. **Fix:** Migrate deprecated component props configured in .dsaf/rules.json to supported API props. |
+| [`dsaf/design-md-duplicate-key`](#design-md-duplicate-key) | `warning` | `design-md` | `always` | DESIGN.md key defined twice in the same YAML mapping or color table. **Fix:** Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins. |
 | [`dsaf/design-md-missing-primary`](#design-md-missing-primary) | `warning` | `design-md` | `always` | DESIGN.md colors define no primary color. **Fix:** Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`. |
 | [`dsaf/design-md-token-like-ignored`](#design-md-token-like-ignored) | `warning` | `design-md` | `always` | Token-like hex or CSS dimension literal placed under an unrecognized DESIGN.md YAML key. **Fix:** Move color/dimension values into colors, spacing, rounded, or typography token groups. |
 | [`dsaf/disabled-cursor`](#disabled-cursor) | `warning` | `css`, `jsx`, `html` | `always` | Disabled control displays cursor: pointer. **Fix:** Use cursor: default or cursor: not-allowed on :disabled / [aria-disabled='true'] controls. |
@@ -145,7 +148,8 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/no-unguarded-ime-keydown`](#no-unguarded-ime-keydown) | `warning` | `jsx`, `html` | `always` | Keydown handler for Enter/Escape/Tab lacks IME composition guard. **Fix:** Check event.isComposing or event.keyCode === 229 before acting on Enter, Escape, or Tab. |
 | [`dsaf/no-useless-hover`](#no-useless-hover) | `warning` | `jsx`, `html` | `always` | hover:* utility applied to non-interactive element. **Fix:** Remove hover:* from static elements or use an interactive element/group trigger. |
 | [`dsaf/off-grid-spacing`](#off-grid-spacing) | `warning` | `css`, `jsx`, `html` | `always` | Off-grid px spacing outside 4px/8px rhythm. **Fix:** Use spacing scale tokens or add explicit reflex optical-nudge reason. |
-| [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
+| [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
+| [`dsaf/off-scale-radius`](#off-scale-radius) | `warning` | `css`, `html` | `always` | Border radius literal that is not on the project's radius scale. **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step. |
 | [`dsaf/off-scale-spacing`](#off-scale-spacing) | `warning` | `css`, `html` | `always` | Spacing literal that is on the 4px grid but not on the project's own spacing scale. **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports. |
 | [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains. |
 | [`dsaf/optional-peer-leak`](#optional-peer-leak) | `warning` | `jsx` | `modeS` | Core DS entrypoint statically imports a peerDependenciesMeta optional package without isolation. **Fix:** Lazy-import or isolate optional peer dependencies in dedicated sub-path adapters so core consumers never bundle unused peers. |
@@ -648,7 +652,7 @@ Heading has no text content or accessible name.
 - **Basis:** `wcag-failure`
 - **Success criteria:** WCAG 2.2 1.3.1 (Level A); WCAG 2.2 2.4.6 (Level AA)
 - **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
-- **Why:** Screen-reader users navigate by headings; an empty heading is announced as a heading with no name, which breaks the outline and wastes a navigation stop.
+- **Why:** Screen-reader users move through a page heading by heading; an empty heading is announced as a heading with no name, which breaks the outline and wastes a stop.
 - **Fix:** Give every &lt;h1>-&lt;h6> (and role='heading') visible text, or remove the empty heading; use CSS margins for spacing instead of empty headings.
 - **Configure:** `"rules": { "dsaf/a11y-heading-has-content": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
@@ -970,10 +974,10 @@ export const N = ({ a, b }) => (
 - **Configure:** `"rules": { "dsaf/a11y-link-name": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-link-name/invalid/empty.html`):
+Invalid (`tests/rules/a11y-link-name/invalid/aria-hidden-icon-component.tsx`):
 
-```html
-<a href="/docs"></a>
+```tsx
+export const L = () => <a href="/settings"><Cog aria-hidden="true" /></a>;
 ```
 
 Valid (`tests/rules/a11y-link-name/valid/aria-label.html`):
@@ -1216,6 +1220,35 @@ Valid (`tests/rules/a11y-no-autofocus/valid/bound-false.vue`):
 
 ```vue
 <template><input aria-label="Name" :autofocus="false" /></template>
+```
+
+<a id="a11y-no-autoplay-audio"></a>
+
+### `dsaf/a11y-no-autoplay-audio`
+
+Autoplaying &lt;audio> without controls or muted.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `wcag-failure`
+- **Success criteria:** WCAG 2.2 1.4.2 (Level A)
+- **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
+- **Why:** Audio that starts on load and plays for more than 3 seconds with no way to pause it or set its volume talks over screen readers and cannot be silenced.
+- **Fix:** Remove autoplay from &lt;audio>, add the native controls attribute so users can pause or mute it, or start it muted.
+- **Configure:** `"rules": { "dsaf/a11y-no-autoplay-audio": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/a11y-no-autoplay-audio/invalid/autoplay-loop.html`):
+
+```html
+<!doctype html>
+<html lang="en"><head><title>Radio</title></head><body><main><audio src="theme.mp3" autoplay loop></audio></main></body></html>
+```
+
+Valid (`tests/rules/a11y-no-autoplay-audio/valid/autoplay-false.jsx`):
+
+```jsx
+export const Theme = () => <audio src="/theme.mp3" autoPlay={false} />;
 ```
 
 <a id="a11y-no-distracting-elements"></a>
@@ -2481,6 +2514,55 @@ components:
 Every component that sets both a text and a background color meets 4.5:1; `chip` sets only a background and is not paired.
 ```
 
+<a id="design-md-duplicate-key"></a>
+
+### `dsaf/design-md-duplicate-key`
+
+DESIGN.md key defined twice in the same YAML mapping or color table.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** YAML forbids a key twice in one mapping and parsers disagree on which value wins, so a DESIGN.md with a repeated key carries two conflicting definitions of the same token.
+- **Fix:** Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins.
+- **Configure:** `"rules": { "dsaf/design-md-duplicate-key": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/design-md-duplicate-key -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/design-md-duplicate-key/invalid/colors-text-twice.md`):
+
+```md
+---
+name: "Acme UI"
+colors:
+  primary: "#1d4ed8"
+  text: "#1b2a33"
+  surface: "#ffffff"
+  text: "#0b1115"
+---
+# Acme UI
+
+`text` is defined twice in `colors`; parsers disagree on which value wins.
+```
+
+Valid (`tests/rules/design-md-duplicate-key/valid/comments-and-quotes.md`):
+
+```md
+---
+# text: "#000000" is a commented-out line, not a key
+name: "Acme UI"
+colors:
+  primary: "#1d4ed8" # text: "#111111"
+  "text": "#0f172a"
+  text-muted: '#475569'
+  surface: #fff
+rounded: { sm: 4px, md: 8px }
+---
+# Acme UI
+
+Commented keys and keys that only share a prefix are not duplicates.
+```
+
 <a id="design-md-incomplete"></a>
 
 ### `dsaf/design-md-incomplete`
@@ -2556,6 +2638,70 @@ colors:
     primary-hover: "#93c5fd"
     primary-focus: "#3b82f6"
 ... (36 more lines in tests/rules/design-md-incomplete/valid/agent-prompt-guide.md)
+```
+
+<a id="design-md-invalid-color"></a>
+
+### `dsaf/design-md-invalid-color`
+
+DESIGN.md color value cannot be parsed as a color.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A DESIGN.md color whose value is not a color (a hex with a non-hex digit, a 5-digit hex, an unquoted hex read as a YAML comment) gives agents and exporters no usable color, and every component that references it inherits the defect.
+- **Fix:** Use a quoted 3/4/6/8-digit hex such as "#1d4ed8", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference.
+- **Configure:** `"rules": { "dsaf/design-md-invalid-color": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/design-md-invalid-color/invalid/bad-lengths-and-channels.md`):
+
+```md
+---
+name: "Acme UI"
+colors:
+  primary: "#1d4ed"
+  on-primary: "#ff"
+  danger: "rgb(300, 0, 0)"
+  canvas: 123456
+  ink: notacolor
+---
+# Acme UI
+
+A 5-digit hex, a 2-digit hex, an rgb() channel above 255, a bare number and a word that is not a named color.
+```
+
+Valid (`tests/rules/design-md-invalid-color/valid/functions-names-refs.md`):
+
+```md
+---
+name: "Acme UI"
+colors:
+  palette:
+    blue-600: oklch(0.55 0.2 260)
+  primary: "{colors.palette.blue-600}"
+  on-primary: white
+  canvas: rgb(255 255 255)
+  ink: hsl(222 47% 11%)
+  accent: rebeccapurple
+  overlay: rgba(15, 23, 42, 0.5)
+  themed: "light-dark(#ffffff, #0b1120)"
+  brand-token: "var(--brand)"
+  ghost: transparent
+  withmeta:
+    value: "#1d4ed8"
+    description: "Not a color, and not checked."
+components:
+  button:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.on-primary}"
+    borderColor: currentColor
+  hero:
+    background: "linear-gradient(90deg, #1d4ed8, #7c3aed)"
+    color: inherit
+... (7 more lines in tests/rules/design-md-invalid-color/valid/functions-names-refs.md)
 ```
 
 <a id="design-md-missing-primary"></a>
@@ -3744,11 +3890,10 @@ Invalid (`tests/rules/no-hover-on-disabled/invalid/apply.css`):
 .btn { @apply disabled:opacity-50 hover:bg-surface; }
 ```
 
-Valid (`tests/rules/no-hover-on-disabled/valid/enabled.css`):
+Valid (`tests/rules/no-hover-on-disabled/valid/apply-pointer-off.css`):
 
 ```css
-.btn:enabled:hover { background: var(--accent-hover); }
-.btn:disabled { opacity: 0.5; }
+.chip { @apply disabled:opacity-50 disabled:pointer-events-none hover:bg-muted; }
 ```
 
 <a id="no-layout-transition"></a>
@@ -3986,9 +4131,24 @@ Raw font-size literal that is not on the project's type scale.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A font size between the steps of the type scale breaks the typographic hierarchy and multiplies one-off sizes that do not follow scale changes.
-- **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines font-size tokens and the px or rem value matches none of them; relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.
+- **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported.
 - **Configure:** `"rules": { "dsaf/off-scale-font-size": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/off-scale-font-size -- <reason>` or a central waiver.
+
+<a id="off-scale-radius"></a>
+
+### `dsaf/off-scale-radius`
+
+Border radius literal that is not on the project's radius scale.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.5 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A corner radius between the steps of the radius scale (6px between 4px and 8px) makes neighbouring surfaces look almost but not quite alike and does not follow scale changes.
+- **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.
+- **Configure:** `"rules": { "dsaf/off-scale-radius": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/off-scale-radius -- <reason>` or a central waiver.
 
 <a id="off-scale-spacing"></a>
 

@@ -14,7 +14,7 @@
 
 **DSAF** is the **Design System Audit Framework** — an end-to-end, zero-dependency framework for auditing design systems, design tokens, component adoption, visual craft, and live accessibility across web front ends. Run it directly from your terminal, inside AI coding agents as an agent skill and Model Context Protocol (MCP) server, or as an automated quality gate on pull requests.
 
-Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.5` ships **164 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
+Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.5` ships **168 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
 
 Explore before installing: [Documentation Site](https://dsaf.cyberskill.world/) · [Sample HTML Audit Report](https://dsaf.cyberskill.world/demo/sample-report.html) · [Interactive Preview Shell Demo](https://dsaf.cyberskill.world/demo/preview-shell.html)
 
@@ -224,7 +224,7 @@ Attribute values resolved only at runtime (`aria-label={props.label}`) are not g
 | `--findings-ndjson <file>` | `check`, `audit` | Stream the complete, uncapped finding list as newline-delimited JSON. |
 | `--max-findings-in-summary <n>` | `check`, `audit` | Limit inline JSON summary findings (default `1000`; `0` for unlimited). |
 | `--changed <git-ref>` | `hook check`, `check`, `audit` | On `hook check`, scans only files modified since the reference. On `check` and `audit`, scans all files and classifies the diff (`logic-only`, `appearance-only`, `interaction-affecting`). |
-| `--changed-lines <git-ref>` | `check`, `audit`, `hook check` | Gate only findings on lines added or modified since the merge base of the reference and `HEAD` (working tree and untracked files included); other findings stay in every report marked `pre-existing` and do not fail the run. Needs Git history back to the merge base. |
+| `--changed-lines <git-ref>` | `check`, `audit`, `hook check` | Gate only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the reference and `HEAD` (working tree and untracked files included); other findings stay in every report marked `pre-existing` and do not fail the run. Needs Git history back to the merge base. |
 | `--cache`, `--cache-dir <dir>` | `hook check`, `check`, `audit` | Reuse keyed per-file scan results from `.dsaf/cache` (add to `.gitignore`) or a custom directory. |
 | `--fail-on-unused-ignores`, `--report-unused-ignores` | `check`, `audit`, `hook check` (plus `hook stdin`, `tokens` for `--report-unused-ignores`) | `--report-unused-ignores` lists inline `dsaf-ignore` comments that suppress nothing (`dsaf/unused-ignore`); `--fail-on-unused-ignores` implies it and fails with exit `1` when any are active. |
 | `--max-file-size <bytes>` | `check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor` | Override the per-file byte ceiling (default `1000000`; `0` for unlimited). |
@@ -327,7 +327,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 - **Guides:** [Getting Started](docs/getting-started.md) · [Core Concepts & Architecture](docs/concepts.md) · [Design System & Token Auditing](docs/design-system-auditing.md) · [Browser Verification & Visual Craft](docs/browser-verification.md) · [AI Coding Agents & Model Context Protocol](docs/ai-agents.md)
 - **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Custom Rules](docs/custom-rules.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
-- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (164 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
+- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (168 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
 - **Contributing & Releases:** [Writing a Rule](docs/writing-a-rule.md) · [Releasing & Compatibility](docs/releasing.md) · [Release Notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **Support:** [Support Guide](SUPPORT.md) · [Issues](https://github.com/cyberskill-official/dsaf/issues) · [Buy Me a Coffee](https://buymeacoffee.com/cyberskill)
 

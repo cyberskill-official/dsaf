@@ -15,7 +15,7 @@ import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { compareVertices } from "./audit-figma-diff.mjs";
 import { checkTarget } from "./dsaf-hook.mjs";
-import { loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { DSAF_DOCUMENT_REQUIRED_KEYS, isDsafReportHtmlShape, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { loadWaivers } from "./ci-report.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
@@ -163,6 +163,48 @@ export function runSelfTest({
       const again = runAuditPipeline({ target: selfApp, outDir: reportsDir, htmlPath: join(reportsDir, "report.html"), sarifPath: join(selfApp, "dsaf.sarif") });
       assert.deepEqual(pick(again), pick(first));
       assert.ok(again.files.generated.includes("dsaf.sarif") && again.files.generated.includes("reports-x/audit-summary.md"));
+      // The real report has the full shape the evidence rule asks for.
+      assert.equal(isDsafReportHtmlShape(readFileSync(join(reportsDir, "report.html"), "utf8")), true, "generate-html-report output matches isDsafReportHtmlShape");
+      // Outside this run's --out, the left-out files still count as not analysed; under it they do not.
+      assert.equal(second.files.generatedUnanalysedCount, 6);
+      assert.ok(second.files.skipped.some((x) => x.path === "reports-x/report.html" && x.reason === "dsaf-output"));
+      assert.match(renderCheckSummary(second), / · 6 DSAF report files ignored \(6 outside this run's output, counted as not analysed\)/);
+      assert.equal(again.files.generatedUnanalysedCount, 2, "only old/ is outside the run's --out");
+      assert.equal(runAuditPipeline({ target: selfApp, failOnUnanalysed: true }).ciVerdict.exitCode, 1, "--fail-on-unanalysed fails on left-out files");
+    }
+    {
+      // The generator marker alone never exempts a file (security review): a page with one marker line is scanned.
+      const markApp = join(scratch, "marker-only-app");
+      mkdirSync(markApp, { recursive: true });
+      writeFileSync(join(markApp, "package.json"), JSON.stringify({ name: "marker-only-app" }));
+      const page = (head) => `<!doctype html><html lang="en"><head>${head}<title>x</title></head><body><main><img src="a.png"></main></body></html>\n`;
+      writeFileSync(join(markApp, "index.html"), page(""));
+      const plain = runAuditPipeline({ target: markApp });
+      writeFileSync(join(markApp, "index.html"), page('<meta name="generator" content="dsaf">'));
+      const marked = runAuditPipeline({ target: markApp });
+      assert.equal(plain.ciGate.floor, 1);
+      assert.equal(marked.ciGate.floor, 1, "the marker line must not turn a failing page into a pass");
+      assert.equal(marked.ciVerdict.exitCode, 1);
+      assert.equal(marked.files.generatedCount, undefined);
+      // A hand-made page with a full fake report head next to a fake but complete audit-summary.json is left out, but it
+      // is listed and counts as not analysed, so --fail-on-unanalysed catches it.
+      const fakeDir = join(markApp, "pages");
+      mkdirSync(fakeDir, { recursive: true });
+      const fakeHead = '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8" />\n  <meta name="generator" content="dsaf 1" />\n  <title>x</title>\n</head>\n<body>\n  <a class="skip-link" href="#main-content">Skip to main content</a>\n  <header class="topbar"><span>DSAF Audit Report</span></header>\n  <main class="wrap" id="main-content">\n    <section class="report-head"><img src="b.png"></section>\n  </main>\n</body>\n</html>\n';
+      writeFileSync(join(fakeDir, "fake.html"), fakeHead);
+      const fakeSummary = { schema: "dsaf-audit/1" };
+      for (const k of DSAF_DOCUMENT_REQUIRED_KEYS["dsaf-audit/1"]) fakeSummary[k] = null;
+      writeFileSync(join(fakeDir, "audit-summary.json"), JSON.stringify(fakeSummary));
+      const faked = runAuditPipeline({ target: markApp });
+      assert.deepEqual(faked.files.generated, ["pages/audit-summary.json", "pages/fake.html"]);
+      assert.equal(faked.files.generatedUnanalysedCount, 2);
+      assert.equal(faked.files.skipped.filter((x) => x.reason === "dsaf-output").length, 2);
+      assert.equal(runAuditPipeline({ target: markApp, failOnUnanalysed: true }).ciVerdict.exitCode, 1);
+      rmSync(join(markApp, "index.html"));
+      const onlyFake = runAuditPipeline({ target: markApp, failOnUnanalysed: true });
+      assert.equal(onlyFake.ciGate.floor, 0, "the faked report itself is not scanned");
+      assert.equal(onlyFake.ciVerdict.exitCode, 1, "but it is not a silent pass under --fail-on-unanalysed");
+      assert.equal(runAuditPipeline({ target: markApp }).ciVerdict.exitCode, 0, "without the option the run reports it and passes");
     }
     {
       // Repository strings in the check summary and in fatal errors are escaped; clean output is unchanged.

@@ -15,10 +15,11 @@
  *                                            custom component or fragment, or null; children: direct child elements of any kind;
  *                                            both carry isNative / isCustomComponent / tag / byBase)
  *                                    attr: { kind, isDynamic, staticVal, offset }; read it with attrValue / attrHasValue / attrIsTrue.
- *                     declaration(decl)  once per CSS declaration the scanners extract (stylesheets and <style> blocks in the
- *                                    token scan, plain JS/TS style objects in the file scan), after the repo token scale is known.
+ *                     declaration(decl)  once per CSS declaration the scanners extract (stylesheets, <style> blocks and, for
+ *                                    rules that ask for it, CSS-in-JS tagged templates in the token scan; plain JS/TS style
+ *                                    objects in the file scan), after the repo token scale is known.
  *                                    decl: { property (lowercase, kebab-case), value (trimmed, !important removed), important,
- *                                            line, source: "stylesheet" | "style-block" | "js-object", start? }
+ *                                            line, source: "stylesheet" | "style-block" | "css-template" | "js-object", start? }
  *   context         { filePath, report({ node?, decl?, offset?, line?, message, scale? }) }  -- the finding takes id, tier and level from meta
  *                   element rules also get hasTextContent(node): true when the element renders non-whitespace text or a template expression (`{x}`,
  *                   `{{ x }}`, `{@html x}`) outside `aria-hidden="true"` descendants (a scanner without it answers true).
@@ -26,14 +27,18 @@
  *                   fontSizes, zIndex } (arrays of { name, px | srgb ... }) or null when the scanner has no repo scale;
  *                   matchScale returns { scaleClass, nearestToken?, scaleCandidates?, scaleDistance? | scaleDistancePx? } or null.
  *   rule.properties optional array of lowercase property names: the declaration surface only collects those (memory bound).
- *   rule.sources    optional array of decl sources the rule reads (default: all). A scanner only runs, and counts as having
- *                   evaluated, the rules whose sources it feeds, so `dsaf-ignore` bookkeeping stays per scanner.
+ *   rule.sources    optional array of decl sources the rule reads (default: DEFAULT_DECLARATION_SOURCES, which leaves out the
+ *                   opt-in `css-template`). A scanner only runs, and counts as having evaluated, the rules whose sources it
+ *                   feeds, so `dsaf-ignore` bookkeeping stays per scanner.
  *   rule.components optional `true`: the element handler also sees custom components and other non-native elements
  *                   (`node.isNative === false`; read `node.rawTag` for the name as written). Default: native elements only.
  *   meta.source     "custom" for project rules compiled from dsaf.config.json `customRules` (custom-rules.mjs); their
  *                   findings carry `source: "custom"`.
  */
-export const DECLARATION_SOURCES = Object.freeze(["stylesheet", "style-block", "js-object"]);
+export const DECLARATION_SOURCES = Object.freeze(["stylesheet", "style-block", "css-template", "js-object"]);
+/** Sources of a declaration rule that does not list `sources`. `css-template` (CSS-in-JS tagged templates) is opt-in. */
+export const DEFAULT_DECLARATION_SOURCES = Object.freeze(["stylesheet", "style-block", "js-object"]);
+const ruleSourcesOf = (rule) => rule.sources || DEFAULT_DECLARATION_SOURCES;
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -171,7 +176,7 @@ export function declarationPropertyFilter(sources = DECLARATION_SOURCES) {
   const out = new Set();
   const probe = { filePath: "", scales: null, matchScale: () => null, hasTextContent: () => true, report() {} };
   for (const rule of REGISTRY.values()) {
-    if (rule.sources && !rule.sources.some((x) => sources.includes(x))) continue;
+    if (!ruleSourcesOf(rule).some((x) => sources.includes(x))) continue;
     const created = rule.create(probe) || {};
     if (typeof created.declaration !== "function") continue;
     if (!rule.properties) return null;
@@ -206,7 +211,7 @@ function createHandlers(surface, host, ruleIds = []) {
   const hostSources = Array.isArray(host.sources) ? host.sources : DECLARATION_SOURCES;
   for (const rule of REGISTRY.values()) {
     const { id, tier, defaultLevel } = rule.meta;
-    if (surface === "declaration" && rule.sources && !rule.sources.some((x) => hostSources.includes(x))) continue;
+    if (surface === "declaration" && !ruleSourcesOf(rule).some((x) => hostSources.includes(x))) continue;
     if (typeof host.ruleFilter === "function" && !host.ruleFilter(rule)) continue;
     const created = rule.create({
       filePath: host.filePath,
@@ -241,7 +246,7 @@ function createHandlers(surface, host, ruleIds = []) {
       const handle = created[surface];
       // A declaration rule only sees its own `properties` and `sources`: the scanner collects the union for all rules.
       const props = surface === "declaration" && rule.properties ? new Set(rule.properties) : null;
-      const srcs = surface === "declaration" && rule.sources ? rule.sources : null;
+      const srcs = surface === "declaration" ? ruleSourcesOf(rule) : null;
       const wrapped = props || srcs ? (decl) => (!props || props.has(decl.property)) && (!srcs || srcs.includes(decl.source)) && handle(decl) : (x) => handle(x);
       if (surface === "element" && rule.components) wrapped.components = true;
       handlers.push(wrapped);
@@ -336,6 +341,17 @@ async function runSelfTest() {
   jsVisit({ property: "color", value: "x", line: 4, source: "js-object" }); // not in the rule's properties
   jsVisit({ property: "mask-type", value: "x", line: 3, source: "js-object" });
   assert.deepEqual(jsOnly.filter((f) => f.ruleId === "acme/js-only").map((f) => [f.line, f.message]), [[3, "js-object"]]);
+  // css-template is opt-in: a rule without `sources` is not fed CSS-in-JS template declarations; one that lists it is.
+  REGISTRY.set("acme/any-source", defineRule({ meta: { ...meta, id: "acme/any-source" }, properties: ["mask-type"], create: (ctx) => ({ declaration: (d) => ctx.report({ decl: d, message: d.source }) }) }));
+  REGISTRY.set("acme/tpl", defineRule({ meta: { ...meta, id: "acme/tpl" }, properties: ["mask-type"], sources: ["css-template"], create: (ctx) => ({ declaration: (d) => ctx.report({ decl: d, message: d.source }) }) }));
+  const tplFindings = [];
+  const tplVisit = declarationVisitor({ filePath: "s.tsx", findings: tplFindings, lineOf: () => 1, sources: ["css-template"] });
+  assert.ok(tplVisit.ruleIds.includes("acme/tpl") && !tplVisit.ruleIds.includes("acme/any-source"), "only rules that list css-template are run on templates");
+  tplVisit({ property: "mask-type", value: "x", line: 2, source: "css-template" });
+  assert.deepEqual(tplFindings.map((f) => f.ruleId), ["acme/tpl"]);
+  assert.ok(declarationPropertyFilter(["css-template"]).has("mask-type"));
+  REGISTRY.delete("acme/any-source");
+  REGISTRY.delete("acme/tpl");
   REGISTRY.delete("acme/js-only");
   assert.throws(
     () => registerRule(Object.freeze({ meta: Object.freeze({ ...meta, id: "InvalidRuleId", tier: "bogus" }), create: () => ({}) })),

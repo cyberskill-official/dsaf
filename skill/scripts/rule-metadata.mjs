@@ -581,6 +581,22 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.5",
   },
+  "dsaf/design-md-invalid-color": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A DESIGN.md color whose value is not a color (a hex with a non-hex digit, a 5-digit hex, an unquoted hex read as a YAML comment) gives agents and exporters no usable color, and every component that references it inherits the defect.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.5",
+  },
+  "dsaf/design-md-duplicate-key": {
+    basis: "design-system",
+    standards: [],
+    rationale: "YAML forbids a key twice in one mapping and parsers disagree on which value wins, so a DESIGN.md with a repeated key carries two conflicting definitions of the same token.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.5",
+  },
   "dsaf/ci-soft-skip": {
     basis: "meta",
     standards: [],

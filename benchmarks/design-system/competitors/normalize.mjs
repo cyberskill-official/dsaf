@@ -1,6 +1,6 @@
 // Normalizers from each competitor's JSON report to the benchmark's finding shape:
 //   { file: corpus-relative path, line: number, rule: string, severity: "error" | "warning" | "note" }
-// Ported from the 2026-12-12 measurement harness. Each function takes the parsed report and the absolute path of the
+// Ported from the 2026-12-12 measurement scripts. Each function takes the parsed report and the absolute path of the
 // corpus copy the tool ran on (used only to turn character offsets into line numbers).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

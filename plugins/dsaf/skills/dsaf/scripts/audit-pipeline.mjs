@@ -23,7 +23,7 @@ import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
@@ -99,9 +99,10 @@ export function resolveScopedDir(target, rawScope) {
   return { normScope: safeRel, scopedDir: join(target, safeRel) };
 }
 
-// `isRunOutput(absPath)` names this run's own output files; they and every file carrying DSAF's generator marker
-// (config.mjs isDsafGeneratedFile) are left out of discovery and listed, by path relative to the root, in `__generated`.
-function walkWorkspace(absRoot, { isRunOutput = () => false } = {}) {
+// `isRunOutput(absPath)` names this run's own output files; they and every file config.mjs classifyDsafGeneratedFile shows
+// to be DSAF output (`outDirs` are this run's output directories) are left out of discovery and listed, by path relative
+// to the root, in `__generated`. Those of them not under this run's output (`__generatedUnanalysed`) count as not analysed.
+function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
   const safeReal = (p) => {
@@ -124,6 +125,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false } = {}) {
   const symFiles = [];
   const failed = [];
   const generated = [];
+  const generatedUnanalysed = [];
 
   while (queue.length > 0 || symQueue.length > 0) {
     let dir;
@@ -182,8 +184,14 @@ function walkWorkspace(absRoot, { isRunOutput = () => false } = {}) {
       if (!isFile) continue;
       const fileReal = resolvedReal || join(dirReal, entry.name);
       if (!isWithinRoot(fileReal)) continue;
-      if (isRunOutput(full, fileReal) || isDsafGeneratedFile(full)) {
+      if (isRunOutput(full, fileReal)) {
         generated.push(rel);
+        continue;
+      }
+      const dsafOutput = classifyDsafGeneratedFile(full, { outDirs });
+      if (dsafOutput) {
+        generated.push(rel);
+        if (!dsafOutput.underRunOutput) generatedUnanalysed.push(rel);
         continue;
       }
       const ext = extname(entry.name).toLowerCase();
@@ -195,6 +203,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false } = {}) {
   const combined = files.concat(symFiles);
   Object.defineProperty(combined, "__failed", { value: failed, enumerable: false });
   Object.defineProperty(combined, "__generated", { value: generated, enumerable: false });
+  Object.defineProperty(combined, "__generatedUnanalysed", { value: generatedUnanalysed, enumerable: false });
   return combined;
 }
 
@@ -367,9 +376,9 @@ export const PERSONA_GROUP_PATTERNS = [
   ["theme-runtime", /(runtime-dark-light-patch|runtime-theme-scope-leak)/, /contrast|dark|token|conformance|low-vision|theme/],
   ["i18n-text", /runtime-diacritic-clip|bilingual-parity-gap/, /international|localization|rtl|diacritic|typography|conformance/],
   ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
-  ["brand", /(design-md-contrast-fail|design-md-broken-ref|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
+  ["brand", /(design-md-contrast-fail|design-md-broken-ref|design-md-invalid-color|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
   ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
-  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
   ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
   ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
   ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],
@@ -1118,7 +1127,7 @@ export function runAuditPipeline(optsArg = {}) {
             runOutputDirs.some((d) => isSameOrUnder(d, p)) ||
             (outDirKeys.has(normCmpPath(dirname(p))) && /^annotated-.*\.png$/i.test(basename(p))))
       );
-    const workspaceFiles = walkWorkspace(target, { isRunOutput });
+    const workspaceFiles = walkWorkspace(target, { isRunOutput, outDirs: outDir ? [resolve(outDir), canonicalizeOutputPath(resolve(outDir))] : [] });
     const recon = analyzeDirectory(scopedDir, { precollectedFiles: workspaceFiles, readText });
     let rootRecon = null;
     if (normScope) {
@@ -1433,6 +1442,19 @@ export function runAuditPipeline(optsArg = {}) {
       const allGenerated = [...(hookRes.files.generated || []), ...generatedInScope].sort((a, b) => a.localeCompare(b, "en"));
       hookRes.files.generatedCount = (hookRes.files.generatedCount || 0) + generatedInScope.length;
       hookRes.files.generated = allGenerated.slice(0, 200);
+    }
+    // A file shown to be DSAF output but not under this run's output directory was still not analysed: it is listed in
+    // files.skipped (reason `dsaf-output`), so coverage is partial and --fail-on-unanalysed fails on it.
+    const generatedUnanalysedInScope = (workspaceFiles.__generatedUnanalysed || [])
+      .filter((rel) => !normScope || rel.startsWith(`${normScope}/`))
+      .map((rel) => (normScope ? rel.slice(normScope.length + 1) : rel));
+    if (generatedUnanalysedInScope.length > 0) {
+      const skippedNow = Array.isArray(hookRes.files.skipped) ? hookRes.files.skipped : [];
+      const known = new Set(skippedNow.map((x) => x && x.path));
+      const added = generatedUnanalysedInScope.filter((rel) => !known.has(rel)).map((rel) => ({ path: rel, reason: "dsaf-output" }));
+      hookRes.files.skipped = [...skippedNow, ...added].sort((a, b) => String(a.path).localeCompare(String(b.path), "en")).slice(0, 200);
+      hookRes.files.skippedCount = (hookRes.files.skippedCount || 0) + added.length;
+      hookRes.files.generatedUnanalysedCount = generatedUnanalysedInScope.length;
     }
     textCacheHandle.clear();
     workspaceFiles.length = 0;
@@ -2129,7 +2151,10 @@ export function renderCheckSummary(summary) {
     const notAnalysed = [...(cov.failed || []), ...(cov.skipped || [])];
     lines.push(
       `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${cov.excludedCount} excluded by default patterns` +
-        (cov.generatedCount > 0 ? ` · ${cov.generatedCount} DSAF report file${cov.generatedCount === 1 ? "" : "s"} ignored` : "") +
+        (cov.generatedCount > 0
+          ? ` · ${cov.generatedCount} DSAF report file${cov.generatedCount === 1 ? "" : "s"} ignored` +
+            (cov.generatedUnanalysedCount > 0 ? ` (${cov.generatedUnanalysedCount} outside this run's output, counted as not analysed)` : "")
+          : "") +
         (cov.analysed === 0 ? " — NO UI FILES WERE ANALYSED; this is not a pass on your code" : "")
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);

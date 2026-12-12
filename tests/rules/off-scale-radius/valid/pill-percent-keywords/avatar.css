@@ -1,0 +1,4 @@
+.avatar { border-radius: 50%; }
+.chip { border-radius: 9999px; }
+.flat { border-radius: 0; }
+.inherit { border-radius: inherit; }

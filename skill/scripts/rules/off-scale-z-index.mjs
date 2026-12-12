@@ -18,7 +18,7 @@ export default defineRule({
     domains: ["css", "html"],
   },
   properties: ["z-index"],
-  sources: ["stylesheet", "style-block"],
+  sources: ["stylesheet", "style-block", "css-template"],
   create(context) {
     return {
       declaration(decl) {

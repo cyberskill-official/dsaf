@@ -571,6 +571,66 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const nestedPrimaryMd = join(scratch, "nested-primary-DESIGN.md");
       writeFileSync(nestedPrimaryMd, '---\ncolors:\n  light:\n    primary: "#1D4ED8"\n  dark:\n    primary: "#60A5FA"\n---\n# Nested\n');
       assert.equal(auditDesignMd(nestedPrimaryMd).findings.some((f) => f.ruleId === "dsaf/design-md-missing-primary"), false, "light/dark primary counts");
+
+      // dsaf/design-md-invalid-color (experimental Floor) and dsaf/design-md-duplicate-key (experimental Reflex).
+      const badMd = join(scratch, "bad-DESIGN.md");
+      writeFileSync(
+        badMd,
+        [
+          "---",
+          "colors:",
+          '  primary: "#1d4ed8"',
+          '  on-primary: "#ffffff"',
+          '  surface: "#f7f9fag"',
+          '  text: "#1b2a33"',
+          '  text: "#0b1115"',
+          "  unq: #0f172a",
+          "  unqbad: #f7f9fag",
+          '  danger: "rgb(300, 0, 0)"',
+          '  canvas: "#ffffff"',
+          "components:",
+          "  card:",
+          '    backgroundColor: "{colors.surface}"',
+          '    textColor: "{colors.text}"',
+          "  alert:",
+          '    backgroundColor: "{colors.canvas}"',
+          '    textColor: "{colors.danger}"',
+          "typography:",
+          "  text: { fontFamily: Inter, fontFamily: Roboto }",
+          "---",
+          "# Bad",
+          "",
+        ].join("\n")
+      );
+      const badAudit = auditDesignMd(badMd, { specOnly: true });
+      const invalid = badAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
+      assert.deepEqual(invalid.map((f) => [f.path, f.line]), [["colors.surface", 5], ["colors.unqbad", 9], ["colors.danger", 10]], `invalid colors: ${JSON.stringify(invalid)}`);
+      assert.ok(invalid.every((f) => f.tier === "floor" && f.severity === "error"));
+      assert.match(invalid[0].message, /"#f7f9fag" \(hex color with non-hex characters\)/);
+      assert.match(invalid[1].message, /YAML reads it as a comment/);
+      assert.equal(badAudit.passed, true, "an experimental rule reports but does not fail the audit");
+      assert.equal(badAudit.findings.some((f) => f.ruleId === "dsaf/design-md-contrast-fail"), false, "no contrast from an invalid color");
+      assert.equal(badAudit.contrast.checks.some((c) => c.component === "card" || c.component === "alert"), false, "component pairs with an invalid color are skipped");
+      assert.equal(badAudit.contrast.checks.some((c) => c.bgKey === "surface" || c.fgKey === "danger"), false, "semantic pairs with an invalid color are skipped");
+      const dups = badAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-duplicate-key");
+      assert.deepEqual(dups.map((f) => [f.path, f.line]), [["colors.text", 7], ["typography.text.fontFamily", 20]], `duplicate keys: ${JSON.stringify(dups)}`);
+      assert.match(dups[0].message, /Duplicate key 'text' in 'colors' \(first defined at line 6\)/);
+      assert.ok(dups.every((f) => f.tier === "reflex" && f.severity === "warning"));
+
+      const cleanMd = join(scratch, "clean-dup-DESIGN.md");
+      writeFileSync(
+        cleanMd,
+        '---\ncolors:\n  primary: "#1d4ed8"\n  a3: \'#fff\'\n  a4: "#ffff"\n  a8: #1d4ed8cc # unquoted\n  light:\n    text: "#0f172a"\n  dark:\n    text: "#e2e8f0"\ntypography:\n  primary:\n    fontFamily: Inter\nbreakpoints:\n  - name: sm\n    width: 375px\n  - name: md\n    width: 768px\n---\n# Clean\n'
+      );
+      const cleanAudit = auditDesignMd(cleanMd);
+      assert.equal(cleanAudit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color" || f.ruleId === "dsaf/design-md-duplicate-key"), false, `clean: ${JSON.stringify(cleanAudit.findings.filter((f) => /invalid-color|duplicate-key/.test(f.ruleId)))}`);
+
+      const tableMd = join(scratch, "table-dup-DESIGN.md");
+      writeFileSync(tableMd, "# T\n\n## Color Palette\n\n| Role | Value |\n|---|---|\n| Primary | #1d4ed8 |\n| Ink | #0f172a |\n| Primary | #2563eb |\n\n| Role | Value |\n|---|---|\n| Primary | #93c5fd |\n");
+      const tableDups = auditDesignMd(tableMd).findings.filter((f) => f.ruleId === "dsaf/design-md-duplicate-key");
+      assert.equal(tableDups.length, 1, `Schema B: one conflicting row in one table: ${JSON.stringify(tableDups)}`);
+      assert.equal(tableDups[0].line, 9);
+      assert.match(tableDups[0].message, /'Primary' is defined twice in the same table: #2563eb here and #1d4ed8 at line 7/);
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

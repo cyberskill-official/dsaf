@@ -176,6 +176,8 @@ export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/design-md-orphan-token": { domains: ["design-md"] },
   "dsaf/design-md-token-like-ignored": { domains: ["design-md"] },
   "dsaf/design-md-missing-primary": { domains: ["design-md"] },
+  "dsaf/design-md-invalid-color": { domains: ["design-md"] },
+  "dsaf/design-md-duplicate-key": { domains: ["design-md"] },
   "dsaf/design-md-section-order": { domains: ["design-md"] },
   "dsaf/token-cvd-indistinct": { domains: ["tokens", "design-md"] },
   "dsaf/token-grade-contrast": { domains: ["tokens"] },
