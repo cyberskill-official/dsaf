@@ -2337,8 +2337,8 @@ async function runSelfTest() {
     selfTest = await import("./audit-pipeline-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-pipeline-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf audit --self-test needs audit-pipeline-selftest.mjs next to audit-pipeline.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf audit --self-test needs audit-pipeline-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     PIPELINE_MODULE_URL: import.meta.url,

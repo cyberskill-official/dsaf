@@ -11740,8 +11740,8 @@ async function runSelfTest() {
     selfTest = await import("./generate-guardrails-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("generate-guardrails-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf guardrails --self-test needs generate-guardrails-selftest.mjs next to generate-guardrails.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf guardrails --self-test needs generate-guardrails-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     GUARDRAILS_MODULE_URL: import.meta.url,

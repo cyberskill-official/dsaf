@@ -28,11 +28,9 @@ const REQUIRED_FILES = [
   "references/preview-shell-contract.md",
   "resources/preview-shell.html",
   "scripts/audit-pipeline.mjs",
-  "scripts/audit-pipeline-selftest.mjs",
   "scripts/command-manifest.mjs",
   "scripts/version.mjs",
   "scripts/ds-manifest.mjs",
-  "scripts/ds-manifest-selftest.mjs",
   "scripts/rule-metadata.mjs",
   "scripts/config.mjs",
   "scripts/waivers.mjs",
@@ -48,49 +46,43 @@ const REQUIRED_FILES = [
   "scripts/rules/index.mjs",
   "scripts/js-style-objects.mjs",
   "scripts/setup.mjs",
-  "scripts/setup-selftest.mjs",
   "scripts/update-check.mjs",
   "scripts/update.mjs",
-  "scripts/update-selftest.mjs",
   "scripts/generate-html-report.mjs",
-  "scripts/generate-html-report-selftest.mjs",
   "scripts/generate-personas.mjs",
   "scripts/fix-floor.mjs",
-  "scripts/fix-floor-selftest.mjs",
   "scripts/token-fix.mjs",
   "scripts/mcp-server.mjs",
-  "scripts/mcp-server-selftest.mjs",
   "scripts/recon.mjs",
-  "scripts/recon-selftest.mjs",
   "scripts/audit-tokens.mjs",
-  "scripts/audit-tokens-selftest.mjs",
   "scripts/audit-adoption.mjs",
-  "scripts/audit-adoption-selftest.mjs",
   "scripts/audit-design-md.mjs",
-  "scripts/audit-design-md-selftest.mjs",
   "scripts/audit-craft-slop.mjs",
-  "scripts/audit-craft-slop-selftest.mjs",
   "scripts/audit-figma-diff.mjs",
-  "scripts/audit-figma-diff-selftest.mjs",
   "scripts/audit-runtime.mjs",
-  "scripts/audit-runtime-selftest.mjs",
   "scripts/compute-scorecard.mjs",
-  "scripts/compute-scorecard-selftest.mjs",
   "scripts/audit-diff.mjs",
-  "scripts/audit-diff-selftest.mjs",
   "scripts/classify-visual-diff.mjs",
-  "scripts/classify-visual-diff-selftest.mjs",
   "scripts/generate-guardrails.mjs",
-  "scripts/generate-guardrails-selftest.mjs",
   "scripts/ci-report.mjs",
-  "scripts/ci-report-selftest.mjs",
   "scripts/dsaf-hook.mjs",
-  "scripts/dsaf-hook-selftest.mjs",
   "scripts/install-skill.mjs",
   "scripts/doctor.mjs",
-  "scripts/doctor-selftest.mjs",
   "scripts/check-integrity.mjs",
 ];
+
+/**
+ * The sibling self-test suite a script loads for --self-test (`await import("./<name>-selftest.mjs")`), or null.
+ * The suites are development assets: a repository checkout must have every one, the published package ships none.
+ */
+export function selfTestSuiteOf(scriptSource) {
+  return /\bimport\(\s*"\.\/([a-z0-9][a-z0-9-]*-selftest\.mjs)"\s*\)/.exec(String(scriptSource))?.[1] ?? null;
+}
+
+/** True inside a repository checkout (the repository verifier sits next to skill/), false in an npm install or an installed skill copy. */
+export function isRepositoryCheckout(skillDir = SKILL_DIR) {
+  return existsSync(resolve(skillDir, "../scripts/verify-repo.mjs"));
+}
 
 /**
  * Rule files that `rules/index.mjs` registers (`export { default as x } from "./<file>.mjs";`), as skill-relative paths.
@@ -237,11 +229,13 @@ function main() {
     process.on("exit", (code) => {
       if (code !== 0 && code !== 1) return;
       if (code === 1 && steps.length > 0) steps[steps.length - 1].status = "failed";
-      const doc = { schema: "dsaf-integrity/1", version: INTEGRITY_VERSION, passed: code === 0, steps, selfTests, error: code === 0 ? null : { message: error || "integrity check failed" } };
+      const doc = { schema: "dsaf-integrity/1", version: INTEGRITY_VERSION, passed: code === 0, steps, selfTests, selfTestsSkipped, error:code === 0 ? null : { message: error || "integrity check failed" } };
       writeSync(1, JSON.stringify(doc, null, 2) + "\n");
     });
   }
   const selfTests = [];
+  const selfTestsSkipped = [];
+  const repoCheckout = isRepositoryCheckout();
 
   console.log("==> [1/4] Checking required Tier 1 files & SKILL.md frontmatter...");
   for (const rel of REQUIRED_FILES) {
@@ -250,6 +244,17 @@ function main() {
       console.error(`ERROR: missing required file skill/${rel}`);
       process.exit(1);
     }
+  }
+  // Self-test suites are required in a repository checkout only; the published package leaves them out.
+  const missingSuites = new Set();
+  for (const name of readdirSync(SCRIPT_DIR).filter((n) => n.endsWith(".mjs") && !n.endsWith("-selftest.mjs")).sort()) {
+    const suite = selfTestSuiteOf(readFileSync(join(SCRIPT_DIR, name), "utf8"));
+    if (!suite || existsSync(join(SCRIPT_DIR, suite))) continue;
+    if (repoCheckout) {
+      console.error(`ERROR: missing required file skill/scripts/${suite} (the --self-test suite of ${name})`);
+      process.exit(1);
+    }
+    missingSuites.add(name);
   }
   const ruleFiles = registeredRuleFiles(readFileSync(join(SKILL_DIR, "scripts/rules/index.mjs"), "utf8"));
   for (const rel of ruleFiles) {
@@ -350,6 +355,10 @@ function main() {
     "update-check.mjs",
     "update.mjs",
   ]) {
+    if (missingSuites.has(script)) {
+      selfTestsSkipped.push(script);
+      continue;
+    }
     const res = spawnSync(process.execPath, [join(SCRIPT_DIR, script), "--self-test"], { encoding: "utf8" });
     if (!values.json) process.stdout.write(res.stdout || "");
     process.stderr.write(res.stderr || "");
@@ -358,6 +367,10 @@ function main() {
       console.error(`ERROR: ${script} --self-test failed with exit ${res.status}`);
       process.exit(1);
     }
+  }
+
+  if (selfTestsSkipped.length > 0) {
+    console.log(`Skipped the --self-test of ${selfTestsSkipped.length} scripts: their suites are not part of the published package (run them from a repository checkout).`);
   }
 
   const binCliPath = resolve(SKILL_DIR, "../bin/dsaf.mjs");

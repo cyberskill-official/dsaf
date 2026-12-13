@@ -2535,7 +2535,14 @@ if (isEntrypoint) {
         process.exit(0);
       }
       if (values["self-test"]) {
-        const { runMcpSelfTest } = await import("./mcp-server-selftest.mjs");
+        let runMcpSelfTest;
+        try {
+          ({ runMcpSelfTest } = await import("./mcp-server-selftest.mjs"));
+        } catch (err) {
+          if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("mcp-server-selftest.mjs")) throw err;
+          console.error("ERROR: dsaf mcp --self-test needs mcp-server-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+          process.exit(2);
+        }
         process.exit(
           await runMcpSelfTest({
             canonPathSimple,

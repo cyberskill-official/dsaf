@@ -1588,8 +1588,8 @@ async function runSelfTest() {
     selfTest = await import("./ds-manifest-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("ds-manifest-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf ds-manifest --self-test needs ds-manifest-selftest.mjs next to ds-manifest.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf ds-manifest --self-test needs ds-manifest-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     DS_MANIFEST_MODULE_URL: import.meta.url,

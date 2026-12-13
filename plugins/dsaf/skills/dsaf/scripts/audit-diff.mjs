@@ -1190,8 +1190,8 @@ async function runSelfTest() {
     selfTest = await import("./audit-diff-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-diff-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf diff --self-test needs audit-diff-selftest.mjs next to audit-diff.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf diff --self-test needs audit-diff-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     DIFF_MODULE_URL: import.meta.url,

@@ -275,7 +275,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and safe replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
 | `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
-| `dsaf integrity` | Run skill payload integrity checks and embedded self-tests. |
+| `dsaf integrity` | Run skill payload integrity checks and the self-tests (the full set runs from a repository checkout). |
 
 ### Design systems, tokens, and component adoption
 
@@ -335,7 +335,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 ## Development
 
-The published npm package (`package.json#files`) ships only `bin/`, `skill/`, `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
+The published npm package (`package.json#files`) ships only `bin/`, `skill/` (without the `skill/scripts/*-selftest.mjs` self-test suites), `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
 
 Run the full integrity suite (roughly eight minutes on a recent laptop, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
 

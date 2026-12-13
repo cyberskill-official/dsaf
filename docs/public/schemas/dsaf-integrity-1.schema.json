@@ -66,6 +66,13 @@
         }
       }
     },
+    "selfTestsSkipped": {
+      "description": "Scripts whose --self-test was not run because their suite is not part of the published package. Absent or empty in a repository checkout.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "error": {}
   },
   "additionalProperties": true

@@ -21,6 +21,8 @@ const ICON_SRC = join(REPO_ROOT, "docs", "public", "assets", "plugin-icon.png");
 
 const TIER1_ITEMS = ["SKILL.md", "references", "resources", "scripts"];
 const SKIP_NAMES = new Set([".DS_Store", "__pycache__", "node_modules"]);
+// The --self-test suites (skill/scripts/*-selftest.mjs) are development assets: the plugin, like the npm package, leaves them out.
+const SELF_TEST_SUITE_RE = /^skills\/dsaf\/scripts\/[^/]+-selftest\.mjs$/;
 const KEYWORDS = ["design-system", "ux-audit", "ui-audit", "accessibility", "wcag", "apca", "design-tokens", "figma"];
 
 function normalizeRepoUrl(rawRepo) {
@@ -39,7 +41,7 @@ function collectSkillEntries(absDir, relBase, out) {
   }
   if (!lst.isDirectory()) return;
   for (const name of readdirSync(absDir).sort()) {
-    if (SKIP_NAMES.has(name)) continue;
+    if (SKIP_NAMES.has(name) || SELF_TEST_SUITE_RE.test(`${relBase}/${name}`)) continue;
     collectSkillEntries(join(absDir, name), `${relBase}/${name}`, out);
   }
 }

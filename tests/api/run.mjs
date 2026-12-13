@@ -202,6 +202,32 @@ console.log(r("@cyberskill/dsaf/package.json").version === (await import("@cyber
   assert.match(cli.stdout, /^dsaf v\d/);
 });
 
+// The --self-test suites stay in the repository: the installed package has none, and asking for one fails in one line with exit 2.
+test("self-test suites are not installed and --self-test says so in one line", () => {
+  const pkg = join(app, "node_modules/@cyberskill/dsaf");
+  const scripts = readdirSync(join(pkg, "skill/scripts"));
+  assert.deepEqual(scripts.filter((n) => n.endsWith("-selftest.mjs")), [], "no *-selftest.mjs may be installed");
+  assert.ok(scripts.includes("dsaf-hook.mjs") && scripts.includes("mcp-server.mjs"), "the scripts themselves stay installed");
+  const env = { ...process.env, DSAF_NO_UPDATE_CHECK: "1" };
+  for (const args of [["hook", "--self-test"], ["mcp", "--self-test"], ["doctor", "--self-test"]]) {
+    const res = spawnSync(process.execPath, [join(pkg, "bin/dsaf.mjs"), ...args], { cwd: app, encoding: "utf8", env });
+    assert.equal(res.status, 2, `dsaf ${args.join(" ")}: ${res.stderr}`);
+    const lines = res.stderr.trim().split("\n");
+    assert.equal(lines.length, 1, `dsaf ${args.join(" ")} must print one line, got: ${res.stderr}`);
+    assert.match(lines[0], /^ERROR: dsaf \w+ --self-test needs [\w-]+-selftest\.mjs, and the self-test suites are not part of the published package\. Run them from a repository checkout/);
+  }
+  const direct = spawnSync(process.execPath, [join(pkg, "skill/scripts/ci-report.mjs"), "--self-test"], { cwd: app, encoding: "utf8", env });
+  assert.equal(direct.status, 2, direct.stderr);
+  assert.doesNotMatch(direct.stderr, /\n\s+at /, "no stack trace");
+  // An install is not a broken install: `dsaf integrity` passes and lists the suites it could not run.
+  const integrity = spawnSync(process.execPath, [join(pkg, "bin/dsaf.mjs"), "integrity", "--json"], { cwd: app, encoding: "utf8", env: { ...env, DSAF_OFFLINE: "" } });
+  assert.equal(integrity.status, 0, integrity.stderr);
+  const doc = JSON.parse(integrity.stdout);
+  assert.equal(doc.passed, true);
+  assert.ok(doc.selfTestsSkipped.includes("dsaf-hook.mjs") && doc.selfTestsSkipped.includes("mcp-server.mjs"), JSON.stringify(doc.selfTestsSkipped));
+  assert.ok(doc.selfTests.some((t) => t.script === "config.mjs" && t.passed), "inline self-tests still run");
+});
+
 // Project custom rules (customRules in dsaf.config.json, docs/custom-rules.md), end to end through the installed package.
 test("custom rules: matchers, scope, gate profiles, overrides, ignores, reports, jobs, cache and invalid configs", () => {
   const pkg = join(app, "node_modules/@cyberskill/dsaf");
