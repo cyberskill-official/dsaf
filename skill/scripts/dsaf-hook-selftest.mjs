@@ -7447,6 +7447,8 @@ export function runSelfTest({
         [".a:focus { outline: none; color: #1d4ed8; }\n", "fbg-color-only.css"],
         [".a:focus { outline: none; text-decoration: none; }\n", "fbg-text-decoration.css"],
         [".a:focus { outline: none; box-shadow: none; }\n", "fbg-box-shadow-none.css"],
+        ['const B = styled.button({ background: "white", "&:focus": { outline: "none", backgroundColor: "#fff" } });\n', "fbg-object-same-as-base.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n.fx { background: white; }\n.fx:focus { background: #FFF; }\n</style>\n', "fbg-companion-same-as-base.svelte"],
         ["const B = styled.button`\n  &:focus { outline: none; background: transparent; }\n`;\n", "fbg-styled-transparent.tsx"],
       ]) {
         assert.equal(outlineHits(src, fn), 1, `focus background that draws nothing (or no focus state) must still fail: ${fn}`);
@@ -7542,6 +7544,15 @@ export function runSelfTest({
         assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion class drawing the ring on the removal's targets in every definition covers it");
         put("src/styles/style-c-steps.css", ".style-c .cn-steps { @apply focus-visible:ring-2; }\n");
         assert.equal(dirHits(projDir, { config: projCfg }), 1, "a definition that rings the element itself, not the targets, vetoes the companion");
+        rmSync(join(projDir, "src/ui/steps.tsx"));
+        // A companion .name:focus background is compared with the .name background of the same stylesheet; a base set
+        // only in another stylesheet is unknown, and the focus background then counts (lenient).
+        put("src/ui/save.tsx", 'export const S = () => <button className="cn-save outline-none">Save</button>;\n');
+        put("src/styles/save.css", ".cn-save { background: white; }\n.cn-save:focus { background-color: #fff; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "companion focus background equal to the base background of the same stylesheet does not cover");
+        put("src/styles/save.css", ".cn-save:focus { background-color: #fff; }\n");
+        put("src/styles/save-base.css", ".cn-save { background: white; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion focus background with the base in another stylesheet stays covering (base unknown)");
       } finally {
         rmSync(projDir, { recursive: true, force: true });
       }

@@ -10044,7 +10044,9 @@ function companionTargetText(txt) {
  * removal, `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1
  * when a `.name:focus(-visible)` rule draws an indicator, and `targetTexts` holds one companionTargetText per `@apply`
  * definition (sorted, so the index does not depend on file order). One pass over the blocks, one anchored match per
- * selector.
+ * selector. A `.name:focus(-visible)` rule that sets a background is compared with the `.name` rules of the same block
+ * list (hasFocusBackgroundIndicator): a focus background equal to the base one is no indicator. A base background set
+ * only in another stylesheet stays unknown, and the focus background then counts.
  */
 export function addCompanionClassDefs(blocks, acc) {
   for (const b of blocks || []) {
@@ -10065,7 +10067,7 @@ export function addCompanionClassDefs(blocks, acc) {
     }
     let entry = acc.get(name);
     if (isFocus) {
-      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) {
+      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel, blocks, b)) {
         if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
         entry[3] = 1;
       }
@@ -19592,7 +19594,7 @@ function createCssInJsObjectScanners(styleScan) {
               const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
               if (
                 hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) ||
-                hasFocusBackgroundIndicator(entSelfBody, node.selector) ||
+                hasFocusBackgroundIndicator(entSelfBody, node.selector, group.objBlocks, blkObj) ||
                 safeFromTree(node.selector, blkObj) ||
                 hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
               ) {
@@ -20030,7 +20032,7 @@ function createCssTemplateScanner(styleScan) {
                     : `${propName}: ${composedVal};`;
                 const evalBlk = { ...containingBlk, body: evalBody };
                 const borderSupp = safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(effSel, evalBlk) : {};
-                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel) && !safeFocus(effSel, evalBlk)) {
+                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel, cBlocks, containingBlk) && !safeFocus(effSel, evalBlk)) {
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),
