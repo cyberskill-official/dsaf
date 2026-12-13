@@ -74,7 +74,7 @@ function inheritedSafeDirectories(env) {
   for (const k of GIT_SCRUB_ENV_KEYS) if (k !== "GIT_CONFIG_SYSTEM") delete probeEnv[k];
   const out = [];
   for (const scope of env.GIT_CONFIG_NOSYSTEM ? ["--global"] : ["--system", "--global"]) {
-    const res = spawnSync("git", ["config", scope, "-z", "--get-all", "safe.directory"], { encoding: "utf8", env: probeEnv, cwd: tmpdir() });
+    const res = spawnSync("git", ["config", scope, "--includes", "-z", "--get-all", "safe.directory"], { encoding: "utf8", env: probeEnv, cwd: tmpdir() });
     if (res.error || res.status !== 0) continue;
     for (const v of String(res.stdout || "").split("\0").slice(0, -1)) if (!/[\r\n]/.test(v)) out.push(v);
   }
@@ -14972,9 +14972,6 @@ export const TOKEN_LINE_ONE_LEGACY_RULES = new Set([
   "dsaf/dtcg-invalid-dimension",
   "dsaf/dtcg-type-mismatch",
   "dsaf/dtcg-legacy-key",
-  "dsaf/dtcg-invalid-font-weight",
-  "dsaf/dtcg-invalid-composite",
-  "dsaf/dtcg-invalid-name",
   "dsaf/dtcg-contrast-fail",
   "dsaf/token-skeleton-contrast",
   "dsaf/token-syntax-contrast",
@@ -15461,9 +15458,20 @@ export function agentConfigDirIn(p) {
   for (let i = 0; i < parts.length; i++) {
     const key = agentSegKey(parts[i]);
     if (!AGENT_CONFIG_DIR_SET.has(key)) continue;
-    if (i + 2 < parts.length && agentSegKey(parts[i + 1]) === "worktrees" && parts[i + 2] && existsSync(join(at(i + 3), ".git"))) {
-      i += 2;
-      continue;
+    // An agent's worktree is a checkout of the project, not agent configuration: `.claude/worktrees/<name>`,
+    // `.cursor/worktrees/<repo>/<id>`, `.codex/worktrees/<id>/<repo>`. The scan goes on below the checkout's root.
+    if (i + 2 < parts.length && agentSegKey(parts[i + 1]) === "worktrees") {
+      let depth = 0;
+      for (let d = 1; d <= 3 && i + 1 + d < parts.length; d++) {
+        if (parts[i + 1 + d] && existsSync(join(at(i + 2 + d), ".git"))) {
+          depth = d;
+          break;
+        }
+      }
+      if (depth) {
+        i += 1 + depth;
+        continue;
+      }
     }
     if (key === ".github" && existsSync(join(at(i + 1), ".git")) && findGitRoot(at(i)) === null) continue;
     return parts[i];

@@ -8068,6 +8068,12 @@ export function runSelfTest({
           const ownerEnv = (cfg) => ({ ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1", GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: "1" });
           assert.notEqual(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(process.platform === "win32" ? "NUL" : "/dev/null") }).status, 0, "a checkout owned by someone else is refused");
           ok(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(globalCfg) }), "safe.directory from the global config is honoured");
+          // An entry in a file the global config includes counts too (`git config --global` skips includes unless asked).
+          const incCfg = join(scratch, "hostile-git", "inc.gitconfig");
+          const outerCfg = join(scratch, "hostile-git", "outer.gitconfig");
+          writeFileSync(incCfg, "[safe]\n\tdirectory = *\n");
+          writeFileSync(outerCfg, `[include]\n\tpath = ${incCfg.replace(/\\/g, "/")}\n`);
+          ok(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(outerCfg) }), "safe.directory from an included file is honoured");
         }
       }
     }
@@ -8090,6 +8096,15 @@ export function runSelfTest({
       assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/wt1/dsaf-report")), null);
       assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/wt1/.claude/commands")), ".claude");
       assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/nogit/out")), ".claude", "a worktrees entry without .git is configuration");
+      // Other agents nest the checkout one level deeper: `.cursor/worktrees/<repo>/<id>`, `.codex/worktrees/<id>/<repo>`.
+      mkdirSync(join(ad, "home/.cursor/worktrees/myrepo/ab12/.git"), { recursive: true });
+      mkdirSync(join(ad, "home/.codex/worktrees/ab12/myrepo/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/ab12/dsaf-report")), null, "a Cursor worktree is a checkout");
+      assert.equal(agentConfigDirIn(join(ad, "home/.codex/worktrees/ab12/myrepo/dsaf-report")), null, "a Codex worktree is a checkout");
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/ab12/.cursor/rules")), ".cursor", "agent configuration inside the worktree is still refused");
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/dsaf-report")), ".cursor", "above the checkout it is still the agent's own directory");
+      mkdirSync(join(ad, "home/.cursor/worktrees/a/b/c/d/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/a/b/c/d/out")), ".cursor", "the checkout is looked for at most three levels below worktrees");
       // The organisation .github repository checked out on its own is a checkout; a .claude holding .git is not.
       mkdirSync(join(ad, "solo/.github/.git"), { recursive: true });
       mkdirSync(join(ad, "solo/.claude/.git"), { recursive: true });

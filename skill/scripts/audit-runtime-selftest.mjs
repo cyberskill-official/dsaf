@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -370,6 +370,10 @@ export async function runSelfTest({
       assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815)", behind: "oklch(0.623 0.214 259.815)", boxShadow: "none" }), { fill: false, shadow: false });
       assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815 / 0)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: false, shadow: false });
       assert.deepEqual(normalBoundaryOf({ bg: "color(srgb 0.2 0.4 0.9)", behind: "oklch(1 0 0)", boxShadow: "none" }), { fill: true, shadow: false });
+      // A gradient is a background-image: the background colour is transparent, and forced colors removes the gradient.
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: "linear-gradient(to right, rgb(99, 102, 241), rgb(147, 51, 234))" }), { fill: true, shadow: false }, "a gradient fill draws the shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: 'url("icon.png")' }), { fill: false, shadow: false }, "a url() image is kept by forced colors");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: "none" }), { fill: false, shadow: false });
     }
     assert.equal(evaluateRtlDiagnostics({ htmlDir: "ltr", htmlLang: "en", elements: [] }).applicable, false);
     const rtlMissing = evaluateRtlDiagnostics({ htmlDir: "", htmlLang: "ar", elements: [] });
@@ -1472,6 +1476,40 @@ export async function runSelfTest({
         writeValidatedBinaryFile(join(i6Proj, "hl.png"), i6Png, "--annotate-failures", [i6Proj]);
         assert.equal(readFileSync(i6HlOutside, "utf8"), "SECRET", "issue 6: a hard link at the output path must not carry the write outside");
         assert.deepEqual(readFileSync(join(i6Proj, "hl.png")), i6Png);
+      }
+      // A replaced file keeps its permission bits, and a file whose directory entry cannot be replaced (here: a
+      // directory without write permission, as with a single file bind-mounted into a container) is written in place,
+      // unless it has a second name. POSIX permissions only, and not as root, who may write anywhere.
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const i6Mode = join(i6Proj, "private.json");
+        writeFileSync(i6Mode, "old");
+        chmodSync(i6Mode, 0o600);
+        writeValidatedBinaryFile(i6Mode, Buffer.from("new"), "--out", [i6Proj]);
+        assert.equal(readFileSync(i6Mode, "utf8"), "new");
+        assert.equal(statSync(i6Mode).mode & 0o777, 0o600, "a replaced report keeps its permission bits");
+        const i6Ro = join(i6Proj, "ro");
+        mkdirSync(i6Ro);
+        writeFileSync(join(i6Ro, "report.json"), "a much longer old report");
+        writeFileSync(join(i6Outside, "victim.txt"), "SECRET");
+        let i6RoHard = true;
+        try {
+          linkSync(join(i6Outside, "victim.txt"), join(i6Ro, "linked.json"));
+        } catch {
+          i6RoHard = false;
+        }
+        chmodSync(i6Ro, 0o555);
+        try {
+          writeValidatedBinaryFile(join(i6Ro, "report.json"), Buffer.from("fresh"), "--out", [i6Proj]);
+          assert.equal(readFileSync(join(i6Ro, "report.json"), "utf8"), "fresh", "an existing report in a directory that takes no new files is written in place");
+          assert.throws(() => writeValidatedBinaryFile(join(i6Ro, "new.json"), Buffer.from("x"), "--out", [i6Proj]), /EACCES|EPERM/, "a new file there still fails");
+          if (i6RoHard) {
+            assert.throws(() => writeValidatedBinaryFile(join(i6Ro, "linked.json"), Buffer.from("x"), "--out", [i6Proj]), /hard-linked/, "the in-place write refuses a file with a second name");
+            assert.equal(readFileSync(join(i6Outside, "victim.txt"), "utf8"), "SECRET");
+          }
+        } finally {
+          chmodSync(i6Ro, 0o755);
+          rmSync(join(i6Outside, "victim.txt"), { force: true });
+        }
       }
       // Symlinks: skipped where the platform refuses to create them (Windows without the privilege).
       let i6SymOk = true;
@@ -3018,13 +3056,14 @@ export async function runSelfTest({
               const drawnHtml = join(scratch, "fc-drawn.html");
               writeFileSync(
                 drawnHtml,
-                '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Drawn controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}button{font:inherit;min-height:44px;margin:8px;padding:8px 16px}.ghost{border:none;background:#e2e8f0}.ring{border:0;background:transparent;box-shadow:0 0 0 1px #334155}.flat{border:0;background:transparent;box-shadow:0 0 #0000}.ok{border:0;background:oklch(0.623 0.214 259.815);color:#fff}#name{font-size:12px}</style></head><body><main><h1>Drawn controls</h1><button class="ghost">Ghost</button><button class="ring">Ring</button><button class="flat">Flat</button><button class="ok">Oklch</button><label>Name <input id="name" name="name"></label></main></body></html>\n'
+                '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Drawn controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}button{font:inherit;min-height:44px;margin:8px;padding:8px 16px}.ghost{border:none;background:#e2e8f0}.ring{border:0;background:transparent;box-shadow:0 0 0 1px #334155}.flat{border:0;background:transparent;box-shadow:0 0 #0000}.ok{border:0;background:oklch(0.623 0.214 259.815);color:#fff}.grad{border:0;background:linear-gradient(to right,#6366f1,#9333ea);color:#fff}#name{font-size:12px}</style></head><body><main><h1>Drawn controls</h1><button class="ghost">Ghost</button><button class="ring">Ring</button><button class="flat">Flat</button><button class="ok">Oklch</button><button class="grad">Gradient</button><label>Name <input id="name" name="name"></label></main></body></html>\n'
               );
               const drawnJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, drawnHtml, "--skip-shell-check", "--json", "--profile", "strict"], { encoding: "utf8" }).stdout);
               const fcLabels = (drawnJson.findings || []).filter((f) => f.ruleId === "dsaf/runtime-forced-colors" && f.kind === "missing-control-border").map((f) => f.label);
               assert.ok(fcLabels.includes("Ghost") && fcLabels.includes("Ring"), `fill-only and shadow-only buttons lose their shape under forced colors: ${JSON.stringify(fcLabels)}`);
               assert.ok(!fcLabels.includes("Flat"), "a button with no fill and a transparent zero shadow had no shape to lose");
               assert.ok(fcLabels.includes("Oklch"), `a fill-only button with an oklch fill still loses its shape: ${JSON.stringify(fcLabels)}`);
+              assert.ok(fcLabels.includes("Gradient"), `a button drawn by a gradient loses its shape: ${JSON.stringify(fcLabels)}`);
               assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
             }
 

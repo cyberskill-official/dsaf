@@ -7614,6 +7614,11 @@ export function runSelfTest({
         assert.equal(cappedRun.files.projectStylesheets.status, "file-only", "stylesheet cap reached: file-only");
         assert.match(cappedRun.files.projectStylesheets.reason, /more than \d+ stylesheets/);
         assert.deepEqual(outlineLines(cappedRun.active, null), [1], "stylesheet cap reached: the companion defined elsewhere is not seen");
+        // The text line appears next to an outline finding, and not on a file that has none.
+        const cappedText = spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/ui/button.tsx")], { encoding: "utf8" }).stdout;
+        assert.match(cappedText, /^DSAF_HOOK_PROJECT_STYLESHEETS: file-only \(more than \d+ stylesheets/m, "text output names the fallback next to the outline finding");
+        const cleanText = spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/many/s0.css")], { encoding: "utf8" }).stdout;
+        assert.doesNotMatch(cleanText, /DSAF_HOOK_PROJECT_STYLESHEETS/, "no fallback line on a file without an outline finding");
         const cappedPayload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: join(modeDir, "src/ui/button.tsx") }, cwd: modeDir });
         const cappedStdin = spawnSync(process.execPath, [hookCli, "stdin"], { input: cappedPayload, encoding: "utf8" }).stdout;
         assert.match(cappedStdin, /project stylesheets were not read for companion classes \(more than \d+ stylesheets/, "hook stdin says the project stylesheets were not read");
@@ -9938,6 +9943,24 @@ export function runSelfTest({
         [".a .b", ".a"],
         "ordinary nesting resolves as before"
       );
+      // An ordinary Sass list (9 parents x 8 states = 72 branches) is far below the bound: its real selectors are kept,
+      // so a cover written outside the nest still matches and no placeholder shows up in a message.
+      {
+        const parents = ["input", "select", "textarea", "button", ".btn", ".chip", ".tab", ".pill", ".link"];
+        const fp = join(scratch, "ordinary-list.scss");
+        writeFileSync(
+          fp,
+          `${parents.join(", ")} { &:focus, &:hover, &:active, &.is-on, &.is-off, &.x1, &.x2, &.x3 { outline: none; } }\n` +
+            `${parents.map((p) => `${p}:focus-visible`).join(", ")} { outline: 2px solid blue; }\n`
+        );
+        const covered = checkFile(fp, { tier: "all", config: null });
+        assert.equal(covered.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, "a 72-branch nested list keeps its cover from outside the nest");
+        writeFileSync(fp, `${parents.join(", ")} { &:focus, &:hover, &:active, &.is-on, &.is-off, &.x1, &.x2, &.x3 { outline: none; } }\n`);
+        const naked = checkFile(fp, { tier: "all", config: null });
+        assert.ok(naked.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), "the same list without a cover is reported");
+        assert.ok(!naked.active.some((f) => /dsaf-nested-parent/.test(String(f.message))), "no placeholder selector in the message");
+        rmSync(fp);
+      }
       const listCss = (depth) => {
         let css = ".w0, .x0 {";
         for (let d = 0; d < depth; d++) css += `&:hover .c${d}, & > .d${d}{color:red;`;

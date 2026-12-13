@@ -786,30 +786,51 @@ function replaceTopLevelAmpersand(sel, parentSel) {
 }
 
 // A nested selector list resolves to every parent branch times every child branch, so lists nested in lists double in
-// count and length at each level. Past these bounds the parent is replaced by one placeholder class named after a hash
-// of the parent's text: the child's own compounds (its subject, `:focus`, `:hover`) stay as written, rules under the
-// same parent still share the placeholder, and no rule elsewhere can match it, so a removal under it can only lose a
-// cover from outside that parent, never gain one.
+// count and length at each level. Two bounds apply. A list under at most one other list level is ordinary Sass (nine
+// parents times eight state selectors is 72 branches) and gets the wide bound, which a flat rule with as many selectors
+// would reach just the same. From the third list level on, where the count grows with a power of the depth, the tight
+// bound applies. Past its bound the parent is replaced by one placeholder class named after a hash of the parent's
+// text: the child's own compounds (its subject, `:focus`, `:hover`) stay as written, rules under the same parent still
+// share the placeholder, and no rule elsewhere can match it, so a removal under it can only lose a cover from outside
+// that parent, never gain one.
 export const CSS_NESTED_SELECTOR_MAX_BRANCHES = 64;
 export const CSS_NESTED_SELECTOR_MAX_LENGTH = 16384;
+export const CSS_NESTED_SELECTOR_WIDE_MAX_BRANCHES = 1024;
+export const CSS_NESTED_SELECTOR_WIDE_MAX_LENGTH = 262144;
+
+const NESTED_PARENT_LABELS = new Map();
+const NESTED_PARENT_PLACEHOLDER_RE = /\.dsaf-nested-parent-[0-9a-z]+/g;
 
 function nestedSelectorPlaceholder(parentResolved) {
   let h = 0x811c9dc5;
   for (let i = 0; i < parentResolved.length; i++) h = Math.imul(h ^ parentResolved.charCodeAt(i), 0x01000193);
-  return `.dsaf-nested-parent-${(h >>> 0).toString(36)}`;
+  const name = `.dsaf-nested-parent-${(h >>> 0).toString(36)}`;
+  if (!NESTED_PARENT_LABELS.has(name)) {
+    if (NESTED_PARENT_LABELS.size >= 4096) NESTED_PARENT_LABELS.clear();
+    const branches = splitTopLevelCommas(parentResolved);
+    const first = String(branches[0] || "").replace(NESTED_PARENT_PLACEHOLDER_RE, "").trim().slice(0, 80);
+    NESTED_PARENT_LABELS.set(name, branches.length > 1 ? `:is(${first}, ... ${branches.length - 1} more)` : first);
+  }
+  return name;
 }
 
-function resolveNestedSelector(parentResolved, rawChildSelector) {
+// A selector as a message shows it: a placeholder parent reads as the first branch of the list it stands for.
+export function displayCssSelector(selector) {
+  return String(selector ?? "").replace(NESTED_PARENT_PLACEHOLDER_RE, (m) => NESTED_PARENT_LABELS.get(m) || ":is(...)");
+}
+
+// `priorListLevels`: how many rules above the child were themselves written as a selector list.
+function resolveNestedSelector(parentResolved, rawChildSelector, priorListLevels = 0) {
   const child = String(rawChildSelector || "").trim();
   if (!child) return parentResolved || "";
   if (child.startsWith("@")) return parentResolved || "";
   if (!parentResolved) return child;
   let pBranches = splitTopLevelCommas(parentResolved);
   const cBranches = splitTopLevelCommas(child);
-  if (
-    pBranches.length * cBranches.length > CSS_NESTED_SELECTOR_MAX_BRANCHES ||
-    parentResolved.length * cBranches.length > CSS_NESTED_SELECTOR_MAX_LENGTH
-  ) {
+  const wide = priorListLevels <= 1;
+  const maxBranches = wide ? CSS_NESTED_SELECTOR_WIDE_MAX_BRANCHES : CSS_NESTED_SELECTOR_MAX_BRANCHES;
+  const maxLength = wide ? CSS_NESTED_SELECTOR_WIDE_MAX_LENGTH : CSS_NESTED_SELECTOR_MAX_LENGTH;
+  if (pBranches.length * cBranches.length > maxBranches || parentResolved.length * cBranches.length > maxLength) {
     pBranches = [nestedSelectorPlaceholder(parentResolved)];
   }
   const out = [];
@@ -820,6 +841,11 @@ function resolveNestedSelector(parentResolved, rawChildSelector) {
     }
   }
   return out.join(", ");
+}
+
+function selectorListLevel(rawSelector) {
+  const t = String(rawSelector || "").trim();
+  return t && !t.startsWith("@") && splitTopLevelCommas(t).length > 1 ? 1 : 0;
 }
 
 // Rule blocks nested deeper than this are not split out: their text stays in the body of the deepest block kept, so a
@@ -961,10 +987,12 @@ export function extractCssRuleBlocks(cleanedCss) {
         layerPath = registerLayerPath([...pref, ...(segs.length > 0 ? segs : [`__anon_${++anonLayerSeq}`])]);
         layerName = layerPath.join(".");
       }
-      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", selector);
+      const priorListLevels = parent?.listLevels || 0;
+      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", selector, priorListLevels);
       stack.push({
         selector,
         resolvedSelector,
+        listLevels: priorListLevels + selectorListLevel(selector),
         bodyStart: idx + 1,
         selectorStart: headerStart,
         inStartingStyle,
@@ -6933,6 +6961,37 @@ function scanClassHelperCalls(attrScan) {
     // `name({ key: null })` in the same file is a render with no class from `key`, so the keys returned here keep no
     // default-variant cover. Only a literal `null` in a static object counts; a spread or a variable stays as before.
     // tv() is left out: tailwind-variants resolves a null prop differently.
+    // A null call that is an argument of a class helper whose other plain string arguments draw a focus indicator
+    // (`cn(buttonVariants({ variant: null }), "focus-visible:ring-2")`) keeps a ring at that call site, so it does not
+    // take the default-variant cover away. A conditional or computed sibling argument does not count.
+    const nullCallSiteDrawsFocus = (callIdx, callEnd) => {
+      const src = attrScan.s;
+      let depth = 0;
+      let i = callIdx - 1;
+      const lo = Math.max(0, callIdx - 4000);
+      for (; i >= lo; i--) {
+        const ch = src[i];
+        if (ch === ")") depth++;
+        else if (ch === "(") {
+          if (depth === 0) break;
+          depth--;
+        }
+      }
+      if (i < lo) return false;
+      if (!/(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*$/.test(src.slice(Math.max(0, i - 24), i))) return false;
+      const close = findBalancedDelimEnd(i, "(", ")");
+      if (close === -1 || close < callEnd) return false;
+      for (const [al, ar] of splitTopLevelSpan(i + 1, close, ",")) {
+        if (al <= callIdx && callEnd < ar) continue;
+        const lit = /^(["'`])([^"'`$\\]*)\1$/.exec(src.slice(al, ar).trim());
+        if (!lit) continue;
+        for (const tok of lit[2].split(/\s+/)) {
+          const fm = /^(?:[^\s]*:)?(?:focus-visible|focus):!?([^:\s]+?)!?$/.exec(tok);
+          if (fm && TW_FOCUS_REP_CORE_RE.test(fm[1]) && !isInvisibleTwFocusUtility(tok)) return true;
+        }
+      }
+      return false;
+    };
     const cvaNullVariantKeys = (cvaIdx) => {
       const keys = new Set();
       const decl = /(?:^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200})?=\s*$/.exec(
@@ -6949,6 +7008,7 @@ function scanClassHelperCalls(attrScan) {
         if (!first) continue;
         const [ol, or] = unwrapCvaSpan(first[0], first[1]);
         if (ol >= or || attrScan.s[ol] !== "{" || findBalancedDelimEnd(ol, "{", "}") !== or - 1) continue;
+        if (nullCallSiteDrawsFocus(cm.index, closeC)) continue;
         for (const ent of collectStaticObjEntries(ol, or)) {
           if (ent.rawKey && attrScan.s.slice(ent.cIdx + 1, ent.eR).trim() === "null") keys.add(ent.rawKey);
         }
@@ -13656,7 +13716,7 @@ function checkCssBlocksWave1({
             ruleId: "dsaf/focus-outline-keyboard-only",
             tier: "reflex",
             severity: "warning",
-            message: `CSS \`:focus\` sets visible focus styling on \`${effSelector.trim()}\` without a \`:focus-visible\` sibling.`,
+            message: `CSS \`:focus\` sets visible focus styling on \`${displayCssSelector(effSelector.trim())}\` without a \`:focus-visible\` sibling.`,
           });
         }
       }
@@ -17127,7 +17187,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
           ruleId: "dsaf/no-outline-none-naked",
           tier: "floor",
           severity: "error",
-          message: `Focus \`${outMatch.matchText}\` on \`${effSelector || "(rule)"}\` without visible focus ring/border replacement.`,
+          message: `Focus \`${outMatch.matchText}\` on \`${displayCssSelector(effSelector || "(rule)")}\` without visible focus ring/border replacement.`,
         });
       }
     }
@@ -19608,7 +19668,7 @@ function createCssInJsObjectScanners(styleScan) {
       }
       return [];
     };
-    const collectObj = (sStart, sEnd, selectorPath, conds, inKeyframes) => {
+    const collectObj = (sStart, sEnd, selectorPath, conds, inKeyframes, listLevels = 0) => {
       const entries = parseJsObjectEntries(sStart, sEnd);
       const decls = [];
       for (const ent of entries) {
@@ -19644,10 +19704,11 @@ function createCssInJsObjectScanners(styleScan) {
           const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
           const condWithSpread = ent.isCondEntry ? [...conds, `__dsaf_cond_spread_${ent.ownerObjId ?? ent.rhsStart}`] : conds;
           const baseConds = isCond ? [...condWithSpread, rawSel.replace(/\s+/g, " ").toLowerCase()] : condWithSpread;
-          const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
+          const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel, listLevels);
+          const nextListLevels = listLevels + selectorListLevel(rawSel);
           for (const sp of nestedSpans) {
             const branchConds = sp.isCondBranch ? [...baseConds, `__dsaf_cond_branch_${sp.start}`] : baseConds;
-            collectObj(sp.start, sp.end, nextSel, branchConds, isKf);
+            collectObj(sp.start, sp.end, nextSel, branchConds, isKf, nextListLevels);
           }
           continue;
         }
@@ -19758,7 +19819,7 @@ function createCssInJsObjectScanners(styleScan) {
                 ruleId: "dsaf/no-outline-none-naked",
                 tier: "floor",
                 severity: "error",
-                message: `Focus \`${cssProp}: ${item.val.trim()}\` on \`${node.selector}\` without visible focus ring/border replacement.`,
+                message: `Focus \`${cssProp}: ${item.val.trim()}\` on \`${displayCssSelector(node.selector)}\` without visible focus ring/border replacement.`,
               });
             }
           }
@@ -20191,7 +20252,7 @@ function createCssTemplateScanner(styleScan) {
                     ruleId: "dsaf/no-outline-none-naked",
                     tier: "floor",
                     severity: "error",
-                    message: `Focus \`${cssOutlineProp}: ${composedVal.trim()}\` on \`${effSel}\` without visible focus ring/border replacement.`,
+                    message: `Focus \`${cssOutlineProp}: ${composedVal.trim()}\` on \`${displayCssSelector(effSel)}\` without visible focus ring/border replacement.`,
                   });
                 }
               }
@@ -24912,6 +24973,11 @@ function main() {
   if (checkRes.unknownValues.count > 0) {
     console.error(`DSAF_HOOK_UNKNOWN: ${escCtl(formatUnknownValues(checkRes.unknownValues))}`);
   }
+  // The fallback is said only where it can matter: when the run reports a focus outline finding that a companion class
+  // in another stylesheet might have covered. `files.projectStylesheets` in --json is always there.
+  const projectStylesheetsNote =
+    coverage.projectStylesheets?.status === "file-only" &&
+    [...allActive, ...(Array.isArray(displayWaived) ? displayWaived : [])].some((f) => f?.ruleId === "dsaf/no-outline-none-naked");
   if (flags.github) {
     const ann = formatGithubAnnotations(outputFindings, { repoRoot });
     if (ann) console.log(ann);
@@ -24928,7 +24994,7 @@ function main() {
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
-    if (coverage.projectStylesheets?.status === "file-only") console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
+    if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
@@ -24947,7 +25013,7 @@ function main() {
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
-    if (coverage.projectStylesheets?.status === "file-only") console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
+    if (projectStylesheetsNote) console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {

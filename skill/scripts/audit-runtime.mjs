@@ -9,7 +9,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, fchmodSync, ftruncateSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
@@ -7771,7 +7771,11 @@ function validateOutputAgainstRoots(targetPath, label, guardRoots = []) {
  *    created there with O_EXCL | O_NOFOLLOW;
  *  - the temporary file is renamed onto the final name. rename() replaces a directory entry and never follows a
  *    symlink or writes through a hard link, so neither a planted link at the final name nor one swapped in after
- *    the check can redirect the write. A symlink already at the final name is still refused, as before.
+ *    the check can redirect the write. A symlink already at the final name is still refused, as before. A file that
+ *    is replaced keeps its permission bits;
+ *  - where an existing file's directory entry cannot be replaced (a single file bind-mounted into a container, a
+ *    directory the user may not create files in), the file is opened with O_NOFOLLOW and written in place, and only
+ *    when it has exactly one name, so a hard link is still not written through.
  */
 export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
   const absOut = validateOutputAgainstRoots(destPath, label, guardRoots);
@@ -7781,6 +7785,7 @@ export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRo
   const realDest = join(realParent, basename(absOut));
   validateOutputAgainstRoots(realDest, label, guardRoots);
   const refuseLink = () => new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+  const refuseNonRegular = () => new Error(`Refusing non-regular output target '${label}': ${absOut}`);
   let lst = null;
   try {
     lst = lstatSync(realDest);
@@ -7788,7 +7793,39 @@ export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRo
     if (err?.code !== "ENOENT") throw err;
   }
   if (lst?.isSymbolicLink()) throw refuseLink();
-  if (lst && !lst.isFile()) throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+  if (lst && !lst.isFile()) throw refuseNonRegular();
+  const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
+  const writeAll = (fd) => {
+    let offset = 0;
+    while (offset < raw.length) {
+      const wrote = writeSync(fd, raw, offset, raw.length - offset);
+      if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
+      offset += wrote;
+    }
+  };
+  // The directory entry cannot be replaced: write the existing file in place, when it is the same regular file that
+  // was checked above and has no other name.
+  const NO_REPLACE = new Set(["EBUSY", "EXDEV", "EACCES", "EPERM"]);
+  const writeInPlace = (cause) => {
+    if (!lst || !NO_REPLACE.has(cause?.code)) throw cause;
+    let fd;
+    try {
+      fd = openSync(realDest, constants.O_WRONLY | (constants.O_NOFOLLOW || 0));
+    } catch (err) {
+      if (err?.code === "ELOOP") throw refuseLink();
+      throw cause;
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw refuseNonRegular();
+      if (st.nlink !== 1) throw new Error(`Refusing hard-linked output target '${label}': ${absOut}`);
+      ftruncateSync(fd, 0);
+      writeAll(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return absOut;
+  };
   const tmp = join(realParent, `.${basename(absOut)}.${process.pid}.${randomBytes(6).toString("hex")}.dsaf-tmp`);
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
   let fd;
@@ -7796,27 +7833,34 @@ export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRo
     fd = openSync(tmp, flags, 0o666);
   } catch (err) {
     if (err?.code === "ELOOP" || err?.code === "EEXIST") throw refuseLink();
-    throw err;
+    return writeInPlace(err);
   }
   let renamed = false;
+  let renameError = null;
   try {
     try {
-      if (!fstatSync(fd).isFile()) throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
-      const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
-      let offset = 0;
-      while (offset < raw.length) {
-        const wrote = writeSync(fd, raw, offset, raw.length - offset);
-        if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
-        offset += wrote;
+      if (!fstatSync(fd).isFile()) throw refuseNonRegular();
+      if (lst) {
+        try {
+          fchmodSync(fd, lst.mode & 0o777);
+        } catch {
+          /* permission bits are best effort (Windows, some network file systems) */
+        }
       }
+      writeAll(fd);
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, realDest);
-    renamed = true;
+    try {
+      renameSync(tmp, realDest);
+      renamed = true;
+    } catch (err) {
+      renameError = err;
+    }
   } finally {
     if (!renamed) rmSync(tmp, { force: true });
   }
+  if (renameError) return writeInPlace(renameError);
   return absOut;
 }
 
@@ -7909,8 +7953,8 @@ export function boxShadowPaints(value) {
 
 /**
  * From computed values read with forced colors off: `bg` is the control's own background colour ("" when it is
- * transparent), `behind` the first non-transparent background of its ancestors. `fill` is true when the control's
- * fill differs from what is behind it, so the fill is what draws its shape.
+ * transparent), `behind` the first non-transparent background of its ancestors, `bgImage` its background-image. `fill`
+ * is true when the control's fill differs from what is behind it or is a gradient, so the fill is what draws its shape.
  */
 export function normalBoundaryOf(n = {}) {
   const rgb = (s) => {
@@ -7931,6 +7975,8 @@ export function normalBoundaryOf(n = {}) {
   if (!ownText || ownText === "transparent") fill = false;
   else if (own) fill = own.a > 0 && (!under || own.rgb !== under.rgb);
   else fill = !zeroAlpha(ownText) && ownText !== underText;
+  // Forced colors also sets a background-image that is not a url() to none, so a gradient is a fill that goes away.
+  if (/gradient\(/i.test(String(n.bgImage || ""))) fill = true;
   return { fill, shadow: boxShadowPaints(n.boxShadow) };
 }
 
@@ -7955,14 +8001,30 @@ export async function auditForcedColors(page, opts = {}) {
           }
           return "rgb(255, 255, 255)";
         };
+        // The same controls, in the same order and with the same bound, as the forced-colors pass below reads: a page
+        // with thousands of links gets 25 readings, not one per link.
+        const DEV_SEL =
+          "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+        const isVisible = (el) => {
+          if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        };
+        const isDisabled = (el) =>
+          Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || Boolean(el.closest("fieldset[disabled], [aria-disabled='true']"));
         const sel =
           'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="combobox"], [role="textbox"], [role="tab"]';
         const out = {};
         let idx = 0;
         for (const el of document.querySelectorAll(sel)) {
+          if (idx >= 25) break;
+          if (!isVisible(el) || isDisabled(el)) continue;
           const tok = `dsaf-fc-${idx++}`;
           el.setAttribute("data-dsaf-fc", tok);
-          out[tok] = { bg: visibleBg(el), behind: behind(el), boxShadow: getComputedStyle(el).boxShadow };
+          const cs = getComputedStyle(el);
+          out[tok] = { bg: visibleBg(el), behind: behind(el), boxShadow: cs.boxShadow, bgImage: cs.backgroundImage };
         }
         return out;
       })
