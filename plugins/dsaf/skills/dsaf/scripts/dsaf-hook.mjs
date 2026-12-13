@@ -11876,17 +11876,25 @@ function isRawTwDarkColorCore(core, isHardcodedArbitrary, themeColorNames) {
 // (theme.colors, theme.extend.colors) in a Tailwind config. Nested shade objects add only the outer key (`gray`).
 export function collectTwThemeColorNames(text, out = new Set()) {
   const s = String(text || "");
+  // Each block is read once: an opener inside a block that was already read (or after one that never closes, which is
+  // read to the end of the text) is skipped, so the work stays linear in the size of the text.
   if (s.includes("@theme")) {
+    let themeEnd = 0;
     for (const m of s.matchAll(/@theme\b[^{]*\{/g)) {
+      if (m.index < themeEnd) continue;
       const close = findTwBalancedEnd(s, m.index + m[0].length - 1, "{", "}");
-      const body = s.slice(m.index + m[0].length, close > 0 ? close : s.length);
+      themeEnd = close > 0 ? close : s.length;
+      const body = s.slice(m.index + m[0].length, themeEnd);
       for (const d of body.matchAll(/--color-([a-z0-9][a-z0-9-]*)\s*:/gi)) out.add(d[1].toLowerCase());
     }
   }
+  let colorsEnd = 0;
   for (const m of s.matchAll(/(?:^|[\s{,])["']?colors["']?\s*:\s*\{/g)) {
+    if (m.index < colorsEnd) continue;
     let depth = 0;
     let keyStart = -1;
-    for (let k = m.index + m[0].length - 1; k < s.length; k++) {
+    let k = m.index + m[0].length - 1;
+    for (; k < s.length; k++) {
       const ch = s[k];
       if (ch === '"' || ch === "'" || ch === "`") {
         const q = ch;
@@ -11915,6 +11923,7 @@ export function collectTwThemeColorNames(text, out = new Set()) {
       }
       if (!/[A-Za-z0-9_$-]/.test(ch)) keyStart = -1;
     }
+    colorsEnd = k;
   }
   return out;
 }

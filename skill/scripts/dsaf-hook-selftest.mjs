@@ -7690,6 +7690,16 @@ export function runSelfTest({
       );
       assert.deepEqual([...collectTwThemeColorNames(`module.exports = { theme: { extend: { colors: { gray: { 50: "#fff" }, "brand-ink": "var(--x)" } } } };`)], ["gray", "brand-ink"]);
       assert.deepEqual([...collectTwThemeColorNames(`@theme inline { --color-zinc-900: var(--x); --radius: 4px; }`)], ["zinc-900"]);
+      // Sibling `colors` objects are both read; one that sits inside a block already read is not read a second time.
+      assert.deepEqual([...collectTwThemeColorNames(`theme: { colors: { ink: "#000" }, extend: { colors: { paper: "#fff" } } }`)], ["ink", "paper"]);
+      assert.deepEqual([...collectTwThemeColorNames(`colors: { outer: { colors: { inner: "#000" } } }`)], ["outer"]);
+      // Openers that never close are read once, to the end of the text, not once per opener (linear, not quadratic).
+      {
+        const started = Date.now();
+        collectTwThemeColorNames("colors: { a: { ".repeat(40000));
+        collectTwThemeColorNames("@theme { --color-a: red; ".repeat(40000));
+        assert.ok(Date.now() - started < 5000, "collectTwThemeColorNames must stay linear on unclosed blocks");
+      }
 
       // 1i: role from the last name segment (text-surface-foreground is a text token); translucent tints, inverted pairs,
       // and small-mark backgrounds (sized on the same box) are not mismatches; the plain mismatches still are.
