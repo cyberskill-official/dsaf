@@ -64,6 +64,9 @@ export async function runSelfTest({
   isDisallowedPrivateHost,
   isMobileTargetClipped,
   isUaPaintedNativeControl,
+  lostForcedColorsBoundary,
+  boxShadowPaints,
+  normalBoundaryOf,
   loadPeer,
   mergeStateFindings,
   NAV_POLICY_NOTE,
@@ -344,6 +347,29 @@ export async function runSelfTest({
       assert.equal(isUaPaintedNativeControl({ tag: "input", type: "radio", appearance: "none" }), false);
       assert.equal(isUaPaintedNativeControl({ tag: "input", type: "text", appearance: "auto" }), false);
       assert.equal(isUaPaintedNativeControl({ tag: "button", type: "", appearance: "auto" }), false);
+    }
+    // Forced colors: only a boundary that forced colors removes (a fill or a shadow) can be lost.
+    {
+      const none = { hasBorder: false, hasOutline: false };
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: none, normal: { fill: true, shadow: false } }), true, "a fill-only button loses its shape");
+      assert.equal(lostForcedColorsBoundary({ tag: "input", type: "text", rest: none, normal: { fill: false, shadow: true } }), true, "a shadow-only field loses its shape");
+      assert.equal(lostForcedColorsBoundary({ tag: "div", role: "button", rest: none, normal: { fill: false, shadow: false } }), false, "a text-only role=button had no drawn shape to lose");
+      assert.equal(lostForcedColorsBoundary({ tag: "input", type: "image", rest: none, normal: { fill: false, shadow: false } }), false, "an image button keeps its image");
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: { hasBorder: true, hasOutline: false }, normal: { fill: true, shadow: false } }), false, "a border survives forced colors");
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: none }), true, "without a forced-colors-off reading the control is still reported");
+      assert.equal(boxShadowPaints("none"), false);
+      assert.equal(boxShadowPaints("rgba(0, 0, 0, 0) 0px 0px 0px 0px"), false, "a transparent zero shadow (Tailwind ring reset) paints nothing");
+      assert.equal(boxShadowPaints("rgb(15, 23, 42) 0px 0px 0px 0px"), false, "a zero-length shadow paints nothing");
+      assert.equal(boxShadowPaints("rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(51, 65, 85) 0px 0px 0px 1px"), true, "one painting layer is enough");
+      assert.equal(boxShadowPaints("rgb(51, 65, 85) 0px 1px 2px 0px inset"), true);
+      assert.deepEqual(normalBoundaryOf({ bg: "rgb(226, 232, 240)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: true, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "rgb(255, 255, 255)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: false, shadow: false }, "a fill equal to what is behind draws no shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(15, 23, 42)", boxShadow: "none" }), { fill: false, shadow: false });
+      // Colours Chromium reports in their own notation (Tailwind v4 is oklch): still a fill, unless transparent or the same text.
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: true, shadow: false }, "an oklch fill draws the shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815)", behind: "oklch(0.623 0.214 259.815)", boxShadow: "none" }), { fill: false, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815 / 0)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: false, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "color(srgb 0.2 0.4 0.9)", behind: "oklch(1 0 0)", boxShadow: "none" }), { fill: true, shadow: false });
     }
     assert.equal(evaluateRtlDiagnostics({ htmlDir: "ltr", htmlLang: "en", elements: [] }).applicable, false);
     const rtlMissing = evaluateRtlDiagnostics({ htmlDir: "", htmlLang: "ar", elements: [] });
@@ -2972,6 +2998,35 @@ export async function runSelfTest({
               (r18DarkJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-invalid-disabled-distinction"),
               "Dark mode state collapse must emit dsaf/runtime-invalid-disabled-distinction"
             );
+
+            // Controls that draw no text or take no typing: an image button has no border or fill to lose under forced
+            // colors, renders no text a diacritic could clip (even when it is shorter than that text would be), and
+            // takes no typing so iOS does not zoom; nor does a
+            // submit button or a text-only role="button". Fill-only and shadow-only controls are still reported.
+            {
+              const icon = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='12' cy='12' r='9' fill='%230f172a'/%3E%3C/svg%3E";
+              const quietHtml = join(scratch, "fc-quiet.html");
+              writeFileSync(
+                quietHtml,
+                `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Quiet controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}.send{font-size:12px;min-height:44px;min-width:44px}</style></head><body><main><h1>Quiet controls</h1><input type="image" src="${icon}" alt="Search" width="16" height="12"><div role="button" tabindex="0">Plain text action</div><input type="submit" class="send" value="Send"></main></body></html>\n`
+              );
+              const quietJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, quietHtml, "--skip-shell-check", "--json", "--profile", "strict"], { encoding: "utf8" }).stdout);
+              const quietIds = (quietJson.findings || []).map((f) => f.ruleId);
+              for (const id of ["dsaf/runtime-forced-colors", "dsaf/runtime-ios-input-zoom", "dsaf/runtime-diacritic-clip"]) {
+                assert.ok(!quietIds.includes(id), `${id} must not be reported on an image button, a submit button or a text-only role=button: ${JSON.stringify(quietJson.findings)}`);
+              }
+              const drawnHtml = join(scratch, "fc-drawn.html");
+              writeFileSync(
+                drawnHtml,
+                '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Drawn controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}button{font:inherit;min-height:44px;margin:8px;padding:8px 16px}.ghost{border:none;background:#e2e8f0}.ring{border:0;background:transparent;box-shadow:0 0 0 1px #334155}.flat{border:0;background:transparent;box-shadow:0 0 #0000}.ok{border:0;background:oklch(0.623 0.214 259.815);color:#fff}#name{font-size:12px}</style></head><body><main><h1>Drawn controls</h1><button class="ghost">Ghost</button><button class="ring">Ring</button><button class="flat">Flat</button><button class="ok">Oklch</button><label>Name <input id="name" name="name"></label></main></body></html>\n'
+              );
+              const drawnJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, drawnHtml, "--skip-shell-check", "--json", "--profile", "strict"], { encoding: "utf8" }).stdout);
+              const fcLabels = (drawnJson.findings || []).filter((f) => f.ruleId === "dsaf/runtime-forced-colors" && f.kind === "missing-control-border").map((f) => f.label);
+              assert.ok(fcLabels.includes("Ghost") && fcLabels.includes("Ring"), `fill-only and shadow-only buttons lose their shape under forced colors: ${JSON.stringify(fcLabels)}`);
+              assert.ok(!fcLabels.includes("Flat"), "a button with no fill and a transparent zero shadow had no shape to lose");
+              assert.ok(fcLabels.includes("Oklch"), `a fill-only button with an oklch fill still loses its shape: ${JSON.stringify(fcLabels)}`);
+              assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
+            }
 
             // B4/B5: labelled-control border is advice, disabled label contrast, already-truncated text under text spacing.
             const b5Html = join(scratch, "b5-contrast.html");

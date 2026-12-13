@@ -7347,8 +7347,13 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
     const statePairs = [];
 
     if (m === "mobile" || vw <= 480) {
-      for (const el of document.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"]), select, textarea, [contenteditable="true"], [contenteditable=""]')) {
+      // iOS Safari zooms when a field that takes typed text (or a select) gets focus. Inputs that are buttons or
+      // pickers (image, submit, reset, button, color, file) take no typing and do not zoom. `el.type` is used so an
+      // unknown or missing type counts as the text input it renders as.
+      const NO_TYPING = new Set(["checkbox", "radio", "hidden", "range", "image", "submit", "reset", "button", "color", "file"]);
+      for (const el of document.querySelectorAll('input, select, textarea, [contenteditable="true"], [contenteditable=""]')) {
         if (iosInputs.length >= 25 || !isVisible(el)) continue;
+        if (el.tagName === "INPUT" && NO_TYPING.has(String(el.type).toLowerCase())) continue;
         const cs = getComputedStyle(el);
         const fs = parseFloat(cs.fontSize) || 0;
         const r = el.getBoundingClientRect();
@@ -7370,7 +7375,11 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       if (ctx) {
         // B5: besides the hypothetical sample on headings and controls, measure text that really carries stacked
         // diacritics (two or more combining marks on one base letter) wherever it sits, with its own characters.
-        const targets = Array.from(document.querySelectorAll("h1, h2, h3, button, [role='button'], input:not([type=hidden])")).map((el) => [el, "Ẫ Ỗ Ữ ặ ỵ", false]);
+        // Inputs that never render text (an image button, a checkbox, a slider...) cannot clip a diacritic.
+        const NO_TEXT = new Set(["hidden", "image", "checkbox", "radio", "range", "color"]);
+        const targets = Array.from(document.querySelectorAll("h1, h2, h3, button, [role='button'], input"))
+          .filter((el) => el.tagName !== "INPUT" || !NO_TEXT.has(String(el.type).toLowerCase()))
+          .map((el) => [el, "Ẫ Ỗ Ữ ặ ỵ", false]);
         const known = new Set(targets.map((t) => t[0]));
         let realCount = 0;
         for (const el of document.querySelectorAll("p, li, span, a, label, td, th, dt, dd, div, h4, h5, h6, blockquote, figcaption")) {
@@ -7827,6 +7836,65 @@ export function isUaPaintedNativeControl(c = {}) {
   );
 }
 
+/**
+ * A control "loses" its boundary under forced-colors only if it had one that forced colors removes: outside forced
+ * colors its shape was drawn by a background fill that differs from what is behind it, or by a visible box-shadow
+ * (forced colors repaints backgrounds with the system colour and drops box-shadow), and under forced colors it has
+ * neither border nor outline. A control that never had a drawn boundary (a text-only `role="button"`, an
+ * `<input type="image">` whose image stays as it is) loses nothing, so it is not reported here.
+ * `c.normal` is `{ fill: boolean, shadow: boolean }` read with forced colors off; `c.rest` is read with them on.
+ */
+export function lostForcedColorsBoundary(c = {}) {
+  if (c.isPlainLink || isUaPaintedNativeControl(c)) return false;
+  if (c.rest?.hasBorder || c.rest?.hasOutline) return false;
+  // No reading with forced colors off (that pass failed): keep the earlier behaviour and report.
+  if (!c.normal) return true;
+  return Boolean(c.normal.fill || c.normal.shadow);
+}
+
+/** True when a computed `box-shadow` value paints something: a layer with a non-transparent colour and a non-zero length. */
+export function boxShadowPaints(value) {
+  const v = String(value || "").trim();
+  if (!v || v === "none") return false;
+  const layers = v.split(/,(?![^(]*\))/);
+  return layers.some((layer) => {
+    const col = layer.match(/rgba?\(([^)]*)\)/);
+    if (col) {
+      const parts = col[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length > 3 && Number(parts[3]) === 0) return false;
+    } else if (/\btransparent\b/.test(layer)) return false;
+    const lengths = layer.replace(/rgba?\([^)]*\)/g, "").match(/-?\d*\.?\d+px/g) || [];
+    return lengths.some((len) => parseFloat(len) !== 0);
+  });
+}
+
+/**
+ * From computed values read with forced colors off: `bg` is the control's own background colour ("" when it is
+ * transparent), `behind` the first non-transparent background of its ancestors. `fill` is true when the control's
+ * fill differs from what is behind it, so the fill is what draws its shape.
+ */
+export function normalBoundaryOf(n = {}) {
+  const rgb = (s) => {
+    const m = String(s || "").match(/rgba?\(([^)]*)\)/);
+    if (!m) return null;
+    const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    return { rgb: p.slice(0, 3).join(","), a: p.length > 3 ? p[3] : 1 };
+  };
+  const ownText = String(n.bg || "").trim();
+  const underText = String(n.behind || "rgb(255, 255, 255)").trim();
+  const own = rgb(ownText);
+  const under = rgb(underText);
+  // Chromium keeps oklch(), lab(), color() and the like in their own notation (Tailwind v4 colours are oklch). Such a
+  // fill cannot be compared channel by channel here, so it counts as drawing the shape unless it is fully transparent
+  // or written exactly like what is behind it.
+  const zeroAlpha = (t) => /\/\s*0(?:\.0+)?%?\s*\)$/.test(t);
+  let fill;
+  if (!ownText || ownText === "transparent") fill = false;
+  else if (own) fill = own.a > 0 && (!under || own.rgb !== under.rgb);
+  else fill = !zeroAlpha(ownText) && ownText !== underText;
+  return { fill, shadow: boxShadowPaints(n.boxShadow) };
+}
+
 export async function auditForcedColors(page, opts = {}) {
   const savedScroll = await captureScrollPosition(page);
   const violations = [];
@@ -7834,6 +7902,34 @@ export async function auditForcedColors(page, opts = {}) {
   let focusChecked = 0;
 
   try {
+    // Outside forced colors: the background fill of each control, what is behind it, and its box-shadow.
+    const normalRaw = await page
+      .evaluate(() => {
+        const visibleBg = (el) => {
+          const v = getComputedStyle(el).backgroundColor;
+          return /^rgba\([^)]*,\s*0\)$/.test(v) || /\/\s*0(?:\.0+)?%?\s*\)$/.test(v) || v === "transparent" ? "" : v;
+        };
+        const behind = (el) => {
+          for (let n = el.parentElement; n; n = n.parentElement) {
+            const v = visibleBg(n);
+            if (v) return v;
+          }
+          return "rgb(255, 255, 255)";
+        };
+        const sel =
+          'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="combobox"], [role="textbox"], [role="tab"]';
+        const out = {};
+        let idx = 0;
+        for (const el of document.querySelectorAll(sel)) {
+          const tok = `dsaf-fc-${idx++}`;
+          el.setAttribute("data-dsaf-fc", tok);
+          out[tok] = { bg: visibleBg(el), behind: behind(el), boxShadow: getComputedStyle(el).boxShadow };
+        }
+        return out;
+      })
+      .catch(() => ({}));
+    const normalByTok = Object.fromEntries(Object.entries(normalRaw || {}).map(([tok, n]) => [tok, normalBoundaryOf(n)]));
+
     await page.emulateMedia({ forcedColors: "active" });
     await page.waitForTimeout(40);
 
@@ -7881,7 +7977,8 @@ export async function auditForcedColors(page, opts = {}) {
         const role = (el.getAttribute("role") || "").toLowerCase();
         const isPlainLink = tag === "a" && !role;
         const metrics = readBorderAndOutline(getComputedStyle(el));
-        const tok = `dsaf-fc-${idx++}`;
+        // Keep the token the forced-colors-off pass gave the element, so its reading there can be joined.
+        const tok = el.getAttribute("data-dsaf-fc") || `dsaf-fc-f${idx++}`;
         el.setAttribute("data-dsaf-fc", tok);
         const label = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || tag).trim().slice(0, 36);
         controls.push({
@@ -7901,12 +7998,14 @@ export async function auditForcedColors(page, opts = {}) {
 
     for (const c of restSnap) {
       controlsChecked++;
-      if (!c.isPlainLink && !c.rest.hasBorder && !c.rest.hasOutline && !isUaPaintedNativeControl(c)) {
+      const normal = normalByTok[c.tok];
+      if (lostForcedColorsBoundary({ ...c, normal })) {
+        const drawnBy = !normal ? "" : normal.fill ? " is drawn by its background fill and" : " is drawn by its box-shadow and";
         violations.push({
           kind: "missing-control-border",
           tag: c.tag,
           label: c.label,
-          message: `Interactive control ${c.tag}("${c.label}") loses both border and outline under forced-colors: active (use border: 1px solid transparent).`,
+          message: `Interactive control ${c.tag}("${c.label}")${drawnBy} has no border or outline under forced-colors: active, which repaints fills in system colours and drops shadows (use border: 1px solid transparent).`,
         });
       }
     }
@@ -11798,6 +11897,9 @@ async function runSelfTest() {
     isDisallowedPrivateHost,
     isMobileTargetClipped,
     isUaPaintedNativeControl,
+    lostForcedColorsBoundary,
+    boxShadowPaints,
+    normalBoundaryOf,
     loadPeer,
     mergeStateFindings,
     NAV_POLICY_NOTE,
