@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.8 (2026-12-13)
+
 ### Behaviour change
 
 - DTCG and token findings in `.json` token files report the line of their token (its `$value`, its key, or the group's `$extends`) instead of line 1, so SARIF, GitHub annotations and the terminal point at the token. This covers `dsaf/dtcg-unresolved-ref`, `dsaf/dtcg-circular-ref`, `dsaf/dtcg-missing-type`, `dsaf/dtcg-invalid-color`, `dsaf/dtcg-invalid-dimension`, `dsaf/dtcg-type-mismatch`, `dsaf/dtcg-legacy-key`, `dsaf/dtcg-contrast-fail` and the token contrast, grade and colour-vision rules. A finding baseline entry or a `file` + `snippetHash` waiver written while these findings sat on line 1 keeps matching; `dsaf baseline write` or `dsaf baseline prune` re-keys the baseline to the new lines.
