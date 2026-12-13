@@ -10015,11 +10015,36 @@ function companionApplyCovers(txt, allowWrapper) {
   );
 }
 
+// Longest kept text of the targeted focus tokens of one definition (see companionTargetText).
+const COMPANION_TARGET_TEXT_MAX = 4096;
+/**
+ * The tokens of an `@apply` text that style other elements than the one carrying the class (a target variant such as
+ * `*:`, `**:` or `[&>li]:`) under a focus state, joined by spaces. They are the only tokens that can cover a removal
+ * written with the same target variant (`*:has-[>[data-slot=line]]:outline-none` on the same element), and
+ * analyzeTailwindOutline decides that at check time. Empty when there are none or the text would be too long.
+ */
+function companionTargetText(txt) {
+  if (!/focus/i.test(txt)) return "";
+  const out = [];
+  let len = 0;
+  for (const { tok } of scanTwTokensWithOffsets(txt)) {
+    if (!tok.includes(":") || !/focus/i.test(tok)) continue;
+    const info = splitTailwindVariants(tok);
+    if (info.focusKind === null || info.relScope !== null || info.targetPrefixes.size === 0) continue;
+    len += tok.length + 1;
+    if (len > COMPANION_TARGET_TEXT_MAX) return "";
+    out.push(tok);
+  }
+  return out.join(" ");
+}
+
 /**
  * Adds the companion-class definitions of a list of parsed rule blocks to `acc` (Map name -> [apply, cover,
- * coverWrapper, focus]): `apply` counts the `@apply` definitions, `cover` those that cover the outline removal,
- * `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1 when a
- * `.name:focus(-visible)` rule draws an indicator. One pass over the blocks, one anchored match per selector.
+ * coverWrapper, focus, targetTexts]): `apply` counts the `@apply` definitions, `cover` those that cover the outline
+ * removal, `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1
+ * when a `.name:focus(-visible)` rule draws an indicator, and `targetTexts` holds one companionTargetText per `@apply`
+ * definition (sorted, so the index does not depend on file order). One pass over the blocks, one anchored match per
+ * selector.
  */
 export function addCompanionClassDefs(blocks, acc) {
   for (const b of blocks || []) {
@@ -10041,21 +10066,34 @@ export function addCompanionClassDefs(blocks, acc) {
     let entry = acc.get(name);
     if (isFocus) {
       if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) {
-        if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+        if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
         entry[3] = 1;
       }
       continue;
     }
     const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
     if (applies.length === 0) continue;
-    if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+    if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
     const txt = applies.join(" ");
     const cover = companionApplyCovers(txt, false);
     entry[0]++;
     if (cover) entry[1]++;
     if (cover || companionApplyCovers(txt, true)) entry[2]++;
+    entry[4].push(companionTargetText(txt));
   }
+  for (const e of acc.values()) e[4].sort();
   return acc;
+}
+
+/**
+ * True when the counted definitions of one class cover a removal written with a target variant (`rem`, an entry of
+ * analyzeTailwindOutline's `uncovered`): there is at least one `@apply` definition and each of them draws a visible
+ * indicator on the same targets under a focus state (analyzeTailwindOutline of the removal token against its targeted
+ * tokens). A `.name:focus` rule styles the element itself, not its targets, so it does not count here.
+ */
+export function companionDefsCoverTarget(entry, rem) {
+  if (!entry || !(entry[0] > 0) || !Array.isArray(entry[4]) || entry[4].length !== entry[0] || !rem?.tokStr) return false;
+  return entry[4].every((txt) => txt !== "" && !analyzeTailwindOutline(rem.tokStr, txt).naked);
 }
 
 /** True when the counted definitions of one class cover the outline removal (see addCompanionClassDefs). */
@@ -10120,15 +10158,17 @@ export function buildProjectCompanionIndex(files, { readText = null, maxFileByte
     read++;
     for (const [n, e] of companionDefsOfCssText(raw, f.full)) {
       const cur = acc.get(n);
-      if (!cur) acc.set(n, [...e]);
+      if (!cur) acc.set(n, [e[0], e[1], e[2], e[3], [...e[4]]]);
       else {
         cur[0] += e[0];
         cur[1] += e[1];
         cur[2] += e[2];
         cur[3] = cur[3] || e[3];
+        cur[4].push(...e[4]);
       }
     }
   }
+  for (const e of acc.values()) e[4].sort();
   return { rows: companionRowsOfMap(acc), files: read };
 }
 
@@ -17414,16 +17454,18 @@ function scanTailwindFloor(ctx) {
   // theme class (`.style-nova .name`), the scope the whole design system lives in.
   let companionLocal = null;
   const companionIndexes = [ctx.options?.companionIndex, ctx.options?.repoContext?.companionIndex].map(companionIndexMap).filter(Boolean);
-  const isFocusCompanionClass = (name, allowWrapper) => {
+  const companionEntryOf = (name) => {
     companionLocal ||= addCompanionClassDefs([...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks], new Map());
-    const sum = [0, 0, 0, 0];
+    const sum = [0, 0, 0, 0, []];
     for (const e of [companionLocal.get(name), ...companionIndexes.map((m) => m.get(name))]) {
       if (!e) continue;
       for (let i = 0; i < 3; i++) sum[i] += e[i];
       if (e[3] === 1) sum[3] = 1;
+      if (Array.isArray(e[4])) sum[4].push(...e[4]);
     }
-    return companionDefsCover(sum, allowWrapper);
+    return sum;
   };
+  const isFocusCompanionClass = (name, allowWrapper) => companionDefsCover(companionEntryOf(name), allowWrapper);
   /**
    * dsaf/no-outline-none-naked: the indicator of an element that drops its outline can come from a companion on the
    * same element or right next to it in the same template:
@@ -17434,9 +17476,22 @@ function scanTailwindFloor(ctx) {
    * - it is a `group` (or `group/name`) and an element inside it draws one under `group-focus[-visible][/name]:`;
    * - it is a `peer` (or `peer/name`) and a later sibling draws one under `peer-focus[-visible][/name]:`.
    * Only unconditional class lists count, and the indicator must not need a condition the removal does not have.
+   * A removal written with a target variant (`*:has-[>[data-slot=line]]:outline-none`, which drops the outline of the
+   * matching children) is covered only by a plain companion class on the same class list whose every definition draws
+   * the indicator on the same targets (`*:has-[>[data-slot=line]]:focus-visible:ring-2`, companionDefsCoverTarget).
    */
   const hasCompanionFocusIndicator = (attr, mainText, siblingText, uncovered) => {
     if (!Array.isArray(uncovered) || uncovered.length === 0) return false;
+    const targeted = uncovered.filter((u) => u.relScope === null && u.targetPrefixes && u.targetPrefixes.size > 0);
+    if (targeted.length > 0) {
+      const plainClasses = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)]
+        .map(({ tok }) => splitTwTokenParts(tok))
+        .filter((p) => p.valid && p.variantCount === 0 && !p.core.includes("["))
+        .map((p) => p.core);
+      if (!targeted.every((rem) => plainClasses.some((name) => companionDefsCoverTarget(companionEntryOf(name), rem)))) return false;
+      uncovered = uncovered.filter((u) => !targeted.includes(u));
+      if (uncovered.length === 0) return true;
+    }
     if (uncovered.some((u) => u.relScope !== null || (u.targetPrefixes && u.targetPrefixes.size > 0))) return false;
     if (uncovered.some((u) => u.focusKind !== null && u.focusKind !== "focus" && u.focusKind !== "focus-visible")) return false;
     const ownToks = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)].map(({ tok }) => tok);

@@ -7533,6 +7533,15 @@ export function runSelfTest({
         put("src/ui/other.tsx", 'export const O = () => <a className="cn-other outline-none" href="/">Go</a>;\n');
         put("src/styles/other.css", ".cn-other:focus-visible { outline: none; }\n");
         assert.equal(dirHits(projDir, { config: projCfg }), 2, "a project .name:focus-visible rule without an indicator does not cover (other.tsx and other.css)");
+        // A removal with a target variant is covered by a companion class whose every definition draws the ring on the same targets.
+        rmSync(join(projDir, "src/ui/other.tsx"));
+        rmSync(join(projDir, "src/styles/other.css"));
+        put("src/ui/steps.tsx", 'export const S = () => <div className="cn-steps *:has-[>[data-slot=step]]:outline-none" />;\n');
+        put("src/styles/style-a-steps.css", ".style-a .cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-2; }\n");
+        put("src/styles/style-b-steps.css", ".style-b .cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-3; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion class drawing the ring on the removal's targets in every definition covers it");
+        put("src/styles/style-c-steps.css", ".style-c .cn-steps { @apply focus-visible:ring-2; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "a definition that rings the element itself, not the targets, vetoes the companion");
       } finally {
         rmSync(projDir, { recursive: true, force: true });
       }
@@ -7561,7 +7570,7 @@ export function runSelfTest({
       const deepT0 = process.hrtime.bigint();
       assert.equal(companionDefsOfCssText(`${".open {".repeat(64_000)}@apply focus-visible:ring-2;`, "deep.css").size, 0, "stylesheet nested deeper than the cap is not indexed");
       // A focus rule draws its ring where it applies: under one theme class it does not cover the other themes.
-      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1]);
+      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1, []]);
       assert.equal(companionDefsOfCssText(".dark .ring:focus-visible { outline: 2px solid blue; }\n").has("ring"), false);
       assert.ok(Number(process.hrtime.bigint() - deepT0) / 1e6 < 2_000, "deeply nested stylesheet must be rejected in linear time");
       const idxDir = mkdtempSync(join(tmpdir(), "dsaf-companion-order-"));
