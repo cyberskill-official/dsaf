@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, lockSourcesOf } from "./config.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1675,13 +1675,22 @@ export function markVendoredInDiff(vendored, changedLines, { readBaseHead = chan
  * config that extends this one may not weaken; the scanned code may not weaken it either. A lock on `profile`, on
  * `allowFloorWaivers` or on the finding's own rule holds the finding at its tier, unless the same locked policy also
  * fixes the vendored decision in question: `gateVendored` for a marker a file puts on itself, `vendored` for the
- * globs (which a config below the lock could otherwise extend).
+ * globs (which a config below the lock could otherwise extend). "The same policy" is read from the lock sources
+ * (config.mjs lockSourcesOf): every config file that locks a setting covering the finding must lock the vendored
+ * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
+ * nothing, and neither does re-locking the covering setting itself. Unknown sources hold the finding.
  */
 export function vendoredHeldByLock(finding, entry, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  if (!(locked.includes("profile") || locked.includes("allowFloorWaivers") || locked.includes(finding?.ruleId))) return false;
-  return !locked.includes(entry?.marker === "config" ? "vendored" : "gateVendored");
+  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  if (covering.length === 0) return false;
+  const decision = entry?.marker === "config" ? "vendored" : "gateVendored";
+  if (!locked.includes(decision)) return true;
+  const sources = lockSourcesOf(config);
+  if (!sources) return true;
+  const decisionSources = new Set(sources[decision] || []);
+  return !covering.every((n) => Array.isArray(sources[n]) && sources[n].length > 0 && sources[n].every((src) => decisionSources.has(src)));
 }
 
 /**

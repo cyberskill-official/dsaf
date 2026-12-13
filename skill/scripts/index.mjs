@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -112,11 +112,15 @@ export function audit(target = ".", options = {}) {
         throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
       }
       assertConfigRespectsLocks(opts.config, wsCfg);
-      config = {
-        ...opts.config,
-        locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
-        ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
-      };
+      config = withLockSources(
+        {
+          ...opts.config,
+          locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
+          ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
+        },
+        { locked: [], ...opts.config },
+        wsCfg
+      );
     } else {
       config = opts.config;
     }

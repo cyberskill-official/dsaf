@@ -7243,6 +7243,20 @@ export function runSelfTest({
           assert.deepEqual([heldRun.moved, heldMap.get("src/gen/a.ts").heldByLock, heldMap.get("src/gen/a.ts").findings], [0, 1, undefined]);
           assert.match(formatVendoredSummary(vendoredFilesSection(heldMap, heldRun.moved)), /0 finding\(s\) moved to Finish; 3 finding\(s\) keep their tier under a locked config setting/);
           assert.equal(vendoredHeldByLock(fs0[0], { marker: "@generated" }, null), false);
+          // "The same policy" is read from which config files lock what: every file that locks the covering setting must
+          // lock the vendored decision too. A config below the lock cannot release it by adding gateVendored to its own
+          // `locked`, nor by locking the covering setting again itself.
+          const heldWith = (lockSources, ruleLocked = false) => {
+            const locked = ["profile", "gateVendored", ...(ruleLocked ? ["dsaf/a11y-image-alt"] : [])];
+            return vendoredHeldByLock(fs0[0], { marker: "@generated" }, Object.defineProperty({ locked, sources: ["/org", "/repo"] }, "lockSources", { value: lockSources }));
+          };
+          assert.equal(heldWith({ profile: ["/org"], gateVendored: ["/org"] }), false, "one policy locks both");
+          assert.equal(heldWith({ profile: ["/org"], gateVendored: ["/repo"] }), true, "the config below added the lock");
+          assert.equal(heldWith({ profile: ["/org", "/repo"], gateVendored: ["/repo"] }), true, "locking the profile again below does not help");
+          assert.equal(heldWith({ profile: ["/org"], gateVendored: ["/org", "/repo"] }), false);
+          assert.equal(heldWith({ profile: ["/org"], "dsaf/a11y-image-alt": ["/team"], gateVendored: ["/org"] }, true), true, "the team that locks the rule did not accept markers");
+          assert.equal(heldWith({ profile: ["/org"], "dsaf/a11y-image-alt": ["/team"], gateVendored: ["/org", "/team"] }, true), false);
+          assert.equal(vendoredHeldByLock(fs0[0], { marker: "@generated" }, { locked: ["profile", "gateVendored"], sources: ["/org"] }), true, "a file-loaded config without lock sources holds");
           // SARIF: the moved finding is a note, and its fingerprint is the one it had before the move.
           const sOld = formatSarif([fs0[0]]).runs[0].results[0];
           const sNew = formatSarif([dem.findings[0]]).runs[0].results[0];

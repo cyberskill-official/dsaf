@@ -248,6 +248,44 @@ function siblingView(a, b) {
   };
 }
 
+/**
+ * Which config files lock each name: { name: [file, ...] }. A lock that a config adds on a name does not speak for the
+ * configs above it that lock other names, so a reader that needs to know whether two locks belong to the same policy
+ * (ci-report.mjs vendoredHeldByLock) compares these lists. Kept off the enumerable fields of a loaded config: the
+ * values are host paths and must not reach a report.
+ */
+const mergeLockSources = (...maps) => {
+  const out = Object.create(null);
+  for (const m of maps) {
+    for (const name of Object.keys(m || {})) {
+      const cur = out[name] || (out[name] = []);
+      for (const src of m[name] || []) if (!cur.includes(src)) cur.push(src);
+    }
+  }
+  return out;
+};
+const INLINE_LOCK_SOURCE = "(inline config)";
+
+/**
+ * The lock sources of a config (see mergeLockSources), or null when they are not known. A config loaded from files
+ * carries them; a plain object passed by a caller is one source for all of its locks. A file-loaded config that lost
+ * them (a copy made with spread) gives null, and the reader treats that as the strict case.
+ */
+export function lockSourcesOf(config) {
+  if (!config || !Array.isArray(config.locked)) return null;
+  if (config.lockSources && typeof config.lockSources === "object") return config.lockSources;
+  if (Array.isArray(config.sources) && config.sources.length > 0) return null;
+  return Object.fromEntries(config.locked.map((n) => [n, [INLINE_LOCK_SOURCE]]));
+}
+
+/** `target` with the lock sources of every given config, as a non-enumerable `lockSources`. Returns `target`. */
+export function withLockSources(target, ...configs) {
+  const maps = configs.map((c) => lockSourcesOf(c));
+  if (maps.some((m) => m === null)) return target; // unknown stays unknown
+  Object.defineProperty(target, "lockSources", { value: mergeLockSources(...maps), enumerable: false, configurable: true, writable: true });
+  return target;
+}
+
 const appendUnique = (arr, extra) => {
   const seen = new Set(arr);
   const out = [...arr];
@@ -279,7 +317,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   if (!existsSync(file)) fail(seen[seen.length - 1] || file, `extended config not found: ${file}`);
   const own = readOne(file);
   const parents = own.extends === undefined ? [] : Array.isArray(own.extends) ? own.extends : [own.extends];
-  let merged = { rules: {}, ignores: [], vendored: [], locked: [], lockedBy: {}, sources: [], customRules: [] };
+  let merged = { rules: {}, ignores: [], vendored: [], locked: [], lockedBy: {}, lockSources: {}, sources: [], customRules: [] };
   let maxSubDepth = 0;
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
@@ -302,6 +340,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
       vendored: appendUnique(merged.vendored, parent.vendored),
       locked: appendUnique(merged.locked, parent.locked),
       lockedBy: { ...merged.lockedBy, ...parent.lockedBy },
+      lockSources: mergeLockSources(merged.lockSources, parent.lockSources),
       sources: appendUnique(merged.sources, parent.sources),
     };
   }
@@ -316,6 +355,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     vendored: appendUnique(merged.vendored, own.vendored || []),
     locked: appendUnique(merged.locked, own.locked || []),
     lockedBy: { ...Object.fromEntries((own.locked || []).map((n) => [n, file])), ...merged.lockedBy },
+    lockSources: mergeLockSources(merged.lockSources, Object.fromEntries((own.locked || []).map((n) => [n, [file]]))),
     sources: appendUnique(merged.sources, [file]),
     maxSubDepth,
   };
@@ -364,7 +404,9 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.customRules.length > 0 ? { customRules: c.customRules } : {}),
   };
   const hash = createHash("sha256").update(JSON.stringify(effective)).digest("hex").slice(0, 12);
-  return { path: file, sources: c.sources, hash, ...effective };
+  const loaded = { path: file, sources: c.sources, hash, ...effective };
+  Object.defineProperty(loaded, "lockSources", { value: c.lockSources, enumerable: false, configurable: true, writable: true });
+  return loaded;
 }
 
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
@@ -380,7 +422,7 @@ export function loadEffectiveConfig(startDir, opts = {}) {
       assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(configPath));
       const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
       if (mergedLocked.length > (explicitCfg.locked?.length || 0)) {
-        return { ...explicitCfg, locked: mergedLocked };
+        return withLockSources({ ...explicitCfg, locked: mergedLocked }, explicitCfg, workspaceCfg);
       }
     }
     return explicitCfg;
@@ -765,6 +807,23 @@ function runSelfTest() {
     w("repo/org/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
     w("repo/dsaf.config.json", { extends: "./org", gateVendored: false });
     assert.throws(() => loadConfig(join(root, "repo")), /"gateVendored" is locked/);
+    // Lock sources: which file locks what. Not enumerable (host paths), lost by a copy (then unknown), and one source
+    // for a plain object. A config that adds a lock below does not become a source of the locks above it.
+    w("repo/org/dsaf.config.json", { profile: "wcag22-aa", locked: ["profile"] });
+    w("repo/dsaf.config.json", { extends: "./org", locked: ["gateVendored", "profile"] });
+    {
+      const lc = loadConfig(join(root, "repo"));
+      const ls = lockSourcesOf(lc);
+      assert.deepEqual(Object.keys(ls).sort(), ["gateVendored", "profile"]);
+      assert.deepEqual([ls.profile.length, ls.gateVendored.length], [2, 1]);
+      assert.ok(ls.profile.some((f) => !ls.gateVendored.includes(f)), "the config above is a source of the profile lock only");
+      assert.equal(Object.keys(lc).includes("lockSources"), false);
+      assert.doesNotMatch(JSON.stringify(lc), /lockSources/);
+      assert.equal(lockSourcesOf({ ...lc }), null, "a copy loses the sources: unknown");
+      assert.deepEqual(lockSourcesOf({ locked: ["a"] }), { a: ["(inline config)"] });
+      assert.deepEqual(lockSourcesOf(withLockSources({ locked: ["a", "profile"] }, { locked: ["a"] }, lc)).a, ["(inline config)"]);
+      assert.equal(lockSourcesOf(withLockSources({ locked: ["a"], sources: ["x"] }, { ...lc })), null, "unknown stays unknown");
+    }
     w("repo/dsaf.config.json", { profile: "strict" });
     {
       const plain = loadConfig(join(root, "repo"));
