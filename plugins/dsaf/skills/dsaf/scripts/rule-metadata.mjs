@@ -416,7 +416,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/token-role-mismatch": {
     basis: "design-system",
     standards: [],
-    rationale: "Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.",
+    rationale: "Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent background and border tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",

@@ -7536,6 +7536,9 @@ export function runSelfTest({
       // (quadratic), so the stylesheet is left out of the index instead.
       const deepT0 = process.hrtime.bigint();
       assert.equal(companionDefsOfCssText(`${".open {".repeat(64_000)}@apply focus-visible:ring-2;`, "deep.css").size, 0, "stylesheet nested deeper than the cap is not indexed");
+      // A focus rule draws its ring where it applies: under one theme class it does not cover the other themes.
+      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1]);
+      assert.equal(companionDefsOfCssText(".dark .ring:focus-visible { outline: 2px solid blue; }\n").has("ring"), false);
       assert.ok(Number(process.hrtime.bigint() - deepT0) / 1e6 < 2_000, "deeply nested stylesheet must be rejected in linear time");
       const idxDir = mkdtempSync(join(tmpdir(), "dsaf-companion-order-"));
       try {
@@ -7878,6 +7881,13 @@ export function runSelfTest({
       // Sibling `colors` objects are both read; one that sits inside a block already read is not read a second time.
       assert.deepEqual([...collectTwThemeColorNames(`theme: { colors: { ink: "#000" }, extend: { colors: { paper: "#fff" } } }`)], ["ink", "paper"]);
       assert.deepEqual([...collectTwThemeColorNames(`colors: { outer: { colors: { inner: "#000" } } }`)], ["outer"]);
+      // A name that only re-exports Tailwind's own palette is not a colour the project defines itself.
+      assert.deepEqual(
+        [...collectTwThemeColorNames(`const colors = require("tailwindcss/colors");\nmodule.exports = { theme: { colors: { white: colors.white, gray: colors.gray, "slate": colors["slate"], ink: "#111", brand: brand.primary } } };`)],
+        ["ink", "brand"]
+      );
+      assert.deepEqual([...collectTwThemeColorNames(`import tw from "tailwindcss/colors";\nexport default { theme: { extend: { colors: { neutral: tw.zinc, paper: "var(--paper)" } } } };`)], ["paper"]);
+      assert.deepEqual([...collectTwThemeColorNames(`const colors = { gray: "#eee" };\nmodule.exports = { theme: { colors: { gray: colors.gray } } };`)], ["gray"], "a project object named colors is the project's own");
       // Openers that never close are read once, to the end of the text, not once per opener (linear, not quadratic).
       {
         const started = Date.now();

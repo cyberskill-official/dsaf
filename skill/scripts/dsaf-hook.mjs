@@ -9909,6 +9909,45 @@ function backgroundDeclDrawsColor(decl) {
       (/^[a-z]+$/i.test(t) && !FOCUS_BG_NO_DRAW_RE.test(t) && !FOCUS_BG_NON_COLOR_KW_RE.test(t))
   );
 }
+// One key per colour for the notations a stylesheet commonly mixes (hex in either case and length, rgb()/rgba(),
+// hsl()/hsla(), the basic named colours), so that a focus background written another way than the base background is
+// not taken for a change. Anything else (var(), color-mix(), oklch(), a shorthand with several values) keeps its text.
+const FOCUS_BG_NAMED_RGB = {
+  white: [255, 255, 255], black: [0, 0, 0], red: [255, 0, 0], lime: [0, 255, 0], blue: [0, 0, 255], yellow: [255, 255, 0],
+  cyan: [0, 255, 255], aqua: [0, 255, 255], magenta: [255, 0, 255], fuchsia: [255, 0, 255], gray: [128, 128, 128],
+  grey: [128, 128, 128], silver: [192, 192, 192], green: [0, 128, 0], navy: [0, 0, 128], maroon: [128, 0, 0],
+  olive: [128, 128, 0], purple: [128, 0, 128], teal: [0, 128, 128], orange: [255, 165, 0],
+};
+export function focusBackgroundColorKey(val) {
+  const v = String(val || "").replace(/\s*!important\s*$/i, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const key = (r, g, b, a) => ([r, g, b, a].every(Number.isFinite) ? `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${Math.round(a * 100) / 100})` : v);
+  const alphaOf = (p) => (p === undefined ? 1 : p.endsWith("%") ? parseFloat(p) / 100 : parseFloat(p));
+  let m = /^#([0-9a-f]{3,8})$/.exec(v);
+  if (m && [3, 4, 6, 8].includes(m[1].length)) {
+    const h = m[1].length <= 4 ? [...m[1]].map((c) => c + c).join("") : m[1];
+    return key(parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1);
+  }
+  if (Object.prototype.hasOwnProperty.call(FOCUS_BG_NAMED_RGB, v)) return key(...FOCUS_BG_NAMED_RGB[v], 1);
+  m = /^(rgba?|hsla?)\(([^()]{1,80})\)$/.exec(v);
+  if (!m) return v;
+  const parts = m[2].split(/[\s,/]+/).filter(Boolean);
+  if (parts.length !== 3 && parts.length !== 4) return v;
+  if (!parts.every((p) => /^-?(?:\d+\.?\d*|\.\d+)(?:%|deg)?$/.test(p))) return v;
+  if (m[1].startsWith("rgb")) {
+    const ch = (p) => (p.endsWith("%") ? parseFloat(p) * 2.55 : parseFloat(p));
+    return key(ch(parts[0]), ch(parts[1]), ch(parts[2]), alphaOf(parts[3]));
+  }
+  const hDeg = (((parseFloat(parts[0]) % 360) + 360) % 360) / 360;
+  const sat = Math.min(1, Math.max(0, parseFloat(parts[1]) / 100));
+  const lig = Math.min(1, Math.max(0, parseFloat(parts[2]) / 100));
+  const q = lig < 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+  const p0 = 2 * lig - q;
+  const hue = (t) => {
+    const x = ((t % 1) + 1) % 1;
+    return x < 1 / 6 ? p0 + (q - p0) * 6 * x : x < 1 / 2 ? q : x < 2 / 3 ? p0 + (q - p0) * (2 / 3 - x) * 6 : p0;
+  };
+  return key(hue(hDeg + 1 / 3) * 255, hue(hDeg) * 255, hue(hDeg - 1 / 3) * 255, alphaOf(parts[3]));
+}
 export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks = [], blk = null) {
   const FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/gi;
   const branches = splitTopLevelCommas(String(selector || "")).map((s) => s.trim()).filter(Boolean);
@@ -9933,7 +9972,6 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
     if (!decl || d.imp || !decl.imp) decl = d;
   }
   if (!decl || !backgroundDeclDrawsColor(decl)) return false;
-  const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
   const baseKeys = new Set(branches.map((b) => normalizeCssSelectorCase(b.replace(FOCUS_RE, "").trim())).filter(Boolean));
   let baseVal = null;
   for (const other of Array.isArray(siblingBlocks) ? siblingBlocks : []) {
@@ -9945,7 +9983,8 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
     const od = lastTopLevelBackgroundDecl(other.body);
     if (od) baseVal = od.val;
   }
-  return baseVal === null || norm(baseVal) !== norm(decl.val);
+  // The same colour in another notation (#fff and #FFFFFF, white and rgb(255 255 255)) is no change.
+  return baseVal === null || focusBackgroundColorKey(baseVal) !== focusBackgroundColorKey(decl.val);
 }
 
 // dsaf/no-outline-none-naked companion classes: a class whose stylesheet definition draws the focus indicator of the
@@ -9996,6 +10035,8 @@ export function addCompanionClassDefs(blocks, acc) {
       if (!m) continue;
       name = m[1];
       isFocus = Boolean(m[2]);
+      // A focus rule under one theme class draws its ring in that theme only, so it does not cover the others.
+      if (isFocus && sel.includes(" ")) continue;
     }
     let entry = acc.get(name);
     if (isFocus) {
@@ -12187,6 +12228,19 @@ export function collectTwThemeColorNames(text, out = new Set()) {
       for (const d of body.matchAll(/--color-([a-z0-9][a-z0-9-]*)\s*:/gi)) out.add(d[1].toLowerCase());
     }
   }
+  // A key whose value is a member of Tailwind's own palette (`gray: colors.gray`, with `colors` imported from
+  // "tailwindcss/colors") re-exports a default colour: the project does not define that name itself.
+  const paletteIds = new Set();
+  if (s.includes("tailwindcss/colors")) {
+    for (const m of s.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']tailwindcss\/colors["']\s*\)|\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+["']tailwindcss\/colors["']/g)) {
+      paletteIds.add(m[1] || m[2]);
+    }
+  }
+  const reExportsPalette = (colonAt) => {
+    if (paletteIds.size === 0) return false;
+    const v = /^\s*:\s*([A-Za-z_$][\w$]*)\s*[.[]/.exec(s.slice(colonAt, colonAt + 96));
+    return Boolean(v && paletteIds.has(v[1]));
+  };
   let colorsEnd = 0;
   for (const m of s.matchAll(/(?:^|[\s{,])["']?colors["']?\s*:\s*\{/g)) {
     if (m.index < colorsEnd) continue;
@@ -12199,7 +12253,7 @@ export function collectTwThemeColorNames(text, out = new Set()) {
         const q = ch;
         const start = k;
         for (k++; k < s.length && s[k] !== q; k++) if (s[k] === "\\") k++;
-        if (depth === 1 && /^\s*:/.test(s.slice(k + 1, k + 40))) out.add(s.slice(start + 1, k).toLowerCase());
+        if (depth === 1 && /^\s*:/.test(s.slice(k + 1, k + 40)) && !reExportsPalette(k + 1)) out.add(s.slice(start + 1, k).toLowerCase());
         continue;
       }
       if (ch === "/" && s[k + 1] === "/") {
@@ -12218,7 +12272,7 @@ export function collectTwThemeColorNames(text, out = new Set()) {
         if (keyStart === -1) keyStart = k;
         continue;
       } else if (depth === 1 && ch === ":" && keyStart !== -1) {
-        out.add(s.slice(keyStart, k).trim().toLowerCase());
+        if (!reExportsPalette(k)) out.add(s.slice(keyStart, k).trim().toLowerCase());
       }
       if (!/[A-Za-z0-9_$-]/.test(ch)) keyStart = -1;
     }
