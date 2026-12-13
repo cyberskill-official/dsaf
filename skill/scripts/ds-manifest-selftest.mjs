@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_CONTEXT_FLAGS, RULE_DOMAINS } from "./rule-api.mjs";
 
 export function runSelfTest({
@@ -255,6 +256,18 @@ export function runSelfTest({
     assert.equal(monoSubDiff.summary.diffFallbackUsed, false);
     assert.deepEqual(monoSubDiff.paths, ["src/Page.css"]);
     assert.equal(existsSync(evilSentinel), false, "ds-manifest must not execute core.fsmonitor or diff.x.textconv");
+    {
+      // Issue 8: no setting of an untrusted repository runs, through the diff, the diff-tree and the status fallbacks.
+      const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+      if (fx) {
+        assert.deepEqual(getRulesForPaths(fx.normal, { diffBase: "main" }).paths.sort(), ["src/A.tsx", "src/a.css"]);
+        getRulesForPaths(fx.normal, { diffBase: "no-such-ref" });
+        getRulesForPaths(fx.unborn, { diffBase: "HEAD" });
+        getRulesForPaths(fx.superproject, { diffBase: "HEAD" });
+        for (const dir of [fx.bareSelf, fx.embeddedBare, join(fx.embeddedBare, "refs")]) assert.equal(getRulesForPaths(dir, { diffBase: "HEAD" }).summary.diffFallbackUsed, true);
+        assert.deepEqual(fx.markers(), [], `ds-manifest runs no repository setting: ${fx.markers()}`);
+      }
+    }
 
     const unbornSub = join(scratch, "unborn-mono");
     mkdirSync(join(unbornSub, "packages/ui/src"), { recursive: true });

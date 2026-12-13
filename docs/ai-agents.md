@@ -73,6 +73,10 @@ To register only the Model Context Protocol entry without copying skill files:
 npx @cyberskill/dsaf mcp install --agent cursor --scope project
 ```
 
+### Report output directories
+
+`dsaf_audit` writes its reports only when `outDir` is passed, and only inside `target`. The reports quote the audited repository (paths, names, messages), so the tool refuses an `outDir` that is, or lies inside, a directory coding agents or editors load instructions, rules, commands, skills or settings from: `.agent`, `.agents`, `.aider`, `.amazonq`, `.augment`, `.claude`, `.clinerules`, `.codex`, `.continue`, `.cursor`, `.gemini`, `.git`, `.github`, `.goose`, `.idea`, `.junie`, `.kilocode`, `.kiro`, `.opencode`, `.qwen`, `.roo`, `.trae`, `.vscode`, `.windsurf` and `.zed`. Every segment of the absolute path is compared case-insensitively, both as given and with symlinks resolved, so a `target` that is itself such a directory, or a link into one, is refused too. Two places count as checkouts rather than configuration: an agent's own git worktree (`.claude/worktrees/<name>` holding `.git`, checked again from inside), and a `.github` directory that is the top of a repository with none above it (an organisation's `.github` repository). In an existing `outDir`, the tool also refuses to replace a report file DSAF did not write: a Markdown report must open with a `# DSAF` heading on its first line, and a JSON report must carry a `schema` starting with `dsaf-`. Pick a plain directory such as `dsaf-report`. The CLI (`dsaf audit --out`) only warns for the same locations; see the [CLI reference](cli-reference.md#_6-key-global-and-pipeline-flags).
+
 ## 4. Edit-time agent hooks (`dsaf hook`)
 
 Keep agents from introducing regressions during live code edits by wiring `dsaf hook stdin` into Claude Code, Cursor, or Codex hooks:

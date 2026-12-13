@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
+import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
@@ -8603,6 +8604,17 @@ export function runSelfTest({
           assert.equal(c5Cli("--changed", "no-such-ref").status, 2);
           assert.equal(c5Cli("--changed", "--output=x").status, 2);
           assert.equal(c5Cli("--changed", "HEAD -p").status, 2);
+          {
+            // Issue 8: --changed and --changed-lines on repositories whose own config would run commands.
+            const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+            if (fx) {
+              const hk = (dir, ...a) => spawnSync(process.execPath, [c5Self, "check", dir, "--json", ...a], { encoding: "utf8" });
+              for (const flags of [["--changed", "main"], ["--changed-lines", "main"]]) assert.notEqual(hk(fx.normal, ...flags).status, 2);
+              hk(fx.superproject, "--changed", "HEAD");
+              for (const dir of [fx.bareSelf, join(fx.embeddedBare, "refs")]) assert.equal(hk(dir, "--changed", "HEAD").status, 2);
+              assert.deepEqual(fx.markers(), [], `dsaf hook check runs no repository setting: ${fx.markers()}`);
+            }
+          }
 
           // --changed-lines: same findings as the full run, each with a scope; only the changed ones gate.
           const c7Key = (f) => `${f.ruleId}|${f.file}|${f.line}`;

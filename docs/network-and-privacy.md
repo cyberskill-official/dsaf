@@ -11,6 +11,7 @@ DSAF is designed for offline-first execution in strict enterprise and Continuous
 - **No listening sockets:** `dsaf mcp` communicates exclusively over standard input and output (`stdio`).
 - **Disable all update lookups globally:** Set `DSAF_OFFLINE=1`.
 - **Privacy redaction:** `CODEOWNERS` email addresses are masked in exported reports (Section 5).
+- **Git runs isolated:** Git commands on the audited repository do not run anything its own config, hooks, filters or submodules set, and a bare-shaped directory is never used as a repository (Section 7).
 
 ## 1. npm version lookup
 
@@ -117,3 +118,12 @@ DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.7 update --check --json
 ```
 
 From a source clone, `node skill/scripts/update-check.mjs --self-test` verifies programmatically that `DSAF_OFFLINE=1` performs zero network requests and that configured proxies are never bypassed.
+
+## 7. Git commands on the audited repository
+
+`--changed`, `--changed-lines`, `rules --diff` / `ds-manifest --diff`, `classify-diff` and the matching MCP tools (`dsaf_hook_check` and `dsaf_audit` with `changedLines`, `dsaf_rules_for` with `diffBase`, `dsaf_classify_diff`) run read-only Git commands (`rev-parse`, `merge-base`, `diff`, `diff-tree`, `status`, `ls-files`, `show`, `config`) inside the target. A repository, or a directory handed to the MCP server, can carry its own `.git/config` or be shaped like a bare repository with its own `config`, and Git honours command-running settings from there. DSAF therefore runs Git as follows:
+
+- Your system and global Git config are not read (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL` set to the null device), except your `safe.directory` entries, which are passed on so a checkout you marked safe still works. Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*` and similar variables are dropped, and `GIT_TERMINAL_PROMPT=0` and `GIT_OPTIONAL_LOCKS=0` are set (so `status` does not rewrite the audited index).
+- Command-line config, which outranks the repository's own, sets `safe.bareRepository=explicit` (a bare-shaped directory is never used as a repository), `core.fsmonitor=false`, `core.hooksPath` to the null device, `core.pager=cat`, `diff.external=` and `diff.ignoreSubmodules=all`, plus `core.sshCommand`, `log.showSignature` and `protocol.*` defaults. Output is never paged (`--no-pager`).
+- `diff` gets `--no-ext-diff`, `--no-textconv` and `--ignore-submodules=all`, and `status` gets `--ignore-submodules=all`, so a submodule's own config is never read. `diff` runs only inside a work tree, never as an implicit `--no-index` comparison.
+- Before a command that reads work-tree files (`diff`, `status`), DSAF lists the repository's `filter.<driver>` settings and empties each driver on the command line, so a clean or process filter routed by `.gitattributes` does not run. A driver name Git cannot take on the command line (it contains `=`) stops the command with an error.
