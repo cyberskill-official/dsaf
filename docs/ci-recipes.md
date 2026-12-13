@@ -1,6 +1,6 @@
 # Continuous Integration Recipes
 
-Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.7`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
+Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.8`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
 
 ## Common reporting flags (`dsaf check` and `dsaf audit`)
 
@@ -13,7 +13,7 @@ Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.7`, arc
 | `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
 | `--fail-on floor\|reflex\|finish\|none` | Minimum severity tier that fails the pipeline (default `floor`). |
 
-Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.7`.
+Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.8`.
 
 ## GitHub Actions
 
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cyberskill-official/dsaf@v2026.12.7
+      - uses: cyberskill-official/dsaf@v2026.12.8
         with:
           target: .
           profile: wcag22-aa
@@ -47,7 +47,7 @@ jobs:
 
 Run `dsaf setup --with-ci` to generate `.github/workflows/dsaf-gate.yml` pinned to the exact installed release (pass `--track-latest` to use the floating `@v2026` tag instead). Outputs `audit-summary.json` and `audit-summary.md` are placed in `out-dir` (default `dsaf-audit-output`), and the SARIF report is written to `sarif-file` (default `dsaf.sarif`).
 
-Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `changed-lines` (a git ref such as `origin/main`: only findings whose element or declaration the pull request adds, modifies or deletes lines in fail the gate, the rest are reported as pre-existing; needs `fetch-depth: 0` and dsaf 2026.12.7 or later, and the step fails early with a clear message on an older pinned `dsaf-version`, see [Pull request gating on changed lines](#pull-request-gating-on-changed-lines)), `gate-vendored` (`"true"` makes findings in files that declare themselves vendored or generated gate like authored code; default `"false"` reports them at Finish, see [Vendored and generated files](configuration.md#vendored-and-generated-files)), `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. Fatal failures (`audit-exit` or `doctor-exit` `>= 2`, or a missing `audit-summary.json` / `doctor.json`) fail immediately with exit code `2` or `3` before SARIF upload, pull request comment, or the final Floor gate step. With `fail-on-floor: "true"`, the final gate step exits `1` when the audit (or `doctor`, with `run-doctor`) exited `1` or reported a Floor finding; the audit's own exit code appears in the error message.
+Additional Action inputs: `scope`, `out-dir`, `sarif-file`, `rule-set`, `changed-lines` (a git ref such as `origin/main`: only findings whose element or declaration the pull request adds, modifies or deletes lines in fail the gate, the rest are reported as pre-existing; needs `fetch-depth: 0` and dsaf 2026.12.8 or later, and the step fails early with a clear message on an older pinned `dsaf-version`, see [Pull request gating on changed lines](#pull-request-gating-on-changed-lines)), `gate-vendored` (`"true"` makes findings in files that declare themselves vendored or generated gate like authored code; default `"false"` reports them at Finish, see [Vendored and generated files](configuration.md#vendored-and-generated-files)), `extra-reports` (`"true"` adds `junit.xml`, `gl-code-quality-report.json`, `metrics.json`, and `wcag-summary.md` inside `out-dir`), `run-doctor`, `node-version` (default `22`), and `dsaf-version` (default `bundled`). Action outputs: `summary-json`, `summary-md`, `sarif-path`, `floor-count`, `reflex-count`. Fatal failures (`audit-exit` or `doctor-exit` `>= 2`, or a missing `audit-summary.json` / `doctor.json`) fail immediately with exit code `2` or `3` before SARIF upload, pull request comment, or the final Floor gate step. With `fail-on-floor: "true"`, the final gate step exits `1` when the audit (or `doctor`, with `run-doctor`) exited `1` or reported a Floor finding; the audit's own exit code appears in the error message.
 
 ### Direct command-line workflow (custom report uploads)
 
@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: 22
       - name: DSAF check
-        run: npx -y @cyberskill/dsaf@2026.12.7 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
+        run: npx -y @cyberskill/dsaf@2026.12.8 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -88,7 +88,7 @@ jobs:
 dsaf:
   image: node:22
   script:
-    - npx -y @cyberskill/dsaf@2026.12.7 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
+    - npx -y @cyberskill/dsaf@2026.12.8 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
   artifacts:
     when: always
     reports:
@@ -118,7 +118,7 @@ steps:
   - task: UseNode@1
     inputs:
       version: "22.x"
-  - script: npx -y @cyberskill/dsaf@2026.12.7 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
+  - script: npx -y @cyberskill/dsaf@2026.12.8 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
     displayName: DSAF check
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -152,7 +152,7 @@ pipeline {
         script {
           def code = sh(
             returnStatus: true,
-            script: 'npx -y @cyberskill/dsaf@2026.12.7 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
+            script: 'npx -y @cyberskill/dsaf@2026.12.8 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
           )
           if (code == 1) {
             error('DSAF: gate failed — review findings report')
@@ -199,7 +199,7 @@ jobs:
       - name: DSAF check (changed lines only)
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: npx -y @cyberskill/dsaf@2026.12.7 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
+        run: npx -y @cyberskill/dsaf@2026.12.8 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
 ```
 
 The composite Action takes the same option as its `changed-lines` input. It passes the value to `dsaf audit` through an environment variable, and the checkout still needs the full history:
@@ -208,7 +208,7 @@ The composite Action takes the same option as its `changed-lines` input. It pass
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: cyberskill-official/dsaf@v2026.12.7
+      - uses: cyberskill-official/dsaf@v2026.12.8
         with:
           target: .
           changed-lines: origin/${{ github.base_ref }}
