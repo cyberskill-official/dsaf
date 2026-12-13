@@ -27,6 +27,8 @@ export interface Finding {
   scope?: "changed" | "pre-existing" | "project";
   /** "custom" on findings of a project rule declared in dsaf.config.json `customRules` (experimental); absent on built-in rules. */
   source?: "custom";
+  /** Why the finding is below its rule's tier: `profile:<name>`, `profile:config <hash>`, `rule-set:<version>` or `vendored:<marker>`. */
+  demotedBy?: string;
   [key: string]: unknown;
 }
 
@@ -48,6 +50,24 @@ export interface Coverage {
   /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
   generatedCount?: number;
   generated?: string[];
+  /** Present only when analysed files declare themselves vendored or generated; their findings are at Finish unless `gateVendored`. */
+  vendoredCount?: number;
+  vendoredFindingsCount?: number;
+  vendored?: VendoredFile[];
+}
+
+export interface VendoredFile {
+  path: string;
+  /** The marker that matched in a comment of the file's first 10 lines, or "config" for a `vendored` glob. */
+  marker: "code-generated" | "@generated" | "do-not-edit" | "auto-generated" | "config";
+  /** Line of the marker (marker entries). */
+  line?: number;
+  /** The glob that matched (config entries). */
+  pattern?: string;
+  /** Findings of this file moved to Finish. */
+  findings: number;
+  /** With `changedLines`: the marker line is in the diff (or the file is new), so the file gates like authored code. */
+  gated?: boolean;
 }
 
 export interface Verdict {
@@ -107,6 +127,10 @@ export interface Config {
   failOnUnanalysed?: boolean;
   maxFileSize?: number;
   allowFloorWaivers?: boolean;
+  /** Globs (relative to the config file's directory) of vendored or generated paths: their findings are reported at Finish. */
+  vendored?: string[];
+  /** true: vendored and generated files gate like authored code (the `--gate-vendored` switch). */
+  gateVendored?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];
@@ -157,6 +181,11 @@ export interface AuditOptions {
   /** Lowest tier that fails the gate. Default "floor". */
   failOn?: FailOn;
   failOnUnanalysed?: boolean;
+  /**
+   * Gate findings in files that declare themselves vendored or generated like authored code. Default (false or unset,
+   * unless the config sets `gateVendored`): they are reported at Finish and the files are listed in `files.vendored`.
+   */
+  gateVendored?: boolean;
   /** Path to a dsaf.config.json; default is discovery upward from the target. */
   configPath?: string;
   /** A loaded config (or inline Partial<Config>), or null to run without one. */

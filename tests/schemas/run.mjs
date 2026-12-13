@@ -70,6 +70,7 @@ for (const { label, ws, golden } of workspaces) {
     test(`${c.name} matches ${c.schema} (${label})`, { skip }, () => {
       const { json, text } = runCase(c, ws);
       check(c.schema, json);
+      if (c.expect) assert.ok(c.expect(json), `${c.name}: the output lacks the fields this case exists for`);
       // ponytail: goldens hold POSIX paths, so they are compared on POSIX only; normalise separators if Windows goldens are ever wanted.
       if (!c.golden || !golden || process.platform === "win32") return;
       const file = join(HERE, "golden", `${c.name}.json`);

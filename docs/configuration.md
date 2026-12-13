@@ -12,6 +12,7 @@
     "dsaf/craft-tiny-text": "off"
   },
   "ignores": ["legacy/**", "**/*.generated.css"],
+  "vendored": ["src/lib/registry/styles/**"],
   "failOnUnanalysed": true,
   "maxFileSize": 2000000,
   "allowFloorWaivers": false,
@@ -48,6 +49,8 @@ Any key not listed below fails validation with exit code `2`.
 | `rules` | object (`<rule-id>`: `"off"` \| `"warn"` \| `"error"`) | `{}` | Overrides individual rules after the gate profile is applied (`off` suppresses, `warn` sets `Reflex`, `error` sets `Floor`). |
 | `ignores` | array of glob patterns | `[]` | Paths excluded from analysis (`*`, `**`, `?`, and trailing `/` for directories), resolved relative to the configuration file's directory. |
 | `failOnUnanalysed` | boolean | `false` | Fails with exit code `1` when zero files are analyzed or any file is skipped. Equivalent to `--fail-on-unanalysed`. |
+| `vendored` | array of glob patterns | `[]` | Vendored or generated paths, matched like `ignores`. Their files are still analysed; their findings are reported at `Finish`. See [Vendored and generated files](#vendored-and-generated-files). |
+| `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
@@ -61,14 +64,14 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 - Bare package names resolve upward through `node_modules/<package>` (reading either the specified file or the package's `dsaf.config.json`).
 - For auto-discovered `dsaf.config.json` files, both the configuration file itself and any `extends` targets (relative paths, symlinks, or `node_modules` walks) must stay within the repository root. Pass `--config <file>` to extend shared policy files outside the repository.
 - When given an array, later parents override earlier parents, and the child configuration overrides all parents.
-- `rules` merges key by key; `ignores` and `locked` concatenate; all other keys replace parent values.
+- `rules` merges key by key; `ignores`, `vendored` and `locked` concatenate; all other keys replace parent values.
 - Circular references, inheritance chains deeper than 8 levels, or missing parents exit with code `2`.
 
 ## Policy locks (`locked`)
 
 Organizations can lock baseline standards in a shared parent configuration:
 
-- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, or `"ignores"` rejects any child value that differs from the parent.
+- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"` or `"gateVendored"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
 - Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
@@ -82,6 +85,7 @@ Highest precedence first:
 | Profile | `--profile` flag | `profile` in `dsaf.config.json` | `DSAF_PROFILE` environment variable | `wcag22-aa` |
 | Rule set | `--rule-set` flag | `ruleSet` in `dsaf.config.json` | none | — |
 | Fail on unanalyzed files | Enabled if either `--fail-on-unanalysed` or `failOnUnanalysed` is `true` | — | — | — |
+| Gate vendored files | `--gate-vendored` flag (MCP and API `gateVendored`) | `gateVendored` in `dsaf.config.json` | `false` | - |
 | File size limit | `--max-file-size` (`check`, `audit`, `hook check`, `hook stdin`, `fix`, `tokens`, `adoption`, `doctor`) | `maxFileSize` in `dsaf.config.json` | `DSAF_MAX_FILE_BYTES` | `1000000` |
 
 `rules` and `ignores` are configured exclusively in `dsaf.config.json`.
@@ -89,6 +93,33 @@ Highest precedence first:
 `--profile` and `--rule-set` are supported by `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf fix`, `dsaf tokens`, `dsaf adoption`, `dsaf doctor`, `dsaf runtime`, `dsaf baseline write`, `dsaf baseline prune`, and `dsaf diff`. Baselines record the profile and rule set used when created; later diffs under another gate emit a single warning without altering counts or verdicts.
 
 Execution flags (`--jobs`, `--cache`, `--cache-dir`, `--fail-on`, `--fail-on-unused-ignores`) are runtime controls and have no `dsaf.config.json` keys.
+
+## Vendored and generated files
+
+Copies of upstream code (a component registry synced from another repository, generated icon modules, compiled styles) are not edited by hand, so a finding in them is not something the pull request can fix. DSAF still analyses these files and still lists every finding, but reports it at `Finish` (severity `note`) so it never fails the default gate.
+
+A file counts as vendored or generated when either:
+
+- a comment within its first 10 lines (and first 2 KB) carries one of these markers: `Code generated ... DO NOT EDIT` (marker `code-generated`), `@generated` (`@generated`), `DO NOT EDIT` (`do-not-edit`), or `auto-generated`, `autogenerated` or `automatically generated` at the start of the comment, or `this file is/was/has been ... generated` (`auto-generated`). Matching is case-insensitive. Only real comments of the file's language count: `//` and `/* */` in scripts, JSON, SCSS and Less; `/* */` in CSS; `<!-- -->` in HTML, Markdown, XML and SVG; in Vue, Svelte, Astro and MDX also `//`, `/* */` and `{/* */}` comments that start their line; `#` in YAML, TOML, Python, Ruby and shell. A marker in a string literal, in a Markdown heading, in prose, or below line 10 is ignored; or
+- its path matches a glob in the `vendored` key of `dsaf.config.json` (relative to the configuration file's directory, like `ignores`). Use this for upstream copies that carry no marker, or whose marker sits in a README of their directory.
+
+Each finding in such a file moves to `Finish` with `demotedBy: "vendored:<marker>"` (`vendored:config` for a glob). Findings already at `Finish` and findings of rules about DSAF itself or about waivers (rejected or malformed waivers) keep their tier. The move happens after the gate profile and the `rules` levels, so a `"error"` level in `rules` does not raise a vendored finding back to `Floor`.
+
+Outputs:
+
+- `files.vendored` in `check --json`, `audit --json`, `audit-summary.json`, `hook check --json` and the MCP results lists each file (first 200, by path) with `path`, `marker`, `line` (marker entries) or `pattern` (config entries), and `findings` (how many of its findings were moved); `files.vendoredCount` and `files.vendoredFindingsCount` give the totals. The fields are present only when there are vendored files.
+- The text summary of `dsaf check` prints one `Vendored: ...` line with those numbers, `audit-summary.md` one `Vendored files` bullet, and `dsaf hook check` one `DSAF_HOOK_VENDORED:` line, so the move is never silent.
+- JSON, `--findings-ndjson`, SARIF (level `note`), JUnit, GitLab Code Quality, `--github` annotations and the HTML report show the findings at `Finish`, exactly as other `Finish` findings.
+
+Under `--profile strict` vendored findings still move to `Finish`: one switch controls this, not the profile. `--gate-vendored` (or `"gateVendored": true`, MCP `gateVendored: true`, GitHub Action `gate-vendored: true`) turns it off, and every file gates as authored code, as before this feature.
+
+A marker is a self-declaration, so a contributor could add one to a hand-written file to get past the gate. DSAF limits that in three ways:
+
+- The summary line and `files.vendored` list every file the marker exempts, so a reviewer sees it.
+- Under `--changed-lines <git-ref>`, a file whose marker line was added or modified in the diff, or that is new in the diff, is not treated as vendored: it is listed with `gated: true` and its findings gate as usual. A marker that was already on the base branch keeps working when the pull request edits the lines below it. Without `--changed-lines`, a marker added in the same pull request is honoured; teams that want the diff check should gate pull requests with `--changed-lines`, or lock `"gateVendored": true`.
+- Baselines and SARIF fingerprints do not change: a finding's identity (rule, file, source snippet) does not include its tier, so a baseline written with `--gate-vendored` still matches the same findings at `Finish`, and the other way round. Only the informational `tier` stored in a newly written baseline follows the reported tier, as it does for profile demotions.
+
+Scope: the move applies to `dsaf check`, `dsaf audit`, `dsaf hook check`, the Node API and the MCP tools `dsaf_audit` and `dsaf_hook_check`, which all take the opt-out. `dsaf doctor` counts Floor findings the same way, and `dsaf fix` (and the MCP `dsaf_fix_preview`) does not plan Floor fixes in vendored files, since regenerating the file would drop them (token replacements come from the separate token scan and are still offered); both follow `"gateVendored"` in the config. `dsaf hook stdin` (the edit-time hook) checks the one file being edited as authored code, and the standalone `dsaf tokens` and `dsaf adoption` commands do not read markers. Files left out of analysis (by `ignores`, the default patterns such as `vendor/`, or a size limit) are not listed.
 
 ## Configuration hash
 

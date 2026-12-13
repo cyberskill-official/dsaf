@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -1468,6 +1468,226 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   }
   return findings.map((f) =>
     f && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+  );
+}
+
+/**
+ * Vendored and generated files. A file declares itself vendored or generated with a marker in a comment of its own
+ * language within its first VENDORED_HEAD_MAX_LINES lines (and first VENDORED_HEAD_MAX_BYTES bytes), or the project
+ * lists it in the config key `vendored` (globs, matched like `ignores`). Findings in such a file are still produced and
+ * listed, at Finish (`demotedBy: "vendored:<marker>"`), and the file is listed in `files.vendored`. `--gate-vendored`
+ * (config `gateVendored: true`) turns this off. A marker in a string literal or in prose is never read.
+ */
+export const VENDORED_HEAD_MAX_LINES = 10;
+export const VENDORED_HEAD_MAX_BYTES = 2048;
+// Order matters: the first marker that matches names the file's marker.
+const VENDORED_MARKERS = [
+  { id: "code-generated", re: /\bcode generated\b[^\n]*\bdo not edit\b/i },
+  { id: "@generated", re: /(?:^|[^\w@.\-/])@generated\b/i },
+  { id: "do-not-edit", re: /\bdo not edit\b/i },
+  {
+    id: "auto-generated",
+    re: /\bthis (?:file|code|module|component|stylesheet|page) (?:is|was|has been) (?:auto-?generated|auto generated|automatically generated|generated)\b|^[\s*!#=<\-]*(?:auto-?generated|auto generated|automatically generated)\b/im,
+  },
+];
+const VENDORED_STYLE_BY_EXT = {
+  css: "css",
+  scss: "code", sass: "code", less: "code", styl: "code",
+  js: "code", jsx: "code", mjs: "code", cjs: "code", ts: "code", tsx: "code", mts: "code", cts: "code", json: "code", jsonc: "code", json5: "code",
+  html: "markup", htm: "markup", md: "markup", markdown: "markup", xml: "markup", svg: "markup",
+  vue: "mixed", svelte: "mixed", astro: "mixed", mdx: "mixed",
+  py: "hash", rb: "hash", sh: "hash", yml: "hash", yaml: "hash", toml: "hash",
+};
+
+/** The comments in `head` (the file's first lines) for the comment syntax of `filePath`: [{ text, start }]. */
+function vendoredHeadComments(head, filePath) {
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(String(filePath || "")) || [])[1]?.toLowerCase() || "";
+  const style = VENDORED_STYLE_BY_EXT[ext] || "code";
+  const out = [];
+  const n = head.length;
+  if (style === "code" || style === "css") {
+    // Strings are skipped, so a marker inside a string literal is not a comment. Plain CSS has no `//` comments.
+    for (let i = 0; i < n; i++) {
+      const c = head[i];
+      if (c === '"' || c === "'" || (c === "`" && style === "code")) {
+        for (i++; i < n && head[i] !== c; i++) {
+          if (head[i] === "\\") i++;
+          else if (head[i] === "\n" && c !== "`") break;
+        }
+      } else if (c === "/" && head[i + 1] === "*") {
+        const end = head.indexOf("*/", i + 2);
+        out.push({ text: head.slice(i + 2, end === -1 ? n : end), start: i + 2 });
+        i = end === -1 ? n : end + 1;
+      } else if (c === "/" && head[i + 1] === "/" && style === "code") {
+        const end = head.indexOf("\n", i);
+        out.push({ text: head.slice(i + 2, end === -1 ? n : end), start: i + 2 });
+        i = end === -1 ? n : end;
+      }
+    }
+    return out;
+  }
+  if (style === "markup" || style === "mixed") {
+    for (let i = head.indexOf("<!--"); i !== -1; i = head.indexOf("<!--", i)) {
+      const end = head.indexOf("-->", i + 4);
+      out.push({ text: head.slice(i + 4, end === -1 ? n : end), start: i + 4 });
+      if (end === -1) break;
+      i = end + 3;
+    }
+    if (style === "markup") return out;
+  }
+  // `#` comments (style "hash"), or script comments in a component or MDX file: only an opener that starts its line
+  // (after blanks, and an optional `{` in MDX) counts there, since quotes in markup prose cannot be lexed as strings.
+  const opener = style === "hash" ? /^[ \t]*#/gm : /^[ \t]*\{?[ \t]*(\/\/|\/\*)/gm;
+  for (let m = opener.exec(head); m; m = opener.exec(head)) {
+    const at = m.index + m[0].length;
+    if (style !== "hash" && m[1] === "/*") {
+      const end = head.indexOf("*/", at);
+      out.push({ text: head.slice(at, end === -1 ? n : end), start: at });
+      if (end !== -1) opener.lastIndex = end + 2;
+      else break;
+    } else {
+      const end = head.indexOf("\n", at);
+      out.push({ text: head.slice(at, end === -1 ? n : end), start: at });
+    }
+  }
+  return out;
+}
+
+/** The first VENDORED_HEAD_MAX_LINES lines of `text`, at most VENDORED_HEAD_MAX_BYTES bytes, without a BOM. */
+export function vendoredHead(text) {
+  let s = String(text ?? "");
+  if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+  if (s.length > VENDORED_HEAD_MAX_BYTES) s = Buffer.from(s, "utf8").subarray(0, VENDORED_HEAD_MAX_BYTES).toString("utf8");
+  let at = -1;
+  for (let k = 0; k < VENDORED_HEAD_MAX_LINES; k++) {
+    at = s.indexOf("\n", at + 1);
+    if (at === -1) return s;
+  }
+  return s.slice(0, at);
+}
+
+/**
+ * The vendored or generated marker a file declares in a comment of its first lines: `{ marker, line }` (marker id
+ * `code-generated`, `@generated`, `do-not-edit` or `auto-generated`; 1-based line of the marker), or null.
+ */
+export function detectVendoredMarker(text, filePath = "") {
+  const head = vendoredHead(text);
+  if (!/edit|generated/i.test(head)) return null;
+  for (const comment of vendoredHeadComments(head, filePath)) {
+    for (const { id, re } of VENDORED_MARKERS) {
+      const m = re.exec(comment.text);
+      if (!m) continue;
+      const lead = m[0].length - m[0].replace(/^[^A-Za-z@]+/, "").length; // the match may start with the comment's own punctuation
+      const at = comment.start + m.index + lead;
+      let line = 1;
+      for (let i = head.indexOf("\n"); i !== -1 && i < at; i = head.indexOf("\n", i + 1)) line++;
+      return { marker: id, line };
+    }
+  }
+  return null;
+}
+
+/** Read the head of `absPath` (VENDORED_HEAD_MAX_BYTES bytes) without reading the whole file; null when unreadable. */
+export function readVendoredHead(absPath) {
+  let fd;
+  try {
+    fd = openSync(absPath, "r");
+    const buf = Buffer.alloc(VENDORED_HEAD_MAX_BYTES);
+    const len = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, len).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Which of `files` ([{ rel, full }]) are vendored: Map<rel, { path, marker, line?, pattern? }>. `config.vendored` globs
+ * are matched against the path relative to the config file's directory (or `configBaseDir`), like `ignores`; a file that
+ * matches none is read for a marker (`readHead(full)`, default readVendoredHead). With `changedLines` (gitChangedLines
+ * output, paths relative to the same directory as `rel`), a file whose marker line was added or modified in the diff,
+ * or that is new, is listed with `gated: true` and is not demoted: a marker cannot exempt the change that adds it.
+ */
+export function detectVendoredFiles(files, { config = null, configBaseDir = null, readHead = readVendoredHead, changedLines = null } = {}) {
+  const out = new Map();
+  if (!Array.isArray(files) || config?.gateVendored === true) return out;
+  const globs = Array.isArray(config?.vendored) ? config.vendored : [];
+  const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
+  const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
+  for (const f of files) {
+    const rel = String(f?.rel ?? "").replace(/\\/g, "/");
+    if (!rel || out.has(rel)) continue;
+    if (byGlob.length > 0 && f.full) {
+      const relCfg = cfgDir ? relative(cfgDir, f.full).replace(/\\/g, "/") : rel;
+      if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg)) {
+        const hit = byGlob.find((x) => x.match(relCfg));
+        if (hit) {
+          out.set(rel, { path: rel, marker: "config", pattern: hit.g });
+          continue;
+        }
+      }
+    }
+    // Markers are read only in files of a known comment syntax (VENDORED_STYLE_BY_EXT): never in images or binaries.
+    const ext = (/\.([A-Za-z0-9]+)$/.exec(rel) || [])[1]?.toLowerCase() || "";
+    if (!f.full || !Object.prototype.hasOwnProperty.call(VENDORED_STYLE_BY_EXT, ext)) continue;
+    const head = readHead(f.full);
+    const found = head ? detectVendoredMarker(head, rel) : null;
+    if (found) out.set(rel, { path: rel, marker: found.marker, line: found.line });
+  }
+  return changedLines ? markVendoredInDiff(out, changedLines) : out;
+}
+
+/**
+ * `--changed-lines`: mark with `gated: true` each marker entry of `vendored` whose marker line was added or modified in
+ * the diff, or whose file is new (`changedLines.files` keyed like `vendored`). Config entries are never marked: the
+ * config file is reviewed (and can be `locked`). Returns `vendored`.
+ */
+export function markVendoredInDiff(vendored, changedLines) {
+  for (const [key, entry] of vendored || []) {
+    if (entry.marker === "config") continue;
+    const ch = changedLines?.files?.get?.(key);
+    if (ch && (ch.lines === "all" || (ch.lines instanceof Set && ch.lines.has(entry.line)))) entry.gated = true;
+  }
+  return vendored;
+}
+
+/**
+ * Report findings in vendored files (detectVendoredFiles) at Finish: tier "finish", severity "note", `demotedBy`
+ * "vendored:<marker>". Findings already at Finish, rules about the tool or waivers themselves (basis "meta") and files
+ * listed with `gated: true` are left as they are. `fileOf(f)` maps a finding to the key of `vendored`. Returns
+ * `{ findings, moved }`; each entry of `vendored` gains `findings` (how many of its findings were moved).
+ */
+export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.file } = {}) {
+  if (!Array.isArray(findings) || !vendored || vendored.size === 0) return { findings, moved: 0 };
+  let moved = 0;
+  const out = findings.map((f) => {
+    const v = f && typeof f.file === "string" ? vendored.get(fileOf(f)) : undefined;
+    if (!v || v.gated || f.tier === "finish") return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
+    if (cat?.basis === "meta") return f;
+    moved++;
+    v.findings = (v.findings || 0) + 1;
+    return { ...f, tier: "finish", severity: "note", demotedBy: `vendored:${v.marker}` };
+  });
+  return { findings: out, moved };
+}
+
+/** The additive `files` fields for vendored files (first 200 listed, sorted by path); {} when there are none. */
+export function vendoredFilesSection(vendored, moved) {
+  if (!vendored || vendored.size === 0) return {};
+  const list = [...vendored.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { vendoredCount: list.length, vendoredFindingsCount: moved, vendored: list.slice(0, 200).map((e) => ({ ...e, findings: e.findings || 0 })) };
+}
+
+/** The one summary line for vendored files, or "" when there are none. */
+export function formatVendoredSummary(files) {
+  if (!files || !(files.vendoredCount > 0)) return "";
+  const gated = (files.vendored || []).filter((e) => e.gated).length;
+  return (
+    `Vendored: ${files.vendoredCount} file(s) declare themselves vendored or generated; ${files.vendoredFindingsCount || 0} finding(s) moved to Finish` +
+    (gated > 0 ? `; ${gated} file(s) gate as authored code because their marker line is part of the diff` : "") +
+    " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );
 }
 
@@ -15008,8 +15228,9 @@ function resolveCatalogRule(rawRuleId) {
 function resolveFindingTier(f, cat = null) {
   const rawTier = typeof f?.tier === "string" ? f.tier.trim().toLowerCase() : "";
   const validCallerTier = rawTier === "floor" || rawTier === "reflex" || rawTier === "finish" ? rawTier : "";
-  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile).
-  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set):/.test(f.demotedBy);
+  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile) or it
+  // sits in a vendored file (applyVendoredDemotion).
+  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored):/.test(f.demotedBy);
   return cat?.tier === "floor" && !demotedByProfile ? "floor" : validCallerTier || cat?.tier || "reflex";
 }
 
@@ -15774,6 +15995,12 @@ async function runSelfTest() {
     CI_REPORT_MODULE_URL: import.meta.url,
     applyCentralWaivers,
     applyGateProfile,
+    applyVendoredDemotion,
+    detectVendoredFiles,
+    detectVendoredMarker,
+    formatVendoredSummary,
+    markVendoredInDiff,
+    vendoredFilesSection,
     applyIgnores,
     assertCatalogFloor,
     assertFailOn,

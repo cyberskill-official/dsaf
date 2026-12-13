@@ -356,6 +356,32 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Optional. Paths of those files relative to the scanned directory (first 200)."
+        },
+        "vendoredCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Analysed files that declare themselves vendored or generated: a marker (DO NOT EDIT, @generated, Code generated ... DO NOT EDIT, auto-generated) in a comment of their first 10 lines and 2 KB, or a path matched by the config key vendored. Their findings are reported at Finish (demotedBy vendored:<marker>) unless --gate-vendored or config gateVendored. Present only when there are some."
+        },
+        "vendoredFindingsCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional. How many findings in those files were moved to Finish. Present with vendoredCount."
+        },
+        "vendored": {
+          "type": "array",
+          "description": "Optional. Those files (first 200, by path), relative to the scanned directory. Present with vendoredCount.",
+          "items": {
+            "type": "object",
+            "required": ["path", "marker", "findings"],
+            "properties": {
+              "path": { "type": "string" },
+              "marker": { "type": "string", "enum": ["code-generated", "@generated", "do-not-edit", "auto-generated", "config"], "description": "The marker that matched; config when a vendored glob of the config file matched." },
+              "line": { "type": "integer", "minimum": 1, "description": "Line of the marker comment (marker entries only)." },
+              "pattern": { "type": "string", "description": "The vendored glob that matched (config entries only)." },
+              "findings": { "type": "integer", "minimum": 0, "description": "Findings of this file moved to Finish." },
+              "gated": { "type": "boolean", "description": "Present and true with --changed-lines when the marker line was added or modified in the diff, or the file is new: the file gates like authored code." }
+            }
+          }
         }
       }
     },
@@ -944,7 +970,8 @@
             "type": "array"
           },
           "demotedBy": {
-            "type": "string"
+            "type": "string",
+            "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored)."
           },
           "scope": {
             "description": "Present only with --changed-lines. changed: on an added or modified line (or a file-level finding in a new or edited file); pre-existing: elsewhere, reported but not gated; project: not tied to a source line, gates as without the flag.",

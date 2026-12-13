@@ -10,6 +10,7 @@ const options: AuditOptions = {
   waivers: null,
   findingsNdjsonPath: "out.ndjson",
   cacheDir: ".dsaf/cache",
+  gateVendored: false,
 };
 const ruleLevelCheck: Config["rules"][string] = "warn";
 const result: AuditResult = check("src", options);
@@ -21,6 +22,8 @@ const first: string | undefined = findings[0]?.ruleId;
 const line: number | undefined = findings[0]?.line;
 const code: 0 | 1 | 3 = verdict.exitCode;
 const analysed: number = coverage.analysed;
+const vendoredMarker: string | undefined = coverage.vendored?.[0]?.marker;
+const demotedBy: string | undefined = findings[0]?.demotedBy;
 
 const sarif = formatSarif(findings, { repoRoot: result.target, maxResults: 100 });
 const sarifVersion: "2.1.0" = sarif.version;
@@ -38,4 +41,4 @@ const bad: AuditOptions = { profile: "lenient" };
 // @ts-expect-error check() takes a path
 check(42);
 
-export { same, first, line, code, analysed, sarifVersion, profile, tier, since, bad, ruleLevelCheck };
+export { same, first, line, code, analysed, vendoredMarker, demotedBy, sarifVersion, profile, tier, since, bad, ruleLevelCheck };

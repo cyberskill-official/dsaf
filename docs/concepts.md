@@ -40,6 +40,10 @@ Every one of DSAF's 172 rules belongs to an operational tier ([Rule Reference](r
 - **`design-system`:** Enforces everything in `wcag22-aa` plus design system governance, token contrast, React Server Component barrel safety, and engineering hygiene rules.
 - **`strict`:** Enforces every Floor rule across the entire catalog alongside `axe-core` best-practice rules.
 
+### Vendored and generated files
+
+A file that declares itself vendored or generated (a `DO NOT EDIT`, `@generated` or `auto-generated` marker in a comment of its first 10 lines, or a path in the `vendored` key of `dsaf.config.json`) is still analysed, and its findings are still listed, but at `Finish` with `demotedBy: "vendored:<marker>"`, so a copy of upstream code nobody edits by hand does not fail the gate. The file is listed in `files.vendored` and the text summary says how many findings were moved. This holds under every profile, `strict` included; `--gate-vendored` (or `"gateVendored": true`) makes these files gate like authored code. See [Vendored and generated files](configuration.md#vendored-and-generated-files).
+
 ## 4. Four-vertex design system triangulation
 
 Design systems break silently when design tools, token packages, documentation, and production stylesheets drift apart. DSAF verifies alignment across up to four vertices using `dsaf figma-diff` and `dsaf design-md`:

@@ -151,6 +151,25 @@ test("API validates target, options=null, locked profile, jobs/sarifMaxResults, 
     assert.equal(lockedNullUnanalysed.ciVerdict.passed, false, "R14-SEC-M4: failOnUnanalysed null must preserve locked failOnUnanalysed: true");
     assert.throws(() => api.audit(app, { failOnUnanalysed: "no" }), /boolean/i, "R14-SEC-M4: non-boolean failOnUnanalysed must reject");
 
+    // Vendored and generated files: findings at Finish and the file listed, unless gateVendored.
+    const vendDir = join(app, "vendored-api");
+    mkdirSync(join(vendDir, "gen"), { recursive: true });
+    writeFileSync(join(vendDir, "gen", "a.html"), '<!-- DO NOT EDIT: generated -->\n<!doctype html>\n<html lang="en"><head><title>t</title></head><body><main><img src="a.png"></main></body></html>\n');
+    const vendRes = api.audit(vendDir, { config: null, waivers: null });
+    assert.equal(vendRes.files.vendoredCount, 1);
+    assert.deepEqual(vendRes.files.vendored.map((v) => [v.path, v.marker]), [["gen/a.html", "do-not-edit"]]);
+    const vendImg = vendRes.ciFindings.find((f) => f.ruleId === "dsaf/a11y-image-alt");
+    assert.equal(vendImg.tier, "finish");
+    assert.equal(vendImg.demotedBy, "vendored:do-not-edit");
+    assert.equal(vendRes.ciGate.floor, 0);
+    const vendGated = api.audit(vendDir, { config: null, waivers: null, gateVendored: true });
+    assert.equal(vendGated.ciFindings.find((f) => f.ruleId === "dsaf/a11y-image-alt").tier, "floor");
+    assert.equal(vendGated.files.vendoredCount, undefined);
+    const vendCfg = api.audit(vendDir, { config: { vendored: ["gen/**"] }, waivers: null });
+    assert.equal(vendCfg.files.vendored[0].marker, "config", "a config glob names the file before its marker is read");
+    assert.throws(() => api.audit(vendDir, { config: null, waivers: null, gateVendored: "yes" }), /boolean/i);
+    assert.throws(() => api.audit(vendDir, { config: { vendored: "gen/**" }, waivers: null }), /vendored/);
+
     // R15-ENG-M4: inline config without .path under locked workspace config preserves target-relative ignores
     const r15Repo = join(app, "r15-locked-repo");
     const r15Sub = join(r15Repo, "packages/web");

@@ -80,6 +80,10 @@ import {
   stripTrailingTsCastEnd as ciStripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
   applyGateProfile,
+  applyVendoredDemotion,
+  detectVendoredFiles,
+  formatVendoredSummary,
+  vendoredFilesSection,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
@@ -23381,6 +23385,7 @@ function parseFlagArgs(argv) {
       github: { type: "boolean", default: false },
       "report-unused-ignores": { type: "boolean", default: false },
       "fail-on-unanalysed": { type: "boolean", default: false },
+      "gate-vendored": { type: "boolean", default: false },
       "fail-on-unused-ignores": { type: "boolean", default: false },
       "fail-on": { type: "string" },
       "sarif-max-results": { type: "string" },
@@ -23481,6 +23486,7 @@ function parseFlagArgs(argv) {
       reportUnusedIgnores: Boolean(values["report-unused-ignores"] || values["fail-on-unused-ignores"]),
       failOnUnusedIgnores: Boolean(values["fail-on-unused-ignores"]),
       failOnUnanalysed: Boolean(values["fail-on-unanalysed"]),
+      gateVendored: values["gate-vendored"] ? true : undefined,
       // A5: with --fail-on the gate is decoupled from --tier, which then only filters what is listed.
       failOn: values["fail-on"] === undefined ? undefined : assertFailOn(values["fail-on"]),
       tierExplicit: argv.some((a) => a === "--tier" || a.startsWith("--tier=")),
@@ -23889,6 +23895,16 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       }
     }
   }
+  // Vendored and generated files (ci-report.mjs detectVendoredFiles): their findings stay listed, at Finish, unless
+  // `gateVendored`. After the profile and config levels, so a config "error" level does not raise them again. With
+  // `vendoredDetectOnly` (audit-pipeline.mjs) the files are only detected; the caller demotes the merged findings.
+  const vendored =
+    options.gateVendored === true || (options.gateVendored === undefined && cfg?.gateVendored === true)
+      ? new Map()
+      : detectVendoredFiles(files, { config: cfg, configBaseDir: options.configBaseDir || startDir, changedLines: options.vendoredChangedLines || null });
+  for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
+  let vendoredMoved = 0;
+  if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored));
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
@@ -23929,8 +23945,10 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     failed: failed.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
     // DSAF's own reports found in the target (present only when there are some, so other output stays unchanged).
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
+    // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
+    ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
   };
-  return {
+  const result = {
     filesScanned: files.length,
     files: coverage,
     // Fail closed when an in-scope file could not be analysed at all; policy skips are reported, not failed.
@@ -23946,6 +23964,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       byRule: Object.fromEntries(Object.entries(unknownByRule).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     },
   };
+  if (options.vendoredDetectOnly) Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  return result;
 }
 
 function readBoundedStdin(maxBytes = 20_000_000) {
@@ -24102,7 +24122,7 @@ function main() {
       [
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
-        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
+        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--gate-vendored] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
         "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
         "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
@@ -24128,6 +24148,7 @@ function main() {
       "json",
       "github",
       "fail-on-unanalysed",
+      "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
       "sarif-max-results",
@@ -24207,6 +24228,7 @@ function main() {
       "github",
       "report-unused-ignores",
       "fail-on-unanalysed",
+      "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
       "sarif-max-results",
@@ -24338,6 +24360,9 @@ function main() {
     if (cfg?.locked.includes("failOnUnanalysed") && flags.failOnUnanalysed && !cfg.failOnUnanalysed) {
       throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cfg.path}`);
     }
+    if (cfg?.locked.includes("gateVendored") && flags.gateVendored && cfg.gateVendored !== true) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path}`);
+    }
     const explicitProfile = flags.profile;
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
@@ -24360,6 +24385,8 @@ function main() {
       ruleSet: flags.ruleSet,
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
+      ...(flags.gateVendored ? { gateVendored: true } : {}),
+      ...(changedLineMap ? { vendoredChangedLines: changedLineMap } : {}),
       ...(flags.changed !== undefined ? { onlyFiles: gitChangedFiles(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changed) } : {}),
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
@@ -24453,6 +24480,7 @@ function main() {
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
+    if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
     console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
@@ -24469,6 +24497,7 @@ function main() {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
+    if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {

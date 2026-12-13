@@ -414,6 +414,27 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.counts.floor, 2);
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
+    {
+      // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored.
+      const vDir = join(scratch, "vendored-hook");
+      mkdirSync(join(vDir, "gen"), { recursive: true });
+      writeFileSync(join(vDir, "gen/A.tsx"), '/* @generated */\nexport const A = () => <img src="a.png" />;\n');
+      writeFileSync(join(vDir, "B.tsx"), 'export const B = () => <img src="b.png" />;\n');
+      const vRes = checkTarget(vDir, { tier: "all" });
+      assert.equal(vRes.files.analysed, 2);
+      assert.deepEqual(vRes.files.vendored, [{ path: "gen/A.tsx", marker: "@generated", line: 1, findings: 1 }]);
+      assert.deepEqual(vRes.active.filter((f) => f.file === "gen/A.tsx").map((f) => [f.tier, f.demotedBy]), [["finish", "vendored:@generated"]]);
+      assert.deepEqual([vRes.counts.floor, vRes.counts.finish], [1, 1]);
+      const vGated = checkTarget(vDir, { tier: "all", gateVendored: true });
+      assert.deepEqual([vGated.counts.floor, vGated.files.vendoredCount], [2, undefined]);
+      assert.equal(checkTarget(vDir, { tier: "all", config: { gateVendored: true, rules: {}, ignores: [], locked: [] } }).counts.floor, 2, "config gateVendored");
+      const vCfg = checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: { vendored: ["B.tsx"], rules: { "dsaf/a11y-image-alt": "error" }, ignores: [], locked: [] } });
+      assert.equal(vCfg.counts.floor, 0, "a config level 'error' does not raise findings in vendored files again");
+      const cli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir], { encoding: "utf8" });
+      assert.match(cli.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 1 finding\(s\) moved to Finish/m);
+      const cliGated = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir, "--gate-vendored", "--json"], { encoding: "utf8" });
+      assert.equal(JSON.parse(cliGated.stdout).counts.floor, 2);
+    }
 
     // 9. Round 4 regressions: :has() tag boundary, template/quoted className & offset/transparent TW, outline-style/width/transparent & reverse order,
     // nested color-mix, <video> JSX expr strings, .transition:not(.all) vs @apply & !tw, url("/icons/#fade"), .js-animate.reveal
