@@ -1169,16 +1169,22 @@ export function dtcgNameIssues(tree) {
   return out;
 }
 
+// Containers nested deeper than this get no key lines: the token walks stop at MAX_EXTENDS_DEPTH objects, so a key
+// below this depth can never be the subject of a finding, and callers fall back to line 1 for any path without a line.
+const JSON_KEY_LINE_MAX_DEPTH = MAX_EXTENDS_DEPTH * 2;
+
 /**
  * Maps a key path (array of keys from the document root) to the 1-based line of that key in JSON text.
- * Returns a lookup function; unknown paths give null. Tolerant: stops quietly on malformed input.
+ * Returns a lookup function; unknown paths give null, as do keys nested deeper than JSON_KEY_LINE_MAX_DEPTH containers.
+ * Tolerant: stops quietly on malformed input. One pass, no recursion; the key paths are kept as a trie of Maps, so
+ * time and memory stay linear in the size of the text however deep it nests.
  */
 export function jsonKeyLineIndex(text) {
-  const lines = new Map();
+  const root = new Map(); // key -> { line, kids: Map | null }
   const src = String(text ?? "");
   let i = 0;
   let line = 1;
-  const stack = []; // { kind: "obj" | "arr", path, key, idx }
+  const stack = []; // { kind: "obj" | "arr", node: Map | null, entry, idx }
   const readString = () => {
     let s = "";
     i++;
@@ -1201,10 +1207,23 @@ export function jsonKeyLineIndex(text) {
     return s;
   };
   const top = () => stack[stack.length - 1];
-  const childPath = () => {
+  const entryIn = (node, key, keyLine) => {
+    let e = node.get(key);
+    if (!e) {
+      e = { line: keyLine, kids: null };
+      node.set(key, e);
+    } else if (e.line == null && keyLine != null) e.line = keyLine;
+    return e;
+  };
+  // The Map that will hold the keys of a container opening at the current position, or null past the depth cap.
+  const childNode = () => {
     const t = top();
-    if (!t) return [];
-    return t.kind === "obj" ? [...t.path, t.key] : [...t.path, String(t.idx)];
+    if (!t) return root;
+    if (!t.node || stack.length >= JSON_KEY_LINE_MAX_DEPTH) return null;
+    const e = t.kind === "obj" ? t.entry : entryIn(t.node, String(t.idx), null);
+    if (!e) return null;
+    e.kids ??= new Map();
+    return e.kids;
   };
   let expectKey = false;
   while (i < src.length) {
@@ -1213,11 +1232,11 @@ export function jsonKeyLineIndex(text) {
       line++;
       i++;
     } else if (c === "{") {
-      stack.push({ kind: "obj", path: childPath(), key: null, idx: 0 });
+      stack.push({ kind: "obj", node: childNode(), entry: null, idx: 0 });
       expectKey = true;
       i++;
     } else if (c === "[") {
-      stack.push({ kind: "arr", path: childPath(), key: null, idx: 0 });
+      stack.push({ kind: "arr", node: childNode(), entry: null, idx: 0 });
       expectKey = false;
       i++;
     } else if (c === "}" || c === "]") {
@@ -1234,16 +1253,24 @@ export function jsonKeyLineIndex(text) {
       const s = readString();
       const t = top();
       if (expectKey && t?.kind === "obj") {
-        t.key = s;
-        const k = JSON.stringify([...t.path, s]);
-        if (!lines.has(k)) lines.set(k, keyLine);
+        t.entry = t.node ? entryIn(t.node, s, keyLine) : null;
         expectKey = false;
       }
     } else {
       i++;
     }
   }
-  return (segs) => lines.get(JSON.stringify(segs)) ?? null;
+  return (segs) => {
+    if (!Array.isArray(segs) || segs.length === 0) return null;
+    let node = root;
+    let e = null;
+    for (const seg of segs) {
+      e = node?.get(String(seg));
+      if (!e) return null;
+      node = e.kids;
+    }
+    return e.line ?? null;
+  };
 }
 
 const DTCG_STROKE_STYLE_KEYWORDS = new Set(["solid", "dashed", "dotted", "double", "groove", "ridge", "outset", "inset"]);
@@ -1313,10 +1340,8 @@ const DTCG_SUB_KINDS = {
   fontFamily: { type: "fontfamily", check: dtcgFontFamilyValueProblem },
   fontWeight: { type: "fontweight", check: () => null },
   number: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
-  position: {
-    type: "number",
-    check: (v) => (!(typeof v === "number" && Number.isFinite(v)) ? `${fmtDtcgVal(v)} is not a number` : v < 0 || v > 1 ? `${v} is outside 0-1` : null),
-  },
+  // A gradient stop position outside 0-1 is valid: the DTCG format says to treat it as clamped to that range.
+  position: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
 };
 
 /** Checks one composite object against { prop: kind }; returns problem strings prefixed with `label`. */
@@ -7087,10 +7112,16 @@ function externalComponentKey(tag, imports, isVue) {
   return null;
 }
 
-/** The tag name of the open tag `idx` lies in, or null. */
+// How far back openTagNameAt looks for the `<` of the open tag. An open tag that sets a custom property is short; a
+// bounded window keeps one lookup per custom-property definition from rescanning the file back to a distant `<`.
+const OPEN_TAG_LOOKBACK = 2048;
+
+/** The tag name of the open tag `idx` lies in, or null (also when its `<` is more than OPEN_TAG_LOOKBACK chars back). */
 function openTagNameAt(src, idx) {
-  const lt = src.lastIndexOf("<", idx);
-  if (lt < 0 || /(?<!=)>/.test(src.slice(lt + 1, idx))) return null;
+  const floor = Math.max(0, idx - OPEN_TAG_LOOKBACK);
+  let lt = Math.min(idx, src.length - 1);
+  while (lt >= floor && src[lt] !== "<") lt--;
+  if (lt < floor || /(?<!=)>/.test(src.slice(lt + 1, idx))) return null;
   const tag = /^<([A-Za-z_$][\w$.-]*)/.exec(src.slice(lt, lt + 200));
   return tag ? tag[1] : null;
 }
@@ -7138,11 +7169,17 @@ const TW_CONFIG_SECTION_PREFIXES = {
   backgroundImage: ["bg-"],
 };
 
+// Object levels below a theme section that tailwindConfigVarUses reads entry by entry. A Tailwind theme nests two or
+// three levels (`colors.primary.DEFAULT`); anything deeper is read as one opaque value whose var() calls all count.
+const TW_CONFIG_MAX_NESTING = 8;
+const TW_CONFIG_ENTRY_KEY_RE = /\s*(?:(["'])((?:(?!\1)[^\n])+)\1|([A-Za-z_$][\w$-]*))\s*:\s*/y;
+
 /**
  * Custom properties a Tailwind config consumes (dsaf/semantic-orphan-var). An entry of a known `theme` section that maps a
  * name to `var(--x)` (for example `colors.primary.DEFAULT: "hsl(var(--primary))"`) counts as a use of `--x` when a utility
  * of that name (`bg-primary`, `text-primary` ...) is seen. A `var(--x)` anywhere else in the config (keyframes, plugins,
  * a `DEFAULT` that generates a bare utility such as `rounded`) counts as a use outright: DSAF cannot tell what it generates.
+ * Each section is read in one pass without recursion; objects nested deeper than TW_CONFIG_MAX_NESTING count every var().
  */
 export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
   const src = stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false });
@@ -7150,18 +7187,60 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
   const spans = [];
   const sectionRe = new RegExp(String.raw`(?:^|[\s{,])["']?(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})["']?\s*:\s*\{`, "g");
   const varNames = (s) => [...s.matchAll(VAR_CALL_RE)].map((m) => `--${m[1]}`);
-  const walk = (body, prefixes, path) => {
-    for (const { key, value } of splitJsObjectEntries(body)) {
-      const name = key === "DEFAULT" ? path : path ? `${path}-${key}` : key;
-      const v = value.trim();
-      if (v.startsWith("{")) {
-        const close = matchJsBracket(v, 0);
-        if (close > 0) walk(v.slice(1, close), prefixes, name);
+  // Index of the comma or closing bracket that ends the entry starting at `from` (strings and nesting skipped).
+  const entryEnd = (from, limit) => {
+    let depth = 0;
+    for (let i = from; i < limit; i++) {
+      const c = src[i];
+      if (c === '"' || c === "'" || c === "`") {
+        for (i++; i < limit && src[i] !== c; i++) if (src[i] === "\\") i++;
         continue;
       }
-      const names = varNames(v);
-      if (names.length === 0) continue;
-      if (!name || isUtilitySeen(prefixes, name)) for (const n of names) used.add(n);
+      if (c === "{" || c === "[" || c === "(") depth++;
+      else if (c === "}" || c === "]" || c === ")") {
+        if (depth === 0) return i;
+        depth--;
+      } else if (c === "," && depth === 0) return i;
+    }
+    return limit;
+  };
+  // Reads the object literal body between `open` and `close` with an explicit stack of the enclosing entry names.
+  const scanSection = (open, close, prefixes) => {
+    const names = [""];
+    let i = open + 1;
+    for (;;) {
+      const path = names[names.length - 1];
+      TW_CONFIG_ENTRY_KEY_RE.lastIndex = i;
+      const km = TW_CONFIG_ENTRY_KEY_RE.exec(src);
+      let name = null;
+      if (km && TW_CONFIG_ENTRY_KEY_RE.lastIndex <= close) {
+        const key = km[2] ?? km[3];
+        name = key === "DEFAULT" ? path : path ? `${path}-${key}` : key;
+        i = TW_CONFIG_ENTRY_KEY_RE.lastIndex;
+      }
+      const deep = src[i] === "{" && names.length > TW_CONFIG_MAX_NESTING;
+      if (name !== null && src[i] === "{" && !deep) {
+        names.push(name);
+        i++;
+        continue;
+      }
+      const end = entryEnd(i, close);
+      if (name !== null) {
+        const found = varNames(src.slice(i, end));
+        if (found.length > 0 && (!name || deep || isUtilitySeen(prefixes, name))) for (const n of found) used.add(n);
+      }
+      i = end;
+      // Past separators and the closing braces of finished objects (and whatever follows such an object in its entry).
+      for (;;) {
+        if (i >= close) return;
+        if (src[i] === ",") {
+          i++;
+          break;
+        }
+        names.pop();
+        if (names.length === 0) return;
+        i = entryEnd(i + 1, close);
+      }
     }
   };
   let m;
@@ -7170,11 +7249,14 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
     const close = matchJsBracket(src, open);
     if (close < 0) continue;
     spans.push([open, close]);
-    walk(src.slice(open + 1, close), TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes, "");
+    scanSection(open, close, TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes);
     sectionRe.lastIndex = close;
   }
+  // Spans are disjoint and in order, as are the var() calls: one merged walk.
+  let si = 0;
   for (const vm of src.matchAll(VAR_CALL_RE)) {
-    if (!spans.some(([s, e]) => vm.index > s && vm.index < e)) used.add(`--${vm[1]}`);
+    while (si < spans.length && spans[si][1] <= vm.index) si++;
+    if (!(si < spans.length && vm.index > spans[si][0] && vm.index < spans[si][1])) used.add(`--${vm[1]}`);
   }
   return used;
 }
@@ -12576,6 +12658,7 @@ async function runSelfTest() {
     resolveColorRgba,
     resolveDtcgExtends,
     scanTarget,
+    tailwindConfigVarUses,
     toTailwindV4VarName,
     validateDtcgTokens,
     wideColorInSrgbGamutToRgba,

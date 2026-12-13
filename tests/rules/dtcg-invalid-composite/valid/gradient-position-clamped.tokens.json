@@ -1,0 +1,13 @@
+{
+  "$description": "Gradient stops at positions below 0 and above 1. The DTCG format treats such a position as clamped to 0-1, so it is valid input.",
+  "gradient": {
+    "$type": "gradient",
+    "overshoot": {
+      "$value": [
+        { "color": "#1d4ed8", "position": -0.25 },
+        { "color": "#0f172a", "position": 0.5 },
+        { "color": "#f8fafc", "position": 1.5 }
+      ]
+    }
+  }
+}

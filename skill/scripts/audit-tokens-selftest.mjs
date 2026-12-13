@@ -36,6 +36,7 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  tailwindConfigVarUses,
   toTailwindV4VarName,
   validateDtcgTokens,
   wideColorInSrgbGamutToRgba,
@@ -709,6 +710,30 @@ export function runSelfTest({
         ["--card-gap", "--local-bg", "--va-panel-gap"],
         "a package component consumes what is set on it or named after it; a local component and a one-word name do not"
       );
+
+      // A Tailwind config nested 5,000 objects deep: no stack overflow, one pass, and the var() below the nesting cap
+      // still counts as a use.
+      const deepTw = `module.exports = { theme: { colors: { a: ${"{ a: ".repeat(5000)}"var(--x)"${" }".repeat(5000)} } } };\n`;
+      const twStarted = Date.now();
+      assert.deepEqual([...tailwindConfigVarUses(deepTw, () => false, ["bg-"])], ["--x"], "a var() below the Tailwind nesting cap counts as a use");
+      assert.ok(Date.now() - twStarted < 2000, "tailwindConfigVarUses must stay linear on 5,000 nested objects");
+      const shallowTw =
+        'module.exports = { theme: { extend: { colors: { primary: { DEFAULT: "hsl(var(--primary))", fg: "var(--pfg)", x: "var(--nope)" }, ...spread("var(--sp)") }, borderRadius: { DEFAULT: "var(--r)", lg: "var(--rlg)" } } }, plugins: [x("var(--pl)")] };';
+      assert.deepEqual(
+        [...tailwindConfigVarUses(shallowTw, (_p, n) => n === "primary" || n === "primary-fg", ["bg-"])].sort(),
+        ["--pfg", "--pl", "--primary", "--r"],
+        "tailwindConfigVarUses: seen utility names, bare DEFAULTs and var() outside theme sections count"
+      );
+
+      // Custom-property keys far from the last `<` (here `1 < 2` at the top): the open-tag look-back is bounded, so the
+      // scan stays linear in the file size.
+      const farDir = join(scratch, "orphan-open-tag-lookback");
+      mkdirSync(farDir, { recursive: true });
+      const farKeys = Array.from({ length: 10000 }, (_, k) => `  "--v${k}": 1,\n`).join("");
+      writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
+      const farStarted = Date.now();
+      scanTarget(farDir);
+      assert.ok(Date.now() - farStarted < 4000, "custom-property keys far from a `<` must not rescan the file back to it");
     }
 
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
@@ -2967,6 +2992,16 @@ export function runSelfTest({
       assert.equal(lineOf(["a", 'b"c']), 3);
       assert.equal(lineOf(["a", "d", "0", "e"]), 4);
       assert.equal(lineOf(["nope"]), null);
+      {
+        // Deep nesting: linear time and memory, and keys past the depth cap get no line (callers fall back to line 1).
+        const depth = 20000;
+        const started = Date.now();
+        const deepLineOf = jsonKeyLineIndex(`{"t":{"$value":"#fff","$type":"color"},\n"a":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`);
+        assert.ok(Date.now() - started < 1000, "jsonKeyLineIndex must stay linear on 20,000 nested objects");
+        assert.equal(deepLineOf(["t", "$value"]), 1);
+        assert.equal(deepLineOf(Array(100).fill("a")), 2, "a key above the depth cap keeps its line");
+        assert.equal(deepLineOf(Array(1000).fill("a")), null, "a key below the depth cap gets no line");
+      }
       const dcDir = join(scratch, "dtcg-composite-validation");
       mkdirSync(dcDir, { recursive: true });
       writeFileSync(

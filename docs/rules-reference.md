@@ -3221,29 +3221,18 @@ Invalid (`tests/rules/dtcg-invalid-composite/invalid/border-transition.tokens.js
 }
 ```
 
-Valid (`tests/rules/dtcg-invalid-composite/valid/object-forms.tokens.json`):
+Valid (`tests/rules/dtcg-invalid-composite/valid/gradient-position-clamped.tokens.json`):
 
 ```json
 {
-  "$description": "DTCG 2025.10 object forms for dimension and duration sub-values, a font weight keyword, and composites typed per token rather than per group.",
-  "card": {
-    "border": {
-      "$type": "border",
-      "$value": { "color": "#cbd5e1", "width": { "value": 1, "unit": "px" }, "style": "dashed" }
-    },
-    "enter": {
-      "$type": "transition",
-      "$value": { "duration": { "value": 0.2, "unit": "s" }, "delay": { "value": 0, "unit": "ms" }, "timingFunction": [0.4, 0, 0.2, 1] }
-    },
-    "title": {
-      "$type": "typography",
-      "$value": { "fontFamily": "Inter", "fontSize": { "value": 1.25, "unit": "rem" }, "fontWeight": "semi-bold", "letterSpacing": { "value": 0, "unit": "px" }, "lineHeight": 1.3 }
-    },
-    "fade": {
-      "$type": "gradient",
+  "$description": "Gradient stops at positions below 0 and above 1. The DTCG format treats such a position as clamped to 0-1, so it is valid input.",
+  "gradient": {
+    "$type": "gradient",
+    "overshoot": {
       "$value": [
-        { "color": { "colorSpace": "srgb", "components": [1, 1, 1], "alpha": 0 }, "position": 0 },
-        { "color": "#ffffff", "position": 1 }
+        { "color": "#1d4ed8", "position": -0.25 },
+        { "color": "#0f172a", "position": 0.5 },
+        { "color": "#f8fafc", "position": 1.5 }
       ]
     }
   }

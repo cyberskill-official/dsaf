@@ -1,5 +1,5 @@
 {
-  "$description": "A typography token without lineHeight and with a fontSize that is not a dimension, a gradient stop at position 1.5 and one without color, and a stroke style with an unknown lineCap.",
+  "$description": "A typography token without lineHeight and with a fontSize that is not a dimension, a gradient stop whose position is the string \"50%\" and one without color, and a stroke style with an unknown lineCap.",
   "type": {
     "body": {
       "$type": "typography",
@@ -11,7 +11,7 @@
     "hero": {
       "$value": [
         { "color": "#1d4ed8", "position": 0 },
-        { "color": "#0f172a", "position": 1.5 },
+        { "color": "#0f172a", "position": "50%" },
         { "position": 1 }
       ]
     }
