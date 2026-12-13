@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.7 (2026-12-13)
+
 ### Behaviour change
 
 - The npm package and the Claude plugin no longer ship the `skill/scripts/*-selftest.mjs` self-test suites, which are development assets. The package goes from 130 to 109 files and is 33 percent smaller packed (2.05 MB to 1.36 MB) and 36 percent smaller unpacked. From an install, `dsaf <command> --self-test` and `node skill/scripts/<script>.mjs --self-test` print one line saying the suites are run from a repository checkout and exit 2; this replaces the "reinstall" advice and exit 3, and `dsaf mcp --self-test` no longer prints a stack trace. `dsaf integrity` from an install skips the scripts whose suite is not shipped and still runs the other self-tests; a repository checkout still requires and runs every suite.
