@@ -176,17 +176,20 @@ function collectGitReleaseBullets(targetVersion) {
   return `- Release v${targetVersion}.`;
 }
 
-function updateReleaseNotes(targetVersion) {
-  const notesPath = join(ROOT, "RELEASE_NOTES.md");
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const raw = existsSync(notesPath) ? readFileSync(notesPath, "utf8") : "# Release notes\n";
+/**
+ * The release notes with a `## v<targetVersion> (<date>)` section, or null when that section already exists. The body
+ * of `## Unreleased` becomes the body of the new section and `## Unreleased` stays behind, empty. `## Unreleased` is not
+ * the first line of the file (a title and an introduction precede it), so the heading is matched per line.
+ * `gitBullets` is only called when there is nothing under `## Unreleased` to release.
+ */
+export function releaseNotesWithVersion(raw, targetVersion, todayIso, gitBullets) {
   const escaped = targetVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (new RegExp(`^## v${escaped}(?:\\s|$)`, "m").test(raw)) {
-    return false;
+    return null;
   }
 
   const sectionHeading = `## v${targetVersion} (${todayIso})`;
-  const unrelRe = /^## Unreleased[ \t]*\r?\n/;
+  const unrelRe = /^## Unreleased[ \t]*\r?\n/m;
   const unrelMatch = unrelRe.exec(raw);
 
   if (unrelMatch) {
@@ -195,25 +198,24 @@ function updateReleaseNotes(targetVersion) {
     const unrelBody = (nextVersionMatch ? afterUnrel.slice(0, nextVersionMatch.index) : afterUnrel).trim();
     const rest = nextVersionMatch ? afterUnrel.slice(nextVersionMatch.index) : "";
     const prefix = raw.slice(0, unrelMatch.index);
-
-    if (unrelBody.length > 0) {
-      writeFileSync(notesPath, `${prefix}## Unreleased\n\n${sectionHeading}\n\n${unrelBody}\n\n${rest}`);
-    } else {
-      const bullets = collectGitReleaseBullets(targetVersion);
-      writeFileSync(notesPath, `${prefix}## Unreleased\n\n${sectionHeading}\n\n${bullets}\n\n${rest}`);
-    }
-    return true;
+    return `${prefix}## Unreleased\n\n${sectionHeading}\n\n${unrelBody.length > 0 ? unrelBody : gitBullets()}\n\n${rest}`;
   }
 
-  const bullets = collectGitReleaseBullets(targetVersion);
   const firstVersion = /^## v\d/m.exec(raw);
   if (firstVersion) {
-    const updated = `${raw.slice(0, firstVersion.index)}${sectionHeading}\n\n${bullets}\n\n${raw.slice(firstVersion.index)}`;
-    writeFileSync(notesPath, updated);
-  } else {
-    const sep = raw.endsWith("\n") ? "\n" : "\n\n";
-    writeFileSync(notesPath, `${raw}${sep}${sectionHeading}\n\n${bullets}\n`);
+    return `${raw.slice(0, firstVersion.index)}${sectionHeading}\n\n${gitBullets()}\n\n${raw.slice(firstVersion.index)}`;
   }
+  const sep = raw.endsWith("\n") ? "\n" : "\n\n";
+  return `${raw}${sep}${sectionHeading}\n\n${gitBullets()}\n`;
+}
+
+function updateReleaseNotes(targetVersion) {
+  const notesPath = join(ROOT, "RELEASE_NOTES.md");
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const raw = existsSync(notesPath) ? readFileSync(notesPath, "utf8") : "# Release notes\n";
+  const updated = releaseNotesWithVersion(raw, targetVersion, todayIso, () => collectGitReleaseBullets(targetVersion));
+  if (updated === null) return false;
+  writeFileSync(notesPath, updated);
   return true;
 }
 
@@ -407,7 +409,41 @@ function selfTest() {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught; no git: directory walk)");
+  selfTestReleaseNotes();
+  console.log("BUMP_VERSION_SELF_TEST_PASSED (git: ignored output skipped, untracked file caught; no git: directory walk; release notes: Unreleased body moves to the new version)");
+}
+
+/** `--release-notes`: the notes written under `## Unreleased` are the notes of the version being released. */
+function selfTestReleaseNotes() {
+  const eq = (got, want, what) => {
+    if (got !== want) throw new Error(`release notes: ${what}\n--- got\n${got}\n--- want\n${want}`);
+  };
+  const never = () => {
+    throw new Error("release notes: git bullets requested although Unreleased has a body");
+  };
+  const intro = "# Release notes\n\nNewest first.\n\n";
+  const old = "## v1.2.2 (2026-01-01)\n\n- Older.\n";
+  eq(
+    releaseNotesWithVersion(`${intro}## Unreleased\n\n### Behaviour change\n\n- A change.\n\n${old}`, "1.2.3", "2026-01-02", never),
+    `${intro}## Unreleased\n\n## v1.2.3 (2026-01-02)\n\n### Behaviour change\n\n- A change.\n\n${old}`,
+    "an Unreleased section below the introduction gives its body to the new version"
+  );
+  eq(
+    releaseNotesWithVersion(`${intro}## Unreleased\r\n\r\n- A change.\r\n\r\n${old}`, "1.2.3", "2026-01-02", never),
+    `${intro}## Unreleased\n\n## v1.2.3 (2026-01-02)\n\n- A change.\n\n${old}`,
+    "CRLF after the Unreleased heading"
+  );
+  eq(
+    releaseNotesWithVersion(`${intro}## Unreleased\n\n${old}`, "1.2.3", "2026-01-02", () => "- From git."),
+    `${intro}## Unreleased\n\n## v1.2.3 (2026-01-02)\n\n- From git.\n\n${old}`,
+    "an empty Unreleased section falls back to the git bullets"
+  );
+  eq(
+    releaseNotesWithVersion(`${intro}${old}`, "1.2.3", "2026-01-02", () => "- From git."),
+    `${intro}## v1.2.3 (2026-01-02)\n\n- From git.\n\n${old}`,
+    "without an Unreleased section the version goes above the newest one"
+  );
+  eq(releaseNotesWithVersion(`${intro}## Unreleased\n\n- A change.\n\n${old}`, "1.2.2", "2026-01-02", never), null, "an existing version section is left alone");
 }
 
 main();

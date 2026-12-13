@@ -1346,6 +1346,9 @@ function main() {
     process.exit(1);
   }
   runNode(syncPluginPath, ["--check"]);
+  // The release script only runs at release time, so its own suite runs here: it covers how --release-notes
+  // turns the Unreleased section into the section of the version being released.
+  runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--self-test"]);
   runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");
