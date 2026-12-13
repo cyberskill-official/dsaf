@@ -1,0 +1,6 @@
+{
+  "invalid/bad-strings.tokens.json": [6, 9, 12, 15],
+  "invalid/five-digit-hex.tokens.json": [6],
+  "invalid/unknown-color-space.tokens.json": [6],
+  "invalid/wrong-components.tokens.json": [6, 15]
+}

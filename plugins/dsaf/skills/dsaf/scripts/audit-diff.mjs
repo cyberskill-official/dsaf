@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, basename } fr
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
-import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -682,6 +682,7 @@ function buildV2Records(list, repoRoot) {
     let file;
     let snippet;
     let precise = "";
+    let legacyLineOne = "";
     if (isRuntime) {
       // Runtime findings have no source line: the selector stands in for the snippet, the route/component for the file.
       file = extractComponentOrRoute(fileIsUrl && !hasStr(finding.url) ? { ...finding, url: rawFile } : finding, rel, repoRoot);
@@ -692,6 +693,8 @@ function buildV2Records(list, repoRoot) {
       // Source unreadable (findings JSON without the repo): fall back to the finding's own prop/value/snippet fields, never the message.
       snippet = (src && sourceSnippetAt(src, finding.line)) || normalizeSnippet(extractNormalizedFindingValue(finding, false));
       if (src && Number.isInteger(finding.column) && finding.column >= 1) precise = preciseSnippetAt(src, finding.line, finding.column);
+      // Token rules reported line 1 of a JSON token file until they got real lines: an entry written then hashes line 1.
+      if (src && hasLegacyLineOneKey(finding)) legacyLineOne = sourceSnippetAt(src, 1);
     }
     const snippetHash = createHash("sha256").update(snippet).digest("hex").slice(0, 16);
     const seenKey = `${file}\0${ruleId}\0${snippetHash}`;
@@ -699,7 +702,8 @@ function buildV2Records(list, repoRoot) {
     seen.set(seenKey, occurrence + 1);
     // `occurrence` counts within the line hash only; precise matching is by bucket count, so it needs no index of its own.
     const preciseHash = precise ? createHash("sha256").update(precise).digest("hex").slice(0, 16) : undefined;
-    return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), finding };
+    const legacyHash = legacyLineOne ? createHash("sha256").update(legacyLineOne).digest("hex").slice(0, 16) : undefined;
+    return { ruleId, tier, file, snippetHash, occurrence, ...(preciseHash ? { preciseHash } : {}), ...(legacyHash ? { legacyHash } : {}), finding };
   });
 }
 
@@ -859,6 +863,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
         finding: r.finding,
         key: `${r.ruleId}\0${r.snippetHash}`,
         pkey: r.preciseHash ? `${r.ruleId}\0${r.preciseHash}` : "",
+        lkey: r.legacyHash ? `${r.ruleId}\0${r.legacyHash}` : "",
         fileKey: r.file,
       }));
 
@@ -911,6 +916,9 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   };
   matchPass(byPathPrecise, "pkey", false);
   matchPass(byPath, "key", false);
+  // Same path, line-1 hash: an entry written while the finding's token rule still reported line 1 (hasLegacyLineOneKey).
+  // It matches as an ordinary baselined finding; rewriting the baseline ('dsaf baseline write' or 'prune') re-keys it.
+  if (!isV1) matchPass(byPath, "lkey", false);
   if (!isV1) {
     matchPass(byIdentityPrecise, "pkey", true);
     matchPass(byIdentity, "key", true);

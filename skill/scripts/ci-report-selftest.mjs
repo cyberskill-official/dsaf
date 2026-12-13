@@ -1326,6 +1326,18 @@ export function runSelfTest({
     const d5Snip = [{ rule: "dsaf/hardcoded-color", file: "src/legacy/a.css", snippetHash: `sha256:${d5Hash}`, reason: d5Ok.reason, owner: d5Ok.owner }];
     assert.equal(d5Run(d5Snip, [d5Reflex]).waived.length, 1, "D5: file + snippetHash waives the matching line");
     assert.equal(d5Run(d5Snip, [{ ...d5Reflex, line: 1 }]).waived.length, 0, "D5: file + snippetHash does not waive another line");
+    {
+      // Token rules reported every finding of a JSON token file on line 1 in earlier releases: a snippet waiver written then
+      // (the hash of line 1) still waives that rule's findings now on their own lines; not other rules, not other files.
+      writeFileSync(join(d5Root, "src", "legacy", "tokens.json"), '{\r\n  "color": {\r\n    "a": { "$type": "color", "$value": "#12" }\r\n  }\r\n}\r\n');
+      const tokWaiver = (rule) => [{ rule, file: "src/legacy/tokens.json", snippetHash: waiverSnippetHash("{"), reason: "Legacy palette file is replaced next quarter", owner: d5Ok.owner }];
+      const tokFinding = (ruleId, line) => ({ file: "src/legacy/tokens.json", line, ruleId, tier: "reflex", severity: "warning", message: "token" });
+      assert.equal(d5Run(tokWaiver("dsaf/dtcg-legacy-key"), [tokFinding("dsaf/dtcg-legacy-key", 3)]).waived.length, 1, "a line-1 snippet waiver still covers a token rule now on its token's line");
+      assert.equal(d5Run(tokWaiver("dsaf/hardcoded-color"), [tokFinding("dsaf/hardcoded-color", 3)]).waived.length, 0, "other rules keep exact line matching");
+      const lineWaiver = [{ ...tokWaiver("dsaf/dtcg-legacy-key")[0], snippetHash: waiverSnippetHash('    "a": { "$type": "color", "$value": "#12" }') }];
+      assert.equal(d5Run(lineWaiver, [tokFinding("dsaf/dtcg-legacy-key", 3)]).waived.length, 1, "a waiver on the token's own line matches");
+      assert.equal(d5Run(lineWaiver, [tokFinding("dsaf/dtcg-legacy-key", 2)]).waived.length, 0, "and only that line");
+    }
 
     writeFileSync(join(d5Root, ".dsaf", "waivers.json"), "{ not json");
     assert.throws(() => loadWaivers(d5Root), /cannot be read as JSON/);

@@ -14,7 +14,9 @@ import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   apcaContrast,
+  cvdIndistinctMessage,
   evaluateCvdPaletteDistinctness,
+  rgbHexString,
   wcagContrast,
 } from "./audit-runtime.mjs";
 import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
@@ -1260,7 +1262,7 @@ export function jsonKeyLineIndex(text) {
       i++;
     }
   }
-  return (segs) => {
+  const lookup = (segs) => {
     if (!Array.isArray(segs) || segs.length === 0) return null;
     let node = root;
     let e = null;
@@ -1271,6 +1273,21 @@ export function jsonKeyLineIndex(text) {
     }
     return e.line ?? null;
   };
+  // The deepest key of `segs` that has a line (the path itself, else its nearest ancestor), in one walk:
+  // { line, depth } (depth = number of keys of that prefix), or null when not even the first key has one.
+  lookup.nearest = (segs) => {
+    if (!Array.isArray(segs)) return null;
+    let node = root;
+    let best = null;
+    for (let d = 0; d < segs.length; d++) {
+      const e = node?.get(String(segs[d]));
+      if (!e) break;
+      if (e.line != null) best = { line: e.line, depth: d + 1 };
+      node = e.kids;
+    }
+    return best;
+  };
+  return lookup;
 }
 
 const DTCG_STROKE_STYLE_KEYWORDS = new Set(["solid", "dashed", "dotted", "double", "groove", "ridge", "outset", "inset"]);
@@ -4417,7 +4434,7 @@ export function analyzeDtcgModesAndContrast(source) {
   // E. Machado 2009 CVD distinctness across semantic status & chart series palettes
   const cvdCandidates = resolvedColors
     .filter((c) => (c.alpha ?? 1) >= 0.85 && !primitiveNamespaceRe.test(c.path) && !numericScaleStepRe.test(splitCamel(c.path)))
-    .map((c) => ({ key: c.path, rgb: c.rgb, mode: c.mode }));
+    .map((c) => ({ key: c.path, rgb: c.rgb, hex: rgbHexString(c.rgb), mode: c.mode }));
   const cvdDistinctness = evaluateCvdPaletteDistinctness(cvdCandidates);
   for (const cf of cvdDistinctness.failures) {
     pushRoleFinding({
@@ -4429,7 +4446,7 @@ export function analyzeDtcgModesAndContrast(source) {
       bg: cf.tokenB,
       normalDeltaE: cf.normalDeltaE,
       minCvdDeltaE: cf.minCvdDeltaE,
-      message: `CVD palette distinction fail (${cf.mode}): '${cf.tokenA}' vs '${cf.tokenB}' min Machado ΔE=${cf.minCvdDeltaE} (< 8, normal ΔE=${cf.normalDeltaE}).`,
+      message: cvdIndistinctMessage(cf),
     });
   }
 
@@ -9135,6 +9152,35 @@ export function scanTarget(targetPath, options = {}) {
   const ciWaived = [];
   const ciUnusedIgnores = [];
 
+  // Line of a token in its file, from the key index built once per file (dtcgKeyLineByFile). `members` are tried in
+  // order under the token (["$value"], ["$value", "color"], ["type"], ...), then the token key, then its nearest
+  // ancestor key (a token inherited through $extends has no key of its own; its group's key is where it comes from).
+  // A token path may carry a leading light/dark segment that the file itself does not have (file-mode files are merged
+  // under one), so both spellings are tried. Line 1 only when the file has no index or no key of the path is found.
+  const dtcgLineOf = (file, tokPath, members = []) => {
+    const lineOf = dtcgKeyLineByFile.get(file);
+    if (!lineOf) return 1;
+    const segs = tokPath === "(root)" ? [] : String(tokPath).split(".");
+    const bases = [segs, [...segs, "$root"]];
+    if (/^(light|dark)$/i.test(segs[0] || "")) bases.push(segs.slice(1), [...segs.slice(1), "$root"]);
+    for (const b of bases) {
+      for (const m of members) {
+        const hit = lineOf([...b, ...m]);
+        if (hit) return hit;
+      }
+    }
+    // One walk per spelling (linear in the path length, however deep): the key itself, else its nearest ancestor. The
+    // spelling that reaches deeper wins, so a merged "dark." prefix the file lacks does not stop at a root "dark" key.
+    let best = null;
+    for (const b of [bases[0], bases[2]].filter(Boolean)) {
+      const hit = lineOf.nearest(b);
+      if (hit && (!best || hit.depth > best.depth)) best = hit;
+    }
+    return best?.line ?? 1;
+  };
+  // Line of a token's $value (or of one sub-value inside it); falls back to the token key as above.
+  const dtcgValueLineOf = (file, tokPath, subKey) =>
+    dtcgLineOf(file, tokPath, [...(subKey ? [["$value", subKey]] : []), ["$value"], ["value"], ["$ref"]]);
   if (combinedDtcg) {
     for (const issue of combinedDtcg.blockingIssues) {
       const ruleId =
@@ -9147,9 +9193,11 @@ export function scanTarget(targetPath, options = {}) {
         [...dtcgFileByPath.entries()].find(([k]) => k.startsWith(`${issue.path}.`))?.[1] ||
         dtcgReports[0]?.file ||
         "tokens.json";
+      // A reference is reported on the line that holds it: the token's $value for an alias, the group's $extends.
+      const isExtendsIssue = /_extends$|^extends_/.test(issue.type);
       ciActive.push({
         file: fileForIssue,
-        line: 1,
+        line: isExtendsIssue ? dtcgLineOf(fileForIssue, issue.path, [["$extends"]]) : dtcgValueLineOf(fileForIssue, issue.path),
         ruleId,
         tier: "floor",
         severity: "error",
@@ -9158,27 +9206,12 @@ export function scanTarget(targetPath, options = {}) {
     }
     // Experimental value-level rules: one finding per token, with the token path, the bad value and what is expected.
     const dtcgFileOf = (p) => dtcgFileByPath.get(p) || dtcgReports[0]?.file || "tokens.json";
-    // Line of a token's $value (or of one sub-value inside it) in its file; falls back to the token key, then line 1.
-    const dtcgValueLineOf = (file, tokPath, subKey) => {
-      const lineOf = dtcgKeyLineByFile.get(file);
-      if (!lineOf) return 1;
-      const segs = String(tokPath).split(".");
-      const bases = [segs, [...segs, "$root"]];
-      if (/^(light|dark)$/i.test(segs[0] || "")) bases.push(segs.slice(1), [...segs.slice(1), "$root"]);
-      for (const b of bases) {
-        const hit = (subKey && lineOf([...b, "$value", subKey])) || lineOf([...b, "$value"]) || lineOf([...b, "value"]);
-        if (hit) return hit;
-      }
-      for (const b of bases) {
-        const hit = lineOf(b);
-        if (hit) return hit;
-      }
-      return 1;
-    };
     for (const issue of combinedDtcg.missingTypeIssues || []) {
+      const file = dtcgFileOf(issue.path);
       ciActive.push({
-        file: dtcgFileOf(issue.path),
-        line: 1,
+        file,
+        // About the token as a whole (it has no $type): its key.
+        line: dtcgLineOf(file, issue.path),
         ruleId: "dsaf/dtcg-missing-type",
         tier: "reflex",
         severity: "warning",
@@ -9188,36 +9221,41 @@ export function scanTarget(targetPath, options = {}) {
     for (const issue of combinedDtcg.valueIssues || []) {
       const shown = fmtDtcgVal(issue.value);
       if (issue.type === "invalid_color") {
+        const file = dtcgFileOf(issue.path);
         ciActive.push({
-          file: dtcgFileOf(issue.path),
-          line: 1,
+          file,
+          line: dtcgValueLineOf(file, issue.path),
           ruleId: "dsaf/dtcg-invalid-color",
           tier: "floor",
           severity: "error",
           message: `Invalid color on token '${issue.path}': ${shown} (${issue.reason}). Expected a hex color such as "#1d4ed8", a valid CSS color, or a DTCG color object { "colorSpace": "srgb", "components": [r, g, b], "alpha"?: 0-1, "hex"?: "#rrggbb" }.`,
         });
       } else if (issue.type === "invalid_dimension") {
+        const file = dtcgFileOf(issue.path);
         ciActive.push({
-          file: dtcgFileOf(issue.path),
-          line: 1,
+          file,
+          line: dtcgValueLineOf(file, issue.path),
           ruleId: "dsaf/dtcg-invalid-dimension",
           tier: "floor",
           severity: "error",
           message: `Invalid dimension on token '${issue.path}': ${shown} (${issue.reason}). Expected a number with a unit such as "16px" or "1rem", 0, or a DTCG dimension object { "value": 16, "unit": "px" | "rem" }.`,
         });
       } else if (issue.type === "type_mismatch") {
+        const file = dtcgFileOf(issue.path);
         ciActive.push({
-          file: dtcgFileOf(issue.path),
-          line: 1,
+          file,
+          line: dtcgValueLineOf(file, issue.path),
           ruleId: "dsaf/dtcg-type-mismatch",
           tier: "floor",
           severity: "error",
           message: `Alias type mismatch on token '${issue.path}': it has $type '${issue.expectedType}' but ${shown} points at a '${issue.actualType}' token. Expected an alias to a token of $type '${issue.expectedType}'.`,
         });
       } else if (issue.type === "legacy_key") {
+        const file = dtcgFileOf(issue.path);
         ciActive.push({
-          file: dtcgFileOf(issue.path),
-          line: 1,
+          file,
+          // The first un-prefixed key itself ("value" / "type"), else the token key.
+          line: dtcgLineOf(file, issue.path, issue.keys.map((k) => [k])),
           ruleId: "dsaf/dtcg-legacy-key",
           tier: "reflex",
           severity: "warning",
@@ -9260,9 +9298,11 @@ export function scanTarget(targetPath, options = {}) {
   }
   if (dtcgModes?.contrast?.wcagFailures > 0) {
     for (const p of dtcgModes.contrast.failingPairs || []) {
+      const file = dtcgFileByPath.get(p.fg) || dtcgReports[0]?.file || "tokens.json";
       ciActive.push({
-        file: dtcgFileByPath.get(p.fg) || dtcgReports[0]?.file || "tokens.json",
-        line: 1,
+        file,
+        // A pair is reported on its foreground token, the file the finding names.
+        line: dtcgValueLineOf(file, p.fg),
         ruleId: "dsaf/dtcg-contrast-fail",
         tier: "floor",
         severity: "error",
@@ -9278,9 +9318,11 @@ export function scanTarget(targetPath, options = {}) {
       const k = `${rf.ruleId}\0${rf.mode}\0${rf.fg}\0${rf.bg}`;
       if (emittedDtcgKeys.has(k)) continue;
       emittedDtcgKeys.add(k);
+      const file = dtcgFileByPath.get(rf.fg) || dtcgReports[0]?.file || "tokens.json";
       ciActive.push({
-        file: dtcgFileByPath.get(rf.fg) || dtcgReports[0]?.file || "tokens.json",
-        line: 1,
+        file,
+        // Skeleton, syntax, status and text-role pairs on their foreground token; CVD and tonal-grade pairs on the first.
+        line: dtcgValueLineOf(file, rf.fg),
         ruleId: rf.ruleId,
         tier: rf.tier,
         severity: rf.severity || (rf.tier === "floor" ? "error" : "warning"),

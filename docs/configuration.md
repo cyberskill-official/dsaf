@@ -150,7 +150,7 @@ Waivers are stored outside `dsaf.config.json` so policy changes and temporary ex
 }
 ```
 
-Every central waiver entry requires `rule`, `reason`, `owner`, and either `files` (a glob or array of globs) or `file` + `snippetHash` (SHA-256 of the trimmed source line). `expires`, `ticket`, and `approvedBy` are optional. Unknown keys, unknown rule identifiers, or boilerplate reasons exit with code `2`.
+Every central waiver entry requires `rule`, `reason`, `owner`, and either `files` (a glob or array of globs) or `file` + `snippetHash` (SHA-256 of the trimmed source line). `expires`, `ticket`, and `approvedBy` are optional. Unknown keys, unknown rule identifiers, or boilerplate reasons exit with code `2`. DTCG token findings in `.json` files reported line 1 in earlier releases and now report the line of their token; a `file` + `snippetHash` entry written for one of them against line 1 still waives that rule's findings in that file, and an entry hashed from the token's own line waives only that token.
 
 - Expired waivers suppress nothing and emit `dsaf/waiver-expired` (`Reflex`).
 - Waiving a `Floor` rule requires both `"allowFloorWaivers": true` in `dsaf.config.json` and `owner`, `approvedBy`, and non-expired `expires` (`YYYY-MM-DD >= today`) on the waiver entry.

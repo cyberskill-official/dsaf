@@ -1,0 +1,5 @@
+{
+  "invalid/alias-to-untyped.tokens.json": [3, 6],
+  "invalid/sibling-group.tokens.json": [10],
+  "invalid/untyped.tokens.json": [4]
+}

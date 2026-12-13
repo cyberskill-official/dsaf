@@ -453,6 +453,45 @@ export function evaluateCvdPaletteDistinctness(colorEntries = [], opts = {}) {
   return { pairsChecked, failures, checks };
 }
 
+const CVD_AXIS_PLAIN = {
+  protanopia: "protanopia (red-green colour blindness, no red cones)",
+  deuteranopia: "deuteranopia (red-green colour blindness, no green cones)",
+  tritanopia: "tritanopia (blue-yellow colour blindness)",
+};
+
+/** `#rrggbb` of an sRGB triple (0-255), for messages. */
+export function rgbHexString(rgb) {
+  if (!Array.isArray(rgb) || rgb.length < 3) return null;
+  return `#${rgb.slice(0, 3).map((c) => Math.max(0, Math.min(255, Math.round(Number(c) || 0))).toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * Plain-language message for one dsaf/token-cvd-indistinct failure (a row of evaluateCvdPaletteDistinctness): which two
+ * colours, which simulated deficiency gives the smallest difference, the measured and required difference, and the fix.
+ * The ΔE numbers are OKLab distances scaled to 0-100 (lightness 0 to 100), the scale of the 8 and 15 thresholds.
+ */
+export function cvdIndistinctMessage(cf) {
+  const name = (key, hex) => `'${key}'${hex ? ` (${hex})` : ""}`;
+  const pair = `${name(cf.tokenA, cf.hexA)} and ${name(cf.tokenB, cf.hexB)}`;
+  const kind = cf.group === "chart" ? "chart series colours" : "status colours";
+  const where = cf.mode && cf.mode !== "default" ? ` in ${cf.mode} mode` : "";
+  const fix =
+    cf.group === "chart"
+      ? "Change the lightness or hue of one of them, or make sure the series never rely on colour alone (direct labels, patterns or markers)."
+      : "Change the lightness or hue of one of them, or make sure these two states never rely on colour alone (an icon or a text label).";
+  if (cf.minCvdDeltaE < cf.requiredCvdDeltaE) {
+    return (
+      `Colour-blind users may not tell ${pair} apart${where}: in a Machado 2009 simulation of ${CVD_AXIS_PLAIN[cf.worstCvdAxis] || cf.worstCvdAxis}, ` +
+      `their colour difference is ΔE=${cf.minCvdDeltaE}, below the ${cf.requiredCvdDeltaE} that ${kind} need ` +
+      `(ΔE=${cf.normalDeltaE} with typical colour vision). ${fix}`
+    );
+  }
+  return (
+    `${pair} are hard to tell apart${where} even with typical colour vision: their colour difference is ΔE=${cf.normalDeltaE}, ` +
+    `below the ${cf.requiredNormalDeltaE} that ${kind} need. ${fix}`
+  );
+}
+
 /**
  * Composite a DOM ancestor chain (outermost html -> innermost element) per W3C CSS
  * isolated stacking-group `opacity` rules over an opaque `canvasBase`.

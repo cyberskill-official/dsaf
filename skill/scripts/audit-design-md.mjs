@@ -10,7 +10,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { apcaContrast, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
+import { apcaContrast, cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
@@ -2356,7 +2356,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       tier: "reflex",
       severity: "warning",
       mode: cf.mode,
-      message: `DESIGN.md CVD palette distinction fail (${cf.mode}): '${cf.tokenA}' vs '${cf.tokenB}' min Machado ΔE=${cf.minCvdDeltaE} (< 8).`,
+      message: cvdIndistinctMessage(cf),
     });
   }
   for (const ig of ignoredTokenLikes) {

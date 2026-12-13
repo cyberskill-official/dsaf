@@ -3051,6 +3051,79 @@ export function runSelfTest({
       assert.equal(names[0].tier, "reflex");
       assert.equal(names[0].line, lineIdx('"bad.name"'));
 
+      {
+        // Every DTCG finding about one token carries the line of that token (its $value, or the key itself when the
+        // finding is about the token as a whole), in a CRLF file, past the first lines; a $extends issue sits on the
+        // $extends line and a file-mode (dark.tokens.json) token is found without the "dark." prefix the merge adds.
+        const lnDir = join(scratch, "dtcg-finding-lines-crlf");
+        mkdirSync(lnDir, { recursive: true });
+        const filler = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`s${i}`, { $value: `${4 * (i + 1)}px` }]));
+        const lnTree = {
+          $description: "Every finding below sits on its own token, past the first lines, in a CRLF file.",
+          filler: { $type: "dimension", ...filler },
+          color: {
+            $type: "color",
+            bad: { $value: "#12" },
+            gray: { mid: { $value: "#777777" } },
+            white: { $value: "#ffffff" },
+            text: { default: { $value: "{color.gray.mid}" } },
+            surface: { default: { $value: "{color.white}" } },
+            ghost: { $value: "{color.nowhere}" },
+            loopA: { $value: "{color.loopB}" },
+            loopB: { $value: "{color.loopA}" },
+            status: { error: { $value: "#d32f2f" }, success: { $value: "#388e3c" } },
+            legacy: { value: "#000000" },
+          },
+          space: { $type: "dimension", word: { $value: "sixteen" }, mis: { $value: "{color.white}" } },
+          untyped: { $value: "8px" },
+          derived: { $extends: "{nowhere.group}", x: { $type: "color", $value: "#000000" } },
+        };
+        const lnText = JSON.stringify(lnTree, null, 2).replace(/\n/g, "\r\n");
+        writeFileSync(join(lnDir, "tokens.json"), lnText);
+        const darkText = JSON.stringify({ color: { $type: "color", pad: { $value: "#000000" }, syntax: { punctuation: { $value: "#6b7280" } }, code: { background: { $value: "#111827" } } } }, null, 2).replace(/\n/g, "\r\n");
+        writeFileSync(join(lnDir, "dark.tokens.json"), darkText);
+        const lnLines = lnText.split("\r\n");
+        // 1-based line of the first line holding `needle` after the line holding `after` (when given).
+        const at = (needle, after, lines = lnLines) => {
+          const from = after ? lines.findIndex((l) => l.includes(after)) : 0;
+          return lines.findIndex((l, i) => i >= from && l.includes(needle)) + 1;
+        };
+        const lnRes = scanTarget(lnDir);
+        const lnOf = (id, re) => lnRes.ciFindings.active.filter((f) => f.ruleId === id && f.file === "tokens.json" && (!re || re.test(f.message))).map((f) => f.line);
+        const expectLines = [
+          ["dsaf/dtcg-invalid-color", /color\.bad/, at('"#12"')],
+          ["dsaf/dtcg-unresolved-ref", /color\.ghost/, at('"{color.nowhere}"')],
+          ["dsaf/dtcg-unresolved-ref", /unresolved_extends/, at('"$extends"')],
+          ["dsaf/dtcg-circular-ref", /loop/, at('"{color.loopA}"')],
+          ["dsaf/dtcg-missing-type", /'untyped'/, at('"untyped"')],
+          ["dsaf/dtcg-legacy-key", /color\.legacy/, at('"value": "#000000"')],
+          ["dsaf/dtcg-invalid-dimension", /space\.word/, at('"sixteen"')],
+          ["dsaf/dtcg-type-mismatch", /space\.mis/, at('"$value"', '"mis"')],
+          ["dsaf/dtcg-contrast-fail", /color\.text\.default on color\.surface\.default/, at('"{color.gray.mid}"')],
+          ["dsaf/token-cvd-indistinct", /color\.status\.error/, at('"#d32f2f"')],
+        ];
+        for (const [id, re, want] of expectLines) {
+          assert.ok(want > 20, `${id}: the fixture puts the token past the first lines (${want})`);
+          const got = lnOf(id, re);
+          assert.ok(got.length > 0 && got.every((l) => l === want), `${id} ${re}: lines ${JSON.stringify(got)}, expected ${want}`);
+        }
+        const syn = lnRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/token-syntax-contrast");
+        assert.deepEqual(syn.map((f) => `${f.file}:${f.line}`), [`dark.tokens.json:${at('"#6b7280"', null, darkText.split("\r\n"))}`], "a file-mode token is found without its merged dark. prefix");
+        const cvdMsg = lnRes.ciFindings.active.find((f) => f.ruleId === "dsaf/token-cvd-indistinct").message;
+        assert.match(cvdMsg, /'color\.status\.error' \(#d32f2f\) and 'color\.status\.success' \(#388e3c\)/, "the CVD message names both colours");
+        assert.match(cvdMsg, /simulation of (?:protanopia|deuteranopia) \(red-green colour blindness[^)]*\), their colour difference is ΔE=\d+(?:\.\d+)?, below the 8 that status colours need/, cvdMsg);
+        assert.match(cvdMsg, /never rely on colour alone \(an icon or a text label\)/, cvdMsg);
+        // A token inherited through $extends has no key of its own: it is reported on the key of the extending group.
+        const extDir = join(scratch, "dtcg-finding-lines-extends");
+        mkdirSync(extDir, { recursive: true });
+        const extLines = ["{", '  "base": {', '    "$type": "color",', '    "bad": { "$value": "#12" }', "  },", '  "derived": {', '    "$extends": "{base}"', "  }", "}"];
+        writeFileSync(join(extDir, "tokens.json"), extLines.join("\n"));
+        assert.deepEqual(
+          scanTarget(extDir).ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-color").map((f) => `${f.message.match(/token '([^']+)'/)[1]}:${f.line}`),
+          ["base.bad:4", "derived.bad:6"]
+        );
+      }
+
       const r60JsxStyleDir = join(scratch, "r60-style-jsx");
       mkdirSync(r60JsxStyleDir, { recursive: true });
       writeFileSync(

@@ -646,7 +646,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Semantic status or chart colors collapse under Machado 2009 color-vision deficiency simulation (ΔE < 8).",
-    help: "Shift hue/lightness separation (e.g. emerald-teal vs red, brighter yellow/amber) so protanopia and deuteranopia ΔE >= 8.",
+    help: "Change the lightness or hue of one colour of the pair (e.g. emerald-teal vs red, brighter yellow/amber) so every simulated deficiency keeps ΔE >= 8, or make sure the two never rely on colour alone (an icon or a text label).",
   },
   "dsaf/design-md-token-like-ignored": {
     id: "dsaf/design-md-token-like-ignored",
@@ -14899,6 +14899,39 @@ export function waiverToday(env = process.env) {
   return new Date(env.SOURCE_DATE_EPOCH && Number.isFinite(epoch) ? epoch * 1000 : Date.now()).toISOString().slice(0, 10);
 }
 
+/**
+ * Token rules that reported every finding in a JSON token file on line 1 in earlier releases and now report the line of the
+ * token. A `file` + `snippetHash` waiver or a dsaf-finding-baseline/2 entry written then hashes line 1 of the file, so
+ * for these rules in a .json file a finding that matches nothing at its own line is also tried against line 1.
+ */
+export const TOKEN_LINE_ONE_LEGACY_RULES = new Set([
+  "dsaf/dtcg-unresolved-ref",
+  "dsaf/dtcg-circular-ref",
+  "dsaf/dtcg-missing-type",
+  "dsaf/dtcg-invalid-color",
+  "dsaf/dtcg-invalid-dimension",
+  "dsaf/dtcg-type-mismatch",
+  "dsaf/dtcg-legacy-key",
+  "dsaf/dtcg-invalid-font-weight",
+  "dsaf/dtcg-invalid-composite",
+  "dsaf/dtcg-invalid-name",
+  "dsaf/dtcg-contrast-fail",
+  "dsaf/token-skeleton-contrast",
+  "dsaf/token-syntax-contrast",
+  "dsaf/token-cvd-indistinct",
+  "dsaf/token-grade-contrast",
+]);
+
+/** True when `finding` may still be keyed on line 1 by a waiver or baseline written before its rule got real lines. */
+export function hasLegacyLineOneKey(finding) {
+  return (
+    TOKEN_LINE_ONE_LEGACY_RULES.has(String(finding?.ruleId ?? "").trim().toLowerCase()) &&
+    Number.isInteger(finding?.line) &&
+    finding.line > 1 &&
+    /\.json$/i.test(String(finding?.file ?? ""))
+  );
+}
+
 /** Hash for a `file` + `snippetHash` waiver: SHA-256 of the finding's source line, trimmed. */
 export function waiverSnippetHash(lineText) {
   return createHash("sha256").update(String(lineText).trim()).digest("hex");
@@ -15095,7 +15128,9 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     const text = linesByFile.get(abs)[Number(line) - 1];
     return text === undefined ? "" : waiverSnippetHash(text);
   };
-  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && lineHash(abs, f.line) === e.snippetHash);
+  // A snippet waiver written while the token rules reported line 1 (TOKEN_LINE_ONE_LEGACY_RULES) hashes line 1 of the file.
+  const snippetCovers = (e, f, abs) => lineHash(abs, f.line) === e.snippetHash || (hasLegacyLineOneKey(f) && lineHash(abs, 1) === e.snippetHash);
+  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
   const located = findings.map((f) => {
     const abs = absPath(f);
     return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };

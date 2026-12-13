@@ -9,6 +9,9 @@
  *   tests/rules/NOT_STATIC.json                                  rule ids without fixtures, with a one-line reason (needs a browser)
  *
  *   tests/rules/<rule-id-without-dsaf-prefix>/_scanner           optional, one word: which scanner emits the rule (default: hook)
+ *   tests/rules/<rule-id-without-dsaf-prefix>/_lines.json        optional, the lines the rule must report, per fixture:
+ *                                                                { "invalid/a.tokens.json": [6, 9] } (sorted lines), or for a
+ *                                                                directory fixture { "invalid/repo": ["tokens/a.json:6"] }
  *
  * Scanners (a fixture is one entry of valid/ or invalid/):
  *   hook       a file, scanned the way `dsaf hook check <file> --tier all --report-unused-ignores` scans it (profile strict)
@@ -104,7 +107,7 @@ const filesIn = (dir, allowDirs = false) =>
         .sort()
     : [];
 
-function countFindings(ruleDir, kind, name) {
+function findingsOf(ruleDir, kind, name) {
   const abs = join(ruleDir, kind, name);
   const ctxDir = join(ruleDir, "_context");
   const ctx = existsSync(ctxDir) ? { repoContext: discoverRepoHookContext(ctxDir), dsCssBaseDir: ctxDir } : {};
@@ -112,11 +115,17 @@ function countFindings(ruleDir, kind, name) {
   const scanner = scannerOf(ruleDir);
   if (scanner !== "hook") {
     assert.ok(SCANNERS[scanner], `unknown scanner '${scanner}' in _scanner`);
-    return SCANNERS[scanner](abs, ruleDir).filter((f) => f.ruleId === ruleId).length;
+    return SCANNERS[scanner](abs, ruleDir).filter((f) => f.ruleId === ruleId);
   }
   // displayPath is the bare file name so that no rule sees the `tests/` path segment.
-  return checkFile(abs, { tier: "all", reportUnusedIgnores: true, displayPath: name, ...ctx }).active.filter((f) => f.ruleId === ruleId).length;
+  return checkFile(abs, { tier: "all", reportUnusedIgnores: true, displayPath: name, ...ctx }).active.filter((f) => f.ruleId === ruleId);
 }
+const countFindings = (ruleDir, kind, name) => findingsOf(ruleDir, kind, name).length;
+
+// _lines.json: the lines a fixture's findings must carry (numbers), or `file:line` strings for a directory fixture.
+const expectedLinesOf = (ruleDir) => (existsSync(join(ruleDir, "_lines.json")) ? JSON.parse(readFileSync(join(ruleDir, "_lines.json"), "utf8")) : {});
+const linesOf = (findings, want) =>
+  findings.map((f) => (want.some((w) => typeof w === "string") ? `${f.file}:${f.line}` : f.line)).sort((a, b) => (typeof a === "number" ? a - b : a < b ? -1 : a > b ? 1 : 0));
 
 const expectedCount = (ruleDir, kind, name) => {
   if (statSync(join(ruleDir, kind, name)).isDirectory()) return null;
@@ -139,12 +148,19 @@ for (const rule of ruleDirs) {
   for (const name of valid) {
     test(`${rule} valid/${name}`, () => assert.equal(countFindings(ruleDir, "valid", name), 0));
   }
+  const expectedLines = expectedLinesOf(ruleDir);
+  for (const key of Object.keys(expectedLines)) {
+    test(`${rule} _lines.json names an existing fixture: ${key}`, () => assert.ok(existsSync(join(ruleDir, key)), `no fixture ${key}`));
+  }
   for (const name of invalid) {
     test(`${rule} invalid/${name}`, () => {
-      const n = countFindings(ruleDir, "invalid", name);
+      const found = findingsOf(ruleDir, "invalid", name);
+      const n = found.length;
       const want = expectedCount(ruleDir, "invalid", name);
       if (want === null) assert.ok(n >= 1, "expected at least one finding, got 0");
       else assert.equal(n, want);
+      const wantLines = expectedLines[`invalid/${name}`];
+      if (wantLines) assert.deepEqual(linesOf(found, wantLines), wantLines, "finding lines (_lines.json)");
     });
   }
   for (const name of filesIn(join(ruleDir, "known-bugs"), dirsOk)) {
