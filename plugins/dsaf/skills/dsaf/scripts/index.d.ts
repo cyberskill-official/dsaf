@@ -50,7 +50,7 @@ export interface Coverage {
   /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
   generatedCount?: number;
   generated?: string[];
-  /** Present only when analysed files declare themselves vendored or generated; their findings are at Finish unless `gateVendored`. */
+  /** Present only when analysed files declare themselves vendored or generated; their findings are at Finish unless `gateVendored` (Floor findings of a file that only carries a marker stay at Floor unless `trustVendoredMarkers`). */
   vendoredCount?: number;
   vendoredFindingsCount?: number;
   vendored?: VendoredFile[];
@@ -68,6 +68,8 @@ export interface VendoredFile {
   findings: number;
   /** With `changedLines`: the file is new in the diff, or changed and without a marker at the merge base, so it gates like authored code. */
   gated?: boolean;
+  /** Floor findings of this file that keep their tier: a marker alone lowers Reflex findings only (see `trustVendoredMarkers`). */
+  floorKept?: number;
   /** Findings of this file that keep their tier because a locked config setting covers them. */
   heldByLock?: number;
 }
@@ -133,6 +135,8 @@ export interface Config {
   vendored?: string[];
   /** true: vendored and generated files gate like authored code (the `--gate-vendored` switch). */
   gateVendored?: boolean;
+  /** true: a marker a file carries (DO NOT EDIT, @generated) lowers its Floor findings too, not only its Reflex findings. */
+  trustVendoredMarkers?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];

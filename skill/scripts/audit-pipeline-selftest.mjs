@@ -217,8 +217,15 @@ export function runSelfTest({
       writeFileSync(join(vApp, "src/Card.tsx"), 'const s = "DO NOT EDIT";\nexport const Card = () => <img src="a.png" />;\n');
       writeFileSync(join(vApp, "styles/upstream.css"), ".u { color: #123456; }\n.u:focus { outline: none; }\n");
       const gated = runAuditPipeline({ target: vApp, gateVendored: true });
-      const vend = runAuditPipeline({ target: vApp });
+      // A marker is text in the scanned file: alone it lowers Reflex findings only, and the summary says how the
+      // config can vouch for the file. With trustVendoredMarkers the Floor finding moves too.
+      const plain = runAuditPipeline({ target: vApp });
+      const trust = { trustVendoredMarkers: true };
+      const vend = runAuditPipeline({ target: vApp, config: trust });
       const byFile = (s, file) => s.ciFindings.filter((f) => f.file === file);
+      assert.deepEqual(plain.files.vendored, [{ path: "src/gen/Icon.tsx", marker: "code-generated", line: 1, floorKept: 1, findings: 0 }]);
+      assert.deepEqual([byFile(plain, "src/gen/Icon.tsx")[0].tier, plain.ciGate.floor], ["floor", gated.ciGate.floor]);
+      assert.match(renderCheckSummary(plain), /^Vendored: 1 file\(s\) declare themselves vendored or generated; 0 finding\(s\) moved to Finish; 1 Floor finding\(s\) still gate, since a marker in a file lowers Reflex findings only/m);
       assert.equal(gated.files.vendoredCount, undefined, "--gate-vendored: no vendored list");
       assert.equal(byFile(gated, "src/gen/Icon.tsx")[0].tier, "floor");
       assert.deepEqual(vend.files.vendored, [{ path: "src/gen/Icon.tsx", marker: "code-generated", line: 1, findings: 1 }], "a string literal is not a marker (Card.tsx)");
@@ -227,7 +234,7 @@ export function runSelfTest({
       assert.deepEqual(byFile(vend, "src/gen/Icon.tsx").map((f) => [f.tier, f.severity, f.demotedBy]), [["finish", "note", "vendored:code-generated"]]);
       assert.equal(vend.ciGate.floor, gated.ciGate.floor - 1);
       assert.equal(byFile(vend, "src/Card.tsx")[0].tier, "floor");
-      assert.equal(runAuditPipeline({ target: vApp, profile: "strict" }).files.vendoredCount, 1, "strict still moves vendored findings; only --gate-vendored turns it off");
+      assert.equal(runAuditPipeline({ target: vApp, profile: "strict", config: trust }).files.vendoredFindingsCount, 1, "strict still moves vendored findings; only --gate-vendored turns it off");
       assert.match(renderCheckSummary(vend), /^Vendored: 1 file\(s\) declare themselves vendored or generated; 1 finding\(s\) moved to Finish \(pass --gate-vendored/m);
       assert.doesNotMatch(renderCheckSummary(gated), /Vendored:/);
       assert.match(renderAuditMarkdown(vend), /- \*\*Vendored files:\*\* 1 file\(s\)/);
@@ -239,12 +246,13 @@ export function runSelfTest({
       assert.equal(runAuditPipeline({ target: vApp, config: { vendored: ["styles/**"], gateVendored: true } }).files.vendoredCount, undefined);
       assert.throws(() => runAuditPipeline({ target: vApp, gateVendored: true, config: { gateVendored: false, locked: ["gateVendored"] } }), /gateVendored/);
       // A locked profile is a policy the scanned code may not weaken with a marker of its own: the finding keeps its
-      // tier and the file is listed with heldByLock, unless the same policy locks gateVendored too.
-      const lockedRun = runAuditPipeline({ target: vApp, config: { profile: "wcag22-aa", locked: ["profile"] } });
+      // tier and the file is listed with heldByLock, unless the same policy locks trustVendoredMarkers too.
+      const lockedRun = runAuditPipeline({ target: vApp, config: { ...trust, profile: "wcag22-aa", locked: ["profile"] } });
       assert.equal(byFile(lockedRun, "src/gen/Icon.tsx")[0].tier, "floor");
       assert.deepEqual(lockedRun.files.vendored, [{ path: "src/gen/Icon.tsx", marker: "code-generated", line: 1, heldByLock: 1, findings: 0 }]);
       assert.match(renderCheckSummary(lockedRun), /1 finding\(s\) keep their tier under a locked config setting/);
-      assert.equal(byFile(runAuditPipeline({ target: vApp, config: { profile: "wcag22-aa", locked: ["profile", "gateVendored"] } }), "src/gen/Icon.tsx")[0].tier, "finish");
+      assert.equal(byFile(runAuditPipeline({ target: vApp, config: { ...trust, profile: "wcag22-aa", locked: ["profile", "trustVendoredMarkers"] } }), "src/gen/Icon.tsx")[0].tier, "finish");
+      assert.equal(byFile(runAuditPipeline({ target: vApp, config: { ...trust, profile: "wcag22-aa", locked: ["profile", "gateVendored"] } }), "src/gen/Icon.tsx")[0].tier, "floor", "at Floor the decision is trustVendoredMarkers");
       // A baseline written from the gated run covers the demoted run: the move changes tiers, not identities.
       const vBase = join(scratch, "vendored-baseline.json");
       writeFindingBaseline(gated.ciFindings, vBase, { repoRoot: vApp, rootDir: scratch, allowIncrease: true });
@@ -2337,21 +2345,23 @@ function selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, 
 
   // Vendored files: a marker added in the diff (here a new file) does not exempt the change that adds it; an edit
   // of a file that carried a marker at the merge base keeps the file vendored.
+  // trustVendoredMarkers is on, so that what keeps a finding at Floor below is the diff check and nothing else.
+  const trustMarkers = { trustVendoredMarkers: true };
   const genFile = join(repo, "src/Gen.tsx");
   const genImg = (doc) => doc.ciFindings.find((f) => f.file === "src/Gen.tsx" && f.ruleId === "dsaf/a11y-image-alt");
   writeFileSync(genFile, '// @generated\nexport const G = () => <img src="g.png" />;\n');
-  const genNew = runAuditPipeline({ target: repo, changedLines: "HEAD" });
+  const genNew = runAuditPipeline({ target: repo, changedLines: "HEAD", config: trustMarkers });
   assert.deepEqual(genNew.files.vendored, [{ path: "src/Gen.tsx", marker: "@generated", line: 1, gated: true, findings: 0 }]);
   assert.equal(genImg(genNew).tier, "floor");
-  assert.equal(genImg(runAuditPipeline({ target: repo })).tier, "finish", "without --changed-lines the marker is taken as declared");
+  assert.equal(genImg(runAuditPipeline({ target: repo, config: trustMarkers })).tier, "finish", "without --changed-lines the marker is taken as declared");
   git("add", "src/Gen.tsx");
   git("commit", "-q", "-m", "generated file");
   writeFileSync(genFile, '// @generated\nexport const G = () => <img src="g2.png" />;\n');
-  const genEdit = runAuditPipeline({ target: repo, changedLines: "HEAD" });
+  const genEdit = runAuditPipeline({ target: repo, changedLines: "HEAD", config: trustMarkers });
   assert.equal(genEdit.files.vendored[0].gated, undefined);
   assert.deepEqual([genImg(genEdit).tier, genImg(genEdit).scope], ["finish", "changed"]);
   writeFileSync(genFile, '// @generated by build\nexport const G = () => <img src="g2.png" />;\n');
-  assert.equal(runAuditPipeline({ target: repo, changedLines: "HEAD" }).files.vendored[0].gated, undefined, "the file was already vendored at the merge base");
+  assert.equal(runAuditPipeline({ target: repo, changedLines: "HEAD", config: trustMarkers }).files.vendored[0].gated, undefined, "the file was already vendored at the merge base");
   // Indirect routes that leave the marker line untouched. Committed: twelve lines of code, then an old "DO NOT EDIT"
   // comment outside the head window, so the file is authored code. Deleting lines above it adds no line to the diff.
   const sneakFile = join(repo, "src/Sneak.tsx");
@@ -2360,10 +2370,10 @@ function selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, 
   git("add", "src/Sneak.tsx");
   git("commit", "-q", "-m", "authored file");
   const sneakOf = (doc) => [doc.files.vendored?.find((v) => v.path === "src/Sneak.tsx")?.gated, doc.ciFindings.find((f) => f.file === "src/Sneak.tsx" && f.ruleId === "dsaf/a11y-image-alt").tier];
-  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo, changedLines: "HEAD" })), [undefined, "floor"], "outside the window: not vendored");
+  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo, changedLines: "HEAD", config: trustMarkers })), [undefined, "floor"], "outside the window: not vendored");
   writeFileSync(sneakFile, `${"const pad = 1;\n".repeat(2)}${sneakBody}`);
-  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo, changedLines: "HEAD" })), [true, "floor"], "a deletion that moves an old marker into the window does not exempt the file");
-  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo })), [undefined, "finish"], "without --changed-lines the marker is taken as declared");
+  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo, changedLines: "HEAD", config: trustMarkers })), [true, "floor"], "a deletion that moves an old marker into the window does not exempt the file");
+  assert.deepEqual(sneakOf(runAuditPipeline({ target: repo, config: trustMarkers })), [undefined, "finish"], "without --changed-lines the marker is taken as declared");
   git("reset", "-q", "--hard", "HEAD~1");
   git("reset", "-q", "--hard", "HEAD~1"); // the tests below expect the branch as it was
 

@@ -136,6 +136,7 @@
               "pattern": { "type": "string", "description": "The vendored glob that matched (config entries only)." },
               "findings": { "type": "integer", "minimum": 0, "description": "Findings of this file moved to Finish." },
               "gated": { "type": "boolean", "description": "Present and true with --changed-lines when the file is new in the diff, or changed and without a marker at the merge base: the file gates like authored code." },
+              "floorKept": { "type": "integer", "minimum": 1, "description": "Optional. Floor findings of this file that keep their tier because the file only carries a marker: a marker lowers Reflex findings, and Floor findings only when the config lists the file under vendored or sets trustVendoredMarkers." },
               "heldByLock": { "type": "integer", "minimum": 1, "description": "Optional. Findings of this file that keep their tier because a locked config setting (profile, allowFloorWaivers or their rule) covers them and the vendored decision is not part of that locked policy." }
             }
           }

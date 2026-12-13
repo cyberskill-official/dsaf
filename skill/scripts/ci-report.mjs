@@ -1477,6 +1477,9 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
  * lists it in the config key `vendored` (globs, matched like `ignores`). Findings in such a file are still produced and
  * listed, at Finish (`demotedBy: "vendored:<marker>"`), and the file is listed in `files.vendored`. `--gate-vendored`
  * (config `gateVendored: true`) turns this off. A marker in a string literal or in prose is never read.
+ *
+ * A marker is text in the scanned file, so by itself it lowers Reflex findings only: a Floor finding keeps its tier
+ * unless the reviewed config vouches for the file, with a `vendored` glob or with `trustVendoredMarkers: true`.
  */
 export const VENDORED_HEAD_MAX_LINES = 10;
 export const VENDORED_HEAD_MAX_BYTES = 2048;
@@ -1680,7 +1683,8 @@ export function markVendoredInDiff(vendored, changedLines, { readBaseHead = chan
  * Whether a locked config setting covers `finding`, so that a vendored entry may not lower it. `locked` names what a
  * config that extends this one may not weaken; the scanned code may not weaken it either. A lock on `profile`, on
  * `allowFloorWaivers` or on the finding's own rule holds the finding at its tier, unless the same locked policy also
- * fixes the vendored decision in question: `gateVendored` for a marker a file puts on itself, `vendored` for the
+ * fixes the vendored decision in question: for a marker a file puts on itself `gateVendored`, or
+ * `trustVendoredMarkers` when the finding is at Floor (the switch that lets a marker lower it); `vendored` for the
  * globs (which a config below the lock could otherwise extend). "The same policy" is read from the lock sources
  * (config.mjs lockSourcesOf): every config file that locks a setting covering the finding must lock the vendored
  * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
@@ -1691,7 +1695,7 @@ export function vendoredHeldByLock(finding, entry, config) {
   if (locked.length === 0) return false;
   const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
   if (covering.length === 0) return false;
-  const decision = entry?.marker === "config" ? "vendored" : "gateVendored";
+  const decision = entry?.marker === "config" ? "vendored" : finding?.tier === "floor" ? "trustVendoredMarkers" : "gateVendored";
   if (!locked.includes(decision)) return true;
   const sources = lockSourcesOf(config);
   if (!sources) return true;
@@ -1703,8 +1707,11 @@ export function vendoredHeldByLock(finding, entry, config) {
  * Report findings in vendored files (detectVendoredFiles) at Finish: tier "finish", severity "note", `demotedBy`
  * "vendored:<marker>". Findings already at Finish, rules about the tool or waivers themselves (basis "meta") and files
  * listed with `gated: true` are left as they are, and so is a finding that a locked setting of `config` covers
- * (vendoredHeldByLock). `fileOf(f)` maps a finding to the key of `vendored`. Returns `{ findings, moved }`; each entry
- * of `vendored` gains `findings` (how many of its findings were moved) and, when a lock held some, `heldByLock`.
+ * (vendoredHeldByLock). A Floor finding in a file that only carries a marker is left at Floor unless `config` sets
+ * `trustVendoredMarkers: true`: the marker is part of the scanned code, the config is not. `fileOf(f)` maps a finding
+ * to the key of `vendored`. Returns `{ findings, moved }`; each entry of `vendored` gains `findings` (how many of its
+ * findings were moved) and, when some were not, `floorKept` (Floor findings a marker alone does not lower) and
+ * `heldByLock`.
  */
 export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.file, config = null } = {}) {
   if (!Array.isArray(findings) || !vendored || vendored.size === 0) return { findings, moved: 0 };
@@ -1714,6 +1721,10 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
     if (!v || v.gated || f.tier === "finish") return f;
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
     if (cat?.basis === "meta") return f;
+    if (f.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
+      v.floorKept = (v.floorKept || 0) + 1;
+      return f;
+    }
     if (vendoredHeldByLock(f, v, config)) {
       v.heldByLock = (v.heldByLock || 0) + 1;
       return f;
@@ -1737,9 +1748,11 @@ export function formatVendoredSummary(files) {
   if (!files || !(files.vendoredCount > 0)) return "";
   const gated = (files.vendored || []).filter((e) => e.gated).length;
   const held = (files.vendored || []).reduce((n, e) => n + (e.heldByLock || 0), 0);
+  const floorKept = (files.vendored || []).reduce((n, e) => n + (e.floorKept || 0), 0);
   return (
     `Vendored: ${files.vendoredCount} file(s) declare themselves vendored or generated; ${files.vendoredFindingsCount || 0} finding(s) moved to Finish` +
     (gated > 0 ? `; ${gated} file(s) gate as authored code because they are new or had no marker before this change` : "") +
+    (floorKept > 0 ? `; ${floorKept} Floor finding(s) still gate, since a marker in a file lowers Reflex findings only (list the files under "vendored" in dsaf.config.json, or set "trustVendoredMarkers": true)` : "") +
     (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
     " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );

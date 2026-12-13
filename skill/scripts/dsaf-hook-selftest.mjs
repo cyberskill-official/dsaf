@@ -417,25 +417,48 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
     {
-      // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored.
+      // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored. A marker
+      // in the file lowers Reflex findings only; its Floor findings move when the config vouches for the file
+      // (trustVendoredMarkers, or a vendored glob).
       const vDir = join(scratch, "vendored-hook");
       mkdirSync(join(vDir, "gen"), { recursive: true });
       writeFileSync(join(vDir, "gen/A.tsx"), '/* @generated */\nexport const A = () => <img src="a.png" />;\n');
       writeFileSync(join(vDir, "B.tsx"), 'export const B = () => <img src="b.png" />;\n');
-      const vRes = checkTarget(vDir, { tier: "all" });
-      assert.equal(vRes.files.analysed, 2);
+      const vPlain = checkTarget(vDir, { tier: "all" });
+      assert.equal(vPlain.files.analysed, 2);
+      assert.deepEqual(vPlain.files.vendored, [{ path: "gen/A.tsx", marker: "@generated", line: 1, floorKept: 1, findings: 0 }]);
+      assert.deepEqual(vPlain.active.filter((f) => f.file === "gen/A.tsx").map((f) => [f.tier, f.demotedBy]), [["floor", undefined]], "a marker alone does not lower a Floor finding");
+      assert.deepEqual([vPlain.counts.floor, vPlain.counts.finish], [2, 0]);
+      const trusting = { trustVendoredMarkers: true, rules: {}, ignores: [], locked: [] };
+      const vRes = checkTarget(vDir, { tier: "all", config: trusting });
       assert.deepEqual(vRes.files.vendored, [{ path: "gen/A.tsx", marker: "@generated", line: 1, findings: 1 }]);
       assert.deepEqual(vRes.active.filter((f) => f.file === "gen/A.tsx").map((f) => [f.tier, f.demotedBy]), [["finish", "vendored:@generated"]]);
       assert.deepEqual([vRes.counts.floor, vRes.counts.finish], [1, 1]);
       const vGated = checkTarget(vDir, { tier: "all", gateVendored: true });
       assert.deepEqual([vGated.counts.floor, vGated.files.vendoredCount], [2, undefined]);
-      assert.equal(checkTarget(vDir, { tier: "all", config: { gateVendored: true, rules: {}, ignores: [], locked: [] } }).counts.floor, 2, "config gateVendored");
-      const vCfg = checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: { vendored: ["B.tsx"], rules: { "dsaf/a11y-image-alt": "error" }, ignores: [], locked: [] } });
+      assert.equal(checkTarget(vDir, { tier: "all", config: { ...trusting, gateVendored: true } }).counts.floor, 2, "config gateVendored");
+      const errLevel = { vendored: ["B.tsx"], rules: { "dsaf/a11y-image-alt": "error" }, ignores: [], locked: [] };
+      const vCfg = checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: { ...errLevel, trustVendoredMarkers: true } });
       assert.equal(vCfg.counts.floor, 0, "a config level 'error' does not raise findings in vendored files again");
+      assert.equal(checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: errLevel }).counts.floor, 1, "the glob moves B.tsx; the marker alone leaves A.tsx at Floor");
       const cli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir], { encoding: "utf8" });
-      assert.match(cli.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 1 finding\(s\) moved to Finish/m);
+      assert.match(cli.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 0 finding\(s\) moved to Finish; 1 Floor finding\(s\) still gate/m);
       const cliGated = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir, "--gate-vendored", "--json"], { encoding: "utf8" });
       assert.equal(JSON.parse(cliGated.stdout).counts.floor, 2);
+      // Through the real config loader: the switch is read from dsaf.config.json, and a locked false cannot be undone below.
+      const vTrust = join(scratch, "vendored-hook-trust");
+      mkdirSync(join(vTrust, "gen"), { recursive: true });
+      writeFileSync(join(vTrust, "gen/A.tsx"), '/* @generated */\nexport const A = () => <img src="a.png" />;\n');
+      writeFileSync(join(vTrust, "dsaf.config.json"), JSON.stringify({ trustVendoredMarkers: true }));
+      const cliTrust = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vTrust], { encoding: "utf8" });
+      assert.equal(cliTrust.status, 0, cliTrust.stdout + cliTrust.stderr);
+      assert.match(cliTrust.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 1 finding\(s\) moved to Finish \(/m);
+      mkdirSync(join(vTrust, "org"), { recursive: true });
+      writeFileSync(join(vTrust, "org/dsaf.config.json"), JSON.stringify({ trustVendoredMarkers: false, locked: ["trustVendoredMarkers"] }));
+      writeFileSync(join(vTrust, "dsaf.config.json"), JSON.stringify({ extends: "./org", trustVendoredMarkers: true }));
+      const cliLocked = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vTrust], { encoding: "utf8" });
+      assert.notEqual(cliLocked.status, 0);
+      assert.match(cliLocked.stdout + cliLocked.stderr, /"trustVendoredMarkers" is locked/);
     }
 
     // 9. Round 4 regressions: :has() tag boundary, template/quoted className & offset/transparent TW, outline-style/width/transparent & reverse order,

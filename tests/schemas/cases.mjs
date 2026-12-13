@@ -26,9 +26,10 @@ export const CASES = [
   { name: "hook-check", schema: "dsaf-hook-1", args: ["hook", "check", "@/repo/styles.css", "--tier", "all", "--json"], exit: [1], golden: true },
   { name: "audit", schema: "dsaf-audit-1", args: ["audit", "@/repo", "--json", "--metrics", "@/out/metrics.json", "--wcag-summary", "@/out/wcag.json", "--sarif", "@/out/dsaf.sarif"], exit: [0, 1] },
   { name: "check", schema: "dsaf-audit-1", args: ["check", "@/repo", "--json"], exit: [0, 1] },
-  // A file with a "DO NOT EDIT" comment: files.vendored and demotedBy "vendored:<marker>" (additive fields).
-  { name: "check-vendored", schema: "dsaf-audit-1", args: ["check", "@/vendored", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendoredCount === 1 && doc.ciFindings.some((f) => f.demotedBy === "vendored:code-generated") },
-  { name: "hook-check-vendored", schema: "dsaf-hook-1", args: ["hook", "check", "@/vendored", "--tier", "all", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendored?.[0]?.marker === "code-generated" && doc.counts.finish >= 1 },
+  // A file with a "DO NOT EDIT" comment, one Reflex and one Floor finding: files.vendored with floorKept (the Floor
+  // finding stays, a marker alone does not lower it) and demotedBy "vendored:<marker>" on the Reflex one (additive fields).
+  { name: "check-vendored", schema: "dsaf-audit-1", args: ["check", "@/vendored", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendoredCount === 1 && doc.files.vendored[0].floorKept === 1 && doc.ciFindings.some((f) => f.demotedBy === "vendored:code-generated") },
+  { name: "hook-check-vendored", schema: "dsaf-hook-1", args: ["hook", "check", "@/vendored", "--tier", "all", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendored?.[0]?.marker === "code-generated" && doc.files.vendored[0].floorKept === 1 && doc.counts.finish >= 1 },
   { name: "ci-verdict", schema: "dsaf-ci-verdict-1", pre: ["audit"], pick: "ciVerdict", args: ["audit", "@/repo", "--json"], exit: [0, 1] },
   { name: "metrics", schema: "dsaf-metrics-1", pre: ["audit"], read: "@/out/metrics.json", golden: true },
   { name: "wcag-summary", schema: "dsaf-wcag-summary-1", pre: ["audit"], read: "@/out/wcag.json" },
