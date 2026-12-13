@@ -1,0 +1,5 @@
+{
+  "invalid/legacy-type-only.tokens.json": [6],
+  "invalid/legacy-value-only.tokens.json": [9],
+  "invalid/mixed-value-type.tokens.json": [9]
+}

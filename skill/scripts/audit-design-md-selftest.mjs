@@ -148,6 +148,19 @@ Minimal body without required sections.
     assert.ok(incompleteFindings.length >= 10, `Expected missing completeness gaps, got ${incompleteFindings.length}`);
     assert.ok(incompleteFindings.every((f) => f.tier === "finish"));
 
+    // dsaf/token-cvd-indistinct: a red/green status pair, past the first lines of a CRLF file, is reported on the line of
+    // its first colour, in plain words: both colours, the deficiency that gives the minimum, measured vs required, the fix.
+    const cvdPath = join(scratch, "CVD_DESIGN.md");
+    const cvdSrc = ["---", 'name: "Status palette"', "colors:", '  primary: "#1d4ed8"', '  surface: "#ffffff"', '  on-surface: "#111827"', '  neutral-100: "#f3f4f6"', '  neutral-200: "#e5e7eb"', '  primary-hover: "#1e40af"', '  danger: "#b3362b"', '  success: "#2e7d4f"', "---", "# Status palette", ""];
+    writeFileSync(cvdPath, cvdSrc.join("\r\n"));
+    const cvdFindings = auditDesignMd(cvdPath).findings.filter((f) => f.ruleId === "dsaf/token-cvd-indistinct");
+    assert.equal(cvdFindings.length, 1, `only the danger/success pair is compared (neutrals and the hover shade are not): ${JSON.stringify(cvdFindings)}`);
+    assert.equal(cvdFindings[0].line, cvdSrc.findIndex((l) => l.includes("danger")) + 1, "the CVD finding sits on the line of its first colour");
+    assert.equal(
+      cvdFindings[0].message,
+      "Colour-blind users may not tell 'danger' (#b3362b) and 'success' (#2e7d4f) apart: in a Machado 2009 simulation of deuteranopia (red-green colour blindness, no green cones), their colour difference is ΔE=5.24, below the 8 that status colours need (ΔE=24.13 with typical colour vision). Change the lightness or hue of one of them, or make sure these two states never rely on colour alone (an icon or a text label)."
+    );
+
     const mdReport = renderDesignMdMarkdown(auditFail);
     assert.match(mdReport, /DSAF DESIGN\.md Audit Report/);
     assert.match(mdReport, /dsaf\/design-md-contrast-fail/);

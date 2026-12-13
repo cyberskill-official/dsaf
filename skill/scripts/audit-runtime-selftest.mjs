@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -57,11 +57,16 @@ export async function runSelfTest({
   fetchStorybookJson,
   findAxe,
   findCdpPage,
+  formatInspectTextLine,
+  formatRuntimeTextLines,
   formatRuntimeTargetLabel,
   isConsentOverlayElement,
   isDisallowedPrivateHost,
   isMobileTargetClipped,
   isUaPaintedNativeControl,
+  lostForcedColorsBoundary,
+  boxShadowPaints,
+  normalBoundaryOf,
   loadPeer,
   mergeStateFindings,
   NAV_POLICY_NOTE,
@@ -96,6 +101,7 @@ export async function runSelfTest({
   waitForStoryReadiness,
   wcagContrast,
   withSandboxHint,
+  writeValidatedBinaryFile,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
   const lcBow = apcaContrast([0, 0, 0], [255, 255, 255]);
@@ -341,6 +347,33 @@ export async function runSelfTest({
       assert.equal(isUaPaintedNativeControl({ tag: "input", type: "radio", appearance: "none" }), false);
       assert.equal(isUaPaintedNativeControl({ tag: "input", type: "text", appearance: "auto" }), false);
       assert.equal(isUaPaintedNativeControl({ tag: "button", type: "", appearance: "auto" }), false);
+    }
+    // Forced colors: only a boundary that forced colors removes (a fill or a shadow) can be lost.
+    {
+      const none = { hasBorder: false, hasOutline: false };
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: none, normal: { fill: true, shadow: false } }), true, "a fill-only button loses its shape");
+      assert.equal(lostForcedColorsBoundary({ tag: "input", type: "text", rest: none, normal: { fill: false, shadow: true } }), true, "a shadow-only field loses its shape");
+      assert.equal(lostForcedColorsBoundary({ tag: "div", role: "button", rest: none, normal: { fill: false, shadow: false } }), false, "a text-only role=button had no drawn shape to lose");
+      assert.equal(lostForcedColorsBoundary({ tag: "input", type: "image", rest: none, normal: { fill: false, shadow: false } }), false, "an image button keeps its image");
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: { hasBorder: true, hasOutline: false }, normal: { fill: true, shadow: false } }), false, "a border survives forced colors");
+      assert.equal(lostForcedColorsBoundary({ tag: "button", rest: none }), true, "without a forced-colors-off reading the control is still reported");
+      assert.equal(boxShadowPaints("none"), false);
+      assert.equal(boxShadowPaints("rgba(0, 0, 0, 0) 0px 0px 0px 0px"), false, "a transparent zero shadow (Tailwind ring reset) paints nothing");
+      assert.equal(boxShadowPaints("rgb(15, 23, 42) 0px 0px 0px 0px"), false, "a zero-length shadow paints nothing");
+      assert.equal(boxShadowPaints("rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(51, 65, 85) 0px 0px 0px 1px"), true, "one painting layer is enough");
+      assert.equal(boxShadowPaints("rgb(51, 65, 85) 0px 1px 2px 0px inset"), true);
+      assert.deepEqual(normalBoundaryOf({ bg: "rgb(226, 232, 240)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: true, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "rgb(255, 255, 255)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: false, shadow: false }, "a fill equal to what is behind draws no shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(15, 23, 42)", boxShadow: "none" }), { fill: false, shadow: false });
+      // Colours Chromium reports in their own notation (Tailwind v4 is oklch): still a fill, unless transparent or the same text.
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: true, shadow: false }, "an oklch fill draws the shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815)", behind: "oklch(0.623 0.214 259.815)", boxShadow: "none" }), { fill: false, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "oklch(0.623 0.214 259.815 / 0)", behind: "rgb(255, 255, 255)", boxShadow: "none" }), { fill: false, shadow: false });
+      assert.deepEqual(normalBoundaryOf({ bg: "color(srgb 0.2 0.4 0.9)", behind: "oklch(1 0 0)", boxShadow: "none" }), { fill: true, shadow: false });
+      // A gradient is a background-image: the background colour is transparent, and forced colors removes the gradient.
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: "linear-gradient(to right, rgb(99, 102, 241), rgb(147, 51, 234))" }), { fill: true, shadow: false }, "a gradient fill draws the shape");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: 'url("icon.png")' }), { fill: false, shadow: false }, "a url() image is kept by forced colors");
+      assert.deepEqual(normalBoundaryOf({ bg: "", behind: "rgb(255, 255, 255)", boxShadow: "none", bgImage: "none" }), { fill: false, shadow: false });
     }
     assert.equal(evaluateRtlDiagnostics({ htmlDir: "ltr", htmlLang: "en", elements: [] }).applicable, false);
     const rtlMissing = evaluateRtlDiagnostics({ htmlDir: "", htmlLang: "ar", elements: [] });
@@ -1410,6 +1443,186 @@ export async function runSelfTest({
     const r42SbFileUrls = await resolveStorybookUrls(pathToFileURL(join(r42SbDir, "index.json")).href, 4);
     assert.equal(r42SbFileUrls.length, 1);
     assert.match(r42SbFileUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
+
+    // Issue 6: every runtime output file (--out, --screenshot, --annotate-failures, --inspect) is written by
+    // writeValidatedBinaryFile: never through a symlink at the final name, never out of a guard root through a
+    // symlinked parent directory, and never into the inode behind a hard link (temp file + rename).
+    {
+      const i6 = join(scratch, "issue6");
+      const i6Proj = join(i6, "proj");
+      const i6Outside = join(i6, "outside");
+      mkdirSync(join(i6Proj, "site"), { recursive: true });
+      mkdirSync(i6Outside, { recursive: true });
+      const i6Png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+      const listDir = (d) => readdirSync(d).sort();
+      // Normal case: parents are created, the bytes land, no temp file is left behind, an existing file is replaced.
+      const i6Ok = join(i6Proj, "shots", "a.png");
+      assert.equal(writeValidatedBinaryFile(i6Ok, i6Png, "--annotate-failures", [i6Proj]), resolve(i6Ok));
+      assert.deepEqual(readFileSync(i6Ok), i6Png);
+      writeValidatedBinaryFile(i6Ok, Buffer.from("second"), "--annotate-failures", [i6Proj]);
+      assert.equal(readFileSync(i6Ok, "utf8"), "second");
+      assert.deepEqual(listDir(join(i6Proj, "shots")), ["a.png"], "issue 6: no temp file may be left behind");
+      assert.throws(() => writeValidatedBinaryFile(join(i6Proj, "shots"), i6Png, "--out", [i6Proj]), /is a directory|non-regular/);
+      // Hard link at the final name: the link is replaced, the shared inode outside is not written.
+      const i6HlOutside = join(i6Outside, "hl.png");
+      writeFileSync(i6HlOutside, "SECRET");
+      let i6HardOk = true;
+      try {
+        linkSync(i6HlOutside, join(i6Proj, "hl.png"));
+      } catch {
+        i6HardOk = false;
+      }
+      if (i6HardOk) {
+        writeValidatedBinaryFile(join(i6Proj, "hl.png"), i6Png, "--annotate-failures", [i6Proj]);
+        assert.equal(readFileSync(i6HlOutside, "utf8"), "SECRET", "issue 6: a hard link at the output path must not carry the write outside");
+        assert.deepEqual(readFileSync(join(i6Proj, "hl.png")), i6Png);
+      }
+      // A replaced file keeps its permission bits, and a file whose directory entry cannot be replaced (here: a
+      // directory without write permission, as with a single file bind-mounted into a container) is written in place,
+      // unless it has a second name. POSIX permissions only, and not as root, who may write anywhere.
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const i6Mode = join(i6Proj, "private.json");
+        writeFileSync(i6Mode, "old");
+        chmodSync(i6Mode, 0o600);
+        writeValidatedBinaryFile(i6Mode, Buffer.from("new"), "--out", [i6Proj]);
+        assert.equal(readFileSync(i6Mode, "utf8"), "new");
+        assert.equal(statSync(i6Mode).mode & 0o777, 0o600, "a replaced report keeps its permission bits");
+        const i6Ro = join(i6Proj, "ro");
+        mkdirSync(i6Ro);
+        writeFileSync(join(i6Ro, "report.json"), "a much longer old report");
+        writeFileSync(join(i6Outside, "victim.txt"), "SECRET");
+        let i6RoHard = true;
+        try {
+          linkSync(join(i6Outside, "victim.txt"), join(i6Ro, "linked.json"));
+        } catch {
+          i6RoHard = false;
+        }
+        chmodSync(i6Ro, 0o555);
+        try {
+          writeValidatedBinaryFile(join(i6Ro, "report.json"), Buffer.from("fresh"), "--out", [i6Proj]);
+          assert.equal(readFileSync(join(i6Ro, "report.json"), "utf8"), "fresh", "an existing report in a directory that takes no new files is written in place");
+          assert.throws(() => writeValidatedBinaryFile(join(i6Ro, "new.json"), Buffer.from("x"), "--out", [i6Proj]), /EACCES|EPERM/, "a new file there still fails");
+          if (i6RoHard) {
+            assert.throws(() => writeValidatedBinaryFile(join(i6Ro, "linked.json"), Buffer.from("x"), "--out", [i6Proj]), /hard-linked/, "the in-place write refuses a file with a second name");
+            assert.equal(readFileSync(join(i6Outside, "victim.txt"), "utf8"), "SECRET");
+          }
+        } finally {
+          chmodSync(i6Ro, 0o755);
+          rmSync(join(i6Outside, "victim.txt"), { force: true });
+        }
+      }
+      // Symlinks: skipped where the platform refuses to create them (Windows without the privilege).
+      let i6SymOk = true;
+      try {
+        symlinkSync(join(i6Outside, "victim.png"), join(i6Proj, "annotated-failures.png"));
+        symlinkSync(i6Outside, join(i6Proj, "reports"), "dir");
+      } catch (err) {
+        if (err?.code !== "EPERM" && err?.code !== "EACCES" && err?.code !== "ENOSYS") throw err;
+        i6SymOk = false;
+      }
+      if (i6SymOk) {
+        assert.throws(
+          () => writeValidatedBinaryFile(join(i6Proj, "annotated-failures.png"), i6Png, "--annotate-failures", [i6Proj]),
+          /Refusing symlinked output path/
+        );
+        assert.throws(
+          () => writeValidatedBinaryFile(join(i6Proj, "reports", "annotated-1.png"), i6Png, "--annotate-failures", [i6Proj]),
+          /escapes repository root/
+        );
+        assert.deepEqual(listDir(i6Outside), ["hl.png"], "issue 6: nothing may be written through a symlink into the outside directory");
+        // End to end, before any browser starts: the cwd is a guard root, so a committed `reports` symlink is refused
+        // for --out and for the annotated screenshot next to it, even when the target sits in a subdirectory.
+        writeFileSync(join(i6Proj, "site", "index.html"), "<!doctype html><html lang=\"en\"><title>t</title><main><h1>Hi</h1></main></html>\n");
+        const i6Cli = spawnSync(
+          process.execPath,
+          [fileURLToPath(RUNTIME_MODULE_URL), "site/index.html", "--annotate-failures", "--skip-shell-check", "--out", "reports/r.json"],
+          { cwd: i6Proj, encoding: "utf8" }
+        );
+        assert.equal(i6Cli.status, 2, `issue 6: --out through a symlinked directory in the cwd must exit 2: ${i6Cli.stderr}`);
+        assert.match(i6Cli.stderr, /escapes repository root/);
+        const i6Shot = spawnSync(
+          process.execPath,
+          [fileURLToPath(RUNTIME_MODULE_URL), "site/index.html", "--annotate-failures", "--skip-shell-check", "--screenshot", "reports/s.png"],
+          { cwd: i6Proj, encoding: "utf8" }
+        );
+        assert.equal(i6Shot.status, 2, `issue 6: --screenshot through a symlinked directory in the cwd must exit 2: ${i6Shot.stderr}`);
+        assert.deepEqual(listDir(i6Outside), ["hl.png"]);
+      }
+    }
+
+    // Issue 7: the runtime text report and the --inspect line carry page-controlled text (file names, labels,
+    // clipped-target text, axe ids, notes). No line may hold a raw control byte or start a workflow command.
+    {
+      const P = "\n::error::injected\r\u001b[31mRED\u001b]0;t\u0007\u009b\u2028";
+      const ctlRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+      const i7Check = {
+        state: `s${P}`,
+        passed: false,
+        docOverflow: 0,
+        bodyOverflow: 0,
+        childOverflows: [],
+        smallTargets: [],
+        smallTargets44: [],
+        clippedTargets: [{ text: `Edge${P}` }],
+        headerBloat: null,
+        crushedBadges: [],
+        clippedTables: [],
+        tableHeaderFails: [],
+        borderFails: [],
+        hoverFails: [],
+        coveredText: [],
+        focusLeaks: [],
+        keyboardMap: { tabbableCount: 1, positiveTabindexCount: 0, unnamedInteractiveCount: 0 },
+        badTransitions: [],
+        hiddenAtRest: [],
+        inlineHeightMismatches: [],
+        axeViolations: [{ id: `rule${P}` }],
+        rtlChecks: { passed: true },
+        apca: { minBodyLc: 60 },
+        componentInventory: { buttons: { distinctSignatures: 1 } },
+      };
+      const i7Report = {
+        files: [
+          {
+            file: `page${P}.html`,
+            passed: false,
+            pageErrors: [],
+            webVitals: { lcpMs: 1, cls: 0 },
+            hiddenOverlaysCount: 0,
+            consoleErrors: [`${NAV_POLICY_NOTE}${P}`],
+            shell: { failures: [`shell${P}`] },
+            interactions: { tabsTested: 0, disclosuresTested: 0, themeToggleTested: false, failures: [`ix${P}`] },
+            screenshot: `shot${P}.png`,
+            pixelBehind: [{ label: `h1("Head${P}")`, ratio: 21, threshold: 3, apcaLc: 106, pass: true }],
+            checks: [i7Check],
+          },
+        ],
+        wiringDiff: { passed: false, dropped: { ids: [`id${P}`] } },
+        lighthouse: { note: `lh${P}` },
+        allPassed: false,
+      };
+      const i7Lines = formatRuntimeTextLines(i7Report);
+      for (const line of [...i7Lines, formatInspectTextLine({ found: false, selector: `#x${P}` })]) {
+        assert.doesNotMatch(line, ctlRe, `issue 7: raw control character in runtime text line: ${JSON.stringify(line)}`);
+        assert.ok(!line.startsWith("::"), `issue 7: runtime text line starts a workflow command: ${line}`);
+      }
+      const i7Text = i7Lines.join("\n");
+      for (const needle of ["page\\x0a::error::injected\\x0d\\x1b[31m", "[s\\x0a", "clip=1(Edge\\x0a", "axe=1(rule\\x0a", "pixelBehind h1(\"Head\\x0a", "lh\\x0a"]) {
+        assert.ok(i7Text.includes(needle), `issue 7: page text must stay visible in escaped form (${needle})`);
+      }
+      const i7Inspect = formatInspectTextLine({
+        found: true,
+        selector: `#x${P}`,
+        element: { tag: `b${P}`, typography: { fontSizePx: 16 }, colors: { wcagContrast: 4.5, apcaLc: 60 } },
+        hints: [],
+      });
+      assert.doesNotMatch(i7Inspect, ctlRe);
+      assert.match(i7Inspect, /^DSAF INSPECT #x\\x0a::error::injected/);
+      // --json stays faithful data; JSON.stringify escapes every C0 control character (CR, LF, ESC, BEL) in it.
+      const i7Json = JSON.stringify(i7Report, null, 2);
+      assert.doesNotMatch(i7Json.replace(/\n/g, ""), /[\u0000-\u001f]/);
+      assert.equal(JSON.parse(i7Json).files[0].file, `page${P}.html`);
+    }
 
     // Round 43 (R42-A3-M7 hardened PNG decoder, R42-A3-M8 same-origin routes + single-target screenshot, R42-A3-H5 canonFilePath case, R42-A3-L10 exit 2):
     const r43ValidIhdr = Buffer.alloc(13);
@@ -2665,6 +2878,33 @@ export async function runSelfTest({
           const w8RfJson = JSON.parse(w8RfRun.stdout);
           assert.ok(w8RfJson.findings.some((f) => f.ruleId === "dsaf/runtime-reflow-400-overflow"));
 
+          // Issues 6 and 7 end to end: page text with LF / CR / ESC / BEL and a workflow command (also in the file
+          // name, where the platform allows it) never reaches the text report raw, and --annotate-failures still
+          // writes its screenshot through the guarded writer in the normal case.
+          {
+            const e67Dir = join(scratch, "e67");
+            mkdirSync(e67Dir, { recursive: true });
+            const P = "\n::error::injected\r\u001b[31mRED\u001b]0;t\u0007";
+            const ent = (s) => s.replace(/[\n\r\u001b\u0007]/g, (c) => `&#${c.charCodeAt(0)};`);
+            const e67Html = `<!doctype html><html lang="en"><head><title>${ent(`T${P}`)}</title></head><body><main><h1 id="${ent(`h${P}`)}" class="${ent(`c${P}`)}" title="${ent(`t${P}`)}" aria-label="${ent(`L${P}`)}">${ent(`Head${P}`)}</h1><button style="position:absolute;left:330px;top:4px;width:120px;height:48px" aria-label="${ent(`B${P}`)}">${ent(`Edge${P}`)}</button><a href="#" style="outline:none">${ent(`Link${P}`)}</a></main></body></html>\n`;
+            let e67Name = process.platform === "win32" ? "e67.html" : `e67${P}.html`;
+            try {
+              writeFileSync(join(e67Dir, e67Name), e67Html);
+            } catch {
+              e67Name = "e67.html";
+              writeFileSync(join(e67Dir, e67Name), e67Html);
+            }
+            const e67Run = spawnSync(process.execPath, [rtSelfPath, e67Name, "--skip-shell-check", "--annotate-failures"], { cwd: e67Dir, encoding: "utf8" });
+            assert.ok(e67Run.status === 0 || e67Run.status === 1, `issue 7 e2e run failed: ${e67Run.stderr}`);
+            for (const [name, text] of [["stdout", e67Run.stdout], ["stderr", e67Run.stderr]]) {
+              assert.doesNotMatch(text.replace(/\r?\n/g, ""), /[\u0000-\u001f\u007f-\u009f]/, `issue 7 e2e: raw control byte in ${name}`);
+              assert.ok(!text.split(/\r?\n/).some((l) => l.startsWith("::")), `issue 7 e2e: workflow command line in ${name}`);
+            }
+            assert.match(e67Run.stdout, /pixelBehind h1\("Head\\x0a::error::injected\\x0d\\x1b\[31m/);
+            assert.ok(existsSync(join(e67Dir, "annotated-failures.png")), "issue 6 e2e: --annotate-failures must still write its screenshot");
+            assert.deepEqual(readdirSync(e67Dir).filter((n) => n.endsWith(".dsaf-tmp")), [], "issue 6 e2e: no temp file left behind");
+          }
+
           const w8PatchHtml = join(scratch, "w8-inspect.html");
           writeFileSync(
             w8PatchHtml,
@@ -2796,6 +3036,36 @@ export async function runSelfTest({
               (r18DarkJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-invalid-disabled-distinction"),
               "Dark mode state collapse must emit dsaf/runtime-invalid-disabled-distinction"
             );
+
+            // Controls that draw no text or take no typing: an image button has no border or fill to lose under forced
+            // colors, renders no text a diacritic could clip (even when it is shorter than that text would be), and
+            // takes no typing so iOS does not zoom; nor does a
+            // submit button or a text-only role="button". Fill-only and shadow-only controls are still reported.
+            {
+              const icon = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='12' cy='12' r='9' fill='%230f172a'/%3E%3C/svg%3E";
+              const quietHtml = join(scratch, "fc-quiet.html");
+              writeFileSync(
+                quietHtml,
+                `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Quiet controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}.send{font-size:12px;min-height:44px;min-width:44px}</style></head><body><main><h1>Quiet controls</h1><input type="image" src="${icon}" alt="Search" width="16" height="12"><div role="button" tabindex="0">Plain text action</div><input type="submit" class="send" value="Send"></main></body></html>\n`
+              );
+              const quietJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, quietHtml, "--skip-shell-check", "--json", "--profile", "strict"], { encoding: "utf8" }).stdout);
+              const quietIds = (quietJson.findings || []).map((f) => f.ruleId);
+              for (const id of ["dsaf/runtime-forced-colors", "dsaf/runtime-ios-input-zoom", "dsaf/runtime-diacritic-clip"]) {
+                assert.ok(!quietIds.includes(id), `${id} must not be reported on an image button, a submit button or a text-only role=button: ${JSON.stringify(quietJson.findings)}`);
+              }
+              const drawnHtml = join(scratch, "fc-drawn.html");
+              writeFileSync(
+                drawnHtml,
+                '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Drawn controls</title><style>body{margin:0;padding:24px;background:#fff;color:#0f172a;font:16px/1.5 system-ui,sans-serif}button{font:inherit;min-height:44px;margin:8px;padding:8px 16px}.ghost{border:none;background:#e2e8f0}.ring{border:0;background:transparent;box-shadow:0 0 0 1px #334155}.flat{border:0;background:transparent;box-shadow:0 0 #0000}.ok{border:0;background:oklch(0.623 0.214 259.815);color:#fff}.grad{border:0;background:linear-gradient(to right,#6366f1,#9333ea);color:#fff}#name{font-size:12px}</style></head><body><main><h1>Drawn controls</h1><button class="ghost">Ghost</button><button class="ring">Ring</button><button class="flat">Flat</button><button class="ok">Oklch</button><button class="grad">Gradient</button><label>Name <input id="name" name="name"></label></main></body></html>\n'
+              );
+              const drawnJson = JSON.parse(spawnSync(process.execPath, [rtSelfPath, drawnHtml, "--skip-shell-check", "--json", "--profile", "strict"], { encoding: "utf8" }).stdout);
+              const fcLabels = (drawnJson.findings || []).filter((f) => f.ruleId === "dsaf/runtime-forced-colors" && f.kind === "missing-control-border").map((f) => f.label);
+              assert.ok(fcLabels.includes("Ghost") && fcLabels.includes("Ring"), `fill-only and shadow-only buttons lose their shape under forced colors: ${JSON.stringify(fcLabels)}`);
+              assert.ok(!fcLabels.includes("Flat"), "a button with no fill and a transparent zero shadow had no shape to lose");
+              assert.ok(fcLabels.includes("Oklch"), `a fill-only button with an oklch fill still loses its shape: ${JSON.stringify(fcLabels)}`);
+              assert.ok(fcLabels.includes("Gradient"), `a button drawn by a gradient loses its shape: ${JSON.stringify(fcLabels)}`);
+              assert.ok((drawnJson.findings || []).some((f) => f.ruleId === "dsaf/runtime-ios-input-zoom" && /'name'/.test(f.message)), "a 12px text field still triggers the iOS zoom finding");
+            }
 
             // B4/B5: labelled-control border is advice, disabled label contrast, already-truncated text under text spacing.
             const b5Html = join(scratch, "b5-contrast.html");

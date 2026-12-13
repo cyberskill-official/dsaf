@@ -1,0 +1,5 @@
+{
+  "invalid/misspelled-value.tokens.json": [9],
+  "invalid/reserved-characters.tokens.json": [5, 8, 12],
+  "invalid/unknown-dollar-property.tokens.json": [5, 8]
+}

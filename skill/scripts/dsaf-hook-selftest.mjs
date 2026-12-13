@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
+import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export function runSelfTest({
   HOOK_MODULE_URL,
@@ -25,6 +26,7 @@ export function runSelfTest({
   collectTwThemeColorNames,
   collectUiFiles,
   companionDefsOfCssText,
+  PROJECT_STYLESHEETS_MAX_FILES,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
   decodeSourceBytes,
@@ -7446,6 +7448,8 @@ export function runSelfTest({
         [".a:focus { outline: none; color: #1d4ed8; }\n", "fbg-color-only.css"],
         [".a:focus { outline: none; text-decoration: none; }\n", "fbg-text-decoration.css"],
         [".a:focus { outline: none; box-shadow: none; }\n", "fbg-box-shadow-none.css"],
+        ['const B = styled.button({ background: "white", "&:focus": { outline: "none", backgroundColor: "#fff" } });\n', "fbg-object-same-as-base.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n.fx { background: white; }\n.fx:focus { background: #FFF; }\n</style>\n', "fbg-companion-same-as-base.svelte"],
         ["const B = styled.button`\n  &:focus { outline: none; background: transparent; }\n`;\n", "fbg-styled-transparent.tsx"],
       ]) {
         assert.equal(outlineHits(src, fn), 1, `focus background that draws nothing (or no focus state) must still fail: ${fn}`);
@@ -7521,7 +7525,8 @@ export function runSelfTest({
         const projCfg = loadConfig(join(projDir, "dsaf.config.json"));
         assert.equal(dirHits(projDir, { config: projCfg }), 0, "project stylesheet companion with a ring in every definition must cover outline-none");
         assert.equal(dirHits(projDir, { config: projCfg, jobs: 2 }), 0, "project companion index must not depend on --jobs");
-        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 1, "a single-file target does not read other project stylesheets");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 0, "a single-file target reads the stylesheets of its project root");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg, projectStylesheets: false }), 1, "projectStylesheets: false keeps a single-file target to the file itself");
         assert.equal(dirHits(projDir), 1, "an ignored stylesheet that is scanned again (no config) vetoes the companion");
         put("src/styles/style-c.css", "@media (min-width: 1px) { .style-c .cn-button { @apply focus-visible:ring-2; } }\n.style-c .cn-button { @apply hover:bg-muted; }\n");
         assert.equal(dirHits(projDir, { config: projCfg }), 1, "project companion without a ring in one definition must still fail");
@@ -7532,8 +7537,93 @@ export function runSelfTest({
         put("src/ui/other.tsx", 'export const O = () => <a className="cn-other outline-none" href="/">Go</a>;\n');
         put("src/styles/other.css", ".cn-other:focus-visible { outline: none; }\n");
         assert.equal(dirHits(projDir, { config: projCfg }), 2, "a project .name:focus-visible rule without an indicator does not cover (other.tsx and other.css)");
+        // A removal with a target variant is covered by a companion class whose every definition draws the ring on the same targets.
+        rmSync(join(projDir, "src/ui/other.tsx"));
+        rmSync(join(projDir, "src/styles/other.css"));
+        put("src/ui/steps.tsx", 'export const S = () => <div className="cn-steps *:has-[>[data-slot=step]]:outline-none" />;\n');
+        put("src/styles/style-a-steps.css", ".style-a .cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-2; }\n");
+        put("src/styles/style-b-steps.css", ".style-b .cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-3; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion class drawing the ring on the removal's targets in every definition covers it");
+        put("src/styles/style-c-steps.css", ".style-c .cn-steps { @apply focus-visible:ring-2; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "a definition that rings the element itself, not the targets, vetoes the companion");
+        rmSync(join(projDir, "src/ui/steps.tsx"));
+        // A companion .name:focus background is compared with the .name background of the same stylesheet; a base set
+        // only in another stylesheet is unknown, and the focus background then counts (lenient).
+        put("src/ui/save.tsx", 'export const S = () => <button className="cn-save outline-none">Save</button>;\n');
+        put("src/styles/save.css", ".cn-save { background: white; }\n.cn-save:focus { background-color: #fff; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "companion focus background equal to the base background of the same stylesheet does not cover");
+        put("src/styles/save.css", ".cn-save:focus { background-color: #fff; }\n");
+        put("src/styles/save-base.css", ".cn-save { background: white; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion focus background with the base in another stylesheet stays covering (base unknown)");
       } finally {
         rmSync(projDir, { recursive: true, force: true });
+      }
+
+      // Single-file and stdin checks read the project's stylesheets too: `hook check <root>`, `hook check <file>` and
+      // `hook stdin` (pre- and post-edit) report the same outline findings for the same project, through the real CLI.
+      const modeDir = mkdtempSync(join(tmpdir(), "dsaf-companion-modes-"));
+      try {
+        const put = (rel, txt) => {
+          mkdirSync(dirname(join(modeDir, rel)), { recursive: true });
+          writeFileSync(join(modeDir, rel), txt);
+        };
+        const hookCli = fileURLToPath(HOOK_MODULE_URL);
+        // A repository root, so that a check of a file below it finds dsaf.config.json (config.mjs findConfig).
+        mkdirSync(join(modeDir, ".git"));
+        put("package.json", "{}\n");
+        put("dsaf.config.json", JSON.stringify({ ignores: ["legacy/**"] }) + "\n");
+        put("src/ui/button.tsx", 'export const B = () => <button className="cn-button outline-none">Go</button>;\n');
+        put("src/ui/plain.tsx", 'export const P = () => <button className="cn-plain outline-none">Go</button>;\n');
+        put("src/ui/steps.svelte", '<div class="cn-steps *:has-[>[data-slot=step]]:outline-none"></div>\n');
+        put("src/ui/save.tsx", 'export const S = () => <button className="cn-save outline-none">Save</button>;\n');
+        put("src/styles/a.css", ".style-a .cn-button { @apply focus-visible:ring-2; }\n.cn-plain { @apply hover:bg-muted; }\n");
+        put("src/styles/b.css", ".style-b .cn-button { @apply focus-visible:ring-3; }\n.cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-2; }\n");
+        put("src/styles/save.css", ".cn-save { background: white; }\n.cn-save:focus { background-color: #fff; }\n");
+        // Ignored by the config, under node_modules or in build output: none of them vetoes the ring.
+        put("legacy/veto.css", ".style-x .cn-button { @apply rounded-md; }\n");
+        put("node_modules/pkg/veto.css", ".style-y .cn-button { @apply rounded-md; }\n");
+        put("dist/veto.css", ".style-z .cn-button { @apply rounded-md; }\n");
+        const outlineLines = (active, rel) =>
+          active
+            .filter((f) => f.ruleId === "dsaf/no-outline-none-naked" && (rel === null || String(f.file).replace(/\\/g, "/").endsWith(rel)))
+            .map((f) => f.line)
+            .sort((a, b) => a - b);
+        const dirRun = spawnSync(process.execPath, [hookCli, "check", modeDir, "--json"], { encoding: "utf8" });
+        const dirActive = JSON.parse(dirRun.stdout).active;
+        const files = ["src/ui/button.tsx", "src/ui/plain.tsx", "src/ui/steps.svelte", "src/ui/save.tsx"];
+        const expected = { "src/ui/button.tsx": [], "src/ui/plain.tsx": [1], "src/ui/steps.svelte": [], "src/ui/save.tsx": [1] };
+        for (const rel of files) {
+          const abs = join(modeDir, rel);
+          assert.deepEqual(outlineLines(dirActive, rel), expected[rel], `hook check <dir>: ${rel}`);
+          const fileRun = spawnSync(process.execPath, [hookCli, "check", abs, "--json"], { encoding: "utf8" });
+          const fileJson = JSON.parse(fileRun.stdout);
+          assert.deepEqual(outlineLines(fileJson.active, null), expected[rel], `hook check <file> equals hook check <dir>: ${rel}`);
+          assert.deepEqual(fileJson.files.projectStylesheets, { status: "complete", root: "../..", stylesheets: 3 }, `project stylesheets note: ${rel}`);
+          for (const ev of ["PostToolUse", "PreToolUse"]) {
+            const content = readFileSync(abs, "utf8");
+            const payload = JSON.stringify({ hook_event_name: ev, tool_name: "Write", tool_input: { file_path: abs, content }, cwd: modeDir });
+            const out = spawnSync(process.execPath, [hookCli, "stdin"], { input: payload, encoding: "utf8" }).stdout.trim();
+            const ctxText = out && out !== "{}" ? String(JSON.parse(out).hookSpecificOutput?.additionalContext ?? "") : "";
+            const stdinLines = [...ctxText.matchAll(/dsaf\/no-outline-none-naked \(line (\d+)\)/g)].map((m) => Number(m[1]));
+            assert.deepEqual(stdinLines, expected[rel], `hook stdin ${ev} equals hook check <dir>: ${rel}`);
+          }
+        }
+        // Beyond the stylesheet cap the single-file check falls back to the file itself and says so.
+        for (let i = 0; i <= PROJECT_STYLESHEETS_MAX_FILES; i++) put(`src/many/s${i}.css`, `.m${i} { color: red; }\n`);
+        const cappedRun = JSON.parse(spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/ui/button.tsx"), "--json"], { encoding: "utf8" }).stdout);
+        assert.equal(cappedRun.files.projectStylesheets.status, "file-only", "stylesheet cap reached: file-only");
+        assert.match(cappedRun.files.projectStylesheets.reason, /more than \d+ stylesheets/);
+        assert.deepEqual(outlineLines(cappedRun.active, null), [1], "stylesheet cap reached: the companion defined elsewhere is not seen");
+        // The text line appears next to an outline finding, and not on a file that has none.
+        const cappedText = spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/ui/button.tsx")], { encoding: "utf8" }).stdout;
+        assert.match(cappedText, /^DSAF_HOOK_PROJECT_STYLESHEETS: file-only \(more than \d+ stylesheets/m, "text output names the fallback next to the outline finding");
+        const cleanText = spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/many/s0.css")], { encoding: "utf8" }).stdout;
+        assert.doesNotMatch(cleanText, /DSAF_HOOK_PROJECT_STYLESHEETS/, "no fallback line on a file without an outline finding");
+        const cappedPayload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: join(modeDir, "src/ui/button.tsx") }, cwd: modeDir });
+        const cappedStdin = spawnSync(process.execPath, [hookCli, "stdin"], { input: cappedPayload, encoding: "utf8" }).stdout;
+        assert.match(cappedStdin, /project stylesheets were not read for companion classes \(more than \d+ stylesheets/, "hook stdin says the project stylesheets were not read");
+      } finally {
+        rmSync(modeDir, { recursive: true, force: true });
       }
 
       // The project index is built in one pass per file: inputs four times as large must take about four times as long,
@@ -7560,7 +7650,7 @@ export function runSelfTest({
       const deepT0 = process.hrtime.bigint();
       assert.equal(companionDefsOfCssText(`${".open {".repeat(64_000)}@apply focus-visible:ring-2;`, "deep.css").size, 0, "stylesheet nested deeper than the cap is not indexed");
       // A focus rule draws its ring where it applies: under one theme class it does not cover the other themes.
-      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1]);
+      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1, []]);
       assert.equal(companionDefsOfCssText(".dark .ring:focus-visible { outline: 2px solid blue; }\n").has("ring"), false);
       assert.ok(Number(process.hrtime.bigint() - deepT0) / 1e6 < 2_000, "deeply nested stylesheet must be rejected in linear time");
       const idxDir = mkdtempSync(join(tmpdir(), "dsaf-companion-order-"));
@@ -8603,6 +8693,17 @@ export function runSelfTest({
           assert.equal(c5Cli("--changed", "no-such-ref").status, 2);
           assert.equal(c5Cli("--changed", "--output=x").status, 2);
           assert.equal(c5Cli("--changed", "HEAD -p").status, 2);
+          {
+            // Issue 8: --changed and --changed-lines on repositories whose own config would run commands.
+            const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+            if (fx) {
+              const hk = (dir, ...a) => spawnSync(process.execPath, [c5Self, "check", dir, "--json", ...a], { encoding: "utf8" });
+              for (const flags of [["--changed", "main"], ["--changed-lines", "main"]]) assert.notEqual(hk(fx.normal, ...flags).status, 2);
+              hk(fx.superproject, "--changed", "HEAD");
+              for (const dir of [fx.bareSelf, join(fx.embeddedBare, "refs")]) assert.equal(hk(dir, "--changed", "HEAD").status, 2);
+              assert.deepEqual(fx.markers(), [], `dsaf hook check runs no repository setting: ${fx.markers()}`);
+            }
+          }
 
           // --changed-lines: same findings as the full run, each with a scope; only the changed ones gate.
           const c7Key = (f) => `${f.ruleId}|${f.file}|${f.line}`;
@@ -9826,6 +9927,60 @@ export function runSelfTest({
       rmSync(crTsx);
       rmSync(crCss);
       checkFile(join(crDir, "src", "b.tsx"), { tier: "all", config: null }); // leaves no custom rule active for the rest of the run
+    }
+
+    // Hostile nesting: rule blocks past CSS_RULE_MAX_NESTING stay in the deepest block kept, and nested selector lists past
+    // CSS_NESTED_SELECTOR_MAX_BRANCHES resolve to a placeholder parent, so depth costs linear time and a deep removal is
+    // still reported. Before the bounds, 200 levels of `a{` took 15 s and 400 levels over four minutes. The time bounds
+    // are generous (each case takes well under a second); they catch a return of the polynomial blow-up, not jitter.
+    {
+      const deepCss = (n) => "a{".repeat(n) + "outline:none;" + "}".repeat(n) + "\n";
+      const deepBlocks = extractCssRuleBlocks(deepCss(20000));
+      assert.equal(deepBlocks.length, 32, "rule blocks stop at CSS_RULE_MAX_NESTING");
+      assert.match(deepBlocks[0].body, /outline:none/, "text past the nesting bound stays in the deepest block's body");
+      assert.deepEqual(
+        extractCssRuleBlocks(".a { .b { outline: none; } }").map((b) => b.resolvedSelector),
+        [".a .b", ".a"],
+        "ordinary nesting resolves as before"
+      );
+      // An ordinary Sass list (9 parents x 8 states = 72 branches) is far below the bound: its real selectors are kept,
+      // so a cover written outside the nest still matches and no placeholder shows up in a message.
+      {
+        const parents = ["input", "select", "textarea", "button", ".btn", ".chip", ".tab", ".pill", ".link"];
+        const fp = join(scratch, "ordinary-list.scss");
+        writeFileSync(
+          fp,
+          `${parents.join(", ")} { &:focus, &:hover, &:active, &.is-on, &.is-off, &.x1, &.x2, &.x3 { outline: none; } }\n` +
+            `${parents.map((p) => `${p}:focus-visible`).join(", ")} { outline: 2px solid blue; }\n`
+        );
+        const covered = checkFile(fp, { tier: "all", config: null });
+        assert.equal(covered.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, "a 72-branch nested list keeps its cover from outside the nest");
+        writeFileSync(fp, `${parents.join(", ")} { &:focus, &:hover, &:active, &.is-on, &.is-off, &.x1, &.x2, &.x3 { outline: none; } }\n`);
+        const naked = checkFile(fp, { tier: "all", config: null });
+        assert.ok(naked.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), "the same list without a cover is reported");
+        assert.ok(!naked.active.some((f) => /dsaf-nested-parent/.test(String(f.message))), "no placeholder selector in the message");
+        rmSync(fp);
+      }
+      const listCss = (depth) => {
+        let css = ".w0, .x0 {";
+        for (let d = 0; d < depth; d++) css += `&:hover .c${d}, & > .d${d}{color:red;`;
+        return css + "outline:none;" + "}".repeat(depth) + "}\n";
+      };
+      for (const [name, css] of [
+        ["deep-20000.css", deepCss(20000)],
+        ["deep-5000.css", deepCss(5000)],
+        ["lists-12.css", listCss(12)],
+        ["lists-40.css", listCss(40)],
+      ]) {
+        const fp = join(scratch, name);
+        writeFileSync(fp, css);
+        const t0 = Date.now();
+        const res = checkFile(fp, { tier: "all", config: null });
+        const ms = Date.now() - t0;
+        assert.ok(ms < 8000, `${name}: hostile nesting checked in ${ms} ms`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `${name}: the deep removal is still reported`);
+        rmSync(fp);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

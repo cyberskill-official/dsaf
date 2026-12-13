@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export async function runMcpSelfTest({
   canonPathSimple,
@@ -466,6 +467,85 @@ export async function runMcpSelfTest({
       }
     } finally {
       rmSync(clRepo, { recursive: true, force: true });
+    }
+
+    {
+      // Issue 8: every MCP tool that runs git, on repositories whose own config would run commands.
+      const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+      if (fx) {
+        const gCall = async (name, args) => (await dispatch({ jsonrpc: "2.0", id: 940, method: "tools/call", params: { name, arguments: args } })).result;
+        for (const [name, args] of [
+          ["dsaf_rules_for", { target: fx.normal, diffBase: "main" }],
+          ["dsaf_rules_for", { target: fx.unborn, diffBase: "HEAD" }],
+          ["dsaf_classify_diff", { target: fx.normal, diffBase: "main" }],
+          ["dsaf_hook_check", { target: fx.normal, changedLines: "main" }],
+          ["dsaf_audit", { target: fx.normal, changedLines: "main" }],
+          ["dsaf_hook_check", { target: fx.superproject, changedLines: "HEAD" }],
+        ]) {
+          const r = await gCall(name, args);
+          assert.notEqual(r.isError, true, `${name}: ${r.content?.[0]?.text}`);
+        }
+        for (const [name, args] of [
+          ["dsaf_classify_diff", { target: fx.bareSelf, diffBase: "HEAD" }],
+          ["dsaf_hook_check", { target: join(fx.embeddedBare, "refs"), changedLines: "HEAD" }],
+          ["dsaf_audit", { target: fx.bareSelf, changedLines: "HEAD" }],
+        ]) {
+          assert.equal((await gCall(name, args)).isError, true, `${name} refuses a bare repository`);
+        }
+        assert.deepEqual(fx.markers(), [], `the MCP tools run no repository setting: ${fx.markers()}`);
+      }
+    }
+
+    {
+      // Issue 9: dsaf_audit never writes its reports where an agent or editor loads instructions or settings from, and
+      // never overwrites a reserved file DSAF did not write.
+      const od = join(scratch, "outdir-guard");
+      mkdirSync(join(od, "src"), { recursive: true });
+      writeFileSync(join(od, "src/a.css"), ".a { color: #ff0000; }\n");
+      mkdirSync(join(od, ".claude/commands"), { recursive: true });
+      const odCall = async (args) => (await dispatch({ jsonrpc: "2.0", id: 950, method: "tools/call", params: { name: "dsaf_audit", arguments: { target: od, ...args } } })).result;
+      const refused = [
+        [{ outDir: ".claude/rules" }, ".claude"],
+        [{ outDir: ".CLAUDE/commands" }, ".CLAUDE"],
+        [{ outDir: ".github/instructions" }, ".github"],
+        [{ outDir: ".cursor/rules" }, ".cursor"],
+        [{ outDir: ".windsurf/rules" }, ".windsurf"],
+        [{ outDir: ".agents/skills/x" }, ".agents"],
+        [{ outDir: ".codex/prompts" }, ".codex"],
+        [{ outDir: "docs/.roo/rules" }, ".roo"],
+        [{ outDir: ".git/info" }, ".git"],
+        [{ target: join(od, ".claude"), outDir: "commands" }, ".claude"],
+      ];
+      let linked = false;
+      try {
+        symlinkSync(join(od, ".claude/commands"), join(od, "reports"), process.platform === "win32" ? "junction" : "dir");
+        linked = true;
+      } catch {}
+      if (linked) refused.push([{ outDir: "reports/x" }, ".claude"]);
+      for (const [args, seg] of refused) {
+        const r = await odCall(args);
+        assert.equal(r.isError, true, `dsaf_audit refuses ${JSON.stringify(args)}`);
+        assert.match(r.content[0].text, new RegExp(`Refusing outDir inside '\\${seg}'`));
+      }
+      assert.equal(existsSync(join(od, ".claude/commands/audit-summary.md")), false);
+      assert.equal(existsSync(join(od, ".claude/commands/commands")), false);
+      // A reserved file DSAF did not write is kept, even when "DSAF" appears in it below the first line.
+      mkdirSync(join(od, "keep"), { recursive: true });
+      const notes = "Team notes\nDSAF is our audit tool, keep this file\n";
+      writeFileSync(join(od, "keep/audit-summary.md"), notes);
+      const keepRes = await odCall({ outDir: "keep" });
+      assert.equal(keepRes.isError, true);
+      assert.match(keepRes.content[0].text, /Refusing to overwrite pre-existing non-DSAF file/);
+      assert.equal(readFileSync(join(od, "keep/audit-summary.md"), "utf8"), notes);
+      writeFileSync(join(od, "keep/audit-summary.md"), "# DSAF Unified Audit Summary\n");
+      writeFileSync(join(od, "keep/tokens.json"), JSON.stringify({ schema: "other/1" }));
+      assert.match((await odCall({ outDir: "keep" })).content[0].text, /Refusing to overwrite pre-existing non-DSAF file.*tokens\.json/);
+      // A plain reports directory works, and a second run replaces DSAF's own files.
+      for (let i = 0; i < 2; i++) {
+        const r = await odCall({ outDir: "dsaf-report" });
+        assert.notEqual(r.isError, true, r.content?.[0]?.text);
+      }
+      assert.match(readFileSync(join(od, "dsaf-report/audit-summary.md"), "utf8"), /^# DSAF /);
     }
 
     const r14CliCwd = join(scratch, "r14-cli");

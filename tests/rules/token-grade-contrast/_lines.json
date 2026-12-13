@@ -1,0 +1,6 @@
+{
+  "invalid/diff-400-under-3.tokens.json": [7],
+  "invalid/diff-500-under-4.5.tokens.json": [7],
+  "invalid/flat-ramp.tokens.json": [7, 11],
+  "invalid/ratio-2.995-rounds-up.tokens.json": [7]
+}

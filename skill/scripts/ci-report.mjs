@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -35,57 +36,116 @@ const GIT_SCRUB_ENV_KEYS = [
   "GIT_SSH",
   "GIT_SSH_COMMAND",
   "GIT_EXEC_PATH",
+  "GIT_ATTR_SOURCE",
+  "GIT_NAMESPACE",
+  "GIT_CONFIG_SYSTEM",
 ];
 
+// Command-line config outranks every config file, including the audited repository's own `.git/config` (or the
+// `config` of a bare repository it carries). Each key below names a command git could run, or the switch that allows
+// it, for the read-only commands DSAF issues (rev-parse, merge-base, diff, diff-tree, status, ls-files, show, config).
+// An older git that does not know a key ignores it.
+const GIT_SAFE_CONFIG = [
+  "safe.bareRepository=explicit", // a directory shaped like a bare repository is never used unless named with --git-dir
+  "core.fsmonitor=false", // runs the configured hook command on diff, status and ls-files
+  "core.useBuiltinFSMonitor=false", // the older Git for Windows spelling of the same switch
+  `core.hooksPath=${GIT_NULL_DEV}`, // post-index-change and other hooks, also those in .git/hooks
+  "core.sshCommand=false",
+  "core.pager=cat",
+  "diff.external=",
+  "diff.ignoreSubmodules=all", // a submodule's own config (filters, fsmonitor) is read by a child git
+  "log.showSignature=false", // gpg.program on a commit shown with its signature
+  "protocol.ext.allow=never",
+  "protocol.file.allow=user",
+];
+// Subcommands that read work-tree files, which runs the clean filter of a `filter=<driver>` attribute.
+const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status"]);
+
+const gitSafeDirCache = new Map();
 /**
- * Hardened git invocation for untrusted targets: isolates config, disables fsmonitor/hooks/textconv/ext-diff/sshCommand,
- * rejects embedded bare repos (`safe.bareRepository=explicit`), and scrubs inherited git repo env vars.
+ * `safe.directory` entries from the user's system and global config, passed on as command-line config (git honours the
+ * setting only from those scopes and the command line). runSafeGit does not read those files, and without this a
+ * checkout the user marked safe (a container mount, a CI workspace owned by another user) would be refused.
+ */
+function inheritedSafeDirectories(env) {
+  const key = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM", "PATH"].map((k) => env[k] ?? "").join("\0");
+  if (gitSafeDirCache.has(key)) return gitSafeDirCache.get(key);
+  const probeEnv = { ...env };
+  for (const k of GIT_SCRUB_ENV_KEYS) if (k !== "GIT_CONFIG_SYSTEM") delete probeEnv[k];
+  const out = [];
+  for (const scope of env.GIT_CONFIG_NOSYSTEM ? ["--global"] : ["--system", "--global"]) {
+    const res = spawnSync("git", ["config", scope, "--includes", "-z", "--get-all", "safe.directory"], { encoding: "utf8", env: probeEnv, cwd: tmpdir() });
+    if (res.error || res.status !== 0) continue;
+    for (const v of String(res.stdout || "").split("\0").slice(0, -1)) if (!/[\r\n]/.test(v)) out.push(v);
+  }
+  gitSafeDirCache.set(key, out);
+  return out;
+}
+
+/**
+ * Hardened git invocation for untrusted targets. The user's system and global config are not read (GIT_CONFIG_NOSYSTEM,
+ * GIT_CONFIG_GLOBAL), except their `safe.directory` entries; inherited repository variables (GIT_DIR, GIT_WORK_TREE,
+ * GIT_CONFIG_*) are dropped; GIT_SAFE_CONFIG neutralises every command the repository's own config could make git run;
+ * `diff` gets --no-ext-diff, --no-textconv and --ignore-submodules=all, `status` --ignore-submodules=all (the flag, unlike
+ * the config key, outranks a `submodule.<name>.ignore` in the repository's config); and for subcommands that read
+ * work-tree files, every filter driver the repository configures is emptied. `diff` runs only inside a work tree, never
+ * as an implicit `--no-index` comparison of two paths. GIT_OPTIONAL_LOCKS=0 keeps `status` from
+ * rewriting the audited repository's index. Leading `-c key=value` pairs in `subArgs` are allowed before the subcommand.
  */
 export function runSafeGit(dir, subArgs = [], opts = {}) {
   const absDir = resolve(String(dir || "."));
   const args = Array.isArray(subArgs) ? [...subArgs] : [];
-  const subCmd = String(args[0] || "");
+  let subIdx = 0;
+  while (args[subIdx] === "-c" && subIdx + 1 < args.length) subIdx += 2;
+  const subCmd = String(args[subIdx] || "");
+  const inject = [];
   if (subCmd === "diff" || subCmd === "diff-tree") {
-    const inject = [];
     if (!args.includes("--no-ext-diff")) inject.push("--no-ext-diff");
     if (!args.includes("--no-textconv")) inject.push("--no-textconv");
-    if (inject.length > 0) args.splice(1, 0, ...inject);
   }
-  const childEnv = { ...(opts.env || process.env) };
+  if ((subCmd === "diff" || subCmd === "status") && !args.some((a) => String(a).startsWith("--ignore-submodules"))) inject.push("--ignore-submodules=all");
+  if (inject.length > 0) args.splice(subIdx + 1, 0, ...inject);
+  const callerEnv = opts.env || process.env;
+  const childEnv = { ...callerEnv };
   for (const k of GIT_SCRUB_ENV_KEYS) delete childEnv[k];
+  for (const k of Object.keys(childEnv)) if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)) delete childEnv[k];
   childEnv.GIT_CONFIG_NOSYSTEM = "1";
   childEnv.GIT_CONFIG_GLOBAL = GIT_NULL_DEV;
   childEnv.GIT_TERMINAL_PROMPT = "0";
-  return spawnSync(
-    "git",
-    [
-      "-C",
-      absDir,
-      "--no-pager",
-      "-c",
-      "safe.bareRepository=explicit",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      `core.hooksPath=${GIT_NULL_DEV}`,
-      "-c",
-      "core.sshCommand=false",
-      "-c",
-      "core.pager=cat",
-      "-c",
-      "diff.external=",
-      "-c",
-      "protocol.ext.allow=never",
-      "-c",
-      "protocol.file.allow=user",
-      ...args,
-    ],
-    {
-      encoding: "utf8",
-      maxBuffer: opts.maxBuffer ?? 50 * 1024 * 1024,
-      env: childEnv,
+  childEnv.GIT_OPTIONAL_LOCKS = "0";
+  const base = ["-C", absDir, "--no-pager"];
+  for (const kv of GIT_SAFE_CONFIG) base.push("-c", kv);
+  for (const sd of inheritedSafeDirectories(callerEnv)) base.push("-c", `safe.directory=${sd}`);
+  const spawnOpts = { encoding: "utf8", maxBuffer: opts.maxBuffer ?? 50 * 1024 * 1024, env: childEnv };
+  if (subCmd === "diff") {
+    // Outside a work tree (including a bare-shaped directory git refused to use) `git diff a b` silently turns into
+    // `git diff --no-index`, comparing two paths on disk: never that.
+    const wt = spawnSync("git", [...base, "rev-parse", "--is-inside-work-tree"], spawnOpts);
+    if (wt.error) return wt;
+    if (wt.status !== 0 || String(wt.stdout).trim() !== "true") {
+      return { status: 128, signal: null, stdout: "", stderr: String(wt.stderr || "").trim() || "fatal: not inside a git work tree", error: undefined };
     }
-  );
+  }
+  if (GIT_WORKTREE_READERS.has(subCmd)) {
+    // The driver names come from the repository, so they cannot be listed in advance: read them (reading config runs
+    // nothing) and empty each one. A name git cannot take as `-c` (it contains "=") stops the command instead.
+    const cfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^filter\\."], spawnOpts);
+    if (cfg.error) return cfg;
+    const names = new Set();
+    for (const entry of String(cfg.stdout || "").split("\0")) {
+      // -z: "key\nvalue" (or just "key" for a key without a value); the name is what lies between "filter." and the last ".".
+      const nl = entry.indexOf("\n");
+      const m = /^filter\.(.+)\.[^.]+$/s.exec(nl === -1 ? entry : entry.slice(0, nl));
+      if (m) names.add(m[1]);
+    }
+    for (const name of names) {
+      if (/[=\n\r\0]/.test(name)) {
+        return { status: 128, signal: null, stdout: "", stderr: `fatal: refusing to run git: the repository configures a filter driver whose name git cannot override (${escCtl(name)})`, error: undefined };
+      }
+      base.push("-c", `filter.${name}.clean=`, "-c", `filter.${name}.smudge=`, "-c", `filter.${name}.process=`, "-c", `filter.${name}.required=false`);
+    }
+  }
+  return spawnSync("git", [...base, ...args], spawnOpts);
 }
 
 export const CI_REPORT_VERSION = DSAF_VERSION;
@@ -646,7 +706,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Semantic status or chart colors collapse under Machado 2009 color-vision deficiency simulation (ΔE < 8).",
-    help: "Shift hue/lightness separation (e.g. emerald-teal vs red, brighter yellow/amber) so protanopia and deuteranopia ΔE >= 8.",
+    help: "Change the lightness or hue of one colour of the pair (e.g. emerald-teal vs red, brighter yellow/amber) so every simulated deficiency keeps ΔE >= 8, or make sure the two never rely on colour alone (an icon or a text label).",
   },
   "dsaf/design-md-token-like-ignored": {
     id: "dsaf/design-md-token-like-ignored",
@@ -14899,6 +14959,36 @@ export function waiverToday(env = process.env) {
   return new Date(env.SOURCE_DATE_EPOCH && Number.isFinite(epoch) ? epoch * 1000 : Date.now()).toISOString().slice(0, 10);
 }
 
+/**
+ * Token rules that reported every finding in a JSON token file on line 1 in earlier releases and now report the line of the
+ * token. A `file` + `snippetHash` waiver or a dsaf-finding-baseline/2 entry written then hashes line 1 of the file, so
+ * for these rules in a .json file a finding that matches nothing at its own line is also tried against line 1.
+ */
+export const TOKEN_LINE_ONE_LEGACY_RULES = new Set([
+  "dsaf/dtcg-unresolved-ref",
+  "dsaf/dtcg-circular-ref",
+  "dsaf/dtcg-missing-type",
+  "dsaf/dtcg-invalid-color",
+  "dsaf/dtcg-invalid-dimension",
+  "dsaf/dtcg-type-mismatch",
+  "dsaf/dtcg-legacy-key",
+  "dsaf/dtcg-contrast-fail",
+  "dsaf/token-skeleton-contrast",
+  "dsaf/token-syntax-contrast",
+  "dsaf/token-cvd-indistinct",
+  "dsaf/token-grade-contrast",
+]);
+
+/** True when `finding` may still be keyed on line 1 by a waiver or baseline written before its rule got real lines. */
+export function hasLegacyLineOneKey(finding) {
+  return (
+    TOKEN_LINE_ONE_LEGACY_RULES.has(String(finding?.ruleId ?? "").trim().toLowerCase()) &&
+    Number.isInteger(finding?.line) &&
+    finding.line > 1 &&
+    /\.json$/i.test(String(finding?.file ?? ""))
+  );
+}
+
 /** Hash for a `file` + `snippetHash` waiver: SHA-256 of the finding's source line, trimmed. */
 export function waiverSnippetHash(lineText) {
   return createHash("sha256").update(String(lineText).trim()).digest("hex");
@@ -15095,7 +15185,9 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
     const text = linesByFile.get(abs)[Number(line) - 1];
     return text === undefined ? "" : waiverSnippetHash(text);
   };
-  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && lineHash(abs, f.line) === e.snippetHash);
+  // A snippet waiver written while the token rules reported line 1 (TOKEN_LINE_ONE_LEGACY_RULES) hashes line 1 of the file.
+  const snippetCovers = (e, f, abs) => lineHash(abs, f.line) === e.snippetHash || (hasLegacyLineOneKey(f) && lineHash(abs, 1) === e.snippetHash);
+  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
   const located = findings.map((f) => {
     const abs = absPath(f);
     return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };
@@ -15314,6 +15406,77 @@ export function findGitRoot(startDir) {
     if (existsSync(join(dir, ".git"))) return dir;
     if (dirname(dir) === dir) return null;
   }
+}
+
+/**
+ * Directories that coding agents and editors read instructions, rules, commands, skills, hooks or settings from, plus
+ * `.git`. A report written inside one carries text from the audited repository and could later be loaded as
+ * instructions, so the MCP server refuses an output directory there and the CLI warns. One list for both.
+ */
+export const AGENT_CONFIG_DIRS = Object.freeze([
+  ".agent",
+  ".agents",
+  ".aider",
+  ".amazonq",
+  ".augment",
+  ".claude",
+  ".clinerules",
+  ".codex",
+  ".continue",
+  ".cursor",
+  ".gemini",
+  ".git",
+  ".github",
+  ".goose",
+  ".idea",
+  ".junie",
+  ".kilocode",
+  ".kiro",
+  ".opencode",
+  ".qwen",
+  ".roo",
+  ".trae",
+  ".vscode",
+  ".windsurf",
+  ".zed",
+]);
+const AGENT_CONFIG_DIR_SET = new Set(AGENT_CONFIG_DIRS);
+// Windows ignores case, trailing dots and spaces, and an alternate data stream suffix in a path segment.
+const agentSegKey = (seg) => (process.platform === "win32" ? String(seg).replace(/:.*$/s, "").replace(/[. ]+$/, "") : String(seg)).toLowerCase();
+
+/**
+ * The first segment of `p` (made absolute; callers check the symlink-resolved path too) that names an
+ * AGENT_CONFIG_DIRS entry, compared case-insensitively, or null. Two places are checkouts rather than configuration and
+ * are skipped: a git worktree an agent keeps for itself (`.claude/worktrees/<name>` holding `.git`; scanning resumes
+ * inside it), and a `.github` directory that is itself the top of a repository with none above it (the organisation
+ * `.github` repository). The agent files under `.github` have fixed names DSAF never writes, and a `.claude` holding
+ * `.git` is still a configuration directory (a dotfiles checkout of `~/.claude`), so no other exemption is made.
+ */
+export function agentConfigDirIn(p) {
+  const parts = resolve(String(p ?? "")).split(/[\\/]+/);
+  const at = (n) => parts.slice(0, n).join(sep) || sep;
+  for (let i = 0; i < parts.length; i++) {
+    const key = agentSegKey(parts[i]);
+    if (!AGENT_CONFIG_DIR_SET.has(key)) continue;
+    // An agent's worktree is a checkout of the project, not agent configuration: `.claude/worktrees/<name>`,
+    // `.cursor/worktrees/<repo>/<id>`, `.codex/worktrees/<id>/<repo>`. The scan goes on below the checkout's root.
+    if (i + 2 < parts.length && agentSegKey(parts[i + 1]) === "worktrees") {
+      let depth = 0;
+      for (let d = 1; d <= 3 && i + 1 + d < parts.length; d++) {
+        if (parts[i + 1 + d] && existsSync(join(at(i + 2 + d), ".git"))) {
+          depth = d;
+          break;
+        }
+      }
+      if (depth) {
+        i += 1 + depth;
+        continue;
+      }
+    }
+    if (key === ".github" && existsSync(join(at(i + 1), ".git")) && findGitRoot(at(i)) === null) continue;
+    return parts[i];
+  }
+  return null;
 }
 
 /** A6: a path for machine-readable output — from the git root, or "." for a target outside any checkout; never absolute. */

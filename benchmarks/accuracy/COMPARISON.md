@@ -9,16 +9,16 @@ Run of 2026-12-13 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.
 ## Summary
 
 <!-- generated:summary:begin -->
-- On all 78 pages dsaf has the highest F1, 0.871 (44 of 45 defects found, reports on 12 of 33 clean pages). Next is pa11y with 0.659 (30 found, 16 on clean pages).
+- On all 78 pages dsaf has the highest F1, 0.898 (44 of 45 defects found, reports on 9 of 33 clean pages). Next is pa11y with 0.659 (30 found, 16 on clean pages).
 - On the 26 forensic pages dsaf has the highest F1, 0.976 (20 of 21 defects found, reports on 0 of 5 clean pages). Next is pa11y with 0.429 (6 found, 1 on clean pages).
-- On the 47 ACT pages dsaf has place 4 of 8 by F1, 0.800 (24 of 24 defects found, reports on 12 of 23 clean pages). First is Lighthouse (accessibility) with 0.900 (18 found, 3 on clean pages, 11 pages not scored).
-- Fewest reports on the 33 clean pages: Lighthouse (accessibility) with 3. dsaf reports on 12.
+- On the 47 ACT pages dsaf has place 3 of 8 by F1, 0.842 (24 of 24 defects found, reports on 9 of 23 clean pages). First is Lighthouse (accessibility) with 0.900 (18 found, 3 on clean pages, 11 pages not scored).
+- Fewest reports on the 33 clean pages: Lighthouse (accessibility) with 3. dsaf reports on 9.
 <!-- generated:summary:end -->
 
 <!-- generated:topline:begin -->
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
-| dsaf 2026.12.7 | 44 | 12 | 0.871 |
+| dsaf 2026.12.7 | 44 | 9 | 0.898 |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
 | Lighthouse (accessibility) 13.7.0, 11 pages not scored | 19 | 3 | 0.613 |
@@ -47,7 +47,7 @@ The 12 ACT rules, tool-by-tool mapping rules, and exact command invocations appe
 <!-- generated:overall:begin -->
 | Tool | TP | FP | FN | TN | Not scored | Recall | Precision | F1 |
 |---|---|---|---|---|---|---|---|---|
-| dsaf 2026.12.7 | 44 | 12 | 1 | 21 | 0 | 0.978 | 0.786 | 0.871 |
+| dsaf 2026.12.7 | 44 | 9 | 1 | 24 | 0 | 0.978 | 0.830 | 0.898 |
 | pa11y 10.0.0 | 30 | 16 | 15 | 17 | 0 | 0.667 | 0.652 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 20 | 26 | 0 | 0.556 | 0.781 | 0.649 |
 | Lighthouse (accessibility) 13.7.0 | 19 | 3 | 21 | 24 | 11 | 0.475 | 0.864 | 0.613 |
@@ -85,9 +85,9 @@ One of the 21 forensic cases (`f13-accent-area-budget.html`) tests a visual craf
 |---|---|---|---|---|---|---|---|---|
 | Lighthouse (accessibility) 13.7.0 | 18 | 3 | 1 | 14 | 11 | 0.947 | 0.857 | 0.900 |
 | axe-core 4.14.1 | 24 | 7 | 0 | 16 | 0 | 1.000 | 0.774 | 0.873 |
+| dsaf 2026.12.7 | 24 | 9 | 0 | 14 | 0 | 1.000 | 0.727 | 0.842 |
 | Siteimprove Alfa 0.121.0 | 21 | 7 | 3 | 16 | 0 | 0.875 | 0.750 | 0.808 |
 | QualWeb 0.9.5 | 20 | 6 | 4 | 17 | 0 | 0.833 | 0.769 | 0.800 |
-| dsaf 2026.12.7 | 24 | 12 | 0 | 11 | 0 | 1.000 | 0.667 | 0.800 |
 | pa11y 10.0.0 | 24 | 14 | 0 | 9 | 0 | 1.000 | 0.632 | 0.774 |
 | IBM accessibility-checker 4.0.35 | 24 | 22 | 0 | 1 | 0 | 1.000 | 0.522 | 0.686 |
 | HTML_CodeSniffer 2.5.1 | 17 | 11 | 7 | 12 | 0 | 0.708 | 0.607 | 0.654 |
@@ -119,7 +119,7 @@ The loose variant counts any page emitting an error- or warning-level finding re
 <!-- generated:loose:begin -->
 | Tool | Strict: found | Strict: on clean | Strict F1 | Loose: found | Loose: on clean | Loose F1 |
 |---|---|---|---|---|---|---|
-| dsaf 2026.12.7 | 44 | 12 | 0.871 | 45 | 24 | 0.789 |
+| dsaf 2026.12.7 | 44 | 9 | 0.898 | 45 | 24 | 0.789 |
 | pa11y 10.0.0 | 30 | 16 | 0.659 | 33 | 25 | 0.641 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 | 25 | 22 | 0.543 |
 | Lighthouse (accessibility) 13.7.0 | 19 | 3 | 0.613 | 20 | 16 | 0.526 |

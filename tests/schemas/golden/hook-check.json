@@ -13,7 +13,12 @@
     "skippedCount": 0,
     "skipped": [],
     "failedCount": 0,
-    "failed": []
+    "failed": [],
+    "projectStylesheets": {
+      "status": "complete",
+      "root": ".",
+      "stylesheets": 0
+    }
   },
   "counts": {
     "floor": 1,

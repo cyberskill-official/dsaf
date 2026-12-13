@@ -283,11 +283,35 @@ export const CHANGED_LINES_PROJECT_RULES = new Set([
 ]);
 
 /**
+ * Token rules whose finding depends on more than its own line: an alias target, an ancestor group's $type, the other
+ * colour of a pair. They report the line of their token, but a change elsewhere in the file (a renamed target, a darker
+ * surface, a group's $type that turns "12px" into an invalid colour) can cause them, so in a .json file they stay
+ * file-level: any change to the file gates them. Only rules that read nothing but their own key stay token-level
+ * (dsaf/dtcg-legacy-key, dsaf/dtcg-invalid-name).
+ */
+export const CHANGED_LINES_JSON_FILE_LEVEL_RULES = new Set([
+  "dsaf/dtcg-unresolved-ref",
+  "dsaf/dtcg-circular-ref",
+  "dsaf/dtcg-type-mismatch",
+  "dsaf/dtcg-missing-type",
+  "dsaf/dtcg-invalid-color",
+  "dsaf/dtcg-invalid-dimension",
+  "dsaf/dtcg-invalid-font-weight",
+  "dsaf/dtcg-invalid-composite",
+  "dsaf/dtcg-contrast-fail",
+  "dsaf/token-skeleton-contrast",
+  "dsaf/token-syntax-contrast",
+  "dsaf/token-cvd-indistinct",
+  "dsaf/token-grade-contrast",
+]);
+
+/**
  * Sets `scope` on every finding, in place. "changed": a changed line (added, modified, or next to removed lines) falls
  * inside the finding's span (findingLineSpan: its element's opening tag or its declaration), the file is new, or it is
  * a file-level finding in an edited file; "pre-existing": anywhere else in a file that exists; "project": not tied to a source line (project-level
  * rules, `isProjectFinding`, central waivers, paths that are not a file under `baseDir`). File-level findings: no line,
- * or line 1 of a .json file (DTCG token findings carry no real line). Finding paths are resolved against `baseDir`, the
+ * line 1 of a .json file (a finding about the whole token file), or a CHANGED_LINES_JSON_FILE_LEVEL_RULES finding in a
+ * .json file. Finding paths are resolved against `baseDir`, the
  * directory `changed` was computed for. Returns per-scope counts.
  */
 export function classifyFindingsByChangedLines(findings, changed, baseDir, { isProjectFinding = () => false } = {}) {
@@ -338,7 +362,8 @@ export function classifyFindingsByChangedLines(findings, changed, baseDir, { isP
     } else {
       const entry = changed.files.get(rel);
       const line = Number(f.line);
-      const fileLevel = !Number.isInteger(line) || line < 1 || (line === 1 && /\.json$/i.test(rel));
+      const fileLevel =
+        !Number.isInteger(line) || line < 1 || (/\.json$/i.test(rel) && (line === 1 || CHANGED_LINES_JSON_FILE_LEVEL_RULES.has(f.ruleId)));
       if (!entry) scope = "pre-existing";
       else if (entry.lines === "all") scope = "changed";
       else if (fileLevel) scope = entry.lines.size > 0 ? "changed" : "pre-existing";
@@ -558,6 +583,30 @@ export function runSelfTest() {
     preExistingByTier: { floor: 2, reflex: 0, finish: 0 },
   });
   assert.deepEqual(preExistingTierCounts(fs), { floor: 2, reflex: 0, finish: 0 });
+  {
+    // A token finding on its own line gates when that token changed; a token rule that depends on other tokens
+    // (CHANGED_LINES_JSON_FILE_LEVEL_RULES) gates on any change to the file, like a line-1 finding.
+    const tokDir = mkdtempSync(join(tmpdir(), "dsaf-changed-lines-tokens-"));
+    try {
+      const tokLines = ["{", '  "color": {', '    "$type": "color",', '    "a": { "$value": "#12" },', '    "b": { "$value": "#000000" },', '    "c": { "$value": "#13" },', '    "d": { "$value": "{color.b}" }', "  }", "}"];
+      writeFileSync(join(tokDir, "tokens.json"), tokLines.join("\r\n"));
+      const tokChanged = { baseRef: "main", mergeBase: "0".repeat(40), files: new Map([["tokens.json", { status: "modified", lines: new Set([5]) }]]) };
+      const tokFs = [
+        { ruleId: "dsaf/dtcg-legacy-key", tier: "reflex", file: "tokens.json", line: 4 },
+        { ruleId: "dsaf/dtcg-invalid-name", tier: "floor", file: "tokens.json", line: 6 },
+        { ruleId: "dsaf/dtcg-legacy-key", tier: "reflex", file: "tokens.json", line: 5 },
+        // The value's type can come from a group's $type on another line, so a change there gates it too.
+        { ruleId: "dsaf/dtcg-invalid-color", tier: "floor", file: "tokens.json", line: 4 },
+        { ruleId: "dsaf/dtcg-contrast-fail", tier: "floor", file: "tokens.json", line: 7 },
+        { ruleId: "dsaf/dtcg-unresolved-ref", tier: "floor", file: "tokens.json", line: 7 },
+        { ruleId: "dsaf/x", tier: "floor", file: "tokens.json", line: 1 },
+      ];
+      classifyFindingsByChangedLines(tokFs, tokChanged, tokDir);
+      assert.deepEqual(tokFs.map((f) => f.scope), ["pre-existing", "pre-existing", "changed", "changed", "changed", "changed", "changed"]);
+    } finally {
+      rmSync(tokDir, { recursive: true, force: true });
+    }
+  }
   selfTestGitScenarios();
   selfTestGitLineEndings();
   console.log("CHANGED_LINES_SELF_TEST_PASSED (diff parsing + deletions + spans + ref rule + scope classification + git scenarios + CRLF work tree)");

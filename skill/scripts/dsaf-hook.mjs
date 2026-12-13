@@ -785,13 +785,54 @@ function replaceTopLevelAmpersand(sel, parentSel) {
   return { text: out, replaced };
 }
 
-function resolveNestedSelector(parentResolved, rawChildSelector) {
+// A nested selector list resolves to every parent branch times every child branch, so lists nested in lists double in
+// count and length at each level. Two bounds apply. A list under at most one other list level is ordinary Sass (nine
+// parents times eight state selectors is 72 branches) and gets the wide bound, which a flat rule with as many selectors
+// would reach just the same. From the third list level on, where the count grows with a power of the depth, the tight
+// bound applies. Past its bound the parent is replaced by one placeholder class named after a hash of the parent's
+// text: the child's own compounds (its subject, `:focus`, `:hover`) stay as written, rules under the same parent still
+// share the placeholder, and no rule elsewhere can match it, so a removal under it can only lose a cover from outside
+// that parent, never gain one.
+export const CSS_NESTED_SELECTOR_MAX_BRANCHES = 64;
+export const CSS_NESTED_SELECTOR_MAX_LENGTH = 16384;
+export const CSS_NESTED_SELECTOR_WIDE_MAX_BRANCHES = 1024;
+export const CSS_NESTED_SELECTOR_WIDE_MAX_LENGTH = 262144;
+
+const NESTED_PARENT_LABELS = new Map();
+const NESTED_PARENT_PLACEHOLDER_RE = /\.dsaf-nested-parent-[0-9a-z]+/g;
+
+function nestedSelectorPlaceholder(parentResolved) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < parentResolved.length; i++) h = Math.imul(h ^ parentResolved.charCodeAt(i), 0x01000193);
+  const name = `.dsaf-nested-parent-${(h >>> 0).toString(36)}`;
+  if (!NESTED_PARENT_LABELS.has(name)) {
+    if (NESTED_PARENT_LABELS.size >= 4096) NESTED_PARENT_LABELS.clear();
+    const branches = splitTopLevelCommas(parentResolved);
+    const first = String(branches[0] || "").replace(NESTED_PARENT_PLACEHOLDER_RE, "").trim().slice(0, 80);
+    NESTED_PARENT_LABELS.set(name, branches.length > 1 ? `:is(${first}, ... ${branches.length - 1} more)` : first);
+  }
+  return name;
+}
+
+// A selector as a message shows it: a placeholder parent reads as the first branch of the list it stands for.
+export function displayCssSelector(selector) {
+  return String(selector ?? "").replace(NESTED_PARENT_PLACEHOLDER_RE, (m) => NESTED_PARENT_LABELS.get(m) || ":is(...)");
+}
+
+// `priorListLevels`: how many rules above the child were themselves written as a selector list.
+function resolveNestedSelector(parentResolved, rawChildSelector, priorListLevels = 0) {
   const child = String(rawChildSelector || "").trim();
   if (!child) return parentResolved || "";
   if (child.startsWith("@")) return parentResolved || "";
   if (!parentResolved) return child;
-  const pBranches = splitTopLevelCommas(parentResolved);
+  let pBranches = splitTopLevelCommas(parentResolved);
   const cBranches = splitTopLevelCommas(child);
+  const wide = priorListLevels <= 1;
+  const maxBranches = wide ? CSS_NESTED_SELECTOR_WIDE_MAX_BRANCHES : CSS_NESTED_SELECTOR_MAX_BRANCHES;
+  const maxLength = wide ? CSS_NESTED_SELECTOR_WIDE_MAX_LENGTH : CSS_NESTED_SELECTOR_MAX_LENGTH;
+  if (pBranches.length * cBranches.length > maxBranches || parentResolved.length * cBranches.length > maxLength) {
+    pBranches = [nestedSelectorPlaceholder(parentResolved)];
+  }
   const out = [];
   for (const p of pBranches) {
     for (const c of cBranches) {
@@ -802,8 +843,21 @@ function resolveNestedSelector(parentResolved, rawChildSelector) {
   return out.join(", ");
 }
 
+function selectorListLevel(rawSelector) {
+  const t = String(rawSelector || "").trim();
+  return t && !t.startsWith("@") && splitTopLevelCommas(t).length > 1 ? 1 : 0;
+}
+
+// Rule blocks nested deeper than this are not split out: their text stays in the body of the deepest block kept, so a
+// declaration inside them is still read, under that block's selector. Each nesting level lengthens every resolved
+// selector below it and adds a block whose body spans the levels inside it, so without a bound the cost of this pass
+// and of the selector comparisons that follow grows with a power of the depth (200 levels of `a{` took 15 s).
+// Hand-written CSS and Sass rarely nest past a handful of levels.
+export const CSS_RULE_MAX_NESTING = 32;
+
 export function extractCssRuleBlocks(cleanedCss) {
   const blocks = [];
+  let overflowDepth = 0;
   let idx = 0;
   let headerStart = 0;
   let quote = null;
@@ -902,6 +956,11 @@ export function extractCssRuleBlocks(cleanedCss) {
         idx++;
         continue;
       }
+      if (overflowDepth > 0 || stack.length >= CSS_RULE_MAX_NESTING) {
+        overflowDepth++;
+        idx++;
+        continue;
+      }
       parenDepth = 0;
       bracketDepth = 0;
       const header = cleanedCss.slice(headerStart, idx);
@@ -928,10 +987,12 @@ export function extractCssRuleBlocks(cleanedCss) {
         layerPath = registerLayerPath([...pref, ...(segs.length > 0 ? segs : [`__anon_${++anonLayerSeq}`])]);
         layerName = layerPath.join(".");
       }
-      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", selector);
+      const priorListLevels = parent?.listLevels || 0;
+      const resolvedSelector = parent?.inKeyframes ? selector : resolveNestedSelector(parent?.resolvedSelector || "", selector, priorListLevels);
       stack.push({
         selector,
         resolvedSelector,
+        listLevels: priorListLevels + selectorListLevel(selector),
         bodyStart: idx + 1,
         selectorStart: headerStart,
         inStartingStyle,
@@ -949,6 +1010,12 @@ export function extractCssRuleBlocks(cleanedCss) {
         continue;
       }
       if (parenDepth > 0 || bracketDepth > 0) {
+        idx++;
+        continue;
+      }
+      if (overflowDepth > 0) {
+        overflowDepth--;
+        headerStart = idx + 1;
         idx++;
         continue;
       }
@@ -6801,8 +6868,10 @@ function scanClassHelperCalls(attrScan) {
     // one of its values to the base classes, so the values form an alternative group for the base: when every value
     // draws the focus indicator, the base `outline-none` is covered. Keys without a default, slot maps (`slots`,
     // `extend`) and values that are not plain strings are left out. A key with a single value is listed twice so it
-    // keeps the two-branch group form the outline analysis expects.
-    const collectDefaultVariantAltGroups = (cfgEnts) => {
+    // keeps the two-branch group form the outline analysis expects. `nullKeys` are keys some call in this file sets to
+    // a literal `null`, which cva() reads as "no variant": that render gets the base classes alone, so the default does
+    // not cover the base there (see cvaNullVariantKeys).
+    const collectDefaultVariantAltGroups = (cfgEnts, nullKeys = null) => {
       const variantsEnt = cfgEnts.find((e) => e.rawKey === "variants");
       const defaultsEnt = cfgEnts.find((e) => e.rawKey === "defaultVariants");
       if (!variantsEnt || !defaultsEnt || cfgEnts.some((e) => e.rawKey === "slots" || e.rawKey === "extend")) return [];
@@ -6814,7 +6883,9 @@ function scanClassHelperCalls(attrScan) {
       const variants = objEnts(variantsEnt);
       if (!defaults || !variants) return [];
       const defaultKeys = new Set(
-        defaults.filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim())).map((d) => d.rawKey)
+        defaults
+          .filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim()) && !nullKeys?.has(d.rawKey))
+          .map((d) => d.rawKey)
       );
       const groups = [];
       for (const vEnt of variants) {
@@ -6885,6 +6956,65 @@ function scanClassHelperCalls(attrScan) {
       }
       emitExprLits(collectExprLits(l, r), baseSib, baseAltGroups);
     };
+    // cva() drops a variant whose prop is `null` (class-variance-authority: `if (variantProp === null) return null`),
+    // default included, while `undefined` falls back to the default. For `const name = cva(...)`, every call
+    // `name({ key: null })` in the same file is a render with no class from `key`, so the keys returned here keep no
+    // default-variant cover. Only a literal `null` in a static object counts; a spread or a variable stays as before.
+    // tv() is left out: tailwind-variants resolves a null prop differently.
+    // A null call that is an argument of a class helper whose other plain string arguments draw a focus indicator
+    // (`cn(buttonVariants({ variant: null }), "focus-visible:ring-2")`) keeps a ring at that call site, so it does not
+    // take the default-variant cover away. A conditional or computed sibling argument does not count.
+    const nullCallSiteDrawsFocus = (callIdx, callEnd) => {
+      const src = attrScan.s;
+      let depth = 0;
+      let i = callIdx - 1;
+      const lo = Math.max(0, callIdx - 4000);
+      for (; i >= lo; i--) {
+        const ch = src[i];
+        if (ch === ")") depth++;
+        else if (ch === "(") {
+          if (depth === 0) break;
+          depth--;
+        }
+      }
+      if (i < lo) return false;
+      if (!/(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*$/.test(src.slice(Math.max(0, i - 24), i))) return false;
+      const close = findBalancedDelimEnd(i, "(", ")");
+      if (close === -1 || close < callEnd) return false;
+      for (const [al, ar] of splitTopLevelSpan(i + 1, close, ",")) {
+        if (al <= callIdx && callEnd < ar) continue;
+        const lit = /^(["'`])([^"'`$\\]*)\1$/.exec(src.slice(al, ar).trim());
+        if (!lit) continue;
+        for (const tok of lit[2].split(/\s+/)) {
+          const fm = /^(?:[^\s]*:)?(?:focus-visible|focus):!?([^:\s]+?)!?$/.exec(tok);
+          if (fm && TW_FOCUS_REP_CORE_RE.test(fm[1]) && !isInvisibleTwFocusUtility(tok)) return true;
+        }
+      }
+      return false;
+    };
+    const cvaNullVariantKeys = (cvaIdx) => {
+      const keys = new Set();
+      const decl = /(?:^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200})?=\s*$/.exec(
+        attrScan.s.slice(Math.max(0, cvaIdx - 240), cvaIdx)
+      );
+      if (!decl) return keys;
+      const nameRe = new RegExp(`(?<![\\w$.])${decl[1].replace(/\$/g, "\\$")}\\s*\\(`, "g");
+      for (const cm of attrScan.s.matchAll(nameRe)) {
+        if (isHelperBlockedPos(cm.index)) continue;
+        const openC = cm.index + cm[0].length - 1;
+        const closeC = findBalancedDelimEnd(openC, "(", ")");
+        if (closeC === -1) continue;
+        const [first] = splitTopLevelSpan(openC + 1, closeC, ",");
+        if (!first) continue;
+        const [ol, or] = unwrapCvaSpan(first[0], first[1]);
+        if (ol >= or || attrScan.s[ol] !== "{" || findBalancedDelimEnd(ol, "{", "}") !== or - 1) continue;
+        if (nullCallSiteDrawsFocus(cm.index, closeC)) continue;
+        for (const ent of collectStaticObjEntries(ol, or)) {
+          if (ent.rawKey && attrScan.s.slice(ent.cIdx + 1, ent.eR).trim() === "null") keys.add(ent.rawKey);
+        }
+      }
+      return keys;
+    };
     let helperCursor = 0;
     for (const hm of attrScan.s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\b/g)) {
       if (hm.index < helperCursor || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
@@ -6907,7 +7037,7 @@ function scanClassHelperCalls(attrScan) {
             const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
             const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
             const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts));
+            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts, isCva ? cvaNullVariantKeys(hm.index) : null));
             if (options.includeAllCvaArgs) {
               const slotNames = extractTvSlotNames(topEnts.find((e) => e.rawKey === "slots"));
               const hasExtend = topEnts.some((e) => e.rawKey === "extend");
@@ -6938,7 +7068,7 @@ function scanClassHelperCalls(attrScan) {
         if (baseGroup.length > 0) {
           const [cl, cr] = args.length > 1 ? unwrapCvaSpan(args[1][0], args[1][1]) : [0, 0];
           const cfgIsObj = cl < cr && attrScan.s[cl] === "{" && findBalancedDelimEnd(cl, "{", "}") === cr - 1;
-          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr)) : []);
+          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr), cvaNullVariantKeys(hm.index)) : []);
         }
         for (const [as, ae] of args.slice(1)) {
           scanCvaVariantArg(as, ae, baseUncond, true, 0, null, baseAltGroups);
@@ -10015,11 +10145,38 @@ function companionApplyCovers(txt, allowWrapper) {
   );
 }
 
+// Longest kept text of the targeted focus tokens of one definition (see companionTargetText).
+const COMPANION_TARGET_TEXT_MAX = 4096;
+/**
+ * The tokens of an `@apply` text that style other elements than the one carrying the class (a target variant such as
+ * `*:`, `**:` or `[&>li]:`) under a focus state, joined by spaces. They are the only tokens that can cover a removal
+ * written with the same target variant (`*:has-[>[data-slot=line]]:outline-none` on the same element), and
+ * analyzeTailwindOutline decides that at check time. Empty when there are none or the text would be too long.
+ */
+function companionTargetText(txt) {
+  if (!/focus/i.test(txt)) return "";
+  const out = [];
+  let len = 0;
+  for (const { tok } of scanTwTokensWithOffsets(txt)) {
+    if (!tok.includes(":") || !/focus/i.test(tok)) continue;
+    const info = splitTailwindVariants(tok);
+    if (info.focusKind === null || info.relScope !== null || info.targetPrefixes.size === 0) continue;
+    len += tok.length + 1;
+    if (len > COMPANION_TARGET_TEXT_MAX) return "";
+    out.push(tok);
+  }
+  return out.join(" ");
+}
+
 /**
  * Adds the companion-class definitions of a list of parsed rule blocks to `acc` (Map name -> [apply, cover,
- * coverWrapper, focus]): `apply` counts the `@apply` definitions, `cover` those that cover the outline removal,
- * `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1 when a
- * `.name:focus(-visible)` rule draws an indicator. One pass over the blocks, one anchored match per selector.
+ * coverWrapper, focus, targetTexts]): `apply` counts the `@apply` definitions, `cover` those that cover the outline
+ * removal, `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1
+ * when a `.name:focus(-visible)` rule draws an indicator, and `targetTexts` holds one companionTargetText per `@apply`
+ * definition (sorted, so the index does not depend on file order). One pass over the blocks, one anchored match per
+ * selector. A `.name:focus(-visible)` rule that sets a background is compared with the `.name` rules of the same block
+ * list (hasFocusBackgroundIndicator): a focus background equal to the base one is no indicator. A base background set
+ * only in another stylesheet stays unknown, and the focus background then counts.
  */
 export function addCompanionClassDefs(blocks, acc) {
   for (const b of blocks || []) {
@@ -10040,22 +10197,35 @@ export function addCompanionClassDefs(blocks, acc) {
     }
     let entry = acc.get(name);
     if (isFocus) {
-      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) {
-        if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel, blocks, b)) {
+        if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
         entry[3] = 1;
       }
       continue;
     }
     const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
     if (applies.length === 0) continue;
-    if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+    if (!entry) acc.set(name, (entry = [0, 0, 0, 0, []]));
     const txt = applies.join(" ");
     const cover = companionApplyCovers(txt, false);
     entry[0]++;
     if (cover) entry[1]++;
     if (cover || companionApplyCovers(txt, true)) entry[2]++;
+    entry[4].push(companionTargetText(txt));
   }
+  for (const e of acc.values()) e[4].sort();
   return acc;
+}
+
+/**
+ * True when the counted definitions of one class cover a removal written with a target variant (`rem`, an entry of
+ * analyzeTailwindOutline's `uncovered`): there is at least one `@apply` definition and each of them draws a visible
+ * indicator on the same targets under a focus state (analyzeTailwindOutline of the removal token against its targeted
+ * tokens). A `.name:focus` rule styles the element itself, not its targets, so it does not count here.
+ */
+export function companionDefsCoverTarget(entry, rem) {
+  if (!entry || !(entry[0] > 0) || !Array.isArray(entry[4]) || entry[4].length !== entry[0] || !rem?.tokStr) return false;
+  return entry[4].every((txt) => txt !== "" && !analyzeTailwindOutline(rem.tokStr, txt).naked);
 }
 
 /** True when the counted definitions of one class cover the outline removal (see addCompanionClassDefs). */
@@ -10120,16 +10290,89 @@ export function buildProjectCompanionIndex(files, { readText = null, maxFileByte
     read++;
     for (const [n, e] of companionDefsOfCssText(raw, f.full)) {
       const cur = acc.get(n);
-      if (!cur) acc.set(n, [...e]);
+      if (!cur) acc.set(n, [e[0], e[1], e[2], e[3], [...e[4]]]);
       else {
         cur[0] += e[0];
         cur[1] += e[1];
         cur[2] += e[2];
         cur[3] = cur[3] || e[3];
+        cur[4].push(...e[4]);
       }
     }
   }
+  for (const e of acc.values()) e[4].sort();
   return { rows: companionRowsOfMap(acc), files: read };
+}
+
+// Caps of the project stylesheet pass of a single-file check (`dsaf hook check <file>`, `dsaf hook stdin`), which runs
+// on every edit: directories walked, stylesheets and their total size. They are below the directory-scan caps above, so
+// within them the index is the one a scan of the project root builds. Beyond any of them the check falls back to the
+// file itself (and --ds-css) and says so (files.projectStylesheets).
+export const PROJECT_STYLESHEETS_MAX_DIRS = 4000;
+export const PROJECT_STYLESHEETS_MAX_FILES = 400;
+export const PROJECT_STYLESHEETS_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const PROJECT_ROOT_MARKERS = ["dsaf.config.json", "package.json", ".git"];
+
+/** Nearest directory at or above `startDir` holding dsaf.config.json, package.json or .git (at most 32 levels), or null. */
+export function findProjectRootDir(startDir) {
+  let cur = resolve(startDir || ".");
+  for (let i = 0; i < 32; i++) {
+    if (PROJECT_ROOT_MARKERS.some((m) => existsSync(join(cur, m)))) return cur;
+    const par = dirname(cur);
+    if (!par || par === cur) break;
+    cur = par;
+  }
+  return null;
+}
+
+/**
+ * Companion-class index for a single-file check: the stylesheets a directory scan of the file's project root would
+ * index (collectUiFiles with the same skip rules, then the config's `ignores`), minus the checked file itself, whose own
+ * rule blocks are read from its (possibly proposed) content. Returns `{ rows, note }`; `note` is the JSON coverage note
+ * (`status` "complete", or "file-only" with a `reason` when there is no project root or a cap was reached, in which
+ * case `rows` is empty and the check sees what it saw before: the file itself and --ds-css).
+ */
+export function buildFileProjectCompanionIndex(absFile, { config = null, maxFileBytes = COMPANION_INDEX_MAX_FILE_BYTES, readText = null } = {}) {
+  const file = resolve(absFile);
+  const root = findProjectRootDir(dirname(file));
+  const fileOnly = (reason) => ({ rows: [], note: { status: "file-only", reason } });
+  if (!root) return fileOnly("no project root (dsaf.config.json, package.json or .git) above the file");
+  const rootRel = relative(dirname(file), root).replace(/\\/g, "/") || ".";
+  const walk = { onlyExts: COMPANION_STYLESHEET_EXTS, maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
+  let sheets;
+  try {
+    sheets = collectUiFiles(root, walk);
+  } catch {
+    return fileOnly("project root could not be read");
+  }
+  if (walk.walkCapped) return fileOnly(`more than ${PROJECT_STYLESHEETS_MAX_DIRS} directories under the project root`);
+  if (config && config.ignores && config.ignores.length > 0) {
+    const isIgnored = ignoreMatcher(config);
+    const cfgDir = config.path ? dirname(config.path) : root;
+    sheets = sheets.filter((f) => {
+      const relFromCfg = relative(cfgDir, f.full).replace(/\\/g, "/");
+      return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg));
+    });
+  }
+  sheets = sheets.filter((f) => resolve(f.full) !== file);
+  const perFile = Math.min(maxFileBytes > 0 ? maxFileBytes : COMPANION_INDEX_MAX_FILE_BYTES, COMPANION_INDEX_MAX_FILE_BYTES);
+  let total = 0;
+  let counted = 0;
+  for (const f of sheets) {
+    let size;
+    try {
+      size = statSync(f.full).size;
+    } catch {
+      continue;
+    }
+    if (size > perFile) continue; // left out by the directory scan too
+    counted++;
+    total += size;
+  }
+  if (counted > PROJECT_STYLESHEETS_MAX_FILES) return fileOnly(`more than ${PROJECT_STYLESHEETS_MAX_FILES} stylesheets under the project root`);
+  if (total > PROJECT_STYLESHEETS_MAX_TOTAL_BYTES) return fileOnly(`stylesheets under the project root exceed ${PROJECT_STYLESHEETS_MAX_TOTAL_BYTES} bytes`);
+  const idx = buildProjectCompanionIndex(sheets, { readText, maxFileBytes });
+  return { rows: idx.rows, note: { status: "complete", root: rootRel, stylesheets: idx.files } };
 }
 
 const companionRowsMapCache = new WeakMap();
@@ -11522,11 +11765,12 @@ function createFocusAncestorRules(focusScan) {
     const { suppressedProps, importantSuppressedProps, hasApplyFocusOrFvRemoval } = getBlkOutlineSuppression(blk);
     const base = normSel(p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, ""));
     if (!base) return false;
-    const escBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const wrapPat = allowHasWrapper
-      ? `^${escBase}(?::focus-within\\b|:has\\(\\s*(?:[>*]\\s*)*:focus(?:-visible)?\\s*\\))$`
-      : `^${escBase}:focus-within\\b$`;
-    const wrapRe = new RegExp(wrapPat);
+    // The base is compared as a string, not compiled into a regex: a selector list of a few thousand characters
+    // (nested lists) passes V8's regex size limit and would fail the whole file.
+    const wrapTailRe = allowHasWrapper
+      ? /^(?::focus-within\b|:has\(\s*(?:[>*]\s*)*:focus(?:-visible)?\s*\))$/
+      : /^:focus-within\b$/;
+    const wrapRe = { test: (sel) => sel.startsWith(base) && wrapTailRe.test(sel.slice(base.length)) };
     const blkOrder = getBlockOrder(blk);
     const blkHasImportantSup = importantSuppressedProps.length > 0;
     const externalSet = new Set(Array.isArray(externalBlocks) ? externalBlocks : []);
@@ -13472,7 +13716,7 @@ function checkCssBlocksWave1({
             ruleId: "dsaf/focus-outline-keyboard-only",
             tier: "reflex",
             severity: "warning",
-            message: `CSS \`:focus\` sets visible focus styling on \`${effSelector.trim()}\` without a \`:focus-visible\` sibling.`,
+            message: `CSS \`:focus\` sets visible focus styling on \`${displayCssSelector(effSelector.trim())}\` without a \`:focus-visible\` sibling.`,
           });
         }
       }
@@ -16943,7 +17187,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
           ruleId: "dsaf/no-outline-none-naked",
           tier: "floor",
           severity: "error",
-          message: `Focus \`${outMatch.matchText}\` on \`${effSelector || "(rule)"}\` without visible focus ring/border replacement.`,
+          message: `Focus \`${outMatch.matchText}\` on \`${displayCssSelector(effSelector || "(rule)")}\` without visible focus ring/border replacement.`,
         });
       }
     }
@@ -17413,17 +17657,29 @@ function scanTailwindFloor(ctx) {
   // indicator (addCompanionClassDefs). Every `@apply` definition found must cover. A definition may sit under one
   // theme class (`.style-nova .name`), the scope the whole design system lives in.
   let companionLocal = null;
-  const companionIndexes = [ctx.options?.companionIndex, ctx.options?.repoContext?.companionIndex].map(companionIndexMap).filter(Boolean);
-  const isFocusCompanionClass = (name, allowWrapper) => {
+  // `companionIndexLoader` (hook stdin) returns index rows on first use only, so an edit without an uncovered outline
+  // removal never reads the project's stylesheets.
+  let companionIndexes = null;
+  const getCompanionIndexes = () =>
+    (companionIndexes ||= [
+      ctx.options?.companionIndex,
+      typeof ctx.options?.companionIndexLoader === "function" ? ctx.options.companionIndexLoader() : null,
+      ctx.options?.repoContext?.companionIndex,
+    ]
+      .map(companionIndexMap)
+      .filter(Boolean));
+  const companionEntryOf = (name) => {
     companionLocal ||= addCompanionClassDefs([...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks], new Map());
-    const sum = [0, 0, 0, 0];
-    for (const e of [companionLocal.get(name), ...companionIndexes.map((m) => m.get(name))]) {
+    const sum = [0, 0, 0, 0, []];
+    for (const e of [companionLocal.get(name), ...getCompanionIndexes().map((m) => m.get(name))]) {
       if (!e) continue;
       for (let i = 0; i < 3; i++) sum[i] += e[i];
       if (e[3] === 1) sum[3] = 1;
+      if (Array.isArray(e[4])) sum[4].push(...e[4]);
     }
-    return companionDefsCover(sum, allowWrapper);
+    return sum;
   };
+  const isFocusCompanionClass = (name, allowWrapper) => companionDefsCover(companionEntryOf(name), allowWrapper);
   /**
    * dsaf/no-outline-none-naked: the indicator of an element that drops its outline can come from a companion on the
    * same element or right next to it in the same template:
@@ -17434,9 +17690,22 @@ function scanTailwindFloor(ctx) {
    * - it is a `group` (or `group/name`) and an element inside it draws one under `group-focus[-visible][/name]:`;
    * - it is a `peer` (or `peer/name`) and a later sibling draws one under `peer-focus[-visible][/name]:`.
    * Only unconditional class lists count, and the indicator must not need a condition the removal does not have.
+   * A removal written with a target variant (`*:has-[>[data-slot=line]]:outline-none`, which drops the outline of the
+   * matching children) is covered only by a plain companion class on the same class list whose every definition draws
+   * the indicator on the same targets (`*:has-[>[data-slot=line]]:focus-visible:ring-2`, companionDefsCoverTarget).
    */
   const hasCompanionFocusIndicator = (attr, mainText, siblingText, uncovered) => {
     if (!Array.isArray(uncovered) || uncovered.length === 0) return false;
+    const targeted = uncovered.filter((u) => u.relScope === null && u.targetPrefixes && u.targetPrefixes.size > 0);
+    if (targeted.length > 0) {
+      const plainClasses = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)]
+        .map(({ tok }) => splitTwTokenParts(tok))
+        .filter((p) => p.valid && p.variantCount === 0 && !p.core.includes("["))
+        .map((p) => p.core);
+      if (!targeted.every((rem) => plainClasses.some((name) => companionDefsCoverTarget(companionEntryOf(name), rem)))) return false;
+      uncovered = uncovered.filter((u) => !targeted.includes(u));
+      if (uncovered.length === 0) return true;
+    }
     if (uncovered.some((u) => u.relScope !== null || (u.targetPrefixes && u.targetPrefixes.size > 0))) return false;
     if (uncovered.some((u) => u.focusKind !== null && u.focusKind !== "focus" && u.focusKind !== "focus-visible")) return false;
     const ownToks = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)].map(({ tok }) => tok);
@@ -19399,7 +19668,7 @@ function createCssInJsObjectScanners(styleScan) {
       }
       return [];
     };
-    const collectObj = (sStart, sEnd, selectorPath, conds, inKeyframes) => {
+    const collectObj = (sStart, sEnd, selectorPath, conds, inKeyframes, listLevels = 0) => {
       const entries = parseJsObjectEntries(sStart, sEnd);
       const decls = [];
       for (const ent of entries) {
@@ -19435,10 +19704,11 @@ function createCssInJsObjectScanners(styleScan) {
           const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
           const condWithSpread = ent.isCondEntry ? [...conds, `__dsaf_cond_spread_${ent.ownerObjId ?? ent.rhsStart}`] : conds;
           const baseConds = isCond ? [...condWithSpread, rawSel.replace(/\s+/g, " ").toLowerCase()] : condWithSpread;
-          const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
+          const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel, listLevels);
+          const nextListLevels = listLevels + selectorListLevel(rawSel);
           for (const sp of nestedSpans) {
             const branchConds = sp.isCondBranch ? [...baseConds, `__dsaf_cond_branch_${sp.start}`] : baseConds;
-            collectObj(sp.start, sp.end, nextSel, branchConds, isKf);
+            collectObj(sp.start, sp.end, nextSel, branchConds, isKf, nextListLevels);
           }
           continue;
         }
@@ -19537,7 +19807,7 @@ function createCssInJsObjectScanners(styleScan) {
               const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
               if (
                 hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) ||
-                hasFocusBackgroundIndicator(entSelfBody, node.selector) ||
+                hasFocusBackgroundIndicator(entSelfBody, node.selector, group.objBlocks, blkObj) ||
                 safeFromTree(node.selector, blkObj) ||
                 hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
               ) {
@@ -19549,7 +19819,7 @@ function createCssInJsObjectScanners(styleScan) {
                 ruleId: "dsaf/no-outline-none-naked",
                 tier: "floor",
                 severity: "error",
-                message: `Focus \`${cssProp}: ${item.val.trim()}\` on \`${node.selector}\` without visible focus ring/border replacement.`,
+                message: `Focus \`${cssProp}: ${item.val.trim()}\` on \`${displayCssSelector(node.selector)}\` without visible focus ring/border replacement.`,
               });
             }
           }
@@ -19975,14 +20245,14 @@ function createCssTemplateScanner(styleScan) {
                     : `${propName}: ${composedVal};`;
                 const evalBlk = { ...containingBlk, body: evalBody };
                 const borderSupp = safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(effSel, evalBlk) : {};
-                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel) && !safeFocus(effSel, evalBlk)) {
+                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel, cBlocks, containingBlk) && !safeFocus(effSel, evalBlk)) {
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),
                     ruleId: "dsaf/no-outline-none-naked",
                     tier: "floor",
                     severity: "error",
-                    message: `Focus \`${cssOutlineProp}: ${composedVal.trim()}\` on \`${effSel}\` without visible focus ring/border replacement.`,
+                    message: `Focus \`${cssOutlineProp}: ${composedVal.trim()}\` on \`${displayCssSelector(effSel)}\` without visible focus ring/border replacement.`,
                   });
                 }
               }
@@ -22662,12 +22932,20 @@ export function collectUiFiles(targetPath, options = {}) {
   const queue = [{ dir: abs }];
   const symQueue = [];
   const symFiles = [];
+  // `onlyExts` (a Set of extensions) narrows the walk to those files, without coverage notes for the others;
+  // `maxDirs` stops it after that many directories and sets `options.walkCapped` (the list is then incomplete).
+  const onlyExts = options.onlyExts instanceof Set ? options.onlyExts : null;
+  const maxDirs = Number.isFinite(options.maxDirs) && options.maxDirs > 0 ? options.maxDirs : Infinity;
   while (queue.length > 0 || symQueue.length > 0) {
     const { dir } = queue.length > 0 ? queue.shift() : symQueue.shift();
     const realDir = safeReal(dir);
     if (!isInsideRoot(realDir)) continue;
     const visitKey = normKey(realDir);
     if (visitedDirs.has(visitKey)) continue;
+    if (visitedDirs.size >= maxDirs) {
+      options.walkCapped = true;
+      break;
+    }
     visitedDirs.add(visitKey);
     let entries;
     try {
@@ -22713,6 +22991,7 @@ export function collectUiFiles(targetPath, options = {}) {
         continue;
       }
       if (!isFile) continue;
+      if (onlyExts && !onlyExts.has(extname(e.name).toLowerCase())) continue;
       if (UI_EXTS.has(extname(e.name).toLowerCase())) {
         const rel = relative(abs, full).replace(/\\/g, "/");
         const realFile = isSym ? resolvedEntry : join(realDir, e.name);
@@ -23082,6 +23361,20 @@ export function runHookStdin(rawStdin, options = {}) {
     return null;
   };
 
+  // dsaf/no-outline-none-naked: companion classes from the stylesheets of the file's project root, as `dsaf hook check
+  // <file>` and a scan of that root read them (buildFileProjectCompanionIndex, bounded for a per-edit hook).
+  // Read on first use only (companionIndexLoader): most edits have no uncovered outline removal to look up.
+  let projectStylesheets = null;
+  const loadProjectStylesheets = () => {
+    if (projectStylesheets) return projectStylesheets;
+    if (options.projectStylesheets === false) return (projectStylesheets = { rows: [], note: null });
+    try {
+      projectStylesheets = buildFileProjectCompanionIndex(filePath, { config: cfg, maxFileBytes });
+    } catch {
+      projectStylesheets = { rows: [], note: { status: "file-only", reason: "project stylesheets could not be read" } };
+    }
+    return projectStylesheets;
+  };
   let res;
   let proposedContent = null;
   if (isPreEdit) {
@@ -23186,6 +23479,7 @@ export function runHookStdin(rawStdin, options = {}) {
         config: cfg,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
+        companionIndexLoader: () => loadProjectStylesheets().rows,
       };
       res = withCustomRuleFile(filePath, () =>
         appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
@@ -23236,6 +23530,7 @@ export function runHookStdin(rawStdin, options = {}) {
         stylesheetCustomRules: true,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
+        companionIndexLoader: () => loadProjectStylesheets().rows,
         ...(postExternalCss !== undefined
           ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
@@ -23291,7 +23586,13 @@ export function runHookStdin(rawStdin, options = {}) {
         : "Floor"
       : "Unused-Ignore";
   const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
-  const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}`;
+  // A capped project stylesheet pass is said where it can matter: next to an outline finding that a companion class
+  // defined in another stylesheet might have covered.
+  const projNote =
+    blocking.some((f) => f.ruleId === "dsaf/no-outline-none-naked") && loadProjectStylesheets().note?.status === "file-only"
+      ? `\nNote: project stylesheets were not read for companion classes (${loadProjectStylesheets().note.reason}); only this file and --ds-css were.`
+      : "";
+  const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${projNote}`;
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -23525,6 +23826,7 @@ async function runSelfTest() {
     collectTwThemeColorNames,
     collectUiFiles,
     companionDefsOfCssText,
+    PROJECT_STYLESHEETS_MAX_FILES,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,
     decodeSourceBytes,
@@ -23997,7 +24299,17 @@ export function startCheckTarget(target, options = {}) {
     hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
   const scanTier = hasTierTransform ? "all" : tier;
   // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
-  const companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
+  // A single-file target reads the stylesheets of its project root (buildFileProjectCompanionIndex), so that it sees
+  // what a scan of that root sees; `projectStylesheets: false` keeps it to the file itself.
+  let companionIndex;
+  let projectStylesheets = null;
+  if (startDir !== absTarget && options.projectStylesheets !== false && files.length > 0) {
+    const fileIdx = buildFileProjectCompanionIndex(absTarget, { config: cfg, maxFileBytes, readText: options.readText });
+    companionIndex = fileIdx.rows;
+    projectStylesheets = fileIdx.note;
+  } else {
+    companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
+  }
   const ctx = {
     tier: scanTier,
     reportUnusedIgnores,
@@ -24029,10 +24341,10 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform, projectStylesheets });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform, projectStylesheets = null }) {
   let analysed = 0;
   let allActive = [];
   let allWaived = [];
@@ -24142,6 +24454,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
     // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
     ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
+    // Single-file target: whether the stylesheets of its project root were read for companion classes (present only then).
+    ...(projectStylesheets ? { projectStylesheets } : {}),
   };
   const result = {
     filesScanned: files.length,
@@ -24659,6 +24973,11 @@ function main() {
   if (checkRes.unknownValues.count > 0) {
     console.error(`DSAF_HOOK_UNKNOWN: ${escCtl(formatUnknownValues(checkRes.unknownValues))}`);
   }
+  // The fallback is said only where it can matter: when the run reports a focus outline finding that a companion class
+  // in another stylesheet might have covered. `files.projectStylesheets` in --json is always there.
+  const projectStylesheetsNote =
+    coverage.projectStylesheets?.status === "file-only" &&
+    [...allActive, ...(Array.isArray(displayWaived) ? displayWaived : [])].some((f) => f?.ruleId === "dsaf/no-outline-none-naked");
   if (flags.github) {
     const ann = formatGithubAnnotations(outputFindings, { repoRoot });
     if (ann) console.log(ann);
@@ -24675,6 +24994,7 @@ function main() {
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
+    if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
@@ -24693,6 +25013,7 @@ function main() {
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (projectStylesheetsNote) console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {

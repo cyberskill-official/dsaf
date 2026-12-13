@@ -1,0 +1,6 @@
+{
+  "invalid/object-bad-unit.tokens.json": [6],
+  "invalid/object-string-value.tokens.json": [6],
+  "invalid/unitless.tokens.json": [6],
+  "invalid/word.tokens.json": [6]
+}

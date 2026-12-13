@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { agentConfigDirIn, applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
@@ -2633,6 +2633,19 @@ function main() {
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
+  }
+  // A report inside an agent or editor configuration directory could later be loaded as instructions. The person who
+  // typed the path chose it, so the CLI warns and writes; the MCP server, where a model picks the path, refuses.
+  for (const [flag, p, isDir] of [["--out", values.out, true], ["--sarif", values.sarif], ["--html", values.html], ["--junit", values.junit], ["--gitlab-codequality", values["gitlab-codequality"]], ["--metrics", values.metrics], ["--wcag-summary", values["wcag-summary"]], ["--findings-ndjson", values["findings-ndjson"]]]) {
+    if (typeof p !== "string" || !p.trim()) continue;
+    const abs = resolve(p);
+    let agentDir = agentConfigDirIn(isDir ? abs : dirname(abs));
+    if (!agentDir) {
+      try {
+        agentDir = agentConfigDirIn(realpathSync(isDir ? abs : dirname(abs)));
+      } catch {}
+    }
+    if (agentDir) console.error(`Warning: ${flag} ${escCtl(p)} is inside '${escCtl(agentDir)}', a directory coding agents or editors load instructions or settings from; the report quotes the audited repository. Prefer a plain reports directory.`);
   }
   const summary = runAuditPipeline({
     target,

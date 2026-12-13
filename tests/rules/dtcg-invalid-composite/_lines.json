@@ -1,0 +1,5 @@
+{
+  "invalid/border-transition.tokens.json": [10, 13, 19],
+  "invalid/shadow.tokens.json": [6, 9, 12, 18],
+  "invalid/typography-gradient-stroke.tokens.json": [6, 12, 22]
+}

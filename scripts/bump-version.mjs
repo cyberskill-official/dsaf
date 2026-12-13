@@ -22,8 +22,16 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { runSafeGit } from "../skill/scripts/ci-report.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** stdout of a read-only git command, through the same hardened runner the CLI uses; throws when git fails. */
+function gitOut(cwd, args, maxBuffer) {
+  const res = runSafeGit(cwd, args, maxBuffer ? { maxBuffer } : {});
+  if (res.error) throw res.error;
+  if (res.status !== 0) throw new Error(`git ${args[0]} failed: ${String(res.stderr || "").trim()}`);
+  return String(res.stdout || "");
+}
 /**
  * The only files that may carry the current version as a literal, and why. Everything else uses DSAF_VERSION, states
  * no version, or records a past one. A file that should change this list needs a reason written here.
@@ -104,14 +112,14 @@ export function repoFiles(root = ROOT) {
   // spelled with an 8.3 short name (RUNNER~1) that git reports in its long form.
   let atTop = false;
   try {
-    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree", "--show-prefix"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const out = gitOut(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]);
     const [inside, prefix = ""] = out.split(/\r?\n/);
     atTop = inside.trim() === "true" && prefix.trim() === "";
   } catch {
     atTop = false;
   }
   if (atTop) {
-    const out = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const out = gitOut(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], 64 * 1024 * 1024);
     const rels = [...new Set(out.split("\0").filter(Boolean))].sort().filter(keep);
     const files = rels.map((rel) => join(root, rel)).filter((f) => existsSync(f) && lstatSync(f).isFile());
     return { mode: "git ls-files (tracked + untracked, not ignored)", files };
@@ -156,18 +164,14 @@ function checkVersionLiteralFiles(hits, version) {
 function collectGitReleaseBullets(targetVersion) {
   let range = "";
   try {
-    const latestTag = execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v*.*.*"], {
-      cwd: ROOT,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    const latestTag = gitOut(ROOT, ["describe", "--tags", "--abbrev=0", "--match", "v*.*.*"]).trim();
     if (latestTag) range = `${latestTag}..HEAD`;
   } catch {
     range = "";
   }
   const args = range ? ["log", range, "--pretty=format:%s"] : ["log", "-n", "20", "--pretty=format:%s"];
   try {
-    const raw = execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const raw = gitOut(ROOT, args);
     const lines = raw
       .split(/\r?\n/)
       .map((s) => s.trim())

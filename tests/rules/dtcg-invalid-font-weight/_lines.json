@@ -1,0 +1,5 @@
+{
+  "invalid/out-of-range.tokens.json": [7, 10],
+  "invalid/typography-sub-value.tokens.json": [9],
+  "invalid/unknown-keyword.tokens.json": [7, 10, 13, 16]
+}

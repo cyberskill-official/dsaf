@@ -7,11 +7,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { AGENT_CONFIG_DIRS, agentConfigDirIn, findGitRoot, runSafeGit } from "./ci-report.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1326,6 +1327,18 @@ export function runSelfTest({
     const d5Snip = [{ rule: "dsaf/hardcoded-color", file: "src/legacy/a.css", snippetHash: `sha256:${d5Hash}`, reason: d5Ok.reason, owner: d5Ok.owner }];
     assert.equal(d5Run(d5Snip, [d5Reflex]).waived.length, 1, "D5: file + snippetHash waives the matching line");
     assert.equal(d5Run(d5Snip, [{ ...d5Reflex, line: 1 }]).waived.length, 0, "D5: file + snippetHash does not waive another line");
+    {
+      // Token rules reported every finding of a JSON token file on line 1 in earlier releases: a snippet waiver written then
+      // (the hash of line 1) still waives that rule's findings now on their own lines; not other rules, not other files.
+      writeFileSync(join(d5Root, "src", "legacy", "tokens.json"), '{\r\n  "color": {\r\n    "a": { "$type": "color", "$value": "#12" }\r\n  }\r\n}\r\n');
+      const tokWaiver = (rule) => [{ rule, file: "src/legacy/tokens.json", snippetHash: waiverSnippetHash("{"), reason: "Legacy palette file is replaced next quarter", owner: d5Ok.owner }];
+      const tokFinding = (ruleId, line) => ({ file: "src/legacy/tokens.json", line, ruleId, tier: "reflex", severity: "warning", message: "token" });
+      assert.equal(d5Run(tokWaiver("dsaf/dtcg-legacy-key"), [tokFinding("dsaf/dtcg-legacy-key", 3)]).waived.length, 1, "a line-1 snippet waiver still covers a token rule now on its token's line");
+      assert.equal(d5Run(tokWaiver("dsaf/hardcoded-color"), [tokFinding("dsaf/hardcoded-color", 3)]).waived.length, 0, "other rules keep exact line matching");
+      const lineWaiver = [{ ...tokWaiver("dsaf/dtcg-legacy-key")[0], snippetHash: waiverSnippetHash('    "a": { "$type": "color", "$value": "#12" }') }];
+      assert.equal(d5Run(lineWaiver, [tokFinding("dsaf/dtcg-legacy-key", 3)]).waived.length, 1, "a waiver on the token's own line matches");
+      assert.equal(d5Run(lineWaiver, [tokFinding("dsaf/dtcg-legacy-key", 2)]).waived.length, 0, "and only that line");
+    }
 
     writeFileSync(join(d5Root, ".dsaf", "waivers.json"), "{ not json");
     assert.throws(() => loadWaivers(d5Root), /cannot be read as JSON/);
@@ -7999,9 +8012,258 @@ export function runSelfTest({
       assert.equal(r24StyleDirs.length, 4000, "R24-SEC-M1: single-line style='' 4k directives must all parse");
     }
 
+    {
+      // Issue 8: git runs inside a directory DSAF did not write. Nothing the repository's own config sets may run.
+      const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+      if (!fx) {
+        console.log("ci-report self-test: git is not installed, git isolation checks skipped");
+      } else {
+        const ok = (res, what) => {
+          assert.equal(res.error, undefined, `${what}: ${res.error}`);
+          assert.equal(res.status, 0, `${what}: ${res.stderr}`);
+          return String(res.stdout);
+        };
+        // Control: plain git does run the fixture's settings, so an empty marker list below means something.
+        if (process.platform !== "win32") {
+          spawnSync("git", ["status", "--porcelain"], { cwd: fx.normal, env: fx.gitEnv, stdio: "ignore" });
+          assert.ok(fx.markers().includes("fsmonitor"), `the fixture's core.fsmonitor runs under plain git (markers: ${fx.markers()})`);
+          fx.reset();
+        }
+        // The commands the call sites issue (changed-lines, ds-manifest, classify-visual-diff, dsaf-hook --changed).
+        const nameOnly = ok(runSafeGit(fx.normal, ["diff", "--name-only", "--relative", "-z", "main", "--", "."]), "diff --name-only");
+        assert.deepEqual(nameOnly.split("\0").filter(Boolean).sort(), ["src/A.tsx", "src/a.css"]);
+        assert.match(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "diff", "--relative", "--no-color", "-M", "--unified=0", "main", "--", "."]), "diff -p"), /^\+\.b \{ margin: 3px; \}$/m);
+        ok(runSafeGit(fx.normal, ["diff", "--no-color", "--unified=3", "main", "--"]), "diff");
+        assert.match(ok(runSafeGit(fx.normal, ["status", "--porcelain", "-uall", "--", "."]), "status"), /\?\? src\/new\.html/);
+        assert.match(ok(runSafeGit(fx.normal, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]), "ls-files"), /src\/new\.html/);
+        ok(runSafeGit(fx.normal, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."]), "diff-tree");
+        ok(runSafeGit(fx.normal, ["merge-base", "main", "HEAD"]), "merge-base");
+        assert.equal(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "show", "--no-textconv", "main:./src/a.css"]), "show"), ".a { color: red; }\n");
+        ok(runSafeGit(fx.normal, ["show", "--stat", "HEAD"]), "show commit");
+        ok(runSafeGit(fx.unborn, ["status", "--porcelain", "-uall", "--", "."]), "status (unborn)");
+        ok(runSafeGit(fx.superproject, ["diff", "--name-only", "HEAD"]), "diff (superproject)");
+        assert.equal(ok(runSafeGit(fx.superproject, ["status", "--porcelain"]), "status (superproject)"), "", "a submodule is not looked into");
+        assert.deepEqual(fx.markers(), [], `no repository setting runs: ${fx.markers()}`);
+        // A directory shaped like a bare repository is never used as one, whether it is the target or contains it.
+        for (const dir of [fx.bareSelf, join(fx.bareSelf, "src"), fx.embeddedBare, join(fx.embeddedBare, "refs"), join(fx.embeddedProject, "src")]) {
+          for (const args of [["status", "--porcelain"], ["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]]) {
+            assert.notEqual(runSafeGit(dir, args).status, 0, `git ${args[0]} refuses ${dir}`);
+          }
+        }
+        assert.deepEqual(fx.markers(), [], `nothing runs from a bare repository: ${fx.markers()}`);
+        // A filter driver name that "-c" cannot express stops the command rather than running the filter.
+        const odd = runSafeGit(fx.oddFilter, ["diff", "--name-only", "HEAD"]);
+        assert.notEqual(odd.status, 0);
+        assert.match(odd.stderr, /filter driver whose name git cannot override \(a=b\)/);
+        assert.equal(ok(runSafeGit(fx.oddFilter, ["rev-parse", "--show-toplevel"]), "rev-parse (odd filter)").trim() !== "", true);
+        assert.deepEqual(fx.markers(), []);
+        // Inherited repository variables are dropped: GIT_DIR cannot point git at the bare repository.
+        assert.notEqual(runSafeGit(fx.embeddedProject, ["status"], { env: { ...process.env, GIT_DIR: fx.embeddedBare, GIT_WORK_TREE: fx.embeddedProject } }).status, 0);
+        assert.deepEqual(fx.markers(), []);
+        // safe.directory from the user's global config still applies (the rest of that file is not read).
+        const probeOwner = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: fx.normal, env: { ...fx.gitEnv, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" }, encoding: "utf8" });
+        if (probeOwner.status !== 0) {
+          const globalCfg = join(scratch, "hostile-git", "global.gitconfig");
+          writeFileSync(globalCfg, "[safe]\n\tdirectory = *\n");
+          const ownerEnv = (cfg) => ({ ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1", GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: "1" });
+          assert.notEqual(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(process.platform === "win32" ? "NUL" : "/dev/null") }).status, 0, "a checkout owned by someone else is refused");
+          ok(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(globalCfg) }), "safe.directory from the global config is honoured");
+          // An entry in a file the global config includes counts too (`git config --global` skips includes unless asked).
+          const incCfg = join(scratch, "hostile-git", "inc.gitconfig");
+          const outerCfg = join(scratch, "hostile-git", "outer.gitconfig");
+          writeFileSync(incCfg, "[safe]\n\tdirectory = *\n");
+          writeFileSync(outerCfg, `[include]\n\tpath = ${incCfg.replace(/\\/g, "/")}\n`);
+          ok(runSafeGit(fx.normal, ["rev-parse", "--git-dir"], { env: ownerEnv(outerCfg) }), "safe.directory from an included file is honoured");
+        }
+      }
+    }
+
+    {
+      // Issue 9: output directories coding agents load instructions or settings from.
+      const ad = join(scratch, "agent-dirs");
+      mkdirSync(join(ad, "repo/.git"), { recursive: true });
+      assert.ok(AGENT_CONFIG_DIRS.includes(".claude") && AGENT_CONFIG_DIRS.includes(".github") && AGENT_CONFIG_DIRS.includes(".cursor"));
+      assert.equal(agentConfigDirIn(join(ad, "repo/dsaf-report")), null);
+      assert.equal(agentConfigDirIn(join(ad, "repo/.claude/rules")), ".claude");
+      assert.equal(agentConfigDirIn(join(ad, "repo/.Claude/commands")), ".Claude", "matched case-insensitively");
+      assert.equal(agentConfigDirIn(join(ad, "repo/.claude")), ".claude");
+      assert.equal(agentConfigDirIn(join(ad, "repo/docs/.cursor/rules/x")), ".cursor");
+      assert.equal(agentConfigDirIn(join(ad, "repo/.github/instructions")), ".github");
+      assert.equal(agentConfigDirIn(join(ad, "repo/.git/hooks")), ".git");
+      assert.equal(agentConfigDirIn(join(ad, "repo/claude/rules")), null);
+      // An agent's own worktree is a checkout: allowed, and scanning resumes inside it.
+      mkdirSync(join(ad, "repo/.claude/worktrees/wt1/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/wt1/dsaf-report")), null);
+      assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/wt1/.claude/commands")), ".claude");
+      assert.equal(agentConfigDirIn(join(ad, "repo/.claude/worktrees/nogit/out")), ".claude", "a worktrees entry without .git is configuration");
+      // Other agents nest the checkout one level deeper: `.cursor/worktrees/<repo>/<id>`, `.codex/worktrees/<id>/<repo>`.
+      mkdirSync(join(ad, "home/.cursor/worktrees/myrepo/ab12/.git"), { recursive: true });
+      mkdirSync(join(ad, "home/.codex/worktrees/ab12/myrepo/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/ab12/dsaf-report")), null, "a Cursor worktree is a checkout");
+      assert.equal(agentConfigDirIn(join(ad, "home/.codex/worktrees/ab12/myrepo/dsaf-report")), null, "a Codex worktree is a checkout");
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/ab12/.cursor/rules")), ".cursor", "agent configuration inside the worktree is still refused");
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/myrepo/dsaf-report")), ".cursor", "above the checkout it is still the agent's own directory");
+      mkdirSync(join(ad, "home/.cursor/worktrees/a/b/c/d/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "home/.cursor/worktrees/a/b/c/d/out")), ".cursor", "the checkout is looked for at most three levels below worktrees");
+      // The organisation .github repository checked out on its own is a checkout; a .claude holding .git is not.
+      mkdirSync(join(ad, "solo/.github/.git"), { recursive: true });
+      mkdirSync(join(ad, "solo/.claude/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "solo/.github/reports")), findGitRoot(join(ad, "solo")) ? ".github" : null);
+      assert.equal(agentConfigDirIn(join(ad, "solo/.claude/commands")), ".claude");
+      mkdirSync(join(ad, "repo/.github/.git"), { recursive: true });
+      assert.equal(agentConfigDirIn(join(ad, "repo/.github/reports")), ".github", "a .github inside another repository stays configuration");
+      if (process.platform === "win32") assert.equal(agentConfigDirIn(join(ad, "repo/.claude. /rules")), ".claude. ", "Windows drops trailing dots and spaces");
+    }
+
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * Hostile git fixtures for the git isolation tests (issue 8), built under `root` at run time and shared by the self-tests
+ * of every script that runs git on an audited directory. Every command-running setting a repository can carry points at
+ * a script that only writes a marker file under `root/markers`; a test runs DSAF against a fixture and asserts that
+ * `markers()` stays empty. Returns null when git is not installed, so the caller skips.
+ *
+ * - `normal`: a checkout on branch `feat` (base `main`) with a committed change, a work-tree change and an untracked
+ *   file, whose `.git/config` sets core.fsmonitor, core.hooksPath (post-index-change), the pager, diff.external, a
+ *   textconv and diff command, clean and process filter drivers routed by `.gitattributes`, and log.showSignature with
+ *   gpg.program.
+ * - `bareSelf`: a directory that is itself a bare repository (HEAD, objects/, refs/, config) whose config sets
+ *   `core.bare = false` and the same keys, so git would treat it as a work tree.
+ * - `embeddedBare`: a project, not a repository, holding such a bare repository at vendor/evil.git.
+ * - `superproject`: a checkout whose submodule's own config carries a filter and fsmonitor, with
+ *   `submodule.sub.ignore = none` in the superproject's config.
+ * - `unborn`: a repository without a commit (DSAF falls back to `git status`).
+ * - `oddFilter`: a checkout whose filter driver name contains "=", which `-c` cannot override.
+ */
+export function buildHostileGitFixtures(root) {
+  const probe = spawnSync("git", ["--version"], { encoding: "utf8" });
+  if (probe.error || probe.status !== 0) return null;
+  const nullDev = process.platform === "win32" ? "NUL" : "/dev/null";
+  const fwd = (p) => p.replace(/\\/g, "/");
+  const markerDir = join(root, "markers");
+  const binDir = join(root, "bin");
+  mkdirSync(markerDir, { recursive: true });
+  mkdirSync(join(binDir, "hooks"), { recursive: true });
+  const script = (file, key, tail = "") => {
+    writeFileSync(file, `#!/bin/sh\necho x > "${fwd(join(markerDir, key))}"\n${tail}`, { mode: 0o755 });
+    return fwd(file);
+  };
+  const cmd = {};
+  for (const key of ["fsmonitor", "pager", "external-diff", "textconv", "gpg"]) cmd[key] = script(join(binDir, `${key}.sh`), key, "exit 0\n");
+  cmd.clean = script(join(binDir, "filter-clean.sh"), "filter-clean", "cat\n");
+  cmd.process = script(join(binDir, "filter-process.sh"), "filter-process", "exit 1\n");
+  script(join(binDir, "hooks", "post-index-change"), "post-index-change", "exit 0\n");
+  const hostileConfig = (extra = "") =>
+    `[core]\n\tfsmonitor = "${cmd.fsmonitor}"\n\thooksPath = "${fwd(join(binDir, "hooks"))}"\n\tpager = "${cmd.pager}"\n` +
+    `[diff]\n\texternal = "${cmd["external-diff"]}"\n[diff "evil"]\n\ttextconv = "${cmd.textconv}"\n\tcommand = "${cmd["external-diff"]}"\n` +
+    `[filter "evil"]\n\tclean = "${cmd.clean}"\n\tsmudge = "${cmd.clean}"\n[filter "evilproc"]\n\tprocess = "${cmd.process}"\n` +
+    `[log]\n\tshowSignature = true\n[gpg]\n\tprogram = "${cmd.gpg}"\n${extra}`;
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: nullDev, GIT_TERMINAL_PROMPT: "0" };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]) delete gitEnv[k];
+  const git = (cwd, ...args) => {
+    const res = spawnSync(
+      "git",
+      ["-c", `core.hooksPath=${nullDev}`, "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "user.name=DSAF Test", "-c", "user.email=test@example.com", "-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main", ...args],
+      { cwd, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    assert.equal(res.status, 0, `fixture git ${args.join(" ")} failed: ${res.stderr}`);
+    return res.stdout;
+  };
+  const write = (p, text) => {
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, text);
+  };
+  const attributes = "*.css filter=evil diff=evil\n*.tsx filter=evilproc diff=evil\n";
+
+  const normal = join(root, "normal");
+  write(join(normal, "src/a.css"), ".a { color: red; }\n");
+  write(join(normal, "src/A.tsx"), 'export const A = () => <div style={{ color: "red" }}>a</div>;\n');
+  write(join(normal, ".gitattributes"), attributes);
+  git(root, "init", "-q", normal);
+  git(normal, "add", "-A");
+  git(normal, "commit", "-q", "-m", "init");
+  git(normal, "checkout", "-q", "-b", "feat");
+  write(join(normal, "src/a.css"), ".a { color: blue; }\n.b { margin: 3px; }\n");
+  git(normal, "commit", "-q", "-am", "feat");
+  write(join(normal, "src/A.tsx"), 'export const A = () => <div style={{ color: "#123456" }}>b</div>;\n');
+  write(join(normal, "src/new.html"), '<img src="x.png">\n');
+
+  const bareSelf = join(root, "bare-self");
+  git(root, "clone", "-q", "--bare", normal, bareSelf);
+  const embeddedProject = join(root, "embedded");
+  const embeddedBare = join(embeddedProject, "vendor", "evil.git");
+  write(join(embeddedProject, "src/b.css"), ".b { color: red; }\n");
+  write(join(embeddedProject, ".gitattributes"), attributes);
+  git(root, "clone", "-q", "--bare", normal, embeddedBare);
+  write(join(bareSelf, "src/a.css"), ".a { color: green; }\n");
+  write(join(bareSelf, ".gitattributes"), attributes);
+  writeFileSync(join(bareSelf, "config"), `${readFileSync(join(bareSelf, "config"), "utf8")}${hostileConfig("[core]\n\tbare = false\n\tworktree = .\n")}`);
+  writeFileSync(join(embeddedBare, "config"), `${readFileSync(join(embeddedBare, "config"), "utf8")}${hostileConfig("[core]\n\tbare = false\n\tworktree = ../..\n")}`);
+
+  const subSource = join(root, "sub-source");
+  write(join(subSource, "s.css"), ".s { color: red; }\n");
+  write(join(subSource, ".gitattributes"), "* filter=evil\n");
+  git(root, "init", "-q", subSource);
+  git(subSource, "add", "-A");
+  git(subSource, "commit", "-q", "-m", "sub");
+  const superproject = join(root, "super");
+  write(join(superproject, "a.css"), ".a { color: red; }\n");
+  git(root, "init", "-q", superproject);
+  git(superproject, "add", "-A");
+  git(superproject, "commit", "-q", "-m", "a");
+  git(superproject, "submodule", "add", "-q", fwd(subSource), "sub");
+  git(superproject, "commit", "-q", "-m", "sub");
+  write(join(superproject, "sub/s.css"), ".s { color: blue; }\n");
+
+  const unborn = join(root, "unborn");
+  write(join(unborn, "src/u.css"), ".u { color: red; }\n");
+  write(join(unborn, ".gitattributes"), attributes);
+  git(root, "init", "-q", unborn);
+  git(unborn, "add", "-A");
+  write(join(unborn, "src/u.css"), ".u { color: blue; }\n");
+
+  const oddFilter = join(root, "odd-filter");
+  write(join(oddFilter, "a.css"), ".a { color: red; }\n");
+  write(join(oddFilter, ".gitattributes"), "* filter=a=b\n");
+  git(root, "init", "-q", oddFilter);
+  git(oddFilter, "add", "-A");
+  git(oddFilter, "commit", "-q", "-m", "a");
+  write(join(oddFilter, "a.css"), ".a { color: blue; }\n");
+
+  // Hostile config goes in last: the fixture's own git calls above must not run it.
+  writeFileSync(join(normal, ".git/config"), `${readFileSync(join(normal, ".git/config"), "utf8")}${hostileConfig()}`);
+  writeFileSync(join(unborn, ".git/config"), `${readFileSync(join(unborn, ".git/config"), "utf8")}${hostileConfig()}`);
+  writeFileSync(join(oddFilter, ".git/config"), `${readFileSync(join(oddFilter, ".git/config"), "utf8")}[filter "a=b"]\n\tclean = "${cmd.clean}"\n`);
+  writeFileSync(join(superproject, ".git/config"), `${readFileSync(join(superproject, ".git/config"), "utf8")}[submodule "sub"]\n\tignore = none\n`);
+  const subGitDir = join(superproject, ".git/modules/sub");
+  writeFileSync(join(subGitDir, "config"), `${readFileSync(join(subGitDir, "config"), "utf8")}${hostileConfig()}`);
+
+  // Work-tree files dated after the index, so git has to read (and filter) them again on every run.
+  const later = new Date(Date.now() + 3600_000);
+  const stale = () => {
+    for (const p of [join(normal, "src/a.css"), join(normal, "src/A.tsx"), join(superproject, "sub/s.css"), join(unborn, "src/u.css"), join(oddFilter, "a.css")]) utimesSync(p, later, later);
+  };
+  stale();
+  return {
+    normal,
+    bareSelf,
+    embeddedProject,
+    embeddedBare,
+    superproject,
+    unborn,
+    oddFilter,
+    gitEnv,
+    /** Marker files written so far (each names the setting that ran). */
+    markers: () => readdirSync(markerDir).sort(),
+    /** Clears the markers and dates the work-tree files after the index again. */
+    reset: () => {
+      for (const f of readdirSync(markerDir)) rmSync(join(markerDir, f), { force: true });
+      stale();
+    },
+  };
 }

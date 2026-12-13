@@ -597,7 +597,7 @@ async function executeTool(name, args = {}) {
       const dsCss = optStringArray(args, "dsCss");
       const rawChangedLines = optString(args, "changedLines");
       const changedLines = rawChangedLines !== undefined ? (await import("./changed-lines.mjs")).assertSafeGitRef(rawChangedLines, "changedLines") : undefined;
-      const { assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
+      const { agentConfigDirIn, assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
       const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
       const { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqFailOnUnanalysed, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope, allowScopeNew: true });
@@ -608,28 +608,14 @@ async function executeTool(name, args = {}) {
         }
         const resolvedOutDir = isAbsolute(outDir) ? resolve(outDir) : resolve(absTarget, outDir);
         assertWritableOutputDir(resolvedOutDir, "outDir", { rootDir: absTarget, allowEqualRoot: false });
-        const canonTarget = assertPathWithinRoot(absTarget, absTarget, "target", { allowEqual: true });
+        assertPathWithinRoot(absTarget, absTarget, "target", { allowEqual: true });
         const canonOutDir = assertPathWithinRoot(absTarget, resolvedOutDir, "outDir", { allowEqual: false });
-        const SENSITIVE_OUT_SEGMENTS = new Set([
-          ".git",
-          ".github",
-          ".claude",
-          ".cursor",
-          ".codex",
-          ".agents",
-          ".agent",
-          ".windsurf",
-          ".gemini",
-          ".vscode",
-          ".idea",
-        ]);
-        const segSepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
-        for (const relStr of [relative(absTarget, resolvedOutDir), relative(canonTarget, canonOutDir)]) {
-          for (const seg of relStr.split(segSepRe)) {
-            if (seg && SENSITIVE_OUT_SEGMENTS.has(seg.toLowerCase())) {
-              throw new Error(`Refusing sensitive outDir segment '${seg}': ${resolvedOutDir}`);
-            }
-          }
+        // The reports carry text from the audited repository: never into a directory an agent or editor loads
+        // instructions or settings from (AGENT_CONFIG_DIRS), checked on the whole path as given and with symlinks resolved,
+        // so a target that is itself such a directory, or a link into one, is refused too.
+        const agentDir = agentConfigDirIn(resolvedOutDir) ?? agentConfigDirIn(canonOutDir);
+        if (agentDir) {
+          throw new Error(`Refusing outDir inside '${agentDir}', a directory coding agents or editors load instructions or settings from: ${resolvedOutDir}. Choose a plain reports directory such as 'dsaf-report'.`);
         }
         if (existsSync(resolvedOutDir)) {
           if (!statSync(resolvedOutDir).isDirectory()) {
@@ -668,8 +654,10 @@ async function executeTool(name, args = {}) {
               if (lst.size > 2_000_000) {
                 throw new Error(`Refusing oversized non-DSAF markdown entry (>2 MB) in outDir: ${entryPath}`);
               }
+              // Every Markdown report DSAF writes opens with a "# DSAF ..." heading on its first line; a file that does not
+              // (wherever "DSAF" appears later in it) was written by someone else and is kept.
               const head = readFileSync(entryPath, "utf8").slice(0, 512);
-              if (!/^\s*(?:#\s*DSAF\b|DSAF\b)/m.test(head)) {
+              if (!/^\uFEFF?# DSAF\b/.test(head)) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
               }
             }

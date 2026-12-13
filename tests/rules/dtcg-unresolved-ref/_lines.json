@@ -1,0 +1,5 @@
+{
+  "invalid/alias-to-group.tokens.json": [12],
+  "invalid/missing-group.tokens.json": [6],
+  "invalid/missing-token.tokens.json": [10]
+}

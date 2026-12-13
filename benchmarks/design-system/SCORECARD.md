@@ -9,7 +9,7 @@ Measured 2026-12-13. Corpus labelled 2026-12-12. Strict counts Floor and Reflex 
 | T1 CSS token drift (hard-coded color, spacing, type size, radius, z-index, !important) | 27/28 | 0/18 | 27/28 | 0/18 | 27/28 |
 | T2 Tailwind arbitrary values | 7/7 | 0/4 | 7/7 | 0/4 | 7/7 |
 | T3 Static accessibility in markup (JSX, HTML, Vue, Svelte) | 40/40 | 0/26 | 40/40 | 0/26 | 40/40 |
-| T4 W3C DTCG token file validation | 8/8 | 0/4 | 8/8 | 0/4 | 0/8 |
+| T4 W3C DTCG token file validation | 8/8 | 0/4 | 8/8 | 0/4 | 6/8 |
 | T7 DESIGN.md lint | 4/6 | 0/1 | 6/6 | 0/1 | n/a |
 
 T5 Component adoption counts: count accuracy **1** over 10 counts. Measured 9 design-system instances (truth 9), 7 raw HTML elements (truth 7), adoption 56.3% (truth 56.3%).

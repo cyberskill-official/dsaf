@@ -825,6 +825,27 @@ export function runSelfTest({
     assert.equal(d6Moved.passed, true);
     assert.match(renderBaselineDiffMarkdown(d6Moved), /Baselined by Tier \| Floor 2 /);
 
+    {
+      // Token rules reported every finding of a JSON token file on line 1 in earlier releases; now they report the token's
+      // line. An entry written then (snippet of line 1) still matches the same finding at its real line in the same
+      // file, one entry per finding; other rules, and findings beyond the baselined count, stay new.
+      const tokRepo = join(d6Tmp, "tok/repo");
+      mkdirSync(tokRepo, { recursive: true });
+      writeFileSync(join(tokRepo, "tokens.json"), ["{", '  "color": {', '    "$type": "color",', '    "a": { "$value": "#12" },', '    "b": { "$value": "#13" },', '    "c": { "$value": "#14" },', '    "t": { "$value": "#777777" }', "  }", "}", ""].join("\r\n"));
+      const tok = (ruleId, line, tier = "floor") => ({ file: "tokens.json", line, ruleId, tier, message: `${ruleId} at ${line}` });
+      const oldDoc = writeFindingBaseline([tok("dsaf/dtcg-invalid-color", 1), tok("dsaf/dtcg-invalid-color", 1), tok("dsaf/dtcg-contrast-fail", 1), tok("dsaf/hardcoded-color", 1, "reflex")], join(d6Tmp, "tok-old.json"), { repoRoot: tokRepo });
+      const now = [tok("dsaf/dtcg-invalid-color", 4), tok("dsaf/dtcg-invalid-color", 5), tok("dsaf/dtcg-contrast-fail", 7), tok("dsaf/dtcg-invalid-color", 6), tok("dsaf/hardcoded-color", 7, "reflex")];
+      const tokDiff = diffFindingsAgainstBaseline(now, oldDoc, { repoRoot: tokRepo });
+      assert.deepEqual(tokDiff.baselinedFindings.map((f) => `${f.ruleId}:${f.line}`), ["dsaf/dtcg-invalid-color:4", "dsaf/dtcg-invalid-color:5", "dsaf/dtcg-contrast-fail:7"]);
+      assert.deepEqual(tokDiff.newFindings.map((f) => `${f.ruleId}:${f.line}`), ["dsaf/dtcg-invalid-color:6", "dsaf/hardcoded-color:7"], "a third finding and a non-token rule stay new");
+      assert.equal(tokDiff.movedCount, 0);
+      assert.equal(tokDiff.resolvedCount, 1, "the hardcoded-color entry is resolved");
+      // Rewriting the baseline re-keys the entries on the real lines; the line-1 entry is then gone.
+      const reDoc = writeFindingBaseline(now.slice(0, 3), join(d6Tmp, "tok-new.json"), { repoRoot: tokRepo });
+      assert.equal(diffFindingsAgainstBaseline(now.slice(0, 3), reDoc, { repoRoot: tokRepo }).newCount, 0);
+      assert.ok(reDoc.entries.every((e) => !("legacyHash" in e)), "the line-1 hash is never written");
+    }
+
     // A different value on a new line, and a second identical occurrence, are both new
     writeFileSync(join(repoA, "src/s.css"), ".card { transition: all 0.3s ease; }\n.badge { color: #ff00aa; }\n.n { color: #00ff00; }\n.b2 { color: #ff00aa; }\n");
     const d6New = diffFindingsAgainstBaseline([fT, fC, fB, { ...fC, line: 3 }, { ...fC, line: 4 }], d6Doc, { repoRoot: repoA });

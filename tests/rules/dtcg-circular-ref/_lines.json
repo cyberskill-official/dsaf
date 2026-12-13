@@ -1,0 +1,5 @@
+{
+  "invalid/self.tokens.json": [6],
+  "invalid/three-cycle.tokens.json": [14],
+  "invalid/two-cycle.tokens.json": [10]
+}

@@ -8,7 +8,8 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, fchmodSync, ftruncateSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
@@ -450,6 +451,45 @@ export function evaluateCvdPaletteDistinctness(colorEntries = [], opts = {}) {
   }
 
   return { pairsChecked, failures, checks };
+}
+
+const CVD_AXIS_PLAIN = {
+  protanopia: "protanopia (red-green colour blindness, no red cones)",
+  deuteranopia: "deuteranopia (red-green colour blindness, no green cones)",
+  tritanopia: "tritanopia (blue-yellow colour blindness)",
+};
+
+/** `#rrggbb` of an sRGB triple (0-255), for messages. */
+export function rgbHexString(rgb) {
+  if (!Array.isArray(rgb) || rgb.length < 3) return null;
+  return `#${rgb.slice(0, 3).map((c) => Math.max(0, Math.min(255, Math.round(Number(c) || 0))).toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * Plain-language message for one dsaf/token-cvd-indistinct failure (a row of evaluateCvdPaletteDistinctness): which two
+ * colours, which simulated deficiency gives the smallest difference, the measured and required difference, and the fix.
+ * The ΔE numbers are OKLab distances scaled to 0-100 (lightness 0 to 100), the scale of the 8 and 15 thresholds.
+ */
+export function cvdIndistinctMessage(cf) {
+  const name = (key, hex) => `'${key}'${hex ? ` (${hex})` : ""}`;
+  const pair = `${name(cf.tokenA, cf.hexA)} and ${name(cf.tokenB, cf.hexB)}`;
+  const kind = cf.group === "chart" ? "chart series colours" : "status colours";
+  const where = cf.mode && cf.mode !== "default" ? ` in ${cf.mode} mode` : "";
+  const fix =
+    cf.group === "chart"
+      ? "Change the lightness or hue of one of them, or make sure the series never rely on colour alone (direct labels, patterns or markers)."
+      : "Change the lightness or hue of one of them, or make sure these two states never rely on colour alone (an icon or a text label).";
+  if (cf.minCvdDeltaE < cf.requiredCvdDeltaE) {
+    return (
+      `Colour-blind users may not tell ${pair} apart${where}: in a Machado 2009 simulation of ${CVD_AXIS_PLAIN[cf.worstCvdAxis] || cf.worstCvdAxis}, ` +
+      `their colour difference is ΔE=${cf.minCvdDeltaE}, below the ${cf.requiredCvdDeltaE} that ${kind} need ` +
+      `(ΔE=${cf.normalDeltaE} with typical colour vision). ${fix}`
+    );
+  }
+  return (
+    `${pair} are hard to tell apart${where} even with typical colour vision: their colour difference is ΔE=${cf.normalDeltaE}, ` +
+    `below the ${cf.requiredNormalDeltaE} that ${kind} need. ${fix}`
+  );
 }
 
 /**
@@ -2286,9 +2326,9 @@ export async function restoreScreenshotStabilization(page) {
 export async function captureStabilizedScreenshot(page, opts = {}) {
   await applyScreenshotStabilization(page, opts.mask || null);
   try {
-    const shotOpts = { fullPage: Boolean(opts.fullPage) };
-    if (opts.path) shotOpts.path = opts.path;
-    return await page.screenshot(shotOpts);
+    // Never hand Playwright a `path`: it would open the file itself and follow a symlink there. Callers write the
+    // returned buffer with writeValidatedBinaryFile.
+    return await page.screenshot({ fullPage: Boolean(opts.fullPage) });
   } finally {
     await restoreScreenshotStabilization(page);
   }
@@ -7346,8 +7386,13 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
     const statePairs = [];
 
     if (m === "mobile" || vw <= 480) {
-      for (const el of document.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="range"]), select, textarea, [contenteditable="true"], [contenteditable=""]')) {
+      // iOS Safari zooms when a field that takes typed text (or a select) gets focus. Inputs that are buttons or
+      // pickers (image, submit, reset, button, color, file) take no typing and do not zoom. `el.type` is used so an
+      // unknown or missing type counts as the text input it renders as.
+      const NO_TYPING = new Set(["checkbox", "radio", "hidden", "range", "image", "submit", "reset", "button", "color", "file"]);
+      for (const el of document.querySelectorAll('input, select, textarea, [contenteditable="true"], [contenteditable=""]')) {
         if (iosInputs.length >= 25 || !isVisible(el)) continue;
+        if (el.tagName === "INPUT" && NO_TYPING.has(String(el.type).toLowerCase())) continue;
         const cs = getComputedStyle(el);
         const fs = parseFloat(cs.fontSize) || 0;
         const r = el.getBoundingClientRect();
@@ -7369,7 +7414,11 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       if (ctx) {
         // B5: besides the hypothetical sample on headings and controls, measure text that really carries stacked
         // diacritics (two or more combining marks on one base letter) wherever it sits, with its own characters.
-        const targets = Array.from(document.querySelectorAll("h1, h2, h3, button, [role='button'], input:not([type=hidden])")).map((el) => [el, "Ẫ Ỗ Ữ ặ ỵ", false]);
+        // Inputs that never render text (an image button, a checkbox, a slider...) cannot clip a diacritic.
+        const NO_TEXT = new Set(["hidden", "image", "checkbox", "radio", "range", "color"]);
+        const targets = Array.from(document.querySelectorAll("h1, h2, h3, button, [role='button'], input"))
+          .filter((el) => el.tagName !== "INPUT" || !NO_TEXT.has(String(el.type).toLowerCase()))
+          .map((el) => [el, "Ẫ Ỗ Ữ ặ ỵ", false]);
         const known = new Set(targets.map((t) => t[0]));
         let realCount = 0;
         for (const el of document.querySelectorAll("p, li, span, a, label, td, th, dt, dd, div, h4, h5, h6, blockquote, figcaption")) {
@@ -7713,39 +7762,105 @@ function validateOutputAgainstRoots(targetPath, label, guardRoots = []) {
   return out;
 }
 
-function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
+/**
+ * Every file `dsaf runtime` writes (--out, --screenshot, --annotate-failures, the --inspect report) goes through here.
+ * The bytes are always produced in memory first (Playwright never gets a `path`), then:
+ *  - the path is checked against the guard roots (target dirs, --root-dir, the cwd, and their git roots), so a path
+ *    inside one of them may not leave it through a symlinked parent directory;
+ *  - the parent is resolved once to its real directory and re-checked, and the data goes to a fresh temporary file
+ *    created there with O_EXCL | O_NOFOLLOW;
+ *  - the temporary file is renamed onto the final name. rename() replaces a directory entry and never follows a
+ *    symlink or writes through a hard link, so neither a planted link at the final name nor one swapped in after
+ *    the check can redirect the write. A symlink already at the final name is still refused, as before. A file that
+ *    is replaced keeps its permission bits;
+ *  - where an existing file's directory entry cannot be replaced (a single file bind-mounted into a container, a
+ *    directory the user may not create files in), the file is opened with O_NOFOLLOW and written in place, and only
+ *    when it has exactly one name, so a hard link is still not written through.
+ */
+export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
   const absOut = validateOutputAgainstRoots(destPath, label, guardRoots);
   mkdirSync(dirname(absOut), { recursive: true });
   validateOutputAgainstRoots(destPath, label, guardRoots);
+  const realParent = (realpathSync.native || realpathSync)(dirname(absOut));
+  const realDest = join(realParent, basename(absOut));
+  validateOutputAgainstRoots(realDest, label, guardRoots);
+  const refuseLink = () => new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+  const refuseNonRegular = () => new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+  let lst = null;
   try {
-    if (lstatSync(absOut).isSymbolicLink()) {
-      throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
-    }
+    lst = lstatSync(realDest);
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
-  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = openSync(absOut, flags, 0o666);
-  } catch (err) {
-    if (err?.code === "ELOOP") throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
-    throw err;
-  }
-  try {
-    if (!fstatSync(fd).isFile()) {
-      throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
-    }
-    const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
+  if (lst?.isSymbolicLink()) throw refuseLink();
+  if (lst && !lst.isFile()) throw refuseNonRegular();
+  const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
+  const writeAll = (fd) => {
     let offset = 0;
     while (offset < raw.length) {
       const wrote = writeSync(fd, raw, offset, raw.length - offset);
       if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
       offset += wrote;
     }
-  } finally {
-    closeSync(fd);
+  };
+  // The directory entry cannot be replaced: write the existing file in place, when it is the same regular file that
+  // was checked above and has no other name.
+  const NO_REPLACE = new Set(["EBUSY", "EXDEV", "EACCES", "EPERM"]);
+  const writeInPlace = (cause) => {
+    if (!lst || !NO_REPLACE.has(cause?.code)) throw cause;
+    let fd;
+    try {
+      fd = openSync(realDest, constants.O_WRONLY | (constants.O_NOFOLLOW || 0));
+    } catch (err) {
+      if (err?.code === "ELOOP") throw refuseLink();
+      throw cause;
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw refuseNonRegular();
+      if (st.nlink !== 1) throw new Error(`Refusing hard-linked output target '${label}': ${absOut}`);
+      ftruncateSync(fd, 0);
+      writeAll(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return absOut;
+  };
+  const tmp = join(realParent, `.${basename(absOut)}.${process.pid}.${randomBytes(6).toString("hex")}.dsaf-tmp`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(tmp, flags, 0o666);
+  } catch (err) {
+    if (err?.code === "ELOOP" || err?.code === "EEXIST") throw refuseLink();
+    return writeInPlace(err);
   }
+  let renamed = false;
+  let renameError = null;
+  try {
+    try {
+      if (!fstatSync(fd).isFile()) throw refuseNonRegular();
+      if (lst) {
+        try {
+          fchmodSync(fd, lst.mode & 0o777);
+        } catch {
+          /* permission bits are best effort (Windows, some network file systems) */
+        }
+      }
+      writeAll(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      renameSync(tmp, realDest);
+      renamed = true;
+    } catch (err) {
+      renameError = err;
+    }
+  } finally {
+    if (!renamed) rmSync(tmp, { force: true });
+  }
+  if (renameError) return writeInPlace(renameError);
   return absOut;
 }
 
@@ -7804,6 +7919,67 @@ export function isUaPaintedNativeControl(c = {}) {
   );
 }
 
+/**
+ * A control "loses" its boundary under forced-colors only if it had one that forced colors removes: outside forced
+ * colors its shape was drawn by a background fill that differs from what is behind it, or by a visible box-shadow
+ * (forced colors repaints backgrounds with the system colour and drops box-shadow), and under forced colors it has
+ * neither border nor outline. A control that never had a drawn boundary (a text-only `role="button"`, an
+ * `<input type="image">` whose image stays as it is) loses nothing, so it is not reported here.
+ * `c.normal` is `{ fill: boolean, shadow: boolean }` read with forced colors off; `c.rest` is read with them on.
+ */
+export function lostForcedColorsBoundary(c = {}) {
+  if (c.isPlainLink || isUaPaintedNativeControl(c)) return false;
+  if (c.rest?.hasBorder || c.rest?.hasOutline) return false;
+  // No reading with forced colors off (that pass failed): keep the earlier behaviour and report.
+  if (!c.normal) return true;
+  return Boolean(c.normal.fill || c.normal.shadow);
+}
+
+/** True when a computed `box-shadow` value paints something: a layer with a non-transparent colour and a non-zero length. */
+export function boxShadowPaints(value) {
+  const v = String(value || "").trim();
+  if (!v || v === "none") return false;
+  const layers = v.split(/,(?![^(]*\))/);
+  return layers.some((layer) => {
+    const col = layer.match(/rgba?\(([^)]*)\)/);
+    if (col) {
+      const parts = col[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length > 3 && Number(parts[3]) === 0) return false;
+    } else if (/\btransparent\b/.test(layer)) return false;
+    const lengths = layer.replace(/rgba?\([^)]*\)/g, "").match(/-?\d*\.?\d+px/g) || [];
+    return lengths.some((len) => parseFloat(len) !== 0);
+  });
+}
+
+/**
+ * From computed values read with forced colors off: `bg` is the control's own background colour ("" when it is
+ * transparent), `behind` the first non-transparent background of its ancestors, `bgImage` its background-image. `fill`
+ * is true when the control's fill differs from what is behind it or is a gradient, so the fill is what draws its shape.
+ */
+export function normalBoundaryOf(n = {}) {
+  const rgb = (s) => {
+    const m = String(s || "").match(/rgba?\(([^)]*)\)/);
+    if (!m) return null;
+    const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    return { rgb: p.slice(0, 3).join(","), a: p.length > 3 ? p[3] : 1 };
+  };
+  const ownText = String(n.bg || "").trim();
+  const underText = String(n.behind || "rgb(255, 255, 255)").trim();
+  const own = rgb(ownText);
+  const under = rgb(underText);
+  // Chromium keeps oklch(), lab(), color() and the like in their own notation (Tailwind v4 colours are oklch). Such a
+  // fill cannot be compared channel by channel here, so it counts as drawing the shape unless it is fully transparent
+  // or written exactly like what is behind it.
+  const zeroAlpha = (t) => /\/\s*0(?:\.0+)?%?\s*\)$/.test(t);
+  let fill;
+  if (!ownText || ownText === "transparent") fill = false;
+  else if (own) fill = own.a > 0 && (!under || own.rgb !== under.rgb);
+  else fill = !zeroAlpha(ownText) && ownText !== underText;
+  // Forced colors also sets a background-image that is not a url() to none, so a gradient is a fill that goes away.
+  if (/gradient\(/i.test(String(n.bgImage || ""))) fill = true;
+  return { fill, shadow: boxShadowPaints(n.boxShadow) };
+}
+
 export async function auditForcedColors(page, opts = {}) {
   const savedScroll = await captureScrollPosition(page);
   const violations = [];
@@ -7811,6 +7987,50 @@ export async function auditForcedColors(page, opts = {}) {
   let focusChecked = 0;
 
   try {
+    // Outside forced colors: the background fill of each control, what is behind it, and its box-shadow.
+    const normalRaw = await page
+      .evaluate(() => {
+        const visibleBg = (el) => {
+          const v = getComputedStyle(el).backgroundColor;
+          return /^rgba\([^)]*,\s*0\)$/.test(v) || /\/\s*0(?:\.0+)?%?\s*\)$/.test(v) || v === "transparent" ? "" : v;
+        };
+        const behind = (el) => {
+          for (let n = el.parentElement; n; n = n.parentElement) {
+            const v = visibleBg(n);
+            if (v) return v;
+          }
+          return "rgb(255, 255, 255)";
+        };
+        // The same controls, in the same order and with the same bound, as the forced-colors pass below reads: a page
+        // with thousands of links gets 25 readings, not one per link.
+        const DEV_SEL =
+          "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+        const isVisible = (el) => {
+          if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        };
+        const isDisabled = (el) =>
+          Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || Boolean(el.closest("fieldset[disabled], [aria-disabled='true']"));
+        const sel =
+          'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="combobox"], [role="textbox"], [role="tab"]';
+        const out = {};
+        let idx = 0;
+        for (const el of document.querySelectorAll(sel)) {
+          if (idx >= 25) break;
+          if (!isVisible(el) || isDisabled(el)) continue;
+          const tok = `dsaf-fc-${idx++}`;
+          el.setAttribute("data-dsaf-fc", tok);
+          const cs = getComputedStyle(el);
+          out[tok] = { bg: visibleBg(el), behind: behind(el), boxShadow: cs.boxShadow, bgImage: cs.backgroundImage };
+        }
+        return out;
+      })
+      .catch(() => ({}));
+    const normalByTok = Object.fromEntries(Object.entries(normalRaw || {}).map(([tok, n]) => [tok, normalBoundaryOf(n)]));
+
     await page.emulateMedia({ forcedColors: "active" });
     await page.waitForTimeout(40);
 
@@ -7858,7 +8078,8 @@ export async function auditForcedColors(page, opts = {}) {
         const role = (el.getAttribute("role") || "").toLowerCase();
         const isPlainLink = tag === "a" && !role;
         const metrics = readBorderAndOutline(getComputedStyle(el));
-        const tok = `dsaf-fc-${idx++}`;
+        // Keep the token the forced-colors-off pass gave the element, so its reading there can be joined.
+        const tok = el.getAttribute("data-dsaf-fc") || `dsaf-fc-f${idx++}`;
         el.setAttribute("data-dsaf-fc", tok);
         const label = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || tag).trim().slice(0, 36);
         controls.push({
@@ -7878,12 +8099,14 @@ export async function auditForcedColors(page, opts = {}) {
 
     for (const c of restSnap) {
       controlsChecked++;
-      if (!c.isPlainLink && !c.rest.hasBorder && !c.rest.hasOutline && !isUaPaintedNativeControl(c)) {
+      const normal = normalByTok[c.tok];
+      if (lostForcedColorsBoundary({ ...c, normal })) {
+        const drawnBy = !normal ? "" : normal.fill ? " is drawn by its background fill and" : " is drawn by its box-shadow and";
         violations.push({
           kind: "missing-control-border",
           tag: c.tag,
           label: c.label,
-          message: `Interactive control ${c.tag}("${c.label}") loses both border and outline under forced-colors: active (use border: 1px solid transparent).`,
+          message: `Interactive control ${c.tag}("${c.label}")${drawnBy} has no border or outline under forced-colors: active, which repaints fills in system colours and drops shadows (use border: 1px solid transparent).`,
         });
       }
     }
@@ -11737,6 +11960,9 @@ async function runSelfTest() {
     canonFilePath,
     captureStabilizedScreenshot,
     chromiumLaunchOptions,
+    formatInspectTextLine,
+    formatRuntimeTextLines,
+    writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
     collectHtmlFiles,
@@ -11772,6 +11998,9 @@ async function runSelfTest() {
     isDisallowedPrivateHost,
     isMobileTargetClipped,
     isUaPaintedNativeControl,
+    lostForcedColorsBoundary,
+    boxShadowPaints,
+    normalBoundaryOf,
     loadPeer,
     mergeStateFindings,
     NAV_POLICY_NOTE,
@@ -12196,6 +12425,10 @@ async function main() {
       if (gitRoot) guardSet.add(resolve(gitRoot));
     };
     if (args.rootDir) addGuardRoot(args.rootDir);
+    // The cwd is usually the checkout being audited (always, for a URL target), so an output path inside it may not
+    // leave it through a directory symlink the repository committed (`--out reports/x.json`, reports -> /elsewhere).
+    // A path outside the cwd and the targets is the user's own choice and is not restricted.
+    addGuardRoot(process.cwd());
     for (const rawT of [...targets, ...urlsOrFiles]) {
       if (/^(?:https?|data):/i.test(rawT)) continue;
       let fsT = null;
@@ -12312,15 +12545,8 @@ async function main() {
     }
     if (args.json) {
       process.stdout.write(outStr);
-    } else if (inspRes.found) {
-      const patchNote = inspRes.patchPreview
-        ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
-        : "";
-      console.log(
-        `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
-      );
     } else {
-      console.log(`DSAF INSPECT ${escCtl(inspRes.selector)}: NOT FOUND`);
+      console.log(formatInspectTextLine(inspRes));
     }
     return exitAfterStdoutFlush(inspRes.found ? 0 : 1);
   }
@@ -13760,45 +13986,69 @@ async function main() {
   if (args.json) {
     process.stdout.write(outJson);
   } else {
-    for (const f of report.files) {
-      console.log(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
-      for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) console.log(`  ${escCtl(n)}`);
-      if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
-      if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
-      if (f.screenshot) console.log(`  screenshot: ${escCtl(f.screenshot)}`);
-      if (f.reducedMotion) console.log(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
-      if (f.disabledAudit) console.log(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
-      if (f.forcedColors) console.log(`  forcedColors: ${f.forcedColors.passed ? "PASS" : "FAIL"} (controls=${f.forcedColors.controlsChecked}, focus=${f.forcedColors.focusChecked})`);
-      if (f.modalEscapeStack) console.log(`  modalEscapeStack: ${f.modalEscapeStack.passed ? "PASS" : "FAIL"} (dialogs=${f.modalEscapeStack.dialogsTested})`);
-      if (f.wcag22Probes) console.log(`  wcag22Probes: ${f.wcag22Probes.passed ? "PASS" : "FAIL"} (findings=${f.wcag22Probes.findings.length})`);
-      if (f.craftQuality || f.slopScore) console.log(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
-      if (f.brandDrift) console.log(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
-      for (const pb of f.pixelBehind) {
-        console.log(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
-      }
-      for (const c of f.checks) {
-        console.log(
-          `  [${c.state}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
-        );
-      }
-    }
-    if (report.wiringDiff) {
-      console.log(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${escCtl(JSON.stringify(report.wiringDiff.dropped))}`);
-    }
-    if (report.screenshotDiff) {
-      console.log(
-        `SCREENSHOT DIFF: ${report.screenshotDiff.passed ? "PASS" : "FAIL"} | diffPct=${report.screenshotDiff.diffPct}% (threshold=${report.screenshotDiff.thresholdPct}%, sizeMismatch=${report.screenshotDiff.sizeMismatch})`
-      );
-    }
-    if (report.multiPageConsistency && report.multiPageConsistency.routesCompared >= 2) {
-      console.log(`MULTI-PAGE CONSISTENCY: ${report.multiPageConsistency.consistencyScore}/100 (${report.multiPageConsistency.grade})`);
-    }
-    if (report.lighthouse) {
-      console.log(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
-    }
-    console.log(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
+    for (const line of formatRuntimeTextLines(report)) console.log(line);
   }
   return exitAfterStdoutFlush(gateFailed ? 1 : 0);
+}
+
+/** The one-line `dsaf runtime --inspect` text summary; the selector and tag are escaped like the runtime report lines. */
+export function formatInspectTextLine(inspRes) {
+  if (!inspRes?.found) return escCtl(`DSAF INSPECT ${escCtl(inspRes?.selector)}: NOT FOUND`);
+  const patchNote = inspRes.patchPreview
+    ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
+    : "";
+  return escCtl(
+    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
+  );
+}
+
+/**
+ * The `dsaf runtime` text report, one entry per stdout line. Page-controlled strings (file names, labels, accessible
+ * names, clipped-target text, axe ids, notes) are passed through escCtl one by one, so no line can carry a raw
+ * CR / LF / ESC / C1 byte from the page or start a GitHub workflow command. `--json` output is JSON.stringify'd instead.
+ */
+export function formatRuntimeTextLines(report) {
+  const out = [];
+  for (const f of report.files) {
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
+    if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
+    if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
+    if (f.screenshot) out.push(`  screenshot: ${escCtl(f.screenshot)}`);
+    if (f.reducedMotion) out.push(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
+    if (f.disabledAudit) out.push(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
+    if (f.forcedColors) out.push(`  forcedColors: ${f.forcedColors.passed ? "PASS" : "FAIL"} (controls=${f.forcedColors.controlsChecked}, focus=${f.forcedColors.focusChecked})`);
+    if (f.modalEscapeStack) out.push(`  modalEscapeStack: ${f.modalEscapeStack.passed ? "PASS" : "FAIL"} (dialogs=${f.modalEscapeStack.dialogsTested})`);
+    if (f.wcag22Probes) out.push(`  wcag22Probes: ${f.wcag22Probes.passed ? "PASS" : "FAIL"} (findings=${f.wcag22Probes.findings.length})`);
+    if (f.craftQuality || f.slopScore) out.push(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
+    if (f.brandDrift) out.push(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
+    for (const pb of f.pixelBehind) {
+      out.push(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
+    }
+    for (const c of f.checks) {
+      out.push(
+        `  [${escCtl(c.state)}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
+      );
+    }
+  }
+  if (report.wiringDiff) {
+    out.push(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${escCtl(JSON.stringify(report.wiringDiff.dropped))}`);
+  }
+  if (report.screenshotDiff) {
+    out.push(
+      `SCREENSHOT DIFF: ${report.screenshotDiff.passed ? "PASS" : "FAIL"} | diffPct=${report.screenshotDiff.diffPct}% (threshold=${report.screenshotDiff.thresholdPct}%, sizeMismatch=${report.screenshotDiff.sizeMismatch})`
+    );
+  }
+  if (report.multiPageConsistency && report.multiPageConsistency.routesCompared >= 2) {
+    out.push(`MULTI-PAGE CONSISTENCY: ${report.multiPageConsistency.consistencyScore}/100 (${report.multiPageConsistency.grade})`);
+  }
+  if (report.lighthouse) {
+    out.push(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
+  }
+  out.push(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
+  // Each value above is escaped on its own; escaping the whole line again is idempotent and keeps any field added
+  // later from reaching the terminal raw.
+  return out.map(escCtl);
 }
 
 if (isDirectCliEntry(import.meta.url)) {

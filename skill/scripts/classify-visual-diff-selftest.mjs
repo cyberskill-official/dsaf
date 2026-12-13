@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export function runSelfTest({
   CLASSIFY_MODULE_URL,
@@ -340,6 +341,14 @@ export function runSelfTest({
       writeFileSync(join(bareTrap, "config"), `[core]\n\tbare = true\n\tfsmonitor = "${evilShGit}"\n`);
       assert.throws(() => runGitDiff(bareTrap, "HEAD"), /git diff failed/);
       assert.equal(existsSync(evilSentinel), false, "runGitDiff must not run inside implicit bare repo");
+      // Issue 8: filters, a submodule's own config and bare repositories that switch core.bare off.
+      const fx = buildHostileGitFixtures(join(scratch, "hostile-git"));
+      if (fx) {
+        assert.match(runGitDiff(fx.normal, "main"), /^\+\.b \{ margin: 3px; \}$/m);
+        runGitDiff(fx.superproject, "HEAD");
+        for (const dir of [fx.bareSelf, fx.embeddedBare]) assert.throws(() => runGitDiff(dir, "HEAD"), /git diff failed/);
+        assert.deepEqual(fx.markers(), [], `runGitDiff runs no repository setting: ${fx.markers()}`);
+      }
     }
 
     const selfScript = fileURLToPath(CLASSIFY_MODULE_URL);
