@@ -4348,7 +4348,9 @@ export function findAtApplyOutlineRemovals(body) {
 
 // dsaf/no-outline-none-naked: visible focus indicators other than a ring, outline or border. A focused (or
 // roving-focus highlighted) state that changes the background, adds an underline or a box shadow is a visible
-// indicator; a text color change alone is not.
+// indicator; a text color change alone is not. Plain CSS follows the same rule for the background through
+// hasFocusBackgroundIndicator (a `:focus` / `:focus-visible` rule whose background draws a colour that differs from the
+// element's own background).
 const TW_ALT_FOCUS_STATE_COND_RE =
   /^data-(?:\[\s*(?:highlighted|focus|focused|focus-visible)(?:\s*=\s*["']?true["']?)?\s*\]|highlighted|focus|focused|focus-visible)$/i;
 const TW_ALT_FOCUS_SHADOW_CORE_RE = /^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?$/i;
@@ -6791,7 +6793,42 @@ function scanClassHelperCalls(attrScan) {
       }
       return slotNames;
     };
-    const scanCvaVariantArg = (ns, ne, baseSib, isTopConfig = false, mapDepth = 0, tvSlotInfo = null, baseAltGroups = []) => {
+    // dsaf/no-outline-none-naked: a cva()/tv() variant key that has a default in `defaultVariants` always adds exactly
+    // one of its values to the base classes, so the values form an alternative group for the base: when every value
+    // draws the focus indicator, the base `outline-none` is covered. Keys without a default, slot maps (`slots`,
+    // `extend`) and values that are not plain strings are left out. A key with a single value is listed twice so it
+    // keeps the two-branch group form the outline analysis expects.
+    const collectDefaultVariantAltGroups = (cfgEnts) => {
+      const variantsEnt = cfgEnts.find((e) => e.rawKey === "variants");
+      const defaultsEnt = cfgEnts.find((e) => e.rawKey === "defaultVariants");
+      if (!variantsEnt || !defaultsEnt || cfgEnts.some((e) => e.rawKey === "slots" || e.rawKey === "extend")) return [];
+      const objEnts = (ent) => {
+        const [ol, or] = unwrapCvaSpan(ent.cIdx + 1, ent.eR);
+        return ol < or && attrScan.s[ol] === "{" && findBalancedDelimEnd(ol, "{", "}") === or - 1 ? collectStaticObjEntries(ol, or) : null;
+      };
+      const defaults = objEnts(defaultsEnt);
+      const variants = objEnts(variantsEnt);
+      if (!defaults || !variants) return [];
+      const defaultKeys = new Set(
+        defaults.filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim())).map((d) => d.rawKey)
+      );
+      const groups = [];
+      for (const vEnt of variants) {
+        if (!defaultKeys.has(vEnt.rawKey)) continue;
+        const values = objEnts(vEnt);
+        if (!values || values.length === 0) continue;
+        const branches = [];
+        for (const valEnt of values) {
+          const [vl, vr] = unwrapCvaSpan(valEnt.cIdx + 1, valEnt.eR);
+          if (vl >= vr || !/["'`]/.test(attrScan.s[vl])) break;
+          branches.push(collectExprLits(vl, vr).filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim());
+        }
+        if (branches.length !== values.length) continue;
+        groups.push(branches.length === 1 ? [branches[0], branches[0]] : branches);
+      }
+      return groups;
+    };
+    const scanCvaVariantArg =(ns, ne, baseSib, isTopConfig = false, mapDepth = 0, tvSlotInfo = null, baseAltGroups = []) => {
       const [l, r] = unwrapCvaSpan(ns, ne);
       if (l >= r) return;
       if (attrScan.s[l] === "{" && findBalancedDelimEnd(l, "{", "}") === r - 1) {
@@ -6866,7 +6903,7 @@ function scanClassHelperCalls(attrScan) {
             const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
             const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
             const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-            if (baseGroup.length > 0) emitExprLits(baseGroup, "");
+            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts));
             if (options.includeAllCvaArgs) {
               const slotNames = extractTvSlotNames(topEnts.find((e) => e.rawKey === "slots"));
               const hasExtend = topEnts.some((e) => e.rawKey === "extend");
@@ -6894,7 +6931,11 @@ function scanClassHelperCalls(attrScan) {
         const baseGroup = args.length > 0 ? collectExprLits(args[0][0], args[0][1]) : [];
         const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
         const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-        if (baseGroup.length > 0) emitExprLits(baseGroup, "");
+        if (baseGroup.length > 0) {
+          const [cl, cr] = args.length > 1 ? unwrapCvaSpan(args[1][0], args[1][1]) : [0, 0];
+          const cfgIsObj = cl < cr && attrScan.s[cl] === "{" && findBalancedDelimEnd(cl, "{", "}") === cr - 1;
+          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr)) : []);
+        }
         for (const [as, ae] of args.slice(1)) {
           scanCvaVariantArg(as, ae, baseUncond, true, 0, null, baseAltGroups);
         }
@@ -9802,6 +9843,105 @@ export function createPseudoFocusIndicatorIndex(cssBlocks) {
       branches.every((br) => /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(br) && (covered.get(br) || []).some((cand) => condsCover(cand, blk)))
     );
   };
+}
+
+/**
+ * dsaf/no-outline-none-naked: a `:focus` / `:focus-visible` rule that removes the outline and changes the background
+ * to a colour that draws something is a visible indicator, the same as `focus:bg-*` on the Tailwind path. Every comma
+ * branch must carry the focus state on its subject (`:hover` branches and `:focus-within` do not count). The winning
+ * top-level `background-color` / `background` declaration must hold a colour: not transparent, inherit, initial,
+ * unset, revert or none, no zero alpha, and for the shorthand an actual colour token (an image or gradient alone does
+ * not count). When `siblingBlocks` (the rule blocks of the same file) contain the same selector without the focus
+ * pseudo-class, under conditions the focus rule also has, setting the identical value, nothing changes on focus and the
+ * rule still fails. Whether that background has enough contrast is left to the contrast rules.
+ */
+const FOCUS_BG_NO_DRAW_RE = /^(?:transparent|inherit|initial|unset|revert|revert-layer|none)$/i;
+const FOCUS_BG_NON_COLOR_KW_RE =
+  /^(?:none|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|border-box|padding-box|content-box|text|[-+]?[\d.]+[a-z%]*)$/i;
+const FOCUS_BG_COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var)\(/i;
+function topLevelCssDeclText(body) {
+  const masked = maskCssQuotedStringsPreservingLines(String(body || ""));
+  let out = "";
+  let depth = 0;
+  for (const c of masked) {
+    if (c === "{") depth++;
+    out += depth > 0 && c !== "\n" ? " " : c;
+    if (c === "}" && depth > 0) depth--;
+  }
+  return out;
+}
+function lastTopLevelBackgroundDecl(body) {
+  let win = null;
+  for (const m of topLevelCssDeclText(body).matchAll(/(?<![a-zA-Z0-9_$@-])(background|background-color)\s*:\s*([^;{}]+)/gi)) {
+    const imp = /!\s*important\b/i.test(m[2]);
+    if (!win || imp || !win.imp) win = { prop: m[1].toLowerCase(), val: m[2].replace(/!\s*important\b/gi, "").trim(), imp };
+  }
+  return win;
+}
+function backgroundDeclDrawsColor(decl) {
+  const raw = String(decl?.val || "").trim();
+  if (!raw || hasZeroAlphaColor(raw)) return false;
+  const toks = [];
+  let cur = "";
+  let depth = 0;
+  for (const c of raw) {
+    if (c === "(") depth++;
+    if (c === ")" && depth > 0) depth--;
+    if (depth === 0 && /[\s,/]/.test(c)) {
+      if (cur) toks.push(cur);
+      cur = "";
+    } else {
+      cur += c;
+    }
+  }
+  if (cur) toks.push(cur);
+  if (toks.length === 0 || toks.every((t) => FOCUS_BG_NO_DRAW_RE.test(t))) return false;
+  if (decl.prop === "background-color") return toks.length === 1;
+  return toks.some(
+    (t) =>
+      /^#[0-9a-f]{3,8}$/i.test(t) ||
+      /^currentcolor$/i.test(t) ||
+      FOCUS_BG_COLOR_FN_RE.test(t) ||
+      (/^[a-z]+$/i.test(t) && !FOCUS_BG_NO_DRAW_RE.test(t) && !FOCUS_BG_NON_COLOR_KW_RE.test(t))
+  );
+}
+export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks = [], blk = null) {
+  const FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/gi;
+  const branches = splitTopLevelCommas(String(selector || "")).map((s) => s.trim()).filter(Boolean);
+  if (branches.length === 0) return false;
+  if (!branches.every((b) => new RegExp(FOCUS_RE.source, "i").test(stripNotPseudo(extractSubjectSelector(b))))) return false;
+  const focusConds = new Set(Array.isArray(blk?.conditions) ? blk.conditions : []);
+  const siblings = Array.isArray(siblingBlocks) ? siblingBlocks : [];
+  // Rules with the same focus selector cascade together: the winning background over all of them (in document order)
+  // is what shows on focus, and one of them that sets a background drawing nothing (under any condition) defeats it.
+  const selKey = (sel) => splitTopLevelCommas(String(sel || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean).sort().join(",");
+  const ownKey = selKey(selector);
+  const sameSel = blk && siblings.includes(blk) ? siblings.filter((o) => o && !o.inKeyframes && !o.inStartingStyle && selKey(o.resolvedSelector || o.selector) === ownKey) : [];
+  let decl = null;
+  for (const o of sameSel.length > 0 ? sameSel : [null]) {
+    const oConds = Array.isArray(o?.conditions) ? o.conditions : [];
+    const d = lastTopLevelBackgroundDecl(o === null || o === blk ? body : o.body);
+    if (!d) continue;
+    if (!oConds.every((c) => focusConds.has(c))) {
+      if (!backgroundDeclDrawsColor(d)) return false;
+      continue;
+    }
+    if (!decl || d.imp || !decl.imp) decl = d;
+  }
+  if (!decl || !backgroundDeclDrawsColor(decl)) return false;
+  const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const baseKeys = new Set(branches.map((b) => normalizeCssSelectorCase(b.replace(FOCUS_RE, "").trim())).filter(Boolean));
+  let baseVal = null;
+  for (const other of Array.isArray(siblingBlocks) ? siblingBlocks : []) {
+    if (!other || other === blk || other.inKeyframes || other.inStartingStyle) continue;
+    const otherConds = Array.isArray(other.conditions) ? other.conditions : [];
+    if (!otherConds.every((c) => focusConds.has(c))) continue;
+    const otherBranches = splitTopLevelCommas(String(other.resolvedSelector || other.selector || "")).map((s) => normalizeCssSelectorCase(s.trim()));
+    if (!otherBranches.some((ob) => baseKeys.has(ob))) continue;
+    const od = lastTopLevelBackgroundDecl(other.body);
+    if (od) baseVal = od.val;
+  }
+  return baseVal === null || norm(baseVal) !== norm(decl.val);
 }
 
 // createFocusSafetyChecker helpers: selector normalization and branch memos, block order and outline suppression,
@@ -16581,6 +16721,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
       const hasReplacement =
         hasVisibleFocusIndicator(focusBody, effSelector, borderSupp) ||
+        hasFocusBackgroundIndicator(focusBody, effSelector, checkOpts?.siblingBlocks, blk) ||
         (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk));
       if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
         findings.push({
@@ -16903,7 +17044,7 @@ function scanCssSlicesFloor(ctx) {
     const pseudoFocusIndicator = createPseudoFocusIndicatorIndex(cssBlocks);
     for (const blk of cssBlocks) {
       const effSelector = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator });
+      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, siblingBlocks: cssBlocks });
     }
   }
 }
@@ -17004,6 +17145,175 @@ function scanTailwindFloor(ctx) {
       });
     });
   };
+  // A focus indicator supplied by a companion of the element that drops its outline (see hasCompanionFocusIndicator).
+  // An indicator token draws something visible: a ring or outline, a background colour, an underline or a shadow.
+  const isVisibleIndicatorTok = (tok) => {
+    const parts = splitTwTokenParts(tok);
+    return parts.valid && !isInvisibleTwFocusUtility(tok) && (twVisibleRingCoreRe.test(parts.core) || isTwAltFocusIndicatorCore(parts.core));
+  };
+  const condsWithin = (info, rem) => [...info.condPrefixes].every((c) => rem.condPrefixes.has(c));
+  const textOfAttr = (a) => scanTwFloorSpan(a);
+  let elementTree = null;
+  // Element extents of the markup: parent element and the end of each element, from open tags and close tags.
+  const getElementTree = () => {
+    if (elementTree) return elementTree;
+    const openTags = [...(markupCtx?.openTags || [])].sort((a, b) => a.start - b.start);
+    const skipSpans = mergeSortedSpans([...(markupCtx?.jsStringSpans || []), ...openTags.flatMap((t) => t.attrValueSpans || [])]);
+    const events = openTags.map((t) => ({ pos: t.start, open: t }));
+    if (nonStyleClean.includes("</")) {
+      for (const cm of nonStyleClean.matchAll(A11Y_CLOSE_TAG_RE)) {
+        if (!isOffsetInSortedSpans(cm.index, skipSpans)) events.push({ pos: cm.index, close: String(cm[1] || "").toLowerCase(), end: cm.index + cm[0].length });
+      }
+    }
+    events.sort((a, b) => a.pos - b.pos);
+    const info = new Map();
+    const stack = [];
+    for (const ev of events) {
+      if (ev.open) {
+        const t = ev.open;
+        const parentTag = stack.length > 0 ? stack[stack.length - 1].tag : null;
+        const isVoid = t.selfClosing || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
+        const node = { tag: t, parent: parentTag, end: t.end, closed: isVoid };
+        info.set(t, node);
+        if (!isVoid) stack.push({ tag: t, end: Infinity, name: String(t.tag || "").toLowerCase() });
+      } else {
+        const at = stack.map((s) => s.name).lastIndexOf(ev.close);
+        if (at === -1) continue;
+        while (stack.length > at) {
+          const top = stack.pop();
+          const node = info.get(top.tag);
+          node.end = ev.end;
+          node.closed = true;
+        }
+      }
+    }
+    elementTree = { info, attrsByTag: new Map() };
+    for (const a of extractedAttrs) {
+      if (a.unconditional === false) continue;
+      const owner = innermostOpenTagAt(markupCtx?.openTags || [], a.contentStart);
+      if (!owner || !info.has(owner)) continue;
+      if (!elementTree.attrsByTag.has(owner)) elementTree.attrsByTag.set(owner, []);
+      elementTree.attrsByTag.get(owner).push(a);
+    }
+    return elementTree;
+  };
+  const tagTokens = (tree, tag) => (tree.attrsByTag.get(tag) || []).flatMap((a) => scanTwTokensWithOffsets(textOfAttr(a)).map(({ tok }) => tok));
+  // Companion class: a plain class on the element whose definition in this file's stylesheets or in the analysed
+  // design-system CSS (`--ds-css`) draws the focus indicator. Every unconditional `.name` / `@utility name` block that
+  // uses `@apply` must supply one, or an unconditional `.name:focus` / `.name:focus-visible` rule must draw one. A
+  // definition may sit under one theme class (`.style-nova .name`), the scope the whole design system lives in.
+  const companionCache = new Map();
+  let companionBlocks = null;
+  const isFocusCompanionClass = (name, allowWrapper) => {
+    if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(name)) return false;
+    const cacheKey = `${name}\0${allowWrapper ? 1 : 0}`;
+    if (companionCache.has(cacheKey)) return companionCache.get(cacheKey);
+    companionBlocks ||= [...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks];
+    const blocks = companionBlocks;
+    const applyDefs = [];
+    let focusRule = false;
+    const defRe = new RegExp(`^(?:\\.[A-Za-z0-9_-]+ )?\\.${name}$`);
+    const focusRe = new RegExp(`^(?:\\.[A-Za-z0-9_-]+ )?\\.${name}:focus(?:-visible)?$`);
+    for (const b of blocks) {
+      if (!b || b.inKeyframes || b.inStartingStyle || (Array.isArray(b.conditions) && b.conditions.length > 0)) continue;
+      const sel = String(b.resolvedSelector || b.selector || "").trim().replace(/\s+/g, " ");
+      if (!sel.includes(name)) continue;
+      if (sel === `@utility ${name}` || defRe.test(sel)) {
+        const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
+        if (applies.length > 0) applyDefs.push(applies.join(" "));
+      } else if (focusRe.test(sel)) {
+        if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) focusRule = true;
+      }
+    }
+    const defCovers = (txt) =>
+      !analyzeTailwindOutline("outline-none", txt).naked ||
+      (allowWrapper &&
+        scanTwTokensWithOffsets(txt).some(({ tok }) => splitTailwindVariants(tok).focusKind === "has-focus" && isVisibleIndicatorTok(tok)));
+    const found = focusRule || (applyDefs.length > 0 && applyDefs.every(defCovers));
+    companionCache.set(cacheKey, found);
+    return found;
+  };
+  /**
+   * dsaf/no-outline-none-naked: the indicator of an element that drops its outline can come from a companion on the
+   * same element or right next to it in the same template:
+   * - its own class list draws a ring under `has-[...:focus-visible]` and the element is a native element that cannot
+   *   take focus itself (a wrapper around the focusable control);
+   * - a plain companion class on the same class list (isFocusCompanionClass);
+   * - its direct parent element draws one under `focus-within:` or `has-[...:focus...]:`;
+   * - it is a `group` (or `group/name`) and an element inside it draws one under `group-focus[-visible][/name]:`;
+   * - it is a `peer` (or `peer/name`) and a later sibling draws one under `peer-focus[-visible][/name]:`.
+   * Only unconditional class lists count, and the indicator must not need a condition the removal does not have.
+   */
+  const hasCompanionFocusIndicator = (attr, mainText, siblingText, uncovered) => {
+    if (!Array.isArray(uncovered) || uncovered.length === 0) return false;
+    if (uncovered.some((u) => u.relScope !== null || (u.targetPrefixes && u.targetPrefixes.size > 0))) return false;
+    if (uncovered.some((u) => u.focusKind !== null && u.focusKind !== "focus" && u.focusKind !== "focus-visible")) return false;
+    const ownToks = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)].map(({ tok }) => tok);
+    const coversAll = (pred) => uncovered.every((rem) => ownToksOrOther.some((tok) => pred(tok, rem)));
+    let ownToksOrOther = ownToks;
+    const hasTags = Boolean(markupCtx && Array.isArray(markupCtx.openTags) && markupCtx.openTags.length > 0);
+    const owner = hasTags ? innermostOpenTagAt(markupCtx.openTags, attr.contentStart) : null;
+    // `has-[...:focus-visible]` never matches the element itself, so it only stands in for a wrapper that cannot take
+    // focus: a native element that is not focusable and has no tabindex or contenteditable (not a component).
+    const isPlainWrapper =
+      Boolean(owner) &&
+      /^[a-z]/.test(owner.rawTag || "") &&
+      !/^(?:a|button|input|select|textarea|summary|iframe|audio|video|details|embed|object|area)$/.test(owner.tag || "") &&
+      !/\s(?:tabindex|tabIndex|contenteditable|contentEditable)\b/.test(nonStyleClean.slice(owner.start, owner.end));
+    const companion = (tok, rem) => {
+      const parts = splitTwTokenParts(tok);
+      const info = splitTailwindVariants(tok);
+      return parts.valid && info.focusKind === null && info.relScope === null && condsWithin(info, rem) && isFocusCompanionClass(parts.core, isPlainWrapper);
+    };
+    if (coversAll(companion)) return true;
+    const tree = owner ? getElementTree() : null;
+    const node = tree?.info.get(owner);
+    if (!node) return false;
+    const selfWrapper = (tok, rem) => {
+      const info = splitTailwindVariants(tok);
+      return info.focusKind === "has-focus" && info.relScope === null && info.targetPrefixes.size === 0 && condsWithin(info, rem) && isVisibleIndicatorTok(tok);
+    };
+    if (isPlainWrapper && coversAll(selfWrapper)) return true;
+    const relIndicator = (scope) => (tok, rem) => {
+      const info = splitTailwindVariants(tok);
+      return (
+        (info.focusKind === "focus" || info.focusKind === "focus-visible") &&
+        info.relScope === scope &&
+        info.targetPrefixes.size === 0 &&
+        condsWithin(info, rem) &&
+        isVisibleIndicatorTok(tok)
+      );
+    };
+    if (node.parent) {
+      ownToksOrOther = tagTokens(tree, node.parent);
+      const parentWrapper = (tok, rem) => {
+        const info = splitTailwindVariants(tok);
+        return (
+          (info.focusKind === "focus-within" || info.focusKind === "has-focus") &&
+          info.relScope === null &&
+          info.targetPrefixes.size === 0 &&
+          condsWithin(info, rem) &&
+          isVisibleIndicatorTok(tok)
+        );
+      };
+      if (coversAll(parentWrapper)) return true;
+    }
+    const ownCores = new Set(ownToks.map((tok) => splitTwTokenParts(tok)).filter((p) => p.valid).map((p) => p.core));
+    for (const scope of [...ownCores].filter((c) => /^(?:group|peer)(?:\/[A-Za-z0-9_-]+)?$/.test(c))) {
+      const isGroup = scope.startsWith("group");
+      if (isGroup ? !node.closed : !node.parent) continue;
+      const others = [];
+      for (const [tag, other] of tree.info) {
+        if (tag === owner) continue;
+        const inside = tag.start >= owner.end && tag.start < node.end;
+        const laterSibling = other.parent === node.parent && tag.start >= node.end;
+        if (isGroup ? inside : laterSibling) others.push(tag);
+      }
+      ownToksOrOther = others.flatMap((tag) => tagTokens(tree, tag));
+      if (coversAll(relIndicator(scope))) return true;
+    }
+    return false;
+  };
   for (let si = 0; si < extractedAttrs.length; si++) {
     const attr = extractedAttrs[si];
     const decMap = twDecMaps[si];
@@ -17020,7 +17330,12 @@ function scanTailwindFloor(ctx) {
         )
       : undefined;
     const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings, "", { siblingAltGroups: maskedAltGroups });
-    if (twOut.hasRemoval && twOut.naked && !hasFocusConditionalRingSibling(attr, twOut.uncovered)) {
+    if (
+      twOut.hasRemoval &&
+      twOut.naked &&
+      !hasFocusConditionalRingSibling(attr, twOut.uncovered) &&
+      !hasCompanionFocusIndicator(attr, maskedContent, maskedSiblings, twOut.uncovered)
+    ) {
       findings.push({
         file: filePath,
         line: offsetToLine(nonStyleClean, attr.contentStart + mapRawTokOff(decMap, twOut.firstRemoval.tokIdx)),
@@ -19031,6 +19346,7 @@ function createCssInJsObjectScanners(styleScan) {
               const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
               if (
                 hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) ||
+                hasFocusBackgroundIndicator(entSelfBody, node.selector) ||
                 safeFromTree(node.selector, blkObj) ||
                 hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
               ) {
@@ -19109,7 +19425,7 @@ function createCssInJsObjectScanners(styleScan) {
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks: cBlocks });
     }
     return cBlocks;
   };
@@ -19377,7 +19693,7 @@ function createCssTemplateScanner(styleScan) {
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks: cBlocks });
     }
     for (const meta of tplExprMeta) {
       const rawExpr = styleScan.nonStyleClean.slice(meta.es + 2, meta.ee - 1);
@@ -19468,7 +19784,7 @@ function createCssTemplateScanner(styleScan) {
                     : `${propName}: ${composedVal};`;
                 const evalBlk = { ...containingBlk, body: evalBody };
                 const borderSupp = safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(effSel, evalBlk) : {};
-                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !safeFocus(effSel, evalBlk)) {
+                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel) && !safeFocus(effSel, evalBlk)) {
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),

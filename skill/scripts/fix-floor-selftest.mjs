@@ -202,7 +202,8 @@ export function runSelfTest({
       [
         ".r4-no-semi:focus-visible { outline: 0 solid var(--ring) }",
         "#main-content:focus { outline: none; } .r4-bad:focus { outline: none; }",
-        ".r4-card:focus { background: var(--focus-bg); outline: none; }",
+        ".r4-card:focus { color: var(--focus-fg); outline: none; }",
+        ".r4-bg:focus { background: var(--focus-bg); outline: none; }",
       ].join("\n")
     );
     writeFileSync(
@@ -219,8 +220,11 @@ export function runSelfTest({
     assert.doesNotMatch(r4CssAfter, /var\(--ring\)/, "Compound outline without semicolon must not leave trailing var(--ring)");
     assert.match(r4CssAfter, /#main-content:focus\s*\{\s*outline:\s*none;\s*\}/, "Safe #main-content:focus on same line must remain untouched");
     assert.match(r4CssAfter, /\.r4-bad:focus:not\(:focus-visible\)/, "Flagged .r4-bad:focus on same line must scope safely");
-    assert.match(r4CssAfter, /\.r4-card:focus\s*\{\s*background:\s*var\(--focus-bg\)/, "Non-outline :focus declaration must preserve :focus selector");
+    assert.match(r4CssAfter, /\.r4-card:focus\s*\{\s*color:\s*var\(--focus-fg\)/, "Non-outline :focus declaration must preserve :focus selector");
     assert.match(r4CssAfter, /\.r4-card:focus-visible\s*\{[\s\S]*outline:\s*2px solid/, ".r4-card must gain :focus-visible outline rule");
+    // A focus background change is the indicator (dsaf/no-outline-none-naked does not report it), so fix leaves it alone.
+    assert.match(r4CssAfter, /\.r4-bg:focus \{ background: var\(--focus-bg\); outline: none; \}/, ".r4-bg focus background rule must stay untouched");
+    assert.doesNotMatch(r4CssAfter, /\.r4-bg:focus-visible/, ".r4-bg must not gain a :focus-visible outline rule");
     const r4TsxAfter = readFileSync(r4Tsx, "utf8");
     assert.match(r4TsxAfter, /!transition-colors/, "!transition-all must fix to !transition-colors");
     assert.match(r4TsxAfter, /!w-full/, "!w-[100vw] must fix to !w-full");
@@ -566,7 +570,7 @@ export function runSelfTest({
     mkdirSync(join(r18RevDir, "src"), { recursive: true });
     writeFileSync(
       join(r18RevDir, "src/focus.css"),
-      ".a:focus-visible { outline: 2px solid blue; }\n.a:focus { background: #eee; outline: none; }\n"
+      ".a:focus-visible { outline: 2px solid blue; }\n.a:focus { color: #333; outline: none; }\n"
     );
     const r18RevPlan = planFloorFixes(r18RevDir);
     assert.equal(r18RevPlan.beforeFloor, 1);
@@ -990,7 +994,7 @@ export function runSelfTest({
 
     // Round 42 (R41-A2-M4 deduplicate repeated scheduled :focus-visible fallback + R41-A2-M3 external partial @layer topo order):
     const r42MultiCss = join(r41FixDir, "multi-nonrewritable.css");
-    writeFileSync(r42MultiCss, ".btn:focus { color: red; outline: none; }\n.btn:focus { background: blue; outline: none; }\n");
+    writeFileSync(r42MultiCss, ".btn:focus { color: red; outline: none; }\n.btn:focus { color: blue; outline: none; }\n");
     const r42MultiApply = applyFloorFixes(r42MultiCss, { dryRun: false });
     assert.equal(r42MultiApply.afterFloor, 0, "R42 A2-M4: multiple non-rewritable :focus rules must fix cleanly");
     assert.equal(r42MultiApply.manualSkipped.length, 0, "R43 A2-L1: coalesced fallback must credit all inherited lines in patchedCounts");
@@ -1749,7 +1753,7 @@ export function runSelfTest({
           ".btn:focus { color: red; outline: none; }",
           "</style>",
           "<style>",
-          ".btn:focus { background: blue; outline: none; }",
+          ".btn:focus { color: blue; outline: none; }",
           "</style>",
           "",
         ].join("\n")

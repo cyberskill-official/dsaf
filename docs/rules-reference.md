@@ -72,7 +72,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/no-hidden-at-rest`](#no-hidden-at-rest) | `error` | `css`, `jsx`, `html` | `always` | Reveal container ships invisible (opacity: 0) at rest. **Fix:** Render visible by default and gate reveal hiding behind .js or @starting-style. |
 | [`dsaf/no-hover-on-disabled`](#no-hover-on-disabled) | `error` | `css`, `jsx`, `html` | `always` | Hover styles apply to disabled interactive controls. **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or use Tailwind enabled:hover:*. |
 | [`dsaf/no-layout-transition`](#no-layout-transition) | `error` | `css`, `jsx`, `html` | `always` | Animating layout geometry property (width, height, top, left). **Fix:** Animate transform or opacity instead of layout-reflow properties. |
-| [`dsaf/no-outline-none-naked`](#no-outline-none-naked) | `error` | `css`, `jsx`, `html` | `always` | Focus outline removed without visible replacement ring. **Fix:** Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring. |
+| [`dsaf/no-outline-none-naked`](#no-outline-none-naked) | `error` | `css`, `jsx`, `html` | `always` | Focus outline removed without visible replacement ring. **Fix:** Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus. |
 | [`dsaf/no-transition-all`](#no-transition-all) | `error` | `css`, `jsx`, `html` | `always` | Disallowed transition: all / transition-all. **Fix:** Transition explicit GPU-composited properties (opacity, transform, colors) instead of all. |
 | [`dsaf/registry-schema-invalid`](#registry-schema-invalid) | `error` | `config` | `modeS` | Component registry.json fails schema invariants or references unsafe file paths. **Fix:** Ensure registry.json defines name and items[] with name/type/files[] using safe repo-relative paths. |
 | [`dsaf/regression-detected`](#regression-detected) | `error` | `config` | `always` | Audit scorecard regressed against baseline. **Fix:** Resolve scorecard or floor regressions reported in audit-diff before merging. |
@@ -4130,20 +4130,20 @@ Focus outline removed without visible replacement ring.
 - **Success criteria:** WCAG 2.2 2.4.7 (Level AA)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** Removing the focus outline with no replacement leaves sighted keyboard users unable to see which control has focus.
-- **Fix:** Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring.
+- **Fix:** Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus.
 - **Configure:** `"rules": { "dsaf/no-outline-none-naked": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/no-outline-none-naked/invalid/background-only.css`):
+Invalid (`tests/rules/no-outline-none-naked/invalid/background-hover-only.css`):
 
 ```css
-.btn:focus { outline: none; background: var(--focus-bg); }
+.btn:hover { outline: none; background: #1d4ed8; }
 ```
 
-Valid (`tests/rules/no-outline-none-naked/valid/border-replacement.css`):
+Valid (`tests/rules/no-outline-none-naked/valid/background-color-hex.css`):
 
 ```css
-.btn:focus { outline: none; border: 2px solid var(--ring); }
+.menu-item:focus { outline: none; background-color: #1d4ed8; color: #fff; }
 ```
 
 <a id="no-physical-properties"></a>

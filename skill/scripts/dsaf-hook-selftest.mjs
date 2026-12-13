@@ -3059,9 +3059,15 @@ export function runSelfTest({
       "R53 A2-M1: has-focus:outline-none paired with broader focus-within:ring-2 must pass"
     );
     assert.equal(
-      scanUiContent('<div className="outline-none has-focus-visible:ring-2" />\n', "r53m1e.tsx").counts.floor,
+      scanUiContent('<div tabIndex={0} className="outline-none has-focus-visible:ring-2" />\n', "r53m1e.tsx").counts.floor,
       1,
-      "R53 A2-M1: self outline-none with has-focus-visible:ring-2 must still fail"
+      "R53 A2-M1: self outline-none with has-focus-visible:ring-2 must still fail on a focusable element"
+    );
+    // A native element that cannot take focus is the wrapper of the control that does; its has-focus ring is the indicator.
+    assert.equal(
+      scanUiContent('<div className="outline-none has-focus-visible:ring-2" />\n', "r53m1e2.tsx").counts.floor,
+      0,
+      "R53 A2-M1: has-focus-visible:ring-2 on a non-focusable wrapper covers its outline-none"
     );
     assert.equal(
       scanUiContent('<div className="has-[:focus]:outline-none has-[input:focus-visible]:ring-2" />\n', "r53m1f.tsx").counts.floor,
@@ -7361,6 +7367,94 @@ export function runSelfTest({
         assert.equal(res.counts.floor, 1, `R157 negative (${desc}) expected 1 Floor error: ${JSON.stringify(res.active)}`);
         assert.equal(res.active[0]?.ruleId, "dsaf/no-outline-none-naked", `R157 negative (${desc}) ruleId`);
       }
+    }
+
+    // dsaf/no-outline-none-naked: a CSS focus background change is a replacement indicator (as focus:bg-* is on the
+    // Tailwind path), and a ring supplied by a companion on the same element or next to it in the template counts.
+    {
+      const outlineHits = (src, fn, opts = {}) =>
+        scanUiContent(src, fn, { tier: "floor", ...opts }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+      for (const [src, fn] of [
+        [".a:focus { outline: none; background-color: #1d4ed8; }\n", "fbg-hex.css"],
+        [".a:focus-visible { outline: none; background: rgb(29 78 216); }\n", "fbg-rgb.css"],
+        [".a:focus { outline: none; background: var(--focus-bg); }\n", "fbg-var.css"],
+        [".a:focus { outline: none; background: url(x.png) navy; }\n", "fbg-url-color.css"],
+        [".a { background: white; }\n.a:focus { outline: none; background: navy; }\n", "fbg-differs.css"],
+        [".a { background: white; &:focus-visible { outline: none; background: navy; } }\n", "fbg-nested.scss"],
+        ["const B = styled.button`\n  &:focus { outline: none; background: navy; }\n`;\n", "fbg-styled.tsx"],
+        ["const s = { '&:focus': { outline: 'none', background: 'navy' } };\nexport const C = () => <div css={s} />;\n", "fbg-object.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 0, `focus background must count as the indicator: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ...["transparent", "inherit", "initial", "unset", "revert", "none", "rgba(29, 78, 216, 0)", "rgb(29 78 216 / 0)", "#1d4ed800", "#00f0", "hsl(220 80% 50% / 0%)", "linear-gradient(red, blue)"].map(
+          (v, i) => [`.a:focus { outline: none; background: ${v}; }\n`, `fbg-no-draw-${i}.css`]
+        ),
+        [".a:focus { outline: none; background-color: transparent; }\n", "fbg-color-transparent.css"],
+        [".a { background: #EEE; }\n.a:focus { outline: none; background: #eee; }\n", "fbg-same-as-base.css"],
+        [".a { background: navy; &:focus { outline: none; background: navy; } }\n", "fbg-same-nested.scss"],
+        [".a:hover { outline: none; background: navy; }\n", "fbg-hover.css"],
+        [".a:hover, .a:focus { outline: none; background: navy; }\n", "fbg-hover-and-focus.css"],
+        [".a:focus-within { outline: none; background: navy; }\n", "fbg-focus-within.css"],
+        [".a:focus { outline: none; .icon { background: navy; } }\n", "fbg-nested-child.scss"],
+        [".a:focus { outline: none; color: #1d4ed8; }\n", "fbg-color-only.css"],
+        [".a:focus { outline: none; text-decoration: none; }\n", "fbg-text-decoration.css"],
+        [".a:focus { outline: none; box-shadow: none; }\n", "fbg-box-shadow-none.css"],
+        ["const B = styled.button`\n  &:focus { outline: none; background: transparent; }\n`;\n", "fbg-styled-transparent.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 1, `focus background that draws nothing (or no focus state) must still fail: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ['<label className="outline-none has-[:focus-visible]:ring-2"><input className="sr-only" /></label>;\n', "comp-self-has.tsx"],
+        ['export const C = () => <div className="focus-within:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-fw.tsx"],
+        ['export const C = () => <div className="has-[:focus-visible]:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-has.tsx"],
+        ['export const C = () => <div><input className="peer/a outline-none" /><span className="peer-focus-visible/a:ring-2" /></div>;\n', "comp-peer-named.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-focus-visible:bg-blue-600" /></button>;\n', "comp-group-bg.tsx"],
+        ['<template><div class="focus-within:ring-2"><input class="outline-none" /></div></template>\n', "comp-parent-fw.vue"],
+        ['<div><input class="peer sr-only outline-none" /><span class="peer-focus-visible:ring-2"></span></div>\n', "comp-peer.svelte"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2" } }, defaultVariants: { v: "a" } });\n', "comp-tv-single.tsx"],
+        ['const v = cva({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus:bg-accent" } }, defaultVariants: { v: "b" } });\n', "comp-cva-obj.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n.fx:focus-visible { box-shadow: 0 0 0 2px #1d4ed8; }\n</style>\n', "comp-focus-rule.svelte"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 0, `companion focus indicator must cover outline-none: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ['export const C = () => <div className="focus-within:ring-2"><div><input className="outline-none" /></div></div>;\n', "comp-grandparent.tsx"],
+        ['export const C = () => <div><div className="focus-within:ring-2" /><input className="outline-none" /></div>;\n', "comp-sibling-fw.tsx"],
+        ['export const C = () => <div className="focus-within:ring-0"><input className="outline-none" /></div>;\n', "comp-parent-ring0.tsx"],
+        ['export const C = () => <div className="dark:focus-within:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-dark-only.tsx"],
+        ['export const C = () => <div className="hover:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-hover.tsx"],
+        ['export const C = () => <div><input className="peer/a outline-none" /><span className="peer-focus-visible/b:ring-2" /></div>;\n', "comp-peer-name-mismatch.tsx"],
+        ['export const C = () => <div><input className="outline-none" /><span className="peer-focus-visible:ring-2" /></div>;\n', "comp-no-peer.tsx"],
+        ['export const C = () => <div><div><input className="peer outline-none" /></div><span className="peer-focus-visible:ring-2" /></div>;\n', "comp-peer-other-parent.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-hover:ring-2" /></button>;\n', "comp-group-hover.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-focus-visible:text-red-600" /></button>;\n', "comp-group-text.tsx"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus-visible:ring-0" } }, defaultVariants: { v: "a" } });\n', "comp-tv-ring0.tsx"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus-visible:ring-2" } }, defaultVariants: { v: null } });\n', "comp-tv-null-default.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n@media (min-width: 1px) { .fx { @apply focus-visible:ring-2; } }\n</style>\n', "comp-conditional-def.svelte"],
+        ['export const C = () => <button className="btn-x outline-none" />;\n', "comp-undefined-class.tsx"],
+        ['export const C = () => <div role="option" className="outline-none aria-selected:bg-accent" />;\n', "comp-aria-selected.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 1, `companion without a provable focus indicator must still fail: ${fn}`);
+      }
+      // A companion class defined in the analysed design-system CSS (`--ds-css`), optionally under one theme class:
+      // every definition must draw the indicator.
+      const extBlk = (sel, body, conditions = []) => ({ selector: sel, resolvedSelector: sel, body, conditions, source: "ds.css" });
+      const compSrc = 'export const B = () => <button className="cn-button outline-none">Go</button>;\n';
+      const ringA = extBlk(".style-a .cn-button", "@apply rounded-md focus-visible:ring-3 focus-visible:ring-ring/50;");
+      const ringB = extBlk(".style-b .cn-button", "@apply rounded-lg focus-visible:border-ring focus-visible:ring-2;");
+      assert.equal(outlineHits(compSrc, "comp-ds.tsx", { externalCssBlocks: [ringA, ringB] }), 0, "DS companion class with a ring in every theme must cover outline-none");
+      assert.equal(
+        outlineHits(compSrc, "comp-ds-missing.tsx", { externalCssBlocks: [ringA, extBlk(".style-c .cn-button", "@apply rounded-md hover:bg-muted;")] }),
+        1,
+        "DS companion class without a ring in one theme must still fail"
+      );
+      assert.equal(
+        outlineHits(compSrc, "comp-ds-deep.tsx", { externalCssBlocks: [extBlk(".a .b .cn-button", "@apply focus-visible:ring-2;")] }),
+        1,
+        "DS companion class under more than one ancestor is not accepted"
+      );
+      assert.equal(outlineHits(compSrc, "comp-ds-none.tsx"), 1, "companion class without any definition must still fail");
     }
 
     // Round 159: single zero-length box-shadow, dynamic box-shadow/border* interpolations, and same-file :focus sibling coverage

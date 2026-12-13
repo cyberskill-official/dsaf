@@ -266,7 +266,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Focus outline removed without visible replacement ring.",
-    help: "Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring.",
+    help: "Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus.",
   },
   "dsaf/no-autoplay-unmuted": {
     id: "dsaf/no-autoplay-unmuted",

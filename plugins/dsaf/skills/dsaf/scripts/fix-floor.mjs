@@ -62,6 +62,7 @@ import {
   findAtApplyOutlineRemovals,
   findOutlineRemovals,
   getTwUtilityPart,
+  hasFocusBackgroundIndicator,
   hasVisibleFocusIndicator,
   collectCssDisabledPointerOffSubjects,
   isCssControlHoverWithoutDisabledGuard,
@@ -587,7 +588,7 @@ function preScanDirectPatchedFvBlocks({
     if (!preLines.some((ln) => activeOutlineLines.has(ln))) continue;
     const preEffSel = preBlk.resolvedSelector || preBlk.selector;
     const preSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(preEffSel, preBlk) : {};
-    if (hasVisibleFocusIndicator(preBlk.body, preEffSel, preSupp) || isSelectorSafeForOutlineNone(preEffSel, preBlk)) continue;
+    if (hasVisibleFocusIndicator(preBlk.body, preEffSel, preSupp) || hasFocusBackgroundIndicator(preBlk.body, preEffSel, blocks, preBlk) || isSelectorSafeForOutlineNone(preEffSel, preBlk)) continue;
     const preSpan = sliceText.slice(preBlk.selectorStart, preBlk.bodyStart - 1);
     const preLeadingWs = preSpan.length - preSpan.trimStart().length;
     const preTrailingWs = preSpan.length - preSpan.trimEnd().length;
@@ -705,7 +706,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const ruleLine = [...matchedLines].reverse().find((ln) => activeOutlineLines.has(ln)) ?? matchedLines[matchedLines.length - 1];
     const effSel = blk.resolvedSelector || blk.selector;
     const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSel, blk) : {};
-    if (hasVisibleFocusIndicator(blk.body, effSel, borderSupp) || isSelectorSafeForOutlineNone(effSel, blk)) continue;
+    if (hasVisibleFocusIndicator(blk.body, effSel, borderSupp) || hasFocusBackgroundIndicator(blk.body, effSel, blocks, blk) || isSelectorSafeForOutlineNone(effSel, blk)) continue;
 
     const [bodyStartAbs, bodyEndAbs] = mapSliceRangeToRaw(sliceMeta, blk.bodyStart, blk.bodyEnd);
     const cleanSpan = sliceText.slice(blk.selectorStart, blk.bodyStart - 1);
