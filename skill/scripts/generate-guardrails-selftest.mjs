@@ -5573,6 +5573,12 @@ export const Logo = () => (
         assert.ok(checkerSrc.includes("findings.slice(0, 20)"), "symmetry test relies on the checker's per-file listing");
         writeFileSync(symChecker, checkerSrc.replace("findings.slice(0, 20)", "findings"));
         const genRun = spawnSync(process.execPath, [symChecker, symDir], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+        // The whole listing must arrive: the checker used to call process.exit(1) after printing, and on macOS a pipe
+        // then delivered the first 8192 bytes only, which made the last files look like differences.
+        assert.equal(genRun.status, 1, `generated checker: unexpected exit ${genRun.status}: ${genRun.stderr}`);
+        assert.match(genRun.stderr, /DSAF_DISCIPLINE_GATE_FAILED/);
+        assert.doesNotMatch(checkerSrc, /console\.(?:log|error)\([^;]*\);\s*process\.exit\(1\)/, "the generated checker must not exit right after printing its result");
+        assert.match(checkerSrc, /process\.exitCode = 1;/);
         const hookRun = spawnSync(
           process.execPath,
           [join(dirname(fileURLToPath(GUARDRAILS_MODULE_URL)), "dsaf-hook.mjs"), "check", symDir, "--tier", "all", "--profile", "strict", "--json"],

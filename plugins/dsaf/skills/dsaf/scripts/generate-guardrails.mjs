@@ -10988,11 +10988,14 @@ const failed =
   (maxSvgColors !== null && svgColors > maxSvgColors) ||
   (maxSwatchColors !== null && swatchColors > maxSwatchColors);
 
+// Set the exit code and let the process end by itself: process.exit() right after a long listing loses what a pipe
+// has not taken yet (on macOS the listing was cut at 8192 bytes), so a CI log would show part of the files only.
 if (failed) {
   console.error("DSAF_DISCIPLINE_GATE_FAILED");
-  process.exit(1);
+  process.exitCode = 1;
+} else {
+  console.log("DSAF_DISCIPLINE_GATE_PASSED");
 }
-console.log("DSAF_DISCIPLINE_GATE_PASSED");
 `;
 }
 
