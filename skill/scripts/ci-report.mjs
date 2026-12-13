@@ -226,6 +226,20 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "DTCG alias points at a token of a different $type.",
     help: "Point the alias at a token of the same $type, or change the token's $type to match its target.",
   },
+  "dsaf/dtcg-invalid-font-weight": {
+    id: "dsaf/dtcg-invalid-font-weight",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG font weight is outside 1-1000 or not a DTCG weight keyword.",
+    help: "Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight.",
+  },
+  "dsaf/dtcg-invalid-composite": {
+    id: "dsaf/dtcg-invalid-composite",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG composite token has a missing or wrongly typed sub-value.",
+    help: "Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.",
+  },
   "dsaf/no-transition-all": {
     id: "dsaf/no-transition-all",
     tier: "floor",
@@ -654,6 +668,13 @@ export const LEGACY_RULE_CATALOG = {
     defaultLevel: "warning",
     shortDescription: "Legacy un-prefixed value/type key mixed into a DTCG token file.",
     help: "Rename \"value\" to \"$value\" and \"type\" to \"$type\"; DTCG tools ignore keys without the $ prefix.",
+  },
+  "dsaf/dtcg-invalid-name": {
+    id: "dsaf/dtcg-invalid-name",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DTCG token or group name contains \".\", \"{\" or \"}\", or is an undefined $-property.",
+    help: "Rename the token or group without \".\", \"{\" or \"}\", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions.",
   },
   "dsaf/design-md-missing-primary": {
     id: "dsaf/design-md-missing-primary",

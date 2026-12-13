@@ -1,0 +1,12 @@
+{
+  "$description": "A capitalised $Value next to a correct token: the misspelled key is not a DTCG property.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "8px"
+    },
+    "md": {
+      "$Value": "16px"
+    }
+  }
+}

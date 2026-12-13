@@ -1106,6 +1106,292 @@ export function dtcgDimensionValueProblem(val) {
   return `${Array.isArray(val) ? "array" : typeof val} is not a dimension`;
 }
 
+// DTCG 2025.10 Format module, fontWeight: a number in [1, 1000] or one of these case-sensitive keyword aliases.
+const DTCG_FONT_WEIGHT_KEYWORDS = new Set([
+  "thin", "hairline", "extra-light", "ultra-light", "light", "normal", "regular", "book", "medium",
+  "semi-bold", "demi-bold", "bold", "extra-bold", "ultra-bold", "black", "heavy", "extra-black", "ultra-black",
+]);
+
+/** Returns null when `val` is a well-formed DTCG fontWeight value, otherwise a short reason. Aliases are handled by the caller. */
+export function dtcgFontWeightValueProblem(val) {
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "not a finite number";
+    return val >= 1 && val <= 1000 ? null : `${val} is outside 1-1000`;
+  }
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return "empty string";
+    if (hasEmbeddedRef(s)) return null;
+    if (DTCG_FONT_WEIGHT_KEYWORDS.has(s)) return null;
+    if (DTCG_FONT_WEIGHT_KEYWORDS.has(s.toLowerCase())) return `keyword ${fmtDtcgVal(s)} must be lowercase`;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return "numeric string; a font weight is a number, not a string";
+    return "not a font weight keyword";
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a font weight`;
+}
+
+// Properties the DTCG format defines on tokens and groups ($schema and $extends included), plus $root (reserved token name).
+const DTCG_DEFINED_PROPS = new Set(["$value", "$type", "$description", "$extensions", "$deprecated", "$ref", "$schema", "$extends", "$root"]);
+// Document-root keys written by Tokens Studio exports; tolerated at the root only.
+const DTCG_ROOT_TOOL_PROPS = new Set(["$themes", "$metadata"]);
+
+/**
+ * Invalid token and group names in a raw DTCG tree (dsaf/dtcg-invalid-name): names containing ".", "{" or "}", and
+ * "$"-prefixed keys the format does not define. Does not look inside $value or $extensions, and skips un-prefixed keys
+ * inside a token (dsaf/dtcg-legacy-key owns those). Returns [{ segs, key, reason }], segs being the key path from the root.
+ */
+export function dtcgNameIssues(tree) {
+  const out = [];
+  const walk = (node, segs, depth) => {
+    if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return;
+    const isToken = segs.length > 0 && isTokenLeafObject(node);
+    for (const [k, v] of Object.entries(node)) {
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+      const keySegs = [...segs, k];
+      if (k.startsWith("$")) {
+        if (DTCG_DEFINED_PROPS.has(k)) {
+          if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) walk(v, keySegs, depth + 1);
+          continue;
+        }
+        if (segs.length === 0 && DTCG_ROOT_TOOL_PROPS.has(k)) continue;
+        out.push({ segs: keySegs, key: k, reason: `"${k}" is not a property the DTCG format defines, and names must not begin with "$"` });
+        continue;
+      }
+      if (isToken || k === "extensions") continue;
+      const bad = [...new Set([...k].filter((ch) => ch === "." || ch === "{" || ch === "}"))];
+      if (bad.length > 0) {
+        out.push({ segs: keySegs, key: k, reason: `contains ${bad.map((ch) => `"${ch}"`).join(", ")}, which ${bad.length > 1 ? "are" : "is"} reserved for alias paths` });
+      }
+      if (v && typeof v === "object" && !Array.isArray(v)) walk(v, keySegs, depth + 1);
+    }
+  };
+  walk(tree, [], 0);
+  return out;
+}
+
+/**
+ * Maps a key path (array of keys from the document root) to the 1-based line of that key in JSON text.
+ * Returns a lookup function; unknown paths give null. Tolerant: stops quietly on malformed input.
+ */
+export function jsonKeyLineIndex(text) {
+  const lines = new Map();
+  const src = String(text ?? "");
+  let i = 0;
+  let line = 1;
+  const stack = []; // { kind: "obj" | "arr", path, key, idx }
+  const readString = () => {
+    let s = "";
+    i++;
+    while (i < src.length && src[i] !== '"') {
+      if (src[i] === "\\") {
+        const n = src[i + 1];
+        if (n === "u") {
+          s += String.fromCharCode(Number.parseInt(src.slice(i + 2, i + 6), 16) || 0);
+          i += 6;
+          continue;
+        }
+        s += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n === "b" ? "\b" : n === "f" ? "\f" : n;
+        i += 2;
+        continue;
+      }
+      if (src[i] === "\n") line++;
+      s += src[i++];
+    }
+    i++;
+    return s;
+  };
+  const top = () => stack[stack.length - 1];
+  const childPath = () => {
+    const t = top();
+    if (!t) return [];
+    return t.kind === "obj" ? [...t.path, t.key] : [...t.path, String(t.idx)];
+  };
+  let expectKey = false;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "\n") {
+      line++;
+      i++;
+    } else if (c === "{") {
+      stack.push({ kind: "obj", path: childPath(), key: null, idx: 0 });
+      expectKey = true;
+      i++;
+    } else if (c === "[") {
+      stack.push({ kind: "arr", path: childPath(), key: null, idx: 0 });
+      expectKey = false;
+      i++;
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+      expectKey = false;
+      i++;
+    } else if (c === ",") {
+      const t = top();
+      if (t?.kind === "obj") expectKey = true;
+      else if (t) t.idx++;
+      i++;
+    } else if (c === '"') {
+      const keyLine = line;
+      const s = readString();
+      const t = top();
+      if (expectKey && t?.kind === "obj") {
+        t.key = s;
+        const k = JSON.stringify([...t.path, s]);
+        if (!lines.has(k)) lines.set(k, keyLine);
+        expectKey = false;
+      }
+    } else {
+      i++;
+    }
+  }
+  return (segs) => lines.get(JSON.stringify(segs)) ?? null;
+}
+
+const DTCG_STROKE_STYLE_KEYWORDS = new Set(["solid", "dashed", "dotted", "double", "groove", "ridge", "outset", "inset"]);
+const DTCG_LINE_CAPS = new Set(["round", "butt", "square"]);
+
+function dtcgDurationValueProblem(val) {
+  if (typeof val === "string") {
+    const s = val.trim();
+    return hasEmbeddedRef(s) || /^(?:\d+\.?\d*|\.\d+)(?:ms|s)$/i.test(s) ? null : "not a duration such as \"200ms\"";
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (!(typeof val.value === "number" && Number.isFinite(val.value)) && !(typeof val.value === "string" && aliasTarget(val.value))) {
+      return `duration object value ${fmtDtcgVal(val.value)} must be a number`;
+    }
+    return val.unit === "ms" || val.unit === "s" ? null : `unit ${fmtDtcgVal(val.unit)} must be "ms" or "s"`;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a duration`;
+}
+
+function dtcgCubicBezierValueProblem(val) {
+  if (!Array.isArray(val) || val.length !== 4) return "must be an array of 4 numbers";
+  for (let i = 0; i < 4; i++) {
+    const n = val[i];
+    if (typeof n === "string" && aliasTarget(n)) continue;
+    if (!(typeof n === "number" && Number.isFinite(n))) return `non-numeric control point ${fmtDtcgVal(n)}`;
+    if ((i === 0 || i === 2) && (n < 0 || n > 1)) return `x${i === 0 ? 1 : 2} ${n} is outside 0-1`;
+  }
+  return null;
+}
+
+function dtcgStrokeStyleValueProblem(val) {
+  if (typeof val === "string") return DTCG_STROKE_STYLE_KEYWORDS.has(val.trim()) ? null : `${fmtDtcgVal(val)} is not a stroke style keyword`;
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const missing = ["dashArray", "lineCap"].filter((k) => !hasOwn(val, k));
+    if (missing.length > 0) return `missing ${missing.join(", ")}`;
+    if (!Array.isArray(val.dashArray) || val.dashArray.length === 0) return "dashArray must be a non-empty array of dimensions";
+    for (const d of val.dashArray) {
+      if (typeof d === "string" && aliasTarget(d)) continue;
+      const r = dtcgDimensionValueProblem(d);
+      if (r) return `dashArray item ${fmtDtcgVal(d)}: ${r}`;
+    }
+    if (!(typeof val.lineCap === "string" && aliasTarget(val.lineCap)) && !DTCG_LINE_CAPS.has(val.lineCap)) {
+      return `lineCap ${fmtDtcgVal(val.lineCap)} must be "round", "butt" or "square"`;
+    }
+    return null;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a stroke style`;
+}
+
+function dtcgFontFamilyValueProblem(val) {
+  if (typeof val === "string") return val.trim() ? null : "empty string";
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "empty array";
+    return val.every((f) => typeof f === "string" && f.trim()) ? null : "array items must be non-empty font names";
+  }
+  return `${typeof val} is not a font family`;
+}
+
+// Sub-value kinds of DTCG composite types: the $type an alias must point at, and the literal check. `fontWeight` only
+// checks presence and alias type; its literal value belongs to dsaf/dtcg-invalid-font-weight.
+const DTCG_SUB_KINDS = {
+  color: { type: "color", check: dtcgColorValueProblem },
+  dimension: { type: "dimension", check: dtcgDimensionValueProblem },
+  duration: { type: "duration", check: dtcgDurationValueProblem },
+  cubicBezier: { type: "cubicbezier", check: dtcgCubicBezierValueProblem },
+  strokeStyle: { type: "strokestyle", check: dtcgStrokeStyleValueProblem },
+  fontFamily: { type: "fontfamily", check: dtcgFontFamilyValueProblem },
+  fontWeight: { type: "fontweight", check: () => null },
+  number: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
+  position: {
+    type: "number",
+    check: (v) => (!(typeof v === "number" && Number.isFinite(v)) ? `${fmtDtcgVal(v)} is not a number` : v < 0 || v > 1 ? `${v} is outside 0-1` : null),
+  },
+};
+
+/** Checks one composite object against { prop: kind }; returns problem strings prefixed with `label`. */
+function dtcgCompositeObjectProblems(obj, spec, label, subAliasType) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return [`${label || "value"} is ${Array.isArray(obj) ? "an array" : fmtDtcgVal(obj)}, expected an object with ${Object.keys(spec).join(", ")}`];
+  }
+  const problems = [];
+  const pre = label ? `${label}.` : "";
+  for (const [prop, kindName] of Object.entries(spec)) {
+    const kind = DTCG_SUB_KINDS[kindName];
+    if (!hasOwn(obj, prop)) {
+      problems.push(`missing ${pre}${prop}`);
+      continue;
+    }
+    const v = obj[prop];
+    if (v && typeof v === "object" && !Array.isArray(v) && typeof v.$ref === "string") continue;
+    if (typeof v === "string" && aliasTarget(v)) {
+      const types = subAliasType(v);
+      if (types && types.size > 0 && !types.has(kind.type)) {
+        problems.push(`${pre}${prop} ${fmtDtcgVal(v)} points at a '${[...types][0]}' token, expected '${kind.type}'`);
+      }
+      continue;
+    }
+    const reason = kind.check(v);
+    if (reason) problems.push(`${pre}${prop} ${fmtDtcgVal(v)}: ${reason}`);
+  }
+  return problems;
+}
+
+/** Checks a composite that may be one object or an array of objects and aliases (shadow, gradient). */
+function dtcgCompositeListProblems(val, spec, aliasType, label, subAliasType, { allowSingle }) {
+  if (!Array.isArray(val)) {
+    return allowSingle ? dtcgCompositeObjectProblems(val, spec, "", subAliasType) : [`value is ${fmtDtcgVal(val)}, expected an array of ${label} objects`];
+  }
+  if (val.length === 0) return [`value is an empty array, expected at least one ${label}`];
+  const problems = [];
+  val.forEach((item, idx) => {
+    const itemLabel = `${label}[${idx}]`;
+    if (item && typeof item === "object" && !Array.isArray(item) && typeof item.$ref === "string") return;
+    if (typeof item === "string" && aliasTarget(item)) {
+      const types = subAliasType(item);
+      if (types && types.size > 0 && !types.has(aliasType)) problems.push(`${itemLabel} ${fmtDtcgVal(item)} points at a '${[...types][0]}' token, expected '${aliasType}'`);
+      return;
+    }
+    problems.push(...dtcgCompositeObjectProblems(item, spec, itemLabel, subAliasType));
+  });
+  return problems;
+}
+
+const DTCG_SHADOW_SPEC = { color: "color", offsetX: "dimension", offsetY: "dimension", blur: "dimension", spread: "dimension" };
+const DTCG_GRADIENT_STOP_SPEC = { color: "color", position: "position" };
+const withInsetCheck = (val, problems) => {
+  const items = Array.isArray(val) ? val.map((v, i) => [v, `shadow[${i}].`]) : [[val, ""]];
+  for (const [it, pre] of items) {
+    if (it && typeof it === "object" && !Array.isArray(it) && hasOwn(it, "inset") && typeof it.inset !== "boolean") {
+      problems.push(`${pre}inset ${fmtDtcgVal(it.inset)}: must be true or false`);
+    }
+  }
+  return problems;
+};
+// Keyed by lowercase $type. Each returns a list of problems (empty when the composite is well formed).
+const DTCG_COMPOSITE_CHECKS = {
+  shadow: (val, sat) => withInsetCheck(val, dtcgCompositeListProblems(val, DTCG_SHADOW_SPEC, "shadow", "shadow", sat, { allowSingle: true })),
+  border: (val, sat) => dtcgCompositeObjectProblems(val, { color: "color", width: "dimension", style: "strokeStyle" }, "", sat),
+  transition: (val, sat) => dtcgCompositeObjectProblems(val, { duration: "duration", delay: "duration", timingFunction: "cubicBezier" }, "", sat),
+  typography: (val, sat) =>
+    dtcgCompositeObjectProblems(val, { fontFamily: "fontFamily", fontSize: "dimension", fontWeight: "fontWeight", letterSpacing: "dimension", lineHeight: "number" }, "", sat),
+  gradient: (val, sat) => dtcgCompositeListProblems(val, DTCG_GRADIENT_STOP_SPEC, "gradient", "stop", sat, { allowSingle: false }),
+  strokestyle: (val) => {
+    const r = dtcgStrokeStyleValueProblem(val);
+    return r ? [r] : [];
+  },
+};
+
 export function validateDtcgTokens(source) {
   const tokens = Array.isArray(source) ? source : flattenTokens(source);
   const byPath = new Map(tokens.map((t) => [t.path, t]));
@@ -1563,6 +1849,29 @@ export function validateDtcgTokens(source) {
     } else if (ty === "dimension") {
       const reason = dtcgDimensionValueProblem(t.value);
       if (reason) valueIssues.push({ type: "invalid_dimension", path: t.path, value: t.value, reason });
+    } else if (ty === "fontweight") {
+      const reason = dtcgFontWeightValueProblem(t.value);
+      if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: t.value, reason });
+    } else if (DTCG_COMPOSITE_CHECKS[ty]) {
+      // dsaf/dtcg-invalid-composite: missing or wrongly typed sub-values; a typography fontWeight that is present but
+      // not a font weight is dsaf/dtcg-invalid-font-weight instead, so the two rules never report the same defect.
+      const subAliasType = (s) => {
+        const target = aliasTarget(s);
+        if (!target) return undefined;
+        const types = new Set();
+        for (const rt of resolveEntryTargets({ target, modeKey: null, rawRef: null }, t.path, null)) {
+          const rty = lowType(typeByPath.get(rt));
+          if (rty) types.add(rty);
+        }
+        return types;
+      };
+      const problems = DTCG_COMPOSITE_CHECKS[ty](t.value, subAliasType);
+      const weight = ty === "typography" && valIsObj ? t.value.fontWeight : undefined;
+      if (weight !== undefined && aliasTarget(weight) === null && !(weight && typeof weight === "object" && typeof weight.$ref === "string")) {
+        const reason = dtcgFontWeightValueProblem(weight);
+        if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: weight, reason, subValue: "fontWeight" });
+      }
+      if (problems.length > 0) valueIssues.push({ type: "invalid_composite", path: t.path, compositeType: t.type ?? typeByPath.get(t.path), value: t.value, problems });
     }
   }
 
@@ -8172,6 +8481,8 @@ export function scanTarget(targetPath, options = {}) {
   const modeLocalPaths = { light: new Set(), dark: new Set() };
   const modeExtendsGroups = { light: new Set(), dark: new Set() };
   const pendingTokenFiles = [];
+  const dtcgKeyLineByFile = new Map();
+  const dtcgNameIssueList = [];
   const leafOriginByPath = new Map();
   const groupOriginByPath = new Map();
   const extendsOriginByGroup = new Map();
@@ -8231,6 +8542,12 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       pendingTokenFiles.push({ relTf, fileMode, preparedJson, rawCount: flat.length });
+      // dsaf/dtcg-invalid-name is judged per file on the raw tree (merging loses key spelling and position); like
+      // dsaf/dtcg-legacy-key it only applies to files that use the $-prefixed DTCG syntax.
+      dtcgKeyLineByFile.set(relTf, jsonKeyLineIndex(rawTokText));
+      if (flat.some((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value")) && (t.value !== null || t.ref))) {
+        for (const iss of dtcgNameIssues(json)) dtcgNameIssueList.push({ ...iss, file: relTf });
+      }
     } catch (err) {
       if (st.isFile()) {
         throw new Error(`Invalid JSON in token file ${tf}: ${err.message}`);
@@ -8623,6 +8940,23 @@ export function scanTarget(targetPath, options = {}) {
     }
     // Experimental value-level rules: one finding per token, with the token path, the bad value and what is expected.
     const dtcgFileOf = (p) => dtcgFileByPath.get(p) || dtcgReports[0]?.file || "tokens.json";
+    // Line of a token's $value (or of one sub-value inside it) in its file; falls back to the token key, then line 1.
+    const dtcgValueLineOf = (file, tokPath, subKey) => {
+      const lineOf = dtcgKeyLineByFile.get(file);
+      if (!lineOf) return 1;
+      const segs = String(tokPath).split(".");
+      const bases = [segs, [...segs, "$root"]];
+      if (/^(light|dark)$/i.test(segs[0] || "")) bases.push(segs.slice(1), [...segs.slice(1), "$root"]);
+      for (const b of bases) {
+        const hit = (subKey && lineOf([...b, "$value", subKey])) || lineOf([...b, "$value"]) || lineOf([...b, "value"]);
+        if (hit) return hit;
+      }
+      for (const b of bases) {
+        const hit = lineOf(b);
+        if (hit) return hit;
+      }
+      return 1;
+    };
     for (const issue of combinedDtcg.missingTypeIssues || []) {
       ciActive.push({
         file: dtcgFileOf(issue.path),
@@ -8671,8 +9005,40 @@ export function scanTarget(targetPath, options = {}) {
           severity: "warning",
           message: `Token '${issue.path}' uses legacy key${issue.keys.length > 1 ? "s" : ""} ${issue.keys.map((k) => `"${k}"`).join(", ")} without the $ prefix in a DTCG file. Expected ${issue.keys.map((k) => `"$${k}"`).join(", ")}; DTCG tools ignore un-prefixed keys.`,
         });
+      } else if (issue.type === "invalid_font_weight") {
+        const file = dtcgFileOf(issue.path);
+        ciActive.push({
+          file,
+          line: dtcgValueLineOf(file, issue.path, issue.subValue),
+          ruleId: "dsaf/dtcg-invalid-font-weight",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid font weight on token '${issue.path}'${issue.subValue ? ` (typography ${issue.subValue})` : ""}: ${shown} (${issue.reason}). Expected a number from 1 to 1000 or a DTCG keyword such as "regular", "semi-bold" or "bold".`,
+        });
+      } else if (issue.type === "invalid_composite") {
+        const file = dtcgFileOf(issue.path);
+        const shownProblems = issue.problems.slice(0, 6).join("; ") + (issue.problems.length > 6 ? `; and ${issue.problems.length - 6} more` : "");
+        ciActive.push({
+          file,
+          line: dtcgValueLineOf(file, issue.path),
+          ruleId: "dsaf/dtcg-invalid-composite",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid ${issue.compositeType} composite on token '${issue.path}': ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
+        });
       }
     }
+  }
+  for (const issue of dtcgNameIssueList) {
+    const shownName = issue.segs.join(" > ");
+    ciActive.push({
+      file: issue.file,
+      line: dtcgKeyLineByFile.get(issue.file)?.(issue.segs) ?? 1,
+      ruleId: "dsaf/dtcg-invalid-name",
+      tier: "reflex",
+      severity: "warning",
+      message: `Invalid DTCG name '${shownName}': ${issue.reason}. Expected a name without ".", "{" or "}" that does not begin with "$"; DTCG properties are limited to $value, $type, $description, $extensions, $deprecated, $ref, $extends and $schema.`,
+    });
   }
   if (dtcgModes?.contrast?.wcagFailures > 0) {
     for (const p of dtcgModes.contrast.failingPairs || []) {
@@ -12009,6 +12375,9 @@ async function runSelfTest() {
     countColorHitsInSegment,
     dtcgColorValueProblem,
     dtcgDimensionValueProblem,
+    dtcgFontWeightValueProblem,
+    dtcgNameIssues,
+    jsonKeyLineIndex,
     evalCssNumericExpr,
     evaluateTonalGradeScale,
     exportDtcgTokens,

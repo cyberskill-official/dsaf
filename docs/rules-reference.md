@@ -7,9 +7,9 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 168 rules across three enforcement tiers: 89 Floor (blocking), 61 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 171 rules across three enforcement tiers: 91 Floor (blocking), 62 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
-## Floor rules — blocking gate failures (89)
+## Floor rules — blocking gate failures (91)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Error / Exit 1**
 
@@ -61,7 +61,9 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/dtcg-circular-ref`](#dtcg-circular-ref) | `error` | `tokens`, `design-md` | `always` | Circular DTCG token reference detected. **Fix:** Break alias/$ref cycles in your W3C DTCG token graph. |
 | [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60). |
 | [`dsaf/dtcg-invalid-color`](#dtcg-invalid-color) | `error` | `tokens` | `always` | DTCG color token value cannot be parsed as a color. **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex. |
+| [`dsaf/dtcg-invalid-composite`](#dtcg-invalid-composite) | `error` | `tokens` | `always` | DTCG composite token has a missing or wrongly typed sub-value. **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type. |
 | [`dsaf/dtcg-invalid-dimension`](#dtcg-invalid-dimension) | `error` | `tokens` | `always` | DTCG dimension token value is not a dimension. **Fix:** Use a number with a unit ("16px", "1rem"), 0, or a DTCG dimension object { value: &lt;number>, unit: "px" \| "rem" }. |
+| [`dsaf/dtcg-invalid-font-weight`](#dtcg-invalid-font-weight) | `error` | `tokens` | `always` | DTCG font weight is outside 1-1000 or not a DTCG weight keyword. **Fix:** Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight. |
 | [`dsaf/dtcg-type-mismatch`](#dtcg-type-mismatch) | `error` | `tokens` | `always` | DTCG alias points at a token of a different $type. **Fix:** Point the alias at a token of the same $type, or change the token's $type to match its target. |
 | [`dsaf/dtcg-unresolved-ref`](#dtcg-unresolved-ref) | `error` | `tokens`, `design-md` | `always` | Unresolved DTCG token alias or $ref. **Fix:** Point token aliases to an existing token path in the token set. |
 | [`dsaf/floor-waiver-rejected`](#floor-waiver-rejected) | `error` | `css`, `jsx`, `html`, `tokens`, `config` | `always` | Attempted inline waiver on a Floor rule (inline dsaf-ignore cannot waive Floor rules). **Fix:** Fix the Floor defect directly; inline dsaf-ignore cannot waive Floor rules. Central waivers in .dsaf/waivers.json require allowFloorWaivers: true in dsaf.config.json, owner, approvedBy, and a non-expired expires date. |
@@ -105,7 +107,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/runtime-zoom-200-clip`](#runtime-zoom-200-clip) | `error` | `css`, `jsx`, `html` | `always` | Page overflows horizontally or clips interactive controls at WCAG 1.4.4 200% font-size zoom. **Fix:** Use rem/em fluid layouts instead of fixed px widths/heights so content reflows cleanly when root font size doubles to 32px. |
 | [`dsaf/token-syntax-contrast`](#token-syntax-contrast) | `error` | `tokens` | `always` | Syntax punctuation token fails WCAG 2.2 AA (4.5:1) contrast. **Fix:** Raise syntax-punctuation / code-punctuation contrast against code and page surfaces to >= 4.5:1 in Light and Dark. |
 
-## Reflex rules — warnings requiring review or waiver (61)
+## Reflex rules — warnings requiring review or waiver (62)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Warning**
 
@@ -130,6 +132,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/design-md-missing-primary`](#design-md-missing-primary) | `warning` | `design-md` | `always` | DESIGN.md colors define no primary color. **Fix:** Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`. |
 | [`dsaf/design-md-token-like-ignored`](#design-md-token-like-ignored) | `warning` | `design-md` | `always` | Token-like hex or CSS dimension literal placed under an unrecognized DESIGN.md YAML key. **Fix:** Move color/dimension values into colors, spacing, rounded, or typography token groups. |
 | [`dsaf/disabled-cursor`](#disabled-cursor) | `warning` | `css`, `jsx`, `html` | `always` | Disabled control displays cursor: pointer. **Fix:** Use cursor: default or cursor: not-allowed on :disabled / [aria-disabled='true'] controls. |
+| [`dsaf/dtcg-invalid-name`](#dtcg-invalid-name) | `warning` | `tokens` | `always` | DTCG token or group name contains ".", "{" or "}", or is an undefined $-property. **Fix:** Rename the token or group without ".", "{" or "}", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions. |
 | [`dsaf/dtcg-legacy-key`](#dtcg-legacy-key) | `warning` | `tokens` | `always` | Legacy un-prefixed value/type key mixed into a DTCG token file. **Fix:** Rename "value" to "$value" and "type" to "$type"; DTCG tools ignore keys without the $ prefix. |
 | [`dsaf/dtcg-missing-type`](#dtcg-missing-type) | `warning` | `tokens` | `always` | DTCG token has no $type on itself or any ancestor group. **Fix:** Add "$type" to the token or to its group so tools know how to validate and transform the value. |
 | [`dsaf/duplicate-animation-lib`](#duplicate-animation-lib) | `warning` | `config`, `jsx` | `modeS` | Multiple competing runtime animation libraries declared in the same design system package. **Fix:** Standardize on a single motion library (or CSS motion tokens) to keep bundle weight and timing consistent. |
@@ -3126,6 +3129,78 @@ Valid (`tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json`):
 ... (18 more lines in tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json)
 ```
 
+<a id="dtcg-invalid-composite"></a>
+
+### `dsaf/dtcg-invalid-composite`
+
+DTCG composite token has a missing or wrongly typed sub-value.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.
+- **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-composite": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/dtcg-invalid-composite/invalid/border-transition.tokens.json`):
+
+```json
+{
+  "$description": "A border without style, a border whose width aliases a color token, and a transition without delay and with a cubicBezier x1 outside 0-1.",
+  "color": {
+    "$type": "color",
+    "ink": { "$value": "#0f172a" }
+  },
+  "border": {
+    "$type": "border",
+    "no-style": {
+      "$value": { "color": "#0f172a", "width": "1px" }
+    },
+    "color-width": {
+      "$value": { "color": "#0f172a", "width": "{color.ink}", "style": "solid" }
+    }
+  },
+  "transition": {
+    "$type": "transition",
+    "fade": {
+      "$value": { "duration": "200ms", "timingFunction": [1.5, 0, 0.2, 1] }
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-composite/valid/object-forms.tokens.json`):
+
+```json
+{
+  "$description": "DTCG 2025.10 object forms for dimension and duration sub-values, a font weight keyword, and composites typed per token rather than per group.",
+  "card": {
+    "border": {
+      "$type": "border",
+      "$value": { "color": "#cbd5e1", "width": { "value": 1, "unit": "px" }, "style": "dashed" }
+    },
+    "enter": {
+      "$type": "transition",
+      "$value": { "duration": { "value": 0.2, "unit": "s" }, "delay": { "value": 0, "unit": "ms" }, "timingFunction": [0.4, 0, 0.2, 1] }
+    },
+    "title": {
+      "$type": "typography",
+      "$value": { "fontFamily": "Inter", "fontSize": { "value": 1.25, "unit": "rem" }, "fontWeight": "semi-bold", "letterSpacing": { "value": 0, "unit": "px" }, "lineHeight": 1.3 }
+    },
+    "fade": {
+      "$type": "gradient",
+      "$value": [
+        { "color": { "colorSpace": "srgb", "components": [1, 1, 1], "alpha": 0 }, "position": 0 },
+        { "color": "#ffffff", "position": 1 }
+      ]
+    }
+  }
+}
+```
+
 <a id="dtcg-invalid-dimension"></a>
 
 ### `dsaf/dtcg-invalid-dimension`
@@ -3183,6 +3258,124 @@ Valid (`tests/rules/dtcg-invalid-dimension/valid/alias-chain.tokens.json`):
     }
   }
 }
+```
+
+<a id="dtcg-invalid-font-weight"></a>
+
+### `dsaf/dtcg-invalid-font-weight`
+
+DTCG font weight is outside 1-1000 or not a DTCG weight keyword.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A font weight outside 1-1000 or a keyword the DTCG format does not define must be rejected by tools, so exporters drop the token or emit an invalid font-weight.
+- **Fix:** Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-font-weight": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/dtcg-invalid-font-weight/invalid/out-of-range.tokens.json`):
+
+```json
+{
+  "$description": "Font weights above 1000 and below 1 are outside the DTCG range.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "heavy": {
+        "$value": 1200
+      },
+      "none": {
+        "$value": 0
+      }
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-font-weight/valid/inherited-and-aliased.tokens.json`):
+
+```json
+{
+  "$description": "A group-level fontWeight $type inherited by nested children, and aliases between weights.",
+  "font": {
+    "$type": "fontWeight",
+    "weight": {
+      "base": { "$value": 400 },
+      "strong": { "$value": 700 },
+      "display": { "$value": "extra-bold" }
+    },
+    "role": {
+      "body": { "$value": "{font.weight.base}" },
+      "heading": { "$value": "{font.weight.strong}" }
+    }
+  }
+}
+```
+
+<a id="dtcg-invalid-name"></a>
+
+### `dsaf/dtcg-invalid-name`
+
+DTCG token or group name contains ".", "{" or "}", or is an undefined $-property.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A name with ".", "{" or "}" cannot be addressed by an alias path, and an unknown $-property is ignored by DTCG tools, so aliases break and the intended metadata is lost.
+- **Fix:** Rename the token or group without ".", "{" or "}", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-name": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/dtcg-invalid-name -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/dtcg-invalid-name/invalid/misspelled-value.tokens.json`):
+
+```json
+{
+  "$description": "A capitalised $Value next to a correct token: the misspelled key is not a DTCG property.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "8px"
+    },
+    "md": {
+      "$Value": "16px"
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-name/valid/defined-properties.tokens.json`):
+
+```json
+{
+  "$schema": "https://www.designtokens.org/schemas/2025.10/format.json",
+  "$description": "Every defined property, $extensions with arbitrary vendor keys, names with hyphens, underscores and digits, $root, and a group-level $type inherited by children.",
+  "$extensions": {
+    "com.example.tool": {
+      "$weird": true,
+      "a.b": "{not.a.name}"
+    }
+  },
+  "color": {
+    "$type": "color",
+    "$description": "Palette",
+    "$deprecated": false,
+    "brand-blue_600": {
+      "$value": "#1d4ed8",
+      "$description": "Brand blue",
+      "$deprecated": "Use color.primary",
+      "$extensions": {
+        "org.vendor": {
+          "$custom": 1,
+          "x.y": 2
+        }
+      }
+    },
+    "accent": {
+... (22 more lines in tests/rules/dtcg-invalid-name/valid/defined-properties.tokens.json)
 ```
 
 <a id="dtcg-legacy-key"></a>

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://www.designtokens.org/schemas/2025.10/format.json",
+  "$description": "Every defined property, $extensions with arbitrary vendor keys, names with hyphens, underscores and digits, $root, and a group-level $type inherited by children.",
+  "$extensions": {
+    "com.example.tool": {
+      "$weird": true,
+      "a.b": "{not.a.name}"
+    }
+  },
+  "color": {
+    "$type": "color",
+    "$description": "Palette",
+    "$deprecated": false,
+    "brand-blue_600": {
+      "$value": "#1d4ed8",
+      "$description": "Brand blue",
+      "$deprecated": "Use color.primary",
+      "$extensions": {
+        "org.vendor": {
+          "$custom": 1,
+          "x.y": 2
+        }
+      }
+    },
+    "accent": {
+      "$root": {
+        "$value": "#0f172a"
+      },
+      "2x": {
+        "$value": "#334155"
+      }
+    },
+    "primary": {
+      "$value": "{color.brand-blue_600}"
+    },
+    "pointer": {
+      "$ref": "#/color/primary"
+    }
+  },
+  "button": {
+    "$extends": "{color}",
+    "label": {
+      "$type": "color",
+      "$value": "#ffffff"
+    }
+  }
+}

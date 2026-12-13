@@ -85,6 +85,22 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.6",
   },
+  "dsaf/dtcg-invalid-font-weight": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A font weight outside 1-1000 or a keyword the DTCG format does not define must be rejected by tools, so exporters drop the token or emit an invalid font-weight.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
+  "dsaf/dtcg-invalid-composite": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
   "dsaf/no-transition-all": {
     basis: "engineering",
     standards: [],
@@ -572,6 +588,14 @@ export const LEGACY_RULE_METADATA = {
     fixable: false,
     maturity: "experimental",
     since: "2026.12.6",
+  },
+  "dsaf/dtcg-invalid-name": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A name with \".\", \"{\" or \"}\" cannot be addressed by an alias path, and an unknown $-property is ignored by DTCG tools, so aliases break and the intended metadata is lost.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
   },
   "dsaf/design-md-missing-primary": {
     basis: "design-system",

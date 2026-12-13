@@ -229,7 +229,7 @@ function main() {
     process.on("exit", (code) => {
       if (code !== 0 && code !== 1) return;
       if (code === 1 && steps.length > 0) steps[steps.length - 1].status = "failed";
-      const doc = { schema: "dsaf-integrity/1", version: INTEGRITY_VERSION, passed: code === 0, steps, selfTests, selfTestsSkipped, error:code === 0 ? null : { message: error || "integrity check failed" } };
+      const doc = { schema: "dsaf-integrity/1", version: INTEGRITY_VERSION, passed: code === 0, steps, selfTests, selfTestsSkipped, error: code === 0 ? null : { message: error || "integrity check failed" } };
       writeSync(1, JSON.stringify(doc, null, 2) + "\n");
     });
   }

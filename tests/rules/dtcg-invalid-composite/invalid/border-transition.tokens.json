@@ -1,0 +1,22 @@
+{
+  "$description": "A border without style, a border whose width aliases a color token, and a transition without delay and with a cubicBezier x1 outside 0-1.",
+  "color": {
+    "$type": "color",
+    "ink": { "$value": "#0f172a" }
+  },
+  "border": {
+    "$type": "border",
+    "no-style": {
+      "$value": { "color": "#0f172a", "width": "1px" }
+    },
+    "color-width": {
+      "$value": { "color": "#0f172a", "width": "{color.ink}", "style": "solid" }
+    }
+  },
+  "transition": {
+    "$type": "transition",
+    "fade": {
+      "$value": { "duration": "200ms", "timingFunction": [1.5, 0, 0.2, 1] }
+    }
+  }
+}

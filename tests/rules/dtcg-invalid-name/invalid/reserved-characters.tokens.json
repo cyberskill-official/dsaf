@@ -1,0 +1,18 @@
+{
+  "$description": "Token and group names containing characters reserved for alias paths.",
+  "space": {
+    "$type": "dimension",
+    "0.5": {
+      "$value": "2px"
+    },
+    "{md}": {
+      "$value": "16px"
+    }
+  },
+  "color.brand": {
+    "$type": "color",
+    "blue": {
+      "$value": "#1d4ed8"
+    }
+  }
+}

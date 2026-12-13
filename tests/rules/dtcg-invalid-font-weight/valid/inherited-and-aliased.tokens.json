@@ -1,0 +1,15 @@
+{
+  "$description": "A group-level fontWeight $type inherited by nested children, and aliases between weights.",
+  "font": {
+    "$type": "fontWeight",
+    "weight": {
+      "base": { "$value": 400 },
+      "strong": { "$value": 700 },
+      "display": { "$value": "extra-bold" }
+    },
+    "role": {
+      "body": { "$value": "{font.weight.base}" },
+      "heading": { "$value": "{font.weight.strong}" }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "$description": "Composite tokens whose whole $value is an alias to another composite of the same type, and every stroke style keyword.",
+  "shadow": {
+    "$type": "shadow",
+    "card": { "$value": { "color": "#00000033", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px" } },
+    "raised": { "$value": "{shadow.card}" }
+  },
+  "stroke": {
+    "$type": "strokeStyle",
+    "solid": { "$value": "solid" },
+    "dashed": { "$value": "dashed" },
+    "dotted": { "$value": "dotted" },
+    "double": { "$value": "double" },
+    "groove": { "$value": "groove" },
+    "ridge": { "$value": "ridge" },
+    "outset": { "$value": "outset" },
+    "inset": { "$value": "inset" },
+    "default": { "$value": "{stroke.solid}" }
+  }
+}
