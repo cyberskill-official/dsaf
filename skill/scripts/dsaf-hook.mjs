@@ -785,13 +785,33 @@ function replaceTopLevelAmpersand(sel, parentSel) {
   return { text: out, replaced };
 }
 
+// A nested selector list resolves to every parent branch times every child branch, so lists nested in lists double in
+// count and length at each level. Past these bounds the parent is replaced by one placeholder class named after a hash
+// of the parent's text: the child's own compounds (its subject, `:focus`, `:hover`) stay as written, rules under the
+// same parent still share the placeholder, and no rule elsewhere can match it, so a removal under it can only lose a
+// cover from outside that parent, never gain one.
+export const CSS_NESTED_SELECTOR_MAX_BRANCHES = 64;
+export const CSS_NESTED_SELECTOR_MAX_LENGTH = 16384;
+
+function nestedSelectorPlaceholder(parentResolved) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < parentResolved.length; i++) h = Math.imul(h ^ parentResolved.charCodeAt(i), 0x01000193);
+  return `.dsaf-nested-parent-${(h >>> 0).toString(36)}`;
+}
+
 function resolveNestedSelector(parentResolved, rawChildSelector) {
   const child = String(rawChildSelector || "").trim();
   if (!child) return parentResolved || "";
   if (child.startsWith("@")) return parentResolved || "";
   if (!parentResolved) return child;
-  const pBranches = splitTopLevelCommas(parentResolved);
+  let pBranches = splitTopLevelCommas(parentResolved);
   const cBranches = splitTopLevelCommas(child);
+  if (
+    pBranches.length * cBranches.length > CSS_NESTED_SELECTOR_MAX_BRANCHES ||
+    parentResolved.length * cBranches.length > CSS_NESTED_SELECTOR_MAX_LENGTH
+  ) {
+    pBranches = [nestedSelectorPlaceholder(parentResolved)];
+  }
   const out = [];
   for (const p of pBranches) {
     for (const c of cBranches) {
@@ -802,8 +822,16 @@ function resolveNestedSelector(parentResolved, rawChildSelector) {
   return out.join(", ");
 }
 
+// Rule blocks nested deeper than this are not split out: their text stays in the body of the deepest block kept, so a
+// declaration inside them is still read, under that block's selector. Each nesting level lengthens every resolved
+// selector below it and adds a block whose body spans the levels inside it, so without a bound the cost of this pass
+// and of the selector comparisons that follow grows with a power of the depth (200 levels of `a{` took 15 s).
+// Hand-written CSS and Sass rarely nest past a handful of levels.
+export const CSS_RULE_MAX_NESTING = 32;
+
 export function extractCssRuleBlocks(cleanedCss) {
   const blocks = [];
+  let overflowDepth = 0;
   let idx = 0;
   let headerStart = 0;
   let quote = null;
@@ -902,6 +930,11 @@ export function extractCssRuleBlocks(cleanedCss) {
         idx++;
         continue;
       }
+      if (overflowDepth > 0 || stack.length >= CSS_RULE_MAX_NESTING) {
+        overflowDepth++;
+        idx++;
+        continue;
+      }
       parenDepth = 0;
       bracketDepth = 0;
       const header = cleanedCss.slice(headerStart, idx);
@@ -949,6 +982,12 @@ export function extractCssRuleBlocks(cleanedCss) {
         continue;
       }
       if (parenDepth > 0 || bracketDepth > 0) {
+        idx++;
+        continue;
+      }
+      if (overflowDepth > 0) {
+        overflowDepth--;
+        headerStart = idx + 1;
         idx++;
         continue;
       }
@@ -11666,11 +11705,12 @@ function createFocusAncestorRules(focusScan) {
     const { suppressedProps, importantSuppressedProps, hasApplyFocusOrFvRemoval } = getBlkOutlineSuppression(blk);
     const base = normSel(p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, ""));
     if (!base) return false;
-    const escBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const wrapPat = allowHasWrapper
-      ? `^${escBase}(?::focus-within\\b|:has\\(\\s*(?:[>*]\\s*)*:focus(?:-visible)?\\s*\\))$`
-      : `^${escBase}:focus-within\\b$`;
-    const wrapRe = new RegExp(wrapPat);
+    // The base is compared as a string, not compiled into a regex: a selector list of a few thousand characters
+    // (nested lists) passes V8's regex size limit and would fail the whole file.
+    const wrapTailRe = allowHasWrapper
+      ? /^(?::focus-within\b|:has\(\s*(?:[>*]\s*)*:focus(?:-visible)?\s*\))$/
+      : /^:focus-within\b$/;
+    const wrapRe = { test: (sel) => sel.startsWith(base) && wrapTailRe.test(sel.slice(base.length)) };
     const blkOrder = getBlockOrder(blk);
     const blkHasImportantSup = importantSuppressedProps.length > 0;
     const externalSet = new Set(Array.isArray(externalBlocks) ? externalBlocks : []);

@@ -9924,6 +9924,42 @@ export function runSelfTest({
       checkFile(join(crDir, "src", "b.tsx"), { tier: "all", config: null }); // leaves no custom rule active for the rest of the run
     }
 
+    // Hostile nesting: rule blocks past CSS_RULE_MAX_NESTING stay in the deepest block kept, and nested selector lists past
+    // CSS_NESTED_SELECTOR_MAX_BRANCHES resolve to a placeholder parent, so depth costs linear time and a deep removal is
+    // still reported. Before the bounds, 200 levels of `a{` took 15 s and 400 levels over four minutes. The time bounds
+    // are generous (each case takes well under a second); they catch a return of the polynomial blow-up, not jitter.
+    {
+      const deepCss = (n) => "a{".repeat(n) + "outline:none;" + "}".repeat(n) + "\n";
+      const deepBlocks = extractCssRuleBlocks(deepCss(20000));
+      assert.equal(deepBlocks.length, 32, "rule blocks stop at CSS_RULE_MAX_NESTING");
+      assert.match(deepBlocks[0].body, /outline:none/, "text past the nesting bound stays in the deepest block's body");
+      assert.deepEqual(
+        extractCssRuleBlocks(".a { .b { outline: none; } }").map((b) => b.resolvedSelector),
+        [".a .b", ".a"],
+        "ordinary nesting resolves as before"
+      );
+      const listCss = (depth) => {
+        let css = ".w0, .x0 {";
+        for (let d = 0; d < depth; d++) css += `&:hover .c${d}, & > .d${d}{color:red;`;
+        return css + "outline:none;" + "}".repeat(depth) + "}\n";
+      };
+      for (const [name, css] of [
+        ["deep-20000.css", deepCss(20000)],
+        ["deep-5000.css", deepCss(5000)],
+        ["lists-12.css", listCss(12)],
+        ["lists-40.css", listCss(40)],
+      ]) {
+        const fp = join(scratch, name);
+        writeFileSync(fp, css);
+        const t0 = Date.now();
+        const res = checkFile(fp, { tier: "all", config: null });
+        const ms = Date.now() - t0;
+        assert.ok(ms < 8000, `${name}: hostile nesting checked in ${ms} ms`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `${name}: the deep removal is still reported`);
+        rmSync(fp);
+      }
+    }
+
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
   } finally {
