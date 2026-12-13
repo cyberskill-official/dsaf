@@ -34,7 +34,7 @@ inputs:
     required: false
     default: ""
   gate-vendored:
-    description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated or auto-generated marker in a comment of their first 10 lines, or config vendored globs) like authored code. Default false: they are reported at Finish and listed in files.vendored. Read by dsaf since 2026.12.7; an older dsaf-version ignores it."
+    description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated or auto-generated marker in a comment of their first 10 lines, or config vendored globs) like authored code. Default false: they are reported at Finish and listed in files.vendored (a marker alone lowers Reflex findings only; Floor findings move when dsaf.config.json lists the file under vendored or sets trustVendoredMarkers). Read by dsaf since 2026.12.7; an older dsaf-version ignores it."
     required: false
     default: "false"
   extra-reports:

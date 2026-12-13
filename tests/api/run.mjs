@@ -155,7 +155,11 @@ test("API validates target, options=null, locked profile, jobs/sarifMaxResults, 
     const vendDir = join(app, "vendored-api");
     mkdirSync(join(vendDir, "gen"), { recursive: true });
     writeFileSync(join(vendDir, "gen", "a.html"), '<!-- DO NOT EDIT: generated -->\n<!doctype html>\n<html lang="en"><head><title>t</title></head><body><main><img src="a.png"></main></body></html>\n');
-    const vendRes = api.audit(vendDir, { config: null, waivers: null });
+    // A marker in the file lowers Reflex findings only; the config vouches for it with trustVendoredMarkers.
+    const vendPlain = api.audit(vendDir, { config: null, waivers: null });
+    assert.deepEqual([vendPlain.ciGate.floor, vendPlain.files.vendored[0].floorKept], [1, 1]);
+    assert.throws(() => api.audit(vendDir, { config: { trustVendoredMarkers: "yes" }, waivers: null }), /trustVendoredMarkers/);
+    const vendRes = api.audit(vendDir, { config: { trustVendoredMarkers: true }, waivers: null });
     assert.equal(vendRes.files.vendoredCount, 1);
     assert.deepEqual(vendRes.files.vendored.map((v) => [v.path, v.marker]), [["gen/a.html", "do-not-edit"]]);
     const vendImg = vendRes.ciFindings.find((f) => f.ruleId === "dsaf/a11y-image-alt");
