@@ -513,29 +513,47 @@ jobs:
     needs: [plan, publish, tag-and-release]
     if: needs.plan.outputs.mode == 'release' && inputs.dry_run != true && needs.publish.outputs.should_update_floating == 'true'
     runs-on: ubuntu-latest
+    # FLOATING_TAG_TOKEN is an environment secret of `release-tags`, whose deployment branch policy allows only `main`:
+    # a workflow on another branch cannot read it. The token is used for the push only, so an expired or missing token
+    # turns into a warning with the command to run, never into a failed release.
+    environment: release-tags
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
-          token: ${{ secrets.FLOATING_TAG_TOKEN || github.token }}
+          persist-credentials: false
       - name: Update floating major tag (${{ needs.publish.outputs.major }})
         env:
           MAJOR: ${{ needs.publish.outputs.major }}
           TARGET_SHA: ${{ github.sha }}
+          TAG_TOKEN: ${{ secrets.FLOATING_TAG_TOKEN || github.token }}
+          HAS_TAG_TOKEN: ${{ secrets.FLOATING_TAG_TOKEN != '' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f "$MAJOR" "$TARGET_SHA"
-          if ! push_out=$(git push origin "refs/tags/$MAJOR" --force 2>&1); then
+          auth=$(printf 'x-access-token:%s' "$TAG_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          if ! push_out=$(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$MAJOR" --force 2>&1); then
             echo "$push_out"
-            if printf '%s\n' "$push_out" | grep -qE "GH013|protected ref|without .*workflows.* permission"; then
-              echo "::warning::Could not force-move protected floating tag ${MAJOR} with the default token (org ruleset lock-tags). Run as OrganizationAdmin: git fetch --tags origin && git tag -f ${MAJOR} ${TARGET_SHA} && git push origin refs/tags/${MAJOR} --force (or configure secrets.FLOATING_TAG_TOKEN)."
+            manual="Run as OrganizationAdmin: git fetch --tags origin && git tag -f ${MAJOR} ${TARGET_SHA} && git push origin refs/tags/${MAJOR} --force"
+            if grep -qE "GH013|protected ref|without .*workflows.* permission" <<<"$push_out"; then
+              if [ "$HAS_TAG_TOKEN" = "true" ]; then
+                echo "::warning::FLOATING_TAG_TOKEN could not move the protected floating tag ${MAJOR}: its owner may not be an organisation admin or may lack the Workflows permission. ${manual}"
+              else
+                echo "::warning::Could not force-move protected floating tag ${MAJOR} with the default token (org ruleset lock-tags; no FLOATING_TAG_TOKEN in the release-tags environment). ${manual}"
+              fi
+              exit 0
+            fi
+            if grep -qiE "Authentication failed|Invalid username or (password|token)|returned error: 40[13]|Bad credentials" <<<"$push_out"; then
+              echo "::warning::FLOATING_TAG_TOKEN was refused (expired or revoked?); the floating tag ${MAJOR} was not moved. Renew the secret in the release-tags environment. ${manual}"
               exit 0
             fi
             exit 1
           fi
+          echo "Floating tag ${MAJOR} now points at ${TARGET_SHA}."
 
   deploy-pages:
     needs: [plan, tag-and-release]
