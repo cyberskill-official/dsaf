@@ -8,7 +8,8 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
@@ -2286,9 +2287,9 @@ export async function restoreScreenshotStabilization(page) {
 export async function captureStabilizedScreenshot(page, opts = {}) {
   await applyScreenshotStabilization(page, opts.mask || null);
   try {
-    const shotOpts = { fullPage: Boolean(opts.fullPage) };
-    if (opts.path) shotOpts.path = opts.path;
-    return await page.screenshot(shotOpts);
+    // Never hand Playwright a `path`: it would open the file itself and follow a symlink there. Callers write the
+    // returned buffer with writeValidatedBinaryFile.
+    return await page.screenshot({ fullPage: Boolean(opts.fullPage) });
   } finally {
     await restoreScreenshotStabilization(page);
   }
@@ -7713,38 +7714,60 @@ function validateOutputAgainstRoots(targetPath, label, guardRoots = []) {
   return out;
 }
 
-function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
+/**
+ * Every file `dsaf runtime` writes (--out, --screenshot, --annotate-failures, the --inspect report) goes through here.
+ * The bytes are always produced in memory first (Playwright never gets a `path`), then:
+ *  - the path is checked against the guard roots (target dirs, --root-dir, the cwd, and their git roots), so a path
+ *    inside one of them may not leave it through a symlinked parent directory;
+ *  - the parent is resolved once to its real directory and re-checked, and the data goes to a fresh temporary file
+ *    created there with O_EXCL | O_NOFOLLOW;
+ *  - the temporary file is renamed onto the final name. rename() replaces a directory entry and never follows a
+ *    symlink or writes through a hard link, so neither a planted link at the final name nor one swapped in after
+ *    the check can redirect the write. A symlink already at the final name is still refused, as before.
+ */
+export function writeValidatedBinaryFile(destPath, buf, label = "--out", guardRoots = []) {
   const absOut = validateOutputAgainstRoots(destPath, label, guardRoots);
   mkdirSync(dirname(absOut), { recursive: true });
   validateOutputAgainstRoots(destPath, label, guardRoots);
+  const realParent = (realpathSync.native || realpathSync)(dirname(absOut));
+  const realDest = join(realParent, basename(absOut));
+  validateOutputAgainstRoots(realDest, label, guardRoots);
+  const refuseLink = () => new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+  let lst = null;
   try {
-    if (lstatSync(absOut).isSymbolicLink()) {
-      throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
-    }
+    lst = lstatSync(realDest);
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
-  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW || 0);
+  if (lst?.isSymbolicLink()) throw refuseLink();
+  if (lst && !lst.isFile()) throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+  const tmp = join(realParent, `.${basename(absOut)}.${process.pid}.${randomBytes(6).toString("hex")}.dsaf-tmp`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
   let fd;
   try {
-    fd = openSync(absOut, flags, 0o666);
+    fd = openSync(tmp, flags, 0o666);
   } catch (err) {
-    if (err?.code === "ELOOP") throw new Error(`Refusing symlinked output path '${label}': ${absOut}`);
+    if (err?.code === "ELOOP" || err?.code === "EEXIST") throw refuseLink();
     throw err;
   }
+  let renamed = false;
   try {
-    if (!fstatSync(fd).isFile()) {
-      throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error(`Refusing non-regular output target '${label}': ${absOut}`);
+      const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
+      let offset = 0;
+      while (offset < raw.length) {
+        const wrote = writeSync(fd, raw, offset, raw.length - offset);
+        if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
+        offset += wrote;
+      }
+    } finally {
+      closeSync(fd);
     }
-    const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""));
-    let offset = 0;
-    while (offset < raw.length) {
-      const wrote = writeSync(fd, raw, offset, raw.length - offset);
-      if (wrote <= 0) throw new Error(`Short write for output '${label}': ${absOut}`);
-      offset += wrote;
-    }
+    renameSync(tmp, realDest);
+    renamed = true;
   } finally {
-    closeSync(fd);
+    if (!renamed) rmSync(tmp, { force: true });
   }
   return absOut;
 }
@@ -11737,6 +11760,9 @@ async function runSelfTest() {
     canonFilePath,
     captureStabilizedScreenshot,
     chromiumLaunchOptions,
+    formatInspectTextLine,
+    formatRuntimeTextLines,
+    writeValidatedBinaryFile,
     clusterSignatures,
     collectAncestorDirs,
     collectHtmlFiles,
@@ -12196,6 +12222,10 @@ async function main() {
       if (gitRoot) guardSet.add(resolve(gitRoot));
     };
     if (args.rootDir) addGuardRoot(args.rootDir);
+    // The cwd is usually the checkout being audited (always, for a URL target), so an output path inside it may not
+    // leave it through a directory symlink the repository committed (`--out reports/x.json`, reports -> /elsewhere).
+    // A path outside the cwd and the targets is the user's own choice and is not restricted.
+    addGuardRoot(process.cwd());
     for (const rawT of [...targets, ...urlsOrFiles]) {
       if (/^(?:https?|data):/i.test(rawT)) continue;
       let fsT = null;
@@ -12312,15 +12342,8 @@ async function main() {
     }
     if (args.json) {
       process.stdout.write(outStr);
-    } else if (inspRes.found) {
-      const patchNote = inspRes.patchPreview
-        ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
-        : "";
-      console.log(
-        `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
-      );
     } else {
-      console.log(`DSAF INSPECT ${escCtl(inspRes.selector)}: NOT FOUND`);
+      console.log(formatInspectTextLine(inspRes));
     }
     return exitAfterStdoutFlush(inspRes.found ? 0 : 1);
   }
@@ -13760,45 +13783,69 @@ async function main() {
   if (args.json) {
     process.stdout.write(outJson);
   } else {
-    for (const f of report.files) {
-      console.log(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
-      for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) console.log(`  ${escCtl(n)}`);
-      if (f.shell) console.log(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
-      if (f.interactions) console.log(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
-      if (f.screenshot) console.log(`  screenshot: ${escCtl(f.screenshot)}`);
-      if (f.reducedMotion) console.log(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
-      if (f.disabledAudit) console.log(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
-      if (f.forcedColors) console.log(`  forcedColors: ${f.forcedColors.passed ? "PASS" : "FAIL"} (controls=${f.forcedColors.controlsChecked}, focus=${f.forcedColors.focusChecked})`);
-      if (f.modalEscapeStack) console.log(`  modalEscapeStack: ${f.modalEscapeStack.passed ? "PASS" : "FAIL"} (dialogs=${f.modalEscapeStack.dialogsTested})`);
-      if (f.wcag22Probes) console.log(`  wcag22Probes: ${f.wcag22Probes.passed ? "PASS" : "FAIL"} (findings=${f.wcag22Probes.findings.length})`);
-      if (f.craftQuality || f.slopScore) console.log(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
-      if (f.brandDrift) console.log(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
-      for (const pb of f.pixelBehind) {
-        console.log(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
-      }
-      for (const c of f.checks) {
-        console.log(
-          `  [${c.state}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
-        );
-      }
-    }
-    if (report.wiringDiff) {
-      console.log(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${escCtl(JSON.stringify(report.wiringDiff.dropped))}`);
-    }
-    if (report.screenshotDiff) {
-      console.log(
-        `SCREENSHOT DIFF: ${report.screenshotDiff.passed ? "PASS" : "FAIL"} | diffPct=${report.screenshotDiff.diffPct}% (threshold=${report.screenshotDiff.thresholdPct}%, sizeMismatch=${report.screenshotDiff.sizeMismatch})`
-      );
-    }
-    if (report.multiPageConsistency && report.multiPageConsistency.routesCompared >= 2) {
-      console.log(`MULTI-PAGE CONSISTENCY: ${report.multiPageConsistency.consistencyScore}/100 (${report.multiPageConsistency.grade})`);
-    }
-    if (report.lighthouse) {
-      console.log(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
-    }
-    console.log(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
+    for (const line of formatRuntimeTextLines(report)) console.log(line);
   }
   return exitAfterStdoutFlush(gateFailed ? 1 : 0);
+}
+
+/** The one-line `dsaf runtime --inspect` text summary; the selector and tag are escaped like the runtime report lines. */
+export function formatInspectTextLine(inspRes) {
+  if (!inspRes?.found) return escCtl(`DSAF INSPECT ${escCtl(inspRes?.selector)}: NOT FOUND`);
+  const patchNote = inspRes.patchPreview
+    ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
+    : "";
+  return escCtl(
+    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
+  );
+}
+
+/**
+ * The `dsaf runtime` text report, one entry per stdout line. Page-controlled strings (file names, labels, accessible
+ * names, clipped-target text, axe ids, notes) are passed through escCtl one by one, so no line can carry a raw
+ * CR / LF / ESC / C1 byte from the page or start a GitHub workflow command. `--json` output is JSON.stringify'd instead.
+ */
+export function formatRuntimeTextLines(report) {
+  const out = [];
+  for (const f of report.files) {
+    out.push(`FILE ${escCtl(f.file)}: ${f.passed ? "PASS" : "FAIL"} (pageErrors=${f.pageErrors.length}, LCP=${f.webVitals?.lcpMs ?? "n/a"}ms, CLS=${f.webVitals?.cls ?? 0}, hiddenOverlays=${f.hiddenOverlaysCount})`);
+    for (const n of f.consoleErrors || []) if (n.startsWith(NAV_POLICY_NOTE)) out.push(`  ${escCtl(n)}`);
+    if (f.shell) out.push(`  shell: ${f.shell.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.shell.failures))}`);
+    if (f.interactions) out.push(`  interactions: tabs=${f.interactions.tabsTested} details=${f.interactions.disclosuresTested} theme=${f.interactions.themeToggleTested} -> ${f.interactions.failures.length === 0 ? "PASS" : "FAIL " + escCtl(JSON.stringify(f.interactions.failures))}`);
+    if (f.screenshot) out.push(`  screenshot: ${escCtl(f.screenshot)}`);
+    if (f.reducedMotion) out.push(`  reducedMotion: mediaMatches=${f.reducedMotion.mediaMatches} unguarded=${f.reducedMotion.unguardedAnimatedCount}`);
+    if (f.disabledAudit) out.push(`  disabledAudit: hover=${f.disabledAudit.hoverViaCdp?.passed ? "PASS" : "FAIL"} cursor=${f.disabledAudit.cursorHitTest?.passed ? "PASS" : "WARN"} sealed=${f.disabledAudit.cursorHitTest?.sealedCount ?? 0}`);
+    if (f.forcedColors) out.push(`  forcedColors: ${f.forcedColors.passed ? "PASS" : "FAIL"} (controls=${f.forcedColors.controlsChecked}, focus=${f.forcedColors.focusChecked})`);
+    if (f.modalEscapeStack) out.push(`  modalEscapeStack: ${f.modalEscapeStack.passed ? "PASS" : "FAIL"} (dialogs=${f.modalEscapeStack.dialogsTested})`);
+    if (f.wcag22Probes) out.push(`  wcag22Probes: ${f.wcag22Probes.passed ? "PASS" : "FAIL"} (findings=${f.wcag22Probes.findings.length})`);
+    if (f.craftQuality || f.slopScore) out.push(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
+    if (f.brandDrift) out.push(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
+    for (const pb of f.pixelBehind) {
+      out.push(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
+    }
+    for (const c of f.checks) {
+      out.push(
+        `  [${escCtl(c.state)}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
+      );
+    }
+  }
+  if (report.wiringDiff) {
+    out.push(`WIRING DIFF: ${report.wiringDiff.passed ? "PASS" : "FAIL"} | dropped=${escCtl(JSON.stringify(report.wiringDiff.dropped))}`);
+  }
+  if (report.screenshotDiff) {
+    out.push(
+      `SCREENSHOT DIFF: ${report.screenshotDiff.passed ? "PASS" : "FAIL"} | diffPct=${report.screenshotDiff.diffPct}% (threshold=${report.screenshotDiff.thresholdPct}%, sizeMismatch=${report.screenshotDiff.sizeMismatch})`
+    );
+  }
+  if (report.multiPageConsistency && report.multiPageConsistency.routesCompared >= 2) {
+    out.push(`MULTI-PAGE CONSISTENCY: ${report.multiPageConsistency.consistencyScore}/100 (${report.multiPageConsistency.grade})`);
+  }
+  if (report.lighthouse) {
+    out.push(`LIGHTHOUSE: ${escCtl(report.lighthouse.note)}`);
+  }
+  out.push(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
+  // Each value above is escaped on its own; escaping the whole line again is idempotent and keeps any field added
+  // later from reaching the terminal raw.
+  return out.map(escCtl);
 }
 
 if (isDirectCliEntry(import.meta.url)) {

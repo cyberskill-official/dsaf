@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -57,6 +57,8 @@ export async function runSelfTest({
   fetchStorybookJson,
   findAxe,
   findCdpPage,
+  formatInspectTextLine,
+  formatRuntimeTextLines,
   formatRuntimeTargetLabel,
   isConsentOverlayElement,
   isDisallowedPrivateHost,
@@ -96,6 +98,7 @@ export async function runSelfTest({
   waitForStoryReadiness,
   wcagContrast,
   withSandboxHint,
+  writeValidatedBinaryFile,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
   const lcBow = apcaContrast([0, 0, 0], [255, 255, 255]);
@@ -1411,6 +1414,152 @@ export async function runSelfTest({
     assert.equal(r42SbFileUrls.length, 1);
     assert.match(r42SbFileUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
 
+    // Issue 6: every runtime output file (--out, --screenshot, --annotate-failures, --inspect) is written by
+    // writeValidatedBinaryFile: never through a symlink at the final name, never out of a guard root through a
+    // symlinked parent directory, and never into the inode behind a hard link (temp file + rename).
+    {
+      const i6 = join(scratch, "issue6");
+      const i6Proj = join(i6, "proj");
+      const i6Outside = join(i6, "outside");
+      mkdirSync(join(i6Proj, "site"), { recursive: true });
+      mkdirSync(i6Outside, { recursive: true });
+      const i6Png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+      const listDir = (d) => readdirSync(d).sort();
+      // Normal case: parents are created, the bytes land, no temp file is left behind, an existing file is replaced.
+      const i6Ok = join(i6Proj, "shots", "a.png");
+      assert.equal(writeValidatedBinaryFile(i6Ok, i6Png, "--annotate-failures", [i6Proj]), resolve(i6Ok));
+      assert.deepEqual(readFileSync(i6Ok), i6Png);
+      writeValidatedBinaryFile(i6Ok, Buffer.from("second"), "--annotate-failures", [i6Proj]);
+      assert.equal(readFileSync(i6Ok, "utf8"), "second");
+      assert.deepEqual(listDir(join(i6Proj, "shots")), ["a.png"], "issue 6: no temp file may be left behind");
+      assert.throws(() => writeValidatedBinaryFile(join(i6Proj, "shots"), i6Png, "--out", [i6Proj]), /is a directory|non-regular/);
+      // Hard link at the final name: the link is replaced, the shared inode outside is not written.
+      const i6HlOutside = join(i6Outside, "hl.png");
+      writeFileSync(i6HlOutside, "SECRET");
+      let i6HardOk = true;
+      try {
+        linkSync(i6HlOutside, join(i6Proj, "hl.png"));
+      } catch {
+        i6HardOk = false;
+      }
+      if (i6HardOk) {
+        writeValidatedBinaryFile(join(i6Proj, "hl.png"), i6Png, "--annotate-failures", [i6Proj]);
+        assert.equal(readFileSync(i6HlOutside, "utf8"), "SECRET", "issue 6: a hard link at the output path must not carry the write outside");
+        assert.deepEqual(readFileSync(join(i6Proj, "hl.png")), i6Png);
+      }
+      // Symlinks: skipped where the platform refuses to create them (Windows without the privilege).
+      let i6SymOk = true;
+      try {
+        symlinkSync(join(i6Outside, "victim.png"), join(i6Proj, "annotated-failures.png"));
+        symlinkSync(i6Outside, join(i6Proj, "reports"), "dir");
+      } catch (err) {
+        if (err?.code !== "EPERM" && err?.code !== "EACCES" && err?.code !== "ENOSYS") throw err;
+        i6SymOk = false;
+      }
+      if (i6SymOk) {
+        assert.throws(
+          () => writeValidatedBinaryFile(join(i6Proj, "annotated-failures.png"), i6Png, "--annotate-failures", [i6Proj]),
+          /Refusing symlinked output path/
+        );
+        assert.throws(
+          () => writeValidatedBinaryFile(join(i6Proj, "reports", "annotated-1.png"), i6Png, "--annotate-failures", [i6Proj]),
+          /escapes repository root/
+        );
+        assert.deepEqual(listDir(i6Outside), ["hl.png"], "issue 6: nothing may be written through a symlink into the outside directory");
+        // End to end, before any browser starts: the cwd is a guard root, so a committed `reports` symlink is refused
+        // for --out and for the annotated screenshot next to it, even when the target sits in a subdirectory.
+        writeFileSync(join(i6Proj, "site", "index.html"), "<!doctype html><html lang=\"en\"><title>t</title><main><h1>Hi</h1></main></html>\n");
+        const i6Cli = spawnSync(
+          process.execPath,
+          [fileURLToPath(RUNTIME_MODULE_URL), "site/index.html", "--annotate-failures", "--skip-shell-check", "--out", "reports/r.json"],
+          { cwd: i6Proj, encoding: "utf8" }
+        );
+        assert.equal(i6Cli.status, 2, `issue 6: --out through a symlinked directory in the cwd must exit 2: ${i6Cli.stderr}`);
+        assert.match(i6Cli.stderr, /escapes repository root/);
+        const i6Shot = spawnSync(
+          process.execPath,
+          [fileURLToPath(RUNTIME_MODULE_URL), "site/index.html", "--annotate-failures", "--skip-shell-check", "--screenshot", "reports/s.png"],
+          { cwd: i6Proj, encoding: "utf8" }
+        );
+        assert.equal(i6Shot.status, 2, `issue 6: --screenshot through a symlinked directory in the cwd must exit 2: ${i6Shot.stderr}`);
+        assert.deepEqual(listDir(i6Outside), ["hl.png"]);
+      }
+    }
+
+    // Issue 7: the runtime text report and the --inspect line carry page-controlled text (file names, labels,
+    // clipped-target text, axe ids, notes). No line may hold a raw control byte or start a workflow command.
+    {
+      const P = "\n::error::injected\r\u001b[31mRED\u001b]0;t\u0007\u009b\u2028";
+      const ctlRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+      const i7Check = {
+        state: `s${P}`,
+        passed: false,
+        docOverflow: 0,
+        bodyOverflow: 0,
+        childOverflows: [],
+        smallTargets: [],
+        smallTargets44: [],
+        clippedTargets: [{ text: `Edge${P}` }],
+        headerBloat: null,
+        crushedBadges: [],
+        clippedTables: [],
+        tableHeaderFails: [],
+        borderFails: [],
+        hoverFails: [],
+        coveredText: [],
+        focusLeaks: [],
+        keyboardMap: { tabbableCount: 1, positiveTabindexCount: 0, unnamedInteractiveCount: 0 },
+        badTransitions: [],
+        hiddenAtRest: [],
+        inlineHeightMismatches: [],
+        axeViolations: [{ id: `rule${P}` }],
+        rtlChecks: { passed: true },
+        apca: { minBodyLc: 60 },
+        componentInventory: { buttons: { distinctSignatures: 1 } },
+      };
+      const i7Report = {
+        files: [
+          {
+            file: `page${P}.html`,
+            passed: false,
+            pageErrors: [],
+            webVitals: { lcpMs: 1, cls: 0 },
+            hiddenOverlaysCount: 0,
+            consoleErrors: [`${NAV_POLICY_NOTE}${P}`],
+            shell: { failures: [`shell${P}`] },
+            interactions: { tabsTested: 0, disclosuresTested: 0, themeToggleTested: false, failures: [`ix${P}`] },
+            screenshot: `shot${P}.png`,
+            pixelBehind: [{ label: `h1("Head${P}")`, ratio: 21, threshold: 3, apcaLc: 106, pass: true }],
+            checks: [i7Check],
+          },
+        ],
+        wiringDiff: { passed: false, dropped: { ids: [`id${P}`] } },
+        lighthouse: { note: `lh${P}` },
+        allPassed: false,
+      };
+      const i7Lines = formatRuntimeTextLines(i7Report);
+      for (const line of [...i7Lines, formatInspectTextLine({ found: false, selector: `#x${P}` })]) {
+        assert.doesNotMatch(line, ctlRe, `issue 7: raw control character in runtime text line: ${JSON.stringify(line)}`);
+        assert.ok(!line.startsWith("::"), `issue 7: runtime text line starts a workflow command: ${line}`);
+      }
+      const i7Text = i7Lines.join("\n");
+      for (const needle of ["page\\x0a::error::injected\\x0d\\x1b[31m", "[s\\x0a", "clip=1(Edge\\x0a", "axe=1(rule\\x0a", "pixelBehind h1(\"Head\\x0a", "lh\\x0a"]) {
+        assert.ok(i7Text.includes(needle), `issue 7: page text must stay visible in escaped form (${needle})`);
+      }
+      const i7Inspect = formatInspectTextLine({
+        found: true,
+        selector: `#x${P}`,
+        element: { tag: `b${P}`, typography: { fontSizePx: 16 }, colors: { wcagContrast: 4.5, apcaLc: 60 } },
+        hints: [],
+      });
+      assert.doesNotMatch(i7Inspect, ctlRe);
+      assert.match(i7Inspect, /^DSAF INSPECT #x\\x0a::error::injected/);
+      // --json stays faithful data; JSON.stringify escapes every C0 control character (CR, LF, ESC, BEL) in it.
+      const i7Json = JSON.stringify(i7Report, null, 2);
+      assert.doesNotMatch(i7Json.replace(/\n/g, ""), /[\u0000-\u001f]/);
+      assert.equal(JSON.parse(i7Json).files[0].file, `page${P}.html`);
+    }
+
     // Round 43 (R42-A3-M7 hardened PNG decoder, R42-A3-M8 same-origin routes + single-target screenshot, R42-A3-H5 canonFilePath case, R42-A3-L10 exit 2):
     const r43ValidIhdr = Buffer.alloc(13);
     r43ValidIhdr.writeUInt32BE(1, 0);
@@ -2664,6 +2813,33 @@ export async function runSelfTest({
           assert.equal(w8RfRun.status, 1, "500px button must fail --reflow-400 at 320px viewport");
           const w8RfJson = JSON.parse(w8RfRun.stdout);
           assert.ok(w8RfJson.findings.some((f) => f.ruleId === "dsaf/runtime-reflow-400-overflow"));
+
+          // Issues 6 and 7 end to end: page text with LF / CR / ESC / BEL and a workflow command (also in the file
+          // name, where the platform allows it) never reaches the text report raw, and --annotate-failures still
+          // writes its screenshot through the guarded writer in the normal case.
+          {
+            const e67Dir = join(scratch, "e67");
+            mkdirSync(e67Dir, { recursive: true });
+            const P = "\n::error::injected\r\u001b[31mRED\u001b]0;t\u0007";
+            const ent = (s) => s.replace(/[\n\r\u001b\u0007]/g, (c) => `&#${c.charCodeAt(0)};`);
+            const e67Html = `<!doctype html><html lang="en"><head><title>${ent(`T${P}`)}</title></head><body><main><h1 id="${ent(`h${P}`)}" class="${ent(`c${P}`)}" title="${ent(`t${P}`)}" aria-label="${ent(`L${P}`)}">${ent(`Head${P}`)}</h1><button style="position:absolute;left:330px;top:4px;width:120px;height:48px" aria-label="${ent(`B${P}`)}">${ent(`Edge${P}`)}</button><a href="#" style="outline:none">${ent(`Link${P}`)}</a></main></body></html>\n`;
+            let e67Name = process.platform === "win32" ? "e67.html" : `e67${P}.html`;
+            try {
+              writeFileSync(join(e67Dir, e67Name), e67Html);
+            } catch {
+              e67Name = "e67.html";
+              writeFileSync(join(e67Dir, e67Name), e67Html);
+            }
+            const e67Run = spawnSync(process.execPath, [rtSelfPath, e67Name, "--skip-shell-check", "--annotate-failures"], { cwd: e67Dir, encoding: "utf8" });
+            assert.ok(e67Run.status === 0 || e67Run.status === 1, `issue 7 e2e run failed: ${e67Run.stderr}`);
+            for (const [name, text] of [["stdout", e67Run.stdout], ["stderr", e67Run.stderr]]) {
+              assert.doesNotMatch(text.replace(/\r?\n/g, ""), /[\u0000-\u001f\u007f-\u009f]/, `issue 7 e2e: raw control byte in ${name}`);
+              assert.ok(!text.split(/\r?\n/).some((l) => l.startsWith("::")), `issue 7 e2e: workflow command line in ${name}`);
+            }
+            assert.match(e67Run.stdout, /pixelBehind h1\("Head\\x0a::error::injected\\x0d\\x1b\[31m/);
+            assert.ok(existsSync(join(e67Dir, "annotated-failures.png")), "issue 6 e2e: --annotate-failures must still write its screenshot");
+            assert.deepEqual(readdirSync(e67Dir).filter((n) => n.endsWith(".dsaf-tmp")), [], "issue 6 e2e: no temp file left behind");
+          }
 
           const w8PatchHtml = join(scratch, "w8-inspect.html");
           writeFileSync(
