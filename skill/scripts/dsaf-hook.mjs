@@ -6801,8 +6801,10 @@ function scanClassHelperCalls(attrScan) {
     // one of its values to the base classes, so the values form an alternative group for the base: when every value
     // draws the focus indicator, the base `outline-none` is covered. Keys without a default, slot maps (`slots`,
     // `extend`) and values that are not plain strings are left out. A key with a single value is listed twice so it
-    // keeps the two-branch group form the outline analysis expects.
-    const collectDefaultVariantAltGroups = (cfgEnts) => {
+    // keeps the two-branch group form the outline analysis expects. `nullKeys` are keys some call in this file sets to
+    // a literal `null`, which cva() reads as "no variant": that render gets the base classes alone, so the default does
+    // not cover the base there (see cvaNullVariantKeys).
+    const collectDefaultVariantAltGroups = (cfgEnts, nullKeys = null) => {
       const variantsEnt = cfgEnts.find((e) => e.rawKey === "variants");
       const defaultsEnt = cfgEnts.find((e) => e.rawKey === "defaultVariants");
       if (!variantsEnt || !defaultsEnt || cfgEnts.some((e) => e.rawKey === "slots" || e.rawKey === "extend")) return [];
@@ -6814,7 +6816,9 @@ function scanClassHelperCalls(attrScan) {
       const variants = objEnts(variantsEnt);
       if (!defaults || !variants) return [];
       const defaultKeys = new Set(
-        defaults.filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim())).map((d) => d.rawKey)
+        defaults
+          .filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim()) && !nullKeys?.has(d.rawKey))
+          .map((d) => d.rawKey)
       );
       const groups = [];
       for (const vEnt of variants) {
@@ -6885,6 +6889,33 @@ function scanClassHelperCalls(attrScan) {
       }
       emitExprLits(collectExprLits(l, r), baseSib, baseAltGroups);
     };
+    // cva() drops a variant whose prop is `null` (class-variance-authority: `if (variantProp === null) return null`),
+    // default included, while `undefined` falls back to the default. For `const name = cva(...)`, every call
+    // `name({ key: null })` in the same file is a render with no class from `key`, so the keys returned here keep no
+    // default-variant cover. Only a literal `null` in a static object counts; a spread or a variable stays as before.
+    // tv() is left out: tailwind-variants resolves a null prop differently.
+    const cvaNullVariantKeys = (cvaIdx) => {
+      const keys = new Set();
+      const decl = /(?:^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200})?=\s*$/.exec(
+        attrScan.s.slice(Math.max(0, cvaIdx - 240), cvaIdx)
+      );
+      if (!decl) return keys;
+      const nameRe = new RegExp(`(?<![\\w$.])${decl[1].replace(/\$/g, "\\$")}\\s*\\(`, "g");
+      for (const cm of attrScan.s.matchAll(nameRe)) {
+        if (isHelperBlockedPos(cm.index)) continue;
+        const openC = cm.index + cm[0].length - 1;
+        const closeC = findBalancedDelimEnd(openC, "(", ")");
+        if (closeC === -1) continue;
+        const [first] = splitTopLevelSpan(openC + 1, closeC, ",");
+        if (!first) continue;
+        const [ol, or] = unwrapCvaSpan(first[0], first[1]);
+        if (ol >= or || attrScan.s[ol] !== "{" || findBalancedDelimEnd(ol, "{", "}") !== or - 1) continue;
+        for (const ent of collectStaticObjEntries(ol, or)) {
+          if (ent.rawKey && attrScan.s.slice(ent.cIdx + 1, ent.eR).trim() === "null") keys.add(ent.rawKey);
+        }
+      }
+      return keys;
+    };
     let helperCursor = 0;
     for (const hm of attrScan.s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\b/g)) {
       if (hm.index < helperCursor || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
@@ -6907,7 +6938,7 @@ function scanClassHelperCalls(attrScan) {
             const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
             const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
             const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts));
+            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts, isCva ? cvaNullVariantKeys(hm.index) : null));
             if (options.includeAllCvaArgs) {
               const slotNames = extractTvSlotNames(topEnts.find((e) => e.rawKey === "slots"));
               const hasExtend = topEnts.some((e) => e.rawKey === "extend");
@@ -6938,7 +6969,7 @@ function scanClassHelperCalls(attrScan) {
         if (baseGroup.length > 0) {
           const [cl, cr] = args.length > 1 ? unwrapCvaSpan(args[1][0], args[1][1]) : [0, 0];
           const cfgIsObj = cl < cr && attrScan.s[cl] === "{" && findBalancedDelimEnd(cl, "{", "}") === cr - 1;
-          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr)) : []);
+          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr), cvaNullVariantKeys(hm.index)) : []);
         }
         for (const [as, ae] of args.slice(1)) {
           scanCvaVariantArg(as, ae, baseUncond, true, 0, null, baseAltGroups);
