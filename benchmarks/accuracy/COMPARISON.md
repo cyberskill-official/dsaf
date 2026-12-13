@@ -3,7 +3,7 @@
 This benchmark evaluates **DSAF (Design System Audit Framework)** alongside seven accessibility scanners across 78 pages. Every tool runs through the harness in [../comparison/](../comparison/) on the same machine, in the same Chromium binary, against identical URLs, and under one uniform scoring rule. Numeric tables and summary bullets are generated automatically from [../comparison/results.json](../comparison/results.json). Review [the methodology limits](#limits) before citing individual metrics.
 
 <!-- generated:run:begin -->
-Run of 2026-12-12 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.0, Chromium 159.0.8154.6 (Playwright 1.65.1). 78 pages: 45 with a labelled defect, 33 without.
+Run of 2026-12-13 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.0, Chromium 159.0.8154.6 (Playwright 1.65.1). 78 pages: 45 with a labelled defect, 33 without.
 <!-- generated:run:end -->
 
 ## Summary
@@ -18,7 +18,7 @@ Run of 2026-12-12 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.
 <!-- generated:topline:begin -->
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
-| dsaf 2026.12.6 | 44 | 12 | 0.871 |
+| dsaf 2026.12.7 | 44 | 12 | 0.871 |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
 | Lighthouse (accessibility) 13.7.0, 11 pages not scored | 19 | 3 | 0.613 |
@@ -47,7 +47,7 @@ The 12 ACT rules, tool-by-tool mapping rules, and exact command invocations appe
 <!-- generated:overall:begin -->
 | Tool | TP | FP | FN | TN | Not scored | Recall | Precision | F1 |
 |---|---|---|---|---|---|---|---|---|
-| dsaf 2026.12.6 | 44 | 12 | 1 | 21 | 0 | 0.978 | 0.786 | 0.871 |
+| dsaf 2026.12.7 | 44 | 12 | 1 | 21 | 0 | 0.978 | 0.786 | 0.871 |
 | pa11y 10.0.0 | 30 | 16 | 15 | 17 | 0 | 0.667 | 0.652 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 20 | 26 | 0 | 0.556 | 0.781 | 0.649 |
 | Lighthouse (accessibility) 13.7.0 | 19 | 3 | 21 | 24 | 11 | 0.475 | 0.864 | 0.613 |
@@ -66,7 +66,7 @@ Keyboard traps, 200% zoom and reflow clipping, WAI-ARIA keyboard contracts, forc
 <!-- generated:forensic:begin -->
 | Tool | TP | FP | FN | TN | Recall | Precision | F1 |
 |---|---|---|---|---|---|---|---|
-| dsaf 2026.12.6 | 20 | 0 | 1 | 5 | 0.952 | 1.000 | 0.976 |
+| dsaf 2026.12.7 | 20 | 0 | 1 | 5 | 0.952 | 1.000 | 0.976 |
 | pa11y 10.0.0 | 6 | 1 | 15 | 4 | 0.286 | 0.857 | 0.429 |
 | HTML_CodeSniffer 2.5.1 | 4 | 1 | 17 | 4 | 0.190 | 0.800 | 0.308 |
 | Lighthouse (accessibility) 13.7.0 | 1 | 0 | 20 | 5 | 0.048 | 1.000 | 0.091 |
@@ -87,7 +87,7 @@ One of the 21 forensic cases (`f13-accent-area-budget.html`) tests a visual craf
 | axe-core 4.14.1 | 24 | 7 | 0 | 16 | 0 | 1.000 | 0.774 | 0.873 |
 | Siteimprove Alfa 0.121.0 | 21 | 7 | 3 | 16 | 0 | 0.875 | 0.750 | 0.808 |
 | QualWeb 0.9.5 | 20 | 6 | 4 | 17 | 0 | 0.833 | 0.769 | 0.800 |
-| dsaf 2026.12.6 | 24 | 12 | 0 | 11 | 0 | 1.000 | 0.667 | 0.800 |
+| dsaf 2026.12.7 | 24 | 12 | 0 | 11 | 0 | 1.000 | 0.667 | 0.800 |
 | pa11y 10.0.0 | 24 | 14 | 0 | 9 | 0 | 1.000 | 0.632 | 0.774 |
 | IBM accessibility-checker 4.0.35 | 24 | 22 | 0 | 1 | 0 | 1.000 | 0.522 | 0.686 |
 | HTML_CodeSniffer 2.5.1 | 17 | 11 | 7 | 12 | 0 | 0.708 | 0.607 | 0.654 |
@@ -108,7 +108,7 @@ An ACT `passed` fixture validates only the single rule it tests; many omit `<htm
 | QualWeb 0.9.5 | 0 |  |
 | Siteimprove Alfa 0.121.0 | 0 |  |
 | axe-core 4.14.1 | 0 |  |
-| dsaf 2026.12.6 | 0 |  |
+| dsaf 2026.12.7 | 0 |  |
 | pa11y 10.0.0 | 1 | `htmlcs:WCAG2AA.Principle1.Guideline1_3.1_3_5.H98` |
 <!-- generated:controls:end -->
 
@@ -119,7 +119,7 @@ The loose variant counts any page emitting an error- or warning-level finding re
 <!-- generated:loose:begin -->
 | Tool | Strict: found | Strict: on clean | Strict F1 | Loose: found | Loose: on clean | Loose F1 |
 |---|---|---|---|---|---|---|
-| dsaf 2026.12.6 | 44 | 12 | 0.871 | 45 | 24 | 0.789 |
+| dsaf 2026.12.7 | 44 | 12 | 0.871 | 45 | 24 | 0.789 |
 | pa11y 10.0.0 | 30 | 16 | 0.659 | 33 | 25 | 0.641 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 | 25 | 22 | 0.543 |
 | Lighthouse (accessibility) 13.7.0 | 19 | 3 | 0.613 | 20 | 16 | 0.526 |
@@ -146,7 +146,7 @@ Notes on single tools:
 <!-- generated:tools:begin -->
 | Tool | Version | How it was run |
 |---|---|---|
-| dsaf | 2026.12.6 | this checkout, `dsaf runtime <url> --json --profile strict`, with axe-core 4.14.1 |
+| dsaf | 2026.12.7 | this checkout, `dsaf runtime <url> --json --profile strict`, with axe-core 4.14.1 |
 | axe-core | 4.14.1 | default rule set, `violations` only |
 | pa11y | 10.0.0 | standard WCAG2AA, runners htmlcs and axe |
 | HTML_CodeSniffer | 2.5.1 | standard WCAG2AA |
