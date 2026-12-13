@@ -421,9 +421,10 @@ export function loadEffectiveConfig(startDir, opts = {}) {
     if (workspaceCfg) {
       assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(configPath));
       const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
-      if (mergedLocked.length > (explicitCfg.locked?.length || 0)) {
-        return withLockSources({ ...explicitCfg, locked: mergedLocked }, explicitCfg, workspaceCfg);
-      }
+      // The workspace's lock sources are merged on every path: an explicit config that lists the workspace's locks
+      // again itself adds no name to `locked`, and must not become their only source for that.
+      const eff = mergedLocked.length > (explicitCfg.locked?.length || 0) ? { ...explicitCfg, locked: mergedLocked } : explicitCfg;
+      return withLockSources(eff, explicitCfg, workspaceCfg);
     }
     return explicitCfg;
   }
@@ -977,6 +978,20 @@ function runSelfTest() {
       ["allowFloorWaivers", "dsaf/a11y-image-alt", "maxFileSize", "profile"],
       "R12-SEC-H3: explicit configPath must inherit workspaceCfg.locked so downstream gates stay locked"
     );
+    {
+      // Lock sources on the explicit-config path: the workspace config stays a source of its locks, also when the
+      // explicit config lists every one of them again (no name is added to `locked` then) and adds one of its own.
+      const wsFile = loadConfig(join(root, "repo/lock-base")).path;
+      const okSources = lockSourcesOf(okEff);
+      assert.ok(okSources.profile.includes(wsFile));
+      w("repo/lock-base/relock.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false, locked: ["allowFloorWaivers", "dsaf/a11y-image-alt", "maxFileSize", "profile", "gateVendored"] });
+      const relock = loadEffectiveConfig(join(root, "repo/lock-base"), { configPath: join(root, "repo/lock-base/relock.json") });
+      const rs = lockSourcesOf(relock);
+      assert.ok(rs.profile.includes(wsFile), "the workspace config is still a source of the profile lock");
+      assert.equal(rs.gateVendored.includes(wsFile), false);
+      assert.equal(rs.profile.every((src) => rs.gateVendored.includes(src)), false, "so the explicit config's own gateVendored lock releases nothing");
+      assert.equal(Object.keys(relock).includes("lockSources"), false);
+    }
     w("repo/lock-implicit/dsaf.config.json", { locked: ["dsaf/a11y-image-alt"] });
     assert.equal(
       loadEffectiveConfig(join(root, "repo/lock-implicit"), { configPath: join(root, "repo/lock-implicit/dsaf.config.json") }).locked[0],
