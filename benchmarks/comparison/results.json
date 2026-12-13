@@ -420,13 +420,13 @@
           "overall": {
             "cases": 78,
             "tp": 44,
-            "fp": 12,
+            "fp": 9,
             "fn": 1,
-            "tn": 21,
+            "tn": 24,
             "errors": 0,
             "recall": 0.978,
-            "precision": 0.786,
-            "f1": 0.871
+            "precision": 0.83,
+            "f1": 0.898
           },
           "sets": {
             "forensic": {
@@ -443,13 +443,13 @@
             "act": {
               "cases": 47,
               "tp": 24,
-              "fp": 12,
+              "fp": 9,
               "fn": 0,
-              "tn": 11,
+              "tn": 14,
               "errors": 0,
               "recall": 1,
-              "precision": 0.667,
-              "f1": 0.8
+              "precision": 0.727,
+              "f1": 0.842
             },
             "controls": {
               "cases": 5,
@@ -810,10 +810,7 @@
         },
         "act/59796f/04342a3834e0003f3057807937d617e432e83d33": {
           "strict": [
-            "axe/input-image-alt",
-            "dsaf/runtime-diacritic-clip",
-            "dsaf/runtime-forced-colors",
-            "dsaf/runtime-ios-input-zoom"
+            "axe/input-image-alt"
           ],
           "loose": [
             "axe/landmark-one-main",
@@ -822,10 +819,7 @@
         },
         "act/59796f/0bbd55ba8e418361f99f717418206a37d57fd978": {
           "strict": [
-            "axe/input-image-alt",
-            "dsaf/runtime-diacritic-clip",
-            "dsaf/runtime-forced-colors",
-            "dsaf/runtime-ios-input-zoom"
+            "axe/input-image-alt"
           ],
           "loose": [
             "axe/landmark-one-main",
@@ -836,11 +830,7 @@
           ]
         },
         "act/59796f/7d97d6b2f3fa16760bf66026691281a8179f3260": {
-          "strict": [
-            "dsaf/runtime-diacritic-clip",
-            "dsaf/runtime-forced-colors",
-            "dsaf/runtime-ios-input-zoom"
-          ],
+          "strict": [],
           "loose": [
             "axe/landmark-one-main",
             "axe/page-has-heading-one",
@@ -848,11 +838,7 @@
           ]
         },
         "act/59796f/8c29bcb24ac0f448846a2ffdad4c9693d5aef8c6": {
-          "strict": [
-            "dsaf/runtime-diacritic-clip",
-            "dsaf/runtime-forced-colors",
-            "dsaf/runtime-ios-input-zoom"
-          ],
+          "strict": [],
           "loose": [
             "axe/landmark-one-main",
             "axe/page-has-heading-one"
@@ -873,7 +859,6 @@
           "strict": [
             "axe/aria-required-attr",
             "axe/aria-valid-attr",
-            "dsaf/runtime-forced-colors",
             "dsaf/runtime-wai-aria-fail"
           ],
           "loose": [
@@ -905,8 +890,7 @@
         },
         "act/6a7281/0959137934bd17ea8c95b86120b1c7331e4facc2": {
           "strict": [
-            "axe/aria-valid-attr-value",
-            "dsaf/runtime-forced-colors"
+            "axe/aria-valid-attr-value"
           ],
           "loose": [
             "axe/landmark-one-main",
@@ -919,8 +903,7 @@
         },
         "act/6a7281/1f586827cecc5b1b4d9f60dcaba1e77f4a90c54a": {
           "strict": [
-            "axe/aria-valid-attr-value",
-            "dsaf/runtime-forced-colors"
+            "axe/aria-valid-attr-value"
           ],
           "loose": [
             "axe/landmark-one-main",
@@ -943,9 +926,7 @@
           ]
         },
         "act/6a7281/38b0160bfc6c056fa0d02affbc02e49dce284467": {
-          "strict": [
-            "dsaf/runtime-forced-colors"
-          ],
+          "strict": [],
           "loose": [
             "axe/landmark-one-main",
             "axe/page-has-heading-one"
@@ -1180,7 +1161,6 @@
         "act/e086e5/09ea6ee13f7f26b0d6e3103946209ea0726876de": {
           "strict": [
             "axe/aria-required-attr",
-            "dsaf/runtime-forced-colors",
             "dsaf/runtime-wai-aria-fail"
           ],
           "loose": [
