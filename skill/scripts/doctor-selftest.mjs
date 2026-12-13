@@ -1063,6 +1063,27 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.ok(performance.now() - tDocDos < 2500, "R7-SEC-M2: doctor regexes must execute in linear time without ReDoS");
     }
 
+    // mcp_stale_config: a dsaf entry left in ~/.codex/mcp.json (Codex reads config.toml) or an old Antigravity path
+    {
+      const stRepo = join(scratch, "mcp-stale-repo");
+      const stHome = join(scratch, "mcp-stale-home");
+      mkdirSync(stRepo, { recursive: true });
+      mkdirSync(join(stHome, ".codex"), { recursive: true });
+      const stCheck = () => runDoctor(stRepo, { home: stHome, offline: true, cachePath: join(scratch, "no-cache.json") }).checks.find((c) => c.id === "mcp_stale_config");
+      assert.equal(stCheck(), undefined, "no stale check without a stale file");
+      writeFileSync(join(stHome, ".codex/mcp.json"), JSON.stringify({ mcpServers: { other: {} } }));
+      assert.equal(stCheck(), undefined, "a legacy file without a dsaf entry is not reported");
+      writeFileSync(join(stHome, ".codex/mcp.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: [] } } }));
+      const st = stCheck();
+      assert.equal(st.status, "WARN");
+      assert.ok(st.detail.includes(join(stHome, ".codex/mcp.json")));
+      assert.match(st.detail, /config\.toml/);
+      assert.match(st.fix, /^dsaf setup --agent codex/);
+      mkdirSync(join(stRepo, ".agent"), { recursive: true });
+      writeFileSync(join(stRepo, ".agent/mcp.json"), JSON.stringify({ mcpServers: { dsaf: {} } }));
+      assert.match(stCheck().fix, /--agent antigravity,codex --scope project|--agent codex,antigravity --scope project/);
+    }
+
     // mcp_entry: a path-based user-scope MCP entry is current / outdated / broken; no check when there is none (npx form included)
     const meRepo = join(scratch, "mcp-entry-repo");
     const meHome = join(scratch, "mcp-entry-home");

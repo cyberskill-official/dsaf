@@ -5,13 +5,13 @@
  * (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`)
  * over async queued JSON-RPC 2.0 stdio (Content-Length & NDJSON),
- * plus `dsaf mcp install` to wire Claude, Cursor, Codex, or Antigravity MCP JSON.
+ * plus `dsaf mcp install` to wire Claude, Cursor, Antigravity (JSON) or Codex (config.toml) MCP config.
  */
 
 import { spawnSync } from "node:child_process";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry, MCP_TOOL_DEFINITIONS } from "./command-manifest.mjs";
@@ -2070,24 +2070,403 @@ export function formatMcpResponse(payload, mode = "ndjson") {
   return `${json}\n`;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Minimal TOML editor for one MCP server table in Codex's `config.toml` (kept in this file: the MCP server's static
+// import budget in scripts/command-costs.json allows no further module).
+//
+// Codex reads MCP servers from `~/.codex/config.toml` (and `.codex/config.toml` in trusted projects) as
+// `[mcp_servers.<name>]` tables with `command`, `args`, `env`. There is no TOML document model here: the file is
+// scanned into statements (table headers and key/value lines, with byte offsets) to find DSAF's own table, then text
+// is spliced. Every byte outside the `command` / `args` values of `[mcp_servers.<name>]` stays as it was; new content
+// is only ever added, as one block, when the table is missing. CodexTomlError is thrown when an edit is not
+// certainly safe: a file that cannot be scanned, `mcp_servers` as an inline table or array of tables, the server
+// written as dotted keys or an inline table, or a duplicated table.
+// ---------------------------------------------------------------------------------------------------------------
+
+export class CodexTomlError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CodexTomlError";
+  }
+}
+
+const BARE_KEY_RE = /[A-Za-z0-9_-]/;
+
+function lineOf(src, idx) {
+  let n = 1;
+  for (let i = 0; i < idx && i < src.length; i++) if (src.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+function fail(src, idx, what) {
+  throw new CodexTomlError(`line ${lineOf(src, idx)}: ${what}`);
+}
+
+function skipWs(src, i) {
+  while (i < src.length && (src[i] === " " || src[i] === "\t")) i++;
+  return i;
+}
+
+function skipComment(src, i) {
+  if (src[i] !== "#") return i;
+  while (i < src.length && src[i] !== "\n" && !(src[i] === "\r" && src[i + 1] === "\n")) i++;
+  return i;
+}
+
+function atEol(src, i) {
+  return i >= src.length || src[i] === "\n" || (src[i] === "\r" && src[i + 1] === "\n");
+}
+
+function eol(src, i) {
+  if (i >= src.length) return i;
+  if (src[i] === "\n") return i + 1;
+  if (src[i] === "\r" && src[i + 1] === "\n") return i + 2;
+  return fail(src, i, `unexpected '${src[i]}' (expected end of line)`);
+}
+
+// Skips whitespace, newlines and comments (inside arrays and multi-line inline tables).
+function skipWsNlComments(src, i) {
+  for (;;) {
+    const j = skipComment(src, skipWs(src, i));
+    if (j < src.length && (src[j] === "\n" || (src[j] === "\r" && src[j + 1] === "\n"))) {
+      i = eol(src, j);
+      continue;
+    }
+    return j;
+  }
+}
+
+const ESCAPES = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
+
+function parseBasicString(src, i) {
+  let j = i + 1;
+  let out = "";
+  while (j < src.length) {
+    const ch = src[j];
+    if (ch === '"') return { value: out, end: j + 1 };
+    if (ch === "\n" || ch === "\r") fail(src, j, "newline inside a string");
+    if (ch === "\\") {
+      const e = src[j + 1];
+      if (Object.hasOwn(ESCAPES, e)) {
+        out += ESCAPES[e];
+        j += 2;
+        continue;
+      }
+      const len = e === "u" ? 4 : e === "U" ? 8 : e === "x" ? 2 : 0;
+      const hex = src.slice(j + 2, j + 2 + len);
+      if (!len || hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) fail(src, j, "invalid escape in a string");
+      out += String.fromCodePoint(Number.parseInt(hex, 16));
+      j += 2 + len;
+      continue;
+    }
+    out += ch;
+    j++;
+  }
+  return fail(src, i, "unterminated string");
+}
+
+function parseLiteralString(src, i) {
+  const j = src.indexOf("'", i + 1);
+  const nl = src.slice(i + 1, j < 0 ? src.length : j).search(/[\r\n]/);
+  if (j < 0 || nl >= 0) fail(src, i, "unterminated literal string");
+  return { value: src.slice(i + 1, j), end: j + 1 };
+}
+
+// Multi-line strings are skipped, not decoded: DSAF never needs their value.
+function skipMultilineString(src, i, quote) {
+  const delim = quote.repeat(3);
+  let j = i + 3;
+  while (j < src.length) {
+    if (quote === '"' && src[j] === "\\") {
+      j += 2;
+      continue;
+    }
+    if (src.startsWith(delim, j)) {
+      let end = j + 3;
+      // Up to two quote characters may sit right before the closing delimiter.
+      for (let k = 0; k < 2 && src[end] === quote; k++) end++;
+      return { value: undefined, end };
+    }
+    j++;
+  }
+  return fail(src, i, "unterminated multi-line string");
+}
+
+function parseKey(src, i) {
+  const path = [];
+  for (;;) {
+    i = skipWs(src, i);
+    if (src[i] === '"') {
+      if (src.startsWith('"""', i)) fail(src, i, "multi-line string used as a key");
+      const s = parseBasicString(src, i);
+      path.push(s.value);
+      i = s.end;
+    } else if (src[i] === "'") {
+      if (src.startsWith("'''", i)) fail(src, i, "multi-line string used as a key");
+      const s = parseLiteralString(src, i);
+      path.push(s.value);
+      i = s.end;
+    } else {
+      const start = i;
+      while (i < src.length && BARE_KEY_RE.test(src[i])) i++;
+      if (i === start) fail(src, i, "expected a key");
+      path.push(src.slice(start, i));
+    }
+    i = skipWs(src, i);
+    if (src[i] !== ".") return { path, end: i };
+    i++;
+  }
+}
+
+function parseValue(src, i) {
+  if (src.startsWith('"""', i)) return { kind: "string", ...skipMultilineString(src, i, '"') };
+  if (src.startsWith("'''", i)) return { kind: "string", ...skipMultilineString(src, i, "'") };
+  if (src[i] === '"') return { kind: "string", ...parseBasicString(src, i) };
+  if (src[i] === "'") return { kind: "string", ...parseLiteralString(src, i) };
+  if (src[i] === "[") {
+    const items = [];
+    let j = i + 1;
+    for (;;) {
+      j = skipWsNlComments(src, j);
+      if (src[j] === "]") return { kind: "array", value: items, end: j + 1 };
+      if (j >= src.length) fail(src, i, "unterminated array");
+      const v = parseValue(src, j);
+      items.push(v.kind === "string" ? v.value : undefined);
+      j = skipWsNlComments(src, v.end);
+      if (src[j] === ",") j++;
+      else if (src[j] !== "]") fail(src, j, "expected ',' or ']' in an array");
+    }
+  }
+  if (src[i] === "{") {
+    const keys = [];
+    let j = i + 1;
+    for (;;) {
+      j = skipWsNlComments(src, j);
+      if (src[j] === "}") return { kind: "inline-table", value: undefined, keys, end: j + 1 };
+      if (j >= src.length) fail(src, i, "unterminated inline table");
+      const k = parseKey(src, j);
+      keys.push(k.path);
+      j = skipWs(src, k.end);
+      if (src[j] !== "=") fail(src, j, "expected '=' in an inline table");
+      const v = parseValue(src, skipWs(src, j + 1));
+      j = skipWsNlComments(src, v.end);
+      if (src[j] === ",") j++;
+      else if (src[j] !== "}") fail(src, j, "expected ',' or '}' in an inline table");
+    }
+  }
+  // Bare scalar: number, boolean, date-time. A local date may be followed by " HH:MM..." (space-separated date-time).
+  let j = i;
+  while (j < src.length && !/[ \t#,\]}\r\n]/.test(src[j])) j++;
+  if (j === i) fail(src, i, "expected a value");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(src.slice(i, j)) && src[j] === " " && /\d/.test(src[j + 1] || "")) {
+    j++;
+    while (j < src.length && !/[ \t#,\]}\r\n]/.test(src[j])) j++;
+  }
+  return { kind: "scalar", value: undefined, end: j };
+}
+
+/**
+ * Splits a TOML document into statements. Table headers: `{ kind: "table", path, isArray, start, end }`.
+ * Key/values: `{ kind: "kv", table, tableIsArray, key, value, start, valueStart, valueEnd, end }`.
+ * `start` is the first byte of the line, `end` the first byte after its line break.
+ */
+export function scanToml(src) {
+  const stmts = [];
+  let i = src.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let table = [];
+  let tableIsArray = false;
+  while (i < src.length) {
+    const lineStart = i;
+    i = skipComment(src, skipWs(src, i));
+    if (atEol(src, i)) {
+      i = eol(src, i);
+      continue;
+    }
+    if (src[i] === "[") {
+      const isArray = src[i + 1] === "[";
+      const k = parseKey(src, i + (isArray ? 2 : 1));
+      let j = k.end;
+      if (src[j] !== "]" || (isArray && src[j + 1] !== "]")) fail(src, j, "expected ']' to close a table header");
+      j = skipComment(src, skipWs(src, j + (isArray ? 2 : 1)));
+      const end = eol(src, j);
+      stmts.push({ kind: "table", path: k.path, isArray, start: lineStart, end });
+      table = k.path;
+      tableIsArray = isArray;
+      i = end;
+      continue;
+    }
+    const k = parseKey(src, i);
+    let j = k.end;
+    if (src[j] !== "=") fail(src, j, "expected '=' after a key");
+    const valueStart = skipWs(src, j + 1);
+    const v = parseValue(src, valueStart);
+    j = skipComment(src, skipWs(src, v.end));
+    const end = eol(src, j);
+    stmts.push({ kind: "kv", table, tableIsArray, key: k.path, value: v, start: lineStart, valueStart, valueEnd: v.end, end });
+    i = end;
+  }
+  return stmts;
+}
+
+/** TOML basic string with every character that needs it escaped (backslashes in Windows paths, quotes, controls). */
+export function tomlString(s) {
+  let out = '"';
+  for (const ch of String(s)) {
+    const c = ch.codePointAt(0);
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\b") out += "\\b";
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\f") out += "\\f";
+    else if (ch === "\r") out += "\\r";
+    else if (c < 0x20 || c === 0x7f) out += `\\u${c.toString(16).padStart(4, "0").toUpperCase()}`;
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
+export function tomlStringArray(items) {
+  return `[${items.map(tomlString).join(", ")}]`;
+}
+
+const pathStartsWith = (path, prefix) => prefix.every((seg, idx) => path[idx] === seg);
+
+/**
+ * Finds `[mcp_servers.<name>]` and checks that every other mention of that server (or of `mcp_servers` itself)
+ * is in a form this editor can leave alone. Throws CodexTomlError otherwise.
+ */
+export function locateMcpServerTable(src, name = "dsaf") {
+  let stmts;
+  try {
+    stmts = scanToml(src);
+  } catch (err) {
+    if (err instanceof CodexTomlError) throw new CodexTomlError(`cannot read the file as TOML (${err.message})`);
+    throw err;
+  }
+  const own = ["mcp_servers", name];
+  const mains = [];
+  const subs = [];
+  for (const st of stmts) {
+    if (st.kind === "table") {
+      if (st.path[0] === "mcp_servers" && st.isArray) {
+        throw new CodexTomlError(`line ${lineOf(src, st.start)}: 'mcp_servers' is written as an array of tables ([[...]]), which Codex does not read as MCP servers`);
+      }
+      if (pathStartsWith(st.path, own)) (st.path.length === 2 ? mains : subs).push(st);
+      continue;
+    }
+    if (st.tableIsArray) continue;
+    const full = [...st.table, ...st.key];
+    if (full[0] !== "mcp_servers") continue;
+    if (full.length === 1) {
+      throw new CodexTomlError(`line ${lineOf(src, st.start)}: 'mcp_servers' is set as an inline table or value, so a [mcp_servers.${name}] table cannot be added next to it`);
+    }
+    if (full[1] === name && !pathStartsWith(st.table, own)) {
+      throw new CodexTomlError(`line ${lineOf(src, st.start)}: the '${name}' MCP server is written as dotted keys or an inline table`);
+    }
+  }
+  if (mains.length > 1) {
+    throw new CodexTomlError(`line ${lineOf(src, mains[1].start)}: [mcp_servers.${name}] appears more than once`);
+  }
+  const main = mains[0] || null;
+  let regionEnd = src.length;
+  let kvs = [];
+  if (main) {
+    const next = stmts.find((st) => st.kind === "table" && st.start > main.start);
+    regionEnd = next ? next.start : src.length;
+    kvs = stmts.filter((st) => st.kind === "kv" && st.start > main.start && st.start < regionEnd);
+  }
+  return { main, subs, kvs, regionEnd };
+}
+
+/** Reads `command` / `args` of `[mcp_servers.<name>]`. Returns null when the table is absent. Throws CodexTomlError. */
+export function readMcpServerEntry(src, name = "dsaf") {
+  const { main, kvs } = locateMcpServerTable(src, name);
+  if (!main) return null;
+  const entry = {};
+  for (const kv of kvs) {
+    if (kv.key.length !== 1) continue;
+    if (kv.key[0] === "command" && kv.value.kind === "string") entry.command = kv.value.value;
+    if (kv.key[0] === "args" && kv.value.kind === "array") entry.args = kv.value.value;
+  }
+  return entry;
+}
+
+/**
+ * Sets `command` and `args` of `[mcp_servers.<name>]`, adding the table when it is missing.
+ * Other keys of the table (`env`, `enabled`, timeouts), its sub-tables and the rest of the file are kept byte for byte.
+ * Returns `{ text, changed, created }`. Throws CodexTomlError when the file is in a form it cannot safely edit.
+ */
+export function upsertMcpServerEntry(src, entry, name = "dsaf") {
+  const text = typeof src === "string" ? src : "";
+  const { main, subs, kvs } = locateMcpServerTable(text, name);
+  const nl = text.includes("\r\n") ? "\r\n" : "\n";
+  const values = { command: tomlString(entry.command), args: tomlStringArray(entry.args) };
+  const header = `[mcp_servers.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`;
+
+  if (main) {
+    const edits = [];
+    const missing = [];
+    for (const key of ["command", "args"]) {
+      const hits = kvs.filter((kv) => kv.key[0] === key);
+      if (hits.some((kv) => kv.key.length !== 1)) {
+        throw new CodexTomlError(`line ${lineOf(text, hits[0].start)}: '${key}' in [mcp_servers.${name}] is written as dotted keys`);
+      }
+      if (hits.length > 1) {
+        throw new CodexTomlError(`line ${lineOf(text, hits[1].start)}: '${key}' appears more than once in [mcp_servers.${name}]`);
+      }
+      if (hits.length === 1) edits.push({ from: hits[0].valueStart, to: hits[0].valueEnd, insert: values[key] });
+      else missing.push(`${key} = ${values[key]}${nl}`);
+    }
+    if (missing.length > 0) {
+      let at = main.end;
+      let lead = "";
+      if (at === text.length && !/\n$/.test(text)) lead = nl; // header is the last line and has no line break
+      edits.push({ from: at, to: at, insert: lead + missing.join("") });
+    }
+    let out = text;
+    for (const e of edits.sort((a, b) => b.from - a.from)) out = out.slice(0, e.from) + e.insert + out.slice(e.to);
+    return { text: out, changed: out !== text, created: false };
+  }
+
+  const block = `${header}${nl}command = ${values.command}${nl}args = ${values.args}${nl}`;
+  if (subs.length > 0) {
+    // Sub-tables such as [mcp_servers.<name>.env] exist without the table itself: put the table right before them.
+    const at = Math.min(...subs.map((s) => s.start));
+    const out = text.slice(0, at) + block + nl + text.slice(at);
+    return { text: out, changed: true, created: true };
+  }
+  let out = text;
+  const hasContent = /\S/.test(out.replace(/^﻿/, ""));
+  if (hasContent && !/\n$/.test(out)) out += nl;
+  if (hasContent && !/(\r?\n){2}$/.test(out)) out += nl;
+  out += block;
+  return { text: out, changed: true, created: true };
+}
+
+// Where each client reads MCP servers (checked against the client documentation, December 2026):
+// Claude Code `~/.claude.json` / `.mcp.json`; Cursor `~/.cursor/mcp.json` / `.cursor/mcp.json`;
+// Codex `[mcp_servers.<name>]` in `~/.codex/config.toml` / `.codex/config.toml` (trusted projects only);
+// Antigravity `~/.gemini/config/mcp_config.json` / `.agents/mcp_config.json`.
+const MCP_USER_ROOTS = {
+  claude: [".claude.json"],
+  cursor: [".cursor", "mcp.json"],
+  codex: [".codex", "config.toml"],
+  antigravity: [".gemini", "config", "mcp_config.json"],
+};
+const MCP_PROJECT_ROOTS = {
+  claude: [".mcp.json"],
+  cursor: [".cursor", "mcp.json"],
+  codex: [".codex", "config.toml"],
+  antigravity: [".agents", "mcp_config.json"],
+};
+
 export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cwd = process.cwd(), home = homedir() }) {
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : scope;
   if (normScope !== "user" && normScope !== "project") {
     throw new Error(`Unsupported --scope '${scope}'. Expected 'user' or 'project'.`);
   }
-  const userRoots = {
-    claude: [".claude.json"],
-    cursor: [".cursor", "mcp.json"],
-    codex: [".codex", "mcp.json"],
-    antigravity: [".gemini", "antigravity", "mcp_config.json"],
-  };
-  const projectRoots = {
-    claude: [".mcp.json"],
-    cursor: [".cursor", "mcp.json"],
-    codex: [".codex", "mcp.json"],
-    antigravity: [".agent", "mcp.json"],
-  };
-  const roots = normScope === "user" ? userRoots : projectRoots;
+  const roots = normScope === "user" ? MCP_USER_ROOTS : MCP_PROJECT_ROOTS;
   const parsedRequested = String(agent || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -2110,8 +2489,9 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
       throw new Error(`Invalid value '${dir}' for '--dir' (looks like a CLI flag; provide an explicit path instead).`);
     }
     const resolvedDir = resolve(trimmedDir);
-    const isDirPath = (existsSync(resolvedDir) && statSync(resolvedDir).isDirectory()) || !/\.json$/i.test(resolvedDir);
-    return [{ agent: "custom", scope: "custom", path: isDirPath ? join(resolvedDir, "mcp.json") : resolvedDir }];
+    const isDirPath = (existsSync(resolvedDir) && statSync(resolvedDir).isDirectory()) || !/\.(?:json|toml)$/i.test(resolvedDir);
+    const customPath = isDirPath ? join(resolvedDir, "mcp.json") : resolvedDir;
+    return [{ agent: "custom", scope: "custom", path: customPath, format: /\.toml$/i.test(customPath) ? "toml" : "json" }];
   }
   if (cwd !== undefined && (typeof cwd !== "string" || cwd.trim().length === 0)) {
     throw new Error("Parameter '--cwd' must be a non-empty path.");
@@ -2132,7 +2512,63 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
     const dest = join(base, ...roots[key]);
     if (seen.has(dest)) continue;
     seen.add(dest);
-    out.push({ agent: key, scope: normScope, path: dest });
+    out.push({ agent: key, scope: normScope, path: dest, format: /\.toml$/i.test(dest) ? "toml" : "json" });
+  }
+  return out;
+}
+
+// Locations older DSAF releases wrote that the clients do not document reading. `dsaf setup`, `dsaf mcp install`
+// and `dsaf doctor` report a `dsaf` entry left in one of them; nothing deletes it.
+export const MCP_LEGACY_ROOTS = {
+  user: {
+    codex: [".codex", "mcp.json"],
+    antigravity: [".gemini", "antigravity", "mcp_config.json"],
+  },
+  project: {
+    codex: [".codex", "mcp.json"],
+    antigravity: [".agent", "mcp.json"],
+  },
+};
+
+/**
+ * Finds `mcpServers.dsaf` entries in legacy locations (see MCP_LEGACY_ROOTS). Read-only, never throws: an unreadable,
+ * oversized, symlinked or malformed file is skipped. Returns `[{ agent, scope, path, replacement, fix }]`.
+ */
+export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = process.cwd(), home = homedir() } = {}) {
+  const sc = typeof scope === "string" ? scope.trim().toLowerCase() : scope;
+  const legacy = MCP_LEGACY_ROOTS[sc];
+  if (!legacy) return [];
+  const base = sc === "user" ? (typeof home === "string" && home.trim() ? resolve(home) : null) : typeof cwd === "string" && cwd.trim() ? resolve(cwd) : null;
+  if (!base) return [];
+  const wanted = String(agent || "")
+    .split(",")
+    .map((a) => a.trim().toLowerCase())
+    .filter(Boolean);
+  const agents = wanted.includes("all") ? Object.keys(legacy) : wanted.filter((a) => Object.hasOwn(legacy, a));
+  const current = sc === "user" ? MCP_USER_ROOTS : MCP_PROJECT_ROOTS;
+  const out = [];
+  for (const a of agents) {
+    const path = join(base, ...legacy[a]);
+    try {
+      const rel = relative(canonPathSimple(base), canonPathSimple(path));
+      if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue; // a symlinked parent leads outside the scope root
+      const lst = lstatSync(path);
+      if (!lst.isFile() || lst.size > 2_000_000) continue;
+      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      const servers = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.mcpServers : null;
+      if (!servers || typeof servers !== "object" || Array.isArray(servers) || !Object.hasOwn(servers, "dsaf")) continue;
+    } catch {
+      continue;
+    }
+    const replacement = join(base, ...current[a]);
+    const client = a === "codex" ? "Codex reads MCP servers only from config.toml" : "Antigravity reads MCP servers from mcp_config.json in its documented locations";
+    out.push({
+      agent: a,
+      scope: sc,
+      path,
+      replacement,
+      fix: `${client}; the 'dsaf' entry in ${path} is not used. Remove that entry (or the file, if nothing else is in it) and keep the one in ${replacement}.`,
+    });
   }
   return out;
 }
@@ -2354,6 +2790,7 @@ export function installMcpConfig(opts = {}) {
   for (const t of targets) {
     assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
     let existing = {};
+    let existingRaw = null;
     if (existsSync(t.path)) {
       const cfgStat = statSync(t.path);
       if (!cfgStat.isFile()) {
@@ -2362,7 +2799,26 @@ export function installMcpConfig(opts = {}) {
       if (cfgStat.size > 2_000_000) {
         throw new Error(`Existing MCP config exceeds 2 MB safety limit (${cfgStat.size} bytes): ${t.path}`);
       }
-      const raw = readFileSync(t.path, "utf8").trim();
+      existingRaw = readFileSync(t.path, "utf8");
+    }
+    if (t.format === "toml") {
+      const entry = t.scope === "user" ? userEntry : serverEntry;
+      let edit;
+      try {
+        edit = upsertMcpServerEntry(existingRaw ?? "", entry, "dsaf");
+      } catch (err) {
+        if (!(err instanceof CodexTomlError)) throw err;
+        throw new Error(
+          `Refusing to edit ${t.path}: ${err.message}. DSAF only rewrites a [mcp_servers.dsaf] table. ` +
+            `Remove the existing dsaf entry (or rewrite it as a [mcp_servers.dsaf] table), or add this by hand, then re-run:\n` +
+            `[mcp_servers.dsaf]\ncommand = ${tomlString(entry.command)}\nargs = ${tomlStringArray(entry.args)}`
+        );
+      }
+      planned.push({ t, toml: edit });
+      continue;
+    }
+    if (existingRaw !== null) {
+      const raw = existingRaw.trim();
       if (raw) {
         let parsed;
         try {
@@ -2392,9 +2848,15 @@ export function installMcpConfig(opts = {}) {
     planned.push({ t, merged });
   }
   const results = [];
-  for (const { t, merged } of planned) {
+  for (const { t, merged, toml } of planned) {
     const launch = t.scope === "user" ? userLaunch : null;
-    if (!opts.dryRun) {
+    if (!opts.dryRun && toml) {
+      if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true });
+      if (toml.changed) {
+        mkdirSync(dirname(t.path), { recursive: true });
+        writeConfigTextAtomic(t.path, toml.text, t.scope === "project" ? projectRoot : null);
+      }
+    } else if (!opts.dryRun) {
       if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true }); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
       assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
@@ -2416,6 +2878,7 @@ export function installMcpConfig(opts = {}) {
         closeSync(fd);
       }
     }
+    const stale = t.scope === "custom" ? [] : findStaleMcpConfigs({ agent: t.agent, scope: t.scope, cwd: projectRoot || opts.cwd, home: opts.home || homedir() });
     results.push({
       agent: t.agent,
       scope: t.scope,
@@ -2423,11 +2886,49 @@ export function installMcpConfig(opts = {}) {
       dryRun: Boolean(opts.dryRun),
       serverKey: "dsaf",
       packageSpec: pkgSpec,
+      ...(t.format === "toml" ? { format: "toml", unchanged: !toml.changed } : {}),
       ...(launch ? { launch } : {}),
       ...(launch === "path" ? { binPath } : {}),
+      ...(stale.length > 0 ? { stale } : {}),
     });
   }
   return results;
+}
+
+// Replaces a config file through a temporary sibling and a rename, so a reader never sees half a file and a
+// symlink planted at the target is replaced, never followed. The path is checked (no symlinked target, parents are
+// directories, inside the project for project scope) before and after the temporary file is written.
+function writeConfigTextAtomic(targetPath, text, projectRoot = null) {
+  assertWritableMcpPath(targetPath, projectRoot);
+  let mode = 0o600;
+  try {
+    mode = lstatSync(targetPath).mode & 0o777;
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const tmp = join(dirname(targetPath), `.${basename(targetPath)}.dsaf-${process.pid}-${Date.now()}.tmp`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+  const fd = openSync(tmp, flags, mode);
+  let renamed = false;
+  try {
+    try {
+      const buf = Buffer.from(text, "utf8");
+      let offset = 0;
+      while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    assertWritableMcpPath(targetPath, projectRoot);
+    renameSync(tmp, targetPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        unlinkSync(tmp);
+      } catch {}
+    }
+  }
 }
 
 function writeStdout(chunk) {
@@ -2580,7 +3081,8 @@ if (isEntrypoint) {
           process.stdout.write(JSON.stringify({ schema: "dsaf-mcp-install/1", results }, null, 2) + "\n");
         } else {
           for (const r of results) {
-            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${r.agent}/${r.scope}) -> ${r.path}`);
+            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${r.agent}/${r.scope}) -> ${r.path}${r.unchanged ? " (already up to date)" : ""}`);
+            for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${st.path}. ${st.fix}`);
           }
           if (results.some((r) => r.launch === "npx-prefix")) {
             console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");

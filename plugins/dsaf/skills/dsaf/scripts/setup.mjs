@@ -591,7 +591,10 @@ async function runCli() {
     } else {
       console.log(`DSAF Setup v${res.version}${res.dryRun ? " (DRY RUN)" : ""}`);
       for (const s of res.skills) console.log(`  Skill (${s.agent}/${s.scope}): ${s.path}`);
-      for (const m of res.mcp) console.log(`  MCP (${m.agent}/${m.scope}): ${m.path}`);
+      for (const m of res.mcp) {
+        console.log(`  MCP (${m.agent}/${m.scope}): ${m.path}${m.unchanged ? " (already up to date)" : ""}`);
+        for (const st of m.stale || []) console.log(`  MCP note: stale entry in ${st.path}. ${st.fix}`);
+      }
       if (res.mcp.some((m) => m.launch === "npx-prefix")) {
         console.log("  MCP note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run `dsaf setup` to get an entry that starts the installed copy by path.");
       }

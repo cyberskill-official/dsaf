@@ -412,6 +412,64 @@ export function runSelfTest({
       assert.match(bigHookRun.stderr, /2 MB/);
     }
 
+    // Codex reads MCP servers from config.toml ([mcp_servers.<name>]), never from mcp.json; Antigravity from
+    // ~/.gemini/config/mcp_config.json and <workspace>/.agents/mcp_config.json.
+    {
+      const cxHome = join(scratch, "codex-home");
+      const cxRepo = join(scratch, "codex-repo");
+      mkdirSync(join(cxHome, ".codex"), { recursive: true });
+      mkdirSync(join(cxRepo, ".codex"), { recursive: true });
+      const userToml = '# my codex config\nmodel = "gpt-5"\n\n[mcp_servers.github]\ncommand = "gh-mcp" # keep me\nargs = ["--stdio"]\n';
+      writeFileSync(join(cxHome, ".codex/config.toml"), userToml);
+      const legacyJson = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"] } } });
+      writeFileSync(join(cxHome, ".codex/mcp.json"), legacyJson);
+      const cxUser = runSetup({ targetDir: cxRepo, home: cxHome, agent: "codex", scope: "user", noSkill: true, dsafBin: join(scratch, "no-such/bin/dsaf.mjs") });
+      assert.equal(cxUser.mcp.length, 1);
+      assert.equal(cxUser.mcp[0].path, join(cxHome, ".codex/config.toml"));
+      assert.equal(cxUser.mcp[0].format, "toml");
+      const userAfter = readFileSync(join(cxHome, ".codex/config.toml"), "utf8");
+      assert.ok(userAfter.startsWith(userToml), "codex user config.toml: every existing byte must be kept");
+      assert.match(userAfter.slice(userToml.length), /^\n\[mcp_servers\.dsaf\]\ncommand = "npx"\nargs = \["--prefix", ".+", "-y", "@cyberskill\/dsaf@[^"]+", "mcp"\]\n$/);
+      assert.equal(readFileSync(join(cxHome, ".codex/mcp.json"), "utf8"), legacyJson, "the stale mcp.json must never be edited or deleted");
+      assert.equal(cxUser.mcp[0].stale.length, 1);
+      assert.equal(cxUser.mcp[0].stale[0].path, join(cxHome, ".codex/mcp.json"));
+      assert.match(cxUser.mcp[0].stale[0].fix, /config\.toml/);
+      const cxAgain = runSetup({ targetDir: cxRepo, home: cxHome, agent: "codex", scope: "user", noSkill: true, dsafBin: join(scratch, "no-such/bin/dsaf.mjs") });
+      assert.equal(cxAgain.mcp[0].unchanged, true, "second setup run must leave config.toml as it is");
+      assert.equal(readFileSync(join(cxHome, ".codex/config.toml"), "utf8"), userAfter);
+
+      const cxProj = runSetup({ targetDir: cxRepo, home: cxHome, agent: "codex,antigravity", scope: "project", noSkill: true });
+      assert.deepEqual(cxProj.mcp.map((m) => m.path), [join(cxRepo, ".codex/config.toml"), join(cxRepo, ".agents/mcp_config.json")]);
+      assert.equal(
+        readFileSync(join(cxRepo, ".codex/config.toml"), "utf8"),
+        `[mcp_servers.dsaf]\ncommand = "npx"\nargs = ["-y", "@cyberskill/dsaf@${SETUP_VERSION}", "mcp"]\n`
+      );
+      assert.equal(existsSync(join(cxRepo, ".codex/mcp.json")), false);
+      assert.equal(existsSync(join(cxRepo, ".agent/mcp.json")), false);
+      const agHome = join(scratch, "ag-home");
+      mkdirSync(agHome, { recursive: true });
+      const agUser = runSetup({ targetDir: cxRepo, home: agHome, agent: "antigravity", scope: "user", noSkill: true });
+      assert.equal(agUser.mcp[0].path, join(agHome, ".gemini/config/mcp_config.json"));
+      assert.ok(JSON.parse(readFileSync(join(agHome, ".gemini/config/mcp_config.json"), "utf8")).mcpServers.dsaf);
+
+      // A dsaf server written as dotted keys is refused, the file is left alone, and the error says what to write.
+      const dottedRepo = join(scratch, "codex-dotted");
+      mkdirSync(join(dottedRepo, ".codex"), { recursive: true });
+      const dotted = 'mcp_servers.dsaf.command = "npx"\n';
+      writeFileSync(join(dottedRepo, ".codex/config.toml"), dotted);
+      assert.throws(() => runSetup({ targetDir: dottedRepo, home: cxHome, agent: "codex", scope: "project", noSkill: true }), /Refusing to edit[\s\S]*dotted keys[\s\S]*\[mcp_servers\.dsaf\]/);
+      assert.equal(readFileSync(join(dottedRepo, ".codex/config.toml"), "utf8"), dotted);
+
+      // Text output names the stale file.
+      const cliRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(SETUP_MODULE_URL), cxRepo, "--agent", "codex", "--scope", "user", "--no-skill", "--dry-run"],
+        { env: { ...process.env, HOME: cxHome, USERPROFILE: cxHome }, encoding: "utf8" }
+      );
+      assert.equal(cliRun.status, 0, cliRun.stderr);
+      assert.ok(cliRun.stdout.includes(`stale entry in ${join(cxHome, ".codex/mcp.json")}`), cliRun.stdout);
+    }
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {
