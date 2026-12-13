@@ -505,8 +505,8 @@ export const LEGACY_RULE_CATALOG = {
     id: "dsaf/no-dark-variant-override",
     tier: "reflex",
     defaultLevel: "warning",
-    shortDescription: "Local Tailwind dark:* color override bypasses semantic tokens.",
-    help: "Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities.",
+    shortDescription: "Tailwind dark:* color utility set to a raw palette color or literal.",
+    help: "Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported.",
   },
   "dsaf/no-spectral-tailwind-color": {
     id: "dsaf/no-spectral-tailwind-color",
@@ -520,7 +520,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Semantic token utility applied to mismatched CSS property role.",
-    help: "Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities.",
+    help: "Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a tint at 50% opacity or less, an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list.",
   },
   "dsaf/no-useless-hover": {
     id: "dsaf/no-useless-hover",

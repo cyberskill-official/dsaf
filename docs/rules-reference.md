@@ -141,11 +141,11 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/important-override`](#important-override) | `warning` | `css`, `jsx`, `html` | `always` | !important specificity override detected. **Fix:** Resolve specificity via layers/tokens or document concrete waiver reason. |
 | [`dsaf/motion-raw-timing`](#motion-raw-timing) | `warning` | `css`, `jsx` | `always` | Raw transition/animation duration or cubic-bezier timing literal used where motion tokens exist. **Fix:** Replace hardcoded transition/animation durations and easings with semantic var(--motion-*) / var(--duration-*) tokens. |
 | [`dsaf/multipage-inconsistency`](#multipage-inconsistency) | `warning` | `jsx`, `html` | `always` | Color palette, typography scale, radius, or spacing diverges across audited routes. **Fix:** Share canonical semantic tokens and typography/spacing scales uniformly across routes. |
-| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
+| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
 | [`dsaf/new-drift-finding`](#new-drift-finding) | `warning` | `config` | `always` | New unbaselined design system or UI drift finding introduced relative to baseline. **Fix:** Resolve the newly introduced drift finding or review and update the finding baseline. |
 | [`dsaf/no-classname-clobber`](#no-classname-clobber) | `warning` | `jsx` | `always` | Component accepts className prop but renders static className. **Fix:** Merge incoming className with component defaults instead of overwriting caller classes. |
 | [`dsaf/no-component-color-override`](#no-component-color-override) | `warning` | `jsx` | `dsComponents` | Direct color class or inline style overrides imported DS component. **Fix:** Use documented DS component variants/props rather than overriding colors externally. |
-| [`dsaf/no-dark-variant-override`](#no-dark-variant-override) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Local Tailwind dark:* color override bypasses semantic tokens. **Fix:** Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities. |
+| [`dsaf/no-dark-variant-override`](#no-dark-variant-override) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Tailwind dark:* color utility set to a raw palette color or literal. **Fix:** Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported. |
 | [`dsaf/no-physical-properties`](#no-physical-properties) | `warning` | `css`, `jsx`, `html` | `rtl` | Physical directional CSS/Tailwind property used in RTL-aware context. **Fix:** Replace left/right physical properties with logical inline-start/end equivalents (ms-/me-/ps-/pe-/start-/end-). |
 | [`dsaf/no-spectral-tailwind-color`](#no-spectral-tailwind-color) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Raw Tailwind spectral palette utility used where semantic tokens exist. **Fix:** Replace raw spectral utilities (e.g., bg-red-500, text-slate-600) with semantic design tokens. |
 | [`dsaf/no-unguarded-ime-keydown`](#no-unguarded-ime-keydown) | `warning` | `jsx`, `html` | `always` | Keydown handler for Enter/Escape/Tab lacks IME composition guard. **Fix:** Check event.isComposing or event.keyCode === 229 before acting on Enter, Escape, or Tab. |
@@ -169,7 +169,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/tailwind-arbitrary`](#tailwind-arbitrary) | `warning` | `css`, `jsx`, `html` | `always` | Tailwind arbitrary hex/px bracket utility. **Fix:** Promote repeated values into @theme tokens instead of arbitrary brackets. |
 | [`dsaf/tailwind-theme-contract`](#tailwind-theme-contract) | `warning` | `css`, `jsx`, `html` | `always` | Tailwind v4 utility has no @theme variable in the namespace that generates it. **Fix:** Declare the value under its Tailwind v4 namespace in @theme (--color-*, --spacing-*, --radius-*, --text-*) or use a utility the theme defines. |
 | [`dsaf/token-cvd-indistinct`](#token-cvd-indistinct) | `warning` | `tokens`, `design-md` | `always` | Semantic status or chart colors collapse under Machado 2009 color-vision deficiency simulation (ΔE &lt; 8). **Fix:** Shift hue/lightness separation (e.g. emerald-teal vs red, brighter yellow/amber) so protanopia and deuteranopia ΔE >= 8. |
-| [`dsaf/token-role-mismatch`](#token-role-mismatch) | `warning` | `jsx`, `html` | `semanticTokens` | Semantic token utility applied to mismatched CSS property role. **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. |
+| [`dsaf/token-role-mismatch`](#token-role-mismatch) | `warning` | `jsx`, `html` | `semanticTokens` | Semantic token utility applied to mismatched CSS property role. **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a tint at 50% opacity or less, an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list. |
 | [`dsaf/token-skeleton-contrast`](#token-skeleton-contrast) | `warning` | `tokens` | `always` | Skeleton loader token contrast below 1.2:1 at 0.925 pulse peak. **Fix:** Adjust skeleton token lightness so 0.925 alpha over surface clears >= 1.2:1 in Light and Dark. |
 | [`dsaf/waiver-expired`](#waiver-expired) | `warning` | `config` | `always` | A .dsaf/waivers.json entry is past its `expires` date and no longer waives anything. **Fix:** Fix the waived finding, or have the owner renew the entry with a new `expires` date, or delete the entry. |
 | [`dsaf/waiver-malformed`](#waiver-malformed) | `warning` | `css`, `jsx`, `html`, `config` | `always` | dsaf-ignore comment is malformed or names an unknown rule, so it waives nothing. **Fix:** Write `dsaf-ignore dsaf/<rule-id> -- <reason>` with exactly one rule id from the catalog (`dsaf rules --for <paths>` or `docs/rules-reference.md`). |
@@ -3856,7 +3856,7 @@ Named CSS color (red, blue, ...) used as a value outside token definitions.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.
-- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
+- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
 - **Configure:** `"rules": { "dsaf/named-color": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/named-color -- <reason>` or a central waiver.
 
@@ -4009,21 +4009,22 @@ export const A = () => <Button className="w-full text-sm border">Buy</Button>;
 
 ### `dsaf/no-dark-variant-override`
 
-Local Tailwind dark:* color override bypasses semantic tokens.
+Tailwind dark:* color utility set to a raw palette color or literal.
 
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
-- **Why:** A local dark: colour override bypasses semantic tokens, so the element drifts from the theme whenever tokens change.
-- **Fix:** Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities.
+- **Why:** A dark: colour utility set to a raw palette colour or literal (dark:bg-zinc-900, dark:text-[#111]) hard-codes the dark theme beside the tokens, so the element drifts whenever the theme changes; a dark: utility that names a token (dark:bg-muted) is not reported.
+- **Fix:** Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported.
 - **Configure:** `"rules": { "dsaf/no-dark-variant-override": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/no-dark-variant-override -- <reason>` or a central waiver.
 
-Invalid (`tests/rules/no-dark-variant-override/invalid/dark-bg.jsx`):
+Invalid (`tests/rules/no-dark-variant-override/invalid/dark-arbitrary-literal.jsx`):
 
 ```jsx
-export const A = () => <div className="bg-surface dark:bg-surface" />;
+// expect: 3
+export const A = () => <div className="dark:bg-[#111] dark:text-[rgb(0_0_0)] dark:bg-[oklch(0.2_0.01_250)] dark:bg-[var(--surface-2)]" />;
 ```
 
 Valid (`tests/rules/no-dark-variant-override/valid/dark-in-data-attr.jsx`):
@@ -5398,8 +5399,8 @@ Semantic token utility applied to mismatched CSS property role.
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
-- **Why:** Using a surface token for text (or the reverse) breaks the contrast pairing the token system guarantees.
-- **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities.
+- **Why:** Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.
+- **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a tint at 50% opacity or less, an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list.
 - **Configure:** `"rules": { "dsaf/token-role-mismatch": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/token-role-mismatch -- <reason>` or a central waiver.
 

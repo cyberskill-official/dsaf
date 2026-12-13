@@ -21,6 +21,7 @@ export function runSelfTest({
   analyzeTailwindOutline,
   checkFile,
   checkTarget,
+  collectTwThemeColorNames,
   collectUiFiles,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
@@ -7645,7 +7646,7 @@ export function runSelfTest({
           `export function Page() {`,
           `  return (`,
           `    <main className="bg-surface text-foreground bg-primary-foreground text-background border-foreground">`,
-          `      <div className="dark:bg-surface dark:text-foreground dark:border-border dark:opacity-50" />`,
+          `      <div className="dark:bg-[rgb(0_0_0)] dark:text-[#eee] dark:border-white dark:opacity-50 dark:bg-surface dark:text-foreground/80 dark:bg-transparent" />`,
           `      <div className="bg-red-500 text-blue-600 border-slate-300" />`,
           `      <div className="hover:bg-surface ml-4" />`,
           `      <section className="hover:underline" />`,
@@ -7669,8 +7670,47 @@ export function runSelfTest({
       assert.equal(countRule("dsaf/no-component-color-override"), 3, `1k expected 3 overrides (Button class+style, Badge class): ${JSON.stringify(ctxRes.active)}`);
       assert.equal(countRule("dsaf/no-physical-properties"), 1, `1d repo .dsaf/rules.json rtl:true expected 1 hit: ${JSON.stringify(ctxRes.active)}`);
 
+      // 1g reports only raw dark: colors (palette, white/black, arbitrary literal); token names, var() values, keywords and
+      // palette names the project theme defines itself (Tailwind config colors, @theme --color-*) are tokens.
+      const darkSrc = [
+        `<div className="dark:bg-zinc-900 dark:text-red-500/80 dark:bg-white dark:border-black dark:bg-[#111] dark:text-[rgb(0_0_0)] dark:bg-[oklch(0.2_0_0)]" />`,
+        `<div className="dark:bg-muted dark:text-foreground dark:bg-primary/10 dark:bg-sidebar-accent dark:border-input/50" />`,
+        `<div className="dark:bg-[var(--x)] dark:bg-(--x) dark:bg-[color:var(--x)] dark:bg-transparent dark:text-current dark:text-inherit" />`,
+        "",
+      ].join("\n");
+      const darkLines = (opts) =>
+        scanUiContent(darkSrc, "w1c-dark.tsx", { tier: "all", hasSemanticTokens: true, ...opts })
+          .active.filter((f) => f.ruleId === "dsaf/no-dark-variant-override")
+          .map((f) => f.line);
+      assert.deepEqual(darkLines({}), [1, 1, 1, 1, 1, 1, 1], "1g reports the seven raw dark: colors of line 1 only");
+      assert.deepEqual(
+        darkLines({ repoContext: { themeColorNames: ["zinc", "white", "red-500"] } }),
+        [1, 1, 1, 1],
+        "1g: palette names the theme defines are tokens"
+      );
+      assert.deepEqual([...collectTwThemeColorNames(`module.exports = { theme: { extend: { colors: { gray: { 50: "#fff" }, "brand-ink": "var(--x)" } } } };`)], ["gray", "brand-ink"]);
+      assert.deepEqual([...collectTwThemeColorNames(`@theme inline { --color-zinc-900: var(--x); --radius: 4px; }`)], ["zinc-900"]);
+
+      // 1i: role from the last name segment (text-surface-foreground is a text token); translucent tints, inverted pairs,
+      // and small-mark backgrounds (sized on the same box) are not mismatches; the plain mismatches still are.
+      const roleSrc = [
+        `<div className="bg-surface text-surface-foreground hover:bg-foreground/5 bg-muted-foreground/15 border-foreground/10" />`,
+        `<div className="bg-foreground text-background" />`,
+        `<span className="bg-primary-foreground absolute size-2 rounded-full" />`,
+        `<span className="h-0.5 w-4 bg-foreground" />`,
+        `<span className="after:absolute after:h-0.5 after:bg-foreground" />`,
+        `<div className="bg-primary-foreground/80 p-4 text-sm">x</div>`,
+        `<p className="text-background bg-muted">x</p>`,
+        `<span className="h-0.5 w-4 after:bg-foreground" />`,
+        "",
+      ].join("\n");
+      const roleLines = scanUiContent(roleSrc, "w1c-role.tsx", { tier: "all" })
+        .active.filter((f) => f.ruleId === "dsaf/token-role-mismatch")
+        .map((f) => f.line);
+      assert.deepEqual(roleLines, [6, 7, 8], `1i exemptions: ${JSON.stringify(roleLines)}`);
+
       // Negative context gate check for 1g/1h/1k without semantic tokens or UI imports
-      const plainTsx = `<div className="dark:bg-surface bg-red-500 text-blue-600" />\n`;
+      const plainTsx = `<div className="dark:bg-surface dark:bg-zinc-900 bg-red-500 text-blue-600" />\n`;
       const plainRes = scanUiContent(plainTsx, "plain-ungated.tsx", { tier: "all" });
       assert.equal(plainRes.active.filter((f) => f.ruleId === "dsaf/no-dark-variant-override" || f.ruleId === "dsaf/no-spectral-tailwind-color" || f.ruleId === "dsaf/no-component-color-override").length, 0);
 

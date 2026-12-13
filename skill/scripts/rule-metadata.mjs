@@ -400,7 +400,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/no-dark-variant-override": {
     basis: "design-system",
     standards: [],
-    rationale: "A local dark: colour override bypasses semantic tokens, so the element drifts from the theme whenever tokens change.",
+    rationale: "A dark: colour utility set to a raw palette colour or literal (dark:bg-zinc-900, dark:text-[#111]) hard-codes the dark theme beside the tokens, so the element drifts whenever the theme changes; a dark: utility that names a token (dark:bg-muted) is not reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
@@ -416,7 +416,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/token-role-mismatch": {
     basis: "design-system",
     standards: [],
-    rationale: "Using a surface token for text (or the reverse) breaks the contrast pairing the token system guarantees.",
+    rationale: "Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",

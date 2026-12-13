@@ -98,7 +98,7 @@ export default defineRule({
     defaultLevel: "warning",
     shortDescription: "Named CSS color (red, blue, ...) used as a value outside token definitions.",
     help:
-      "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html <style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.",
+      "Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, <style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html <style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.",
     basis: "design-system",
     standards: [],
     rationale:
@@ -110,7 +110,9 @@ export default defineRule({
     personaGroup: "color-token",
   },
   properties: COLOR_PROPERTIES,
-  sources: ["stylesheet", "style-block"], // object values are often data, not styles; see dsaf/style-object-color
+  // CSS-in-JS tagged templates (styled.x`...`, css`...`) are read too; object values are often data, not styles (see
+  // dsaf/style-object-color).
+  sources: ["stylesheet", "style-block", "css-template"],
   create(context) {
     return {
       declaration(decl) {

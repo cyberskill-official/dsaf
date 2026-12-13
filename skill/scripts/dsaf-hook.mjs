@@ -11639,6 +11639,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
   let hasSemanticTokensFromRepo = false;
   let hasMotionTokensFromRepo = false;
   const componentSources = new Set();
+  const themeColorNames = new Set();
   const seenDirs = new Set();
   const safeRealDir = (d) => {
     try { return (realpathSync.native || realpathSync)(d); } catch { return resolve(d); }
@@ -11685,6 +11686,17 @@ export function discoverRepoHookContext(startDir, options = {}) {
               }
             }
           }
+        }
+      } catch {}
+    }
+
+    for (const twCfg of ["tailwind.config.js", "tailwind.config.cjs", "tailwind.config.mjs", "tailwind.config.ts", "tailwind.config.cts", "tailwind.config.mts"]) {
+      const twPath = join(cur, twCfg);
+      if (!existsSync(twPath)) continue;
+      try {
+        const twSt = lstatSync(twPath);
+        if (!twSt.isSymbolicLink() && twSt.isFile() && twSt.size <= 512 * 1024 && isWithinReal(realCur, twPath)) {
+          collectTwThemeColorNames(readFileSync(twPath, "utf8"), themeColorNames);
         }
       } catch {}
     }
@@ -11767,6 +11779,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
               const st = statSync(cp);
               if (st.isFile() && st.size <= 512 * 1024) {
                 const cTxt = readFileSync(cp, "utf8");
+                if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
                 if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
                 if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
               }
@@ -11804,6 +11817,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
           const st = statSync(cp);
           if (st.isFile() && st.size <= 512 * 1024) {
             const cTxt = readFileSync(cp, "utf8");
+            if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
             if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
             if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
           }
@@ -11825,6 +11839,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
     hasSemanticTokensFromRepo: hasSemanticTokensFromRepo || hasExternalSemantic,
     hasMotionTokensFromRepo,
     componentSources: [...componentSources],
+    themeColorNames: [...themeColorNames],
   };
 }
 
@@ -11840,6 +11855,149 @@ const TOKEN_ROLE_MISMATCH_TEXT_RE =
   /^text-(?:background|(?:[a-z0-9-]+-)?background|surface(?:-[a-z0-9-]+)?|canvas(?:-[a-z0-9-]+)?|bg(?:-[a-z0-9-]+)?)(?:\/[^\s]+)?$/i;
 const TOKEN_ROLE_MISMATCH_BORDER_RE =
   /^border-(?:(?:t|r|b|l|x|y|s|e)-)?(?:foreground|(?:[a-z0-9-]+-)?foreground|[a-z0-9-]+-background)(?:\/[^\s]+)?$/i;
+
+// dsaf/no-dark-variant-override reports a `dark:` color utility only when its value is a raw color: a default-palette
+// color (TW_SPECTRAL_COLOR_RE, as dsaf/no-spectral-tailwind-color, plus white and black) or an arbitrary literal (the
+// dsaf/tailwind-arbitrary test, passed in as isHardcodedArbitrary). Token names, var() values, `bg-(--x)` and the
+// transparent/current/inherit keywords are not raw; neither is a palette name the project theme defines itself.
+const TW_WHITE_BLACK_COLOR_RE = /^(?:bg|text|border(?:-[trblxyse])?)-(white|black)(?:\/(?:[0-9]{1,3}|\[[^\]]+\]))?$/i;
+function isRawTwDarkColorCore(core, isHardcodedArbitrary, themeColorNames) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  if (/^[a-z-]+-\[/i.test(c)) return typeof isHardcodedArbitrary === "function" && Boolean(isHardcodedArbitrary(c));
+  const themed = (name) => Boolean(themeColorNames && themeColorNames.has(name.toLowerCase()));
+  const wb = TW_WHITE_BLACK_COLOR_RE.exec(c);
+  if (wb) return !themed(wb[1]);
+  if (!TW_SPECTRAL_COLOR_RE.test(c)) return false;
+  const pal = /-([a-z]+)-(\d{2,3})(?:\/[^\s]*)?$/i.exec(c);
+  return !pal || !(themed(pal[1]) || themed(`${pal[1]}-${pal[2]}`));
+}
+
+// Color names a Tailwind theme defines: v4 `@theme { --color-<name>: ... }` and the keys of `colors: { ... }` objects
+// (theme.colors, theme.extend.colors) in a Tailwind config. Nested shade objects add only the outer key (`gray`).
+export function collectTwThemeColorNames(text, out = new Set()) {
+  const s = String(text || "");
+  if (s.includes("@theme")) {
+    for (const m of s.matchAll(/@theme\b[^{]*\{/g)) {
+      const close = findTwBalancedEnd(s, m.index + m[0].length - 1, "{", "}");
+      const body = s.slice(m.index + m[0].length, close > 0 ? close : s.length);
+      for (const d of body.matchAll(/--color-([a-z0-9][a-z0-9-]*)\s*:/gi)) out.add(d[1].toLowerCase());
+    }
+  }
+  for (const m of s.matchAll(/(?:^|[\s{,])["']?colors["']?\s*:\s*\{/g)) {
+    let depth = 0;
+    let keyStart = -1;
+    for (let k = m.index + m[0].length - 1; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const q = ch;
+        const start = k;
+        for (k++; k < s.length && s[k] !== q; k++) if (s[k] === "\\") k++;
+        if (depth === 1 && /^\s*:/.test(s.slice(k + 1, k + 40))) out.add(s.slice(start + 1, k).toLowerCase());
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "/") {
+        while (k < s.length && s[k] !== "\n") k++;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "*") {
+        const end = s.indexOf("*/", k + 2);
+        k = end < 0 ? s.length : end + 1;
+        continue;
+      }
+      if (ch === "{" || ch === "[" || ch === "(") depth++;
+      else if (ch === "}" || ch === "]" || ch === ")") {
+        if (--depth === 0) break;
+      } else if (depth === 1 && /[A-Za-z0-9_$-]/.test(ch)) {
+        if (keyStart === -1) keyStart = k;
+        continue;
+      } else if (depth === 1 && ch === ":" && keyStart !== -1) {
+        out.add(s.slice(keyStart, k).trim().toLowerCase());
+      }
+      if (!/[A-Za-z0-9_$-]/.test(ch)) keyStart = -1;
+    }
+  }
+  return out;
+}
+
+// dsaf/token-role-mismatch: the role a color token name declares is its last role segment (`surface-foreground` is a
+// text-role token, `card-background` a surface one, `on-primary` a text one).
+function twTokenNameRole(name) {
+  const segs = String(name || "").toLowerCase().split("-");
+  if (segs.length > 1 && segs[0] === "on") return "content";
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (/^(?:foreground|fg|ink)$/.test(segs[i])) return "content";
+    if (/^(?:background|bg|surface|canvas)$/.test(segs[i])) return "surface";
+  }
+  return null;
+}
+
+/** Opacity modifier of a color utility core in percent (`/15`, `/[0.15]`, `/[15%]`), or null without one. */
+function twColorAlphaPercent(core) {
+  const m = /\/(?:(\d{1,3}(?:\.\d+)?)|\[\s*(\d*\.?\d+)\s*(%?)\s*\])!*$/.exec(String(core || ""));
+  if (!m) return null;
+  if (m[1] !== undefined) return Number(m[1]);
+  return m[3] ? Number(m[2]) : Number(m[2]) * 100;
+}
+
+const TW_MARK_SIZE_NUM = (v) => (v === "px" || v === "0" ? 0.25 : /^\d+(?:\.\d+)?$/.test(v) ? Number(v) : null);
+/** True when the class list sizes the element as a small mark (dot, thumb, caret, hairline) that holds no text. */
+function twGroupIsSmallMark(groupCores) {
+  let h = null;
+  let w = null;
+  for (const raw of groupCores) {
+    const c = String(raw || "").replace(/^!+|!+$/g, "");
+    const size = /^size-(px|\d+(?:\.\d+)?)$/.exec(c);
+    if (size && TW_MARK_SIZE_NUM(size[1]) <= 4) return true;
+    if (/^(?:h|w)-(?:px|0|0\.5|1|\[(?:[0-2](?:\.\d+)?)px\])$/.test(c)) return true;
+    const dim = /^(h|w)-(\d+(?:\.\d+)?)$/.exec(c);
+    if (dim) {
+      const n = Number(dim[2]);
+      if (dim[1] === "h") h = h === null ? n : Math.max(h, n);
+      else w = w === null ? n : Math.max(w, n);
+    }
+  }
+  return h !== null && w !== null && h <= 4 && w <= 4;
+}
+
+/**
+ * Which role mismatch a candidate utility (one of the TOKEN_ROLE_MISMATCH_* patterns) is, or null when the evidence in
+ * its class list says it is not one: the name's role matches the property, a translucent tint (opacity modifier at most
+ * 50%), an inverted pair (`bg-foreground` with `text-background`), or a text-role background on a small mark (dot,
+ * thumb, caret, hairline) sized in the same class list.
+ */
+function classifyTwTokenRoleMismatch(family, core, varSegs, groupToks) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  const name = c.replace(/^(?:bg|text|border(?:-[trblxyse])?)-/i, "").replace(/\/.*$/, "").toLowerCase();
+  const role = twTokenNameRole(name);
+  if (family === "text" ? role !== "surface" : family === "bg" ? role !== "content" : role === null) return null;
+  if (family !== "text") {
+    const alpha = twColorAlphaPercent(c);
+    if (alpha !== null && alpha <= 50) return null;
+  }
+  const groupCores = groupToks.map((t) => {
+    const p = splitTwTokenParts(t);
+    return p.valid ? p.core.replace(/^!+|!+$/g, "").toLowerCase() : "";
+  });
+  if (family === "bg" || family === "text") {
+    const pair =
+      family === "bg"
+        ? `text-${name === "foreground" ? "background" : name.replace(/-(?:foreground|fg)$/, "")}`
+        : `bg-${/background$/.test(name) ? name.replace(/background$/, "foreground") : `${name}-foreground`}`;
+    if (groupCores.some((g) => g.replace(/\/.*$/, "") === pair)) return null;
+  }
+  if (family === "bg") {
+    // Sizes count only for the same box: `after:h-0.5` sizes the pseudo-element, not the element itself.
+    const pseudoOf = (segs) => segs.map((s) => s.seg.replace(/^!+/, "").trim().toLowerCase()).find((s) => s === "before" || s === "after") || "";
+    const pseudo = pseudoOf(varSegs);
+    const sameBox = groupToks.filter((t) => {
+      const p = splitTwTokenParts(t);
+      return p.valid && pseudoOf(p.variantCount > 0 ? splitTwColonSegmentsRaw(t.slice(0, Math.max(0, p.coreStart - 1))) : []) === pseudo;
+    });
+    if (twGroupIsSmallMark(sameBox.map((t) => splitTwTokenParts(t).core))) return null;
+  }
+  if (role === "content") return family === "bg" ? "a text-role token as a background" : "a text-role token as a border color";
+  return family === "text" ? "a surface-role token as a text color" : "a surface-role token as a border color";
+}
 const TW_PHYSICAL_RULES = [
   { re: /^(-?)ml-([a-z0-9_./-]+|\[[^\]]+\])$/i, map: (neg, val) => `${neg}ms-${val}` },
   { re: /^(-?)mr-([a-z0-9_./-]+|\[[^\]]+\])$/i, map: (neg, val) => `${neg}me-${val}` },
@@ -13166,11 +13324,34 @@ function scanTwSurfaceWave1({
   rtlEnabled,
   hasSemanticTokens,
   seenPhysOffsets,
+  isHardcodedArbitraryColor = null,
+  themeColorNames = null,
 }) {
   const seenOffsets = new Set();
   const mapOff = (idx) => (twRawStarts && idx >= 0 && idx < twRawStarts.length && twRawStarts[idx] != null ? twRawStarts[idx] : idx);
+  const twToks = scanTwTokensWithOffsets(twSurface);
+  // Class-list groups for dsaf/token-role-mismatch: tokens of one class attribute or @apply are separated by single
+  // spaces; masked markup, quotes, `;` and line breaks between lists leave a wider gap (a list split in two only loses
+  // the exemptions, it never gains one).
+  let twGroupOf = null;
+  const groupToksAt = (i) => {
+    if (!twGroupOf) {
+      twGroupOf = [];
+      let g = 0;
+      for (let k = 0; k < twToks.length; k++) {
+        const prevEnd = k > 0 ? twToks[k - 1].index + twToks[k - 1].tok.length : 0;
+        if (k > 0 && (/\s\s|\n/.test(twSurface.slice(prevEnd, twToks[k].index)) || twToks[k - 1].tok === "@apply")) g++;
+        twGroupOf.push(g);
+      }
+    }
+    const out = [];
+    for (let k = i; k >= 0 && twGroupOf[k] === twGroupOf[i]; k--) if (twToks[k].tok !== "@apply") out.unshift(twToks[k].tok);
+    for (let k = i + 1; k < twToks.length && twGroupOf[k] === twGroupOf[i]; k++) if (twToks[k].tok !== "@apply") out.push(twToks[k].tok);
+    return out;
+  };
 
-  for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(twSurface)) {
+  for (let tokI = 0; tokI < twToks.length; tokI++) {
+    const { tok, index: tokIdx } = twToks[tokI];
     const parts = splitTwTokenParts(tok);
     if (!parts.valid) continue;
     const rawOff = mapOff(tokIdx);
@@ -13194,11 +13375,12 @@ function scanTwSurfaceWave1({
       }
     }
 
-    // 1g (Reflex, DS semantic token-gated): dark:bg-* / dark:text-* / dark:border-* local overrides
+    // 1g (Reflex, DS semantic token-gated): dark:bg-* / dark:text-* / dark:border-* set to a raw palette color or literal
     if (
       hasSemanticTokens &&
       varSegs.some((s) => s.seg.replace(/^!+/, "").trim().toLowerCase() === "dark") &&
-      isTwColorUtilityCore(parts.core, new Set(["bg", "text", "border"]))
+      isTwColorUtilityCore(parts.core, new Set(["bg", "text", "border"])) &&
+      isRawTwDarkColorCore(parts.core, isHardcodedArbitraryColor, themeColorNames)
     ) {
       const key = `1g:${rawOff}`;
       if (!seenOffsets.has(key)) {
@@ -13209,7 +13391,7 @@ function scanTwSurfaceWave1({
           ruleId: "dsaf/no-dark-variant-override",
           tier: "reflex",
           severity: "warning",
-          message: `Local \`dark:\` color override \`${tok}\` bypasses semantic theme tokens.`,
+          message: `\`dark:\` color override \`${tok}\` uses a raw color; use a semantic token that already switches for dark mode.`,
         });
       }
     }
@@ -13231,11 +13413,15 @@ function scanTwSurfaceWave1({
     }
 
     // 1i (Reflex): semantic token role mismatch (bg-*-foreground, text-*-background, border-*-foreground)
-    if (
-      TOKEN_ROLE_MISMATCH_BG_RE.test(parts.core) ||
-      TOKEN_ROLE_MISMATCH_TEXT_RE.test(parts.core) ||
-      TOKEN_ROLE_MISMATCH_BORDER_RE.test(parts.core)
-    ) {
+    const roleFamily = TOKEN_ROLE_MISMATCH_BG_RE.test(parts.core)
+      ? "bg"
+      : TOKEN_ROLE_MISMATCH_TEXT_RE.test(parts.core)
+      ? "text"
+      : TOKEN_ROLE_MISMATCH_BORDER_RE.test(parts.core)
+      ? "border"
+      : null;
+    const roleMismatch = roleFamily ? classifyTwTokenRoleMismatch(roleFamily, parts.core, varSegs, groupToksAt(tokI)) : null;
+    if (roleMismatch) {
       const key = `1i:${rawOff}`;
       if (!seenOffsets.has(key)) {
         seenOffsets.add(key);
@@ -13245,7 +13431,7 @@ function scanTwSurfaceWave1({
           ruleId: "dsaf/token-role-mismatch",
           tier: "reflex",
           severity: "warning",
-          message: `Semantic color token role mismatch \`${tok}\`; foreground tokens belong on text/borders and background tokens on surfaces.`,
+          message: `Semantic color token role mismatch \`${tok}\` uses ${roleMismatch}; pair surface tokens with surfaces and their foreground tokens with the text on them.`,
         });
       }
     }
@@ -16588,6 +16774,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     hasCssMotionTokensText(cleanComments) ||
     externalBlocks.some((b) => hasCssMotionTokensText(b?.rawSelector ? `${b.rawSelector} { ${b.body || ""} }` : b?.body || ""));
   const componentSources = options.componentSources || repoCtx?.componentSources || [];
+  // Theme color names (repo Tailwind config and @theme, plus this file's own @theme): dsaf/no-dark-variant-override
+  // treats a palette name the project defines itself as a token.
+  const themeColorNames =
+    cleanComments.includes("@theme") || (repoCtx?.themeColorNames || []).length > 0
+      ? collectTwThemeColorNames(cleanComments.includes("@theme") ? cleanComments : "", new Set(repoCtx?.themeColorNames || []))
+      : null;
   const seenPhysOffsets = new Set();
   const seenCursorOffsets = new Set();
   const seenFocusOffsets = new Set();
@@ -16637,6 +16829,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     hasSemanticTokens,
     hasMotionTokens,
     componentSources,
+    themeColorNames,
     seenPhysOffsets,
     seenCursorOffsets,
     seenFocusOffsets,
@@ -21416,6 +21609,8 @@ function scanReflexChecks(ctx) {
       rtlEnabled,
       hasSemanticTokens,
       seenPhysOffsets,
+      isHardcodedArbitraryColor: isHardcodedTwArbitraryColor,
+      themeColorNames: ctx.themeColorNames,
     });
   }
   if (!isStyle) {
@@ -22810,6 +23005,7 @@ async function runSelfTest() {
     analyzeTailwindOutline,
     checkFile,
     checkTarget,
+    collectTwThemeColorNames,
     collectUiFiles,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,
