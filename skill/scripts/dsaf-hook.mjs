@@ -6964,7 +6964,16 @@ function scanClassHelperCalls(attrScan) {
     // A null call that is an argument of a class helper whose other plain string arguments draw a focus indicator
     // (`cn(buttonVariants({ variant: null }), "focus-visible:ring-2")`) keeps a ring at that call site, so it does not
     // take the default-variant cover away. A conditional or computed sibling argument does not count.
-    const nullCallSiteDrawsFocus = (callIdx, callEnd) => {
+    // A plain class string draws a visible focus indicator when one of its tokens is a `focus:`/`focus-visible:` ring,
+    // outline, border or shadow utility that is not invisible.
+    const plainClassDrawsFocus = (text) =>
+      text.split(/\s+/).some((tok) => {
+        const fm = /^(?:[^\s]*:)?(?:focus-visible|focus):!?([^:\s]+?)!?$/.exec(tok);
+        return Boolean(fm && TW_FOCUS_REP_CORE_RE.test(fm[1]) && !isInvisibleTwFocusUtility(tok));
+      });
+    // The argument spans of the class helper call (`cn(...)`, `clsx(...)` ...) whose direct argument is the call at
+    // [callIdx, callEnd], or null when the call is not a direct helper argument.
+    const enclosingHelperArgs = (callIdx, callEnd) => {
       const src = attrScan.s;
       let depth = 0;
       let i = callIdx - 1;
@@ -6977,20 +6986,190 @@ function scanClassHelperCalls(attrScan) {
           depth--;
         }
       }
-      if (i < lo) return false;
-      if (!/(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*$/.test(src.slice(Math.max(0, i - 24), i))) return false;
+      if (i < lo) return null;
+      if (!/(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*$/.test(src.slice(Math.max(0, i - 24), i))) return null;
       const close = findBalancedDelimEnd(i, "(", ")");
-      if (close === -1 || close < callEnd) return false;
-      for (const [al, ar] of splitTopLevelSpan(i + 1, close, ",")) {
-        if (al <= callIdx && callEnd < ar) continue;
-        const lit = /^(["'`])([^"'`$\\]*)\1$/.exec(src.slice(al, ar).trim());
-        if (!lit) continue;
-        for (const tok of lit[2].split(/\s+/)) {
-          const fm = /^(?:[^\s]*:)?(?:focus-visible|focus):!?([^:\s]+?)!?$/.exec(tok);
-          if (fm && TW_FOCUS_REP_CORE_RE.test(fm[1]) && !isInvisibleTwFocusUtility(tok)) return true;
-        }
+      if (close === -1 || close < callEnd) return null;
+      return splitTopLevelSpan(i + 1, close, ",").filter(([al, ar]) => !(al <= callIdx && callEnd < ar));
+    };
+    const nullCallSiteDrawsFocus = (callIdx, callEnd) => {
+      for (const [al, ar] of enclosingHelperArgs(callIdx, callEnd) || []) {
+        const lit = /^(["'`])([^"'`$\\]*)\1$/.exec(attrScan.s.slice(al, ar).trim());
+        if (lit && plainClassDrawsFocus(lit[2])) return true;
       }
       return false;
+    };
+    // JSX components defined in this file whose first parameter is an object pattern:
+    // `function Button({ variant, ...props }) {...}`, `const Button = ({ variant }) => ...` and the same wrapped in
+    // `forwardRef(...)` / `memo(...)` (`React.` prefix and a TS generic allowed). `props` maps each local name bound
+    // by the pattern to the prop it reads (`{ variant: v = "solid" }` binds v to variant); a default does not matter
+    // for null, since a JS default applies to `undefined` only. Rest elements and nested patterns are left out.
+    let jsxComponentsCache = null;
+    const jsxComponents = () => {
+      if (jsxComponentsCache) return jsxComponentsCache;
+      jsxComponentsCache = [];
+      const s = attrScan.s;
+      if (!/<[A-Z]/.test(s)) return jsxComponentsCache;
+      const headRe = /(?:^|[^\w$.])(?:function\s+([A-Z][\w$]*)|(?:const|let|var)\s+([A-Z][\w$]*)\s*(?::[^=;]{0,200}?)?=(?![=>]))/g;
+      for (const m of s.matchAll(headRe)) {
+        const name = m[1] || m[2];
+        if (isHelperBlockedPos(m.index + m[0].length - 1)) continue;
+        let p = m.index + m[0].length;
+        const skipWs = () => {
+          while (p < s.length && /\s/.test(s[p])) p++;
+        };
+        let wrapClose = -1;
+        let isArrow = false;
+        if (m[2]) {
+          skipWs();
+          const wrap = /^(?:React\.)?(?:forwardRef|memo)\b/.exec(s.slice(p, p + 24));
+          if (wrap) {
+            p = skipOptionalTsGenericAt(p + wrap[0].length);
+            if (p === -1 || s[p] !== "(") continue;
+            wrapClose = findBalancedDelimEnd(p, "(", ")");
+            if (wrapClose === -1) continue;
+            p++;
+            skipWs();
+          }
+          const fn = /^function\b\s*[\w$]*/.exec(s.slice(p, p + 64));
+          if (fn) p += fn[0].length;
+          else isArrow = true;
+        }
+        p = skipOptionalTsGenericAt(p);
+        if (p === -1 || s[p] !== "(") continue;
+        const paramClose = findBalancedDelimEnd(p, "(", ")");
+        if (paramClose === -1) continue;
+        const [firstParam] = splitTopLevelSpan(p + 1, paramClose, ",");
+        if (!firstParam) continue;
+        let pl = firstParam[0];
+        while (pl < firstParam[1] && /\s/.test(s[pl])) pl++;
+        if (s[pl] !== "{") continue;
+        const pr = findBalancedDelimEnd(pl, "{", "}");
+        if (pr === -1 || pr >= firstParam[1]) continue;
+        const tail = /^\s*(?::[^={;]{0,200}?)?\s*(=>)?\s*/.exec(s.slice(paramClose + 1, paramClose + 260));
+        if (!tail || Boolean(tail[1]) !== isArrow) continue;
+        const bodyL = paramClose + 1 + tail[0].length;
+        let bodyR = -1;
+        if (s[bodyL] === "{") bodyR = findBalancedDelimEnd(bodyL, "{", "}");
+        else if (isArrow && s[bodyL] === "(") bodyR = findBalancedDelimEnd(bodyL, "(", ")");
+        else if (isArrow && wrapClose !== -1) bodyR = wrapClose;
+        else if (isArrow) {
+          // An expression body ends at the first top-level `;`, or before the next top-level declaration.
+          const next = /\n(?=(?:export|const|let|var|function|import|type|interface|class)\s)/g;
+          next.lastIndex = bodyL;
+          const nm = next.exec(s);
+          const [part] = splitTopLevelSpan(bodyL, nm ? nm.index : s.length, ";");
+          if (part) bodyR = part[1] - 1;
+        }
+        if (bodyR === -1) continue;
+        const props = new Map();
+        for (const [el, er] of splitTopLevelSpan(pl + 1, pr, ",")) {
+          const e = s.slice(el, er).trim();
+          const short = /^([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/.exec(e);
+          const renamed = /^([A-Za-z_$][\w$]*|"[^"]*"|'[^']*')\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/.exec(e);
+          if (short) props.set(short[1], short[1]);
+          else if (renamed) props.set(renamed[2], renamed[1].replace(/^["']|["']$/g, ""));
+        }
+        jsxComponentsCache.push({ name, bodyL, bodyR, props });
+      }
+      return jsxComponentsCache;
+    };
+    // The attributes of the JSX opening tag whose name ends at nameEnd, in order: { name, kind: "str" | "expr" | "bool",
+    // text } or { spread: true }. Null when the tag cannot be read.
+    const readJsxOpenTagAttrs = (nameEnd) => {
+      const s = attrScan.s;
+      const attrs = [];
+      let k = nameEnd;
+      while (k < s.length) {
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (s[k] === ">" || (s[k] === "/" && s[k + 1] === ">")) return attrs;
+        if (s[k] === "{") {
+          const e = findBalancedDelimEnd(k, "{", "}");
+          if (e === -1) return null;
+          attrs.push({ spread: true });
+          k = e + 1;
+          continue;
+        }
+        const nm = /^[A-Za-z_$][\w$:.-]*/.exec(s.slice(k, k + 80));
+        if (!nm) return null;
+        k += nm[0].length;
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (s[k] !== "=") {
+          attrs.push({ name: nm[0], kind: "bool", text: "" });
+          continue;
+        }
+        k++;
+        while (k < s.length && /\s/.test(s[k])) k++;
+        if (s[k] === '"' || s[k] === "'") {
+          const e = s.indexOf(s[k], k + 1);
+          if (e === -1) return null;
+          attrs.push({ name: nm[0], kind: "str", text: s.slice(k + 1, e) });
+          k = e + 1;
+        } else if (s[k] === "{") {
+          const e = findBalancedDelimEnd(k, "{", "}");
+          if (e === -1) return null;
+          attrs.push({ name: nm[0], kind: "expr", text: s.slice(k + 1, e).trim() });
+          k = e + 1;
+        } else return null;
+      }
+      return null;
+    };
+    // Is `local` (a parameter of a component body) possibly changed or tested for null before it reaches the call?
+    // A reassignment, a redeclaration or a null / nullish test anywhere in the body keeps the use unproven.
+    const localMayNotPassNull = (bodyL, bodyR, local) => {
+      const body = attrScan.s.slice(bodyL, bodyR + 1);
+      const id = local.replace(/\$/g, "\\$");
+      const w = `(?<![\\w$.])${id}(?![\\w$])`;
+      // `name=` inside a JSX opening tag is an attribute, not an assignment.
+      const assignRe = new RegExp(`${w}\\s*(?:[-+*/%&|^]|\\?\\?|\\|\\||&&|<<|>>>?|\\*\\*)?=(?![=>])`, "g");
+      for (const am of body.matchAll(assignRe)) {
+        if (!findInnermostOpenTag(bodyL + am.index)) return true;
+      }
+      return new RegExp(
+        `\\b(?:const|let|var|function|catch)\\b[^;=)]*${w}|${w}\\s*=>|` +
+          `${w}\\s*(?:[!=]==?\\s*(?:null|undefined)|\\?\\?|\\|\\||&&|\\?)|(?:null|undefined)\\s*[!=]==?\\s*${w}|!\\s*${w}`
+      ).test(body);
+    };
+    // Keys a JSX use in this file sets to null through a component that hands its prop to the cva call unchanged:
+    // `function Button({ variant, className }) { ... buttonVariants({ variant, className }) ... }` with
+    // `<Button variant={null} />` elsewhere in the file. A spread attribute after the null, a reassignment or null test
+    // of the prop in the component, or a prop that is not handed over as a bare identifier leaves the use out. A use
+    // whose own plain `className` string draws a focus indicator is left out when the component hands `className`
+    // to the same call or to the class helper around it as a bare identifier.
+    const jsxNullPassThroughKeys = (callIdx, callEnd, objL, objR, keys) => {
+      const s = attrScan.s;
+      const comp = jsxComponents().find((c) => c.bodyL < callIdx && callEnd <= c.bodyR);
+      if (!comp) return;
+      const passed = new Map();
+      for (const [el, er] of splitTopLevelSpan(objL + 1, objR - 1, ",")) {
+        const e = s.slice(el, er).trim();
+        const short = /^([A-Za-z_$][\w$]*)$/.exec(e);
+        const pair = /^([A-Za-z_$][\w$]*|"[^"]*"|'[^']*')\s*:\s*([A-Za-z_$][\w$]*)$/.exec(e);
+        const key = short ? short[1] : pair ? pair[1].replace(/^["']|["']$/g, "") : null;
+        const local = short ? short[1] : pair ? pair[2] : null;
+        if (key && comp.props.has(local) && !localMayNotPassNull(comp.bodyL, comp.bodyR, local)) passed.set(comp.props.get(local), key);
+      }
+      if (passed.size === 0) return;
+      const classLocal = [...comp.props].find(([, prop]) => prop === "className")?.[0];
+      const classHandedOver =
+        Boolean(classLocal) &&
+        ([...passed.keys()].includes("className") ||
+          (enclosingHelperArgs(callIdx, callEnd) || []).some(([al, ar]) => s.slice(al, ar).trim() === classLocal));
+      const useRe = new RegExp(`<${comp.name.replace(/\$/g, "\\$")}(?![\\w$.:-])`, "g");
+      for (const um of s.matchAll(useRe)) {
+        if (isHelperBlockedPos(um.index)) continue;
+        const attrs = readJsxOpenTagAttrs(um.index + um[0].length);
+        if (!attrs) continue;
+        const cls = attrs.filter((a) => a.name === "className").pop();
+        const clsText = cls?.kind === "str" ? cls.text : cls?.kind === "expr" ? (/^(["'`])([^"'`$\\]*)\1$/.exec(cls.text) || [])[2] : null;
+        if (classHandedOver && clsText && plainClassDrawsFocus(clsText)) continue;
+        for (const [prop, key] of passed) {
+          const at = attrs.findLastIndex((a) => a.name === prop);
+          if (at === -1 || attrs[at].kind !== "expr" || attrs[at].text !== "null") continue;
+          if (attrs.slice(at + 1).some((a) => a.spread)) continue;
+          keys.add(key);
+        }
+      }
     };
     const cvaNullVariantKeys = (cvaIdx) => {
       const keys = new Set();
@@ -7009,6 +7188,7 @@ function scanClassHelperCalls(attrScan) {
         const [ol, or] = unwrapCvaSpan(first[0], first[1]);
         if (ol >= or || attrScan.s[ol] !== "{" || findBalancedDelimEnd(ol, "{", "}") !== or - 1) continue;
         if (nullCallSiteDrawsFocus(cm.index, closeC)) continue;
+        jsxNullPassThroughKeys(cm.index, closeC, ol, or, keys);
         for (const ent of collectStaticObjEntries(ol, or)) {
           if (ent.rawKey && attrScan.s.slice(ent.cIdx + 1, ent.eR).trim() === "null") keys.add(ent.rawKey);
         }
