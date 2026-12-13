@@ -2234,6 +2234,9 @@ export function findOutlineRemovals(body) {
 }
 
 export function stripNotPseudo(sel) {
+  // Without ":not(" the uncached scan copies every character, so the input is the answer; skipping the memo keeps
+  // a stylesheet with more distinct selectors than the memo holds from hashing and evicting each one.
+  if (typeof sel === "string" && !/:not\(/i.test(sel)) return sel;
   return memoSelectorCall(stripNotPseudoUncached, sel);
 }
 function stripNotPseudoUncached(sel) {
@@ -10930,7 +10933,127 @@ function createFocusSelectorHelpers(focusScan) {
 // createFocusSafetyChecker helper: whether a later or covering rule replaces a suppressed outline with a visible
 // border, box-shadow or background indicator for one selector branch.
 function createBorderSuppressionResolver(focusScan) {
-  const { collectOutlineTupleFromRawBody, combinedFocusBlocks, compareBlockOrder, compareCascadeLayerOrder, conditionsCover, createOutlineTupleState, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderBranchRecords, getTwFocusApplyKinds, notClausesCover, parseFocusMeta, selectorCoversBranchChain } = focusScan;
+  const { collapseFocusFv, collectOutlineTupleFromRawBody, combinedFocusBlocks, compareBlockOrder, compareCascadeLayerOrder, conditionsCover, createOutlineTupleState, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderBranchRecords, getTwFocusApplyKinds, notClausesCover, parseFocusMeta, selectorCoversBranchChain } = focusScan;
+  // Candidate index for the cover search below. A candidate branch can only take part through its base selector equal to
+  // the rule's base, or through selectorCoversBranchChain in either direction, and both directions first require
+  // branchSubjectsCoversTarget between the two subject compounds. For two plain subjects (no :is()/:where(), not empty
+  // or "*") that holds only when the normalised subjects are equal or one atom list contains the other, so the pair
+  // shares an atom. Branches are therefore indexed by base text, subject text and subject atoms; anything else
+  // (complex or universal subjects) is kept in an always-scanned list. A rule whose own subject is not plain scans every
+  // branch, as before. Lookups return block and branch positions in their original order, so the scan sees the same
+  // candidates in the same order as the full scan, minus pairs that cannot cover.
+  const COVER_WILD = Symbol("cover-wild");
+  const PLAIN_BRANCH_RE = /^[A-Za-z0-9_.#:*\s>+~-]*$/;
+  // The last run of non-combinator characters of a plain branch (a backwards scan; an anchored regex backtracks).
+  const isCombinatorChar = (ch) => ch === ">" || ch === "+" || ch === "~" || /\s/.test(ch);
+  const plainLastSegment = (str) => {
+    let end = str.length;
+    while (end > 0 && isCombinatorChar(str[end - 1])) end--;
+    let start = end;
+    while (start > 0 && !isCombinatorChar(str[start - 1])) start--;
+    return start < end ? str.slice(start, end) : null;
+  };
+  const coverSubjectKey = (baseSel) => {
+    const segs = splitSelectorChain(baseSel).segs;
+    if (segs.length === 0) return null;
+    return coverSegKey(segs[segs.length - 1]);
+  };
+  const coverSegKeyMemo = new Map();
+  const coverSegKey = (seg) => {
+    const segStr = String(seg || "");
+    let v = coverSegKeyMemo.get(segStr);
+    if (v === undefined) coverSegKeyMemo.set(segStr, (v = coverSegKeyUncached(segStr)));
+    return v;
+  };
+  const coverSegKeyUncached = (segStr) => {
+    const tr = memoSelectorCall(stripFocusAndNormalizeSubject, segStr);
+    if (unwrapOuterIsWhere(tr) !== null) return COVER_WILD;
+    const exp = expandTopLevelIsWhereBranches(tr);
+    if (exp.length > 1 || (exp.length === 1 && exp[0] !== tr)) return COVER_WILD;
+    const clean = memoSelectorCall(stripFocusAndNormalizeSubject, tr);
+    if (!clean || clean === "*") return COVER_WILD;
+    const atoms = parseSimpleCompoundAtoms(clean);
+    return { clean, atoms: atoms && atoms.length > 0 ? atoms : null };
+  };
+  let coverIndex = null;
+  const getCoverIndex = () => {
+    if (coverIndex) return coverIndex;
+    const byBase = new Map();
+    const byClean = new Map();
+    const byAtom = new Map();
+    const wild = [];
+    const add = (map, key, pos) => {
+      const list = map.get(key);
+      if (list) {
+        if (list[list.length - 1] !== pos) list.push(pos);
+      } else map.set(key, [pos]);
+    };
+    let total = 0;
+    const subjectSegMemo = new Map();
+    combinedFocusBlocks.forEach((cand, bi) => {
+      getBorderBranchRecords(cand).forEach((rec, ri) => {
+        total++;
+        const pos = [bi, ri];
+        let key;
+        const cbRaw = String(rec.cbRaw || "");
+        if (PLAIN_BRANCH_RE.test(cbRaw)) {
+          // Fast path for branches made only of plain compounds and combinators (no parentheses, brackets, quotes,
+          // escapes or non-ASCII): splitSelectorChain cuts them at every combinator, stripNotPseudo leaves them alone,
+          // and collapseFocusFv / stripFocusFromCompound only delete text inside one compound, so the last segment
+          // of parseFocusMeta's base is the mapped last raw segment. A base equal to another base has the same
+          // last segment, hence the same key, so these branches need no byBase entry.
+          const lastSeg = plainLastSegment(cbRaw);
+          if (lastSeg === null) return;
+          let subjSeg = subjectSegMemo.get(lastSeg);
+          if (subjSeg === undefined) {
+            subjSeg = stripFocusFromCompound(collapseFocusFv(lastSeg)) || "*";
+            subjectSegMemo.set(lastSeg, subjSeg);
+          }
+          key = coverSegKey(subjSeg);
+        } else {
+          const cbBase = parseFocusMeta(rec.cbRaw, cand).base;
+          if (!cbBase) return;
+          add(byBase, cbBase, pos);
+          key = coverSubjectKey(cbBase);
+        }
+        if (key === null) return;
+        if (key === COVER_WILD) {
+          wild.push(pos);
+          return;
+        }
+        add(byClean, key.clean, pos);
+        if (key.atoms) for (const a of key.atoms) add(byAtom, a, pos);
+      });
+    });
+    coverIndex = { byBase, byClean, byAtom, wild, total };
+    return coverIndex;
+  };
+  // Returns null to scan every candidate branch, or Map(block position -> sorted branch positions).
+  const lookupCoverCandidates = (base) => {
+    if (!base) return new Map();
+    const idx = getCoverIndex();
+    const key = coverSubjectKey(base);
+    if (key === COVER_WILD) return null;
+    const lists = [idx.byBase.get(base) || []];
+    if (key !== null) {
+      lists.push(idx.wild, idx.byClean.get(key.clean) || []);
+      if (key.atoms) for (const a of key.atoms) lists.push(idx.byAtom.get(a) || []);
+    }
+    let size = 0;
+    for (const l of lists) size += l.length;
+    if (size * 2 >= idx.total) return null;
+    const out = new Map();
+    for (const l of lists) {
+      for (const [bi, ri] of l) {
+        const s = out.get(bi);
+        if (s) s.add(ri);
+        else out.set(bi, new Set([ri]));
+      }
+    }
+    const sorted = new Map();
+    for (const bi of [...out.keys()].sort((a, b) => a - b)) sorted.set(bi, [...out.get(bi)].sort((a, b) => a - b));
+    return sorted;
+  };
   const getBorderSuppressionForRule = (selBranch, blk = null, srcBlk = null, isSubgroupCheck = false, opts = {}) => {
     const blkMeta = parseFocusMeta(selBranch, blk);
     const base = blkMeta.base;
@@ -10943,14 +11066,27 @@ function createBorderSuppressionResolver(focusScan) {
 
     const exactCands = [];
     const narrowerFocusCands = [];
-    for (const cand of combinedFocusBlocks) {
+    const coverCands = lookupCoverCandidates(base);
+    let candPositions;
+    if (coverCands === null) {
+      candPositions = combinedFocusBlocks.keys();
+    } else {
+      const posSet = new Set(coverCands.keys());
+      // The forced source block is scanned whole: its first branch is the fallback even when nothing covers.
+      if (srcBlk) combinedFocusBlocks.forEach((b, bi) => b === srcBlk && posSet.add(bi));
+      candPositions = [...posSet].sort((a, b) => a - b);
+    }
+    for (const candPos of candPositions) {
+      const cand = combinedFocusBlocks[candPos];
       if (!conditionsCover(cand, blk)) continue;
       if (cand === blk || (blk?._origBlk && cand === blk._origBlk)) continue;
       if (excludeCandBlk && (cand === excludeCandBlk || (excludeCandBlk._origBlk && cand === excludeCandBlk._origBlk))) continue;
       const isForcedSrc = Boolean(srcBlk && cand === srcBlk);
       const candOrder = getBlockOrder(cand) ?? 0;
       const layerCmp = compareCascadeLayerOrder(cand, blk);
-      const branches = getBorderBranchRecords(cand);
+      const allBranches = getBorderBranchRecords(cand);
+      const branchPositions = coverCands === null || isForcedSrc ? null : coverCands.get(candPos);
+      const branches = branchPositions ? branchPositions.map((ri) => allBranches[ri]) : allBranches;
       let bestExact = null;
       let fallbackForced = null;
       const bestNarrowBySubBase = new Map();
@@ -11425,6 +11561,59 @@ function createFocusSiblingRules(focusScan) {
     }
     return recs;
   };
+  // A candidate branch takes part in hasBranchSiblingFocusVisible only when it is unguarded and either its collapsed
+  // text equals one of the rule's target selectors (byNorm), or, for base coverage, it carries :focus/:focus-visible
+  // or its block has a Tailwind focus @apply (focusEntries). Both need the text "focus" in the branch (the targets
+  // always carry a focus pseudo, and :is()/:where() expansion and collapseFocusFv only cut and lowercase) or the
+  // @apply, so other blocks are skipped; a target without "focus" (none is produced today) uses the unfiltered map.
+  // Built once per checker. The per-pair test is unchanged, and the order of the candidates does not matter because
+  // the scan only asks whether one of them covers.
+  const siblingIndexes = [null, null];
+  const getSiblingIndex = (unfiltered = false) => {
+    if (siblingIndexes[unfiltered ? 1 : 0]) return siblingIndexes[unfiltered ? 1 : 0];
+    const byNorm = new Map();
+    const focusEntries = [];
+    for (const other of combinedFocusBlocks) {
+      let blkTwFocus = null;
+      if (!unfiltered && !/focus/i.test(String(other.resolvedSelector || other.selector || "")) && !(blkTwFocus = hasTwFocusApply(other))) continue;
+      for (const { rawOsSpec, exp } of getSiblingBranchRecords(other)) {
+        for (const rec of exp) {
+          if (rec.guarded) continue;
+          const entry = { other, rawOsSpec, rec };
+          const normTrim = rec.normTrim ?? (rec.normTrim = collapseFocusFv(rec.trimSel));
+          const list = byNorm.get(normTrim);
+          if (list) list.push(entry);
+          else byNorm.set(normTrim, [entry]);
+          const osMeta = rec.meta ?? (rec.meta = parseFocusMeta(rec.trimSel, other));
+          if (osMeta.hasFv || osMeta.hasFocus || (blkTwFocus ?? (blkTwFocus = hasTwFocusApply(other)))) focusEntries.push(entry);
+        }
+      }
+    }
+    siblingIndexes[unfiltered ? 1 : 0] = { byNorm, focusEntries };
+    return siblingIndexes[unfiltered ? 1 : 0];
+  };
+  // Candidate branches by normSel text, for the exact-text matches of hasBranchItemHighlightRule. Every target there is
+  // a [data-*] or [aria-selected] selector, and normSel only lowercases and respaces, so blocks without "data-" or
+  // "aria-" in their selector are left out; a target without either falls back to the unfiltered map.
+  const NORM_TARGET_NEEDLE_RE = /data-|aria-/i;
+  const normBranchIndexes = [null, null];
+  const getNormBranchIndex = (unfiltered = false) => {
+    if (normBranchIndexes[unfiltered ? 1 : 0]) return normBranchIndexes[unfiltered ? 1 : 0];
+    const normBranchIndex = new Map();
+    normBranchIndexes[unfiltered ? 1 : 0] = normBranchIndex;
+    for (const other of combinedFocusBlocks) {
+      if (!unfiltered && !NORM_TARGET_NEEDLE_RE.test(String(other.resolvedSelector || other.selector || ""))) continue;
+      for (const os of getBlockBranches(other)) {
+        const trimSel = os.trim();
+        const normTrim = normSel(trimSel);
+        const entry = { other, trimSel, normTrim };
+        const list = normBranchIndex.get(normTrim);
+        if (list) list.push(entry);
+        else normBranchIndex.set(normTrim, [entry]);
+      }
+    }
+    return normBranchIndex;
+  };
   const hasBranchSiblingFocusVisible = (p, blk = null, specOverride = null) => {
     const rawSubj = extractSubjectSelector(p);
     const pSubj = stripNotPseudo(rawSubj);
@@ -11481,7 +11670,14 @@ function createFocusSiblingRules(focusScan) {
     const effPSpec = specOverride || (blkHasTwFocusApply ? [pMeta.spec[0], pMeta.spec[1] + 1, pMeta.spec[2]] : pMeta.spec);
     const blkOrder = getBlockOrder(blk);
     const blkHasImportantSup = importantSuppressedProps.length > 0;
-    const directCovered = combinedFocusBlocks.some((other) => {
+    const sibIdx = getSiblingIndex();
+    // Lists of candidates, not one spread array: a list can hold more entries than a call takes arguments.
+    const candLists = [];
+    for (const t of new Set([targetSel, targetFocusWithinSel, targetPlainFocusSel])) {
+      if (t) candLists.push((/focus/i.test(t) ? sibIdx : getSiblingIndex(true)).byNorm.get(t) || []);
+    }
+    if (allowBaseCoverage && pMeta.base) candLists.push(sibIdx.focusEntries);
+    const coversFromEntry = ({ other, rawOsSpec, rec }) => {
       if (other === blk) return false;
       if (!conditionsCover(other, blk)) return false;
       const layerCmp = compareCascadeLayerOrder(other, blk);
@@ -11491,72 +11687,68 @@ function createFocusSiblingRules(focusScan) {
       const isEarlierOnSameLayer =
         layerCmp === 0 &&
         ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal);
-      return getSiblingBranchRecords(other).some(({ rawOsSpec, exp }) => {
-        return exp.some((rec) => {
-          const trimSel = rec.trimSel;
-          if (rec.guarded) return false;
-          const normTrim = rec.normTrim ?? (rec.normTrim = collapseFocusFv(trimSel));
-          let effOtherSpec = null;
-          let applyFocusOnly = false;
-          let matchedWrapperFw = false;
-          if (
-            normTrim === targetSel ||
-            (targetFocusWithinSel && normTrim === targetFocusWithinSel) ||
-            (targetPlainFocusSel && normTrim === targetPlainFocusSel)
-          ) {
-            effOtherSpec = rawOsSpec;
-            matchedWrapperFw = Boolean(
-              (targetFocusWithinSel && normTrim === targetFocusWithinSel) ||
-              (hasSubjFw && normTrim === targetSel)
-            );
-          } else if (allowBaseCoverage && pMeta.base) {
-            if (rec.disabled ?? (rec.disabled = /(?:disabled\b|aria-disabled\s*=\s*["']?true)/i.test(trimSel))) return false;
-            if (
-              !pSubjHasPseudoEl &&
-              (rec.subjPseudoEl ?? (rec.subjPseudoEl = /(?<!\\)::[a-z-]/i.test(extractSubjectSelector(stripNotPseudo(trimSel)))))
-            ) {
-              return false;
-            }
-            const osMeta = rec.meta ?? (rec.meta = parseFocusMeta(trimSel, other));
-            if (isPointerGatedCandidate(osMeta.noNot, pMeta.hasHover, pMeta.hasActive)) return false;
-            if (
-              !osMeta.base ||
-              (osMeta.base !== pMeta.base && !selectorCoversBranchChain(osMeta.base, pMeta.base)) ||
-              !notClausesCover(osMeta.notClauses, pMeta.notClauses)
-            ) {
-              return false;
-            }
-            if (osMeta.hasFv || osMeta.hasFocus) {
-              effOtherSpec = rawOsSpec;
-            } else if (otherHasTwFocus && !osMeta.hasFv && !osMeta.hasFocus && !osMeta.hasFw) {
-              effOtherSpec = [rawOsSpec[0], rawOsSpec[1] + 1, rawOsSpec[2]];
-              applyFocusOnly = true;
-            } else {
-              return false;
-            }
-          } else {
-            return false;
-          }
-          const specCmp = compareSpecificity(effOtherSpec, effPSpec);
-          const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-          const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-          const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
-          const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
-          const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
-          return hasVisibleFocusIndicator(other.body, trimSel, {
-            ...bSupp,
-            srcSuppressedProps: suppressedProps,
-            suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
-            importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
-            requireImportantOutlineOnly,
-            outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
-            ...(matchedWrapperFw ? { forWrapperChildFocus: true } : {}),
-            ...(applyFocusOnly ? { applyFocusOnly: true } : {}),
-          });
-        });
+      const trimSel = rec.trimSel;
+      if (rec.guarded) return false;
+      const normTrim = rec.normTrim ?? (rec.normTrim = collapseFocusFv(trimSel));
+      let effOtherSpec = null;
+      let applyFocusOnly = false;
+      let matchedWrapperFw = false;
+      if (
+        normTrim === targetSel ||
+        (targetFocusWithinSel && normTrim === targetFocusWithinSel) ||
+        (targetPlainFocusSel && normTrim === targetPlainFocusSel)
+      ) {
+        effOtherSpec = rawOsSpec;
+        matchedWrapperFw = Boolean(
+          (targetFocusWithinSel && normTrim === targetFocusWithinSel) ||
+          (hasSubjFw && normTrim === targetSel)
+        );
+      } else if (allowBaseCoverage && pMeta.base) {
+        if (rec.disabled ?? (rec.disabled = /(?:disabled\b|aria-disabled\s*=\s*["']?true)/i.test(trimSel))) return false;
+        if (
+          !pSubjHasPseudoEl &&
+          (rec.subjPseudoEl ?? (rec.subjPseudoEl = /(?<!\\)::[a-z-]/i.test(extractSubjectSelector(stripNotPseudo(trimSel)))))
+        ) {
+          return false;
+        }
+        const osMeta = rec.meta ?? (rec.meta = parseFocusMeta(trimSel, other));
+        if (isPointerGatedCandidate(osMeta.noNot, pMeta.hasHover, pMeta.hasActive)) return false;
+        if (
+          !osMeta.base ||
+          (osMeta.base !== pMeta.base && !selectorCoversBranchChain(osMeta.base, pMeta.base)) ||
+          !notClausesCover(osMeta.notClauses, pMeta.notClauses)
+        ) {
+          return false;
+        }
+        if (osMeta.hasFv || osMeta.hasFocus) {
+          effOtherSpec = rawOsSpec;
+        } else if (otherHasTwFocus && !osMeta.hasFv && !osMeta.hasFocus && !osMeta.hasFw) {
+          effOtherSpec = [rawOsSpec[0], rawOsSpec[1] + 1, rawOsSpec[2]];
+          applyFocusOnly = true;
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+      const specCmp = compareSpecificity(effOtherSpec, effPSpec);
+      const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+      const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+      const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
+      const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
+      const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
+      return hasVisibleFocusIndicator(other.body, trimSel, {
+        ...bSupp,
+        srcSuppressedProps: suppressedProps,
+        suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
+        importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
+        requireImportantOutlineOnly,
+        outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
+        ...(matchedWrapperFw ? { forWrapperChildFocus: true } : {}),
+        ...(applyFocusOnly ? { applyFocusOnly: true } : {}),
       });
-    });
-    if (directCovered) return true;
+    };
+    if (candLists.some((list) => list.some(coversFromEntry))) return true;
     if (!specOverride) {
       const expandedBranches = expandTopLevelIsWhereBranches(p);
       if (expandedBranches.length > 1 || (expandedBranches.length === 1 && expandedBranches[0] !== p)) {
@@ -11596,7 +11788,12 @@ function createFocusSiblingRules(focusScan) {
     const effPSpec = computeScopedSpecificity(p, blk);
     const blkOrder = getBlockOrder(blk);
     const blkHasImportantSup = importantSuppressedProps.length > 0;
-    return combinedFocusBlocks.some((other) => {
+    // Only branches whose normalised text is one of the target strings can match, so they are looked up by text.
+    const candLists = [];
+    for (const t of new Set([...focusRingTargets, ...itemHighlightTargets, ...(isSelfDataFocus ? [pNorm] : [])])) {
+      candLists.push(getNormBranchIndex(!NORM_TARGET_NEEDLE_RE.test(t)).get(t) || []);
+    }
+    return candLists.some((list) => list.some(({ other, trimSel, normTrim }) => {
       if (other === blk || !conditionsCover(other, blk)) return false;
       const layerCmp = compareCascadeLayerOrder(other, blk);
       const isOtherExternal = externalBlockSet.has(other);
@@ -11604,32 +11801,28 @@ function createFocusSiblingRules(focusScan) {
       const isEarlierOnSameLayer =
         layerCmp === 0 &&
         ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal);
-      return getBlockBranches(other).some((os) => {
-        const trimSel = os.trim();
-        const normTrim = normSel(trimSel);
-        const isRingTarget =
-          focusRingTargets.has(normTrim) || (isSelfDataFocus && normTrim === pNorm);
-        const isItemTarget = itemHighlightTargets.has(normTrim);
-        if (!isRingTarget && !isItemTarget) return false;
-        const effOtherSpec = computeScopedSpecificity(trimSel, other);
-        const specCmp = compareSpecificity(effOtherSpec, effPSpec);
-        const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-        const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-        const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
-        const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
-        const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
-        const hasFocusVis = hasVisibleFocusIndicator(other.body, isItemTarget ? "" : trimSel, {
-          ...(isItemTarget ? { treatAsFocusSelector: true } : {}),
-          ...bSupp,
-          srcSuppressedProps: suppressedProps,
-          suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
-          importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
-          requireImportantOutlineOnly,
-          outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
-        });
-        return hasFocusVis || (isItemTarget && hasVisibleBackgroundDecl(other.body));
+      const isRingTarget =
+        focusRingTargets.has(normTrim) || (isSelfDataFocus && normTrim === pNorm);
+      const isItemTarget = itemHighlightTargets.has(normTrim);
+      if (!isRingTarget && !isItemTarget) return false;
+      const effOtherSpec = computeScopedSpecificity(trimSel, other);
+      const specCmp = compareSpecificity(effOtherSpec, effPSpec);
+      const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+      const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+      const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
+      const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
+      const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
+      const hasFocusVis = hasVisibleFocusIndicator(other.body, isItemTarget ? "" : trimSel, {
+        ...(isItemTarget ? { treatAsFocusSelector: true } : {}),
+        ...bSupp,
+        srcSuppressedProps: suppressedProps,
+        suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
+        importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
+        requireImportantOutlineOnly,
+        outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
       });
-    });
+      return hasFocusVis || (isItemTarget && hasVisibleBackgroundDecl(other.body));
+    }));
   };
   const extractTrueAncestorSegments = (selBranch) => {
     const segs = [];
@@ -11777,6 +11970,45 @@ function createFocusSiblingRules(focusScan) {
 // createFocusSafetyChecker helpers: parent :focus-within indicators and target-only safe selectors.
 function createFocusAncestorRules(focusScan) {
   const { combinedFocusBlocks, compareCascadeLayerOrder, conditionsCover, externalBlocks, extractTrueAncestorSegments, getBlkOutlineSuppression, getBlockBranches, getBlockOrder, getBorderSuppressionForRule, isPointerGatedCandidate, normSel } = focusScan;
+  // Candidate branches (after :is()/:where() expansion) that these scans can match, built once per checker:
+  // - wrapperEntries: the subject carries :focus-within or :has(, which both hasBranchParentFocusWithin scans require
+  //   before anything else can make them true;
+  // - byWrapFw / byWrapHas: the normalised text is "<base>:focus-within" or "<base>:has(:focus...)", keyed by <base>,
+  //   which is the only shape isBranchTargetOnlySafe's wrapRe accepts. The tail regexes cannot match a second ":has(",
+  //   so the split point is unique.
+  // The scans only ask whether some candidate passes, so visiting this subset in any order gives the same answer.
+  const WRAP_HAS_TAIL_RE = /^:has\(\s*(?:[>*]\s*)*:focus(?:-visible)?\s*\)$/;
+  let ancestorIndex = null;
+  const getAncestorIndex = () => {
+    if (ancestorIndex) return ancestorIndex;
+    const wrapperEntries = [];
+    const byWrapFw = new Map();
+    const byWrapHas = new Map();
+    const add = (map, key, entry) => {
+      const list = map.get(key);
+      if (list) list.push(entry);
+      else map.set(key, [entry]);
+    };
+    for (const other of combinedFocusBlocks) {
+      // Every entry kind below needs ":focus-within" or ":has(" in the branch text (normSel only lowercases).
+      if (!/focus-within|:has\(/i.test(String(other.resolvedSelector || other.selector || ""))) continue;
+      for (const rawOs of getBlockBranches(other)) {
+        for (const os of expandTopLevelIsWhereBranches(rawOs.trim())) {
+          const s = os.trim();
+          const cleanS = stripNotPseudo(s);
+          const entry = { other, s, cleanS };
+          const cleanSubj = extractSubjectSelector(cleanS);
+          if (/(?<!\\):focus-within(?![a-zA-Z0-9_-])/i.test(cleanSubj) || /:has\(/i.test(cleanSubj)) wrapperEntries.push(entry);
+          const norm = normSel(cleanS);
+          if (norm.endsWith(":focus-within")) add(byWrapFw, norm.slice(0, -":focus-within".length), entry);
+          const hasAt = norm.lastIndexOf(":has(");
+          if (hasAt >= 0 && WRAP_HAS_TAIL_RE.test(norm.slice(hasAt))) add(byWrapHas, norm.slice(0, hasAt), entry);
+        }
+      }
+    }
+    ancestorIndex = { wrapperEntries, byWrapFw, byWrapHas };
+    return ancestorIndex;
+  };
   const hasBranchParentFocusWithin = (p, blk = null) => {
     const pClean = stripNotPseudo(p);
     const pHasHover = isPointerGatedCandidate(pClean, false, true);
@@ -11829,28 +12061,21 @@ function createFocusAncestorRules(focusScan) {
     const bareBase = normalizeCssSelectorCase(p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, ""));
     if (bareBase && /[.#\[]/.test(bareBase)) {
       if (
-        combinedFocusBlocks.some(
-          (other) =>
-            conditionsCover(other, blk) &&
-            getBlockBranches(other).some((rawOs) =>
-              expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
-                const s = os.trim();
-                const cleanS = stripNotPseudo(s);
-                if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-                const topNoHas = cleanS.replace(/:has\([^;]*\)/gi, "");
-                if (isPointerGatedCandidate(topNoHas, pHasHover, pHasActive)) return false;
-                const hasArgs = extractHasArgs(extractSubjectSelector(cleanS));
-                return (
-                  hasArgs.length > 0 &&
-                  hasArgs.some((ha) => hasArgCoversSubject(ha, bareBase, false)) &&
-                  hasVisibleFocusIndicator(other.body, s, {
-                    forWrapperChildFocus: true,
-                    ...getBorderSuppressionForRule(s, other, blk),
-                  })
-                );
-              })
-            )
-        )
+        getAncestorIndex().wrapperEntries.some(({ other, s, cleanS }) => {
+          if (!conditionsCover(other, blk)) return false;
+          if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+          const topNoHas = cleanS.replace(/:has\([^;]*\)/gi, "");
+          if (isPointerGatedCandidate(topNoHas, pHasHover, pHasActive)) return false;
+          const hasArgs = extractHasArgs(extractSubjectSelector(cleanS));
+          return (
+            hasArgs.length > 0 &&
+            hasArgs.some((ha) => hasArgCoversSubject(ha, bareBase, false)) &&
+            hasVisibleFocusIndicator(other.body, s, {
+              forWrapperChildFocus: true,
+              ...getBorderSuppressionForRule(s, other, blk),
+            })
+          );
+        })
       ) {
         return true;
       }
@@ -11889,37 +12114,30 @@ function createFocusAncestorRules(focusScan) {
     const subjectCore = normalizeCssSelectorCase(
       extractSubjectSelector(p).replace(/(?<!\\):focus(?:-visible)?(?![a-zA-Z0-9_-])/gi, "")
     );
-    return combinedFocusBlocks.some(
-      (other) =>
-        conditionsCover(other, blk) &&
-        getBlockBranches(other).some((rawOs) =>
-          expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
-            const s = os.trim();
-            const cleanS = stripNotPseudo(s);
-            if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-            const cleanSubj = extractSubjectSelector(cleanS);
-            const hasFocusWithin = /(?<!\\):focus-within(?![a-zA-Z0-9_-])/i.test(cleanSubj);
-            const hasFocusHas = /:has\(/i.test(cleanSubj);
-            if (!hasFocusWithin && !hasFocusHas) return false;
-            const wrapHostBase = normalizeCssSelectorCase(
-              stripWrapperHas(cleanSubj).replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
-            );
-            if (!wrapHostBase || !ancestors.some((anc) => branchSubjectsCoversTarget(wrapHostBase, anc))) {
-              return false;
-            }
-            if (
-              !hasVisibleFocusIndicator(other.body, s, {
-                forWrapperChildFocus: true,
-                ...getBorderSuppressionForRule(s, other, blk),
-              })
-            ) {
-              return false;
-            }
-            if (hasFocusWithin) return true;
-            return extractHasArgs(cleanSubj).some((ha) => hasArgCoversSubject(ha, subjectCore));
-          })
-        )
-    );
+    return getAncestorIndex().wrapperEntries.some(({ other, s, cleanS }) => {
+      if (!conditionsCover(other, blk)) return false;
+      if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+      const cleanSubj = extractSubjectSelector(cleanS);
+      const hasFocusWithin = /(?<!\\):focus-within(?![a-zA-Z0-9_-])/i.test(cleanSubj);
+      const hasFocusHas = /:has\(/i.test(cleanSubj);
+      if (!hasFocusWithin && !hasFocusHas) return false;
+      const wrapHostBase = normalizeCssSelectorCase(
+        stripWrapperHas(cleanSubj).replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
+      );
+      if (!wrapHostBase || !ancestors.some((anc) => branchSubjectsCoversTarget(wrapHostBase, anc))) {
+        return false;
+      }
+      if (
+        !hasVisibleFocusIndicator(other.body, s, {
+          forWrapperChildFocus: true,
+          ...getBorderSuppressionForRule(s, other, blk),
+        })
+      ) {
+        return false;
+      }
+      if (hasFocusWithin) return true;
+      return extractHasArgs(cleanSubj).some((ha) => hasArgCoversSubject(ha, subjectCore));
+    });
   };
   const isBranchTargetOnlySafe = (p, blk = null, allowHasWrapper = true) => {
     const pClean = stripNotPseudo(p);
@@ -11954,8 +12172,10 @@ function createFocusAncestorRules(focusScan) {
     const blkOrder = getBlockOrder(blk);
     const blkHasImportantSup = importantSuppressedProps.length > 0;
     const externalSet = new Set(Array.isArray(externalBlocks) ? externalBlocks : []);
-    return combinedFocusBlocks.some(
-      (other) => {
+    const ancIdx = getAncestorIndex();
+    const candEntries = [...(ancIdx.byWrapFw.get(base) || []), ...(allowHasWrapper ? ancIdx.byWrapHas.get(base) || [] : [])];
+    return candEntries.some(
+      ({ other, s, cleanS }) => {
         if (!conditionsCover(other, blk)) return false;
         const layerCmp = compareCascadeLayerOrder(other, blk);
         const isOtherExternal = externalSet.has(other);
@@ -11969,23 +12189,17 @@ function createFocusAncestorRules(focusScan) {
           otherOrder <= blkOrder;
         const outlineUnrecoverable = blkHasImportantSup && (layerCmp > 0 || sameLayerEarlier);
         const requireImportantOutlineOnly = !blkHasImportantSup && (layerCmp < 0 || sameLayerEarlier);
-        return getBlockBranches(other).some((rawOs) =>
-          expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
-            const s = os.trim();
-            const cleanS = stripNotPseudo(s);
-            if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-            return (
-              wrapRe.test(normSel(cleanS)) &&
-              hasVisibleFocusIndicator(other.body, s, {
-                srcSuppressedProps: suppressedProps,
-                suppressedProps,
-                importantSuppressedProps,
-                requireImportantOutlineOnly,
-                outlineUnrecoverable,
-                forWrapperChildFocus: true,
-                ...getBorderSuppressionForRule(s, other, blk),
-              })
-            );
+        if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+        return (
+          wrapRe.test(normSel(cleanS)) &&
+          hasVisibleFocusIndicator(other.body, s, {
+            srcSuppressedProps: suppressedProps,
+            suppressedProps,
+            importantSuppressedProps,
+            requireImportantOutlineOnly,
+            outlineUnrecoverable,
+            forWrapperChildFocus: true,
+            ...getBorderSuppressionForRule(s, other, blk),
           })
         );
       }
