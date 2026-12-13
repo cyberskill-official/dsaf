@@ -24,6 +24,7 @@ export function runSelfTest({
   detectVendoredMarker,
   formatVendoredSummary,
   markVendoredInDiff,
+  vendoredHeldByLock,
   vendoredFilesSection,
   applyIgnores,
   assertCatalogFloor,
@@ -7182,10 +7183,32 @@ export function runSelfTest({
           assert.deepEqual(v.get("src/new.ts"), { path: "src/new.ts", marker: "do-not-edit", line: 2 });
           assert.equal(detectVendoredFiles(files, { config: { ...cfg, gateVendored: true }, readHead }).size, 0, "gateVendored turns detection off");
           // --changed-lines: a marker added in the diff (or a new file) does not exempt the change that adds it.
-          const changedLines = { files: new Map([["src/new.ts", { status: "M", lines: new Set([2]) }], ["src/gen/a.ts", { status: "M", lines: new Set([5]) }]]) };
+          // The decision is read from the file at the merge base, not from which lines the diff touched.
+          const baseHeads = { "src/gen/a.ts": "// @generated\nexport {};\n", "src/new.ts": "x;\n" };
+          const diffFiles = () => new Map([["src/new.ts", { status: "modified", lines: new Set([2]) }], ["src/gen/a.ts", { status: "modified", lines: new Set([5]) }]]);
+          const changedLines = { files: diffFiles(), readBaseHead: (p) => baseHeads[p] ?? null };
           const vc = detectVendoredFiles(files, { config: cfg, readHead, changedLines });
           assert.equal(vc.get("src/new.ts").gated, true);
-          assert.equal(vc.get("src/gen/a.ts").gated, undefined, "an edit below the marker keeps the file vendored");
+          assert.equal(vc.get("src/gen/a.ts").gated, undefined, "an edit below a marker the base already had keeps the file vendored");
+          assert.equal(detectVendoredFiles(files, { readHead, changedLines: { files: diffFiles() } }).get("src/gen/a.ts").gated, true, "no base reader: a changed file gates (fails closed)");
+          assert.equal(
+            detectVendoredFiles(files, { readHead, changedLines: { files: diffFiles(), readBaseHead: () => { throw new Error("git"); } } }).get("src/gen/a.ts").gated,
+            true,
+            "a base that cannot be read gates"
+          );
+          // Indirect routes leave the marker line itself untouched: lines deleted above an old "DO NOT EDIT" (the diff adds
+          // no line at all), a comment opened around it, or the quotes of a string literal removed on another line.
+          const sneak = (baseHead, lines) => {
+            const m = new Map([["src/gen/a.ts", { path: "src/gen/a.ts", marker: "do-not-edit", line: 3 }]]);
+            return markVendoredInDiff(m, { files: new Map([["src/gen/a.ts", { status: "modified", lines }]]), readBaseHead: () => baseHead }).get("src/gen/a.ts").gated;
+          };
+          assert.equal(sneak(`${"const a = 1;\n".repeat(12)}// DO NOT EDIT\n`, new Set()), true, "a deletion above moved the marker into the head window");
+          assert.equal(sneak("const a = 1;\nconst b = `\nDO NOT EDIT\n`;\n", new Set([2, 4])), true, "a comment was opened around an old line");
+          assert.equal(sneak("// DO NOT EDIT\nconst a = 1;\n", new Set([2])), undefined, "the base already carried the marker");
+          const renamed = new Map([["src/gen/b.ts", { path: "src/gen/b.ts", marker: "@generated", line: 1 }]]);
+          const seen = [];
+          markVendoredInDiff(renamed, { files: new Map([["src/gen/b.ts", { status: "renamed", from: "src/gen/a.ts", lines: new Set() }]]), readBaseHead: (p) => (seen.push(p), baseHeads[p] ?? null) });
+          assert.deepEqual([seen, renamed.get("src/gen/b.ts").gated], [["src/gen/a.ts"], undefined], "a renamed file is read at its old path");
           assert.equal(detectVendoredFiles(files, { readHead, changedLines: { files: new Map([["src/gen/a.ts", { status: "A", lines: "all" }]]) } }).get("src/gen/a.ts").gated, true);
           assert.equal(markVendoredInDiff(new Map([["vendor/c.css", { path: "vendor/c.css", marker: "config", pattern: "vendor/**" }]]), { files: new Map([["vendor/c.css", { lines: "all" }]]) }).get("vendor/c.css").gated, undefined, "a config entry is never gated by the diff");
           assert.equal(detectVendoredFiles([{ full: "/r/logo.png", rel: "logo.png" }], { readHead: () => "// DO NOT EDIT" }).size, 0, "no marker is read in a file without a known comment syntax");
@@ -7203,6 +7226,23 @@ export function runSelfTest({
           assert.equal(dem.findings[0].demotedBy, "vendored:@generated");
           assert.equal(dem.findings[1].demotedBy, "vendored:config");
           assert.equal(fs0[0].tier, "floor", "the input is not mutated");
+          // A locked config setting is a policy the scanned code may not weaken. A lock on the profile, on
+          // allowFloorWaivers or on the finding's rule holds the finding, unless the same policy also locks the vendored
+          // decision: gateVendored for a marker a file puts on itself, vendored for the globs.
+          const tiersUnder = (locked) => applyVendoredDemotion(fs0, detectVendoredFiles(files, { config: cfg, readHead }), { config: { ...cfg, locked } }).findings.slice(0, 2).map((f) => f.tier);
+          assert.deepEqual(tiersUnder([]), ["finish", "finish"]);
+          assert.deepEqual(tiersUnder(["maxFileSize"]), ["finish", "finish"], "a lock on something else holds nothing");
+          assert.deepEqual(tiersUnder(["profile"]), ["floor", "reflex"], "a locked profile holds marker and glob entries alike");
+          assert.deepEqual(tiersUnder(["allowFloorWaivers"]), ["floor", "reflex"]);
+          assert.deepEqual(tiersUnder(["dsaf/a11y-image-alt"]), ["floor", "finish"], "a locked rule holds its own findings only");
+          assert.deepEqual(tiersUnder(["profile", "gateVendored"]), ["finish", "reflex"], "the policy accepts markers; the globs are not locked");
+          assert.deepEqual(tiersUnder(["profile", "vendored"]), ["floor", "finish"], "the policy owns the globs; markers are not accepted");
+          assert.deepEqual(tiersUnder(["profile", "vendored", "gateVendored"]), ["finish", "finish"]);
+          const heldMap = detectVendoredFiles(files, { config: cfg, readHead });
+          const heldRun = applyVendoredDemotion(fs0, heldMap, { config: { ...cfg, locked: ["profile"] } });
+          assert.deepEqual([heldRun.moved, heldMap.get("src/gen/a.ts").heldByLock, heldMap.get("src/gen/a.ts").findings], [0, 1, undefined]);
+          assert.match(formatVendoredSummary(vendoredFilesSection(heldMap, heldRun.moved)), /0 finding\(s\) moved to Finish; 3 finding\(s\) keep their tier under a locked config setting/);
+          assert.equal(vendoredHeldByLock(fs0[0], { marker: "@generated" }, null), false);
           // SARIF: the moved finding is a note, and its fingerprint is the one it had before the move.
           const sOld = formatSarif([fs0[0]]).runs[0].results[0];
           const sNew = formatSarif([dem.findings[0]]).runs[0].results[0];

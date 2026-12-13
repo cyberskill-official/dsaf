@@ -214,7 +214,7 @@ The composite Action takes the same option as its `changed-lines` input. It pass
           changed-lines: origin/${{ github.base_ref }}
 ```
 
-Under `--changed-lines`, a file whose `DO NOT EDIT` or `@generated` marker comment the pull request adds (or a new file that carries one) is not treated as vendored, so adding a marker cannot exempt the change that adds it ([details](configuration.md#vendored-and-generated-files)).
+Under `--changed-lines`, a changed file is treated as vendored only when it already carried its `DO NOT EDIT` or `@generated` marker comment at the merge base (a new file never is), so a pull request cannot exempt its own change by adding a marker ([details](configuration.md#vendored-and-generated-files)).
 
 For a pre-commit or agent hook, `dsaf hook check <dir> --changed <git-ref> --changed-lines <git-ref>` is the fast path: `--changed` scans only the changed files and `--changed-lines` gates only on the changed lines inside them.
 

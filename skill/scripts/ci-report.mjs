@@ -1606,8 +1606,9 @@ export function readVendoredHead(absPath) {
  * Which of `files` ([{ rel, full }]) are vendored: Map<rel, { path, marker, line?, pattern? }>. `config.vendored` globs
  * are matched against the path relative to the config file's directory (or `configBaseDir`), like `ignores`; a file that
  * matches none is read for a marker (`readHead(full)`, default readVendoredHead). With `changedLines` (gitChangedLines
- * output, paths relative to the same directory as `rel`), a file whose marker line was added or modified in the diff,
- * or that is new, is listed with `gated: true` and is not demoted: a marker cannot exempt the change that adds it.
+ * output, paths relative to the same directory as `rel`), a changed file that did not already carry a marker at the
+ * merge base, or that is new, is listed with `gated: true` and is not demoted (markVendoredInDiff): a marker cannot
+ * exempt the change that adds it.
  */
 export function detectVendoredFiles(files, { config = null, configBaseDir = null, readHead = readVendoredHead, changedLines = null } = {}) {
   const out = new Map();
@@ -1639,26 +1640,58 @@ export function detectVendoredFiles(files, { config = null, configBaseDir = null
 }
 
 /**
- * `--changed-lines`: mark with `gated: true` each marker entry of `vendored` whose marker line was added or modified in
- * the diff, or whose file is new (`changedLines.files` keyed like `vendored`). Config entries are never marked: the
- * config file is reviewed (and can be `locked`). Returns `vendored`.
+ * `--changed-lines`: mark with `gated: true` each marker entry of `vendored` whose file is part of the diff
+ * (`changedLines.files`, keyed like `vendored`) and was not already vendored before it. A new, copied or untracked
+ * file is always marked. A modified or renamed file keeps its marker only when the file as it was at the merge base
+ * (`readBaseHead(path)`, default `changedLines.readBaseHead` from gitChangedLines) already carried a marker in a
+ * comment of its head. Reading the base, and not which lines the diff touched, is what closes the indirect routes:
+ * lines deleted above an old "DO NOT EDIT" so that it enters the head window, or a comment opened around it, leave
+ * the marker line itself untouched. Without a base reader a changed file is marked: the check fails closed. Config
+ * entries are never marked: the config file is reviewed (and can be `locked`). Returns `vendored`.
  */
-export function markVendoredInDiff(vendored, changedLines) {
+export function markVendoredInDiff(vendored, changedLines, { readBaseHead = changedLines?.readBaseHead } = {}) {
   for (const [key, entry] of vendored || []) {
     if (entry.marker === "config") continue;
     const ch = changedLines?.files?.get?.(key);
-    if (ch && (ch.lines === "all" || (ch.lines instanceof Set && ch.lines.has(entry.line)))) entry.gated = true;
+    if (!ch) continue; // not in the diff: the file, marker included, is as it was at the merge base
+    let vendoredAtBase = false;
+    if (ch.lines !== "all" && typeof readBaseHead === "function") {
+      const basePath = typeof ch.from === "string" && ch.from ? ch.from : key;
+      let baseHead = null;
+      try {
+        baseHead = readBaseHead(basePath, VENDORED_HEAD_MAX_BYTES);
+      } catch {
+        baseHead = null;
+      }
+      vendoredAtBase = typeof baseHead === "string" && detectVendoredMarker(baseHead, basePath) !== null;
+    }
+    if (!vendoredAtBase) entry.gated = true;
   }
   return vendored;
 }
 
 /**
+ * Whether a locked config setting covers `finding`, so that a vendored entry may not lower it. `locked` names what a
+ * config that extends this one may not weaken; the scanned code may not weaken it either. A lock on `profile`, on
+ * `allowFloorWaivers` or on the finding's own rule holds the finding at its tier, unless the same locked policy also
+ * fixes the vendored decision in question: `gateVendored` for a marker a file puts on itself, `vendored` for the
+ * globs (which a config below the lock could otherwise extend).
+ */
+export function vendoredHeldByLock(finding, entry, config) {
+  const locked = Array.isArray(config?.locked) ? config.locked : [];
+  if (locked.length === 0) return false;
+  if (!(locked.includes("profile") || locked.includes("allowFloorWaivers") || locked.includes(finding?.ruleId))) return false;
+  return !locked.includes(entry?.marker === "config" ? "vendored" : "gateVendored");
+}
+
+/**
  * Report findings in vendored files (detectVendoredFiles) at Finish: tier "finish", severity "note", `demotedBy`
  * "vendored:<marker>". Findings already at Finish, rules about the tool or waivers themselves (basis "meta") and files
- * listed with `gated: true` are left as they are. `fileOf(f)` maps a finding to the key of `vendored`. Returns
- * `{ findings, moved }`; each entry of `vendored` gains `findings` (how many of its findings were moved).
+ * listed with `gated: true` are left as they are, and so is a finding that a locked setting of `config` covers
+ * (vendoredHeldByLock). `fileOf(f)` maps a finding to the key of `vendored`. Returns `{ findings, moved }`; each entry
+ * of `vendored` gains `findings` (how many of its findings were moved) and, when a lock held some, `heldByLock`.
  */
-export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.file } = {}) {
+export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.file, config = null } = {}) {
   if (!Array.isArray(findings) || !vendored || vendored.size === 0) return { findings, moved: 0 };
   let moved = 0;
   const out = findings.map((f) => {
@@ -1666,6 +1699,10 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
     if (!v || v.gated || f.tier === "finish") return f;
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
     if (cat?.basis === "meta") return f;
+    if (vendoredHeldByLock(f, v, config)) {
+      v.heldByLock = (v.heldByLock || 0) + 1;
+      return f;
+    }
     moved++;
     v.findings = (v.findings || 0) + 1;
     return { ...f, tier: "finish", severity: "note", demotedBy: `vendored:${v.marker}` };
@@ -1684,9 +1721,11 @@ export function vendoredFilesSection(vendored, moved) {
 export function formatVendoredSummary(files) {
   if (!files || !(files.vendoredCount > 0)) return "";
   const gated = (files.vendored || []).filter((e) => e.gated).length;
+  const held = (files.vendored || []).reduce((n, e) => n + (e.heldByLock || 0), 0);
   return (
     `Vendored: ${files.vendoredCount} file(s) declare themselves vendored or generated; ${files.vendoredFindingsCount || 0} finding(s) moved to Finish` +
-    (gated > 0 ? `; ${gated} file(s) gate as authored code because their marker line is part of the diff` : "") +
+    (gated > 0 ? `; ${gated} file(s) gate as authored code because they are new or had no marker before this change` : "") +
+    (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
     " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );
 }
@@ -16000,6 +16039,7 @@ async function runSelfTest() {
     detectVendoredMarker,
     formatVendoredSummary,
     markVendoredInDiff,
+    vendoredHeldByLock,
     vendoredFilesSection,
     applyIgnores,
     assertCatalogFloor,

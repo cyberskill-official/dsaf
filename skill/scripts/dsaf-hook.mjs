@@ -23904,7 +23904,7 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       : detectVendoredFiles(files, { config: cfg, configBaseDir: options.configBaseDir || startDir, changedLines: options.vendoredChangedLines || null });
   for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
   let vendoredMoved = 0;
-  if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored));
+  if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored, { config: cfg }));
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {

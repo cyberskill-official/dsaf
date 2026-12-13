@@ -135,7 +135,8 @@
               "line": { "type": "integer", "minimum": 1, "description": "Line of the marker comment (marker entries only)." },
               "pattern": { "type": "string", "description": "The vendored glob that matched (config entries only)." },
               "findings": { "type": "integer", "minimum": 0, "description": "Findings of this file moved to Finish." },
-              "gated": { "type": "boolean", "description": "Present and true with --changed-lines when the marker line was added or modified in the diff, or the file is new: the file gates like authored code." }
+              "gated": { "type": "boolean", "description": "Present and true with --changed-lines when the file is new in the diff, or changed and without a marker at the merge base: the file gates like authored code." },
+              "heldByLock": { "type": "integer", "minimum": 1, "description": "Optional. Findings of this file that keep their tier because a locked config setting (profile, allowFloorWaivers or their rule) covers them and the vendored decision is not part of that locked policy." }
             }
           }
         }

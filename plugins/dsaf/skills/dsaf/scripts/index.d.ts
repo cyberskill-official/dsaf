@@ -66,8 +66,10 @@ export interface VendoredFile {
   pattern?: string;
   /** Findings of this file moved to Finish. */
   findings: number;
-  /** With `changedLines`: the marker line is in the diff (or the file is new), so the file gates like authored code. */
+  /** With `changedLines`: the file is new in the diff, or changed and without a marker at the merge base, so it gates like authored code. */
   gated?: boolean;
+  /** Findings of this file that keep their tier because a locked config setting covers them. */
+  heldByLock?: number;
 }
 
 export interface Verdict {

@@ -1690,15 +1690,16 @@ export function runAuditPipeline(optsArg = {}) {
       return !(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
     });
     // Vendored and generated files (found by the hook phase, keyed relative to the scanned directory): every scanner's
-    // findings in them move to Finish after the profile and config levels; --changed-lines keeps a file whose marker
-    // line is in the diff gating. The files are listed in files.vendored.
+    // findings in them move to Finish after the profile and config levels; --changed-lines keeps a changed file that
+    // had no marker at the merge base gating, and a locked config setting holds the findings it covers. The files are
+    // listed in files.vendored.
     const vendored = new Map();
     for (const [rel, entry] of hookRes.vendoredFiles || []) {
       const key = relScopedFile(rel);
       vendored.set(key, { ...entry, path: key });
     }
     if (changedLineMap) markVendoredInDiff(vendored, changedLineMap);
-    const vendoredDemotion = applyVendoredDemotion(profiled, vendored);
+    const vendoredDemotion = applyVendoredDemotion(profiled, vendored, { config: cfg });
     profiled = vendoredDemotion.findings;
     Object.assign(hookRes.files, vendoredFilesSection(vendored, vendoredDemotion.moved));
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
