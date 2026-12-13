@@ -7047,6 +7047,138 @@ export function tailwindConfigScales(text, file = "tailwind.config") {
   return out;
 }
 
+// dsaf/semantic-orphan-var: a component from a package reads custom properties in its own stylesheet, which the scan does
+// not read. `<Toaster style="--normal-bg: ...">` (Toaster imported from "svelte-sonner") or `--va-card-box-shadow` with
+// `<VaCard>` in use hands the property to such a component. A component counts as external when the file imports it from a
+// package (a bare specifier, not a relative path or a `$lib` / `@/` / `~` alias), or when a Vue file uses it without any
+// import (global registration) and no scanned file carries its name.
+
+/** Local names a file imports: `pkg` from packages, `all` from anywhere. */
+function importedLocalNames(src) {
+  const out = { pkg: new Set(), all: new Set() };
+  for (const m of String(src).matchAll(/\bimport\s+(?:type\s+)?([\w$*{},\s]{1,400}?)\s+from\s+(["'])([^"'\n]+)\2/g)) {
+    const fromPkg = !/^(?:\.|\/|\$|~|#|@\/|virtual:)/.test(m[3]);
+    const clause = m[1].trim();
+    const add = (n) => {
+      out.all.add(n);
+      if (fromPkg) out.pkg.add(n);
+    };
+    const def = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(clause);
+    if (def && def[1] !== "type") add(def[1]);
+    const ns = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(clause);
+    if (ns) add(ns[1]);
+    const braces = /\{([^}]*)\}/.exec(clause);
+    for (const part of braces ? braces[1].split(",") : []) {
+      const p = /^\s*(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+      if (p) add(p[2] || p[1]);
+    }
+  }
+  return out;
+}
+
+const componentKebab = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/_/g, "-").toLowerCase();
+
+/** `pkg:<kebab>` or `vue:<kebab>` for a component tag that may be external, else null (see the note above). */
+function externalComponentKey(tag, imports, isVue) {
+  const root = tag.split(".")[0];
+  const pascal = root.includes("-") ? root.replace(/(?:^|-)([a-z0-9])/g, (_, c) => c.toUpperCase()) : root;
+  if (imports.pkg.has(root) || imports.pkg.has(pascal)) return `pkg:${componentKebab(tag.split(".").pop())}`;
+  if (isVue && (/^[A-Z]/.test(root) || root.includes("-")) && !imports.all.has(root) && !imports.all.has(pascal)) return `vue:${componentKebab(root)}`;
+  return null;
+}
+
+/** The tag name of the open tag `idx` lies in, or null. */
+function openTagNameAt(src, idx) {
+  const lt = src.lastIndexOf("<", idx);
+  if (lt < 0 || /(?<!=)>/.test(src.slice(lt + 1, idx))) return null;
+  const tag = /^<([A-Za-z_$][\w$.-]*)/.exec(src.slice(lt, lt + 200));
+  return tag ? tag[1] : null;
+}
+
+const TW_CONFIG_SPACING_PREFIXES = ["p-", "px-", "py-", "pt-", "pr-", "pb-", "pl-", "ps-", "pe-", "m-", "mx-", "my-", "mt-", "mr-", "mb-", "ml-", "ms-", "me-", "gap-", "gap-x-", "gap-y-", "w-", "h-", "min-w-", "max-w-", "min-h-", "max-h-", "size-", "space-x-", "space-y-", "inset-", "inset-x-", "inset-y-", "top-", "right-", "bottom-", "left-", "start-", "end-", "scroll-m-", "scroll-p-", "translate-x-", "translate-y-", "basis-"];
+const TW_CONFIG_RADIUS_PREFIXES = ["rounded-", "rounded-t-", "rounded-b-", "rounded-l-", "rounded-r-", "rounded-tl-", "rounded-tr-", "rounded-bl-", "rounded-br-", "rounded-s-", "rounded-e-", "rounded-ss-", "rounded-se-", "rounded-es-", "rounded-ee-"];
+/** Utility prefixes a Tailwind config `theme` / `theme.extend` section generates; `null` = the colour utilities. */
+const TW_CONFIG_SECTION_PREFIXES = {
+  colors: null,
+  backgroundColor: ["bg-"],
+  textColor: ["text-"],
+  borderColor: ["border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-", "border-s-", "border-e-"],
+  ringColor: ["ring-"],
+  ringOffsetColor: ["ring-offset-"],
+  outlineColor: ["outline-"],
+  divideColor: ["divide-"],
+  fill: ["fill-"],
+  stroke: ["stroke-"],
+  caretColor: ["caret-"],
+  accentColor: ["accent-"],
+  placeholderColor: ["placeholder-"],
+  textDecorationColor: ["decoration-"],
+  boxShadowColor: ["shadow-"],
+  gradientColorStops: ["from-", "via-", "to-"],
+  borderRadius: TW_CONFIG_RADIUS_PREFIXES,
+  fontFamily: ["font-"],
+  fontWeight: ["font-"],
+  fontSize: ["text-"],
+  lineHeight: ["leading-"],
+  letterSpacing: ["tracking-"],
+  spacing: TW_CONFIG_SPACING_PREFIXES,
+  width: ["w-", "size-"],
+  height: ["h-", "size-"],
+  minWidth: ["min-w-"],
+  maxWidth: ["max-w-"],
+  minHeight: ["min-h-"],
+  maxHeight: ["max-h-"],
+  boxShadow: ["shadow-"],
+  dropShadow: ["drop-shadow-"],
+  zIndex: ["z-"],
+  opacity: ["opacity-"],
+  borderWidth: ["border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-"],
+  transitionDuration: ["duration-"],
+  transitionTimingFunction: ["ease-"],
+  backgroundImage: ["bg-"],
+};
+
+/**
+ * Custom properties a Tailwind config consumes (dsaf/semantic-orphan-var). An entry of a known `theme` section that maps a
+ * name to `var(--x)` (for example `colors.primary.DEFAULT: "hsl(var(--primary))"`) counts as a use of `--x` when a utility
+ * of that name (`bg-primary`, `text-primary` ...) is seen. A `var(--x)` anywhere else in the config (keyframes, plugins,
+ * a `DEFAULT` that generates a bare utility such as `rounded`) counts as a use outright: DSAF cannot tell what it generates.
+ */
+export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
+  const src = stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false });
+  const used = new Set();
+  const spans = [];
+  const sectionRe = new RegExp(String.raw`(?:^|[\s{,])["']?(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})["']?\s*:\s*\{`, "g");
+  const varNames = (s) => [...s.matchAll(VAR_CALL_RE)].map((m) => `--${m[1]}`);
+  const walk = (body, prefixes, path) => {
+    for (const { key, value } of splitJsObjectEntries(body)) {
+      const name = key === "DEFAULT" ? path : path ? `${path}-${key}` : key;
+      const v = value.trim();
+      if (v.startsWith("{")) {
+        const close = matchJsBracket(v, 0);
+        if (close > 0) walk(v.slice(1, close), prefixes, name);
+        continue;
+      }
+      const names = varNames(v);
+      if (names.length === 0) continue;
+      if (!name || isUtilitySeen(prefixes, name)) for (const n of names) used.add(n);
+    }
+  };
+  let m;
+  while ((m = sectionRe.exec(src))) {
+    const open = m.index + m[0].length - 1;
+    const close = matchJsBracket(src, open);
+    if (close < 0) continue;
+    spans.push([open, close]);
+    walk(src.slice(open + 1, close), TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes, "");
+    sectionRe.lastIndex = close;
+  }
+  for (const vm of src.matchAll(VAR_CALL_RE)) {
+    if (!spans.some(([s, e]) => vm.index > s && vm.index < e)) used.add(`--${vm[1]}`);
+  }
+  return used;
+}
+
 function extractColorFromStaticOrRelExpr(rawExpr) {
   const s = String(rawExpr || "").trim();
   if (!s) return null;
@@ -8846,6 +8978,10 @@ export function scanTarget(targetPath, options = {}) {
   const usedVars = new Set();
   const themeVars = new Set();
   const themeFacts = new Set();
+  // dsaf/semantic-orphan-var: components that may be external (`pkg:<kebab>` / `vue:<kebab>`, see externalComponentKey)
+  // and the custom properties set on them (`<key>\0--name`).
+  const externalComponentTags = new Set();
+  const componentVarInputs = new Set();
   const rawDsCssList = Array.isArray(options.dsCss)
     ? options.dsCss
     : typeof options.dsCss === "string" && options.dsCss.trim()
@@ -9074,7 +9210,7 @@ export function scanTarget(targetPath, options = {}) {
   // C5: the loop below only ever ADDS to the state named here (the one read, `varDefLocations.has`, is first-wins and
   // the sample cap counts files), so a file can be scanned against empty state in a worker and its delta replayed
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
-  const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts];
+  const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
   const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
@@ -9208,6 +9344,21 @@ export function scanTarget(targetPath, options = {}) {
       cachedMarkupCtx = scanMarkupContexts(src, markupOpts);
       return cachedMarkupCtx;
     };
+    // dsaf/semantic-orphan-var: components that may come from a package, and custom properties set on them.
+    const isVueFile = lowerCf.endsWith(".vue");
+    let cachedImports = null;
+    const getImports = () => (cachedImports ??= importedLocalNames(commentFreeRaw));
+    const noteComponentVarInput = (idx, name) => {
+      const tag = openTagNameAt(commentFreeRaw, idx);
+      const key = tag && externalComponentKey(tag, getImports(), isVueFile);
+      if (key) componentVarInputs.add(`${key}\0${name}`);
+    };
+    if (!isStyle && /\.(?:vue|svelte|tsx|jsx|astro)$/.test(lowerCf) && commentFreeRaw.includes("<")) {
+      for (const tm of commentFreeRaw.matchAll(/<([A-Z][\w$]*(?:\.[A-Z][\w$]*)*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?=[\s/>])/g)) {
+        const key = externalComponentKey(tm[1], getImports(), isVueFile);
+        if (key) externalComponentTags.add(key);
+      }
+    }
 
     const rawStyleRanges = [];
     const rawJsxStyleStarts = new Set();
@@ -9344,6 +9495,7 @@ export function scanTarget(targetPath, options = {}) {
               const name = `--${m[1]}`;
               if (!isFrameworkInternalVar(name)) {
                 definedVars.add(name);
+                noteComponentVarInput(attrMatch.index, name);
                 if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, attrStart + m.index) });
               }
             }
@@ -9430,6 +9582,7 @@ export function scanTarget(targetPath, options = {}) {
           if (!isFrameworkInternalVar(name)) {
             definedVars.add(name);
             externalOnlyDsCssVars.delete(name);
+            noteComponentVarInput(m.index, name);
             if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, m.index) });
           }
         }
@@ -10807,6 +10960,41 @@ export function scanTarget(targetPath, options = {}) {
       name
     );
 
+  // The project's Tailwind config (read once here, also for its scales below) consumes the variables it maps to utilities.
+  const projectConfigFiles = findProjectConfigFiles(st.isDirectory() ? resolved : dirname(resolved));
+  const tailwindConfigTexts = [];
+  for (const cfgFile of projectConfigFiles.tailwind) {
+    const cfgText = readText(cfgFile, 2_000_000);
+    if (typeof cfgText !== "string") continue;
+    tailwindConfigTexts.push([cfgFile, cfgText]);
+    const seenUtil = (prefixes, name) => prefixes.some((p) => seenUtilityClasses.has(p + name) || twUtilityClassCounts.has(p + name));
+    for (const name of tailwindConfigVarUses(cfgText, seenUtil, TW_COLOR_UTILITY_PREFIXES)) usedVars.add(name);
+  }
+  // Custom properties handed to an external component: set on its tag, or named after it (`--va-card-*` with `<VaCard>`;
+  // only a component name of two or more words, so `<Button>` does not claim every `--button-*`). A Vue component used
+  // without an import is external only when no scanned file carries its name.
+  if (externalComponentTags.size > 0) {
+    const localComponents = new Set(c5Files.map((f) => componentKebab(basename(f).replace(/\.[^.]+$/, ""))));
+    const externalNames = new Set();
+    for (const key of externalComponentTags) {
+      const kebab = key.slice(4);
+      if (key.startsWith("pkg:") || !localComponents.has(kebab)) externalNames.add(kebab);
+    }
+    for (const entry of componentVarInputs) {
+      const [key, name] = entry.split("\0");
+      if (externalNames.has(key.slice(4))) usedVars.add(name);
+    }
+    for (const name of definedVars) {
+      if (usedVars.has(name)) continue;
+      for (const kebab of externalNames) {
+        if (kebab.includes("-") && name.startsWith(`--${kebab}-`)) {
+          usedVars.add(name);
+          break;
+        }
+      }
+    }
+  }
+
   const orphanCssVars = [...definedVars].filter((v) => !usedVars.has(v) && !externalOnlyDsCssVars.has(v)).sort();
   const semanticOrphans = orphanCssVars.filter((v) => !isPaletteScaleVar(v));
   const paletteScaleUnused = orphanCssVars.filter((v) => isPaletteScaleVar(v));
@@ -10825,11 +11013,8 @@ export function scanTarget(targetPath, options = {}) {
   const totalColorDecls = colorTokenRefs + hardcodedColorHits + twArbitraryColors;
   const tokenCompliancePct = totalColorDecls > 0 ? Number(((colorTokenRefs / totalColorDecls) * 100).toFixed(1)) : null;
 
-  const projectConfigFiles = findProjectConfigFiles(st.isDirectory() ? resolved : dirname(resolved));
   const tailwindScaleExtra = { fontSizes: [], radii: [] };
-  for (const cfgFile of projectConfigFiles.tailwind) {
-    const cfgText = readText(cfgFile, 2_000_000);
-    if (typeof cfgText !== "string") continue;
+  for (const [cfgFile, cfgText] of tailwindConfigTexts) {
     const sc = tailwindConfigScales(cfgText, basename(cfgFile));
     tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
     tailwindScaleExtra.radii.push(...sc.radii);

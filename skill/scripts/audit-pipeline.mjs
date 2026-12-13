@@ -378,7 +378,7 @@ export const PERSONA_GROUP_PATTERNS = [
   ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
   ["brand", /(design-md-contrast-fail|design-md-broken-ref|design-md-invalid-color|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
   ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
-  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|design-md-unquoted-hex|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
   ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
   ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
   ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],

@@ -1,0 +1,4 @@
+/* `[--gap:4px]` sets the variable again; nothing reads it. */
+:root {
+  --gap: 8px;
+}

@@ -697,6 +697,13 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "DESIGN.md key defined twice in the same YAML mapping or color table.",
     help: "Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins.",
   },
+  "dsaf/design-md-unquoted-hex": {
+    id: "dsaf/design-md-unquoted-hex",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DESIGN.md hex color written without quotes, which YAML reads as a comment.",
+    help: "Quote the value (`primary: \"#1b2a33\"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value.",
+  },
   "dsaf/ci-soft-skip": {
     id: "dsaf/ci-soft-skip",
     tier: "reflex",

@@ -680,6 +680,37 @@ export function runSelfTest({
       "Must emit all >50 semantic orphan findings without truncation"
     );
 
+    // dsaf/semantic-orphan-var consumers outside stylesheets: a Tailwind config that maps a used utility name to the
+    // variable, a component from a package that the variable is handed to, and a real orphan that stays reported.
+    {
+      const orphanIds = (dir) =>
+        scanTarget(dir)
+          .ciFindings.active.filter((f) => f.ruleId === "dsaf/semantic-orphan-var")
+          .map((f) => /`([^`]+)`/.exec(f.message)[1])
+          .sort();
+      const twDir = join(scratch, "orphan-tw-config");
+      mkdirSync(twDir, { recursive: true });
+      writeFileSync(join(twDir, "globals.css"), ":root {\n  --background: 0 0% 100%;\n  --accent: 1 1% 1%;\n  --radius: 4px;\n  --ease-x: ease;\n  --lonely: 1px;\n}\n");
+      writeFileSync(
+        join(twDir, "tailwind.config.js"),
+        'module.exports = { theme: { extend: { colors: { background: "hsl(var(--background))", accent: { DEFAULT: "hsl(var(--accent))" } }, borderRadius: { lg: `var(--radius)` }, keyframes: { x: { to: { transitionTimingFunction: "var(--ease-x)" } } } } } };\n'
+      );
+      writeFileSync(join(twDir, "Page.tsx"), 'export const P = () => <div className="bg-background rounded-lg">x</div>;\n');
+      assert.deepEqual(orphanIds(twDir), ["--accent", "--lonely"], "Tailwind config: a used utility name or an unattributed var() consumes the variable");
+
+      const pkgDir = join(scratch, "orphan-package-component");
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, "theme.css"), ":root {\n  --va-card-box-shadow: none;\n  --va-panel-gap: 8px;\n  --card-gap: 4px;\n}\n");
+      writeFileSync(join(pkgDir, "Toast.svelte"), '<script>\n  import { Toaster as Sonner } from "svelte-sonner";\n  import Local from "./Local.svelte";\n</script>\n<Sonner style="--toast-bg: #fff;" />\n<Local style="--local-bg: #fff;" />\n');
+      writeFileSync(join(pkgDir, "Page.vue"), "<template>\n  <VaCard>a</VaCard>\n  <VaPanel>b</VaPanel>\n  <Card>c</Card>\n</template>\n");
+      writeFileSync(join(pkgDir, "VaPanel.vue"), "<template><section><slot /></section></template>\n");
+      assert.deepEqual(
+        orphanIds(pkgDir),
+        ["--card-gap", "--local-bg", "--va-panel-gap"],
+        "a package component consumes what is set on it or named after it; a local component and a one-word name do not"
+      );
+    }
+
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
     // camelCase onBrandPrimary/onSurfaceInverse + surface.inverseSurface, non-theme $extensions.mode, nested auth token JSON
     const r8BaseDark = analyzeDtcgModesAndContrast({

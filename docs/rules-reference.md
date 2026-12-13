@@ -7,7 +7,7 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 171 rules across three enforcement tiers: 91 Floor (blocking), 62 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 172 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
 ## Floor rules — blocking gate failures (91)
 
@@ -107,7 +107,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/runtime-zoom-200-clip`](#runtime-zoom-200-clip) | `error` | `css`, `jsx`, `html` | `always` | Page overflows horizontally or clips interactive controls at WCAG 1.4.4 200% font-size zoom. **Fix:** Use rem/em fluid layouts instead of fixed px widths/heights so content reflows cleanly when root font size doubles to 32px. |
 | [`dsaf/token-syntax-contrast`](#token-syntax-contrast) | `error` | `tokens` | `always` | Syntax punctuation token fails WCAG 2.2 AA (4.5:1) contrast. **Fix:** Raise syntax-punctuation / code-punctuation contrast against code and page surfaces to >= 4.5:1 in Light and Dark. |
 
-## Reflex rules — warnings requiring review or waiver (62)
+## Reflex rules — warnings requiring review or waiver (63)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Warning**
 
@@ -131,6 +131,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/design-md-duplicate-key`](#design-md-duplicate-key) | `warning` | `design-md` | `always` | DESIGN.md key defined twice in the same YAML mapping or color table. **Fix:** Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins. |
 | [`dsaf/design-md-missing-primary`](#design-md-missing-primary) | `warning` | `design-md` | `always` | DESIGN.md colors define no primary color. **Fix:** Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`. |
 | [`dsaf/design-md-token-like-ignored`](#design-md-token-like-ignored) | `warning` | `design-md` | `always` | Token-like hex or CSS dimension literal placed under an unrecognized DESIGN.md YAML key. **Fix:** Move color/dimension values into colors, spacing, rounded, or typography token groups. |
+| [`dsaf/design-md-unquoted-hex`](#design-md-unquoted-hex) | `warning` | `design-md` | `always` | DESIGN.md hex color written without quotes, which YAML reads as a comment. **Fix:** Quote the value (`primary: "#1b2a33"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value. |
 | [`dsaf/disabled-cursor`](#disabled-cursor) | `warning` | `css`, `jsx`, `html` | `always` | Disabled control displays cursor: pointer. **Fix:** Use cursor: default or cursor: not-allowed on :disabled / [aria-disabled='true'] controls. |
 | [`dsaf/dtcg-invalid-name`](#dtcg-invalid-name) | `warning` | `tokens` | `always` | DTCG token or group name contains ".", "{" or "}", or is an undefined $-property. **Fix:** Rename the token or group without ".", "{" or "}", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions. |
 | [`dsaf/dtcg-legacy-key`](#dtcg-legacy-key) | `warning` | `tokens` | `always` | Legacy un-prefixed value/type key mixed into a DTCG token file. **Fix:** Rename "value" to "$value" and "type" to "$type"; DTCG tools ignore keys without the $ prefix. |
@@ -2909,6 +2910,54 @@ rounded:
   md: "8px"
 ---
 # Acme UI
+```
+
+<a id="design-md-unquoted-hex"></a>
+
+### `dsaf/design-md-unquoted-hex`
+
+DESIGN.md hex color written without quotes, which YAML reads as a comment.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** YAML reads an unquoted ` #1b2a33` as a comment, so other DESIGN.md tools and exporters see an empty value where DSAF reads the intended color; quoting the hex makes every reader agree.
+- **Fix:** Quote the value (`primary: "#1b2a33"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value.
+- **Configure:** `"rules": { "dsaf/design-md-unquoted-hex": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/design-md-unquoted-hex -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/design-md-unquoted-hex/invalid/component-border.md`):
+
+```md
+---
+name: "Acme UI"
+colors:
+  primary: "#1d4ed8"
+components:
+  card:
+    border-color:   #e5e7eb
+---
+# Acme UI
+
+A color-typed component property, unquoted and with extra spaces before the hex.
+```
+
+Valid (`tests/rules/design-md-unquoted-hex/valid/hex-outside-color-keys.md`):
+
+```md
+---
+name: "Acme UI"
+description: #brand handbook
+colors:
+  primary: "#1d4ed8"
+components:
+  card:
+    padding: 16px # was #12
+---
+# Acme UI
+
+`#brand` is not a hex color and `padding` is not a color property: YAML comments, nothing to quote.
 ```
 
 <a id="disabled-cursor"></a>

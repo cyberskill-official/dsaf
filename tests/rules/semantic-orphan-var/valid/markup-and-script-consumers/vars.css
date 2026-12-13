@@ -1,0 +1,13 @@
+/* Each variable is read outside this stylesheet: inline styles, style objects, Tailwind arbitrary values and script. */
+:root {
+  --html-inline: #111827;
+  --jsx-object: #111827;
+  --tw-arbitrary-value: #111827;
+  --tw-v4-shorthand: #111827;
+  --read-by-name: #111827;
+  --template-string: 4px;
+  --vue-binding: #111827;
+  --vue-inline: #111827;
+  --svelte-inline: #111827;
+  --svelte-directive: #111827;
+}

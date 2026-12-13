@@ -837,6 +837,11 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   return doc;
 }
 
+// The legacy `dsaf-baseline/1` key embeds the message text. The colour-distance label in messages changed from
+// `ΔE=<n>` to `ΔE_OK=<n>`; both sides of a legacy match read the new label as the old one, so an unchanged finding still
+// matches its entry. Identity v2 does not use the message and is not affected.
+const legacyMessageKey = (key) => String(key).replace(/ΔE_OK=/g, "ΔE=");
+
 /**
  * Diff active findings against a finding baseline. `dsaf-finding-baseline/2` uses identity v2 (rename/format/message
  * proof, reports `moved`); legacy `dsaf-baseline/1` is still matched by its message-based key and flagged in `notice`.
@@ -849,7 +854,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
   const isV1 = baselineDoc.schema === BASELINE_SCHEMA_V1;
   const currentList = extractFindingsList(findings);
   const current = isV1
-    ? currentList.map((finding) => ({ finding, key: buildFindingKey(finding, opts.repoRoot), fileKey: "" }))
+    ? currentList.map((finding) => ({ finding, key: legacyMessageKey(buildFindingKey(finding, opts.repoRoot)), fileKey: "" }))
     : buildV2Records(currentList, opts.repoRoot).map((r) => ({
         finding: r.finding,
         key: `${r.ruleId}\0${r.snippetHash}`,
@@ -866,7 +871,7 @@ export function diffFindingsAgainstBaseline(findings, baselineDoc, opts = {}) {
       );
     }
     return isV1
-      ? { entry, key: entry.key, fileKey: "", used: false }
+      ? { entry, key: legacyMessageKey(entry.key), fileKey: "", used: false }
       : {
           entry,
           key: `${String(entry.ruleId).trim().toLowerCase()}\0${entry.snippetHash}`,

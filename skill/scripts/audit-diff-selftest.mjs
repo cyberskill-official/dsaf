@@ -892,6 +892,17 @@ export function runSelfTest({
     assert.match(d6V1Diff.notice, /baseline write/);
     assert.equal(d6Moved.notice, undefined);
     assert.equal(writeFindingBaseline([fT, fC, fB], d6V1Path, { repoRoot: repoA }).schema, BASELINE_SCHEMA_V2, "v1 -> v2 rewrite of unchanged findings passes the ratchet");
+    // The colour-distance label in messages changed from `ΔE=` to `ΔE_OK=`: a v1 entry written before the change matches the same finding
+    // after; a different distance is still a different finding.
+    const deF = (n, label) => ({ file: "src/a.css", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: `Hardcoded color #1d4ed9 (near --blue, ${label}=${n})` });
+    const d6V1De = { schema: BASELINE_SCHEMA_V1, entries: [{ key: buildFindingKey(deF("0.0017", "ΔE"), repoA) }] };
+    const d6DeSame = diffFindingsAgainstBaseline([deF("0.0017", "ΔE_OK")], d6V1De, { repoRoot: repoA });
+    assert.equal(d6DeSame.newCount, 0, "v1 key with ΔE= matches the finding now labelled ΔE_OK=");
+    assert.equal(d6DeSame.baselinedCount, 1);
+    const d6DeOther = diffFindingsAgainstBaseline([deF("0.0021", "ΔE_OK")], d6V1De, { repoRoot: repoA });
+    assert.equal(d6DeOther.newCount, 1, "a different distance does not match");
+    assert.equal(d6DeOther.baselinedCount, 0);
+    assert.equal(buildFindingKey(deF("0.0017", "ΔE_OK"), repoA).includes("ΔE_OK=0.0017"), true, "the key itself (and what gets written) is unchanged");
     assert.throws(() => diffFindingsAgainstBaseline([], { schema: BASELINE_SCHEMA_V2, entries: [{ ruleId: "x" }] }), /Invalid baseline entry at index 0/);
     assert.throws(() => diffFindingsAgainstBaseline([], { schema: "dsaf-baseline/9", entries: [] }), /Invalid finding baseline/);
 

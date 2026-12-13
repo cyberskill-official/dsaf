@@ -19,7 +19,7 @@ import { DSAF_DOCUMENT_REQUIRED_KEYS, isDsafReportHtmlShape, loadConfig, loadEff
 import { loadWaivers } from "./ci-report.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
-import { writeFindingBaseline } from "./audit-diff.mjs";
+import { buildFindingKey, writeFindingBaseline } from "./audit-diff.mjs";
 
 export function runSelfTest({
   PIPELINE_MODULE_URL,
@@ -1636,6 +1636,17 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           1,
           "D6: a genuinely new defect must exit 1 under --fail-on-new"
         );
+        // A legacy dsaf-baseline/1 written before the label change holds `ΔE=<n>` in its message keys; the same findings now
+        // say `ΔE_OK=<n>` and must still count as baselined.
+        const deProj = join(blRoot, "de-label");
+        mkdirSync(deProj, { recursive: true });
+        writeFileSync(join(deProj, "styles.css"), ":root { --brand: #1d4ed8; --ink: #111827; }\n.a { color: var(--brand); background: var(--ink); }\n.b { color: #1d4ed9; }\n");
+        const deFindings = runAuditPipeline({ target: deProj }).ciFindings;
+        assert.ok(deFindings.some((f) => /ΔE_OK=/.test(f.message || "")), `D6 ΔE fixture must yield a ΔE_OK finding: ${JSON.stringify(deFindings.map((f) => f.message))}`);
+        const deV1 = join(blRoot, "de-v1.json");
+        writeFileSync(deV1, JSON.stringify({ schema: "dsaf-baseline/1", entries: deFindings.map((f) => ({ key: buildFindingKey({ ...f, message: String(f.message || "").replace(/ΔE_OK=/g, "ΔE=") }, deProj) })) }));
+        const deRun = runAuditPipeline({ target: deProj, findingBaselinePath: deV1, scopeNew: true, failOnNew: true });
+        assert.equal(deRun.findingBaselineDiff.newCount, 0, `D6: legacy ΔE= keys match ΔE_OK= findings: ${JSON.stringify(deRun.findingBaselineDiff.newFindings)}`);
 
         // A5 --fail-on is the one gate rule; A5 JSON error envelope; A6 byte-identical JSON from any working directory.
         const gateDir = join(blRoot, "m-new-different");

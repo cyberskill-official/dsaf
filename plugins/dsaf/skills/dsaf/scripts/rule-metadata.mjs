@@ -621,6 +621,14 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.6",
   },
+  "dsaf/design-md-unquoted-hex": {
+    basis: "design-system",
+    standards: [],
+    rationale: "YAML reads an unquoted ` #1b2a33` as a comment, so other DESIGN.md tools and exporters see an empty value where DSAF reads the intended color; quoting the hex makes every reader agree.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
   "dsaf/ci-soft-skip": {
     basis: "meta",
     standards: [],

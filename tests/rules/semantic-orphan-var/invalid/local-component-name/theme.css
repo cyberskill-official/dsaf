@@ -1,0 +1,4 @@
+/* VaPanel is this project's own component (VaPanel.vue) and does not read --va-panel-gap. */
+:root {
+  --va-panel-gap: 8px;
+}

@@ -23,7 +23,7 @@ In addition to architectural topology, `dsaf recon` identifies the product's pri
 
 ## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
 
-Every one of DSAF's 171 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+Every one of DSAF's 172 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
 
 | Tier | Default severity | Can it be waived? | Role in quality gates |
 |---|---|---|---|
