@@ -9948,6 +9948,161 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
   return baseVal === null || norm(baseVal) !== norm(decl.val);
 }
 
+// dsaf/no-outline-none-naked companion classes: a class whose stylesheet definition draws the focus indicator of the
+// element that drops its outline. A definition is an unconditional `@utility name`, `.name` or `.theme .name` block
+// with `@apply` (every such block must cover), or an unconditional `.name:focus` / `.name:focus-visible` rule that
+// draws an indicator. Definitions are counted per class name, so the result does not depend on file order.
+const COMPANION_UTILITY_RE = /^@utility ([A-Za-z_-][A-Za-z0-9_-]*)$/;
+const COMPANION_DEF_RE = /^(?:\.[A-Za-z0-9_-]+ )?\.([A-Za-z_-][A-Za-z0-9_-]*)(:focus(?:-visible)?)?$/;
+const TW_VISIBLE_INDICATOR_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY})$`, "i");
+const COMPANION_STYLESHEET_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss"]);
+// Caps of the project stylesheet pass of checkTarget: files are taken in path order until one of them is reached.
+export const COMPANION_INDEX_MAX_FILES = 2000;
+export const COMPANION_INDEX_MAX_FILE_BYTES = 1_000_000;
+export const COMPANION_INDEX_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+
+/** A Tailwind token that draws something visible: a ring or outline, a background colour, an underline or a shadow. */
+export function isTwVisibleIndicatorTok(tok) {
+  const parts = splitTwTokenParts(tok);
+  return parts.valid && !isInvisibleTwFocusUtility(tok) && (TW_VISIBLE_INDICATOR_CORE_RE.test(parts.core) || isTwAltFocusIndicatorCore(parts.core));
+}
+
+function companionApplyCovers(txt, allowWrapper) {
+  // Every covering token sits under a focus state (focus:, focus-visible:, focus-within:, has-[:focus...], ...).
+  if (!/focus/i.test(txt)) return false;
+  return (
+    !analyzeTailwindOutline("outline-none", txt).naked ||
+    (allowWrapper && scanTwTokensWithOffsets(txt).some(({ tok }) => splitTailwindVariants(tok).focusKind === "has-focus" && isTwVisibleIndicatorTok(tok)))
+  );
+}
+
+/**
+ * Adds the companion-class definitions of a list of parsed rule blocks to `acc` (Map name -> [apply, cover,
+ * coverWrapper, focus]): `apply` counts the `@apply` definitions, `cover` those that cover the outline removal,
+ * `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1 when a
+ * `.name:focus(-visible)` rule draws an indicator. One pass over the blocks, one anchored match per selector.
+ */
+export function addCompanionClassDefs(blocks, acc) {
+  for (const b of blocks || []) {
+    if (!b || b.inKeyframes || b.inStartingStyle || (Array.isArray(b.conditions) && b.conditions.length > 0)) continue;
+    const sel = String(b.resolvedSelector || b.selector || "").trim().replace(/\s+/g, " ");
+    if (sel.length > 512) continue;
+    let name;
+    let isFocus = false;
+    const u = COMPANION_UTILITY_RE.exec(sel);
+    if (u) name = u[1];
+    else {
+      const m = COMPANION_DEF_RE.exec(sel);
+      if (!m) continue;
+      name = m[1];
+      isFocus = Boolean(m[2]);
+    }
+    let entry = acc.get(name);
+    if (isFocus) {
+      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) {
+        if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+        entry[3] = 1;
+      }
+      continue;
+    }
+    const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
+    if (applies.length === 0) continue;
+    if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+    const txt = applies.join(" ");
+    const cover = companionApplyCovers(txt, false);
+    entry[0]++;
+    if (cover) entry[1]++;
+    if (cover || companionApplyCovers(txt, true)) entry[2]++;
+  }
+  return acc;
+}
+
+/** True when the counted definitions of one class cover the outline removal (see addCompanionClassDefs). */
+export function companionDefsCover(entry, allowWrapper) {
+  if (!entry) return false;
+  return entry[3] === 1 || (entry[0] > 0 && (allowWrapper ? entry[2] : entry[1]) === entry[0]);
+}
+
+/** The definitions of a stylesheet text, as a sorted list of [name, apply, cover, coverWrapper, focus] rows. */
+function companionRowsOfMap(acc) {
+  // Every counted class is kept: a definition that does not cover still vetoes one that covers in another file.
+  return [...acc].map(([n, e]) => [n, ...e]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+export const COMPANION_INDEX_MAX_DEPTH = 32;
+/**
+ * Companion-class definitions of one stylesheet text (Map, see addCompanionClassDefs). The rule-block parser costs
+ * time in proportion to the length times the nesting depth (each nested selector is resolved against its parent), so a
+ * stylesheet nested deeper than COMPANION_INDEX_MAX_DEPTH is left out of the index: that keeps this pass linear.
+ */
+export function companionDefsOfCssText(raw, filePath = "index.css") {
+  if (!raw.includes("@apply") && !raw.includes(":focus")) return new Map();
+  const clean = stripCommentsPreservingLines(raw, { filePath, allowJsx: false });
+  let depth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean.charCodeAt(i);
+    if (c === 123 && ++depth > COMPANION_INDEX_MAX_DEPTH) return new Map(); // "{"
+    if (c === 125 && depth > 0) depth--; // "}"
+  }
+  return addCompanionClassDefs(extractCssRuleBlocks(clean), new Map());
+}
+
+/**
+ * Companion-class index of the project's own stylesheets for checkTarget: the stylesheet files of the scan (after
+ * ignores), in path order, within the caps above. `readText(abs, maxBytes)` is the caller's cache when it has one.
+ * Returns sorted rows (see companionRowsOfMap) and the number of files read.
+ */
+export function buildProjectCompanionIndex(files, { readText = null, maxFileBytes = COMPANION_INDEX_MAX_FILE_BYTES } = {}) {
+  const sheets = (files || []).filter((f) => COMPANION_STYLESHEET_EXTS.has(extname(f.full).toLowerCase())).sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const acc = new Map();
+  const perFile = Math.min(maxFileBytes > 0 ? maxFileBytes : COMPANION_INDEX_MAX_FILE_BYTES, COMPANION_INDEX_MAX_FILE_BYTES);
+  let total = 0;
+  let read = 0;
+  for (const f of sheets) {
+    if (read >= COMPANION_INDEX_MAX_FILES) break;
+    let size;
+    try {
+      size = statSync(f.full).size;
+    } catch {
+      continue;
+    }
+    if (size > perFile) continue;
+    if (total + size > COMPANION_INDEX_MAX_TOTAL_BYTES) break;
+    let raw;
+    try {
+      raw = typeof readText === "function" ? readText(f.full, perFile) : readFileSync(f.full, "utf8");
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "string") continue;
+    total += size;
+    read++;
+    for (const [n, e] of companionDefsOfCssText(raw, f.full)) {
+      const cur = acc.get(n);
+      if (!cur) acc.set(n, [...e]);
+      else {
+        cur[0] += e[0];
+        cur[1] += e[1];
+        cur[2] += e[2];
+        cur[3] = cur[3] || e[3];
+      }
+    }
+  }
+  return { rows: companionRowsOfMap(acc), files: read };
+}
+
+const companionRowsMapCache = new WeakMap();
+/** Map name -> entry of an index row list, built once per list object. */
+export function companionIndexMap(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  let m = companionRowsMapCache.get(rows);
+  if (!m) {
+    m = new Map(rows.map((r) => [r[0], r.slice(1)]));
+    companionRowsMapCache.set(rows, m);
+  }
+  return m;
+}
+
 // createFocusSafetyChecker helpers: selector normalization and branch memos, block order and outline suppression,
 // focus pseudo metadata, box-shadow and outline tuple parsing, and border branch records.
 function createFocusSelectorHelpers(focusScan) {
@@ -17151,10 +17306,7 @@ function scanTailwindFloor(ctx) {
   };
   // A focus indicator supplied by a companion of the element that drops its outline (see hasCompanionFocusIndicator).
   // An indicator token draws something visible: a ring or outline, a background colour, an underline or a shadow.
-  const isVisibleIndicatorTok = (tok) => {
-    const parts = splitTwTokenParts(tok);
-    return parts.valid && !isInvisibleTwFocusUtility(tok) && (twVisibleRingCoreRe.test(parts.core) || isTwAltFocusIndicatorCore(parts.core));
-  };
+  const isVisibleIndicatorTok = isTwVisibleIndicatorTok;
   const condsWithin = (info, rem) => [...info.condPrefixes].every((c) => rem.condPrefixes.has(c));
   const textOfAttr = (a) => scanTwFloorSpan(a);
   let elementTree = null;
@@ -17202,40 +17354,21 @@ function scanTailwindFloor(ctx) {
     return elementTree;
   };
   const tagTokens = (tree, tag) => (tree.attrsByTag.get(tag) || []).flatMap((a) => scanTwTokensWithOffsets(textOfAttr(a)).map(({ tok }) => tok));
-  // Companion class: a plain class on the element whose definition in this file's stylesheets or in the analysed
-  // design-system CSS (`--ds-css`) draws the focus indicator. Every unconditional `.name` / `@utility name` block that
-  // uses `@apply` must supply one, or an unconditional `.name:focus` / `.name:focus-visible` rule must draw one. A
-  // definition may sit under one theme class (`.style-nova .name`), the scope the whole design system lives in.
-  const companionCache = new Map();
-  let companionBlocks = null;
+  // Companion class: a plain class on the element whose definition in this file's stylesheets, in the analysed
+  // design-system CSS (`--ds-css`) or, for a directory scan, in the project's own stylesheets draws the focus
+  // indicator (addCompanionClassDefs). Every `@apply` definition found must cover. A definition may sit under one
+  // theme class (`.style-nova .name`), the scope the whole design system lives in.
+  let companionLocal = null;
+  const companionIndexes = [ctx.options?.companionIndex, ctx.options?.repoContext?.companionIndex].map(companionIndexMap).filter(Boolean);
   const isFocusCompanionClass = (name, allowWrapper) => {
-    if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(name)) return false;
-    const cacheKey = `${name}\0${allowWrapper ? 1 : 0}`;
-    if (companionCache.has(cacheKey)) return companionCache.get(cacheKey);
-    companionBlocks ||= [...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks];
-    const blocks = companionBlocks;
-    const applyDefs = [];
-    let focusRule = false;
-    const defRe = new RegExp(`^(?:\\.[A-Za-z0-9_-]+ )?\\.${name}$`);
-    const focusRe = new RegExp(`^(?:\\.[A-Za-z0-9_-]+ )?\\.${name}:focus(?:-visible)?$`);
-    for (const b of blocks) {
-      if (!b || b.inKeyframes || b.inStartingStyle || (Array.isArray(b.conditions) && b.conditions.length > 0)) continue;
-      const sel = String(b.resolvedSelector || b.selector || "").trim().replace(/\s+/g, " ");
-      if (!sel.includes(name)) continue;
-      if (sel === `@utility ${name}` || defRe.test(sel)) {
-        const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
-        if (applies.length > 0) applyDefs.push(applies.join(" "));
-      } else if (focusRe.test(sel)) {
-        if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) focusRule = true;
-      }
+    companionLocal ||= addCompanionClassDefs([...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks], new Map());
+    const sum = [0, 0, 0, 0];
+    for (const e of [companionLocal.get(name), ...companionIndexes.map((m) => m.get(name))]) {
+      if (!e) continue;
+      for (let i = 0; i < 3; i++) sum[i] += e[i];
+      if (e[3] === 1) sum[3] = 1;
     }
-    const defCovers = (txt) =>
-      !analyzeTailwindOutline("outline-none", txt).naked ||
-      (allowWrapper &&
-        scanTwTokensWithOffsets(txt).some(({ tok }) => splitTailwindVariants(tok).focusKind === "has-focus" && isVisibleIndicatorTok(tok)));
-    const found = focusRule || (applyDefs.length > 0 && applyDefs.every(defCovers));
-    companionCache.set(cacheKey, found);
-    return found;
+    return companionDefsCover(sum, allowWrapper);
   };
   /**
    * dsaf/no-outline-none-naked: the indicator of an element that drops its outline can come from a companion on the
@@ -23332,10 +23465,12 @@ async function runSelfTest() {
     HOOK_MODULE_URL: import.meta.url,
     agentHookCommand,
     analyzeTailwindOutline,
+    buildProjectCompanionIndex,
     checkFile,
     checkTarget,
     collectTwThemeColorNames,
     collectUiFiles,
+    companionDefsOfCssText,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,
     decodeSourceBytes,
@@ -23566,6 +23701,7 @@ function scanOneTargetFile(f, ctx, state) {
           displayPath: f.rel,
           reportUnusedIgnores: ctx.reportUnusedIgnores,
           externalCssBlocks: ctx.externalCssBlocks,
+          companionIndex: ctx.companionIndex,
           rtl: ctx.rtl,
           dsCss: ctx.dsCss,
           dsCssBaseDirs: ctx.dsBaseDirs,
@@ -23783,6 +23919,8 @@ export function startCheckTarget(target, options = {}) {
   }
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
+  // Project stylesheets for the companion-class index: every analysed stylesheet of the target, also under --changed.
+  const indexFiles = options.onlyFiles ? files.slice() : files;
   // C6 --changed: the per-file phase runs on these files only; discovery and repo context above still saw the whole target.
   if (options.onlyFiles) {
     for (let i = files.length - 1; i >= 0; i--) if (!options.onlyFiles.has(files[i].full)) files.splice(i, 1);
@@ -23804,10 +23942,13 @@ export function startCheckTarget(target, options = {}) {
   const hasTierTransform =
     hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
   const scanTier = hasTierTransform ? "all" : tier;
+  // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
+  const companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
   const ctx = {
     tier: scanTier,
     reportUnusedIgnores,
     externalCssBlocks,
+    companionIndex,
     rtl: Boolean(options.rtl),
     dsCss: options.dsCss,
     dsBaseDirs,
@@ -23825,7 +23966,7 @@ export function startCheckTarget(target, options = {}) {
     const secret = cacheSecret();
     if (secret) ctx.cacheDir = cacheDir;
     ctx.cacheBase = createHmac("sha256", secret || "").update(
-      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
+      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, companionIndex, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
     ).digest("hex");
   }
   const jobs = workerCount(options.jobs, files.length); // `auto` is sized by the file count (worker-pool.mjs autoJobs)

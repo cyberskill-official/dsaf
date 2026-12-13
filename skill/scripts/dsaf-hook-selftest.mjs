@@ -19,10 +19,12 @@ export function runSelfTest({
   HOOK_MODULE_URL,
   agentHookCommand,
   analyzeTailwindOutline,
+  buildProjectCompanionIndex,
   checkFile,
   checkTarget,
   collectTwThemeColorNames,
   collectUiFiles,
+  companionDefsOfCssText,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
   decodeSourceBytes,
@@ -7476,6 +7478,74 @@ export function runSelfTest({
         "DS companion class under more than one ancestor is not accepted"
       );
       assert.equal(outlineHits(compSrc, "comp-ds-none.tsx"), 1, "companion class without any definition must still fail");
+
+      // A directory scan also takes companion definitions from the project's own stylesheets, without --ds-css.
+      const projDir = mkdtempSync(join(tmpdir(), "dsaf-companion-proj-"));
+      try {
+        const put = (rel, txt) => {
+          mkdirSync(dirname(join(projDir, rel)), { recursive: true });
+          writeFileSync(join(projDir, rel), txt);
+        };
+        const dirHits = (target, opts = {}) => checkTarget(target, { tier: "floor", dsCss: false, ...opts }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+        put("package.json", "{}\n");
+        put("src/ui/button.tsx", compSrc);
+        put("src/styles/style-a.css", ".style-a .cn-button { @apply rounded-md focus-visible:ring-3 focus-visible:ring-ring/50; }\n");
+        put("src/styles/style-b.css", ".style-b .cn-button { @apply rounded-lg focus-visible:ring-2; }\n");
+        // DSAF output and ignored paths are not scanned, so their definitions do not count either way.
+        put("dsaf-audit-output/vetoed.css", ".style-x .cn-button { @apply rounded-md; }\n");
+        put("legacy/vetoed.css", ".style-y .cn-button { @apply rounded-md; }\n");
+        put("dsaf.config.json", JSON.stringify({ ignores: ["legacy/**"] }) + "\n");
+        const projCfg = loadConfig(join(projDir, "dsaf.config.json"));
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "project stylesheet companion with a ring in every definition must cover outline-none");
+        assert.equal(dirHits(projDir, { config: projCfg, jobs: 2 }), 0, "project companion index must not depend on --jobs");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 1, "a single-file target does not read other project stylesheets");
+        assert.equal(dirHits(projDir), 1, "an ignored stylesheet that is scanned again (no config) vetoes the companion");
+        put("src/styles/style-c.css", "@media (min-width: 1px) { .style-c .cn-button { @apply focus-visible:ring-2; } }\n.style-c .cn-button { @apply hover:bg-muted; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "project companion without a ring in one definition must still fail");
+        rmSync(join(projDir, "src/styles/style-c.css"));
+        put("src/styles/focus.css", ".cn-link:focus-visible { outline: 2px solid currentColor; }\n");
+        put("src/ui/link.tsx", 'export const L = () => <a className="cn-link outline-none" href="/">Go</a>;\n');
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "a project .name:focus-visible rule with a visible indicator covers the companion");
+        put("src/ui/other.tsx", 'export const O = () => <a className="cn-other outline-none" href="/">Go</a>;\n');
+        put("src/styles/other.css", ".cn-other:focus-visible { outline: none; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 2, "a project .name:focus-visible rule without an indicator does not cover (other.tsx and other.css)");
+      } finally {
+        rmSync(projDir, { recursive: true, force: true });
+      }
+
+      // The project index is built in one pass per file: inputs four times as large must take about four times as long,
+      // also for pathological text (nesting up to the depth cap, @apply without a semicolon, very long selectors).
+      const companionCss = (n) => {
+        const parts = [];
+        for (let i = 0; i < n; i++) parts.push(`.t${i % 7} .c${i} { @apply hover:bg-muted focus-visible:ring-2; }\n.c${i}:focus-visible { outline: 2px solid; }\n`);
+        parts.push(`.${"x".repeat(n)} { @apply ring-2; }\n`, `${".n {".repeat(30)}@apply focus-visible:ring-2;${"}".repeat(30)}\n`, "@apply focus-visible:ring-2 ".repeat(n));
+        return parts.join("");
+      };
+      const timeDefs = (n) => {
+        const txt = companionCss(n);
+        const t0 = process.hrtime.bigint();
+        const defs = companionDefsOfCssText(txt, "big.css");
+        return [Number(process.hrtime.bigint() - t0) / 1e6, defs];
+      };
+      timeDefs(500); // warm-up
+      const [tSmall] = timeDefs(2000);
+      const [tLarge, largeDefs] = timeDefs(8000);
+      assert.ok(largeDefs.size >= 8000, "large stylesheet: every class definition is indexed");
+      assert.ok(tLarge < 10_000 && tLarge < Math.max(50, tSmall) * 8, `companion index must grow linearly (${tSmall.toFixed(1)} ms for 2000 rules, ${tLarge.toFixed(1)} ms for 8000)`);
+      // Unclosed openers nest deeper than the cap: the parser would resolve every nested selector against its parent
+      // (quadratic), so the stylesheet is left out of the index instead.
+      const deepT0 = process.hrtime.bigint();
+      assert.equal(companionDefsOfCssText(`${".open {".repeat(64_000)}@apply focus-visible:ring-2;`, "deep.css").size, 0, "stylesheet nested deeper than the cap is not indexed");
+      assert.ok(Number(process.hrtime.bigint() - deepT0) / 1e6 < 2_000, "deeply nested stylesheet must be rejected in linear time");
+      const idxDir = mkdtempSync(join(tmpdir(), "dsaf-companion-order-"));
+      try {
+        writeFileSync(join(idxDir, "b.css"), ".cn-x { @apply hover:bg-muted; }\n");
+        writeFileSync(join(idxDir, "a.css"), ".cn-x { @apply focus-visible:ring-2; }\n");
+        const f = (n) => ({ full: join(idxDir, n), rel: n });
+        assert.deepEqual(buildProjectCompanionIndex([f("a.css"), f("b.css")]).rows, buildProjectCompanionIndex([f("b.css"), f("a.css")]).rows, "project companion index must not depend on file order");
+      } finally {
+        rmSync(idxDir, { recursive: true, force: true });
+      }
     }
 
     // Round 159: single zero-length box-shadow, dynamic box-shadow/border* interpolations, and same-file :focus sibling coverage
