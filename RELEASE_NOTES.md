@@ -4,6 +4,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Releases
+
+- The release workflow moves the floating `v2026` tag from the `release-tags` environment, which only `main` may deploy to, with `FLOATING_TAG_TOKEN` stored as a secret of that environment. The token is used for the push only: when it is missing, expired, revoked or not an organisation admin's, the release still succeeds and the job prints a warning with the command that moves the tag by hand.
+
 ## v2026.12.8 (2026-12-13)
 
 ### Behaviour change

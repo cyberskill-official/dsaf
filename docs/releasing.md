@@ -53,7 +53,7 @@ Merging pull requests into `main` runs `ci.yml` only — **never** npm publish, 
    - Publishes via npm `11.5.1+` trusted publishing (`npm publish --provenance --access public --tag <dist-tag>`) using OpenID Connect (OIDC) without stored npm tokens.
 5. **`tag-and-release`:** Creates tag `v<version>` and publishes the GitHub Release with `dsaf-v<version>.plugin`, `dsaf-v<version>-plugin.zip`, and `SHA256SUMS.txt` using the matching `RELEASE_NOTES.md` entry.
 6. **Post-release fan-out (parallel):**
-   - **`update-floating-tag`:** Moves `v<major>` (`v2026`) forward on eligible `latest` releases (using `secrets.FLOATING_TAG_TOKEN` when `lock-tags` protects tags, warning softly on `GH013`).
+   - **`update-floating-tag`:** Moves `v<major>` (`v2026`) forward on eligible `latest` releases in the `release-tags` environment, whose deployment branch policy allows only `main`. It pushes with `FLOATING_TAG_TOKEN`, an environment secret holding a fine-grained token of an organisation admin (Contents and Workflows: read and write, this repository only), because the `lock-tags` ruleset lets only organisation admins move tags. Without the secret, or when the token is refused (expired, revoked, not an admin), the job leaves the tag where it was and prints a warning with the command to move it by hand; the release itself still succeeds.
    - **`deploy-pages`:** Calls `.github/workflows/pages.yml` (`workflow_call`) to build and deploy `https://dsaf.cyberskill.world/` (`pages.yml` also supports manual `workflow_dispatch` for docs-only hotfixes, with zero `push: [main]` triggers).
    - **`notify-plugins`:** Dispatches `sync-plugin` to `cyberskill-official/plugins`.
 7. **`summary`:** Writes release links and job statuses to `$GITHUB_STEP_SUMMARY`.
