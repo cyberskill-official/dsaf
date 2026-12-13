@@ -76,7 +76,7 @@ Generated repository configurations pin exact installed versions so updates occu
 
 | Generator command | File path | Written entry |
 |---|---|---|
-| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/mcp.json`, `.agent/mcp.json` | `npx -y @cyberskill/dsaf@2026.12.8 mcp` |
+| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | `npx -y @cyberskill/dsaf@2026.12.8 mcp` |
 | `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.8 mcp` when invoked via `npx`). |
 | `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.8 hook stdin` |
 | `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.8` |
@@ -95,7 +95,7 @@ The GitHub Action defaults to `dsaf-version: bundled` (executing the action chec
 | `~/.dsaf/update-check.json` | Version lookup | Latest version, timestamp, registry URL (skipped when `HOME` is unset). |
 | Home agent skill directories | `dsaf setup` / `dsaf install-skill` (`--scope user`) | Copy of the `dsaf` skill bundle. |
 | `~/.dsaf/npx/` | `dsaf setup` / `mcp install` (`--scope user` via `npx`) | Empty prefix directory targeted by fallback `npx` entries. |
-| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/mcp.json`, `~/.gemini/antigravity/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry (preserves existing servers). |
+| `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` | `dsaf setup` / `mcp install` (`--scope user`) | Single `mcpServers.dsaf` entry in the JSON files, single `[mcp_servers.dsaf]` table in Codex `config.toml` (preserves existing servers and every other line). |
 | System temp directory | Subprocess tasks | Temporary `dsaf-*` scratch directories cleaned up on exit. |
 | `~/.dsaf/cache-key` | First `--cache` or `--cache-dir` run without `DSAF_CACHE_KEY` | Random `0600` cache namespace key preventing pre-seeded repository caches from affecting verdicts. |
 | `.dsaf/cache/` (or `--cache-dir`) | `hook check`, `check`, `audit` with `--cache` | Keyed per-file scan cache. |

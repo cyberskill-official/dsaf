@@ -9981,6 +9981,21 @@ export function runSelfTest({
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `${name}: the deep removal is still reported`);
         rmSync(fp);
       }
+      // Wide and deep: many sibling rules, each a nested two-branch list, give thousands of many-branch blocks. The focus
+      // cover search compared every rule branch with every candidate branch; it now looks candidates up by subject
+      // compound and focus text. Before, 100 rules x 40 levels (136 KB) took about 107 s; now about half a second.
+      {
+        let css = "";
+        for (let r = 0; r < 100; r++) css += `.w${r}, .x${r} {` + listCss(40).slice(".w0, .x0 {".length);
+        const fp = join(scratch, "wide-deep.css");
+        writeFileSync(fp, css);
+        const t0 = Date.now();
+        const res = checkFile(fp, { tier: "all", config: null });
+        const ms = Date.now() - t0;
+        assert.ok(ms < 5000, `wide-deep.css: hostile nesting checked in ${ms} ms`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 100, "wide-deep.css: every rule's removal is reported");
+        rmSync(fp);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

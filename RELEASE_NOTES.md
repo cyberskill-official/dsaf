@@ -4,9 +4,24 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Behaviour change
+
+- Codex: `dsaf setup --agent codex` and `dsaf mcp install --agent codex` write a `[mcp_servers.dsaf]` table to `~/.codex/config.toml` (user scope) or `.codex/config.toml` (project scope), the only places Codex reads MCP servers from. The `mcp.json` files earlier releases wrote there were never loaded, so DSAF's MCP server was not available in Codex: run `dsaf setup --agent codex` again. Codex reads a project's `.codex/config.toml` only after you trust the project. DSAF edits only `command` and `args` in its own table and keeps the rest of the file byte for byte, including comments, other servers and keys you added to the dsaf table such as `enabled` or `[mcp_servers.dsaf.env]`. When the dsaf entry is written in a form it cannot edit safely (an inline table, dotted keys, `[[mcp_servers]]`), it changes nothing and prints the table to add by hand.
+- Antigravity: the MCP entry goes to `~/.gemini/config/mcp_config.json` (user scope) and `.agents/mcp_config.json` (project scope), as Antigravity documents, instead of `~/.gemini/antigravity/mcp_config.json` and `.agent/mcp.json`, which current Antigravity does not read. Run `dsaf setup --agent antigravity` again.
+- `dsaf update` moves the pinned version inside `.codex/config.toml` and no longer rewrites the old `.codex/mcp.json`. `dsaf setup`, `dsaf mcp install`, `dsaf update` and `dsaf doctor` (new warning `mcp_stale_config`) report a dsaf entry left in one of the old files; DSAF never edits or deletes those files, remove the entry yourself.
+- `dsaf/no-outline-none-naked`: `<Button variant={null}>` takes the default-variant cover away when `Button` is defined in the same file and hands its `variant` prop unchanged to the `cva()` call (function, arrow, `forwardRef` or `memo` components; a renamed prop or a destructuring default still passes the null, because a JavaScript default applies only to `undefined`). A spread after the null, a null fallback in the component (`variant ?? "solid"`), or a focus ring passed through `className` keeps the cover. Focus indicators drawn by another component (a parent's `focus-within` or `has-[:focus-visible]` ring around an exported child, or focus kept by a library on another element) are still reported, because the code cannot show every place an exported component is used.
+
+### Additive output
+
+- `dsaf mcp install --dir <path>.toml` writes the Codex TOML table. Setup and `mcp install` results carry optional `format`, `unchanged` and `stale` fields, and `dsaf update` lists old files with the status `stale` or `unreadable`.
+
 ### Releases
 
 - The release workflow moves the floating `v2026` tag from the `release-tags` environment, which only `main` may deploy to, with `FLOATING_TAG_TOKEN` stored as a secret of that environment. The token is used for the push only: when it is missing, expired, revoked or not an organisation admin's, the release still succeeds and the job prints a warning with the command that moves the tag by hand.
+
+### Hardening and fixes
+
+- The focus-indicator cover search of `dsaf/no-outline-none-naked` looks matching rules up in an index instead of comparing every rule with every other one. A stylesheet of many sibling rules with deeply nested selector lists no longer times out: a 681 KB file of 200 such rules went from a 10 s timeout, with the file listed under `skipped`, to 1.6 s with all 200 `outline: none` removals reported. Findings are unchanged on the rule, schema and benchmark suites, on six real repositories and on 6,500 generated focus-heavy stylesheets.
 
 ## v2026.12.8 (2026-12-13)
 

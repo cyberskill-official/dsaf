@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -191,6 +191,150 @@ export async function runMcpSelfTest({
       JSON.parse(readFileSync(existingCfg, "utf8")).mcpServers.dsaf,
       { command: "npx", args: ["-y", `@cyberskill/dsaf@${MCP_SERVER_VERSION}`, "mcp"] }
     );
+
+    // 3b. Codex: [mcp_servers.dsaf] in config.toml (user ~/.codex/config.toml, project .codex/config.toml).
+    {
+      const { tomlString, tomlStringArray, readMcpServerEntry, upsertMcpServerEntry, CodexTomlError, findStaleMcpConfigs } = await import("./mcp-server.mjs");
+      // String escaping: Windows paths, quotes, control characters, non-ASCII kept as is.
+      assert.equal(tomlString("C:\\Tools\\Dev \"Q\"\\dsaf\\bin\\dsaf.mjs"), '"C:\\\\Tools\\\\Dev \\"Q\\"\\\\dsaf\\\\bin\\\\dsaf.mjs"');
+      assert.equal(tomlString("a\tb\nc\u0001\u007fé"), '"a\\tb\\nc\\u0001\\u007Fé"');
+      assert.equal(tomlStringArray(["-y", "x"]), '["-y", "x"]');
+      const winEntry = { command: "node", args: ["C:\\Program Files\\nodejs\\node_modules\\@cyberskill\\dsaf\\bin\\dsaf.mjs", "mcp"] };
+      assert.deepEqual(readMcpServerEntry(upsertMcpServerEntry("", winEntry).text), winEntry, "Windows path must round-trip through TOML");
+
+      const cxHome = join(scratch, "cx-home");
+      mkdirSync(cxHome, { recursive: true });
+      const cxToml = join(cxHome, ".codex", "config.toml");
+      // Fresh file.
+      const fresh = installMcpConfig({ agent: "codex", scope: "user", home: cxHome, dsafBin: usStable, tmpRoots: usNoTmp });
+      assert.equal(fresh[0].path, cxToml);
+      assert.equal(fresh[0].format, "toml");
+      assert.equal(fresh[0].unchanged, false);
+      assert.equal(readFileSync(cxToml, "utf8"), `[mcp_servers.dsaf]\ncommand = "node"\nargs = [${tomlString(usStable)}, "mcp"]\n`);
+      assert.equal(existsSync(join(cxHome, ".codex", "mcp.json")), false, "Codex must no longer get an mcp.json");
+      // Idempotent.
+      const before = readFileSync(cxToml, "utf8");
+      assert.equal(installMcpConfig({ agent: "codex", scope: "user", home: cxHome, dsafBin: usStable, tmpRoots: usNoTmp })[0].unchanged, true);
+      assert.equal(readFileSync(cxToml, "utf8"), before);
+      assert.equal(installMcpConfig({ agent: "codex", scope: "user", home: cxHome, dsafBin: usStable, tmpRoots: usNoTmp, dryRun: true })[0].unchanged, true);
+
+      // Existing file with other tables, comments and a look-alike header inside a multi-line string: kept byte for byte.
+      const cxProj = join(scratch, "cx-proj");
+      mkdirSync(join(cxProj, ".codex"), { recursive: true });
+      const projToml = join(cxProj, ".codex", "config.toml");
+      const other =
+        '# Codex settings\nmodel = "gpt-5" # inline comment\napproval_policy = "on-request"\n\n[mcp_servers.github]\ncommand = "gh"\nargs = [\n  "mcp", # comment in array\n  "--stdio",\n]\n\n[mcp_servers.github.env]\nTOKEN = \'literal\\path\'\n\n[profiles.fast]\nnote = """\n[mcp_servers.dsaf]\ncommand = "not a table"\n"""\nwhen = 1979-05-27 07:32:00Z\n\n[[skills.config]]\npath = "x"\n';
+      writeFileSync(projToml, other);
+      installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });
+      const block = `[mcp_servers.dsaf]\ncommand = "npx"\nargs = ["-y", "@cyberskill/dsaf@${MCP_SERVER_VERSION}", "mcp"]\n`;
+      assert.equal(readFileSync(projToml, "utf8"), `${other}\n${block}`, "other tables and comments must be preserved byte for byte");
+      // CRLF files stay CRLF; a file without a final newline gets one before the new table.
+      writeFileSync(projToml, "a = 1\r\n[t]\r\nb = 2");
+      installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });
+      assert.equal(readFileSync(projToml, "utf8"), `a = 1\r\n[t]\r\nb = 2\r\n\r\n${block.replace(/\n/g, "\r\n")}`);
+
+      // Existing dsaf table: only the command / args values change; comments, other keys, env sub-table stay.
+      const existingDsaf =
+        '[mcp_servers.dsaf]\n# pinned by hand\ncommand = "npx" # launcher\nargs = [\n  "-y",\n  "@cyberskill/dsaf@2026.1.1",\n  "mcp",\n]\nenabled = true\nstartup_timeout_sec = 30\n\n[mcp_servers.dsaf.env]\nDSAF_NO_UPDATE_CHECK = "1"\n\n[other]\nx = 1\n';
+      writeFileSync(projToml, existingDsaf);
+      const upd = installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });
+      assert.equal(upd[0].unchanged, false);
+      assert.equal(
+        readFileSync(projToml, "utf8"),
+        existingDsaf.replace('[\n  "-y",\n  "@cyberskill/dsaf@2026.1.1",\n  "mcp",\n]', `["-y", "@cyberskill/dsaf@${MCP_SERVER_VERSION}", "mcp"]`)
+      );
+      // A table with no command / args gets them right below its header; a table defined only through a sub-table gets one.
+      assert.equal(upsertMcpServerEntry("[mcp_servers.dsaf]\nenabled = false\n", { command: "c", args: [] }).text, '[mcp_servers.dsaf]\ncommand = "c"\nargs = []\nenabled = false\n');
+      assert.equal(
+        upsertMcpServerEntry('x = 1\n\n[mcp_servers.dsaf.env]\nA = "b"\n', { command: "c", args: ["d"] }).text,
+        'x = 1\n\n[mcp_servers.dsaf]\ncommand = "c"\nargs = ["d"]\n\n[mcp_servers.dsaf.env]\nA = "b"\n'
+      );
+      assert.equal(upsertMcpServerEntry('[mcp_servers."dsaf"]\ncommand = "old"\nargs = []\n', { command: "c", args: [] }).text, '[mcp_servers."dsaf"]\ncommand = "c"\nargs = []\n');
+
+      // Refusals: forms DSAF cannot rewrite safely. The file stays as it was and the error says what to do.
+      const refusals = [
+        ['mcp_servers = { dsaf = { command = "npx" } }\n', /inline table or value/],
+        ['mcp_servers = { github = { command = "gh" } }\n', /inline table or value/],
+        ['mcp_servers.dsaf.command = "npx"\n', /dotted keys or an inline table/],
+        ['[mcp_servers]\ndsaf = { command = "npx", args = [] }\n', /dotted keys or an inline table/],
+        ['[mcp_servers]\ndsaf.command = "npx"\n', /dotted keys or an inline table/],
+        ['[[mcp_servers]]\nname = "dsaf"\n', /array of tables/],
+        ['[mcp_servers.dsaf]\ncommand = "a"\n[mcp_servers.dsaf]\ncommand = "b"\n', /more than once/],
+        ['[mcp_servers.dsaf]\ncommand.x = "a"\n', /dotted keys/],
+        ['[mcp_servers.dsaf\ncommand = "a"\n', /cannot read the file as TOML/],
+        ['key = "unterminated\n', /cannot read the file as TOML/],
+      ];
+      for (const [text, re] of refusals) {
+        assert.throws(() => upsertMcpServerEntry(text, { command: "c", args: [] }), (err) => err instanceof CodexTomlError && re.test(err.message), text);
+        writeFileSync(projToml, text);
+        assert.throws(() => installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj }), /Refusing to edit[\s\S]*\[mcp_servers\.dsaf\]\ncommand = "npx"/, text);
+        assert.equal(readFileSync(projToml, "utf8"), text, `refused file must be left as it was: ${text}`);
+      }
+      // [mcp_servers] as a plain table with other servers is fine: the new table goes after it.
+      writeFileSync(projToml, '[mcp_servers]\n\n[mcp_servers.github]\ncommand = "gh"\n');
+      installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });
+      assert.equal(readFileSync(projToml, "utf8"), `[mcp_servers]\n\n[mcp_servers.github]\ncommand = "gh"\n\n${block}`);
+
+      // Stale mcp.json entries are reported, never edited; legacy Antigravity paths too.
+      const staleJson = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"] }, other: {} } });
+      writeFileSync(join(cxProj, ".codex", "mcp.json"), staleJson);
+      mkdirSync(join(cxProj, ".agent"), { recursive: true });
+      writeFileSync(join(cxProj, ".agent", "mcp.json"), staleJson);
+      const withStale = installMcpConfig({ agent: "codex,antigravity", scope: "project", cwd: cxProj, dryRun: true });
+      assert.deepEqual(withStale.map((r) => r.stale?.[0]?.path), [join(cxProj, ".codex", "mcp.json"), join(cxProj, ".agent", "mcp.json")]);
+      assert.equal(readFileSync(join(cxProj, ".codex", "mcp.json"), "utf8"), staleJson);
+      assert.deepEqual(findStaleMcpConfigs({ agent: "cursor", scope: "project", cwd: cxProj }), [], "only Codex and Antigravity moved");
+      writeFileSync(join(cxProj, ".agent", "mcp.json"), JSON.stringify({ mcpServers: { other: {} } }));
+      assert.equal(findStaleMcpConfigs({ agent: "all", scope: "project", cwd: cxProj }).length, 1, "a legacy file without a dsaf entry is not stale");
+      mkdirSync(join(cxHome, ".gemini", "antigravity"), { recursive: true });
+      writeFileSync(join(cxHome, ".gemini", "antigravity", "mcp_config.json"), staleJson);
+      assert.equal(findStaleMcpConfigs({ agent: "antigravity", scope: "user", home: cxHome })[0].replacement, join(cxHome, ".gemini", "config", "mcp_config.json"));
+
+      // Documented paths per client and scope.
+      assert.deepEqual(
+        resolveMcpTargets({ agent: "all", scope: "user", home: cxHome }).map((t) => [t.agent, t.path, t.format]),
+        [
+          ["claude", join(cxHome, ".claude.json"), "json"],
+          ["cursor", join(cxHome, ".cursor", "mcp.json"), "json"],
+          ["codex", join(cxHome, ".codex", "config.toml"), "toml"],
+          ["antigravity", join(cxHome, ".gemini", "config", "mcp_config.json"), "json"],
+        ]
+      );
+      assert.deepEqual(
+        resolveMcpTargets({ agent: "all", scope: "project", cwd: cxProj }).map((t) => t.path),
+        [join(cxProj, ".mcp.json"), join(cxProj, ".cursor", "mcp.json"), join(cxProj, ".codex", "config.toml"), join(cxProj, ".agents", "mcp_config.json")]
+      );
+      // --dir with a .toml file writes TOML.
+      const customToml = join(scratch, "custom-codex", "config.toml");
+      mkdirSync(dirname(customToml), { recursive: true });
+      assert.equal(installMcpConfig({ dir: customToml })[0].format, "toml");
+      assert.match(readFileSync(customToml, "utf8"), /^\[mcp_servers\.dsaf\]\n/);
+
+      if (process.platform !== "win32") {
+        // Symlinked config.toml target is refused; a symlinked .codex directory leading outside the project too.
+        const linkProj = join(scratch, "cx-link");
+        mkdirSync(join(linkProj, ".codex"), { recursive: true });
+        const outsideToml = join(scratch, "outside-config.toml");
+        writeFileSync(outsideToml, "x = 1\n");
+        symlinkSync(outsideToml, join(linkProj, ".codex", "config.toml"));
+        assert.throws(() => installMcpConfig({ agent: "codex", scope: "project", cwd: linkProj }), /escapes repository root|symlinked MCP config target/i);
+        assert.equal(readFileSync(outsideToml, "utf8"), "x = 1\n");
+        // User scope has no project root to escape: the symlink check itself must refuse.
+        const linkHome = join(scratch, "cx-link-home");
+        mkdirSync(join(linkHome, ".codex"), { recursive: true });
+        symlinkSync(outsideToml, join(linkHome, ".codex", "config.toml"));
+        assert.throws(() => installMcpConfig({ agent: "codex", scope: "user", home: linkHome, dsafBin: usStable, tmpRoots: usNoTmp }), /symlinked MCP config target/i);
+        assert.equal(readFileSync(outsideToml, "utf8"), "x = 1\n");
+        const linkProj2 = join(scratch, "cx-link2");
+        mkdirSync(linkProj2, { recursive: true });
+        mkdirSync(join(scratch, "outside-codex"), { recursive: true });
+        symlinkSync(join(scratch, "outside-codex"), join(linkProj2, ".codex"));
+        assert.throws(() => installMcpConfig({ agent: "codex", scope: "project", cwd: linkProj2 }), /escapes/i);
+        assert.equal(existsSync(join(scratch, "outside-codex", "config.toml")), false);
+      }
+      // No temporary files are left behind.
+      assert.deepEqual(readdirSync(join(cxProj, ".codex")).filter((f) => f.endsWith(".tmp")), []);
+    }
 
     // 4. Round 2 regressions
     const r2Msgs = [];

@@ -763,6 +763,32 @@ export async function runSelfTest({
       }
     }
 
+    // Codex config.toml: an outdated pinned [mcp_servers.dsaf] is moved in place (rest of the file kept); a stale
+    // .codex/mcp.json entry is reported, never rewritten; a form DSAF cannot edit is reported, not fatal.
+    {
+      const cxRepo = join(scratch, "codex-update");
+      mkdirSync(join(cxRepo, ".codex"), { recursive: true });
+      const head = '# keep\nmodel = "gpt-5"\n\n[mcp_servers.github]\ncommand = "gh"\n\n';
+      writeFileSync(join(cxRepo, ".codex/config.toml"), `${head}[mcp_servers.dsaf]\ncommand = "npx" # mine\nargs = ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"]\nenabled = true\n`);
+      const staleJson = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@2026.1.1", "mcp"] } } });
+      writeFileSync(join(cxRepo, ".codex/mcp.json"), staleJson);
+      const cxCheck = await runUpdate(cxRepo, { check: true, offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      const byPath = Object.fromEntries(cxCheck.mcpConfigs.map((m) => [m.displayPath.replace(/\\/g, "/"), m]));
+      assert.equal(byPath[".codex/config.toml"].status, "outdated");
+      assert.equal(byPath[".codex/mcp.json"].status, "stale");
+      assert.match(byPath[".codex/mcp.json"].fix, /config\.toml/);
+      assert.match(renderUpdateText(cxCheck), /\.codex[\\/]mcp\.json is stale/);
+      await runUpdate(cxRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(
+        readFileSync(join(cxRepo, ".codex/config.toml"), "utf8"),
+        `${head}[mcp_servers.dsaf]\ncommand = "npx" # mine\nargs = ["-y", "@cyberskill/dsaf@${UPDATE_VERSION}", "mcp"]\nenabled = true\n`
+      );
+      assert.equal(readFileSync(join(cxRepo, ".codex/mcp.json"), "utf8"), staleJson, "update must not touch the stale mcp.json");
+      writeFileSync(join(cxRepo, ".codex/config.toml"), 'mcp_servers.dsaf.command = "npx"\n');
+      const cxOdd = await runUpdate(cxRepo, { check: true, offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(cxOdd.mcpConfigs.find((m) => m.displayPath.replace(/\\/g, "/") === ".codex/config.toml").status, "unreadable");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

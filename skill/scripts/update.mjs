@@ -19,7 +19,7 @@ import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
-import { installMcpConfig, resolveMcpTargets } from "./mcp-server.mjs";
+import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -545,15 +545,35 @@ export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
       if (!statSync(entry.path).isFile()) {
         throw new Error(`Existing ${displayPath} is not a regular file: ${entry.path}`);
       }
-      const rawContent = readBoundedUtf8(entry.path, displayPath).trim();
-      const parsed = rawContent ? readJsonObjectStrict(entry.path, displayPath) : {};
-      if (
-        parsed.mcpServers !== undefined &&
-        (!parsed.mcpServers || typeof parsed.mcpServers !== "object" || Array.isArray(parsed.mcpServers))
-      ) {
-        throw new Error(`Existing ${displayPath} 'mcpServers' must be a JSON object.`);
+      const rawContent = readBoundedUtf8(entry.path, displayPath);
+      let dsafCfg;
+      if (entry.format === "toml") {
+        // Codex config.toml holds much more than MCP servers: a form DSAF cannot edit is reported, never fatal.
+        try {
+          dsafCfg = readMcpServerEntry(rawContent, "dsaf");
+        } catch (err) {
+          if (!(err instanceof CodexTomlError)) throw err;
+          items.push({
+            agent: entry.agent,
+            scope: entry.scope,
+            path: entry.path,
+            displayPath,
+            packageSpec: "",
+            status: "unreadable",
+            fix: `DSAF cannot edit ${displayPath} (${err.message}); keep the dsaf server as a [mcp_servers.dsaf] table, then re-run \`dsaf setup --agent codex\``,
+          });
+          continue;
+        }
+      } else {
+        const parsed = rawContent.trim() ? readJsonObjectStrict(entry.path, displayPath) : {};
+        if (
+          parsed.mcpServers !== undefined &&
+          (!parsed.mcpServers || typeof parsed.mcpServers !== "object" || Array.isArray(parsed.mcpServers))
+        ) {
+          throw new Error(`Existing ${displayPath} 'mcpServers' must be a JSON object.`);
+        }
+        dsafCfg = parsed?.mcpServers?.dsaf;
       }
-      const dsafCfg = parsed?.mcpServers?.dsaf;
       if (!dsafCfg || !Array.isArray(dsafCfg.args)) continue;
       const pathEntry = classifyPathMcpEntry(dsafCfg);
       if (pathEntry) {
@@ -578,6 +598,18 @@ export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
         displayPath,
         packageSpec: spec,
         status: outdated ? "outdated" : "up_to_date",
+      });
+    }
+    // Entries left where the client does not read them (Codex `mcp.json`, old Antigravity paths): reported, never rewritten.
+    for (const st of findStaleMcpConfigs({ agent: "all", scope: sc, cwd: absTarget, home })) {
+      items.push({
+        agent: st.agent,
+        scope: st.scope,
+        path: st.path,
+        displayPath: sc === "project" ? relPath(absTarget, st.path) : st.path,
+        packageSpec: "",
+        status: "stale",
+        fix: st.fix,
       });
     }
   }
@@ -1032,6 +1064,7 @@ function renderUpdateText(res) {
     lines.push(`MCP Configs: ${res.mcpConfigs.map((m) => `${m.displayPath} (${m.launch === "path" ? `node ${m.binPath} ` : ""}${m.packageSpec}:${m.status})`).join(", ")}`);
     for (const m of res.mcpConfigs) {
       if (m.launch === "path" && m.fix) lines.push(`MCP entry ${m.displayPath} is ${m.status === "broken" ? "broken (no dsaf install at that path)" : "outdated"}: ${m.fix}`);
+      else if ((m.status === "stale" || m.status === "unreadable") && m.fix) lines.push(`MCP entry ${m.displayPath} is ${m.status}: ${m.fix}`);
     }
   }
   if (res.hooks?.length > 0) {

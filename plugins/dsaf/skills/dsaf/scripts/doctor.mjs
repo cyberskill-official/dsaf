@@ -27,6 +27,7 @@ import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from
 import { describeCustomRules } from "./custom-rules.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
+import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, stripYamlComments } from "./update.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -868,6 +869,22 @@ export function runDoctor(targetDir = ".", options = {}) {
               .join("; ")}.`
           : `MCP entry starts the installed dsaf by path in ${pathMcp.map((m) => m.displayPath).join(", ")}.`,
       fix: badMcp.length === 0 ? null : badMcp.some((m) => m.status === "broken") ? "dsaf setup" : badMcp[0].fix,
+    });
+  }
+
+  // 3c. DSAF MCP entries left where the client does not read them (Codex `mcp.json` before config.toml support,
+  // old Antigravity paths). Reported only when one exists; DSAF never deletes them.
+  const staleMcp = [];
+  try {
+    staleMcp.push(...findStaleMcpConfigs({ agent: "all", scope: "project", cwd: root }));
+    if (options.home) staleMcp.push(...findStaleMcpConfigs({ agent: "all", scope: "user", home: options.home }));
+  } catch {}
+  if (staleMcp.length > 0) {
+    checks.push({
+      id: "mcp_stale_config",
+      status: "WARN",
+      detail: `Stale DSAF MCP entry in ${staleMcp.map((m) => m.path).join(", ")}: ${staleMcp[0].fix}`,
+      fix: `dsaf setup --agent ${[...new Set(staleMcp.map((m) => m.agent))].join(",")}${staleMcp.some((m) => m.scope === "project") ? " --scope project" : ""}, then remove the stale entry by hand`,
     });
   }
 
