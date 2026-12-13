@@ -99,13 +99,18 @@ export function repoFiles(root = ROOT) {
     const parts = rel.split("/");
     return !GENERATED_DIRS.has(parts[0]) && !parts.some((p) => SKIP_DIRS.has(p));
   };
-  let top = "";
+  // Git itself says whether `root` is the top of a work tree: inside one, the prefix of the top directory is empty.
+  // Comparing its --show-toplevel path with `root` is not reliable on Windows, where a temp directory is commonly
+  // spelled with an 8.3 short name (RUNNER~1) that git reports in its long form.
+  let atTop = false;
   try {
-    top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree", "--show-prefix"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const [inside, prefix = ""] = out.split(/\r?\n/);
+    atTop = inside.trim() === "true" && prefix.trim() === "";
   } catch {
-    top = "";
+    atTop = false;
   }
-  if (top && realpathSync(top) === realpathSync(root)) {
+  if (atTop) {
     const out = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     const rels = [...new Set(out.split("\0").filter(Boolean))].sort().filter(keep);
     const files = rels.map((rel) => join(root, rel)).filter((f) => existsSync(f) && lstatSync(f).isFile());
