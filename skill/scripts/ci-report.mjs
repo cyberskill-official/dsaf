@@ -7,13 +7,13 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, lockSourcesOf } from "./config.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -226,6 +226,20 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "DTCG alias points at a token of a different $type.",
     help: "Point the alias at a token of the same $type, or change the token's $type to match its target.",
   },
+  "dsaf/dtcg-invalid-font-weight": {
+    id: "dsaf/dtcg-invalid-font-weight",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG font weight is outside 1-1000 or not a DTCG weight keyword.",
+    help: "Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight.",
+  },
+  "dsaf/dtcg-invalid-composite": {
+    id: "dsaf/dtcg-invalid-composite",
+    tier: "floor",
+    defaultLevel: "error",
+    shortDescription: "DTCG composite token has a missing or wrongly typed sub-value.",
+    help: "Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.",
+  },
   "dsaf/no-transition-all": {
     id: "dsaf/no-transition-all",
     tier: "floor",
@@ -252,7 +266,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Focus outline removed without visible replacement ring.",
-    help: "Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring.",
+    help: "Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus.",
   },
   "dsaf/no-autoplay-unmuted": {
     id: "dsaf/no-autoplay-unmuted",
@@ -491,8 +505,8 @@ export const LEGACY_RULE_CATALOG = {
     id: "dsaf/no-dark-variant-override",
     tier: "reflex",
     defaultLevel: "warning",
-    shortDescription: "Local Tailwind dark:* color override bypasses semantic tokens.",
-    help: "Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities.",
+    shortDescription: "Tailwind dark:* color utility set to a raw palette color or literal.",
+    help: "Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported.",
   },
   "dsaf/no-spectral-tailwind-color": {
     id: "dsaf/no-spectral-tailwind-color",
@@ -506,7 +520,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "reflex",
     defaultLevel: "warning",
     shortDescription: "Semantic token utility applied to mismatched CSS property role.",
-    help: "Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities.",
+    help: "Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a background or border tint at 50% opacity or less (text is reported at any opacity), an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list.",
   },
   "dsaf/no-useless-hover": {
     id: "dsaf/no-useless-hover",
@@ -655,6 +669,13 @@ export const LEGACY_RULE_CATALOG = {
     shortDescription: "Legacy un-prefixed value/type key mixed into a DTCG token file.",
     help: "Rename \"value\" to \"$value\" and \"type\" to \"$type\"; DTCG tools ignore keys without the $ prefix.",
   },
+  "dsaf/dtcg-invalid-name": {
+    id: "dsaf/dtcg-invalid-name",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DTCG token or group name contains \".\", \"{\" or \"}\", or is an undefined $-property.",
+    help: "Rename the token or group without \".\", \"{\" or \"}\", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions.",
+  },
   "dsaf/design-md-missing-primary": {
     id: "dsaf/design-md-missing-primary",
     tier: "reflex",
@@ -675,6 +696,13 @@ export const LEGACY_RULE_CATALOG = {
     defaultLevel: "warning",
     shortDescription: "DESIGN.md key defined twice in the same YAML mapping or color table.",
     help: "Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins.",
+  },
+  "dsaf/design-md-unquoted-hex": {
+    id: "dsaf/design-md-unquoted-hex",
+    tier: "reflex",
+    defaultLevel: "warning",
+    shortDescription: "DESIGN.md hex color written without quotes, which YAML reads as a comment.",
+    help: "Quote the value (`primary: \"#1b2a33\"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value.",
   },
   "dsaf/ci-soft-skip": {
     id: "dsaf/ci-soft-skip",
@@ -1440,6 +1468,280 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   }
   return findings.map((f) =>
     f && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+  );
+}
+
+/**
+ * Vendored and generated files. A file declares itself vendored or generated with a marker in a comment of its own
+ * language within its first VENDORED_HEAD_MAX_LINES lines (and first VENDORED_HEAD_MAX_BYTES bytes), or the project
+ * lists it in the config key `vendored` (globs, matched like `ignores`). Findings in such a file are still produced and
+ * listed, at Finish (`demotedBy: "vendored:<marker>"`), and the file is listed in `files.vendored`. `--gate-vendored`
+ * (config `gateVendored: true`) turns this off. A marker in a string literal or in prose is never read.
+ */
+export const VENDORED_HEAD_MAX_LINES = 10;
+export const VENDORED_HEAD_MAX_BYTES = 2048;
+// Order matters: the first marker that matches names the file's marker. A marker is a statement about the file, so
+// each form is anchored: it starts a comment line (after the comment's own punctuation) or a sentence, and what
+// follows must end the statement. Prose that only contains the words does not count: "please do not edit the shadow
+// values", "the types in ./api are @generated by a tool", "Auto-generated ids are used when no id is passed".
+const VENDORED_MARKERS = [
+  { id: "code-generated", re: /^[\s*!#=<\-\/]*code generated\b[^\n]*\bdo not edit\b/im },
+  { id: "@generated", re: /^[\s*!#=<\-\/]*@generated\b/im },
+  {
+    id: "do-not-edit",
+    re: /(?:^[\s*!#=<\-\/]*|[.!?:;,)\-]\s+)do not edit(?:\s+(?:this\s+file|this|it|manually|by\s+hand|directly))*\s*(?:[.!,;:)\]]|-{1,2}(?:\s|$)|$)/im
+  },
+  {
+    id: "auto-generated",
+    re: /\bthis (?:file|code|module|component|stylesheet|page) (?:is|was|has been) (?:auto-?generated|auto generated|automatically generated|generated)\b|^[\s*!#=<\-\/]*(?:auto-?generated|auto generated|automatically generated)(?:\s+(?:file|code|content|by|from|with|using|via)\b|\s*[.!,;:)\-]|\s*$)/im
+  },
+];
+const VENDORED_STYLE_BY_EXT = {
+  css: "css",
+  scss: "code", sass: "code", less: "code", styl: "code",
+  js: "code", jsx: "code", mjs: "code", cjs: "code", ts: "code", tsx: "code", mts: "code", cts: "code", json: "code", jsonc: "code", json5: "code",
+  html: "markup", htm: "markup", md: "markup", markdown: "markup", xml: "markup", svg: "markup",
+  vue: "mixed", svelte: "mixed", astro: "mixed", mdx: "mixed",
+  py: "hash", rb: "hash", sh: "hash", yml: "hash", yaml: "hash", toml: "hash",
+};
+
+/** The comments in `head` (the file's first lines) for the comment syntax of `filePath`: [{ text, start }]. */
+function vendoredHeadComments(head, filePath) {
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(String(filePath || "")) || [])[1]?.toLowerCase() || "";
+  const style = VENDORED_STYLE_BY_EXT[ext] || "code";
+  const out = [];
+  const n = head.length;
+  if (style === "code" || style === "css") {
+    // Strings are skipped, so a marker inside a string literal is not a comment. Plain CSS has no `//` comments.
+    for (let i = 0; i < n; i++) {
+      const c = head[i];
+      if (c === '"' || c === "'" || (c === "`" && style === "code")) {
+        for (i++; i < n && head[i] !== c; i++) {
+          if (head[i] === "\\") i++;
+          else if (head[i] === "\n" && c !== "`") break;
+        }
+      } else if (c === "/" && head[i + 1] === "*") {
+        const end = head.indexOf("*/", i + 2);
+        out.push({ text: head.slice(i + 2, end === -1 ? n : end), start: i + 2 });
+        i = end === -1 ? n : end + 1;
+      } else if (c === "/" && head[i + 1] === "/" && style === "code") {
+        const end = head.indexOf("\n", i);
+        out.push({ text: head.slice(i + 2, end === -1 ? n : end), start: i + 2 });
+        i = end === -1 ? n : end;
+      }
+    }
+    return out;
+  }
+  if (style === "markup" || style === "mixed") {
+    for (let i = head.indexOf("<!--"); i !== -1; i = head.indexOf("<!--", i)) {
+      const end = head.indexOf("-->", i + 4);
+      out.push({ text: head.slice(i + 4, end === -1 ? n : end), start: i + 4 });
+      if (end === -1) break;
+      i = end + 3;
+    }
+    if (style === "markup") return out;
+  }
+  // `#` comments (style "hash"), or script comments in a component or MDX file: only an opener that starts its line
+  // (after blanks, and an optional `{` in MDX) counts there, since quotes in markup prose cannot be lexed as strings.
+  const opener = style === "hash" ? /^[ \t]*#/gm : /^[ \t]*\{?[ \t]*(\/\/|\/\*)/gm;
+  for (let m = opener.exec(head); m; m = opener.exec(head)) {
+    const at = m.index + m[0].length;
+    if (style !== "hash" && m[1] === "/*") {
+      const end = head.indexOf("*/", at);
+      out.push({ text: head.slice(at, end === -1 ? n : end), start: at });
+      if (end !== -1) opener.lastIndex = end + 2;
+      else break;
+    } else {
+      const end = head.indexOf("\n", at);
+      out.push({ text: head.slice(at, end === -1 ? n : end), start: at });
+    }
+  }
+  return out;
+}
+
+/** The first VENDORED_HEAD_MAX_LINES lines of `text`, at most VENDORED_HEAD_MAX_BYTES bytes, without a BOM. */
+export function vendoredHead(text) {
+  let s = String(text ?? "");
+  if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+  if (s.length > VENDORED_HEAD_MAX_BYTES) s = Buffer.from(s, "utf8").subarray(0, VENDORED_HEAD_MAX_BYTES).toString("utf8");
+  let at = -1;
+  for (let k = 0; k < VENDORED_HEAD_MAX_LINES; k++) {
+    at = s.indexOf("\n", at + 1);
+    if (at === -1) return s;
+  }
+  return s.slice(0, at);
+}
+
+/**
+ * The vendored or generated marker a file declares in a comment of its first lines: `{ marker, line }` (marker id
+ * `code-generated`, `@generated`, `do-not-edit` or `auto-generated`; 1-based line of the marker), or null.
+ */
+export function detectVendoredMarker(text, filePath = "") {
+  const head = vendoredHead(text);
+  if (!/edit|generated/i.test(head)) return null;
+  for (const comment of vendoredHeadComments(head, filePath)) {
+    for (const { id, re } of VENDORED_MARKERS) {
+      const m = re.exec(comment.text);
+      if (!m) continue;
+      const lead = m[0].length - m[0].replace(/^[^A-Za-z@]+/, "").length; // the match may start with the comment's own punctuation
+      const at = comment.start + m.index + lead;
+      let line = 1;
+      for (let i = head.indexOf("\n"); i !== -1 && i < at; i = head.indexOf("\n", i + 1)) line++;
+      return { marker: id, line };
+    }
+  }
+  return null;
+}
+
+/** Read the head of `absPath` (VENDORED_HEAD_MAX_BYTES bytes) without reading the whole file; null when unreadable. */
+export function readVendoredHead(absPath) {
+  let fd;
+  try {
+    fd = openSync(absPath, "r");
+    const buf = Buffer.alloc(VENDORED_HEAD_MAX_BYTES);
+    const len = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, len).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Which of `files` ([{ rel, full }]) are vendored: Map<rel, { path, marker, line?, pattern? }>. `config.vendored` globs
+ * are matched against the path relative to the config file's directory (or `configBaseDir`), like `ignores`; a file that
+ * matches none is read for a marker (`readHead(full)`, default readVendoredHead). With `changedLines` (gitChangedLines
+ * output, paths relative to the same directory as `rel`), a changed file that did not already carry a marker at the
+ * merge base, or that is new, is listed with `gated: true` and is not demoted (markVendoredInDiff): a marker cannot
+ * exempt the change that adds it.
+ */
+export function detectVendoredFiles(files, { config = null, configBaseDir = null, readHead = readVendoredHead, changedLines = null } = {}) {
+  const out = new Map();
+  if (!Array.isArray(files) || config?.gateVendored === true) return out;
+  const globs = Array.isArray(config?.vendored) ? config.vendored : [];
+  const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
+  const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
+  for (const f of files) {
+    const rel = String(f?.rel ?? "").replace(/\\/g, "/");
+    if (!rel || out.has(rel)) continue;
+    if (byGlob.length > 0 && f.full) {
+      const relCfg = cfgDir ? relative(cfgDir, f.full).replace(/\\/g, "/") : rel;
+      if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg)) {
+        const hit = byGlob.find((x) => x.match(relCfg));
+        if (hit) {
+          out.set(rel, { path: rel, marker: "config", pattern: hit.g });
+          continue;
+        }
+      }
+    }
+    // Markers are read only in files of a known comment syntax (VENDORED_STYLE_BY_EXT): never in images or binaries.
+    const ext = (/\.([A-Za-z0-9]+)$/.exec(rel) || [])[1]?.toLowerCase() || "";
+    if (!f.full || !Object.prototype.hasOwnProperty.call(VENDORED_STYLE_BY_EXT, ext)) continue;
+    const head = readHead(f.full);
+    const found = head ? detectVendoredMarker(head, rel) : null;
+    if (found) out.set(rel, { path: rel, marker: found.marker, line: found.line });
+  }
+  return changedLines ? markVendoredInDiff(out, changedLines) : out;
+}
+
+/**
+ * `--changed-lines`: mark with `gated: true` each marker entry of `vendored` whose file is part of the diff
+ * (`changedLines.files`, keyed like `vendored`) and was not already vendored before it. A new, copied or untracked
+ * file is always marked. A modified or renamed file keeps its marker only when the file as it was at the merge base
+ * (`readBaseHead(path)`, default `changedLines.readBaseHead` from gitChangedLines) already carried a marker in a
+ * comment of its head. Reading the base, and not which lines the diff touched, is what closes the indirect routes:
+ * lines deleted above an old "DO NOT EDIT" so that it enters the head window, or a comment opened around it, leave
+ * the marker line itself untouched. Without a base reader a changed file is marked: the check fails closed. Config
+ * entries are never marked: the config file is reviewed (and can be `locked`). Returns `vendored`.
+ */
+export function markVendoredInDiff(vendored, changedLines, { readBaseHead = changedLines?.readBaseHead } = {}) {
+  for (const [key, entry] of vendored || []) {
+    if (entry.marker === "config") continue;
+    const ch = changedLines?.files?.get?.(key);
+    if (!ch) continue; // not in the diff: the file, marker included, is as it was at the merge base
+    let vendoredAtBase = false;
+    if (ch.lines !== "all" && typeof readBaseHead === "function") {
+      const basePath = typeof ch.from === "string" && ch.from ? ch.from : key;
+      let baseHead = null;
+      try {
+        baseHead = readBaseHead(basePath, VENDORED_HEAD_MAX_BYTES);
+      } catch {
+        baseHead = null;
+      }
+      vendoredAtBase = typeof baseHead === "string" && detectVendoredMarker(baseHead, basePath) !== null;
+    }
+    if (!vendoredAtBase) entry.gated = true;
+  }
+  return vendored;
+}
+
+/**
+ * Whether a locked config setting covers `finding`, so that a vendored entry may not lower it. `locked` names what a
+ * config that extends this one may not weaken; the scanned code may not weaken it either. A lock on `profile`, on
+ * `allowFloorWaivers` or on the finding's own rule holds the finding at its tier, unless the same locked policy also
+ * fixes the vendored decision in question: `gateVendored` for a marker a file puts on itself, `vendored` for the
+ * globs (which a config below the lock could otherwise extend). "The same policy" is read from the lock sources
+ * (config.mjs lockSourcesOf): every config file that locks a setting covering the finding must lock the vendored
+ * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
+ * nothing, and neither does re-locking the covering setting itself. Unknown sources hold the finding.
+ */
+export function vendoredHeldByLock(finding, entry, config) {
+  const locked = Array.isArray(config?.locked) ? config.locked : [];
+  if (locked.length === 0) return false;
+  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  if (covering.length === 0) return false;
+  const decision = entry?.marker === "config" ? "vendored" : "gateVendored";
+  if (!locked.includes(decision)) return true;
+  const sources = lockSourcesOf(config);
+  if (!sources) return true;
+  const decisionSources = new Set(sources[decision] || []);
+  return !covering.every((n) => Array.isArray(sources[n]) && sources[n].length > 0 && sources[n].every((src) => decisionSources.has(src)));
+}
+
+/**
+ * Report findings in vendored files (detectVendoredFiles) at Finish: tier "finish", severity "note", `demotedBy`
+ * "vendored:<marker>". Findings already at Finish, rules about the tool or waivers themselves (basis "meta") and files
+ * listed with `gated: true` are left as they are, and so is a finding that a locked setting of `config` covers
+ * (vendoredHeldByLock). `fileOf(f)` maps a finding to the key of `vendored`. Returns `{ findings, moved }`; each entry
+ * of `vendored` gains `findings` (how many of its findings were moved) and, when a lock held some, `heldByLock`.
+ */
+export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.file, config = null } = {}) {
+  if (!Array.isArray(findings) || !vendored || vendored.size === 0) return { findings, moved: 0 };
+  let moved = 0;
+  const out = findings.map((f) => {
+    const v = f && typeof f.file === "string" ? vendored.get(fileOf(f)) : undefined;
+    if (!v || v.gated || f.tier === "finish") return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
+    if (cat?.basis === "meta") return f;
+    if (vendoredHeldByLock(f, v, config)) {
+      v.heldByLock = (v.heldByLock || 0) + 1;
+      return f;
+    }
+    moved++;
+    v.findings = (v.findings || 0) + 1;
+    return { ...f, tier: "finish", severity: "note", demotedBy: `vendored:${v.marker}` };
+  });
+  return { findings: out, moved };
+}
+
+/** The additive `files` fields for vendored files (first 200 listed, sorted by path); {} when there are none. */
+export function vendoredFilesSection(vendored, moved) {
+  if (!vendored || vendored.size === 0) return {};
+  const list = [...vendored.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { vendoredCount: list.length, vendoredFindingsCount: moved, vendored: list.slice(0, 200).map((e) => ({ ...e, findings: e.findings || 0 })) };
+}
+
+/** The one summary line for vendored files, or "" when there are none. */
+export function formatVendoredSummary(files) {
+  if (!files || !(files.vendoredCount > 0)) return "";
+  const gated = (files.vendored || []).filter((e) => e.gated).length;
+  const held = (files.vendored || []).reduce((n, e) => n + (e.heldByLock || 0), 0);
+  return (
+    `Vendored: ${files.vendoredCount} file(s) declare themselves vendored or generated; ${files.vendoredFindingsCount || 0} finding(s) moved to Finish` +
+    (gated > 0 ? `; ${gated} file(s) gate as authored code because they are new or had no marker before this change` : "") +
+    (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
+    " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );
 }
 
@@ -14980,8 +15282,9 @@ function resolveCatalogRule(rawRuleId) {
 function resolveFindingTier(f, cat = null) {
   const rawTier = typeof f?.tier === "string" ? f.tier.trim().toLowerCase() : "";
   const validCallerTier = rawTier === "floor" || rawTier === "reflex" || rawTier === "finish" ? rawTier : "";
-  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile).
-  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set):/.test(f.demotedBy);
+  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile) or it
+  // sits in a vendored file (applyVendoredDemotion).
+  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored):/.test(f.demotedBy);
   return cat?.tier === "floor" && !demotedByProfile ? "floor" : validCallerTier || cat?.tier || "reflex";
 }
 
@@ -15739,13 +16042,20 @@ async function runSelfTest() {
     selfTest = await import("./ci-report-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("ci-report-selftest.mjs")) throw err;
-    console.error("ERROR: node skill/scripts/ci-report.mjs --self-test needs ci-report-selftest.mjs next to ci-report.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: node skill/scripts/ci-report.mjs --self-test needs ci-report-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     CI_REPORT_MODULE_URL: import.meta.url,
     applyCentralWaivers,
     applyGateProfile,
+    applyVendoredDemotion,
+    detectVendoredFiles,
+    detectVendoredMarker,
+    formatVendoredSummary,
+    markVendoredInDiff,
+    vendoredHeldByLock,
+    vendoredFilesSection,
     applyIgnores,
     assertCatalogFloor,
     assertFailOn,

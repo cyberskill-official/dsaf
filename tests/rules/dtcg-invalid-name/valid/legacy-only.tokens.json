@@ -1,0 +1,13 @@
+{
+  "$description": "A legacy-only (Style Dictionary) file is not a DTCG file, so its dotted names are not judged.",
+  "space": {
+    "0.5": {
+      "value": "2px",
+      "type": "dimension"
+    },
+    "1": {
+      "value": "4px",
+      "type": "dimension"
+    }
+  }
+}

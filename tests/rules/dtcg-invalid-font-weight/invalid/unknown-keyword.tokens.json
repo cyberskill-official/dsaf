@@ -1,0 +1,20 @@
+{
+  "$description": "Strings that are not DTCG keyword aliases: an unknown word, a CSS keyword, a capitalised keyword and a numeric string.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "fat": {
+        "$value": "fat"
+      },
+      "bolder": {
+        "$value": "bolder"
+      },
+      "bold-caps": {
+        "$value": "Bold"
+      },
+      "numeric-string": {
+        "$value": "600"
+      }
+    }
+  }
+}

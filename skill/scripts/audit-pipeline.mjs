@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { applyCentralWaivers, loadWaivers, applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
@@ -378,7 +378,7 @@ export const PERSONA_GROUP_PATTERNS = [
   ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
   ["brand", /(design-md-contrast-fail|design-md-broken-ref|design-md-invalid-color|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
   ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
-  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|design-md-unquoted-hex|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
   ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
   ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
   ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],
@@ -1182,6 +1182,11 @@ export function runAuditPipeline(optsArg = {}) {
     if (opts.config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && Boolean(opts.failOnUnanalysed) !== Boolean(opts.config.failOnUnanalysed)) {
       throw new Error(`failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}' conflicts with "failOnUnanalysed": ${Boolean(opts.config.failOnUnanalysed)}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
     }
+    if (opts.config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)) {
+      throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+    }
+    // Vendored and generated files: findings reported at Finish unless --gate-vendored / config "gateVendored": true.
+    const gateVendored = opts.gateVendored !== undefined && opts.gateVendored !== null ? Boolean(opts.gateVendored) : opts.config?.gateVendored === true;
     const earlyRuleSet = reqRuleSetEarly || parseRuleSet(opts.config?.ruleSet);
     const cfgIgnoredEarly = ignoreMatcher(opts.config || null);
     const cfgDirEarly = opts.config?.path ? dirname(opts.config.path) : target;
@@ -1208,6 +1213,9 @@ export function runAuditPipeline(optsArg = {}) {
       ruleSet: earlyRuleSet,
       jobs: opts.jobs,
       cacheDir: opts.cacheDir || null,
+      // The hook phase only detects vendored files; their findings are demoted below, over every scanner's findings.
+      gateVendored,
+      vendoredDetectOnly: true,
       ...(reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null ? { maxFileBytes: reqMaxBytesEarly } : {}),
     };
     // C5: with --jobs > 1 the per-file hook phase starts now in worker threads and runs while this thread does the
@@ -1673,7 +1681,7 @@ export function runAuditPipeline(optsArg = {}) {
     const gateProfile = opts.profile || cfg?.profile || opts.defaultProfile || "strict";
     const cfgIgnored = ignoreMatcher(cfg);
     const cfgDir = cfg?.path ? dirname(cfg.path) : target;
-    const profiled = applyConfigRules(
+    let profiled = applyConfigRules(
       applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet }),
       cfg
     ).filter((f) => {
@@ -1681,6 +1689,19 @@ export function runAuditPipeline(optsArg = {}) {
       const relCfg = relative(cfgDir, resolve(target, String(f.file))).replace(/\\/g, "/");
       return !(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
     });
+    // Vendored and generated files (found by the hook phase, keyed relative to the scanned directory): every scanner's
+    // findings in them move to Finish after the profile and config levels; --changed-lines keeps a changed file that
+    // had no marker at the merge base gating, and a locked config setting holds the findings it covers. The files are
+    // listed in files.vendored.
+    const vendored = new Map();
+    for (const [rel, entry] of hookRes.vendoredFiles || []) {
+      const key = relScopedFile(rel);
+      vendored.set(key, { ...entry, path: key });
+    }
+    if (changedLineMap) markVendoredInDiff(vendored, changedLineMap);
+    const vendoredDemotion = applyVendoredDemotion(profiled, vendored, { config: cfg });
+    profiled = vendoredDemotion.findings;
+    Object.assign(hookRes.files, vendoredFilesSection(vendored, vendoredDemotion.moved));
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
     const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, {
       allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
@@ -2159,6 +2180,8 @@ export function renderCheckSummary(summary) {
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
+    // Vendored and generated files: one line, so moving their findings to Finish is never silent.
+    if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
   const findings = summary.ciFindings || [];
@@ -2217,6 +2240,7 @@ export function renderAuditMarkdown(summary) {
     `- **Pipeline Status:** ${summary.passed ? "PASS" : "FAIL"}`,
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
+    ...(summary.files?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdInline(formatVendoredSummary(summary.files).replace(/^Vendored: /, ""))}`] : []),
     "",
     "## Codebase Tokens & Drift",
     "",
@@ -2337,8 +2361,8 @@ async function runSelfTest() {
     selfTest = await import("./audit-pipeline-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-pipeline-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf audit --self-test needs audit-pipeline-selftest.mjs next to audit-pipeline.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf audit --self-test needs audit-pipeline-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     PIPELINE_MODULE_URL: import.meta.url,
@@ -2399,6 +2423,7 @@ const PIPELINE_CLI_OPTIONS = {
   "fail-on-new": { type: "boolean", default: false },
   "fail-on-soft-skip": { type: "boolean", default: false },
   "fail-on-unanalysed": { type: "boolean", default: false },
+  "gate-vendored": { type: "boolean", default: false },
   "fail-on-unused-ignores": { type: "boolean", default: false },
   cache: { type: "boolean", default: false },
   "cache-dir": { type: "string" },
@@ -2435,7 +2460,7 @@ function main() {
 
   if (values.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--gate-vendored] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
         "--findings-ndjson writes every finding, one JSON object per line. JSON summaries (--json, --out) list the first 1000 findings (Floor first) and add `truncated: {total, included}` beyond that; --max-findings-in-summary <n> moves the cap, 0 disables it.\n" +
         "--changed-lines <git-ref> gates only findings on lines added or modified since the merge base of <git-ref> and HEAD (working tree and untracked files included); other findings stay in every output as scope \"pre-existing\" and do not fail the run.\n" +
         "--jobs <n|auto> scans files in n worker threads (auto = one per 200 files, at most 4 and at most cores - 1; default 1); findings are identical to the sequential run.\n" +
@@ -2657,6 +2682,7 @@ function main() {
     failOnNew: values["fail-on-new"],
     failOnSoftSkip: values["fail-on-soft-skip"],
     failOnUnanalysed: values["fail-on-unanalysed"] ? true : undefined,
+    gateVendored: values["gate-vendored"] ? true : undefined,
     failOn,
     sarifMaxResults,
     findingsNdjsonPath: values["findings-ndjson"],

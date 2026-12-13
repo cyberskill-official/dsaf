@@ -41,7 +41,7 @@ Behavior matches the command-line tool ([Configuration & Policy](configuration.m
 
 ### Typed `AuditOptions`
 
-`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, `jobs`, `maxFileSize`, `maxFileBytes`, `allowSoftSkip`, `failOnNew`, `failOnSoftSkip`, `failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `changed`, `ratchetTolerance`, `crossOsRatchet`, `findingsNdjsonPath`, `cacheDir`, and the output paths listed above.
+`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `gateVendored` (findings in vendored or generated files gate like authored code; default: reported at Finish and listed in `files.vendored`), `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, `jobs`, `maxFileSize`, `maxFileBytes`, `allowSoftSkip`, `failOnNew`, `failOnSoftSkip`, `failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `changed`, `ratchetTolerance`, `crossOsRatchet`, `findingsNdjsonPath`, `cacheDir`, and the output paths listed above.
 
 Other `dsaf audit` flags are accepted in camelCase through the index signature and are outside the stability promise below (for example `scopeNew`). Runtime checks (`url`) launch a browser and require Playwright to be installed by the caller.
 

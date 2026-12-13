@@ -1,0 +1,4 @@
+:root {
+  --color-on-primary: #ffffff;
+  --color-primary: var(--brand-600);
+}

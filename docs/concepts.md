@@ -23,7 +23,7 @@ In addition to architectural topology, `dsaf recon` identifies the product's pri
 
 ## 3. Three-tier enforcement model (`Floor`, `Reflex`, `Finish`)
 
-Every one of DSAF's 168 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
+Every one of DSAF's 172 rules belongs to an operational tier ([Rule Reference](rules-reference.md)):
 
 | Tier | Default severity | Can it be waived? | Role in quality gates |
 |---|---|---|---|
@@ -39,6 +39,10 @@ Every one of DSAF's 168 rules belongs to an operational tier ([Rule Reference](r
 - **`wcag21-aa`:** Same baseline as `wcag22-aa`, excluding criteria introduced specifically in WCAG 2.2 (such as Focus Not Obscured (Minimum) `2.4.11` and Target Size (Minimum) `2.5.8` checks where mapped).
 - **`design-system`:** Enforces everything in `wcag22-aa` plus design system governance, token contrast, React Server Component barrel safety, and engineering hygiene rules.
 - **`strict`:** Enforces every Floor rule across the entire catalog alongside `axe-core` best-practice rules.
+
+### Vendored and generated files
+
+A file that declares itself vendored or generated (a `DO NOT EDIT`, `@generated` or `auto-generated` marker in a comment of its first 10 lines, or a path in the `vendored` key of `dsaf.config.json`) is still analysed, and its findings are still listed, but at `Finish` with `demotedBy: "vendored:<marker>"`, so a copy of upstream code nobody edits by hand does not fail the gate. The file is listed in `files.vendored` and the text summary says how many findings were moved. This holds under every profile, `strict` included; `--gate-vendored` (or `"gateVendored": true`) makes these files gate like authored code. A finding that a locked config setting covers (`profile`, `allowFloorWaivers` or its rule in `locked`) keeps its tier unless that config locks the vendored decision too. See [Vendored and generated files](configuration.md#vendored-and-generated-files).
 
 ## 4. Four-vertex design system triangulation
 

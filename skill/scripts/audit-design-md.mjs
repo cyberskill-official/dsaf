@@ -172,6 +172,8 @@ function findYamlColonIndex(line) {
 }
 
 const MAX_YAML_DEPTH = 64;
+// A block mapping value that is only a hex color token, left in the line once a trailing ` # comment` is stripped.
+const UNQUOTED_HEX_VALUE_RE = /^#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})$/;
 
 // `dup` ({ path, line, out }) collects keys repeated inside a flow map such as `{ a: 1, a: 2 }` (dsaf/design-md-duplicate-key).
 function parseYamlScalar(rawVal, depth = 0, dup = null) {
@@ -240,6 +242,9 @@ function parseYamlLines(lines, startLineOffset = 2) {
   // dsaf/design-md-duplicate-key: a key repeated within one mapping. Each mapping (and each list item's map) keeps its
   // own `seen` table, so the same key in sibling maps or in different list items is not a duplicate.
   const duplicateKeys = [];
+  // dsaf/design-md-unquoted-hex: `key: #1b2a33` without quotes. Strict YAML reads ` #...` as a comment, so the value is
+  // empty; the value stays empty here and parseDesignMd reads it as the color where a color is expected.
+  const unquotedHex = [];
 
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
@@ -339,6 +344,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
           }
         } else {
           if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw, 0, { path: `${itemPath}.${k}`, line: ent.lineNo, out: duplicateKeys });
+          if (k && !DANGEROUS_KEYS.has(k) && UNQUOTED_HEX_VALUE_RE.test(valRaw)) unquotedHex.push({ path: `${itemPath}.${k}`, line: ent.lineNo, value: valRaw });
           i++;
         }
         if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
@@ -404,6 +410,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
         }
       } else {
         if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw, 0, { path: childPath, line: ent.lineNo, out: duplicateKeys });
+        if (key && !DANGEROUS_KEYS.has(key) && UNQUOTED_HEX_VALUE_RE.test(valRaw)) unquotedHex.push({ path: childPath, line: ent.lineNo, value: valRaw });
         i++;
       }
     }
@@ -415,6 +422,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
     data: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {},
     keyLineMap,
     duplicateKeys,
+    unquotedHex,
   };
 }
 
@@ -782,6 +790,7 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
   const mergedData = {};
   const mergedLines = new Map();
   const duplicateKeys = [];
+  const unquotedHex = [];
   const guessedColorRanges = [];
   let blockCount = 0;
   for (const blk of blocks) {
@@ -797,6 +806,7 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
         if (!mergedLines.has(kp)) mergedLines.set(kp, ln);
       }
       duplicateKeys.push(...parsed.duplicateKeys);
+      unquotedHex.push(...parsed.unquotedHex);
     } else {
       const headingCat = inferHeadingYamlCategory(enclosing?.title);
       const targetCat = headingCat || "colors";
@@ -809,9 +819,10 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
         if (!mergedLines.has(prefixed)) mergedLines.set(prefixed, ln);
       }
       for (const d of parsed.duplicateKeys) duplicateKeys.push({ ...d, path: `${targetCat}.${d.path}` });
+      for (const u of parsed.unquotedHex) unquotedHex.push({ ...u, path: `${targetCat}.${u.path}` });
     }
   }
-  return { mergedData, mergedLines, blockCount, duplicateKeys, guessedColorRanges };
+  return { mergedData, mergedLines, blockCount, duplicateKeys, unquotedHex, guessedColorRanges };
 }
 
 function stripTrailingHeadingHashes(s) {
@@ -1103,9 +1114,9 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
 
 export function parseDesignMd(markdownText) {
   const { hasFrontmatter, yamlLines, bodyText, bodyStartLine } = splitFrontmatter(markdownText);
-  const { data: frontmatterRaw, keyLineMap: fmLines, duplicateKeys: fmDuplicateKeys } = hasFrontmatter
+  const { data: frontmatterRaw, keyLineMap: fmLines, duplicateKeys: fmDuplicateKeys, unquotedHex: fmUnquotedHex } = hasFrontmatter
     ? parseYamlLines(yamlLines, 2)
-    : { data: {}, keyLineMap: new Map(), duplicateKeys: [] };
+    : { data: {}, keyLineMap: new Map(), duplicateKeys: [], unquotedHex: [] };
 
   const { headings, numberedSections } = parseMarkdownSections(bodyText, bodyStartLine);
   const interleaved = extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings);
@@ -1115,6 +1126,25 @@ export function parseDesignMd(markdownText) {
   const keyLineMap = new Map(fmLines);
   for (const [kp, ln] of interleaved.mergedLines.entries()) {
     if (!keyLineMap.has(kp)) keyLineMap.set(kp, ln);
+  }
+  // dsaf/design-md-unquoted-hex: where a color is expected (a `colors` entry, a color-typed component property), an
+  // unquoted hex that strict YAML reads as a comment is read as the color it spells. Every occurrence is reported; the
+  // last one of a key gives the value, as the last duplicate does elsewhere in this parser.
+  const unquotedHexColors = [];
+  const unquotedHexLast = new Map();
+  for (const u of [...fmUnquotedHex, ...interleaved.unquotedHex]) {
+    const last = u.path.split(".").pop();
+    const isColorPath = /^colors\./.test(u.path) ? !COLOR_META_KEY_RE.test(last) : /^components\./.test(u.path) && COMPONENT_COLOR_PROPS.has(last);
+    if (!isColorPath) continue;
+    unquotedHexColors.push(u);
+    unquotedHexLast.set(u.path, u);
+  }
+  for (const u of unquotedHexLast.values()) {
+    const keys = u.path.split(".");
+    let node = rawFm;
+    for (const k of keys.slice(0, -1)) node = node && typeof node === "object" && !Array.isArray(node) && hasOwn(node, k) ? node[k] : undefined;
+    const leaf = keys[keys.length - 1];
+    if (node && typeof node === "object" && !Array.isArray(node) && node[leaf] === "") node[leaf] = u.value;
   }
 
   const { resolved: fm, resolvedAliases, unresolvedAliases, circularAliases } = resolveFrontmatterAliases(rawFm, keyLineMap);
@@ -1200,6 +1230,7 @@ export function parseDesignMd(markdownText) {
     bodyText,
     keyLineMap: effectiveKeyLines,
     duplicateKeys: [...fmDuplicateKeys, ...interleaved.duplicateKeys],
+    unquotedHexColors,
     tableDuplicates,
     guessedColorRanges: interleaved.guessedColorRanges,
   };
@@ -2265,6 +2296,17 @@ export function auditDesignMd(targetPath, opts = {}) {
       message: `Color '${td.label}' is defined twice in the same table: ${td.hex} here and ${td.firstHex} at line ${td.firstLine}. Keep one value or give the second row its own name.`,
     });
   }
+  for (const uh of parsed.unquotedHexColors) {
+    findings.push({
+      file: displayFile,
+      line: uh.line || 1,
+      ruleId: "dsaf/design-md-unquoted-hex",
+      tier: "reflex",
+      severity: "warning",
+      path: uh.path,
+      message: `Unquoted hex color at '${uh.path}': ${uh.value}. YAML reads an unquoted ' #' as the start of a comment, so other DESIGN.md tools see no value here; DSAF reads it as ${uh.value}. Write it quoted: "${uh.value}".`,
+    });
+  }
   for (const refErr of externalRefErrors) {
     findings.push({
       file: refErr.file || displayFile,
@@ -2931,8 +2973,8 @@ async function runSelfTest() {
     selfTest = await import("./audit-design-md-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-design-md-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf design-md --self-test needs audit-design-md-selftest.mjs next to audit-design-md.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf design-md --self-test needs audit-design-md-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     DESIGN_MD_MODULE_URL: import.meta.url,

@@ -1,0 +1,15 @@
+{
+  "$description": "A typography composite whose fontWeight sub-value is outside 1-1000.",
+  "type": {
+    "body": {
+      "$type": "typography",
+      "$value": {
+        "fontFamily": "Inter",
+        "fontSize": "16px",
+        "fontWeight": 1200,
+        "letterSpacing": "0px",
+        "lineHeight": 1.5
+      }
+    }
+  }
+}

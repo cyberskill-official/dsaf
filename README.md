@@ -14,7 +14,7 @@
 
 **DSAF** is the **Design System Audit Framework** — an end-to-end, zero-dependency framework for auditing design systems, design tokens, component adoption, visual craft, and live accessibility across web front ends. Run it directly from your terminal, inside AI coding agents as an agent skill and Model Context Protocol (MCP) server, or as an automated quality gate on pull requests.
 
-Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.6` ships **168 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
+Static analysis runs purely on source files using Node.js 20 or later with zero third-party npm runtime dependencies. Optional browser verification (`dsaf runtime`, `--url`, `--storybook`) uses Playwright and `axe-core` when present in your environment. Version `v2026.12.6` ships **172 audit rules** ([rule reference](docs/rules-reference.md)), **31 command-line interface commands** (`dsaf help`), **16 Model Context Protocol tools**, and **33 versioned JSON Schemas**.
 
 Explore before installing: [Documentation Site](https://dsaf.cyberskill.world/) · [Sample HTML Audit Report](https://dsaf.cyberskill.world/demo/sample-report.html) · [Interactive Preview Shell Demo](https://dsaf.cyberskill.world/demo/preview-shell.html)
 
@@ -275,7 +275,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and safe replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
 | `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
-| `dsaf integrity` | Run skill payload integrity checks and embedded self-tests. |
+| `dsaf integrity` | Run skill payload integrity checks and the self-tests (the full set runs from a repository checkout). |
 
 ### Design systems, tokens, and component adoption
 
@@ -327,7 +327,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 - **Guides:** [Getting Started](docs/getting-started.md) · [Core Concepts & Architecture](docs/concepts.md) · [Design System & Token Auditing](docs/design-system-auditing.md) · [Browser Verification & Visual Craft](docs/browser-verification.md) · [AI Coding Agents & Model Context Protocol](docs/ai-agents.md)
 - **Governance & Automation:** [Configuration & Policy](docs/configuration.md) · [Custom Rules](docs/custom-rules.md) · [Exit Codes & Coverage](docs/exit-codes.md) · [Continuous Integration Recipes](docs/ci-recipes.md) · [Network & Privacy](docs/network-and-privacy.md)
-- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (168 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
+- **Reference:** [Command-Line Reference](docs/cli-reference.md) · [Rule Reference (172 Rules)](docs/rules-reference.md) · [Node.js Programmatic API](docs/api.md) · [JSON Schemas (33 Contracts)](docs/schemas.md) · [Benchmarks & Accuracy](docs/benchmarks.md)
 - **Contributing & Releases:** [Writing a Rule](docs/writing-a-rule.md) · [Releasing & Compatibility](docs/releasing.md) · [Release Notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **Support:** [Support Guide](SUPPORT.md) · [Issues](https://github.com/cyberskill-official/dsaf/issues) · [Buy Me a Coffee](https://buymeacoffee.com/cyberskill)
 
@@ -335,7 +335,7 @@ Browse the full documentation site at **[dsaf.cyberskill.world](https://dsaf.cyb
 
 ## Development
 
-The published npm package (`package.json#files`) ships only `bin/`, `skill/`, `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
+The published npm package (`package.json#files`) ships only `bin/`, `skill/` (without the `skill/scripts/*-selftest.mjs` self-test suites), `schemas/`, `README.md`, `RELEASE_NOTES.md`, and `LICENSE`. Repository-only directories (`docs/`, `scripts/`, `benchmarks/`, `fixtures/`, `examples/`, `plugins/`, `tests/`) remain in Git so documentation links inside `docs/` resolve on GitHub and the documentation site rather than inside `node_modules/`.
 
 Run the full integrity suite (roughly eight minutes on a recent laptop, Node.js 20 or later, zero install required) and the offline paired prompt evaluations from a clone:
 

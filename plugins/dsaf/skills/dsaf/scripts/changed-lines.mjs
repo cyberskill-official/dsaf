@@ -185,7 +185,21 @@ export function gitChangedLines(dir, baseRef) {
     else files.set(p, { status: "modified", lines: added.get(p) || new Set() });
   }
   for (const p of untracked.out.split("\0")) if (p) files.set(p, { status: "untracked", lines: "all" });
-  return { baseRef: ref, mergeBase, files };
+  const result = { baseRef: ref, mergeBase, files };
+  // The first `maxBytes` bytes of a file as it was at the merge base (path as in `files`, or a renamed file's `from`),
+  // or null when it did not exist there or cannot be read. Not enumerable: it never reaches a serialised report.
+  Object.defineProperty(result, "readBaseHead", {
+    enumerable: false,
+    value: (relPath, maxBytes = 2048) => {
+      const rel = String(relPath || "");
+      if (!rel || rel.includes("\0")) return null;
+      const res = runSafeGit(rootAbs, ["-c", "core.quotePath=false", "show", "--no-textconv", `${mergeBase}:./${rel}`], { maxBuffer: 64 * 1024 * 1024 });
+      if (res.error || res.status !== 0 || res.stdout == null) return null;
+      const buf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(String(res.stdout), "utf8");
+      return buf.subarray(0, maxBytes).toString("utf8");
+    },
+  });
+  return result;
 }
 
 /** Longest span, in lines, given to one element or declaration. */

@@ -7,9 +7,9 @@ editLink: false
 
 # Rule Reference — Design System Audit Framework
 
-This page is generated directly from the rule catalog in code. It lists 168 rules across three enforcement tiers: 89 Floor (blocking), 61 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
+This page is generated directly from the rule catalog in code. It lists 172 rules across three enforcement tiers: 91 Floor (blocking), 63 Reflex (warning), and 18 Finish (advisory). The overview tables summarize each rule, and [rule details](#rule-details) documents its rationale, Web Content Accessibility Guidelines (WCAG) basis, configuration options, waiver rules, and examples.
 
-## Floor rules — blocking gate failures (89)
+## Floor rules — blocking gate failures (91)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Error / Exit 1**
 
@@ -61,7 +61,9 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/dtcg-circular-ref`](#dtcg-circular-ref) | `error` | `tokens`, `design-md` | `always` | Circular DTCG token reference detected. **Fix:** Break alias/$ref cycles in your W3C DTCG token graph. |
 | [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60). |
 | [`dsaf/dtcg-invalid-color`](#dtcg-invalid-color) | `error` | `tokens` | `always` | DTCG color token value cannot be parsed as a color. **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex. |
+| [`dsaf/dtcg-invalid-composite`](#dtcg-invalid-composite) | `error` | `tokens` | `always` | DTCG composite token has a missing or wrongly typed sub-value. **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type. |
 | [`dsaf/dtcg-invalid-dimension`](#dtcg-invalid-dimension) | `error` | `tokens` | `always` | DTCG dimension token value is not a dimension. **Fix:** Use a number with a unit ("16px", "1rem"), 0, or a DTCG dimension object { value: &lt;number>, unit: "px" \| "rem" }. |
+| [`dsaf/dtcg-invalid-font-weight`](#dtcg-invalid-font-weight) | `error` | `tokens` | `always` | DTCG font weight is outside 1-1000 or not a DTCG weight keyword. **Fix:** Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight. |
 | [`dsaf/dtcg-type-mismatch`](#dtcg-type-mismatch) | `error` | `tokens` | `always` | DTCG alias points at a token of a different $type. **Fix:** Point the alias at a token of the same $type, or change the token's $type to match its target. |
 | [`dsaf/dtcg-unresolved-ref`](#dtcg-unresolved-ref) | `error` | `tokens`, `design-md` | `always` | Unresolved DTCG token alias or $ref. **Fix:** Point token aliases to an existing token path in the token set. |
 | [`dsaf/floor-waiver-rejected`](#floor-waiver-rejected) | `error` | `css`, `jsx`, `html`, `tokens`, `config` | `always` | Attempted inline waiver on a Floor rule (inline dsaf-ignore cannot waive Floor rules). **Fix:** Fix the Floor defect directly; inline dsaf-ignore cannot waive Floor rules. Central waivers in .dsaf/waivers.json require allowFloorWaivers: true in dsaf.config.json, owner, approvedBy, and a non-expired expires date. |
@@ -70,7 +72,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/no-hidden-at-rest`](#no-hidden-at-rest) | `error` | `css`, `jsx`, `html` | `always` | Reveal container ships invisible (opacity: 0) at rest. **Fix:** Render visible by default and gate reveal hiding behind .js or @starting-style. |
 | [`dsaf/no-hover-on-disabled`](#no-hover-on-disabled) | `error` | `css`, `jsx`, `html` | `always` | Hover styles apply to disabled interactive controls. **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or use Tailwind enabled:hover:*. |
 | [`dsaf/no-layout-transition`](#no-layout-transition) | `error` | `css`, `jsx`, `html` | `always` | Animating layout geometry property (width, height, top, left). **Fix:** Animate transform or opacity instead of layout-reflow properties. |
-| [`dsaf/no-outline-none-naked`](#no-outline-none-naked) | `error` | `css`, `jsx`, `html` | `always` | Focus outline removed without visible replacement ring. **Fix:** Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring. |
+| [`dsaf/no-outline-none-naked`](#no-outline-none-naked) | `error` | `css`, `jsx`, `html` | `always` | Focus outline removed without visible replacement ring. **Fix:** Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus. |
 | [`dsaf/no-transition-all`](#no-transition-all) | `error` | `css`, `jsx`, `html` | `always` | Disallowed transition: all / transition-all. **Fix:** Transition explicit GPU-composited properties (opacity, transform, colors) instead of all. |
 | [`dsaf/registry-schema-invalid`](#registry-schema-invalid) | `error` | `config` | `modeS` | Component registry.json fails schema invariants or references unsafe file paths. **Fix:** Ensure registry.json defines name and items[] with name/type/files[] using safe repo-relative paths. |
 | [`dsaf/regression-detected`](#regression-detected) | `error` | `config` | `always` | Audit scorecard regressed against baseline. **Fix:** Resolve scorecard or floor regressions reported in audit-diff before merging. |
@@ -105,7 +107,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/runtime-zoom-200-clip`](#runtime-zoom-200-clip) | `error` | `css`, `jsx`, `html` | `always` | Page overflows horizontally or clips interactive controls at WCAG 1.4.4 200% font-size zoom. **Fix:** Use rem/em fluid layouts instead of fixed px widths/heights so content reflows cleanly when root font size doubles to 32px. |
 | [`dsaf/token-syntax-contrast`](#token-syntax-contrast) | `error` | `tokens` | `always` | Syntax punctuation token fails WCAG 2.2 AA (4.5:1) contrast. **Fix:** Raise syntax-punctuation / code-punctuation contrast against code and page surfaces to >= 4.5:1 in Light and Dark. |
 
-## Reflex rules — warnings requiring review or waiver (61)
+## Reflex rules — warnings requiring review or waiver (63)
 
 Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Warning**
 
@@ -129,7 +131,9 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/design-md-duplicate-key`](#design-md-duplicate-key) | `warning` | `design-md` | `always` | DESIGN.md key defined twice in the same YAML mapping or color table. **Fix:** Keep one definition of the key, or rename the second one; YAML parsers disagree on which duplicate wins. |
 | [`dsaf/design-md-missing-primary`](#design-md-missing-primary) | `warning` | `design-md` | `always` | DESIGN.md colors define no primary color. **Fix:** Add a `primary` entry under `colors:` (the DESIGN.md spec's main brand/action color), or name the existing brand color `primary`. |
 | [`dsaf/design-md-token-like-ignored`](#design-md-token-like-ignored) | `warning` | `design-md` | `always` | Token-like hex or CSS dimension literal placed under an unrecognized DESIGN.md YAML key. **Fix:** Move color/dimension values into colors, spacing, rounded, or typography token groups. |
+| [`dsaf/design-md-unquoted-hex`](#design-md-unquoted-hex) | `warning` | `design-md` | `always` | DESIGN.md hex color written without quotes, which YAML reads as a comment. **Fix:** Quote the value (`primary: "#1b2a33"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value. |
 | [`dsaf/disabled-cursor`](#disabled-cursor) | `warning` | `css`, `jsx`, `html` | `always` | Disabled control displays cursor: pointer. **Fix:** Use cursor: default or cursor: not-allowed on :disabled / [aria-disabled='true'] controls. |
+| [`dsaf/dtcg-invalid-name`](#dtcg-invalid-name) | `warning` | `tokens` | `always` | DTCG token or group name contains ".", "{" or "}", or is an undefined $-property. **Fix:** Rename the token or group without ".", "{" or "}", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions. |
 | [`dsaf/dtcg-legacy-key`](#dtcg-legacy-key) | `warning` | `tokens` | `always` | Legacy un-prefixed value/type key mixed into a DTCG token file. **Fix:** Rename "value" to "$value" and "type" to "$type"; DTCG tools ignore keys without the $ prefix. |
 | [`dsaf/dtcg-missing-type`](#dtcg-missing-type) | `warning` | `tokens` | `always` | DTCG token has no $type on itself or any ancestor group. **Fix:** Add "$type" to the token or to its group so tools know how to validate and transform the value. |
 | [`dsaf/duplicate-animation-lib`](#duplicate-animation-lib) | `warning` | `config`, `jsx` | `modeS` | Multiple competing runtime animation libraries declared in the same design system package. **Fix:** Standardize on a single motion library (or CSS motion tokens) to keep bundle weight and timing consistent. |
@@ -138,11 +142,11 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/important-override`](#important-override) | `warning` | `css`, `jsx`, `html` | `always` | !important specificity override detected. **Fix:** Resolve specificity via layers/tokens or document concrete waiver reason. |
 | [`dsaf/motion-raw-timing`](#motion-raw-timing) | `warning` | `css`, `jsx` | `always` | Raw transition/animation duration or cubic-bezier timing literal used where motion tokens exist. **Fix:** Replace hardcoded transition/animation durations and easings with semantic var(--motion-*) / var(--duration-*) tokens. |
 | [`dsaf/multipage-inconsistency`](#multipage-inconsistency) | `warning` | `jsx`, `html` | `always` | Color palette, typography scale, radius, or spacing diverges across audited routes. **Fix:** Share canonical semantic tokens and typography/spacing scales uniformly across routes. |
-| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
+| [`dsaf/named-color`](#named-color) | `warning` | `css`, `html` | `always` | Named CSS color (red, blue, ...) used as a value outside token definitions. **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason. |
 | [`dsaf/new-drift-finding`](#new-drift-finding) | `warning` | `config` | `always` | New unbaselined design system or UI drift finding introduced relative to baseline. **Fix:** Resolve the newly introduced drift finding or review and update the finding baseline. |
 | [`dsaf/no-classname-clobber`](#no-classname-clobber) | `warning` | `jsx` | `always` | Component accepts className prop but renders static className. **Fix:** Merge incoming className with component defaults instead of overwriting caller classes. |
 | [`dsaf/no-component-color-override`](#no-component-color-override) | `warning` | `jsx` | `dsComponents` | Direct color class or inline style overrides imported DS component. **Fix:** Use documented DS component variants/props rather than overriding colors externally. |
-| [`dsaf/no-dark-variant-override`](#no-dark-variant-override) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Local Tailwind dark:* color override bypasses semantic tokens. **Fix:** Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities. |
+| [`dsaf/no-dark-variant-override`](#no-dark-variant-override) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Tailwind dark:* color utility set to a raw palette color or literal. **Fix:** Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported. |
 | [`dsaf/no-physical-properties`](#no-physical-properties) | `warning` | `css`, `jsx`, `html` | `rtl` | Physical directional CSS/Tailwind property used in RTL-aware context. **Fix:** Replace left/right physical properties with logical inline-start/end equivalents (ms-/me-/ps-/pe-/start-/end-). |
 | [`dsaf/no-spectral-tailwind-color`](#no-spectral-tailwind-color) | `warning` | `css`, `jsx`, `html` | `semanticTokens` | Raw Tailwind spectral palette utility used where semantic tokens exist. **Fix:** Replace raw spectral utilities (e.g., bg-red-500, text-slate-600) with semantic design tokens. |
 | [`dsaf/no-unguarded-ime-keydown`](#no-unguarded-ime-keydown) | `warning` | `jsx`, `html` | `always` | Keydown handler for Enter/Escape/Tab lacks IME composition guard. **Fix:** Check event.isComposing or event.keyCode === 229 before acting on Enter, Escape, or Tab. |
@@ -166,7 +170,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/tailwind-arbitrary`](#tailwind-arbitrary) | `warning` | `css`, `jsx`, `html` | `always` | Tailwind arbitrary hex/px bracket utility. **Fix:** Promote repeated values into @theme tokens instead of arbitrary brackets. |
 | [`dsaf/tailwind-theme-contract`](#tailwind-theme-contract) | `warning` | `css`, `jsx`, `html` | `always` | Tailwind v4 utility has no @theme variable in the namespace that generates it. **Fix:** Declare the value under its Tailwind v4 namespace in @theme (--color-*, --spacing-*, --radius-*, --text-*) or use a utility the theme defines. |
 | [`dsaf/token-cvd-indistinct`](#token-cvd-indistinct) | `warning` | `tokens`, `design-md` | `always` | Semantic status or chart colors collapse under Machado 2009 color-vision deficiency simulation (ΔE &lt; 8). **Fix:** Shift hue/lightness separation (e.g. emerald-teal vs red, brighter yellow/amber) so protanopia and deuteranopia ΔE >= 8. |
-| [`dsaf/token-role-mismatch`](#token-role-mismatch) | `warning` | `jsx`, `html` | `semanticTokens` | Semantic token utility applied to mismatched CSS property role. **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. |
+| [`dsaf/token-role-mismatch`](#token-role-mismatch) | `warning` | `jsx`, `html` | `semanticTokens` | Semantic token utility applied to mismatched CSS property role. **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a background or border tint at 50% opacity or less (text is reported at any opacity), an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list. |
 | [`dsaf/token-skeleton-contrast`](#token-skeleton-contrast) | `warning` | `tokens` | `always` | Skeleton loader token contrast below 1.2:1 at 0.925 pulse peak. **Fix:** Adjust skeleton token lightness so 0.925 alpha over surface clears >= 1.2:1 in Light and Dark. |
 | [`dsaf/waiver-expired`](#waiver-expired) | `warning` | `config` | `always` | A .dsaf/waivers.json entry is past its `expires` date and no longer waives anything. **Fix:** Fix the waived finding, or have the owner renew the entry with a new `expires` date, or delete the entry. |
 | [`dsaf/waiver-malformed`](#waiver-malformed) | `warning` | `css`, `jsx`, `html`, `config` | `always` | dsaf-ignore comment is malformed or names an unknown rule, so it waives nothing. **Fix:** Write `dsaf-ignore dsaf/<rule-id> -- <reason>` with exactly one rule id from the catalog (`dsaf rules --for <paths>` or `docs/rules-reference.md`). |
@@ -2908,6 +2912,54 @@ rounded:
 # Acme UI
 ```
 
+<a id="design-md-unquoted-hex"></a>
+
+### `dsaf/design-md-unquoted-hex`
+
+DESIGN.md hex color written without quotes, which YAML reads as a comment.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** YAML reads an unquoted ` #1b2a33` as a comment, so other DESIGN.md tools and exporters see an empty value where DSAF reads the intended color; quoting the hex makes every reader agree.
+- **Fix:** Quote the value (`primary: "#1b2a33"`); DSAF reads the unquoted hex as the color, but YAML and other DESIGN.md tools see an empty value.
+- **Configure:** `"rules": { "dsaf/design-md-unquoted-hex": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/design-md-unquoted-hex -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/design-md-unquoted-hex/invalid/component-border.md`):
+
+```md
+---
+name: "Acme UI"
+colors:
+  primary: "#1d4ed8"
+components:
+  card:
+    border-color:   #e5e7eb
+---
+# Acme UI
+
+A color-typed component property, unquoted and with extra spaces before the hex.
+```
+
+Valid (`tests/rules/design-md-unquoted-hex/valid/hex-outside-color-keys.md`):
+
+```md
+---
+name: "Acme UI"
+description: #brand handbook
+colors:
+  primary: "#1d4ed8"
+components:
+  card:
+    padding: 16px # was #12
+---
+# Acme UI
+
+`#brand` is not a hex color and `padding` is not a color property: YAML comments, nothing to quote.
+```
+
 <a id="disabled-cursor"></a>
 
 ### `dsaf/disabled-cursor`
@@ -3126,6 +3178,67 @@ Valid (`tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json`):
 ... (18 more lines in tests/rules/dtcg-invalid-color/valid/composite-types.tokens.json)
 ```
 
+<a id="dtcg-invalid-composite"></a>
+
+### `dsaf/dtcg-invalid-composite`
+
+DTCG composite token has a missing or wrongly typed sub-value.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.
+- **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-composite": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/dtcg-invalid-composite/invalid/border-transition.tokens.json`):
+
+```json
+{
+  "$description": "A border without style, a border whose width aliases a color token, and a transition without delay and with a cubicBezier x1 outside 0-1.",
+  "color": {
+    "$type": "color",
+    "ink": { "$value": "#0f172a" }
+  },
+  "border": {
+    "$type": "border",
+    "no-style": {
+      "$value": { "color": "#0f172a", "width": "1px" }
+    },
+    "color-width": {
+      "$value": { "color": "#0f172a", "width": "{color.ink}", "style": "solid" }
+    }
+  },
+  "transition": {
+    "$type": "transition",
+    "fade": {
+      "$value": { "duration": "200ms", "timingFunction": [1.5, 0, 0.2, 1] }
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-composite/valid/gradient-position-clamped.tokens.json`):
+
+```json
+{
+  "$description": "Gradient stops at positions below 0 and above 1. The DTCG format treats such a position as clamped to 0-1, so it is valid input.",
+  "gradient": {
+    "$type": "gradient",
+    "overshoot": {
+      "$value": [
+        { "color": "#1d4ed8", "position": -0.25 },
+        { "color": "#0f172a", "position": 0.5 },
+        { "color": "#f8fafc", "position": 1.5 }
+      ]
+    }
+  }
+}
+```
+
 <a id="dtcg-invalid-dimension"></a>
 
 ### `dsaf/dtcg-invalid-dimension`
@@ -3183,6 +3296,124 @@ Valid (`tests/rules/dtcg-invalid-dimension/valid/alias-chain.tokens.json`):
     }
   }
 }
+```
+
+<a id="dtcg-invalid-font-weight"></a>
+
+### `dsaf/dtcg-invalid-font-weight`
+
+DTCG font weight is outside 1-1000 or not a DTCG weight keyword.
+
+- **Tier:** Floor (default level `error`)
+- **Blocks the gate in profiles:** `strict`
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A font weight outside 1-1000 or a keyword the DTCG format does not define must be rejected by tools, so exporters drop the token or emit an invalid font-weight.
+- **Fix:** Use a number from 1 to 1000 or a lowercase DTCG keyword (thin, light, regular, medium, semi-bold, bold, black, ...), in a fontWeight token or a typography fontWeight.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-font-weight": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
+
+Invalid (`tests/rules/dtcg-invalid-font-weight/invalid/out-of-range.tokens.json`):
+
+```json
+{
+  "$description": "Font weights above 1000 and below 1 are outside the DTCG range.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "heavy": {
+        "$value": 1200
+      },
+      "none": {
+        "$value": 0
+      }
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-font-weight/valid/inherited-and-aliased.tokens.json`):
+
+```json
+{
+  "$description": "A group-level fontWeight $type inherited by nested children, and aliases between weights.",
+  "font": {
+    "$type": "fontWeight",
+    "weight": {
+      "base": { "$value": 400 },
+      "strong": { "$value": 700 },
+      "display": { "$value": "extra-bold" }
+    },
+    "role": {
+      "body": { "$value": "{font.weight.base}" },
+      "heading": { "$value": "{font.weight.strong}" }
+    }
+  }
+}
+```
+
+<a id="dtcg-invalid-name"></a>
+
+### `dsaf/dtcg-invalid-name`
+
+DTCG token or group name contains ".", "{" or "}", or is an undefined $-property.
+
+- **Tier:** Reflex (default level `warning`)
+- **Basis:** `design-system`
+- **Success criteria:** none (not a WCAG success-criterion failure)
+- **Maturity:** experimental · **Since:** 2026.12.7 · **Auto-fix (`dsaf fix`):** no
+- **Why:** A name with ".", "{" or "}" cannot be addressed by an alias path, and an unknown $-property is ignored by DTCG tools, so aliases break and the intended metadata is lost.
+- **Fix:** Rename the token or group without ".", "{" or "}", and keep $-prefixed keys to the properties the format defines ($value, $type, $description, $extensions, $deprecated, $ref, $extends, $schema); put tool data in $extensions.
+- **Configure:** `"rules": { "dsaf/dtcg-invalid-name": "off" }` (or `"warn"` / `"error"`)
+- **Waive:** inline `dsaf-ignore dsaf/dtcg-invalid-name -- <reason>` or a central waiver.
+
+Invalid (`tests/rules/dtcg-invalid-name/invalid/misspelled-value.tokens.json`):
+
+```json
+{
+  "$description": "A capitalised $Value next to a correct token: the misspelled key is not a DTCG property.",
+  "space": {
+    "$type": "dimension",
+    "sm": {
+      "$value": "8px"
+    },
+    "md": {
+      "$Value": "16px"
+    }
+  }
+}
+```
+
+Valid (`tests/rules/dtcg-invalid-name/valid/defined-properties.tokens.json`):
+
+```json
+{
+  "$schema": "https://www.designtokens.org/schemas/2025.10/format.json",
+  "$description": "Every defined property, $extensions with arbitrary vendor keys, names with hyphens, underscores and digits, $root, and a group-level $type inherited by children.",
+  "$extensions": {
+    "com.example.tool": {
+      "$weird": true,
+      "a.b": "{not.a.name}"
+    }
+  },
+  "color": {
+    "$type": "color",
+    "$description": "Palette",
+    "$deprecated": false,
+    "brand-blue_600": {
+      "$value": "#1d4ed8",
+      "$description": "Brand blue",
+      "$deprecated": "Use color.primary",
+      "$extensions": {
+        "org.vendor": {
+          "$custom": 1,
+          "x.y": 2
+        }
+      }
+    },
+    "accent": {
+... (22 more lines in tests/rules/dtcg-invalid-name/valid/defined-properties.tokens.json)
 ```
 
 <a id="dtcg-legacy-key"></a>
@@ -3663,7 +3894,7 @@ Named CSS color (red, blue, ...) used as a value outside token definitions.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A named color is a hard-coded color written as a word: it bypasses the token system like a hex literal, so it does not follow theme, dark-mode or brand changes.
-- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
+- **Fix:** Replace the named color with a color token (var(--color-*) or a theme variable). white and black are reported only when a project color token has exactly that value; transparent, currentColor and the CSS-wide keywords are never reported. Stylesheets, &lt;style> blocks and CSS-in-JS tagged templates (styled-components, emotion) are read; a `${...}` interpolation is never read as a color. `dsaf fix` replaces the literal with var(--token) only for an exact match to exactly one CSS custom property that is defined once, at :root or in Tailwind @theme, to a static color, and only where the literal is a plain property value in a stylesheet or a .vue, .svelte or .html &lt;style> block (not a string, comment, url(), var() fallback, token or theme block, or Sass or Less function argument); near matches need --allow-near, and every other finding is listed as skipped with the reason.
 - **Configure:** `"rules": { "dsaf/named-color": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/named-color -- <reason>` or a central waiver.
 
@@ -3816,21 +4047,22 @@ export const A = () => <Button className="w-full text-sm border">Buy</Button>;
 
 ### `dsaf/no-dark-variant-override`
 
-Local Tailwind dark:* color override bypasses semantic tokens.
+Tailwind dark:* color utility set to a raw palette color or literal.
 
 - **Tier:** Reflex (default level `warning`)
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
-- **Why:** A local dark: colour override bypasses semantic tokens, so the element drifts from the theme whenever tokens change.
-- **Fix:** Bind to semantic CSS variables / theme tokens instead of manual dark:bg-*/dark:text-*/dark:border-* utilities.
+- **Why:** A dark: colour utility set to a raw palette colour or literal (dark:bg-zinc-900, dark:text-[#111]) hard-codes the dark theme beside the tokens, so the element drifts whenever the theme changes; a dark: utility that names a token (dark:bg-muted) is not reported.
+- **Fix:** Replace dark:bg-*/dark:text-*/dark:border-* utilities whose value is a default-palette color (dark:bg-zinc-900, dark:text-white) or an arbitrary literal (dark:bg-[#111]) with a semantic token that already switches in dark mode. Token names (dark:bg-muted), var() values, palette names the project theme defines itself and the transparent/current/inherit keywords are not reported.
 - **Configure:** `"rules": { "dsaf/no-dark-variant-override": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/no-dark-variant-override -- <reason>` or a central waiver.
 
-Invalid (`tests/rules/no-dark-variant-override/invalid/dark-bg.jsx`):
+Invalid (`tests/rules/no-dark-variant-override/invalid/dark-arbitrary-literal.jsx`):
 
 ```jsx
-export const A = () => <div className="bg-surface dark:bg-surface" />;
+// expect: 3
+export const A = () => <div className="dark:bg-[#111] dark:text-[rgb(0_0_0)] dark:bg-[oklch(0.2_0.01_250)] dark:bg-[var(--surface-2)]" />;
 ```
 
 Valid (`tests/rules/no-dark-variant-override/valid/dark-in-data-attr.jsx`):
@@ -3936,20 +4168,20 @@ Focus outline removed without visible replacement ring.
 - **Success criteria:** WCAG 2.2 2.4.7 (Level AA)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** Removing the focus outline with no replacement leaves sighted keyboard users unable to see which control has focus.
-- **Fix:** Provide :focus-visible outline (>= 3:1 contrast) or explicit focus ring.
+- **Fix:** Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus.
 - **Configure:** `"rules": { "dsaf/no-outline-none-naked": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/no-outline-none-naked/invalid/background-only.css`):
+Invalid (`tests/rules/no-outline-none-naked/invalid/background-hover-only.css`):
 
 ```css
-.btn:focus { outline: none; background: var(--focus-bg); }
+.btn:hover { outline: none; background: #1d4ed8; }
 ```
 
-Valid (`tests/rules/no-outline-none-naked/valid/border-replacement.css`):
+Valid (`tests/rules/no-outline-none-naked/valid/background-color-hex.css`):
 
 ```css
-.btn:focus { outline: none; border: 2px solid var(--ring); }
+.menu-item:focus { outline: none; background-color: #1d4ed8; color: #fff; }
 ```
 
 <a id="no-physical-properties"></a>
@@ -5205,8 +5437,8 @@ Semantic token utility applied to mismatched CSS property role.
 - **Basis:** `design-system`
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
-- **Why:** Using a surface token for text (or the reverse) breaks the contrast pairing the token system guarantees.
-- **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities.
+- **Why:** Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent background and border tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.
+- **Fix:** Match surface/background tokens to bg-* and foreground/ink tokens to text-* utilities. The role comes from the last role segment of the name (surface-foreground is a text token). Not reported: a background or border tint at 50% opacity or less (text is reported at any opacity), an inverted pair on the same element (bg-foreground text-background), and a foreground-token background on a small mark (dot, thumb, caret, hairline) sized in the same class list.
 - **Configure:** `"rules": { "dsaf/token-role-mismatch": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/token-role-mismatch -- <reason>` or a central waiver.
 

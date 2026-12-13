@@ -1,0 +1,11 @@
+{
+  "$description": "Dollar-prefixed keys the format does not define: a misspelled $description on a token and a $comment on a group.",
+  "color": {
+    "$type": "color",
+    "$comment": "brand palette",
+    "blue": {
+      "$value": "#1d4ed8",
+      "$desc": "Brand blue"
+    }
+  }
+}

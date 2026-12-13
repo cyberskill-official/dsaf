@@ -24,6 +24,7 @@
   "files": [
     "bin/",
     "skill/",
+    "!skill/scripts/*-selftest.mjs",
     "schemas/",
     "README.md",
     "RELEASE_NOTES.md",

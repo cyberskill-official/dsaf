@@ -1,0 +1,12 @@
+{
+  "$description": "Numbers above 1000 and arbitrary strings on tokens that are not fontWeight are not judged as weights.",
+  "z": {
+    "$type": "number",
+    "modal": { "$value": 1200 },
+    "base": { "$value": 0 }
+  },
+  "font": {
+    "family": { "$type": "fontFamily", "$value": "Bold Sans" },
+    "label": { "$type": "string", "$value": "bolder" }
+  }
+}

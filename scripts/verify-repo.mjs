@@ -535,6 +535,16 @@ function main() {
     console.error(`ERROR: non-publishable repo path(s) leaked into npm tarball: ${leakedPackPaths.join(", ")}`);
     process.exit(1);
   }
+  // The --self-test suites are development assets, run from a repository checkout: package.json#files leaves them out.
+  const packedSelfTestSuites = packedFiles.filter((p) => /(^|\/)[^/]+-selftest\.mjs$/.test(p));
+  if (packedSelfTestSuites.length > 0) {
+    console.error(`ERROR: self-test suite(s) packed into the npm tarball (exclude them in package.json#files): ${packedSelfTestSuites.join(", ")}`);
+    process.exit(1);
+  }
+  if (!packedFiles.includes("skill/scripts/check-integrity.mjs") || !packedFiles.includes("skill/scripts/dsaf-hook.mjs")) {
+    console.error("ERROR: the self-test exclusion in package.json#files must not drop the scripts themselves");
+    process.exit(1);
+  }
 
   const verMap = [
     ["scripts/check-integrity.mjs", "INTEGRITY_VERSION = DSAF_VERSION"],
@@ -1346,6 +1356,9 @@ function main() {
     process.exit(1);
   }
   runNode(syncPluginPath, ["--check"]);
+  // The release script only runs at release time, so its own suite runs here: it covers how --release-notes
+  // turns the Unreleased section into the section of the version being released.
+  runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--self-test"]);
   runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");

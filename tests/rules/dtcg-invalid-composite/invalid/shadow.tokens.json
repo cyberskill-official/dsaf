@@ -1,0 +1,21 @@
+{
+  "$description": "Shadows: one without spread, one with a unitless blur, a layered shadow whose second layer has no color, and an inset that is not a boolean.",
+  "shadow": {
+    "$type": "shadow",
+    "no-spread": {
+      "$value": { "color": "#00000033", "offsetX": "0px", "offsetY": "1px", "blur": "2px" }
+    },
+    "unitless-blur": {
+      "$value": { "color": "#00000033", "offsetX": "0px", "offsetY": "1px", "blur": 4, "spread": "0px" }
+    },
+    "layered": {
+      "$value": [
+        { "color": "#0000001a", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px" },
+        { "offsetX": "0px", "offsetY": "4px", "blur": "8px", "spread": "0px" }
+      ]
+    },
+    "inner": {
+      "$value": { "color": "#00000033", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px", "inset": "yes" }
+    }
+  }
+}

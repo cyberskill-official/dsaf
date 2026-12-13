@@ -1,0 +1,4 @@
+/* Component API variables of a globally registered Vue component library (VaCard is not a file of this project). */
+:root {
+  --va-card-box-shadow: none;
+}

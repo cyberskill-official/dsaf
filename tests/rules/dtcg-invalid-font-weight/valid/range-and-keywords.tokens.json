@@ -1,0 +1,51 @@
+{
+  "$description": "Weights 1 and 1000, a fractional weight, every DTCG keyword alias, an alias, and a typography fontWeight given as a keyword and as an alias.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "min": { "$value": 1 },
+      "max": { "$value": 1000 },
+      "fraction": { "$value": 450.5 },
+      "thin": { "$value": "thin" },
+      "hairline": { "$value": "hairline" },
+      "extra-light": { "$value": "extra-light" },
+      "ultra-light": { "$value": "ultra-light" },
+      "light": { "$value": "light" },
+      "normal": { "$value": "normal" },
+      "regular": { "$value": "regular" },
+      "book": { "$value": "book" },
+      "medium": { "$value": "medium" },
+      "semi-bold": { "$value": "semi-bold" },
+      "demi-bold": { "$value": "demi-bold" },
+      "bold": { "$value": "bold" },
+      "extra-bold": { "$value": "extra-bold" },
+      "ultra-bold": { "$value": "ultra-bold" },
+      "black": { "$value": "black" },
+      "heavy": { "$value": "heavy" },
+      "extra-black": { "$value": "extra-black" },
+      "ultra-black": { "$value": "ultra-black" },
+      "strong": { "$value": "{font.weight.bold}" }
+    }
+  },
+  "type": {
+    "$type": "typography",
+    "body": {
+      "$value": {
+        "fontFamily": ["Inter", "sans-serif"],
+        "fontSize": "16px",
+        "fontWeight": "regular",
+        "letterSpacing": "0px",
+        "lineHeight": 1.5
+      }
+    },
+    "heading": {
+      "$value": {
+        "fontFamily": "Inter",
+        "fontSize": "24px",
+        "fontWeight": "{font.weight.semi-bold}",
+        "letterSpacing": "-0.5px",
+        "lineHeight": 1.2
+      }
+    }
+  }
+}

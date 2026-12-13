@@ -1,0 +1,15 @@
+{
+  "$description": "Tokens Studio exports put $themes and $metadata at the document root; they are tolerated there.",
+  "$themes": [],
+  "$metadata": {
+    "tokenSetOrder": ["core"]
+  },
+  "core": {
+    "space": {
+      "$type": "dimension",
+      "sm_2": {
+        "$value": "8px"
+      }
+    }
+  }
+}

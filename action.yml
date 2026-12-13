@@ -33,6 +33,10 @@ inputs:
     description: "Optional git ref, e.g. origin/main on a pull request. Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD fail the gate; the others are reported as pre-existing. Needs actions/checkout with fetch-depth: 0; available since 2026.12.6. Empty audits every line."
     required: false
     default: ""
+  gate-vendored:
+    description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated or auto-generated marker in a comment of their first 10 lines, or config vendored globs) like authored code. Default false: they are reported at Finish and listed in files.vendored. Read by dsaf since 2026.12.7; an older dsaf-version ignores it."
+    required: false
+    default: "false"
   extra-reports:
     description: "Also write junit.xml, gl-code-quality-report.json, metrics.json and wcag-summary.md into out-dir (needs dsaf >= 2026.12)"
     required: false
@@ -102,6 +106,7 @@ runs:
         DSAF_GATE_PROFILE: ${{ inputs.profile }}
         DSAF_RULE_SET: ${{ inputs.rule-set }}
         DSAF_CHANGED_LINES: ${{ inputs.changed-lines }}
+        DSAF_GATE_VENDORED: ${{ inputs.gate-vendored }}
         DSAF_EXTRA_REPORTS: ${{ inputs.extra-reports }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -381,6 +386,9 @@ runs:
           fi
           if [ -n "${DSAF_CHANGED_LINES:-}" ]; then
             ARGS+=(--changed-lines "$DSAF_CHANGED_LINES")
+          fi
+          if [ "${DSAF_GATE_VENDORED:-}" = "true" ]; then
+            ARGS+=(--gate-vendored)
           fi
           if [ "${DSAF_EXTRA_REPORTS:-}" = "true" ]; then
             ARGS+=(--junit "${EFFECTIVE_OUT_DIR}/junit.xml" --gitlab-codequality "${EFFECTIVE_OUT_DIR}/gl-code-quality-report.json" --metrics "${EFFECTIVE_OUT_DIR}/metrics.json" --wcag-summary "${EFFECTIVE_OUT_DIR}/wcag-summary.md")

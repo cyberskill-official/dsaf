@@ -1,0 +1,25 @@
+{
+  "$description": "A typography token without lineHeight and with a fontSize that is not a dimension, a gradient stop whose position is the string \"50%\" and one without color, and a stroke style with an unknown lineCap.",
+  "type": {
+    "body": {
+      "$type": "typography",
+      "$value": { "fontFamily": "Inter", "fontSize": "sixteen", "fontWeight": 400, "letterSpacing": "0px" }
+    }
+  },
+  "gradient": {
+    "$type": "gradient",
+    "hero": {
+      "$value": [
+        { "color": "#1d4ed8", "position": 0 },
+        { "color": "#0f172a", "position": "50%" },
+        { "position": 1 }
+      ]
+    }
+  },
+  "stroke": {
+    "$type": "strokeStyle",
+    "dashed": {
+      "$value": { "dashArray": ["4px", "2px"], "lineCap": "pointy" }
+    }
+  }
+}

@@ -1,0 +1,2 @@
+.btn { background: hsl(0 0% 100%); }
+.btn:focus-visible { outline: none; background: #ffffffff; }

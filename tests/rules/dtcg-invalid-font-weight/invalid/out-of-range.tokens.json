@@ -1,0 +1,14 @@
+{
+  "$description": "Font weights above 1000 and below 1 are outside the DTCG range.",
+  "font": {
+    "weight": {
+      "$type": "fontWeight",
+      "heavy": {
+        "$value": 1200
+      },
+      "none": {
+        "$value": 0
+      }
+    }
+  }
+}

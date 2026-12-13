@@ -1,0 +1,77 @@
+{
+  "$description": "Well-formed composites with literal and alias sub-values that resolve to tokens of the expected type, group-level $type inherited by children, and $extensions with vendor keys.",
+  "color": {
+    "$type": "color",
+    "ink": { "$value": "#0f172a" },
+    "shade": { "$value": "#00000033" },
+    "brand": { "$value": "#1d4ed8" }
+  },
+  "space": {
+    "$type": "dimension",
+    "hairline": { "$value": "1px" },
+    "none": { "$value": "0px" }
+  },
+  "motion": {
+    "duration": {
+      "$type": "duration",
+      "fast": { "$value": "100ms" },
+      "none": { "$value": { "value": 0, "unit": "ms" } }
+    },
+    "ease": {
+      "$type": "cubicBezier",
+      "standard": { "$value": [0.4, 0, 0.2, 1] }
+    }
+  },
+  "font": {
+    "family": { "$type": "fontFamily", "$value": ["Inter", "sans-serif"] },
+    "size": { "$type": "dimension", "$value": "16px" },
+    "weight": { "$type": "fontWeight", "$value": 600 },
+    "leading": { "$type": "number", "$value": 1.5 }
+  },
+  "stroke": {
+    "$type": "strokeStyle",
+    "solid": { "$value": "solid" },
+    "dashed": { "$value": { "dashArray": ["4px", "{space.hairline}"], "lineCap": "round" } }
+  },
+  "shadow": {
+    "$type": "shadow",
+    "card": {
+      "$value": { "color": "{color.shade}", "offsetX": "0px", "offsetY": "{space.hairline}", "blur": "2px", "spread": "{space.none}" },
+      "$extensions": { "com.example.tool": { "blur": "not checked", "$anything": true } }
+    },
+    "inner": {
+      "$value": { "color": "#00000033", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px", "inset": true }
+    },
+    "layered": {
+      "$value": [
+        "{shadow.card}",
+        { "color": "#0000001a", "offsetX": "0px", "offsetY": "4px", "blur": "8px", "spread": "0px" }
+      ]
+    }
+  },
+  "border": {
+    "$type": "border",
+    "default": { "$value": { "color": "{color.ink}", "width": "{space.hairline}", "style": "{stroke.dashed}" } },
+    "plain": { "$value": { "color": "#0f172a", "width": "1px", "style": "solid" } }
+  },
+  "transition": {
+    "$type": "transition",
+    "fade": { "$value": { "duration": "{motion.duration.fast}", "delay": "{motion.duration.none}", "timingFunction": "{motion.ease.standard}" } },
+    "slide": { "$value": { "duration": { "value": 200, "unit": "ms" }, "delay": "0ms", "timingFunction": [0, 0, 1, 1] } }
+  },
+  "type": {
+    "$type": "typography",
+    "body": {
+      "$value": { "fontFamily": "{font.family}", "fontSize": "{font.size}", "fontWeight": "{font.weight}", "letterSpacing": "0px", "lineHeight": "{font.leading}" }
+    }
+  },
+  "gradient": {
+    "$type": "gradient",
+    "hero": {
+      "$value": [
+        { "color": "{color.brand}", "position": 0 },
+        { "color": "#0f172a", "position": 1 }
+      ]
+    }
+  }
+}

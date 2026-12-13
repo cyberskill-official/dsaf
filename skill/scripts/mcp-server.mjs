@@ -274,6 +274,7 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const rawConfigPath = optString(args, "configPath");
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
+  const reqGateVendored = optBoolOptional(args, "gateVendored");
   const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
@@ -321,7 +322,11 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const profile = rawProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const ruleSet = rawRuleSet !== undefined ? rawRuleSet : cfg?.ruleSet;
   const failOnUnanalysed = reqFailOnUnanalysed !== undefined ? reqFailOnUnanalysed : Boolean(cfg?.failOnUnanalysed);
-  return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed };
+  if (cfg?.locked?.includes("gateVendored") && reqGateVendored !== undefined && reqGateVendored !== Boolean(cfg.gateVendored)) {
+    throw new Error(`'gateVendored' is locked to '${Boolean(cfg.gateVendored)}' by ${cfg.path || "config"}`);
+  }
+  // gateVendored: findings in vendored or generated files gate like authored code (default: reported at Finish).
+  return { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize: reqMaxFileSize, failOnUnanalysed, reqFailOnUnanalysed, reqGateVendored };
 }
 
 async function executeTool(name, args = {}) {
@@ -443,7 +448,7 @@ async function executeTool(name, args = {}) {
       const failOnUnusedIgnores = optBool(args, "failOnUnusedIgnores");
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores") || failOnUnusedIgnores;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableTargetPath }] = await Promise.all([
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, failOnUnanalysed, reqGateVendored }, { checkTarget }, { assertFailOn, failOnBlockingCount, portableTargetPath }] = await Promise.all([
         resolveMcpGatePolicy(absTarget, args),
         import("./dsaf-hook.mjs"),
         import("./ci-report.mjs"),
@@ -477,6 +482,8 @@ async function executeTool(name, args = {}) {
         defaultProfile: profile,
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
+        ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
+        ...(changedLineMap ? { vendoredChangedLines: changedLineMap } : {}),
       });
       const isUnusedOrUnknownIgnore = (f) => Boolean(f && (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed"));
       let gateCounts = hookRes.counts;
@@ -593,7 +600,7 @@ async function executeTool(name, args = {}) {
       const { assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
       const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqFailOnUnanalysed } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope, allowScopeNew: true });
+      const { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqFailOnUnanalysed, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope, allowScopeNew: true });
       let effectiveOutDir = outDir;
       if (outDir !== undefined) {
         if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
@@ -684,6 +691,7 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         ...(reqFailOnUnanalysed !== undefined ? { failOnUnanalysed: reqFailOnUnanalysed } : {}),
+        ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
         ...(changedLines !== undefined ? { changedLines } : {}),
       });
       return {
@@ -2535,7 +2543,14 @@ if (isEntrypoint) {
         process.exit(0);
       }
       if (values["self-test"]) {
-        const { runMcpSelfTest } = await import("./mcp-server-selftest.mjs");
+        let runMcpSelfTest;
+        try {
+          ({ runMcpSelfTest } = await import("./mcp-server-selftest.mjs"));
+        } catch (err) {
+          if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("mcp-server-selftest.mjs")) throw err;
+          console.error("ERROR: dsaf mcp --self-test needs mcp-server-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+          process.exit(2);
+        }
         process.exit(
           await runMcpSelfTest({
             canonPathSimple,

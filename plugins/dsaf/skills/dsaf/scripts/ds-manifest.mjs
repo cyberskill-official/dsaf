@@ -92,6 +92,9 @@ export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/dtcg-type-mismatch": { domains: ["tokens"] },
   "dsaf/dtcg-missing-type": { domains: ["tokens"] },
   "dsaf/dtcg-legacy-key": { domains: ["tokens"] },
+  "dsaf/dtcg-invalid-font-weight": { domains: ["tokens"] },
+  "dsaf/dtcg-invalid-composite": { domains: ["tokens"] },
+  "dsaf/dtcg-invalid-name": { domains: ["tokens"] },
   "dsaf/no-transition-all": { domains: ["css", "jsx", "html"] },
   "dsaf/no-layout-transition": { domains: ["css", "jsx", "html"] },
   "dsaf/no-100vw": { domains: ["css", "jsx", "html"] },
@@ -178,6 +181,7 @@ export const LEGACY_RULE_DOMAIN_META = {
   "dsaf/design-md-missing-primary": { domains: ["design-md"] },
   "dsaf/design-md-invalid-color": { domains: ["design-md"] },
   "dsaf/design-md-duplicate-key": { domains: ["design-md"] },
+  "dsaf/design-md-unquoted-hex": { domains: ["design-md"] },
   "dsaf/design-md-section-order": { domains: ["design-md"] },
   "dsaf/token-cvd-indistinct": { domains: ["tokens", "design-md"] },
   "dsaf/token-grade-contrast": { domains: ["tokens"] },
@@ -1588,8 +1592,8 @@ async function runSelfTest() {
     selfTest = await import("./ds-manifest-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("ds-manifest-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf ds-manifest --self-test needs ds-manifest-selftest.mjs next to ds-manifest.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf ds-manifest --self-test needs ds-manifest-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     DS_MANIFEST_MODULE_URL: import.meta.url,

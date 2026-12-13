@@ -10,6 +10,8 @@
  *   "rules": { "dsaf/hardcoded-color": "error", "dsaf/craft-tiny-text": "off" },   // off | warn | error
  *   "ignores": ["legacy/**", "**\/*.generated.css"],
  *   "failOnUnanalysed": true,
+ *   "vendored": ["src/lib/registry/styles/**"],  // vendored or generated paths: their findings are reported at Finish
+ *   "gateVendored": false,                  // true: vendored and generated files gate like authored code
  *   "maxFileSize": 2000000,
  *   "locked": ["profile", "dsaf/a11y-image-alt"],  // a config that extends this one may not change these
  *   "customRules": [ { "id": "custom/no-margin-left", "message": "...", "level": "warn",
@@ -33,7 +35,7 @@ import { DSAF_VERSION } from "./version.mjs";
 
 export const CONFIG_VERSION = DSAF_VERSION;
 export const CONFIG_FILE = "dsaf.config.json";
-const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules"];
+const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
@@ -140,11 +142,12 @@ function readOne(file) {
     if (!json.rules || typeof json.rules !== "object" || Array.isArray(json.rules)) fail(file, `"rules" must be an object`);
     for (const [id, lvl] of Object.entries(json.rules)) if (!LEVELS.includes(lvl)) fail(file, `rule "${id}" must be one of ${LEVELS.join(", ")}`);
   }
-  for (const k of ["ignores", "locked"]) {
+  for (const k of ["ignores", "locked", "vendored"]) {
     if (json[k] !== undefined && !(Array.isArray(json[k]) && json[k].every((x) => typeof x === "string" && x))) fail(file, `"${k}" must be an array of non-empty strings`);
   }
   if (json.failOnUnanalysed !== undefined && typeof json.failOnUnanalysed !== "boolean") fail(file, `"failOnUnanalysed" must be true or false`);
   if (json.allowFloorWaivers !== undefined && typeof json.allowFloorWaivers !== "boolean") fail(file, `"allowFloorWaivers" must be true or false`);
+  if (json.gateVendored !== undefined && typeof json.gateVendored !== "boolean") fail(file, `"gateVendored" must be true or false`);
   if (json.maxFileSize !== undefined && !(Number.isInteger(json.maxFileSize) && json.maxFileSize >= 0)) fail(file, `"maxFileSize" must be a whole number of bytes`);
   if (json.customRules !== undefined) json.customRules = validateCustomRules(json.customRules, (msg) => fail(file, msg));
   return json;
@@ -185,7 +188,7 @@ function assertLocks(cand, base, file) {
   for (const name of base.locked) {
     const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
-    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"]) {
+    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "vendored"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
     const candRuleVal = cand.rules && Object.prototype.hasOwnProperty.call(cand.rules, name) ? cand.rules[name] : undefined;
@@ -219,8 +222,8 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       }
       continue;
     }
-    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores"].includes(name)) {
-      const valOf = (obj) => (name === "ignores" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
+    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "vendored"].includes(name)) {
+      const valOf = (obj) => (name === "ignores" || name === "vendored" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
       if (JSON.stringify(valOf(candidateCfg)) !== JSON.stringify(valOf(lockedBaseCfg))) {
         fail(label, `"${name}" is locked by ${by}`);
       }
@@ -239,10 +242,48 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
 function siblingView(a, b) {
   const extra = a.ignores.filter((g) => !b.ignores.includes(g));
   return {
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
+    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
     rules: a.rules,
     ignores: extra.length > 0 ? extra : undefined,
   };
+}
+
+/**
+ * Which config files lock each name: { name: [file, ...] }. A lock that a config adds on a name does not speak for the
+ * configs above it that lock other names, so a reader that needs to know whether two locks belong to the same policy
+ * (ci-report.mjs vendoredHeldByLock) compares these lists. Kept off the enumerable fields of a loaded config: the
+ * values are host paths and must not reach a report.
+ */
+const mergeLockSources = (...maps) => {
+  const out = Object.create(null);
+  for (const m of maps) {
+    for (const name of Object.keys(m || {})) {
+      const cur = out[name] || (out[name] = []);
+      for (const src of m[name] || []) if (!cur.includes(src)) cur.push(src);
+    }
+  }
+  return out;
+};
+const INLINE_LOCK_SOURCE = "(inline config)";
+
+/**
+ * The lock sources of a config (see mergeLockSources), or null when they are not known. A config loaded from files
+ * carries them; a plain object passed by a caller is one source for all of its locks. A file-loaded config that lost
+ * them (a copy made with spread) gives null, and the reader treats that as the strict case.
+ */
+export function lockSourcesOf(config) {
+  if (!config || !Array.isArray(config.locked)) return null;
+  if (config.lockSources && typeof config.lockSources === "object") return config.lockSources;
+  if (Array.isArray(config.sources) && config.sources.length > 0) return null;
+  return Object.fromEntries(config.locked.map((n) => [n, [INLINE_LOCK_SOURCE]]));
+}
+
+/** `target` with the lock sources of every given config, as a non-enumerable `lockSources`. Returns `target`. */
+export function withLockSources(target, ...configs) {
+  const maps = configs.map((c) => lockSourcesOf(c));
+  if (maps.some((m) => m === null)) return target; // unknown stays unknown
+  Object.defineProperty(target, "lockSources", { value: mergeLockSources(...maps), enumerable: false, configurable: true, writable: true });
+  return target;
 }
 
 const appendUnique = (arr, extra) => {
@@ -276,7 +317,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   if (!existsSync(file)) fail(seen[seen.length - 1] || file, `extended config not found: ${file}`);
   const own = readOne(file);
   const parents = own.extends === undefined ? [] : Array.isArray(own.extends) ? own.extends : [own.extends];
-  let merged = { rules: {}, ignores: [], locked: [], lockedBy: {}, sources: [], customRules: [] };
+  let merged = { rules: {}, ignores: [], vendored: [], locked: [], lockedBy: {}, lockSources: {}, sources: [], customRules: [] };
   let maxSubDepth = 0;
   for (const spec of parents) {
     if (typeof spec !== "string" || !spec) fail(file, `"extends" must be a string or an array of strings`);
@@ -286,7 +327,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
-    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"]) if (parent[k] !== undefined) delete survives[k];
+    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored"]) if (parent[k] !== undefined) delete survives[k];
     survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     merged = {
@@ -296,8 +337,10 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
       customRules: mergeCustomRules(merged.customRules, parent.customRules, merged.locked, merged.lockedBy, (msg) => fail(file, msg)),
       rules: { ...merged.rules, ...parent.rules },
       ignores: appendUnique(merged.ignores, parent.ignores),
+      vendored: appendUnique(merged.vendored, parent.vendored),
       locked: appendUnique(merged.locked, parent.locked),
       lockedBy: { ...merged.lockedBy, ...parent.lockedBy },
+      lockSources: mergeLockSources(merged.lockSources, parent.lockSources),
       sources: appendUnique(merged.sources, parent.sources),
     };
   }
@@ -305,12 +348,14 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   assertLocks(own, merged, file);
   const out = {
     ...merged,
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
+    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
     customRules: mergeCustomRules(merged.customRules, own.customRules || [], merged.locked, merged.lockedBy, (msg) => fail(file, msg)),
     ignores: appendUnique(merged.ignores, own.ignores || []),
+    vendored: appendUnique(merged.vendored, own.vendored || []),
     locked: appendUnique(merged.locked, own.locked || []),
     lockedBy: { ...Object.fromEntries((own.locked || []).map((n) => [n, file])), ...merged.lockedBy },
+    lockSources: mergeLockSources(merged.lockSources, Object.fromEntries((own.locked || []).map((n) => [n, [file]]))),
     sources: appendUnique(merged.sources, [file]),
     maxSubDepth,
   };
@@ -351,12 +396,17 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.failOnUnanalysed !== undefined ? { failOnUnanalysed: c.failOnUnanalysed } : {}),
     ...(c.maxFileSize !== undefined ? { maxFileSize: c.maxFileSize } : {}),
     ...(c.allowFloorWaivers !== undefined ? { allowFloorWaivers: c.allowFloorWaivers } : {}),
+    // Present only when set, so the hash of every config without them is unchanged.
+    ...(c.vendored.length > 0 ? { vendored: c.vendored } : {}),
+    ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     locked: [...c.locked].sort(),
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: c.customRules } : {}),
   };
   const hash = createHash("sha256").update(JSON.stringify(effective)).digest("hex").slice(0, 12);
-  return { path: file, sources: c.sources, hash, ...effective };
+  const loaded = { path: file, sources: c.sources, hash, ...effective };
+  Object.defineProperty(loaded, "lockSources", { value: c.lockSources, enumerable: false, configurable: true, writable: true });
+  return loaded;
 }
 
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
@@ -371,9 +421,10 @@ export function loadEffectiveConfig(startDir, opts = {}) {
     if (workspaceCfg) {
       assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(configPath));
       const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
-      if (mergedLocked.length > (explicitCfg.locked?.length || 0)) {
-        return { ...explicitCfg, locked: mergedLocked };
-      }
+      // The workspace's lock sources are merged on every path: an explicit config that lists the workspace's locks
+      // again itself adds no name to `locked`, and must not become their only source for that.
+      const eff = mergedLocked.length > (explicitCfg.locked?.length || 0) ? { ...explicitCfg, locked: mergedLocked } : explicitCfg;
+      return withLockSources(eff, explicitCfg, workspaceCfg);
     }
     return explicitCfg;
   }
@@ -742,6 +793,44 @@ function runSelfTest() {
     w("repo/org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
     w("repo/dsaf.config.json", { extends: "./org", allowFloorWaivers: true });
     assert.throws(() => loadConfig(join(root, "repo")), /"allowFloorWaivers" is locked/);
+    // Vendored paths add up along extends; gateVendored is a locked-able switch; neither changes the hash when unset.
+    w("repo/org/dsaf.config.json", { vendored: ["vendor/**"] });
+    w("repo/dsaf.config.json", { extends: "./org", vendored: ["src/gen/**"], gateVendored: false });
+    {
+      const vc = loadConfig(join(root, "repo"));
+      assert.deepEqual(vc.vendored, ["vendor/**", "src/gen/**"]);
+      assert.equal(vc.gateVendored, false);
+    }
+    w("repo/dsaf.config.json", { vendored: "vendor/**" });
+    assert.throws(() => loadConfig(join(root, "repo")), /"vendored" must be an array of non-empty strings/);
+    w("repo/dsaf.config.json", { gateVendored: "yes" });
+    assert.throws(() => loadConfig(join(root, "repo")), /"gateVendored" must be true or false/);
+    w("repo/org/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
+    w("repo/dsaf.config.json", { extends: "./org", gateVendored: false });
+    assert.throws(() => loadConfig(join(root, "repo")), /"gateVendored" is locked/);
+    // Lock sources: which file locks what. Not enumerable (host paths), lost by a copy (then unknown), and one source
+    // for a plain object. A config that adds a lock below does not become a source of the locks above it.
+    w("repo/org/dsaf.config.json", { profile: "wcag22-aa", locked: ["profile"] });
+    w("repo/dsaf.config.json", { extends: "./org", locked: ["gateVendored", "profile"] });
+    {
+      const lc = loadConfig(join(root, "repo"));
+      const ls = lockSourcesOf(lc);
+      assert.deepEqual(Object.keys(ls).sort(), ["gateVendored", "profile"]);
+      assert.deepEqual([ls.profile.length, ls.gateVendored.length], [2, 1]);
+      assert.ok(ls.profile.some((f) => !ls.gateVendored.includes(f)), "the config above is a source of the profile lock only");
+      assert.equal(Object.keys(lc).includes("lockSources"), false);
+      assert.doesNotMatch(JSON.stringify(lc), /lockSources/);
+      assert.equal(lockSourcesOf({ ...lc }), null, "a copy loses the sources: unknown");
+      assert.deepEqual(lockSourcesOf({ locked: ["a"] }), { a: ["(inline config)"] });
+      assert.deepEqual(lockSourcesOf(withLockSources({ locked: ["a", "profile"] }, { locked: ["a"] }, lc)).a, ["(inline config)"]);
+      assert.equal(lockSourcesOf(withLockSources({ locked: ["a"], sources: ["x"] }, { ...lc })), null, "unknown stays unknown");
+    }
+    w("repo/dsaf.config.json", { profile: "strict" });
+    {
+      const plain = loadConfig(join(root, "repo"));
+      assert.equal("vendored" in plain || "gateVendored" in plain, false);
+    }
+    w("repo/org/dsaf.config.json", { locked: ["allowFloorWaivers"] });
     // A second parent may not weaken what the first one locked, in either order; a harmless second parent is fine.
     w("repo/org/dsaf.config.json", { profile: "strict", rules: { "dsaf/a11y-image-alt": "error" }, locked: ["profile", "dsaf/a11y-image-alt", "allowFloorWaivers"], allowFloorWaivers: false });
     for (const [weak, re] of [[{ profile: "design-system" }, /"profile" is locked by .*org/], [{ rules: { "dsaf/a11y-image-alt": "off" } }, /rule "dsaf\/a11y-image-alt" is locked by .*org/], [{ allowFloorWaivers: true }, /"allowFloorWaivers" is locked by .*org/]]) {
@@ -889,6 +978,20 @@ function runSelfTest() {
       ["allowFloorWaivers", "dsaf/a11y-image-alt", "maxFileSize", "profile"],
       "R12-SEC-H3: explicit configPath must inherit workspaceCfg.locked so downstream gates stay locked"
     );
+    {
+      // Lock sources on the explicit-config path: the workspace config stays a source of its locks, also when the
+      // explicit config lists every one of them again (no name is added to `locked` then) and adds one of its own.
+      const wsFile = loadConfig(join(root, "repo/lock-base")).path;
+      const okSources = lockSourcesOf(okEff);
+      assert.ok(okSources.profile.includes(wsFile));
+      w("repo/lock-base/relock.json", { profile: "wcag22-aa", rules: { "dsaf/a11y-image-alt": "error" }, maxFileSize: 500000, allowFloorWaivers: false, locked: ["allowFloorWaivers", "dsaf/a11y-image-alt", "maxFileSize", "profile", "gateVendored"] });
+      const relock = loadEffectiveConfig(join(root, "repo/lock-base"), { configPath: join(root, "repo/lock-base/relock.json") });
+      const rs = lockSourcesOf(relock);
+      assert.ok(rs.profile.includes(wsFile), "the workspace config is still a source of the profile lock");
+      assert.equal(rs.gateVendored.includes(wsFile), false);
+      assert.equal(rs.profile.every((src) => rs.gateVendored.includes(src)), false, "so the explicit config's own gateVendored lock releases nothing");
+      assert.equal(Object.keys(relock).includes("lockSources"), false);
+    }
     w("repo/lock-implicit/dsaf.config.json", { locked: ["dsaf/a11y-image-alt"] });
     assert.equal(
       loadEffectiveConfig(join(root, "repo/lock-implicit"), { configPath: join(root, "repo/lock-implicit/dsaf.config.json") }).locked[0],

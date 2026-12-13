@@ -9,6 +9,7 @@
  *   slow    only with DSAF_SCHEMA_SLOW=1 (the command re-runs every self-test)
  *   env     extra environment for this case (integrity: the update-check self-test does not pass under DSAF_OFFLINE=1)
  *   browser only when Playwright is resolvable
+ *   expect  optional predicate on the parsed output: the fields the case exists for are present
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -25,6 +26,9 @@ export const CASES = [
   { name: "hook-check", schema: "dsaf-hook-1", args: ["hook", "check", "@/repo/styles.css", "--tier", "all", "--json"], exit: [1], golden: true },
   { name: "audit", schema: "dsaf-audit-1", args: ["audit", "@/repo", "--json", "--metrics", "@/out/metrics.json", "--wcag-summary", "@/out/wcag.json", "--sarif", "@/out/dsaf.sarif"], exit: [0, 1] },
   { name: "check", schema: "dsaf-audit-1", args: ["check", "@/repo", "--json"], exit: [0, 1] },
+  // A file with a "DO NOT EDIT" comment: files.vendored and demotedBy "vendored:<marker>" (additive fields).
+  { name: "check-vendored", schema: "dsaf-audit-1", args: ["check", "@/vendored", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendoredCount === 1 && doc.ciFindings.some((f) => f.demotedBy === "vendored:code-generated") },
+  { name: "hook-check-vendored", schema: "dsaf-hook-1", args: ["hook", "check", "@/vendored", "--tier", "all", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendored?.[0]?.marker === "code-generated" && doc.counts.finish >= 1 },
   { name: "ci-verdict", schema: "dsaf-ci-verdict-1", pre: ["audit"], pick: "ciVerdict", args: ["audit", "@/repo", "--json"], exit: [0, 1] },
   { name: "metrics", schema: "dsaf-metrics-1", pre: ["audit"], read: "@/out/metrics.json", golden: true },
   { name: "wcag-summary", schema: "dsaf-wcag-summary-1", pre: ["audit"], read: "@/out/wcag.json" },

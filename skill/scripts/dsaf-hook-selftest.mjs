@@ -19,9 +19,12 @@ export function runSelfTest({
   HOOK_MODULE_URL,
   agentHookCommand,
   analyzeTailwindOutline,
+  buildProjectCompanionIndex,
   checkFile,
   checkTarget,
+  collectTwThemeColorNames,
   collectUiFiles,
+  companionDefsOfCssText,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
   decodeSourceBytes,
@@ -413,6 +416,27 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.counts.floor, 2);
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
+    {
+      // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored.
+      const vDir = join(scratch, "vendored-hook");
+      mkdirSync(join(vDir, "gen"), { recursive: true });
+      writeFileSync(join(vDir, "gen/A.tsx"), '/* @generated */\nexport const A = () => <img src="a.png" />;\n');
+      writeFileSync(join(vDir, "B.tsx"), 'export const B = () => <img src="b.png" />;\n');
+      const vRes = checkTarget(vDir, { tier: "all" });
+      assert.equal(vRes.files.analysed, 2);
+      assert.deepEqual(vRes.files.vendored, [{ path: "gen/A.tsx", marker: "@generated", line: 1, findings: 1 }]);
+      assert.deepEqual(vRes.active.filter((f) => f.file === "gen/A.tsx").map((f) => [f.tier, f.demotedBy]), [["finish", "vendored:@generated"]]);
+      assert.deepEqual([vRes.counts.floor, vRes.counts.finish], [1, 1]);
+      const vGated = checkTarget(vDir, { tier: "all", gateVendored: true });
+      assert.deepEqual([vGated.counts.floor, vGated.files.vendoredCount], [2, undefined]);
+      assert.equal(checkTarget(vDir, { tier: "all", config: { gateVendored: true, rules: {}, ignores: [], locked: [] } }).counts.floor, 2, "config gateVendored");
+      const vCfg = checkTarget(vDir, { tier: "all", configBaseDir: vDir, config: { vendored: ["B.tsx"], rules: { "dsaf/a11y-image-alt": "error" }, ignores: [], locked: [] } });
+      assert.equal(vCfg.counts.floor, 0, "a config level 'error' does not raise findings in vendored files again");
+      const cli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir], { encoding: "utf8" });
+      assert.match(cli.stdout, /^DSAF_HOOK_VENDORED: 1 file\(s\) declare themselves vendored or generated; 1 finding\(s\) moved to Finish/m);
+      const cliGated = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", vDir, "--gate-vendored", "--json"], { encoding: "utf8" });
+      assert.equal(JSON.parse(cliGated.stdout).counts.floor, 2);
+    }
 
     // 9. Round 4 regressions: :has() tag boundary, template/quoted className & offset/transparent TW, outline-style/width/transparent & reverse order,
     // nested color-mix, <video> JSX expr strings, .transition:not(.all) vs @apply & !tw, url("/icons/#fade"), .js-animate.reveal
@@ -3058,9 +3082,15 @@ export function runSelfTest({
       "R53 A2-M1: has-focus:outline-none paired with broader focus-within:ring-2 must pass"
     );
     assert.equal(
-      scanUiContent('<div className="outline-none has-focus-visible:ring-2" />\n', "r53m1e.tsx").counts.floor,
+      scanUiContent('<div tabIndex={0} className="outline-none has-focus-visible:ring-2" />\n', "r53m1e.tsx").counts.floor,
       1,
-      "R53 A2-M1: self outline-none with has-focus-visible:ring-2 must still fail"
+      "R53 A2-M1: self outline-none with has-focus-visible:ring-2 must still fail on a focusable element"
+    );
+    // A native element that cannot take focus is the wrapper of the control that does; its has-focus ring is the indicator.
+    assert.equal(
+      scanUiContent('<div className="outline-none has-focus-visible:ring-2" />\n', "r53m1e2.tsx").counts.floor,
+      0,
+      "R53 A2-M1: has-focus-visible:ring-2 on a non-focusable wrapper covers its outline-none"
     );
     assert.equal(
       scanUiContent('<div className="has-[:focus]:outline-none has-[input:focus-visible]:ring-2" />\n', "r53m1f.tsx").counts.floor,
@@ -7362,6 +7392,165 @@ export function runSelfTest({
       }
     }
 
+    // dsaf/no-outline-none-naked: a CSS focus background change is a replacement indicator (as focus:bg-* is on the
+    // Tailwind path), and a ring supplied by a companion on the same element or next to it in the template counts.
+    {
+      const outlineHits = (src, fn, opts = {}) =>
+        scanUiContent(src, fn, { tier: "floor", ...opts }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+      for (const [src, fn] of [
+        [".a:focus { outline: none; background-color: #1d4ed8; }\n", "fbg-hex.css"],
+        [".a:focus-visible { outline: none; background: rgb(29 78 216); }\n", "fbg-rgb.css"],
+        [".a:focus { outline: none; background: var(--focus-bg); }\n", "fbg-var.css"],
+        [".a:focus { outline: none; background: url(x.png) navy; }\n", "fbg-url-color.css"],
+        [".a { background: white; }\n.a:focus { outline: none; background: navy; }\n", "fbg-differs.css"],
+        [".a { background: white; &:focus-visible { outline: none; background: navy; } }\n", "fbg-nested.scss"],
+        ["const B = styled.button`\n  &:focus { outline: none; background: navy; }\n`;\n", "fbg-styled.tsx"],
+        ["const s = { '&:focus': { outline: 'none', background: 'navy' } };\nexport const C = () => <div css={s} />;\n", "fbg-object.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 0, `focus background must count as the indicator: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ...["transparent", "inherit", "initial", "unset", "revert", "none", "rgba(29, 78, 216, 0)", "rgb(29 78 216 / 0)", "#1d4ed800", "#00f0", "hsl(220 80% 50% / 0%)", "linear-gradient(red, blue)"].map(
+          (v, i) => [`.a:focus { outline: none; background: ${v}; }\n`, `fbg-no-draw-${i}.css`]
+        ),
+        [".a:focus { outline: none; background-color: transparent; }\n", "fbg-color-transparent.css"],
+        [".a { background: #EEE; }\n.a:focus { outline: none; background: #eee; }\n", "fbg-same-as-base.css"],
+        [".a { background: navy; &:focus { outline: none; background: navy; } }\n", "fbg-same-nested.scss"],
+        [".a:hover { outline: none; background: navy; }\n", "fbg-hover.css"],
+        [".a:hover, .a:focus { outline: none; background: navy; }\n", "fbg-hover-and-focus.css"],
+        [".a:focus-within { outline: none; background: navy; }\n", "fbg-focus-within.css"],
+        [".a:focus { outline: none; .icon { background: navy; } }\n", "fbg-nested-child.scss"],
+        [".a:focus { outline: none; color: #1d4ed8; }\n", "fbg-color-only.css"],
+        [".a:focus { outline: none; text-decoration: none; }\n", "fbg-text-decoration.css"],
+        [".a:focus { outline: none; box-shadow: none; }\n", "fbg-box-shadow-none.css"],
+        ["const B = styled.button`\n  &:focus { outline: none; background: transparent; }\n`;\n", "fbg-styled-transparent.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 1, `focus background that draws nothing (or no focus state) must still fail: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ['<label className="outline-none has-[:focus-visible]:ring-2"><input className="sr-only" /></label>;\n', "comp-self-has.tsx"],
+        ['export const C = () => <div className="focus-within:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-fw.tsx"],
+        ['export const C = () => <div className="has-[:focus-visible]:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-has.tsx"],
+        ['export const C = () => <div><input className="peer/a outline-none" /><span className="peer-focus-visible/a:ring-2" /></div>;\n', "comp-peer-named.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-focus-visible:bg-blue-600" /></button>;\n', "comp-group-bg.tsx"],
+        ['<template><div class="focus-within:ring-2"><input class="outline-none" /></div></template>\n', "comp-parent-fw.vue"],
+        ['<div><input class="peer sr-only outline-none" /><span class="peer-focus-visible:ring-2"></span></div>\n', "comp-peer.svelte"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2" } }, defaultVariants: { v: "a" } });\n', "comp-tv-single.tsx"],
+        ['const v = cva({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus:bg-accent" } }, defaultVariants: { v: "b" } });\n', "comp-cva-obj.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n.fx:focus-visible { box-shadow: 0 0 0 2px #1d4ed8; }\n</style>\n', "comp-focus-rule.svelte"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 0, `companion focus indicator must cover outline-none: ${fn}`);
+      }
+      for (const [src, fn] of [
+        ['export const C = () => <div className="focus-within:ring-2"><div><input className="outline-none" /></div></div>;\n', "comp-grandparent.tsx"],
+        ['export const C = () => <div><div className="focus-within:ring-2" /><input className="outline-none" /></div>;\n', "comp-sibling-fw.tsx"],
+        ['export const C = () => <div className="focus-within:ring-0"><input className="outline-none" /></div>;\n', "comp-parent-ring0.tsx"],
+        ['export const C = () => <div className="dark:focus-within:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-dark-only.tsx"],
+        ['export const C = () => <div className="hover:ring-2"><input className="outline-none" /></div>;\n', "comp-parent-hover.tsx"],
+        ['export const C = () => <div><input className="peer/a outline-none" /><span className="peer-focus-visible/b:ring-2" /></div>;\n', "comp-peer-name-mismatch.tsx"],
+        ['export const C = () => <div><input className="outline-none" /><span className="peer-focus-visible:ring-2" /></div>;\n', "comp-no-peer.tsx"],
+        ['export const C = () => <div><div><input className="peer outline-none" /></div><span className="peer-focus-visible:ring-2" /></div>;\n', "comp-peer-other-parent.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-hover:ring-2" /></button>;\n', "comp-group-hover.tsx"],
+        ['export const C = () => <button className="group outline-none"><span className="group-focus-visible:text-red-600" /></button>;\n', "comp-group-text.tsx"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus-visible:ring-0" } }, defaultVariants: { v: "a" } });\n', "comp-tv-ring0.tsx"],
+        ['const v = tv({ base: "outline-none", variants: { v: { a: "focus-visible:ring-2", b: "focus-visible:ring-2" } }, defaultVariants: { v: null } });\n', "comp-tv-null-default.tsx"],
+        ['<button class="fx outline-none">x</button>\n<style>\n@media (min-width: 1px) { .fx { @apply focus-visible:ring-2; } }\n</style>\n', "comp-conditional-def.svelte"],
+        ['export const C = () => <button className="btn-x outline-none" />;\n', "comp-undefined-class.tsx"],
+        ['export const C = () => <div role="option" className="outline-none aria-selected:bg-accent" />;\n', "comp-aria-selected.tsx"],
+      ]) {
+        assert.equal(outlineHits(src, fn), 1, `companion without a provable focus indicator must still fail: ${fn}`);
+      }
+      // A companion class defined in the analysed design-system CSS (`--ds-css`), optionally under one theme class:
+      // every definition must draw the indicator.
+      const extBlk = (sel, body, conditions = []) => ({ selector: sel, resolvedSelector: sel, body, conditions, source: "ds.css" });
+      const compSrc = 'export const B = () => <button className="cn-button outline-none">Go</button>;\n';
+      const ringA = extBlk(".style-a .cn-button", "@apply rounded-md focus-visible:ring-3 focus-visible:ring-ring/50;");
+      const ringB = extBlk(".style-b .cn-button", "@apply rounded-lg focus-visible:border-ring focus-visible:ring-2;");
+      assert.equal(outlineHits(compSrc, "comp-ds.tsx", { externalCssBlocks: [ringA, ringB] }), 0, "DS companion class with a ring in every theme must cover outline-none");
+      assert.equal(
+        outlineHits(compSrc, "comp-ds-missing.tsx", { externalCssBlocks: [ringA, extBlk(".style-c .cn-button", "@apply rounded-md hover:bg-muted;")] }),
+        1,
+        "DS companion class without a ring in one theme must still fail"
+      );
+      assert.equal(
+        outlineHits(compSrc, "comp-ds-deep.tsx", { externalCssBlocks: [extBlk(".a .b .cn-button", "@apply focus-visible:ring-2;")] }),
+        1,
+        "DS companion class under more than one ancestor is not accepted"
+      );
+      assert.equal(outlineHits(compSrc, "comp-ds-none.tsx"), 1, "companion class without any definition must still fail");
+
+      // A directory scan also takes companion definitions from the project's own stylesheets, without --ds-css.
+      const projDir = mkdtempSync(join(tmpdir(), "dsaf-companion-proj-"));
+      try {
+        const put = (rel, txt) => {
+          mkdirSync(dirname(join(projDir, rel)), { recursive: true });
+          writeFileSync(join(projDir, rel), txt);
+        };
+        const dirHits = (target, opts = {}) => checkTarget(target, { tier: "floor", dsCss: false, ...opts }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length;
+        put("package.json", "{}\n");
+        put("src/ui/button.tsx", compSrc);
+        put("src/styles/style-a.css", ".style-a .cn-button { @apply rounded-md focus-visible:ring-3 focus-visible:ring-ring/50; }\n");
+        put("src/styles/style-b.css", ".style-b .cn-button { @apply rounded-lg focus-visible:ring-2; }\n");
+        // DSAF output and ignored paths are not scanned, so their definitions do not count either way.
+        put("dsaf-audit-output/vetoed.css", ".style-x .cn-button { @apply rounded-md; }\n");
+        put("legacy/vetoed.css", ".style-y .cn-button { @apply rounded-md; }\n");
+        put("dsaf.config.json", JSON.stringify({ ignores: ["legacy/**"] }) + "\n");
+        const projCfg = loadConfig(join(projDir, "dsaf.config.json"));
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "project stylesheet companion with a ring in every definition must cover outline-none");
+        assert.equal(dirHits(projDir, { config: projCfg, jobs: 2 }), 0, "project companion index must not depend on --jobs");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 1, "a single-file target does not read other project stylesheets");
+        assert.equal(dirHits(projDir), 1, "an ignored stylesheet that is scanned again (no config) vetoes the companion");
+        put("src/styles/style-c.css", "@media (min-width: 1px) { .style-c .cn-button { @apply focus-visible:ring-2; } }\n.style-c .cn-button { @apply hover:bg-muted; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 1, "project companion without a ring in one definition must still fail");
+        rmSync(join(projDir, "src/styles/style-c.css"));
+        put("src/styles/focus.css", ".cn-link:focus-visible { outline: 2px solid currentColor; }\n");
+        put("src/ui/link.tsx", 'export const L = () => <a className="cn-link outline-none" href="/">Go</a>;\n');
+        assert.equal(dirHits(projDir, { config: projCfg }), 0, "a project .name:focus-visible rule with a visible indicator covers the companion");
+        put("src/ui/other.tsx", 'export const O = () => <a className="cn-other outline-none" href="/">Go</a>;\n');
+        put("src/styles/other.css", ".cn-other:focus-visible { outline: none; }\n");
+        assert.equal(dirHits(projDir, { config: projCfg }), 2, "a project .name:focus-visible rule without an indicator does not cover (other.tsx and other.css)");
+      } finally {
+        rmSync(projDir, { recursive: true, force: true });
+      }
+
+      // The project index is built in one pass per file: inputs four times as large must take about four times as long,
+      // also for pathological text (nesting up to the depth cap, @apply without a semicolon, very long selectors).
+      const companionCss = (n) => {
+        const parts = [];
+        for (let i = 0; i < n; i++) parts.push(`.t${i % 7} .c${i} { @apply hover:bg-muted focus-visible:ring-2; }\n.c${i}:focus-visible { outline: 2px solid; }\n`);
+        parts.push(`.${"x".repeat(n)} { @apply ring-2; }\n`, `${".n {".repeat(30)}@apply focus-visible:ring-2;${"}".repeat(30)}\n`, "@apply focus-visible:ring-2 ".repeat(n));
+        return parts.join("");
+      };
+      const timeDefs = (n) => {
+        const txt = companionCss(n);
+        const t0 = process.hrtime.bigint();
+        const defs = companionDefsOfCssText(txt, "big.css");
+        return [Number(process.hrtime.bigint() - t0) / 1e6, defs];
+      };
+      timeDefs(500); // warm-up
+      const [tSmall] = timeDefs(2000);
+      const [tLarge, largeDefs] = timeDefs(8000);
+      assert.ok(largeDefs.size >= 8000, "large stylesheet: every class definition is indexed");
+      assert.ok(tLarge < 10_000 && tLarge < Math.max(50, tSmall) * 8, `companion index must grow linearly (${tSmall.toFixed(1)} ms for 2000 rules, ${tLarge.toFixed(1)} ms for 8000)`);
+      // Unclosed openers nest deeper than the cap: the parser would resolve every nested selector against its parent
+      // (quadratic), so the stylesheet is left out of the index instead.
+      const deepT0 = process.hrtime.bigint();
+      assert.equal(companionDefsOfCssText(`${".open {".repeat(64_000)}@apply focus-visible:ring-2;`, "deep.css").size, 0, "stylesheet nested deeper than the cap is not indexed");
+      // A focus rule draws its ring where it applies: under one theme class it does not cover the other themes.
+      assert.deepEqual(companionDefsOfCssText(".ring:focus-visible { outline: 2px solid blue; }\n").get("ring"), [0, 0, 0, 1]);
+      assert.equal(companionDefsOfCssText(".dark .ring:focus-visible { outline: 2px solid blue; }\n").has("ring"), false);
+      assert.ok(Number(process.hrtime.bigint() - deepT0) / 1e6 < 2_000, "deeply nested stylesheet must be rejected in linear time");
+      const idxDir = mkdtempSync(join(tmpdir(), "dsaf-companion-order-"));
+      try {
+        writeFileSync(join(idxDir, "b.css"), ".cn-x { @apply hover:bg-muted; }\n");
+        writeFileSync(join(idxDir, "a.css"), ".cn-x { @apply focus-visible:ring-2; }\n");
+        const f = (n) => ({ full: join(idxDir, n), rel: n });
+        assert.deepEqual(buildProjectCompanionIndex([f("a.css"), f("b.css")]).rows, buildProjectCompanionIndex([f("b.css"), f("a.css")]).rows, "project companion index must not depend on file order");
+      } finally {
+        rmSync(idxDir, { recursive: true, force: true });
+      }
+    }
+
     // Round 159: single zero-length box-shadow, dynamic box-shadow/border* interpolations, and same-file :focus sibling coverage
     {
       for (const [src, fn, desc] of [
@@ -7645,7 +7834,7 @@ export function runSelfTest({
           `export function Page() {`,
           `  return (`,
           `    <main className="bg-surface text-foreground bg-primary-foreground text-background border-foreground">`,
-          `      <div className="dark:bg-surface dark:text-foreground dark:border-border dark:opacity-50" />`,
+          `      <div className="dark:bg-[rgb(0_0_0)] dark:text-[#eee] dark:border-white dark:opacity-50 dark:bg-surface dark:text-foreground/80 dark:bg-transparent" />`,
           `      <div className="bg-red-500 text-blue-600 border-slate-300" />`,
           `      <div className="hover:bg-surface ml-4" />`,
           `      <section className="hover:underline" />`,
@@ -7669,8 +7858,64 @@ export function runSelfTest({
       assert.equal(countRule("dsaf/no-component-color-override"), 3, `1k expected 3 overrides (Button class+style, Badge class): ${JSON.stringify(ctxRes.active)}`);
       assert.equal(countRule("dsaf/no-physical-properties"), 1, `1d repo .dsaf/rules.json rtl:true expected 1 hit: ${JSON.stringify(ctxRes.active)}`);
 
+      // 1g reports only raw dark: colors (palette, white/black, arbitrary literal); token names, var() values, keywords and
+      // palette names the project theme defines itself (Tailwind config colors, @theme --color-*) are tokens.
+      const darkSrc = [
+        `<div className="dark:bg-zinc-900 dark:text-red-500/80 dark:bg-white dark:border-black dark:bg-[#111] dark:text-[rgb(0_0_0)] dark:bg-[oklch(0.2_0_0)]" />`,
+        `<div className="dark:bg-muted dark:text-foreground dark:bg-primary/10 dark:bg-sidebar-accent dark:border-input/50" />`,
+        `<div className="dark:bg-[var(--x)] dark:bg-(--x) dark:bg-[color:var(--x)] dark:bg-transparent dark:text-current dark:text-inherit" />`,
+        "",
+      ].join("\n");
+      const darkLines = (opts) =>
+        scanUiContent(darkSrc, "w1c-dark.tsx", { tier: "all", hasSemanticTokens: true, ...opts })
+          .active.filter((f) => f.ruleId === "dsaf/no-dark-variant-override")
+          .map((f) => f.line);
+      assert.deepEqual(darkLines({}), [1, 1, 1, 1, 1, 1, 1], "1g reports the seven raw dark: colors of line 1 only");
+      assert.deepEqual(
+        darkLines({ repoContext: { themeColorNames: ["zinc", "white", "red-500"] } }),
+        [1, 1, 1, 1],
+        "1g: palette names the theme defines are tokens"
+      );
+      assert.deepEqual([...collectTwThemeColorNames(`module.exports = { theme: { extend: { colors: { gray: { 50: "#fff" }, "brand-ink": "var(--x)" } } } };`)], ["gray", "brand-ink"]);
+      assert.deepEqual([...collectTwThemeColorNames(`@theme inline { --color-zinc-900: var(--x); --radius: 4px; }`)], ["zinc-900"]);
+      // Sibling `colors` objects are both read; one that sits inside a block already read is not read a second time.
+      assert.deepEqual([...collectTwThemeColorNames(`theme: { colors: { ink: "#000" }, extend: { colors: { paper: "#fff" } } }`)], ["ink", "paper"]);
+      assert.deepEqual([...collectTwThemeColorNames(`colors: { outer: { colors: { inner: "#000" } } }`)], ["outer"]);
+      // A name that only re-exports Tailwind's own palette is not a colour the project defines itself.
+      assert.deepEqual(
+        [...collectTwThemeColorNames(`const colors = require("tailwindcss/colors");\nmodule.exports = { theme: { colors: { white: colors.white, gray: colors.gray, "slate": colors["slate"], ink: "#111", brand: brand.primary } } };`)],
+        ["ink", "brand"]
+      );
+      assert.deepEqual([...collectTwThemeColorNames(`import tw from "tailwindcss/colors";\nexport default { theme: { extend: { colors: { neutral: tw.zinc, paper: "var(--paper)" } } } };`)], ["paper"]);
+      assert.deepEqual([...collectTwThemeColorNames(`const colors = { gray: "#eee" };\nmodule.exports = { theme: { colors: { gray: colors.gray } } };`)], ["gray"], "a project object named colors is the project's own");
+      // Openers that never close are read once, to the end of the text, not once per opener (linear, not quadratic).
+      {
+        const started = Date.now();
+        collectTwThemeColorNames("colors: { a: { ".repeat(40000));
+        collectTwThemeColorNames("@theme { --color-a: red; ".repeat(40000));
+        assert.ok(Date.now() - started < 5000, "collectTwThemeColorNames must stay linear on unclosed blocks");
+      }
+
+      // 1i: role from the last name segment (text-surface-foreground is a text token); translucent tints, inverted pairs,
+      // and small-mark backgrounds (sized on the same box) are not mismatches; the plain mismatches still are.
+      const roleSrc = [
+        `<div className="bg-surface text-surface-foreground hover:bg-foreground/5 bg-muted-foreground/15 border-foreground/10" />`,
+        `<div className="bg-foreground text-background" />`,
+        `<span className="bg-primary-foreground absolute size-2 rounded-full" />`,
+        `<span className="h-0.5 w-4 bg-foreground" />`,
+        `<span className="after:absolute after:h-0.5 after:bg-foreground" />`,
+        `<div className="bg-primary-foreground/80 p-4 text-sm">x</div>`,
+        `<p className="text-background bg-muted">x</p>`,
+        `<span className="h-0.5 w-4 after:bg-foreground" />`,
+        "",
+      ].join("\n");
+      const roleLines = scanUiContent(roleSrc, "w1c-role.tsx", { tier: "all" })
+        .active.filter((f) => f.ruleId === "dsaf/token-role-mismatch")
+        .map((f) => f.line);
+      assert.deepEqual(roleLines, [6, 7, 8], `1i exemptions: ${JSON.stringify(roleLines)}`);
+
       // Negative context gate check for 1g/1h/1k without semantic tokens or UI imports
-      const plainTsx = `<div className="dark:bg-surface bg-red-500 text-blue-600" />\n`;
+      const plainTsx = `<div className="dark:bg-surface dark:bg-zinc-900 bg-red-500 text-blue-600" />\n`;
       const plainRes = scanUiContent(plainTsx, "plain-ungated.tsx", { tier: "all" });
       assert.equal(plainRes.active.filter((f) => f.ruleId === "dsaf/no-dark-variant-override" || f.ruleId === "dsaf/no-spectral-tailwind-color" || f.ruleId === "dsaf/no-component-color-override").length, 0);
 

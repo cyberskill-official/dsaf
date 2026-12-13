@@ -80,6 +80,10 @@ import {
   stripTrailingTsCastEnd as ciStripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
   applyGateProfile,
+  applyVendoredDemotion,
+  detectVendoredFiles,
+  formatVendoredSummary,
+  vendoredFilesSection,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
@@ -4348,7 +4352,9 @@ export function findAtApplyOutlineRemovals(body) {
 
 // dsaf/no-outline-none-naked: visible focus indicators other than a ring, outline or border. A focused (or
 // roving-focus highlighted) state that changes the background, adds an underline or a box shadow is a visible
-// indicator; a text color change alone is not.
+// indicator; a text color change alone is not. Plain CSS follows the same rule for the background through
+// hasFocusBackgroundIndicator (a `:focus` / `:focus-visible` rule whose background draws a colour that differs from the
+// element's own background).
 const TW_ALT_FOCUS_STATE_COND_RE =
   /^data-(?:\[\s*(?:highlighted|focus|focused|focus-visible)(?:\s*=\s*["']?true["']?)?\s*\]|highlighted|focus|focused|focus-visible)$/i;
 const TW_ALT_FOCUS_SHADOW_CORE_RE = /^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?$/i;
@@ -6791,7 +6797,42 @@ function scanClassHelperCalls(attrScan) {
       }
       return slotNames;
     };
-    const scanCvaVariantArg = (ns, ne, baseSib, isTopConfig = false, mapDepth = 0, tvSlotInfo = null, baseAltGroups = []) => {
+    // dsaf/no-outline-none-naked: a cva()/tv() variant key that has a default in `defaultVariants` always adds exactly
+    // one of its values to the base classes, so the values form an alternative group for the base: when every value
+    // draws the focus indicator, the base `outline-none` is covered. Keys without a default, slot maps (`slots`,
+    // `extend`) and values that are not plain strings are left out. A key with a single value is listed twice so it
+    // keeps the two-branch group form the outline analysis expects.
+    const collectDefaultVariantAltGroups = (cfgEnts) => {
+      const variantsEnt = cfgEnts.find((e) => e.rawKey === "variants");
+      const defaultsEnt = cfgEnts.find((e) => e.rawKey === "defaultVariants");
+      if (!variantsEnt || !defaultsEnt || cfgEnts.some((e) => e.rawKey === "slots" || e.rawKey === "extend")) return [];
+      const objEnts = (ent) => {
+        const [ol, or] = unwrapCvaSpan(ent.cIdx + 1, ent.eR);
+        return ol < or && attrScan.s[ol] === "{" && findBalancedDelimEnd(ol, "{", "}") === or - 1 ? collectStaticObjEntries(ol, or) : null;
+      };
+      const defaults = objEnts(defaultsEnt);
+      const variants = objEnts(variantsEnt);
+      if (!defaults || !variants) return [];
+      const defaultKeys = new Set(
+        defaults.filter((d) => !/^(?:null|undefined)$/.test(attrScan.s.slice(d.cIdx + 1, d.eR).trim())).map((d) => d.rawKey)
+      );
+      const groups = [];
+      for (const vEnt of variants) {
+        if (!defaultKeys.has(vEnt.rawKey)) continue;
+        const values = objEnts(vEnt);
+        if (!values || values.length === 0) continue;
+        const branches = [];
+        for (const valEnt of values) {
+          const [vl, vr] = unwrapCvaSpan(valEnt.cIdx + 1, valEnt.eR);
+          if (vl >= vr || !/["'`]/.test(attrScan.s[vl])) break;
+          branches.push(collectExprLits(vl, vr).filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim());
+        }
+        if (branches.length !== values.length) continue;
+        groups.push(branches.length === 1 ? [branches[0], branches[0]] : branches);
+      }
+      return groups;
+    };
+    const scanCvaVariantArg =(ns, ne, baseSib, isTopConfig = false, mapDepth = 0, tvSlotInfo = null, baseAltGroups = []) => {
       const [l, r] = unwrapCvaSpan(ns, ne);
       if (l >= r) return;
       if (attrScan.s[l] === "{" && findBalancedDelimEnd(l, "{", "}") === r - 1) {
@@ -6866,7 +6907,7 @@ function scanClassHelperCalls(attrScan) {
             const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
             const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
             const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-            if (baseGroup.length > 0) emitExprLits(baseGroup, "");
+            if (baseGroup.length > 0) emitExprLits(baseGroup, "", collectDefaultVariantAltGroups(topEnts));
             if (options.includeAllCvaArgs) {
               const slotNames = extractTvSlotNames(topEnts.find((e) => e.rawKey === "slots"));
               const hasExtend = topEnts.some((e) => e.rawKey === "extend");
@@ -6894,7 +6935,11 @@ function scanClassHelperCalls(attrScan) {
         const baseGroup = args.length > 0 ? collectExprLits(args[0][0], args[0][1]) : [];
         const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
         const baseAltGroups = Array.isArray(baseGroup.altGroups) ? baseGroup.altGroups : [];
-        if (baseGroup.length > 0) emitExprLits(baseGroup, "");
+        if (baseGroup.length > 0) {
+          const [cl, cr] = args.length > 1 ? unwrapCvaSpan(args[1][0], args[1][1]) : [0, 0];
+          const cfgIsObj = cl < cr && attrScan.s[cl] === "{" && findBalancedDelimEnd(cl, "{", "}") === cr - 1;
+          emitExprLits(baseGroup, "", cfgIsObj ? collectDefaultVariantAltGroups(collectStaticObjEntries(cl, cr)) : []);
+        }
         for (const [as, ae] of args.slice(1)) {
           scanCvaVariantArg(as, ae, baseUncond, true, 0, null, baseAltGroups);
         }
@@ -9804,6 +9849,301 @@ export function createPseudoFocusIndicatorIndex(cssBlocks) {
   };
 }
 
+/**
+ * dsaf/no-outline-none-naked: a `:focus` / `:focus-visible` rule that removes the outline and changes the background
+ * to a colour that draws something is a visible indicator, the same as `focus:bg-*` on the Tailwind path. Every comma
+ * branch must carry the focus state on its subject (`:hover` branches and `:focus-within` do not count). The winning
+ * top-level `background-color` / `background` declaration must hold a colour: not transparent, inherit, initial,
+ * unset, revert or none, no zero alpha, and for the shorthand an actual colour token (an image or gradient alone does
+ * not count). When `siblingBlocks` (the rule blocks of the same file) contain the same selector without the focus
+ * pseudo-class, under conditions the focus rule also has, setting the identical value, nothing changes on focus and the
+ * rule still fails. Whether that background has enough contrast is left to the contrast rules.
+ */
+const FOCUS_BG_NO_DRAW_RE = /^(?:transparent|inherit|initial|unset|revert|revert-layer|none)$/i;
+const FOCUS_BG_NON_COLOR_KW_RE =
+  /^(?:none|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|border-box|padding-box|content-box|text|[-+]?[\d.]+[a-z%]*)$/i;
+const FOCUS_BG_COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var)\(/i;
+function topLevelCssDeclText(body) {
+  const masked = maskCssQuotedStringsPreservingLines(String(body || ""));
+  let out = "";
+  let depth = 0;
+  for (const c of masked) {
+    if (c === "{") depth++;
+    out += depth > 0 && c !== "\n" ? " " : c;
+    if (c === "}" && depth > 0) depth--;
+  }
+  return out;
+}
+function lastTopLevelBackgroundDecl(body) {
+  let win = null;
+  for (const m of topLevelCssDeclText(body).matchAll(/(?<![a-zA-Z0-9_$@-])(background|background-color)\s*:\s*([^;{}]+)/gi)) {
+    const imp = /!\s*important\b/i.test(m[2]);
+    if (!win || imp || !win.imp) win = { prop: m[1].toLowerCase(), val: m[2].replace(/!\s*important\b/gi, "").trim(), imp };
+  }
+  return win;
+}
+function backgroundDeclDrawsColor(decl) {
+  const raw = String(decl?.val || "").trim();
+  if (!raw || hasZeroAlphaColor(raw)) return false;
+  const toks = [];
+  let cur = "";
+  let depth = 0;
+  for (const c of raw) {
+    if (c === "(") depth++;
+    if (c === ")" && depth > 0) depth--;
+    if (depth === 0 && /[\s,/]/.test(c)) {
+      if (cur) toks.push(cur);
+      cur = "";
+    } else {
+      cur += c;
+    }
+  }
+  if (cur) toks.push(cur);
+  if (toks.length === 0 || toks.every((t) => FOCUS_BG_NO_DRAW_RE.test(t))) return false;
+  if (decl.prop === "background-color") return toks.length === 1;
+  return toks.some(
+    (t) =>
+      /^#[0-9a-f]{3,8}$/i.test(t) ||
+      /^currentcolor$/i.test(t) ||
+      FOCUS_BG_COLOR_FN_RE.test(t) ||
+      (/^[a-z]+$/i.test(t) && !FOCUS_BG_NO_DRAW_RE.test(t) && !FOCUS_BG_NON_COLOR_KW_RE.test(t))
+  );
+}
+// One key per colour for the notations a stylesheet commonly mixes (hex in either case and length, rgb()/rgba(),
+// hsl()/hsla(), the basic named colours), so that a focus background written another way than the base background is
+// not taken for a change. Anything else (var(), color-mix(), oklch(), a shorthand with several values) keeps its text.
+const FOCUS_BG_NAMED_RGB = {
+  white: [255, 255, 255], black: [0, 0, 0], red: [255, 0, 0], lime: [0, 255, 0], blue: [0, 0, 255], yellow: [255, 255, 0],
+  cyan: [0, 255, 255], aqua: [0, 255, 255], magenta: [255, 0, 255], fuchsia: [255, 0, 255], gray: [128, 128, 128],
+  grey: [128, 128, 128], silver: [192, 192, 192], green: [0, 128, 0], navy: [0, 0, 128], maroon: [128, 0, 0],
+  olive: [128, 128, 0], purple: [128, 0, 128], teal: [0, 128, 128], orange: [255, 165, 0],
+};
+export function focusBackgroundColorKey(val) {
+  const v = String(val || "").replace(/\s*!important\s*$/i, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const key = (r, g, b, a) => ([r, g, b, a].every(Number.isFinite) ? `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${Math.round(a * 100) / 100})` : v);
+  const alphaOf = (p) => (p === undefined ? 1 : p.endsWith("%") ? parseFloat(p) / 100 : parseFloat(p));
+  let m = /^#([0-9a-f]{3,8})$/.exec(v);
+  if (m && [3, 4, 6, 8].includes(m[1].length)) {
+    const h = m[1].length <= 4 ? [...m[1]].map((c) => c + c).join("") : m[1];
+    return key(parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1);
+  }
+  if (Object.prototype.hasOwnProperty.call(FOCUS_BG_NAMED_RGB, v)) return key(...FOCUS_BG_NAMED_RGB[v], 1);
+  m = /^(rgba?|hsla?)\(([^()]{1,80})\)$/.exec(v);
+  if (!m) return v;
+  const parts = m[2].split(/[\s,/]+/).filter(Boolean);
+  if (parts.length !== 3 && parts.length !== 4) return v;
+  if (!parts.every((p) => /^-?(?:\d+\.?\d*|\.\d+)(?:%|deg)?$/.test(p))) return v;
+  if (m[1].startsWith("rgb")) {
+    const ch = (p) => (p.endsWith("%") ? parseFloat(p) * 2.55 : parseFloat(p));
+    return key(ch(parts[0]), ch(parts[1]), ch(parts[2]), alphaOf(parts[3]));
+  }
+  const hDeg = (((parseFloat(parts[0]) % 360) + 360) % 360) / 360;
+  const sat = Math.min(1, Math.max(0, parseFloat(parts[1]) / 100));
+  const lig = Math.min(1, Math.max(0, parseFloat(parts[2]) / 100));
+  const q = lig < 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+  const p0 = 2 * lig - q;
+  const hue = (t) => {
+    const x = ((t % 1) + 1) % 1;
+    return x < 1 / 6 ? p0 + (q - p0) * 6 * x : x < 1 / 2 ? q : x < 2 / 3 ? p0 + (q - p0) * (2 / 3 - x) * 6 : p0;
+  };
+  return key(hue(hDeg + 1 / 3) * 255, hue(hDeg) * 255, hue(hDeg - 1 / 3) * 255, alphaOf(parts[3]));
+}
+export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks = [], blk = null) {
+  const FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/gi;
+  const branches = splitTopLevelCommas(String(selector || "")).map((s) => s.trim()).filter(Boolean);
+  if (branches.length === 0) return false;
+  if (!branches.every((b) => new RegExp(FOCUS_RE.source, "i").test(stripNotPseudo(extractSubjectSelector(b))))) return false;
+  const focusConds = new Set(Array.isArray(blk?.conditions) ? blk.conditions : []);
+  const siblings = Array.isArray(siblingBlocks) ? siblingBlocks : [];
+  // Rules with the same focus selector cascade together: the winning background over all of them (in document order)
+  // is what shows on focus, and one of them that sets a background drawing nothing (under any condition) defeats it.
+  const selKey = (sel) => splitTopLevelCommas(String(sel || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean).sort().join(",");
+  const ownKey = selKey(selector);
+  const sameSel = blk && siblings.includes(blk) ? siblings.filter((o) => o && !o.inKeyframes && !o.inStartingStyle && selKey(o.resolvedSelector || o.selector) === ownKey) : [];
+  let decl = null;
+  for (const o of sameSel.length > 0 ? sameSel : [null]) {
+    const oConds = Array.isArray(o?.conditions) ? o.conditions : [];
+    const d = lastTopLevelBackgroundDecl(o === null || o === blk ? body : o.body);
+    if (!d) continue;
+    if (!oConds.every((c) => focusConds.has(c))) {
+      if (!backgroundDeclDrawsColor(d)) return false;
+      continue;
+    }
+    if (!decl || d.imp || !decl.imp) decl = d;
+  }
+  if (!decl || !backgroundDeclDrawsColor(decl)) return false;
+  const baseKeys = new Set(branches.map((b) => normalizeCssSelectorCase(b.replace(FOCUS_RE, "").trim())).filter(Boolean));
+  let baseVal = null;
+  for (const other of Array.isArray(siblingBlocks) ? siblingBlocks : []) {
+    if (!other || other === blk || other.inKeyframes || other.inStartingStyle) continue;
+    const otherConds = Array.isArray(other.conditions) ? other.conditions : [];
+    if (!otherConds.every((c) => focusConds.has(c))) continue;
+    const otherBranches = splitTopLevelCommas(String(other.resolvedSelector || other.selector || "")).map((s) => normalizeCssSelectorCase(s.trim()));
+    if (!otherBranches.some((ob) => baseKeys.has(ob))) continue;
+    const od = lastTopLevelBackgroundDecl(other.body);
+    if (od) baseVal = od.val;
+  }
+  // The same colour in another notation (#fff and #FFFFFF, white and rgb(255 255 255)) is no change.
+  return baseVal === null || focusBackgroundColorKey(baseVal) !== focusBackgroundColorKey(decl.val);
+}
+
+// dsaf/no-outline-none-naked companion classes: a class whose stylesheet definition draws the focus indicator of the
+// element that drops its outline. A definition is an unconditional `@utility name`, `.name` or `.theme .name` block
+// with `@apply` (every such block must cover), or an unconditional `.name:focus` / `.name:focus-visible` rule that
+// draws an indicator. Definitions are counted per class name, so the result does not depend on file order.
+const COMPANION_UTILITY_RE = /^@utility ([A-Za-z_-][A-Za-z0-9_-]*)$/;
+const COMPANION_DEF_RE = /^(?:\.[A-Za-z0-9_-]+ )?\.([A-Za-z_-][A-Za-z0-9_-]*)(:focus(?:-visible)?)?$/;
+const TW_VISIBLE_INDICATOR_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY})$`, "i");
+const COMPANION_STYLESHEET_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss"]);
+// Caps of the project stylesheet pass of checkTarget: files are taken in path order until one of them is reached.
+export const COMPANION_INDEX_MAX_FILES = 2000;
+export const COMPANION_INDEX_MAX_FILE_BYTES = 1_000_000;
+export const COMPANION_INDEX_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+
+/** A Tailwind token that draws something visible: a ring or outline, a background colour, an underline or a shadow. */
+export function isTwVisibleIndicatorTok(tok) {
+  const parts = splitTwTokenParts(tok);
+  return parts.valid && !isInvisibleTwFocusUtility(tok) && (TW_VISIBLE_INDICATOR_CORE_RE.test(parts.core) || isTwAltFocusIndicatorCore(parts.core));
+}
+
+function companionApplyCovers(txt, allowWrapper) {
+  // Every covering token sits under a focus state (focus:, focus-visible:, focus-within:, has-[:focus...], ...).
+  if (!/focus/i.test(txt)) return false;
+  return (
+    !analyzeTailwindOutline("outline-none", txt).naked ||
+    (allowWrapper && scanTwTokensWithOffsets(txt).some(({ tok }) => splitTailwindVariants(tok).focusKind === "has-focus" && isTwVisibleIndicatorTok(tok)))
+  );
+}
+
+/**
+ * Adds the companion-class definitions of a list of parsed rule blocks to `acc` (Map name -> [apply, cover,
+ * coverWrapper, focus]): `apply` counts the `@apply` definitions, `cover` those that cover the outline removal,
+ * `coverWrapper` those that cover it on a wrapper element (a has-focus indicator also counts), `focus` is 1 when a
+ * `.name:focus(-visible)` rule draws an indicator. One pass over the blocks, one anchored match per selector.
+ */
+export function addCompanionClassDefs(blocks, acc) {
+  for (const b of blocks || []) {
+    if (!b || b.inKeyframes || b.inStartingStyle || (Array.isArray(b.conditions) && b.conditions.length > 0)) continue;
+    const sel = String(b.resolvedSelector || b.selector || "").trim().replace(/\s+/g, " ");
+    if (sel.length > 512) continue;
+    let name;
+    let isFocus = false;
+    const u = COMPANION_UTILITY_RE.exec(sel);
+    if (u) name = u[1];
+    else {
+      const m = COMPANION_DEF_RE.exec(sel);
+      if (!m) continue;
+      name = m[1];
+      isFocus = Boolean(m[2]);
+      // A focus rule under one theme class draws its ring in that theme only, so it does not cover the others.
+      if (isFocus && sel.includes(" ")) continue;
+    }
+    let entry = acc.get(name);
+    if (isFocus) {
+      if (hasVisibleFocusIndicator(b.body, sel) || hasFocusBackgroundIndicator(b.body, sel)) {
+        if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+        entry[3] = 1;
+      }
+      continue;
+    }
+    const applies = extractAtApplyStatements(String(b.body || "")).map((st) => st.body);
+    if (applies.length === 0) continue;
+    if (!entry) acc.set(name, (entry = [0, 0, 0, 0]));
+    const txt = applies.join(" ");
+    const cover = companionApplyCovers(txt, false);
+    entry[0]++;
+    if (cover) entry[1]++;
+    if (cover || companionApplyCovers(txt, true)) entry[2]++;
+  }
+  return acc;
+}
+
+/** True when the counted definitions of one class cover the outline removal (see addCompanionClassDefs). */
+export function companionDefsCover(entry, allowWrapper) {
+  if (!entry) return false;
+  return entry[3] === 1 || (entry[0] > 0 && (allowWrapper ? entry[2] : entry[1]) === entry[0]);
+}
+
+/** The definitions of a stylesheet text, as a sorted list of [name, apply, cover, coverWrapper, focus] rows. */
+function companionRowsOfMap(acc) {
+  // Every counted class is kept: a definition that does not cover still vetoes one that covers in another file.
+  return [...acc].map(([n, e]) => [n, ...e]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+export const COMPANION_INDEX_MAX_DEPTH = 32;
+/**
+ * Companion-class definitions of one stylesheet text (Map, see addCompanionClassDefs). The rule-block parser costs
+ * time in proportion to the length times the nesting depth (each nested selector is resolved against its parent), so a
+ * stylesheet nested deeper than COMPANION_INDEX_MAX_DEPTH is left out of the index: that keeps this pass linear.
+ */
+export function companionDefsOfCssText(raw, filePath = "index.css") {
+  if (!raw.includes("@apply") && !raw.includes(":focus")) return new Map();
+  const clean = stripCommentsPreservingLines(raw, { filePath, allowJsx: false });
+  let depth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean.charCodeAt(i);
+    if (c === 123 && ++depth > COMPANION_INDEX_MAX_DEPTH) return new Map(); // "{"
+    if (c === 125 && depth > 0) depth--; // "}"
+  }
+  return addCompanionClassDefs(extractCssRuleBlocks(clean), new Map());
+}
+
+/**
+ * Companion-class index of the project's own stylesheets for checkTarget: the stylesheet files of the scan (after
+ * ignores), in path order, within the caps above. `readText(abs, maxBytes)` is the caller's cache when it has one.
+ * Returns sorted rows (see companionRowsOfMap) and the number of files read.
+ */
+export function buildProjectCompanionIndex(files, { readText = null, maxFileBytes = COMPANION_INDEX_MAX_FILE_BYTES } = {}) {
+  const sheets = (files || []).filter((f) => COMPANION_STYLESHEET_EXTS.has(extname(f.full).toLowerCase())).sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const acc = new Map();
+  const perFile = Math.min(maxFileBytes > 0 ? maxFileBytes : COMPANION_INDEX_MAX_FILE_BYTES, COMPANION_INDEX_MAX_FILE_BYTES);
+  let total = 0;
+  let read = 0;
+  for (const f of sheets) {
+    if (read >= COMPANION_INDEX_MAX_FILES) break;
+    let size;
+    try {
+      size = statSync(f.full).size;
+    } catch {
+      continue;
+    }
+    if (size > perFile) continue;
+    if (total + size > COMPANION_INDEX_MAX_TOTAL_BYTES) break;
+    let raw;
+    try {
+      raw = typeof readText === "function" ? readText(f.full, perFile) : readFileSync(f.full, "utf8");
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "string") continue;
+    total += size;
+    read++;
+    for (const [n, e] of companionDefsOfCssText(raw, f.full)) {
+      const cur = acc.get(n);
+      if (!cur) acc.set(n, [...e]);
+      else {
+        cur[0] += e[0];
+        cur[1] += e[1];
+        cur[2] += e[2];
+        cur[3] = cur[3] || e[3];
+      }
+    }
+  }
+  return { rows: companionRowsOfMap(acc), files: read };
+}
+
+const companionRowsMapCache = new WeakMap();
+/** Map name -> entry of an index row list, built once per list object. */
+export function companionIndexMap(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  let m = companionRowsMapCache.get(rows);
+  if (!m) {
+    m = new Map(rows.map((r) => [r[0], r.slice(1)]));
+    companionRowsMapCache.set(rows, m);
+  }
+  return m;
+}
+
 // createFocusSafetyChecker helpers: selector normalization and branch memos, block order and outline suppression,
 // focus pseudo metadata, box-shadow and outline tuple parsing, and border branch records.
 function createFocusSelectorHelpers(focusScan) {
@@ -11639,6 +11979,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
   let hasSemanticTokensFromRepo = false;
   let hasMotionTokensFromRepo = false;
   const componentSources = new Set();
+  const themeColorNames = new Set();
   const seenDirs = new Set();
   const safeRealDir = (d) => {
     try { return (realpathSync.native || realpathSync)(d); } catch { return resolve(d); }
@@ -11685,6 +12026,17 @@ export function discoverRepoHookContext(startDir, options = {}) {
               }
             }
           }
+        }
+      } catch {}
+    }
+
+    for (const twCfg of ["tailwind.config.js", "tailwind.config.cjs", "tailwind.config.mjs", "tailwind.config.ts", "tailwind.config.cts", "tailwind.config.mts"]) {
+      const twPath = join(cur, twCfg);
+      if (!existsSync(twPath)) continue;
+      try {
+        const twSt = lstatSync(twPath);
+        if (!twSt.isSymbolicLink() && twSt.isFile() && twSt.size <= 512 * 1024 && isWithinReal(realCur, twPath)) {
+          collectTwThemeColorNames(readFileSync(twPath, "utf8"), themeColorNames);
         }
       } catch {}
     }
@@ -11767,6 +12119,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
               const st = statSync(cp);
               if (st.isFile() && st.size <= 512 * 1024) {
                 const cTxt = readFileSync(cp, "utf8");
+                if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
                 if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
                 if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
               }
@@ -11804,6 +12157,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
           const st = statSync(cp);
           if (st.isFile() && st.size <= 512 * 1024) {
             const cTxt = readFileSync(cp, "utf8");
+            if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
             if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
             if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
           }
@@ -11825,6 +12179,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
     hasSemanticTokensFromRepo: hasSemanticTokensFromRepo || hasExternalSemantic,
     hasMotionTokensFromRepo,
     componentSources: [...componentSources],
+    themeColorNames: [...themeColorNames],
   };
 }
 
@@ -11840,6 +12195,171 @@ const TOKEN_ROLE_MISMATCH_TEXT_RE =
   /^text-(?:background|(?:[a-z0-9-]+-)?background|surface(?:-[a-z0-9-]+)?|canvas(?:-[a-z0-9-]+)?|bg(?:-[a-z0-9-]+)?)(?:\/[^\s]+)?$/i;
 const TOKEN_ROLE_MISMATCH_BORDER_RE =
   /^border-(?:(?:t|r|b|l|x|y|s|e)-)?(?:foreground|(?:[a-z0-9-]+-)?foreground|[a-z0-9-]+-background)(?:\/[^\s]+)?$/i;
+
+// dsaf/no-dark-variant-override reports a `dark:` color utility only when its value is a raw color: a default-palette
+// color (TW_SPECTRAL_COLOR_RE, as dsaf/no-spectral-tailwind-color, plus white and black) or an arbitrary literal (the
+// dsaf/tailwind-arbitrary test, passed in as isHardcodedArbitrary). Token names, var() values, `bg-(--x)` and the
+// transparent/current/inherit keywords are not raw; neither is a palette name the project theme defines itself.
+const TW_WHITE_BLACK_COLOR_RE = /^(?:bg|text|border(?:-[trblxyse])?)-(white|black)(?:\/(?:[0-9]{1,3}|\[[^\]]+\]))?$/i;
+function isRawTwDarkColorCore(core, isHardcodedArbitrary, themeColorNames) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  if (/^[a-z-]+-\[/i.test(c)) return typeof isHardcodedArbitrary === "function" && Boolean(isHardcodedArbitrary(c));
+  const themed = (name) => Boolean(themeColorNames && themeColorNames.has(name.toLowerCase()));
+  const wb = TW_WHITE_BLACK_COLOR_RE.exec(c);
+  if (wb) return !themed(wb[1]);
+  if (!TW_SPECTRAL_COLOR_RE.test(c)) return false;
+  const pal = /-([a-z]+)-(\d{2,3})(?:\/[^\s]*)?$/i.exec(c);
+  return !pal || !(themed(pal[1]) || themed(`${pal[1]}-${pal[2]}`));
+}
+
+// Color names a Tailwind theme defines: v4 `@theme { --color-<name>: ... }` and the keys of `colors: { ... }` objects
+// (theme.colors, theme.extend.colors) in a Tailwind config. Nested shade objects add only the outer key (`gray`).
+export function collectTwThemeColorNames(text, out = new Set()) {
+  const s = String(text || "");
+  // Each block is read once: an opener inside a block that was already read (or after one that never closes, which is
+  // read to the end of the text) is skipped, so the work stays linear in the size of the text.
+  if (s.includes("@theme")) {
+    let themeEnd = 0;
+    for (const m of s.matchAll(/@theme\b[^{]*\{/g)) {
+      if (m.index < themeEnd) continue;
+      const close = findTwBalancedEnd(s, m.index + m[0].length - 1, "{", "}");
+      themeEnd = close > 0 ? close : s.length;
+      const body = s.slice(m.index + m[0].length, themeEnd);
+      for (const d of body.matchAll(/--color-([a-z0-9][a-z0-9-]*)\s*:/gi)) out.add(d[1].toLowerCase());
+    }
+  }
+  // A key whose value is a member of Tailwind's own palette (`gray: colors.gray`, with `colors` imported from
+  // "tailwindcss/colors") re-exports a default colour: the project does not define that name itself.
+  const paletteIds = new Set();
+  if (s.includes("tailwindcss/colors")) {
+    for (const m of s.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']tailwindcss\/colors["']\s*\)|\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+["']tailwindcss\/colors["']/g)) {
+      paletteIds.add(m[1] || m[2]);
+    }
+  }
+  const reExportsPalette = (colonAt) => {
+    if (paletteIds.size === 0) return false;
+    const v = /^\s*:\s*([A-Za-z_$][\w$]*)\s*[.[]/.exec(s.slice(colonAt, colonAt + 96));
+    return Boolean(v && paletteIds.has(v[1]));
+  };
+  let colorsEnd = 0;
+  for (const m of s.matchAll(/(?:^|[\s{,])["']?colors["']?\s*:\s*\{/g)) {
+    if (m.index < colorsEnd) continue;
+    let depth = 0;
+    let keyStart = -1;
+    let k = m.index + m[0].length - 1;
+    for (; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const q = ch;
+        const start = k;
+        for (k++; k < s.length && s[k] !== q; k++) if (s[k] === "\\") k++;
+        if (depth === 1 && /^\s*:/.test(s.slice(k + 1, k + 40)) && !reExportsPalette(k + 1)) out.add(s.slice(start + 1, k).toLowerCase());
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "/") {
+        while (k < s.length && s[k] !== "\n") k++;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "*") {
+        const end = s.indexOf("*/", k + 2);
+        k = end < 0 ? s.length : end + 1;
+        continue;
+      }
+      if (ch === "{" || ch === "[" || ch === "(") depth++;
+      else if (ch === "}" || ch === "]" || ch === ")") {
+        if (--depth === 0) break;
+      } else if (depth === 1 && /[A-Za-z0-9_$-]/.test(ch)) {
+        if (keyStart === -1) keyStart = k;
+        continue;
+      } else if (depth === 1 && ch === ":" && keyStart !== -1) {
+        if (!reExportsPalette(k)) out.add(s.slice(keyStart, k).trim().toLowerCase());
+      }
+      if (!/[A-Za-z0-9_$-]/.test(ch)) keyStart = -1;
+    }
+    colorsEnd = k;
+  }
+  return out;
+}
+
+// dsaf/token-role-mismatch: the role a color token name declares is its last role segment (`surface-foreground` is a
+// text-role token, `card-background` a surface one, `on-primary` a text one).
+function twTokenNameRole(name) {
+  const segs = String(name || "").toLowerCase().split("-");
+  if (segs.length > 1 && segs[0] === "on") return "content";
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (/^(?:foreground|fg|ink)$/.test(segs[i])) return "content";
+    if (/^(?:background|bg|surface|canvas)$/.test(segs[i])) return "surface";
+  }
+  return null;
+}
+
+/** Opacity modifier of a color utility core in percent (`/15`, `/[0.15]`, `/[15%]`), or null without one. */
+function twColorAlphaPercent(core) {
+  const m = /\/(?:(\d{1,3}(?:\.\d+)?)|\[\s*(\d*\.?\d+)\s*(%?)\s*\])!*$/.exec(String(core || ""));
+  if (!m) return null;
+  if (m[1] !== undefined) return Number(m[1]);
+  return m[3] ? Number(m[2]) : Number(m[2]) * 100;
+}
+
+const TW_MARK_SIZE_NUM = (v) => (v === "px" || v === "0" ? 0.25 : /^\d+(?:\.\d+)?$/.test(v) ? Number(v) : null);
+/** True when the class list sizes the element as a small mark (dot, thumb, caret, hairline) that holds no text. */
+function twGroupIsSmallMark(groupCores) {
+  let h = null;
+  let w = null;
+  for (const raw of groupCores) {
+    const c = String(raw || "").replace(/^!+|!+$/g, "");
+    const size = /^size-(px|\d+(?:\.\d+)?)$/.exec(c);
+    if (size && TW_MARK_SIZE_NUM(size[1]) <= 4) return true;
+    if (/^(?:h|w)-(?:px|0|0\.5|1|\[(?:[0-2](?:\.\d+)?)px\])$/.test(c)) return true;
+    const dim = /^(h|w)-(\d+(?:\.\d+)?)$/.exec(c);
+    if (dim) {
+      const n = Number(dim[2]);
+      if (dim[1] === "h") h = h === null ? n : Math.max(h, n);
+      else w = w === null ? n : Math.max(w, n);
+    }
+  }
+  return h !== null && w !== null && h <= 4 && w <= 4;
+}
+
+/**
+ * Which role mismatch a candidate utility (one of the TOKEN_ROLE_MISMATCH_* patterns) is, or null when the evidence in
+ * its class list says it is not one: the name's role matches the property, a translucent tint (opacity modifier at most
+ * 50%), an inverted pair (`bg-foreground` with `text-background`), or a text-role background on a small mark (dot,
+ * thumb, caret, hairline) sized in the same class list.
+ */
+function classifyTwTokenRoleMismatch(family, core, varSegs, groupToks) {
+  const c = String(core || "").replace(/^!+|!+$/g, "");
+  const name = c.replace(/^(?:bg|text|border(?:-[trblxyse])?)-/i, "").replace(/\/.*$/, "").toLowerCase();
+  const role = twTokenNameRole(name);
+  if (family === "text" ? role !== "surface" : family === "bg" ? role !== "content" : role === null) return null;
+  if (family !== "text") {
+    const alpha = twColorAlphaPercent(c);
+    if (alpha !== null && alpha <= 50) return null;
+  }
+  const groupCores = groupToks.map((t) => {
+    const p = splitTwTokenParts(t);
+    return p.valid ? p.core.replace(/^!+|!+$/g, "").toLowerCase() : "";
+  });
+  if (family === "bg" || family === "text") {
+    const pair =
+      family === "bg"
+        ? `text-${name === "foreground" ? "background" : name.replace(/-(?:foreground|fg)$/, "")}`
+        : `bg-${/background$/.test(name) ? name.replace(/background$/, "foreground") : `${name}-foreground`}`;
+    if (groupCores.some((g) => g.replace(/\/.*$/, "") === pair)) return null;
+  }
+  if (family === "bg") {
+    // Sizes count only for the same box: `after:h-0.5` sizes the pseudo-element, not the element itself.
+    const pseudoOf = (segs) => segs.map((s) => s.seg.replace(/^!+/, "").trim().toLowerCase()).find((s) => s === "before" || s === "after") || "";
+    const pseudo = pseudoOf(varSegs);
+    const sameBox = groupToks.filter((t) => {
+      const p = splitTwTokenParts(t);
+      return p.valid && pseudoOf(p.variantCount > 0 ? splitTwColonSegmentsRaw(t.slice(0, Math.max(0, p.coreStart - 1))) : []) === pseudo;
+    });
+    if (twGroupIsSmallMark(sameBox.map((t) => splitTwTokenParts(t).core))) return null;
+  }
+  if (role === "content") return family === "bg" ? "a text-role token as a background" : "a text-role token as a border color";
+  return family === "text" ? "a surface-role token as a text color" : "a surface-role token as a border color";
+}
 const TW_PHYSICAL_RULES = [
   { re: /^(-?)ml-([a-z0-9_./-]+|\[[^\]]+\])$/i, map: (neg, val) => `${neg}ms-${val}` },
   { re: /^(-?)mr-([a-z0-9_./-]+|\[[^\]]+\])$/i, map: (neg, val) => `${neg}me-${val}` },
@@ -13166,11 +13686,34 @@ function scanTwSurfaceWave1({
   rtlEnabled,
   hasSemanticTokens,
   seenPhysOffsets,
+  isHardcodedArbitraryColor = null,
+  themeColorNames = null,
 }) {
   const seenOffsets = new Set();
   const mapOff = (idx) => (twRawStarts && idx >= 0 && idx < twRawStarts.length && twRawStarts[idx] != null ? twRawStarts[idx] : idx);
+  const twToks = scanTwTokensWithOffsets(twSurface);
+  // Class-list groups for dsaf/token-role-mismatch: tokens of one class attribute or @apply are separated by single
+  // spaces; masked markup, quotes, `;` and line breaks between lists leave a wider gap (a list split in two only loses
+  // the exemptions, it never gains one).
+  let twGroupOf = null;
+  const groupToksAt = (i) => {
+    if (!twGroupOf) {
+      twGroupOf = [];
+      let g = 0;
+      for (let k = 0; k < twToks.length; k++) {
+        const prevEnd = k > 0 ? twToks[k - 1].index + twToks[k - 1].tok.length : 0;
+        if (k > 0 && (/\s\s|\n/.test(twSurface.slice(prevEnd, twToks[k].index)) || twToks[k - 1].tok === "@apply")) g++;
+        twGroupOf.push(g);
+      }
+    }
+    const out = [];
+    for (let k = i; k >= 0 && twGroupOf[k] === twGroupOf[i]; k--) if (twToks[k].tok !== "@apply") out.unshift(twToks[k].tok);
+    for (let k = i + 1; k < twToks.length && twGroupOf[k] === twGroupOf[i]; k++) if (twToks[k].tok !== "@apply") out.push(twToks[k].tok);
+    return out;
+  };
 
-  for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(twSurface)) {
+  for (let tokI = 0; tokI < twToks.length; tokI++) {
+    const { tok, index: tokIdx } = twToks[tokI];
     const parts = splitTwTokenParts(tok);
     if (!parts.valid) continue;
     const rawOff = mapOff(tokIdx);
@@ -13194,11 +13737,12 @@ function scanTwSurfaceWave1({
       }
     }
 
-    // 1g (Reflex, DS semantic token-gated): dark:bg-* / dark:text-* / dark:border-* local overrides
+    // 1g (Reflex, DS semantic token-gated): dark:bg-* / dark:text-* / dark:border-* set to a raw palette color or literal
     if (
       hasSemanticTokens &&
       varSegs.some((s) => s.seg.replace(/^!+/, "").trim().toLowerCase() === "dark") &&
-      isTwColorUtilityCore(parts.core, new Set(["bg", "text", "border"]))
+      isTwColorUtilityCore(parts.core, new Set(["bg", "text", "border"])) &&
+      isRawTwDarkColorCore(parts.core, isHardcodedArbitraryColor, themeColorNames)
     ) {
       const key = `1g:${rawOff}`;
       if (!seenOffsets.has(key)) {
@@ -13209,7 +13753,7 @@ function scanTwSurfaceWave1({
           ruleId: "dsaf/no-dark-variant-override",
           tier: "reflex",
           severity: "warning",
-          message: `Local \`dark:\` color override \`${tok}\` bypasses semantic theme tokens.`,
+          message: `\`dark:\` color override \`${tok}\` uses a raw color; use a semantic token that already switches for dark mode.`,
         });
       }
     }
@@ -13231,11 +13775,15 @@ function scanTwSurfaceWave1({
     }
 
     // 1i (Reflex): semantic token role mismatch (bg-*-foreground, text-*-background, border-*-foreground)
-    if (
-      TOKEN_ROLE_MISMATCH_BG_RE.test(parts.core) ||
-      TOKEN_ROLE_MISMATCH_TEXT_RE.test(parts.core) ||
-      TOKEN_ROLE_MISMATCH_BORDER_RE.test(parts.core)
-    ) {
+    const roleFamily = TOKEN_ROLE_MISMATCH_BG_RE.test(parts.core)
+      ? "bg"
+      : TOKEN_ROLE_MISMATCH_TEXT_RE.test(parts.core)
+      ? "text"
+      : TOKEN_ROLE_MISMATCH_BORDER_RE.test(parts.core)
+      ? "border"
+      : null;
+    const roleMismatch = roleFamily ? classifyTwTokenRoleMismatch(roleFamily, parts.core, varSegs, groupToksAt(tokI)) : null;
+    if (roleMismatch) {
       const key = `1i:${rawOff}`;
       if (!seenOffsets.has(key)) {
         seenOffsets.add(key);
@@ -13245,7 +13793,7 @@ function scanTwSurfaceWave1({
           ruleId: "dsaf/token-role-mismatch",
           tier: "reflex",
           severity: "warning",
-          message: `Semantic color token role mismatch \`${tok}\`; foreground tokens belong on text/borders and background tokens on surfaces.`,
+          message: `Semantic color token role mismatch \`${tok}\` uses ${roleMismatch}; pair surface tokens with surfaces and their foreground tokens with the text on them.`,
         });
       }
     }
@@ -16386,6 +16934,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
       const hasReplacement =
         hasVisibleFocusIndicator(focusBody, effSelector, borderSupp) ||
+        hasFocusBackgroundIndicator(focusBody, effSelector, checkOpts?.siblingBlocks, blk) ||
         (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk));
       if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
         findings.push({
@@ -16588,6 +17137,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     hasCssMotionTokensText(cleanComments) ||
     externalBlocks.some((b) => hasCssMotionTokensText(b?.rawSelector ? `${b.rawSelector} { ${b.body || ""} }` : b?.body || ""));
   const componentSources = options.componentSources || repoCtx?.componentSources || [];
+  // Theme color names (repo Tailwind config and @theme, plus this file's own @theme): dsaf/no-dark-variant-override
+  // treats a palette name the project defines itself as a token.
+  const themeColorNames =
+    cleanComments.includes("@theme") || (repoCtx?.themeColorNames || []).length > 0
+      ? collectTwThemeColorNames(cleanComments.includes("@theme") ? cleanComments : "", new Set(repoCtx?.themeColorNames || []))
+      : null;
   const seenPhysOffsets = new Set();
   const seenCursorOffsets = new Set();
   const seenFocusOffsets = new Set();
@@ -16637,6 +17192,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     hasSemanticTokens,
     hasMotionTokens,
     componentSources,
+    themeColorNames,
     seenPhysOffsets,
     seenCursorOffsets,
     seenFocusOffsets,
@@ -16701,7 +17257,7 @@ function scanCssSlicesFloor(ctx) {
     const pseudoFocusIndicator = createPseudoFocusIndicatorIndex(cssBlocks);
     for (const blk of cssBlocks) {
       const effSelector = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator });
+      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, siblingBlocks: cssBlocks });
     }
   }
 }
@@ -16802,6 +17358,153 @@ function scanTailwindFloor(ctx) {
       });
     });
   };
+  // A focus indicator supplied by a companion of the element that drops its outline (see hasCompanionFocusIndicator).
+  // An indicator token draws something visible: a ring or outline, a background colour, an underline or a shadow.
+  const isVisibleIndicatorTok = isTwVisibleIndicatorTok;
+  const condsWithin = (info, rem) => [...info.condPrefixes].every((c) => rem.condPrefixes.has(c));
+  const textOfAttr = (a) => scanTwFloorSpan(a);
+  let elementTree = null;
+  // Element extents of the markup: parent element and the end of each element, from open tags and close tags.
+  const getElementTree = () => {
+    if (elementTree) return elementTree;
+    const openTags = [...(markupCtx?.openTags || [])].sort((a, b) => a.start - b.start);
+    const skipSpans = mergeSortedSpans([...(markupCtx?.jsStringSpans || []), ...openTags.flatMap((t) => t.attrValueSpans || [])]);
+    const events = openTags.map((t) => ({ pos: t.start, open: t }));
+    if (nonStyleClean.includes("</")) {
+      for (const cm of nonStyleClean.matchAll(A11Y_CLOSE_TAG_RE)) {
+        if (!isOffsetInSortedSpans(cm.index, skipSpans)) events.push({ pos: cm.index, close: String(cm[1] || "").toLowerCase(), end: cm.index + cm[0].length });
+      }
+    }
+    events.sort((a, b) => a.pos - b.pos);
+    const info = new Map();
+    const stack = [];
+    for (const ev of events) {
+      if (ev.open) {
+        const t = ev.open;
+        const parentTag = stack.length > 0 ? stack[stack.length - 1].tag : null;
+        const isVoid = t.selfClosing || (/^[a-z]/.test(t.rawTag || "") && A11Y_VOID_HTML_TAGS.has(t.tag));
+        const node = { tag: t, parent: parentTag, end: t.end, closed: isVoid };
+        info.set(t, node);
+        if (!isVoid) stack.push({ tag: t, end: Infinity, name: String(t.tag || "").toLowerCase() });
+      } else {
+        const at = stack.map((s) => s.name).lastIndexOf(ev.close);
+        if (at === -1) continue;
+        while (stack.length > at) {
+          const top = stack.pop();
+          const node = info.get(top.tag);
+          node.end = ev.end;
+          node.closed = true;
+        }
+      }
+    }
+    elementTree = { info, attrsByTag: new Map() };
+    for (const a of extractedAttrs) {
+      if (a.unconditional === false) continue;
+      const owner = innermostOpenTagAt(markupCtx?.openTags || [], a.contentStart);
+      if (!owner || !info.has(owner)) continue;
+      if (!elementTree.attrsByTag.has(owner)) elementTree.attrsByTag.set(owner, []);
+      elementTree.attrsByTag.get(owner).push(a);
+    }
+    return elementTree;
+  };
+  const tagTokens = (tree, tag) => (tree.attrsByTag.get(tag) || []).flatMap((a) => scanTwTokensWithOffsets(textOfAttr(a)).map(({ tok }) => tok));
+  // Companion class: a plain class on the element whose definition in this file's stylesheets, in the analysed
+  // design-system CSS (`--ds-css`) or, for a directory scan, in the project's own stylesheets draws the focus
+  // indicator (addCompanionClassDefs). Every `@apply` definition found must cover. A definition may sit under one
+  // theme class (`.style-nova .name`), the scope the whole design system lives in.
+  let companionLocal = null;
+  const companionIndexes = [ctx.options?.companionIndex, ctx.options?.repoContext?.companionIndex].map(companionIndexMap).filter(Boolean);
+  const isFocusCompanionClass = (name, allowWrapper) => {
+    companionLocal ||= addCompanionClassDefs([...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks], new Map());
+    const sum = [0, 0, 0, 0];
+    for (const e of [companionLocal.get(name), ...companionIndexes.map((m) => m.get(name))]) {
+      if (!e) continue;
+      for (let i = 0; i < 3; i++) sum[i] += e[i];
+      if (e[3] === 1) sum[3] = 1;
+    }
+    return companionDefsCover(sum, allowWrapper);
+  };
+  /**
+   * dsaf/no-outline-none-naked: the indicator of an element that drops its outline can come from a companion on the
+   * same element or right next to it in the same template:
+   * - its own class list draws a ring under `has-[...:focus-visible]` and the element is a native element that cannot
+   *   take focus itself (a wrapper around the focusable control);
+   * - a plain companion class on the same class list (isFocusCompanionClass);
+   * - its direct parent element draws one under `focus-within:` or `has-[...:focus...]:`;
+   * - it is a `group` (or `group/name`) and an element inside it draws one under `group-focus[-visible][/name]:`;
+   * - it is a `peer` (or `peer/name`) and a later sibling draws one under `peer-focus[-visible][/name]:`.
+   * Only unconditional class lists count, and the indicator must not need a condition the removal does not have.
+   */
+  const hasCompanionFocusIndicator = (attr, mainText, siblingText, uncovered) => {
+    if (!Array.isArray(uncovered) || uncovered.length === 0) return false;
+    if (uncovered.some((u) => u.relScope !== null || (u.targetPrefixes && u.targetPrefixes.size > 0))) return false;
+    if (uncovered.some((u) => u.focusKind !== null && u.focusKind !== "focus" && u.focusKind !== "focus-visible")) return false;
+    const ownToks = [...scanTwTokensWithOffsets(mainText), ...scanTwTokensWithOffsets(siblingText)].map(({ tok }) => tok);
+    const coversAll = (pred) => uncovered.every((rem) => ownToksOrOther.some((tok) => pred(tok, rem)));
+    let ownToksOrOther = ownToks;
+    const hasTags = Boolean(markupCtx && Array.isArray(markupCtx.openTags) && markupCtx.openTags.length > 0);
+    const owner = hasTags ? innermostOpenTagAt(markupCtx.openTags, attr.contentStart) : null;
+    // `has-[...:focus-visible]` never matches the element itself, so it only stands in for a wrapper that cannot take
+    // focus: a native element that is not focusable and has no tabindex or contenteditable (not a component).
+    const isPlainWrapper =
+      Boolean(owner) &&
+      /^[a-z]/.test(owner.rawTag || "") &&
+      !/^(?:a|button|input|select|textarea|summary|iframe|audio|video|details|embed|object|area)$/.test(owner.tag || "") &&
+      !/\s(?:tabindex|tabIndex|contenteditable|contentEditable)\b/.test(nonStyleClean.slice(owner.start, owner.end));
+    const companion = (tok, rem) => {
+      const parts = splitTwTokenParts(tok);
+      const info = splitTailwindVariants(tok);
+      return parts.valid && info.focusKind === null && info.relScope === null && condsWithin(info, rem) && isFocusCompanionClass(parts.core, isPlainWrapper);
+    };
+    if (coversAll(companion)) return true;
+    const tree = owner ? getElementTree() : null;
+    const node = tree?.info.get(owner);
+    if (!node) return false;
+    const selfWrapper = (tok, rem) => {
+      const info = splitTailwindVariants(tok);
+      return info.focusKind === "has-focus" && info.relScope === null && info.targetPrefixes.size === 0 && condsWithin(info, rem) && isVisibleIndicatorTok(tok);
+    };
+    if (isPlainWrapper && coversAll(selfWrapper)) return true;
+    const relIndicator = (scope) => (tok, rem) => {
+      const info = splitTailwindVariants(tok);
+      return (
+        (info.focusKind === "focus" || info.focusKind === "focus-visible") &&
+        info.relScope === scope &&
+        info.targetPrefixes.size === 0 &&
+        condsWithin(info, rem) &&
+        isVisibleIndicatorTok(tok)
+      );
+    };
+    if (node.parent) {
+      ownToksOrOther = tagTokens(tree, node.parent);
+      const parentWrapper = (tok, rem) => {
+        const info = splitTailwindVariants(tok);
+        return (
+          (info.focusKind === "focus-within" || info.focusKind === "has-focus") &&
+          info.relScope === null &&
+          info.targetPrefixes.size === 0 &&
+          condsWithin(info, rem) &&
+          isVisibleIndicatorTok(tok)
+        );
+      };
+      if (coversAll(parentWrapper)) return true;
+    }
+    const ownCores = new Set(ownToks.map((tok) => splitTwTokenParts(tok)).filter((p) => p.valid).map((p) => p.core));
+    for (const scope of [...ownCores].filter((c) => /^(?:group|peer)(?:\/[A-Za-z0-9_-]+)?$/.test(c))) {
+      const isGroup = scope.startsWith("group");
+      if (isGroup ? !node.closed : !node.parent) continue;
+      const others = [];
+      for (const [tag, other] of tree.info) {
+        if (tag === owner) continue;
+        const inside = tag.start >= owner.end && tag.start < node.end;
+        const laterSibling = other.parent === node.parent && tag.start >= node.end;
+        if (isGroup ? inside : laterSibling) others.push(tag);
+      }
+      ownToksOrOther = others.flatMap((tag) => tagTokens(tree, tag));
+      if (coversAll(relIndicator(scope))) return true;
+    }
+    return false;
+  };
   for (let si = 0; si < extractedAttrs.length; si++) {
     const attr = extractedAttrs[si];
     const decMap = twDecMaps[si];
@@ -16818,7 +17521,12 @@ function scanTailwindFloor(ctx) {
         )
       : undefined;
     const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings, "", { siblingAltGroups: maskedAltGroups });
-    if (twOut.hasRemoval && twOut.naked && !hasFocusConditionalRingSibling(attr, twOut.uncovered)) {
+    if (
+      twOut.hasRemoval &&
+      twOut.naked &&
+      !hasFocusConditionalRingSibling(attr, twOut.uncovered) &&
+      !hasCompanionFocusIndicator(attr, maskedContent, maskedSiblings, twOut.uncovered)
+    ) {
       findings.push({
         file: filePath,
         line: offsetToLine(nonStyleClean, attr.contentStart + mapRawTokOff(decMap, twOut.firstRemoval.tokIdx)),
@@ -18829,6 +19537,7 @@ function createCssInJsObjectScanners(styleScan) {
               const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
               if (
                 hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) ||
+                hasFocusBackgroundIndicator(entSelfBody, node.selector) ||
                 safeFromTree(node.selector, blkObj) ||
                 hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
               ) {
@@ -18907,7 +19616,7 @@ function createCssInJsObjectScanners(styleScan) {
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks: cBlocks });
     }
     return cBlocks;
   };
@@ -19175,7 +19884,7 @@ function createCssTemplateScanner(styleScan) {
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks: cBlocks });
     }
     for (const meta of tplExprMeta) {
       const rawExpr = styleScan.nonStyleClean.slice(meta.es + 2, meta.ee - 1);
@@ -19266,7 +19975,7 @@ function createCssTemplateScanner(styleScan) {
                     : `${propName}: ${composedVal};`;
                 const evalBlk = { ...containingBlk, body: evalBody };
                 const borderSupp = safeFocus.getBorderSuppression ? safeFocus.getBorderSuppression(effSel, evalBlk) : {};
-                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !safeFocus(effSel, evalBlk)) {
+                if (!hasVisibleFocusIndicator(evalBody, effSel, borderSupp) && !hasFocusBackgroundIndicator(evalBody, effSel) && !safeFocus(effSel, evalBlk)) {
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),
@@ -21416,6 +22125,8 @@ function scanReflexChecks(ctx) {
       rtlEnabled,
       hasSemanticTokens,
       seenPhysOffsets,
+      isHardcodedArbitraryColor: isHardcodedTwArbitraryColor,
+      themeColorNames: ctx.themeColorNames,
     });
   }
   if (!isStyle) {
@@ -22801,16 +23512,19 @@ async function runSelfTest() {
     selfTest = await import("./dsaf-hook-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("dsaf-hook-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf hook --self-test needs dsaf-hook-selftest.mjs next to dsaf-hook.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf hook --self-test needs dsaf-hook-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     HOOK_MODULE_URL: import.meta.url,
     agentHookCommand,
     analyzeTailwindOutline,
+    buildProjectCompanionIndex,
     checkFile,
     checkTarget,
+    collectTwThemeColorNames,
     collectUiFiles,
+    companionDefsOfCssText,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,
     decodeSourceBytes,
@@ -22860,6 +23574,7 @@ function parseFlagArgs(argv) {
       github: { type: "boolean", default: false },
       "report-unused-ignores": { type: "boolean", default: false },
       "fail-on-unanalysed": { type: "boolean", default: false },
+      "gate-vendored": { type: "boolean", default: false },
       "fail-on-unused-ignores": { type: "boolean", default: false },
       "fail-on": { type: "string" },
       "sarif-max-results": { type: "string" },
@@ -22960,6 +23675,7 @@ function parseFlagArgs(argv) {
       reportUnusedIgnores: Boolean(values["report-unused-ignores"] || values["fail-on-unused-ignores"]),
       failOnUnusedIgnores: Boolean(values["fail-on-unused-ignores"]),
       failOnUnanalysed: Boolean(values["fail-on-unanalysed"]),
+      gateVendored: values["gate-vendored"] ? true : undefined,
       // A5: with --fail-on the gate is decoupled from --tier, which then only filters what is listed.
       failOn: values["fail-on"] === undefined ? undefined : assertFailOn(values["fail-on"]),
       tierExplicit: argv.some((a) => a === "--tier" || a.startsWith("--tier=")),
@@ -23039,6 +23755,7 @@ function scanOneTargetFile(f, ctx, state) {
           displayPath: f.rel,
           reportUnusedIgnores: ctx.reportUnusedIgnores,
           externalCssBlocks: ctx.externalCssBlocks,
+          companionIndex: ctx.companionIndex,
           rtl: ctx.rtl,
           dsCss: ctx.dsCss,
           dsCssBaseDirs: ctx.dsBaseDirs,
@@ -23256,6 +23973,8 @@ export function startCheckTarget(target, options = {}) {
   }
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
+  // Project stylesheets for the companion-class index: every analysed stylesheet of the target, also under --changed.
+  const indexFiles = options.onlyFiles ? files.slice() : files;
   // C6 --changed: the per-file phase runs on these files only; discovery and repo context above still saw the whole target.
   if (options.onlyFiles) {
     for (let i = files.length - 1; i >= 0; i--) if (!options.onlyFiles.has(files[i].full)) files.splice(i, 1);
@@ -23277,10 +23996,13 @@ export function startCheckTarget(target, options = {}) {
   const hasTierTransform =
     hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
   const scanTier = hasTierTransform ? "all" : tier;
+  // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
+  const companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
   const ctx = {
     tier: scanTier,
     reportUnusedIgnores,
     externalCssBlocks,
+    companionIndex,
     rtl: Boolean(options.rtl),
     dsCss: options.dsCss,
     dsBaseDirs,
@@ -23298,7 +24020,7 @@ export function startCheckTarget(target, options = {}) {
     const secret = cacheSecret();
     if (secret) ctx.cacheDir = cacheDir;
     ctx.cacheBase = createHmac("sha256", secret || "").update(
-      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
+      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, companionIndex, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
     ).digest("hex");
   }
   const jobs = workerCount(options.jobs, files.length); // `auto` is sized by the file count (worker-pool.mjs autoJobs)
@@ -23368,6 +24090,16 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       }
     }
   }
+  // Vendored and generated files (ci-report.mjs detectVendoredFiles): their findings stay listed, at Finish, unless
+  // `gateVendored`. After the profile and config levels, so a config "error" level does not raise them again. With
+  // `vendoredDetectOnly` (audit-pipeline.mjs) the files are only detected; the caller demotes the merged findings.
+  const vendored =
+    options.gateVendored === true || (options.gateVendored === undefined && cfg?.gateVendored === true)
+      ? new Map()
+      : detectVendoredFiles(files, { config: cfg, configBaseDir: options.configBaseDir || startDir, changedLines: options.vendoredChangedLines || null });
+  for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
+  let vendoredMoved = 0;
+  if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored, { config: cfg }));
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
@@ -23408,8 +24140,10 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     failed: failed.sort((a, b) => cmpPath(a.path, b.path)).slice(0, CAP),
     // DSAF's own reports found in the target (present only when there are some, so other output stays unchanged).
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
+    // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
+    ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
   };
-  return {
+  const result = {
     filesScanned: files.length,
     files: coverage,
     // Fail closed when an in-scope file could not be analysed at all; policy skips are reported, not failed.
@@ -23425,6 +24159,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       byRule: Object.fromEntries(Object.entries(unknownByRule).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     },
   };
+  if (options.vendoredDetectOnly) Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  return result;
 }
 
 function readBoundedStdin(maxBytes = 20_000_000) {
@@ -23581,7 +24317,7 @@ function main() {
       [
         `DSAF v${CI_REPORT_VERSION} — Edit-Time Design Hook`,
         "Usage:",
-        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
+        "  dsaf hook check <file-or-dir> [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--sarif <file>] [--github] [--format dense] [--report-unused-ignores] [--fail-on-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--fail-on-unanalysed] [--gate-vendored] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--jobs <n|auto>] [--changed <git-ref>] [--changed-lines <git-ref>] [--cache] [--cache-dir <dir>] [--max-file-size <bytes>] [--json] [--help]",
         "  dsaf hook stdin [--tier floor|reflex|all] [--ds-css <path>] [--rtl] [--gate post-edit|pre-edit|both] [--format claude|cursor|codex] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--report-unused-ignores] [--max-file-size <bytes>] [--help]",
         "  dsaf hook install [--agent claude|cursor|codex] [--gate post-edit|pre-edit|both] [--dir <project>] [--local] [--track-latest] [--help]",
         "  dsaf hook --self-test",
@@ -23607,6 +24343,7 @@ function main() {
       "json",
       "github",
       "fail-on-unanalysed",
+      "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
       "sarif-max-results",
@@ -23686,6 +24423,7 @@ function main() {
       "github",
       "report-unused-ignores",
       "fail-on-unanalysed",
+      "gate-vendored",
       "fail-on-unused-ignores",
       "fail-on",
       "sarif-max-results",
@@ -23817,6 +24555,9 @@ function main() {
     if (cfg?.locked.includes("failOnUnanalysed") && flags.failOnUnanalysed && !cfg.failOnUnanalysed) {
       throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cfg.path}`);
     }
+    if (cfg?.locked.includes("gateVendored") && flags.gateVendored && cfg.gateVendored !== true) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path}`);
+    }
     const explicitProfile = flags.profile;
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
@@ -23839,6 +24580,8 @@ function main() {
       ruleSet: flags.ruleSet,
       jobs: flags.jobs,
       cacheDir: flags.cacheDir,
+      ...(flags.gateVendored ? { gateVendored: true } : {}),
+      ...(changedLineMap ? { vendoredChangedLines: changedLineMap } : {}),
       ...(flags.changed !== undefined ? { onlyFiles: gitChangedFiles(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changed) } : {}),
       ...(flags.maxFileSize !== undefined ? { maxFileBytes: flags.maxFileSize } : {}),
     });
@@ -23932,6 +24675,7 @@ function main() {
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
+    if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
     console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
@@ -23948,6 +24692,7 @@ function main() {
       console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
+    if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {

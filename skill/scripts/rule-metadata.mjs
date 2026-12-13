@@ -85,6 +85,22 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.6",
   },
+  "dsaf/dtcg-invalid-font-weight": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A font weight outside 1-1000 or a keyword the DTCG format does not define must be rejected by tools, so exporters drop the token or emit an invalid font-weight.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
+  "dsaf/dtcg-invalid-composite": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A shadow, border, transition, typography, gradient or stroke style token with a missing or wrongly typed sub-value cannot be turned into a valid CSS or platform value, so the whole style is dropped or rendered wrong.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
   "dsaf/no-transition-all": {
     basis: "engineering",
     standards: [],
@@ -384,7 +400,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/no-dark-variant-override": {
     basis: "design-system",
     standards: [],
-    rationale: "A local dark: colour override bypasses semantic tokens, so the element drifts from the theme whenever tokens change.",
+    rationale: "A dark: colour utility set to a raw palette colour or literal (dark:bg-zinc-900, dark:text-[#111]) hard-codes the dark theme beside the tokens, so the element drifts whenever the theme changes; a dark: utility that names a token (dark:bg-muted) is not reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
@@ -400,7 +416,7 @@ export const LEGACY_RULE_METADATA = {
   "dsaf/token-role-mismatch": {
     basis: "design-system",
     standards: [],
-    rationale: "Using a surface token for text (or the reverse) breaks the contrast pairing the token system guarantees.",
+    rationale: "Using a surface token for text (or a text-role foreground token as a surface) breaks the contrast pairing the token system guarantees; translucent background and border tints, inverted token pairs and small marks such as dots and thumbs carry no text and are not reported.",
     fixable: false,
     maturity: "stable",
     since: "2026.12.1",
@@ -573,6 +589,14 @@ export const LEGACY_RULE_METADATA = {
     maturity: "experimental",
     since: "2026.12.6",
   },
+  "dsaf/dtcg-invalid-name": {
+    basis: "design-system",
+    standards: [],
+    rationale: "A name with \".\", \"{\" or \"}\" cannot be addressed by an alias path, and an unknown $-property is ignored by DTCG tools, so aliases break and the intended metadata is lost.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
+  },
   "dsaf/design-md-missing-primary": {
     basis: "design-system",
     standards: [],
@@ -596,6 +620,14 @@ export const LEGACY_RULE_METADATA = {
     fixable: false,
     maturity: "experimental",
     since: "2026.12.6",
+  },
+  "dsaf/design-md-unquoted-hex": {
+    basis: "design-system",
+    standards: [],
+    rationale: "YAML reads an unquoted ` #1b2a33` as a comment, so other DESIGN.md tools and exporters see an empty value where DSAF reads the intended color; quoting the hex makes every reader agree.",
+    fixable: false,
+    maturity: "experimental",
+    since: "2026.12.7",
   },
   "dsaf/ci-soft-skip": {
     basis: "meta",

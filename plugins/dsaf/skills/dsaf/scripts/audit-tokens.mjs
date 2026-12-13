@@ -1106,6 +1106,317 @@ export function dtcgDimensionValueProblem(val) {
   return `${Array.isArray(val) ? "array" : typeof val} is not a dimension`;
 }
 
+// DTCG 2025.10 Format module, fontWeight: a number in [1, 1000] or one of these case-sensitive keyword aliases.
+const DTCG_FONT_WEIGHT_KEYWORDS = new Set([
+  "thin", "hairline", "extra-light", "ultra-light", "light", "normal", "regular", "book", "medium",
+  "semi-bold", "demi-bold", "bold", "extra-bold", "ultra-bold", "black", "heavy", "extra-black", "ultra-black",
+]);
+
+/** Returns null when `val` is a well-formed DTCG fontWeight value, otherwise a short reason. Aliases are handled by the caller. */
+export function dtcgFontWeightValueProblem(val) {
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "not a finite number";
+    return val >= 1 && val <= 1000 ? null : `${val} is outside 1-1000`;
+  }
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return "empty string";
+    if (hasEmbeddedRef(s)) return null;
+    if (DTCG_FONT_WEIGHT_KEYWORDS.has(s)) return null;
+    if (DTCG_FONT_WEIGHT_KEYWORDS.has(s.toLowerCase())) return `keyword ${fmtDtcgVal(s)} must be lowercase`;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return "numeric string; a font weight is a number, not a string";
+    return "not a font weight keyword";
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a font weight`;
+}
+
+// Properties the DTCG format defines on tokens and groups ($schema and $extends included), plus $root (reserved token name).
+const DTCG_DEFINED_PROPS = new Set(["$value", "$type", "$description", "$extensions", "$deprecated", "$ref", "$schema", "$extends", "$root"]);
+// Document-root keys written by Tokens Studio exports; tolerated at the root only.
+const DTCG_ROOT_TOOL_PROPS = new Set(["$themes", "$metadata"]);
+
+/**
+ * Invalid token and group names in a raw DTCG tree (dsaf/dtcg-invalid-name): names containing ".", "{" or "}", and
+ * "$"-prefixed keys the format does not define. Does not look inside $value or $extensions, and skips un-prefixed keys
+ * inside a token (dsaf/dtcg-legacy-key owns those). Returns [{ segs, key, reason }], segs being the key path from the root.
+ */
+export function dtcgNameIssues(tree) {
+  const out = [];
+  const walk = (node, segs, depth) => {
+    if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return;
+    const isToken = segs.length > 0 && isTokenLeafObject(node);
+    for (const [k, v] of Object.entries(node)) {
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+      const keySegs = [...segs, k];
+      if (k.startsWith("$")) {
+        if (DTCG_DEFINED_PROPS.has(k)) {
+          if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) walk(v, keySegs, depth + 1);
+          continue;
+        }
+        if (segs.length === 0 && DTCG_ROOT_TOOL_PROPS.has(k)) continue;
+        out.push({ segs: keySegs, key: k, reason: `"${k}" is not a property the DTCG format defines, and names must not begin with "$"` });
+        continue;
+      }
+      if (isToken || k === "extensions") continue;
+      const bad = [...new Set([...k].filter((ch) => ch === "." || ch === "{" || ch === "}"))];
+      if (bad.length > 0) {
+        out.push({ segs: keySegs, key: k, reason: `contains ${bad.map((ch) => `"${ch}"`).join(", ")}, which ${bad.length > 1 ? "are" : "is"} reserved for alias paths` });
+      }
+      if (v && typeof v === "object" && !Array.isArray(v)) walk(v, keySegs, depth + 1);
+    }
+  };
+  walk(tree, [], 0);
+  return out;
+}
+
+// Containers nested deeper than this get no key lines: the token walks stop at MAX_EXTENDS_DEPTH objects, so a key
+// below this depth can never be the subject of a finding, and callers fall back to line 1 for any path without a line.
+const JSON_KEY_LINE_MAX_DEPTH = MAX_EXTENDS_DEPTH * 2;
+
+/**
+ * Maps a key path (array of keys from the document root) to the 1-based line of that key in JSON text.
+ * Returns a lookup function; unknown paths give null, as do keys nested deeper than JSON_KEY_LINE_MAX_DEPTH containers.
+ * Tolerant: stops quietly on malformed input. One pass, no recursion; the key paths are kept as a trie of Maps, so
+ * time and memory stay linear in the size of the text however deep it nests.
+ */
+export function jsonKeyLineIndex(text) {
+  const root = new Map(); // key -> { line, kids: Map | null }
+  const src = String(text ?? "");
+  let i = 0;
+  let line = 1;
+  const stack = []; // { kind: "obj" | "arr", node: Map | null, entry, idx }
+  const readString = () => {
+    let s = "";
+    i++;
+    while (i < src.length && src[i] !== '"') {
+      if (src[i] === "\\") {
+        const n = src[i + 1];
+        if (n === "u") {
+          s += String.fromCharCode(Number.parseInt(src.slice(i + 2, i + 6), 16) || 0);
+          i += 6;
+          continue;
+        }
+        s += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n === "b" ? "\b" : n === "f" ? "\f" : n;
+        i += 2;
+        continue;
+      }
+      if (src[i] === "\n") line++;
+      s += src[i++];
+    }
+    i++;
+    return s;
+  };
+  const top = () => stack[stack.length - 1];
+  const entryIn = (node, key, keyLine) => {
+    let e = node.get(key);
+    if (!e) {
+      e = { line: keyLine, kids: null };
+      node.set(key, e);
+    } else if (e.line == null && keyLine != null) e.line = keyLine;
+    return e;
+  };
+  // The Map that will hold the keys of a container opening at the current position, or null past the depth cap.
+  const childNode = () => {
+    const t = top();
+    if (!t) return root;
+    if (!t.node || stack.length >= JSON_KEY_LINE_MAX_DEPTH) return null;
+    const e = t.kind === "obj" ? t.entry : entryIn(t.node, String(t.idx), null);
+    if (!e) return null;
+    e.kids ??= new Map();
+    return e.kids;
+  };
+  let expectKey = false;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "\n") {
+      line++;
+      i++;
+    } else if (c === "{") {
+      stack.push({ kind: "obj", node: childNode(), entry: null, idx: 0 });
+      expectKey = true;
+      i++;
+    } else if (c === "[") {
+      stack.push({ kind: "arr", node: childNode(), entry: null, idx: 0 });
+      expectKey = false;
+      i++;
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+      expectKey = false;
+      i++;
+    } else if (c === ",") {
+      const t = top();
+      if (t?.kind === "obj") expectKey = true;
+      else if (t) t.idx++;
+      i++;
+    } else if (c === '"') {
+      const keyLine = line;
+      const s = readString();
+      const t = top();
+      if (expectKey && t?.kind === "obj") {
+        t.entry = t.node ? entryIn(t.node, s, keyLine) : null;
+        expectKey = false;
+      }
+    } else {
+      i++;
+    }
+  }
+  return (segs) => {
+    if (!Array.isArray(segs) || segs.length === 0) return null;
+    let node = root;
+    let e = null;
+    for (const seg of segs) {
+      e = node?.get(String(seg));
+      if (!e) return null;
+      node = e.kids;
+    }
+    return e.line ?? null;
+  };
+}
+
+const DTCG_STROKE_STYLE_KEYWORDS = new Set(["solid", "dashed", "dotted", "double", "groove", "ridge", "outset", "inset"]);
+const DTCG_LINE_CAPS = new Set(["round", "butt", "square"]);
+
+function dtcgDurationValueProblem(val) {
+  if (typeof val === "string") {
+    const s = val.trim();
+    return hasEmbeddedRef(s) || /^(?:\d+\.?\d*|\.\d+)(?:ms|s)$/i.test(s) ? null : "not a duration such as \"200ms\"";
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (!(typeof val.value === "number" && Number.isFinite(val.value)) && !(typeof val.value === "string" && aliasTarget(val.value))) {
+      return `duration object value ${fmtDtcgVal(val.value)} must be a number`;
+    }
+    return val.unit === "ms" || val.unit === "s" ? null : `unit ${fmtDtcgVal(val.unit)} must be "ms" or "s"`;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a duration`;
+}
+
+function dtcgCubicBezierValueProblem(val) {
+  if (!Array.isArray(val) || val.length !== 4) return "must be an array of 4 numbers";
+  for (let i = 0; i < 4; i++) {
+    const n = val[i];
+    if (typeof n === "string" && aliasTarget(n)) continue;
+    if (!(typeof n === "number" && Number.isFinite(n))) return `non-numeric control point ${fmtDtcgVal(n)}`;
+    if ((i === 0 || i === 2) && (n < 0 || n > 1)) return `x${i === 0 ? 1 : 2} ${n} is outside 0-1`;
+  }
+  return null;
+}
+
+function dtcgStrokeStyleValueProblem(val) {
+  if (typeof val === "string") return DTCG_STROKE_STYLE_KEYWORDS.has(val.trim()) ? null : `${fmtDtcgVal(val)} is not a stroke style keyword`;
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const missing = ["dashArray", "lineCap"].filter((k) => !hasOwn(val, k));
+    if (missing.length > 0) return `missing ${missing.join(", ")}`;
+    if (!Array.isArray(val.dashArray) || val.dashArray.length === 0) return "dashArray must be a non-empty array of dimensions";
+    for (const d of val.dashArray) {
+      if (typeof d === "string" && aliasTarget(d)) continue;
+      const r = dtcgDimensionValueProblem(d);
+      if (r) return `dashArray item ${fmtDtcgVal(d)}: ${r}`;
+    }
+    if (!(typeof val.lineCap === "string" && aliasTarget(val.lineCap)) && !DTCG_LINE_CAPS.has(val.lineCap)) {
+      return `lineCap ${fmtDtcgVal(val.lineCap)} must be "round", "butt" or "square"`;
+    }
+    return null;
+  }
+  return `${Array.isArray(val) ? "array" : typeof val} is not a stroke style`;
+}
+
+function dtcgFontFamilyValueProblem(val) {
+  if (typeof val === "string") return val.trim() ? null : "empty string";
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "empty array";
+    return val.every((f) => typeof f === "string" && f.trim()) ? null : "array items must be non-empty font names";
+  }
+  return `${typeof val} is not a font family`;
+}
+
+// Sub-value kinds of DTCG composite types: the $type an alias must point at, and the literal check. `fontWeight` only
+// checks presence and alias type; its literal value belongs to dsaf/dtcg-invalid-font-weight.
+const DTCG_SUB_KINDS = {
+  color: { type: "color", check: dtcgColorValueProblem },
+  dimension: { type: "dimension", check: dtcgDimensionValueProblem },
+  duration: { type: "duration", check: dtcgDurationValueProblem },
+  cubicBezier: { type: "cubicbezier", check: dtcgCubicBezierValueProblem },
+  strokeStyle: { type: "strokestyle", check: dtcgStrokeStyleValueProblem },
+  fontFamily: { type: "fontfamily", check: dtcgFontFamilyValueProblem },
+  fontWeight: { type: "fontweight", check: () => null },
+  number: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
+  // A gradient stop position outside 0-1 is valid: the DTCG format says to treat it as clamped to that range.
+  position: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
+};
+
+/** Checks one composite object against { prop: kind }; returns problem strings prefixed with `label`. */
+function dtcgCompositeObjectProblems(obj, spec, label, subAliasType) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return [`${label || "value"} is ${Array.isArray(obj) ? "an array" : fmtDtcgVal(obj)}, expected an object with ${Object.keys(spec).join(", ")}`];
+  }
+  const problems = [];
+  const pre = label ? `${label}.` : "";
+  for (const [prop, kindName] of Object.entries(spec)) {
+    const kind = DTCG_SUB_KINDS[kindName];
+    if (!hasOwn(obj, prop)) {
+      problems.push(`missing ${pre}${prop}`);
+      continue;
+    }
+    const v = obj[prop];
+    if (v && typeof v === "object" && !Array.isArray(v) && typeof v.$ref === "string") continue;
+    if (typeof v === "string" && aliasTarget(v)) {
+      const types = subAliasType(v);
+      if (types && types.size > 0 && !types.has(kind.type)) {
+        problems.push(`${pre}${prop} ${fmtDtcgVal(v)} points at a '${[...types][0]}' token, expected '${kind.type}'`);
+      }
+      continue;
+    }
+    const reason = kind.check(v);
+    if (reason) problems.push(`${pre}${prop} ${fmtDtcgVal(v)}: ${reason}`);
+  }
+  return problems;
+}
+
+/** Checks a composite that may be one object or an array of objects and aliases (shadow, gradient). */
+function dtcgCompositeListProblems(val, spec, aliasType, label, subAliasType, { allowSingle }) {
+  if (!Array.isArray(val)) {
+    return allowSingle ? dtcgCompositeObjectProblems(val, spec, "", subAliasType) : [`value is ${fmtDtcgVal(val)}, expected an array of ${label} objects`];
+  }
+  if (val.length === 0) return [`value is an empty array, expected at least one ${label}`];
+  const problems = [];
+  val.forEach((item, idx) => {
+    const itemLabel = `${label}[${idx}]`;
+    if (item && typeof item === "object" && !Array.isArray(item) && typeof item.$ref === "string") return;
+    if (typeof item === "string" && aliasTarget(item)) {
+      const types = subAliasType(item);
+      if (types && types.size > 0 && !types.has(aliasType)) problems.push(`${itemLabel} ${fmtDtcgVal(item)} points at a '${[...types][0]}' token, expected '${aliasType}'`);
+      return;
+    }
+    problems.push(...dtcgCompositeObjectProblems(item, spec, itemLabel, subAliasType));
+  });
+  return problems;
+}
+
+const DTCG_SHADOW_SPEC = { color: "color", offsetX: "dimension", offsetY: "dimension", blur: "dimension", spread: "dimension" };
+const DTCG_GRADIENT_STOP_SPEC = { color: "color", position: "position" };
+const withInsetCheck = (val, problems) => {
+  const items = Array.isArray(val) ? val.map((v, i) => [v, `shadow[${i}].`]) : [[val, ""]];
+  for (const [it, pre] of items) {
+    if (it && typeof it === "object" && !Array.isArray(it) && hasOwn(it, "inset") && typeof it.inset !== "boolean") {
+      problems.push(`${pre}inset ${fmtDtcgVal(it.inset)}: must be true or false`);
+    }
+  }
+  return problems;
+};
+// Keyed by lowercase $type. Each returns a list of problems (empty when the composite is well formed).
+const DTCG_COMPOSITE_CHECKS = {
+  shadow: (val, sat) => withInsetCheck(val, dtcgCompositeListProblems(val, DTCG_SHADOW_SPEC, "shadow", "shadow", sat, { allowSingle: true })),
+  border: (val, sat) => dtcgCompositeObjectProblems(val, { color: "color", width: "dimension", style: "strokeStyle" }, "", sat),
+  transition: (val, sat) => dtcgCompositeObjectProblems(val, { duration: "duration", delay: "duration", timingFunction: "cubicBezier" }, "", sat),
+  typography: (val, sat) =>
+    dtcgCompositeObjectProblems(val, { fontFamily: "fontFamily", fontSize: "dimension", fontWeight: "fontWeight", letterSpacing: "dimension", lineHeight: "number" }, "", sat),
+  gradient: (val, sat) => dtcgCompositeListProblems(val, DTCG_GRADIENT_STOP_SPEC, "gradient", "stop", sat, { allowSingle: false }),
+  strokestyle: (val) => {
+    const r = dtcgStrokeStyleValueProblem(val);
+    return r ? [r] : [];
+  },
+};
+
 export function validateDtcgTokens(source) {
   const tokens = Array.isArray(source) ? source : flattenTokens(source);
   const byPath = new Map(tokens.map((t) => [t.path, t]));
@@ -1563,6 +1874,29 @@ export function validateDtcgTokens(source) {
     } else if (ty === "dimension") {
       const reason = dtcgDimensionValueProblem(t.value);
       if (reason) valueIssues.push({ type: "invalid_dimension", path: t.path, value: t.value, reason });
+    } else if (ty === "fontweight") {
+      const reason = dtcgFontWeightValueProblem(t.value);
+      if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: t.value, reason });
+    } else if (DTCG_COMPOSITE_CHECKS[ty]) {
+      // dsaf/dtcg-invalid-composite: missing or wrongly typed sub-values; a typography fontWeight that is present but
+      // not a font weight is dsaf/dtcg-invalid-font-weight instead, so the two rules never report the same defect.
+      const subAliasType = (s) => {
+        const target = aliasTarget(s);
+        if (!target) return undefined;
+        const types = new Set();
+        for (const rt of resolveEntryTargets({ target, modeKey: null, rawRef: null }, t.path, null)) {
+          const rty = lowType(typeByPath.get(rt));
+          if (rty) types.add(rty);
+        }
+        return types;
+      };
+      const problems = DTCG_COMPOSITE_CHECKS[ty](t.value, subAliasType);
+      const weight = ty === "typography" && valIsObj ? t.value.fontWeight : undefined;
+      if (weight !== undefined && aliasTarget(weight) === null && !(weight && typeof weight === "object" && typeof weight.$ref === "string")) {
+        const reason = dtcgFontWeightValueProblem(weight);
+        if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: weight, reason, subValue: "fontWeight" });
+      }
+      if (problems.length > 0) valueIssues.push({ type: "invalid_composite", path: t.path, compositeType: t.type ?? typeByPath.get(t.path), value: t.value, problems });
     }
   }
 
@@ -6738,6 +7072,195 @@ export function tailwindConfigScales(text, file = "tailwind.config") {
   return out;
 }
 
+// dsaf/semantic-orphan-var: a component from a package reads custom properties in its own stylesheet, which the scan does
+// not read. `<Toaster style="--normal-bg: ...">` (Toaster imported from "svelte-sonner") or `--va-card-box-shadow` with
+// `<VaCard>` in use hands the property to such a component. A component counts as external when the file imports it from a
+// package (a bare specifier, not a relative path or a `$lib` / `@/` / `~` alias), or when a Vue file uses it without any
+// import (global registration) and no scanned file carries its name.
+
+/** Local names a file imports: `pkg` from packages, `all` from anywhere. */
+function importedLocalNames(src) {
+  const out = { pkg: new Set(), all: new Set() };
+  for (const m of String(src).matchAll(/\bimport\s+(?:type\s+)?([\w$*{},\s]{1,400}?)\s+from\s+(["'])([^"'\n]+)\2/g)) {
+    const fromPkg = !/^(?:\.|\/|\$|~|#|@\/|virtual:)/.test(m[3]);
+    const clause = m[1].trim();
+    const add = (n) => {
+      out.all.add(n);
+      if (fromPkg) out.pkg.add(n);
+    };
+    const def = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(clause);
+    if (def && def[1] !== "type") add(def[1]);
+    const ns = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(clause);
+    if (ns) add(ns[1]);
+    const braces = /\{([^}]*)\}/.exec(clause);
+    for (const part of braces ? braces[1].split(",") : []) {
+      const p = /^\s*(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+      if (p) add(p[2] || p[1]);
+    }
+  }
+  return out;
+}
+
+const componentKebab = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/_/g, "-").toLowerCase();
+
+/** `pkg:<kebab>` or `vue:<kebab>` for a component tag that may be external, else null (see the note above). */
+function externalComponentKey(tag, imports, isVue) {
+  const root = tag.split(".")[0];
+  const pascal = root.includes("-") ? root.replace(/(?:^|-)([a-z0-9])/g, (_, c) => c.toUpperCase()) : root;
+  if (imports.pkg.has(root) || imports.pkg.has(pascal)) return `pkg:${componentKebab(tag.split(".").pop())}`;
+  if (isVue && (/^[A-Z]/.test(root) || root.includes("-")) && !imports.all.has(root) && !imports.all.has(pascal)) return `vue:${componentKebab(root)}`;
+  return null;
+}
+
+// How far back openTagNameAt looks for the `<` of the open tag. An open tag that sets a custom property is short; a
+// bounded window keeps one lookup per custom-property definition from rescanning the file back to a distant `<`.
+const OPEN_TAG_LOOKBACK = 2048;
+
+/** The tag name of the open tag `idx` lies in, or null (also when its `<` is more than OPEN_TAG_LOOKBACK chars back). */
+function openTagNameAt(src, idx) {
+  const floor = Math.max(0, idx - OPEN_TAG_LOOKBACK);
+  let lt = Math.min(idx, src.length - 1);
+  while (lt >= floor && src[lt] !== "<") lt--;
+  if (lt < floor || /(?<!=)>/.test(src.slice(lt + 1, idx))) return null;
+  const tag = /^<([A-Za-z_$][\w$.-]*)/.exec(src.slice(lt, lt + 200));
+  return tag ? tag[1] : null;
+}
+
+const TW_CONFIG_SPACING_PREFIXES = ["p-", "px-", "py-", "pt-", "pr-", "pb-", "pl-", "ps-", "pe-", "m-", "mx-", "my-", "mt-", "mr-", "mb-", "ml-", "ms-", "me-", "gap-", "gap-x-", "gap-y-", "w-", "h-", "min-w-", "max-w-", "min-h-", "max-h-", "size-", "space-x-", "space-y-", "inset-", "inset-x-", "inset-y-", "top-", "right-", "bottom-", "left-", "start-", "end-", "scroll-m-", "scroll-p-", "translate-x-", "translate-y-", "basis-"];
+const TW_CONFIG_RADIUS_PREFIXES = ["rounded-", "rounded-t-", "rounded-b-", "rounded-l-", "rounded-r-", "rounded-tl-", "rounded-tr-", "rounded-bl-", "rounded-br-", "rounded-s-", "rounded-e-", "rounded-ss-", "rounded-se-", "rounded-es-", "rounded-ee-"];
+/** Utility prefixes a Tailwind config `theme` / `theme.extend` section generates; `null` = the colour utilities. */
+const TW_CONFIG_SECTION_PREFIXES = {
+  colors: null,
+  backgroundColor: ["bg-"],
+  textColor: ["text-"],
+  borderColor: ["border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-", "border-s-", "border-e-"],
+  ringColor: ["ring-"],
+  ringOffsetColor: ["ring-offset-"],
+  outlineColor: ["outline-"],
+  divideColor: ["divide-"],
+  fill: ["fill-"],
+  stroke: ["stroke-"],
+  caretColor: ["caret-"],
+  accentColor: ["accent-"],
+  placeholderColor: ["placeholder-"],
+  textDecorationColor: ["decoration-"],
+  boxShadowColor: ["shadow-"],
+  gradientColorStops: ["from-", "via-", "to-"],
+  borderRadius: TW_CONFIG_RADIUS_PREFIXES,
+  fontFamily: ["font-"],
+  fontWeight: ["font-"],
+  fontSize: ["text-"],
+  lineHeight: ["leading-"],
+  letterSpacing: ["tracking-"],
+  spacing: TW_CONFIG_SPACING_PREFIXES,
+  width: ["w-", "size-"],
+  height: ["h-", "size-"],
+  minWidth: ["min-w-"],
+  maxWidth: ["max-w-"],
+  minHeight: ["min-h-"],
+  maxHeight: ["max-h-"],
+  boxShadow: ["shadow-"],
+  dropShadow: ["drop-shadow-"],
+  zIndex: ["z-"],
+  opacity: ["opacity-"],
+  borderWidth: ["border-", "border-t-", "border-r-", "border-b-", "border-l-", "border-x-", "border-y-"],
+  transitionDuration: ["duration-"],
+  transitionTimingFunction: ["ease-"],
+  backgroundImage: ["bg-"],
+};
+
+// Object levels below a theme section that tailwindConfigVarUses reads entry by entry. A Tailwind theme nests two or
+// three levels (`colors.primary.DEFAULT`); anything deeper is read as one opaque value whose var() calls all count.
+const TW_CONFIG_MAX_NESTING = 8;
+const TW_CONFIG_ENTRY_KEY_RE = /\s*(?:(["'])((?:(?!\1)[^\n])+)\1|([A-Za-z_$][\w$-]*))\s*:\s*/y;
+
+/**
+ * Custom properties a Tailwind config consumes (dsaf/semantic-orphan-var). An entry of a known `theme` section that maps a
+ * name to `var(--x)` (for example `colors.primary.DEFAULT: "hsl(var(--primary))"`) counts as a use of `--x` when a utility
+ * of that name (`bg-primary`, `text-primary` ...) is seen. A `var(--x)` anywhere else in the config (keyframes, plugins,
+ * a `DEFAULT` that generates a bare utility such as `rounded`) counts as a use outright: DSAF cannot tell what it generates.
+ * Each section is read in one pass without recursion; objects nested deeper than TW_CONFIG_MAX_NESTING count every var().
+ */
+export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
+  const src = stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false });
+  const used = new Set();
+  const spans = [];
+  const sectionRe = new RegExp(String.raw`(?:^|[\s{,])["']?(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})["']?\s*:\s*\{`, "g");
+  const varNames = (s) => [...s.matchAll(VAR_CALL_RE)].map((m) => `--${m[1]}`);
+  // Index of the comma or closing bracket that ends the entry starting at `from` (strings and nesting skipped).
+  const entryEnd = (from, limit) => {
+    let depth = 0;
+    for (let i = from; i < limit; i++) {
+      const c = src[i];
+      if (c === '"' || c === "'" || c === "`") {
+        for (i++; i < limit && src[i] !== c; i++) if (src[i] === "\\") i++;
+        continue;
+      }
+      if (c === "{" || c === "[" || c === "(") depth++;
+      else if (c === "}" || c === "]" || c === ")") {
+        if (depth === 0) return i;
+        depth--;
+      } else if (c === "," && depth === 0) return i;
+    }
+    return limit;
+  };
+  // Reads the object literal body between `open` and `close` with an explicit stack of the enclosing entry names.
+  const scanSection = (open, close, prefixes) => {
+    const names = [""];
+    let i = open + 1;
+    for (;;) {
+      const path = names[names.length - 1];
+      TW_CONFIG_ENTRY_KEY_RE.lastIndex = i;
+      const km = TW_CONFIG_ENTRY_KEY_RE.exec(src);
+      let name = null;
+      if (km && TW_CONFIG_ENTRY_KEY_RE.lastIndex <= close) {
+        const key = km[2] ?? km[3];
+        name = key === "DEFAULT" ? path : path ? `${path}-${key}` : key;
+        i = TW_CONFIG_ENTRY_KEY_RE.lastIndex;
+      }
+      const deep = src[i] === "{" && names.length > TW_CONFIG_MAX_NESTING;
+      if (name !== null && src[i] === "{" && !deep) {
+        names.push(name);
+        i++;
+        continue;
+      }
+      const end = entryEnd(i, close);
+      if (name !== null) {
+        const found = varNames(src.slice(i, end));
+        if (found.length > 0 && (!name || deep || isUtilitySeen(prefixes, name))) for (const n of found) used.add(n);
+      }
+      i = end;
+      // Past separators and the closing braces of finished objects (and whatever follows such an object in its entry).
+      for (;;) {
+        if (i >= close) return;
+        if (src[i] === ",") {
+          i++;
+          break;
+        }
+        names.pop();
+        if (names.length === 0) return;
+        i = entryEnd(i + 1, close);
+      }
+    }
+  };
+  let m;
+  while ((m = sectionRe.exec(src))) {
+    const open = m.index + m[0].length - 1;
+    const close = matchJsBracket(src, open);
+    if (close < 0) continue;
+    spans.push([open, close]);
+    scanSection(open, close, TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes);
+    sectionRe.lastIndex = close;
+  }
+  // Spans are disjoint and in order, as are the var() calls: one merged walk.
+  let si = 0;
+  for (const vm of src.matchAll(VAR_CALL_RE)) {
+    while (si < spans.length && spans[si][1] <= vm.index) si++;
+    if (!(si < spans.length && vm.index > spans[si][0] && vm.index < spans[si][1])) used.add(`--${vm[1]}`);
+  }
+  return used;
+}
+
 function extractColorFromStaticOrRelExpr(rawExpr) {
   const s = String(rawExpr || "").trim();
   if (!s) return null;
@@ -8172,6 +8695,8 @@ export function scanTarget(targetPath, options = {}) {
   const modeLocalPaths = { light: new Set(), dark: new Set() };
   const modeExtendsGroups = { light: new Set(), dark: new Set() };
   const pendingTokenFiles = [];
+  const dtcgKeyLineByFile = new Map();
+  const dtcgNameIssueList = [];
   const leafOriginByPath = new Map();
   const groupOriginByPath = new Map();
   const extendsOriginByGroup = new Map();
@@ -8231,6 +8756,12 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       pendingTokenFiles.push({ relTf, fileMode, preparedJson, rawCount: flat.length });
+      // dsaf/dtcg-invalid-name is judged per file on the raw tree (merging loses key spelling and position); like
+      // dsaf/dtcg-legacy-key it only applies to files that use the $-prefixed DTCG syntax.
+      dtcgKeyLineByFile.set(relTf, jsonKeyLineIndex(rawTokText));
+      if (flat.some((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value")) && (t.value !== null || t.ref))) {
+        for (const iss of dtcgNameIssues(json)) dtcgNameIssueList.push({ ...iss, file: relTf });
+      }
     } catch (err) {
       if (st.isFile()) {
         throw new Error(`Invalid JSON in token file ${tf}: ${err.message}`);
@@ -8529,6 +9060,10 @@ export function scanTarget(targetPath, options = {}) {
   const usedVars = new Set();
   const themeVars = new Set();
   const themeFacts = new Set();
+  // dsaf/semantic-orphan-var: components that may be external (`pkg:<kebab>` / `vue:<kebab>`, see externalComponentKey)
+  // and the custom properties set on them (`<key>\0--name`).
+  const externalComponentTags = new Set();
+  const componentVarInputs = new Set();
   const rawDsCssList = Array.isArray(options.dsCss)
     ? options.dsCss
     : typeof options.dsCss === "string" && options.dsCss.trim()
@@ -8623,6 +9158,23 @@ export function scanTarget(targetPath, options = {}) {
     }
     // Experimental value-level rules: one finding per token, with the token path, the bad value and what is expected.
     const dtcgFileOf = (p) => dtcgFileByPath.get(p) || dtcgReports[0]?.file || "tokens.json";
+    // Line of a token's $value (or of one sub-value inside it) in its file; falls back to the token key, then line 1.
+    const dtcgValueLineOf = (file, tokPath, subKey) => {
+      const lineOf = dtcgKeyLineByFile.get(file);
+      if (!lineOf) return 1;
+      const segs = String(tokPath).split(".");
+      const bases = [segs, [...segs, "$root"]];
+      if (/^(light|dark)$/i.test(segs[0] || "")) bases.push(segs.slice(1), [...segs.slice(1), "$root"]);
+      for (const b of bases) {
+        const hit = (subKey && lineOf([...b, "$value", subKey])) || lineOf([...b, "$value"]) || lineOf([...b, "value"]);
+        if (hit) return hit;
+      }
+      for (const b of bases) {
+        const hit = lineOf(b);
+        if (hit) return hit;
+      }
+      return 1;
+    };
     for (const issue of combinedDtcg.missingTypeIssues || []) {
       ciActive.push({
         file: dtcgFileOf(issue.path),
@@ -8671,8 +9223,40 @@ export function scanTarget(targetPath, options = {}) {
           severity: "warning",
           message: `Token '${issue.path}' uses legacy key${issue.keys.length > 1 ? "s" : ""} ${issue.keys.map((k) => `"${k}"`).join(", ")} without the $ prefix in a DTCG file. Expected ${issue.keys.map((k) => `"$${k}"`).join(", ")}; DTCG tools ignore un-prefixed keys.`,
         });
+      } else if (issue.type === "invalid_font_weight") {
+        const file = dtcgFileOf(issue.path);
+        ciActive.push({
+          file,
+          line: dtcgValueLineOf(file, issue.path, issue.subValue),
+          ruleId: "dsaf/dtcg-invalid-font-weight",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid font weight on token '${issue.path}'${issue.subValue ? ` (typography ${issue.subValue})` : ""}: ${shown} (${issue.reason}). Expected a number from 1 to 1000 or a DTCG keyword such as "regular", "semi-bold" or "bold".`,
+        });
+      } else if (issue.type === "invalid_composite") {
+        const file = dtcgFileOf(issue.path);
+        const shownProblems = issue.problems.slice(0, 6).join("; ") + (issue.problems.length > 6 ? `; and ${issue.problems.length - 6} more` : "");
+        ciActive.push({
+          file,
+          line: dtcgValueLineOf(file, issue.path),
+          ruleId: "dsaf/dtcg-invalid-composite",
+          tier: "floor",
+          severity: "error",
+          message: `Invalid ${issue.compositeType} composite on token '${issue.path}': ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
+        });
       }
     }
+  }
+  for (const issue of dtcgNameIssueList) {
+    const shownName = issue.segs.join(" > ");
+    ciActive.push({
+      file: issue.file,
+      line: dtcgKeyLineByFile.get(issue.file)?.(issue.segs) ?? 1,
+      ruleId: "dsaf/dtcg-invalid-name",
+      tier: "reflex",
+      severity: "warning",
+      message: `Invalid DTCG name '${shownName}': ${issue.reason}. Expected a name without ".", "{" or "}" that does not begin with "$"; DTCG properties are limited to $value, $type, $description, $extensions, $deprecated, $ref, $extends and $schema.`,
+    });
   }
   if (dtcgModes?.contrast?.wcagFailures > 0) {
     for (const p of dtcgModes.contrast.failingPairs || []) {
@@ -8708,7 +9292,7 @@ export function scanTarget(targetPath, options = {}) {
   // C5: the loop below only ever ADDS to the state named here (the one read, `varDefLocations.has`, is first-wins and
   // the sample cap counts files), so a file can be scanned against empty state in a worker and its delta replayed
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
-  const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts];
+  const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
   const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
@@ -8842,6 +9426,21 @@ export function scanTarget(targetPath, options = {}) {
       cachedMarkupCtx = scanMarkupContexts(src, markupOpts);
       return cachedMarkupCtx;
     };
+    // dsaf/semantic-orphan-var: components that may come from a package, and custom properties set on them.
+    const isVueFile = lowerCf.endsWith(".vue");
+    let cachedImports = null;
+    const getImports = () => (cachedImports ??= importedLocalNames(commentFreeRaw));
+    const noteComponentVarInput = (idx, name) => {
+      const tag = openTagNameAt(commentFreeRaw, idx);
+      const key = tag && externalComponentKey(tag, getImports(), isVueFile);
+      if (key) componentVarInputs.add(`${key}\0${name}`);
+    };
+    if (!isStyle && /\.(?:vue|svelte|tsx|jsx|astro)$/.test(lowerCf) && commentFreeRaw.includes("<")) {
+      for (const tm of commentFreeRaw.matchAll(/<([A-Z][\w$]*(?:\.[A-Z][\w$]*)*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?=[\s/>])/g)) {
+        const key = externalComponentKey(tm[1], getImports(), isVueFile);
+        if (key) externalComponentTags.add(key);
+      }
+    }
 
     const rawStyleRanges = [];
     const rawJsxStyleStarts = new Set();
@@ -8978,6 +9577,7 @@ export function scanTarget(targetPath, options = {}) {
               const name = `--${m[1]}`;
               if (!isFrameworkInternalVar(name)) {
                 definedVars.add(name);
+                noteComponentVarInput(attrMatch.index, name);
                 if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, attrStart + m.index) });
               }
             }
@@ -9064,6 +9664,7 @@ export function scanTarget(targetPath, options = {}) {
           if (!isFrameworkInternalVar(name)) {
             definedVars.add(name);
             externalOnlyDsCssVars.delete(name);
+            noteComponentVarInput(m.index, name);
             if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, m.index) });
           }
         }
@@ -10441,6 +11042,41 @@ export function scanTarget(targetPath, options = {}) {
       name
     );
 
+  // The project's Tailwind config (read once here, also for its scales below) consumes the variables it maps to utilities.
+  const projectConfigFiles = findProjectConfigFiles(st.isDirectory() ? resolved : dirname(resolved));
+  const tailwindConfigTexts = [];
+  for (const cfgFile of projectConfigFiles.tailwind) {
+    const cfgText = readText(cfgFile, 2_000_000);
+    if (typeof cfgText !== "string") continue;
+    tailwindConfigTexts.push([cfgFile, cfgText]);
+    const seenUtil = (prefixes, name) => prefixes.some((p) => seenUtilityClasses.has(p + name) || twUtilityClassCounts.has(p + name));
+    for (const name of tailwindConfigVarUses(cfgText, seenUtil, TW_COLOR_UTILITY_PREFIXES)) usedVars.add(name);
+  }
+  // Custom properties handed to an external component: set on its tag, or named after it (`--va-card-*` with `<VaCard>`;
+  // only a component name of two or more words, so `<Button>` does not claim every `--button-*`). A Vue component used
+  // without an import is external only when no scanned file carries its name.
+  if (externalComponentTags.size > 0) {
+    const localComponents = new Set(c5Files.map((f) => componentKebab(basename(f).replace(/\.[^.]+$/, ""))));
+    const externalNames = new Set();
+    for (const key of externalComponentTags) {
+      const kebab = key.slice(4);
+      if (key.startsWith("pkg:") || !localComponents.has(kebab)) externalNames.add(kebab);
+    }
+    for (const entry of componentVarInputs) {
+      const [key, name] = entry.split("\0");
+      if (externalNames.has(key.slice(4))) usedVars.add(name);
+    }
+    for (const name of definedVars) {
+      if (usedVars.has(name)) continue;
+      for (const kebab of externalNames) {
+        if (kebab.includes("-") && name.startsWith(`--${kebab}-`)) {
+          usedVars.add(name);
+          break;
+        }
+      }
+    }
+  }
+
   const orphanCssVars = [...definedVars].filter((v) => !usedVars.has(v) && !externalOnlyDsCssVars.has(v)).sort();
   const semanticOrphans = orphanCssVars.filter((v) => !isPaletteScaleVar(v));
   const paletteScaleUnused = orphanCssVars.filter((v) => isPaletteScaleVar(v));
@@ -10459,11 +11095,8 @@ export function scanTarget(targetPath, options = {}) {
   const totalColorDecls = colorTokenRefs + hardcodedColorHits + twArbitraryColors;
   const tokenCompliancePct = totalColorDecls > 0 ? Number(((colorTokenRefs / totalColorDecls) * 100).toFixed(1)) : null;
 
-  const projectConfigFiles = findProjectConfigFiles(st.isDirectory() ? resolved : dirname(resolved));
   const tailwindScaleExtra = { fontSizes: [], radii: [] };
-  for (const cfgFile of projectConfigFiles.tailwind) {
-    const cfgText = readText(cfgFile, 2_000_000);
-    if (typeof cfgText !== "string") continue;
+  for (const [cfgFile, cfgText] of tailwindConfigTexts) {
     const sc = tailwindConfigScales(cfgText, basename(cfgFile));
     tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
     tailwindScaleExtra.radii.push(...sc.radii);
@@ -11999,8 +12632,8 @@ async function runSelfTest() {
     selfTest = await import("./audit-tokens-selftest.mjs");
   } catch (err) {
     if (err?.code !== "ERR_MODULE_NOT_FOUND" || !String(err.message).includes("audit-tokens-selftest.mjs")) throw err;
-    console.error("ERROR: dsaf tokens --self-test needs audit-tokens-selftest.mjs next to audit-tokens.mjs, and it is missing from this install. Reinstall @cyberskill/dsaf, then run `dsaf integrity`.");
-    return 3;
+    console.error("ERROR: dsaf tokens --self-test needs audit-tokens-selftest.mjs, and the self-test suites are not part of the published package. Run them from a repository checkout of cyberskill-official/dsaf.");
+    return 2;
   }
   return selfTest.runSelfTest({
     TOKENS_MODULE_URL: import.meta.url,
@@ -12009,6 +12642,9 @@ async function runSelfTest() {
     countColorHitsInSegment,
     dtcgColorValueProblem,
     dtcgDimensionValueProblem,
+    dtcgFontWeightValueProblem,
+    dtcgNameIssues,
+    jsonKeyLineIndex,
     evalCssNumericExpr,
     evaluateTonalGradeScale,
     exportDtcgTokens,
@@ -12022,6 +12658,7 @@ async function runSelfTest() {
     resolveColorRgba,
     resolveDtcgExtends,
     scanTarget,
+    tailwindConfigVarUses,
     toTailwindV4VarName,
     validateDtcgTokens,
     wideColorInSrgbGamutToRgba,

@@ -20,6 +20,9 @@ export function runSelfTest({
   countColorHitsInSegment,
   dtcgColorValueProblem,
   dtcgDimensionValueProblem,
+  dtcgFontWeightValueProblem,
+  dtcgNameIssues,
+  jsonKeyLineIndex,
   evalCssNumericExpr,
   evaluateTonalGradeScale,
   exportDtcgTokens,
@@ -33,6 +36,7 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  tailwindConfigVarUses,
   toTailwindV4VarName,
   validateDtcgTokens,
   wideColorInSrgbGamutToRgba,
@@ -676,6 +680,61 @@ export function runSelfTest({
       r7Scan.drift.semanticOrphanCount,
       "Must emit all >50 semantic orphan findings without truncation"
     );
+
+    // dsaf/semantic-orphan-var consumers outside stylesheets: a Tailwind config that maps a used utility name to the
+    // variable, a component from a package that the variable is handed to, and a real orphan that stays reported.
+    {
+      const orphanIds = (dir) =>
+        scanTarget(dir)
+          .ciFindings.active.filter((f) => f.ruleId === "dsaf/semantic-orphan-var")
+          .map((f) => /`([^`]+)`/.exec(f.message)[1])
+          .sort();
+      const twDir = join(scratch, "orphan-tw-config");
+      mkdirSync(twDir, { recursive: true });
+      writeFileSync(join(twDir, "globals.css"), ":root {\n  --background: 0 0% 100%;\n  --accent: 1 1% 1%;\n  --radius: 4px;\n  --ease-x: ease;\n  --lonely: 1px;\n}\n");
+      writeFileSync(
+        join(twDir, "tailwind.config.js"),
+        'module.exports = { theme: { extend: { colors: { background: "hsl(var(--background))", accent: { DEFAULT: "hsl(var(--accent))" } }, borderRadius: { lg: `var(--radius)` }, keyframes: { x: { to: { transitionTimingFunction: "var(--ease-x)" } } } } } };\n'
+      );
+      writeFileSync(join(twDir, "Page.tsx"), 'export const P = () => <div className="bg-background rounded-lg">x</div>;\n');
+      assert.deepEqual(orphanIds(twDir), ["--accent", "--lonely"], "Tailwind config: a used utility name or an unattributed var() consumes the variable");
+
+      const pkgDir = join(scratch, "orphan-package-component");
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, "theme.css"), ":root {\n  --va-card-box-shadow: none;\n  --va-panel-gap: 8px;\n  --card-gap: 4px;\n}\n");
+      writeFileSync(join(pkgDir, "Toast.svelte"), '<script>\n  import { Toaster as Sonner } from "svelte-sonner";\n  import Local from "./Local.svelte";\n</script>\n<Sonner style="--toast-bg: #fff;" />\n<Local style="--local-bg: #fff;" />\n');
+      writeFileSync(join(pkgDir, "Page.vue"), "<template>\n  <VaCard>a</VaCard>\n  <VaPanel>b</VaPanel>\n  <Card>c</Card>\n</template>\n");
+      writeFileSync(join(pkgDir, "VaPanel.vue"), "<template><section><slot /></section></template>\n");
+      assert.deepEqual(
+        orphanIds(pkgDir),
+        ["--card-gap", "--local-bg", "--va-panel-gap"],
+        "a package component consumes what is set on it or named after it; a local component and a one-word name do not"
+      );
+
+      // A Tailwind config nested 5,000 objects deep: no stack overflow, one pass, and the var() below the nesting cap
+      // still counts as a use.
+      const deepTw = `module.exports = { theme: { colors: { a: ${"{ a: ".repeat(5000)}"var(--x)"${" }".repeat(5000)} } } };\n`;
+      const twStarted = Date.now();
+      assert.deepEqual([...tailwindConfigVarUses(deepTw, () => false, ["bg-"])], ["--x"], "a var() below the Tailwind nesting cap counts as a use");
+      assert.ok(Date.now() - twStarted < 2000, "tailwindConfigVarUses must stay linear on 5,000 nested objects");
+      const shallowTw =
+        'module.exports = { theme: { extend: { colors: { primary: { DEFAULT: "hsl(var(--primary))", fg: "var(--pfg)", x: "var(--nope)" }, ...spread("var(--sp)") }, borderRadius: { DEFAULT: "var(--r)", lg: "var(--rlg)" } } }, plugins: [x("var(--pl)")] };';
+      assert.deepEqual(
+        [...tailwindConfigVarUses(shallowTw, (_p, n) => n === "primary" || n === "primary-fg", ["bg-"])].sort(),
+        ["--pfg", "--pl", "--primary", "--r"],
+        "tailwindConfigVarUses: seen utility names, bare DEFAULTs and var() outside theme sections count"
+      );
+
+      // Custom-property keys far from the last `<` (here `1 < 2` at the top): the open-tag look-back is bounded, so the
+      // scan stays linear in the file size.
+      const farDir = join(scratch, "orphan-open-tag-lookback");
+      mkdirSync(farDir, { recursive: true });
+      const farKeys = Array.from({ length: 10000 }, (_, k) => `  "--v${k}": 1,\n`).join("");
+      writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
+      const farStarted = Date.now();
+      scanTarget(farDir);
+      assert.ok(Date.now() - farStarted < 4000, "custom-property keys far from a `<` must not rescan the file back to it");
+    }
 
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
     // camelCase onBrandPrimary/onSurfaceInverse + surface.inverseSurface, non-theme $extensions.mode, nested auth token JSON
@@ -2903,6 +2962,94 @@ export function runSelfTest({
       assert.equal(dtcgColorValueProblem({ colorSpace: "srgb", components: [1, "x", 1] }) !== null, true, "non-numeric component is invalid");
       assert.equal(dtcgColorValueProblem("color-mix(in srgb, {color.blue.600} 50%, white)"), null, "embedded aliases are not judged");
       assert.equal(dtcgDimensionValueProblem({ value: "16", unit: "px" }) !== null, true, "string dimension value is invalid");
+
+      // dsaf/dtcg-invalid-font-weight, -invalid-composite, -invalid-name: one finding per token or key, on the line of
+      // the offending $value or key; aliases that resolve to the expected $type are clean, unresolved ones are left to
+      // dsaf/dtcg-unresolved-ref, and a bad typography fontWeight is reported once (as a font weight, not a composite).
+      assert.equal(dtcgFontWeightValueProblem(1), null);
+      assert.equal(dtcgFontWeightValueProblem(1000), null);
+      assert.notEqual(dtcgFontWeightValueProblem(0), null, "0 is outside 1-1000");
+      assert.notEqual(dtcgFontWeightValueProblem(1200), null, "1200 is outside 1-1000");
+      assert.notEqual(dtcgFontWeightValueProblem("Bold"), null, "keywords are case-sensitive");
+      assert.notEqual(dtcgFontWeightValueProblem("600"), null, "a numeric string is not a font weight");
+      for (const kw of ["thin", "hairline", "extra-light", "ultra-light", "light", "normal", "regular", "book", "medium", "semi-bold", "demi-bold", "bold", "extra-bold", "ultra-bold", "black", "heavy", "extra-black", "ultra-black"]) {
+        assert.equal(dtcgFontWeightValueProblem(kw), null, `DTCG keyword ${kw} is a font weight`);
+      }
+      const nameIssues = dtcgNameIssues({
+        $schema: "x",
+        $themes: [],
+        $extensions: { "a.b": { $c: 1 } },
+        g: { $type: "color", $comment: "x", "a.b": { $value: "#fff" }, "x_1-2": { $value: "#000", $desc: "d", type: "color" }, r: { $root: { $value: "#111", $nope: 1 } } },
+        "{h}": { $value: 1 },
+      });
+      assert.deepEqual(
+        nameIssues.map((i) => i.segs.join("/")),
+        ["g/$comment", "g/a.b", "g/x_1-2/$desc", "g/r/$root/$nope", "{h}"],
+        `dtcgNameIssues: ${JSON.stringify(nameIssues)}`
+      );
+      const lineOf = jsonKeyLineIndex('{\n  "a": {\n    "b\\"c": 1,\n    "d": [ { "e": 2 } ]\n  }\n}');
+      assert.equal(lineOf(["a"]), 2);
+      assert.equal(lineOf(["a", 'b"c']), 3);
+      assert.equal(lineOf(["a", "d", "0", "e"]), 4);
+      assert.equal(lineOf(["nope"]), null);
+      {
+        // Deep nesting: linear time and memory, and keys past the depth cap get no line (callers fall back to line 1).
+        const depth = 20000;
+        const started = Date.now();
+        const deepLineOf = jsonKeyLineIndex(`{"t":{"$value":"#fff","$type":"color"},\n"a":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`);
+        assert.ok(Date.now() - started < 1000, "jsonKeyLineIndex must stay linear on 20,000 nested objects");
+        assert.equal(deepLineOf(["t", "$value"]), 1);
+        assert.equal(deepLineOf(Array(100).fill("a")), 2, "a key above the depth cap keeps its line");
+        assert.equal(deepLineOf(Array(1000).fill("a")), null, "a key below the depth cap gets no line");
+      }
+      const dcDir = join(scratch, "dtcg-composite-validation");
+      mkdirSync(dcDir, { recursive: true });
+      writeFileSync(
+        join(dcDir, "tokens.json"),
+        JSON.stringify(
+          {
+            color: { $type: "color", ink: { $value: "#0f172a" } },
+            size: { $type: "dimension", sm: { $value: "1px" } },
+            weight: { $type: "fontWeight", ok: { $value: 1000 }, min: { $value: 1 }, heavy: { $value: 1200 }, fat: { $value: "fat" }, kw: { $value: "semi-bold" } },
+            shadow: {
+              $type: "shadow",
+              ok: { $value: { color: "{color.ink}", offsetX: "0px", offsetY: "{size.sm}", blur: "2px", spread: "0px" } },
+              noSpread: { $value: { color: "#000", offsetX: "0px", offsetY: "1px", blur: "2px" } },
+              ghost: { $value: { color: "{color.missing}", offsetX: "0px", offsetY: "1px", blur: "2px", spread: "0px" } },
+            },
+            border: { $type: "border", wrong: { $value: { color: "#000", width: "{color.ink}", style: "solid" } } },
+            type: {
+              $type: "typography",
+              heavy: { $value: { fontFamily: "Inter", fontSize: "16px", fontWeight: 1200, letterSpacing: "0px", lineHeight: 1.5 } },
+            },
+            "bad.name": { $type: "color", $value: "#fff" },
+          },
+          null,
+          2
+        )
+      );
+      const dcRes = scanTarget(dcDir);
+      const dcFind = (id) => dcRes.ciFindings.active.filter((f) => f.ruleId === id);
+      const dcText = readFileSync(join(dcDir, "tokens.json"), "utf8").split("\n");
+      const lineIdx = (needle) => dcText.findIndex((l) => l.includes(needle)) + 1;
+      assert.deepEqual(
+        dcFind("dsaf/dtcg-invalid-font-weight").map((f) => f.message.match(/token '([^']+)'/)[1]),
+        ["weight.heavy", "weight.fat", "type.heavy"],
+        `font weight findings: ${JSON.stringify(dcFind("dsaf/dtcg-invalid-font-weight"))}`
+      );
+      assert.equal(dcFind("dsaf/dtcg-invalid-font-weight")[0].tier, "floor");
+      assert.equal(dcFind("dsaf/dtcg-invalid-font-weight")[0].line, lineIdx("1200"), "font weight finding sits on the $value line");
+      assert.equal(dcFind("dsaf/dtcg-invalid-font-weight")[2].line, dcText.findIndex((l, i) => i > lineIdx('"typography"') && l.includes('"fontWeight": 1200')) + 1, "typography fontWeight finding sits on the sub-value line");
+      const composites = dcFind("dsaf/dtcg-invalid-composite");
+      assert.deepEqual(composites.map((f) => f.message.match(/token '([^']+)'/)[1]), ["shadow.noSpread", "border.wrong"], `composite findings: ${JSON.stringify(composites)}`);
+      assert.match(composites[0].message, /missing spread/);
+      assert.match(composites[1].message, /width "\{color\.ink\}" points at a 'color' token, expected 'dimension'/);
+      assert.equal(composites[0].line, dcText.findIndex((l, i) => i > lineIdx('"noSpread"') - 1 && l.includes('"$value"')) + 1, "composite finding sits on the $value line");
+      assert.ok(dcFind("dsaf/dtcg-unresolved-ref").some((f) => /color\.missing/.test(f.message)), "unresolved sub-value alias stays dsaf/dtcg-unresolved-ref");
+      const names = dcFind("dsaf/dtcg-invalid-name");
+      assert.equal(names.length, 1, `name findings: ${JSON.stringify(names)}`);
+      assert.equal(names[0].tier, "reflex");
+      assert.equal(names[0].line, lineIdx('"bad.name"'));
 
       const r60JsxStyleDir = join(scratch, "r60-style-jsx");
       mkdirSync(r60JsxStyleDir, { recursive: true });

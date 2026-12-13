@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-12",
+  "date": "2026-12-13",
   "corpusLabelled": "2026-12-12",
   "tasks": {
     "T1": {
@@ -67,7 +67,7 @@
         "located": 7,
         "clean": 4,
         "falsePositives": 0,
-        "noise": 1,
+        "noise": 0,
         "detectedCases": ["t2-d01","t2-d02","t2-d03","t2-d04","t2-d05","t2-d06","t2-d07"],
         "missed": [],
         "falsePositiveCases": [],
@@ -88,7 +88,7 @@
         "located": 7,
         "clean": 4,
         "falsePositives": 0,
-        "noise": 1,
+        "noise": 0,
         "detectedCases": ["t2-d01","t2-d02","t2-d03","t2-d04","t2-d05","t2-d06","t2-d07"],
         "missed": [],
         "falsePositiveCases": [],

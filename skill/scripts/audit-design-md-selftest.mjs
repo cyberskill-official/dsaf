@@ -625,6 +625,57 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       const cleanAudit = auditDesignMd(cleanMd);
       assert.equal(cleanAudit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color" || f.ruleId === "dsaf/design-md-duplicate-key"), false, `clean: ${JSON.stringify(cleanAudit.findings.filter((f) => /invalid-color|duplicate-key/.test(f.ruleId)))}`);
 
+      // dsaf/design-md-unquoted-hex (experimental Reflex): where a color is expected, an unquoted hex that strict YAML
+      // reads as a comment is read as the color, and each occurrence asks for quotes. Real comments keep working.
+      const unqMd = join(scratch, "unquoted-hex-DESIGN.md");
+      writeFileSync(
+        unqMd,
+        [
+          "---",
+          "# primary: #000000 is a comment line",
+          "name: Unq",
+          "description: #abc",
+          "colors:",
+          "  primary: #1b2a33",
+          "  surface: #fff # page",
+          '  quoted: "#abc"',
+          "  single: '#abc'",
+          "  spaced:   #abcd",
+          "  tone: value # a note",
+          "  bad: #12g",
+          "  word: #abc def",
+          "components:",
+          "  button:",
+          "    backgroundColor: #ffffff",
+          '    textColor: "{colors.primary}"',
+          "    padding: #fff",
+          "---",
+          "# Unq",
+          "",
+        ].join("\n")
+      );
+      const unqParsed = parseDesignMd(readFileSync(unqMd, "utf8"));
+      assert.deepEqual(
+        { ...unqParsed.rawFrontmatter.colors },
+        { primary: "#1b2a33", surface: "#fff", quoted: "#abc", single: "#abc", spaced: "#abcd", tone: "value", bad: {}, word: "" },
+        `unquoted hex read as the color: ${JSON.stringify(unqParsed.rawFrontmatter.colors)}`
+      );
+      assert.equal(unqParsed.frontmatter.components.button.backgroundColor, "#ffffff", "a color-typed component property is read too");
+      assert.equal(unqParsed.frontmatter.components.button.padding, "", "not where no color is expected");
+      assert.equal(unqParsed.rawFrontmatter.description, "", "not outside colors and component colors");
+      const unqAudit = auditDesignMd(unqMd);
+      const unq = unqAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-unquoted-hex");
+      assert.deepEqual(unq.map((f) => [f.path, f.line]), [["colors.primary", 6], ["colors.surface", 7], ["colors.spaced", 10], ["components.button.backgroundColor", 16]], `unquoted hex: ${JSON.stringify(unq)}`);
+      assert.ok(unq.every((f) => f.tier === "reflex" && f.severity === "warning"));
+      assert.match(unq[0].message, /Unquoted hex color at 'colors\.primary': #1b2a33\. .*Write it quoted: "#1b2a33"\./);
+      assert.deepEqual(
+        unqAudit.findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color").map((f) => f.path),
+        ["colors.tone", "colors.bad", "colors.word"],
+        "a valid unquoted hex is not an invalid color; #12g still is, and so is a hex followed by a word (empty in YAML)"
+      );
+      assert.ok(unqAudit.contrast.checks.some((c) => c.component === "button" && c.bgHex === "#ffffff" && c.fgHex === "#1b2a33"), "the unquoted colors reach the contrast checks");
+      assert.equal(auditDesignMd(unqMd, { specOnly: true }).findings.filter((f) => f.ruleId === "dsaf/design-md-unquoted-hex").length, 4, "--spec-only keeps it: it is about other DESIGN.md tools");
+
       const tableMd = join(scratch, "table-dup-DESIGN.md");
       writeFileSync(tableMd, "# T\n\n## Color Palette\n\n| Role | Value |\n|---|---|\n| Primary | #1d4ed8 |\n| Ink | #0f172a |\n| Primary | #2563eb |\n\n| Role | Value |\n|---|---|\n| Primary | #93c5fd |\n");
       const tableDups = auditDesignMd(tableMd).findings.filter((f) => f.ruleId === "dsaf/design-md-duplicate-key");

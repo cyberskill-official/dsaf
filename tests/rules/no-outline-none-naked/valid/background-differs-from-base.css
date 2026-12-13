@@ -1,0 +1,2 @@
+.btn { background: var(--surface); }
+.btn:focus-visible { outline: none; background: var(--focus-bg); }

@@ -6,7 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
-import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
 
@@ -83,6 +83,12 @@ export function audit(target = ".", options = {}) {
     if (opts.config.allowFloorWaivers !== undefined && typeof opts.config.allowFloorWaivers !== "boolean") {
       throw new Error("Audit option 'config.allowFloorWaivers' must be a boolean when provided.");
     }
+    if (opts.config.vendored !== undefined && (!Array.isArray(opts.config.vendored) || opts.config.vendored.some((x) => typeof x !== "string" || !x))) {
+      throw new Error("Audit option 'config.vendored' must be an array of non-empty strings when provided.");
+    }
+    if (opts.config.gateVendored !== undefined && typeof opts.config.gateVendored !== "boolean") {
+      throw new Error("Audit option 'config.gateVendored' must be a boolean when provided.");
+    }
     if (opts.config.maxFileSize !== undefined && (!Number.isInteger(opts.config.maxFileSize) || opts.config.maxFileSize < 0)) {
       throw new Error("Audit option 'config.maxFileSize' must be a non-negative integer when provided.");
     }
@@ -106,11 +112,15 @@ export function audit(target = ".", options = {}) {
         throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
       }
       assertConfigRespectsLocks(opts.config, wsCfg);
-      config = {
-        ...opts.config,
-        locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
-        ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
-      };
+      config = withLockSources(
+        {
+          ...opts.config,
+          locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
+          ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
+        },
+        { locked: [], ...opts.config },
+        wsCfg
+      );
     } else {
       config = opts.config;
     }
@@ -139,6 +149,9 @@ export function audit(target = ".", options = {}) {
   }
   if (config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && opts.failOnUnanalysed !== Boolean(config.failOnUnanalysed)) {
     throw new Error(`failOnUnanalysed '${opts.failOnUnanalysed}' conflicts with "failOnUnanalysed": ${Boolean(config.failOnUnanalysed)}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
+  if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
+    throw new Error("Audit option 'gateVendored' must be a boolean when provided.");
   }
   if (opts.waivers !== undefined && opts.waivers !== null) {
     if (
