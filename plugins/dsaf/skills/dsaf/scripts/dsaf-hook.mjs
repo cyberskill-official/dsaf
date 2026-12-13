@@ -10174,6 +10174,77 @@ export function buildProjectCompanionIndex(files, { readText = null, maxFileByte
   return { rows: companionRowsOfMap(acc), files: read };
 }
 
+// Caps of the project stylesheet pass of a single-file check (`dsaf hook check <file>`, `dsaf hook stdin`), which runs
+// on every edit: directories walked, stylesheets and their total size. They are below the directory-scan caps above, so
+// within them the index is the one a scan of the project root builds. Beyond any of them the check falls back to the
+// file itself (and --ds-css) and says so (files.projectStylesheets).
+export const PROJECT_STYLESHEETS_MAX_DIRS = 4000;
+export const PROJECT_STYLESHEETS_MAX_FILES = 400;
+export const PROJECT_STYLESHEETS_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const PROJECT_ROOT_MARKERS = ["dsaf.config.json", "package.json", ".git"];
+
+/** Nearest directory at or above `startDir` holding dsaf.config.json, package.json or .git (at most 32 levels), or null. */
+export function findProjectRootDir(startDir) {
+  let cur = resolve(startDir || ".");
+  for (let i = 0; i < 32; i++) {
+    if (PROJECT_ROOT_MARKERS.some((m) => existsSync(join(cur, m)))) return cur;
+    const par = dirname(cur);
+    if (!par || par === cur) break;
+    cur = par;
+  }
+  return null;
+}
+
+/**
+ * Companion-class index for a single-file check: the stylesheets a directory scan of the file's project root would
+ * index (collectUiFiles with the same skip rules, then the config's `ignores`), minus the checked file itself, whose own
+ * rule blocks are read from its (possibly proposed) content. Returns `{ rows, note }`; `note` is the JSON coverage note
+ * (`status` "complete", or "file-only" with a `reason` when there is no project root or a cap was reached, in which
+ * case `rows` is empty and the check sees what it saw before: the file itself and --ds-css).
+ */
+export function buildFileProjectCompanionIndex(absFile, { config = null, maxFileBytes = COMPANION_INDEX_MAX_FILE_BYTES, readText = null } = {}) {
+  const file = resolve(absFile);
+  const root = findProjectRootDir(dirname(file));
+  const fileOnly = (reason) => ({ rows: [], note: { status: "file-only", reason } });
+  if (!root) return fileOnly("no project root (dsaf.config.json, package.json or .git) above the file");
+  const rootRel = relative(dirname(file), root).replace(/\\/g, "/") || ".";
+  const walk = { onlyExts: COMPANION_STYLESHEET_EXTS, maxDirs: PROJECT_STYLESHEETS_MAX_DIRS };
+  let sheets;
+  try {
+    sheets = collectUiFiles(root, walk);
+  } catch {
+    return fileOnly("project root could not be read");
+  }
+  if (walk.walkCapped) return fileOnly(`more than ${PROJECT_STYLESHEETS_MAX_DIRS} directories under the project root`);
+  if (config && config.ignores && config.ignores.length > 0) {
+    const isIgnored = ignoreMatcher(config);
+    const cfgDir = config.path ? dirname(config.path) : root;
+    sheets = sheets.filter((f) => {
+      const relFromCfg = relative(cfgDir, f.full).replace(/\\/g, "/");
+      return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg));
+    });
+  }
+  sheets = sheets.filter((f) => resolve(f.full) !== file);
+  const perFile = Math.min(maxFileBytes > 0 ? maxFileBytes : COMPANION_INDEX_MAX_FILE_BYTES, COMPANION_INDEX_MAX_FILE_BYTES);
+  let total = 0;
+  let counted = 0;
+  for (const f of sheets) {
+    let size;
+    try {
+      size = statSync(f.full).size;
+    } catch {
+      continue;
+    }
+    if (size > perFile) continue; // left out by the directory scan too
+    counted++;
+    total += size;
+  }
+  if (counted > PROJECT_STYLESHEETS_MAX_FILES) return fileOnly(`more than ${PROJECT_STYLESHEETS_MAX_FILES} stylesheets under the project root`);
+  if (total > PROJECT_STYLESHEETS_MAX_TOTAL_BYTES) return fileOnly(`stylesheets under the project root exceed ${PROJECT_STYLESHEETS_MAX_TOTAL_BYTES} bytes`);
+  const idx = buildProjectCompanionIndex(sheets, { readText, maxFileBytes });
+  return { rows: idx.rows, note: { status: "complete", root: rootRel, stylesheets: idx.files } };
+}
+
 const companionRowsMapCache = new WeakMap();
 /** Map name -> entry of an index row list, built once per list object. */
 export function companionIndexMap(rows) {
@@ -17455,11 +17526,21 @@ function scanTailwindFloor(ctx) {
   // indicator (addCompanionClassDefs). Every `@apply` definition found must cover. A definition may sit under one
   // theme class (`.style-nova .name`), the scope the whole design system lives in.
   let companionLocal = null;
-  const companionIndexes = [ctx.options?.companionIndex, ctx.options?.repoContext?.companionIndex].map(companionIndexMap).filter(Boolean);
+  // `companionIndexLoader` (hook stdin) returns index rows on first use only, so an edit without an uncovered outline
+  // removal never reads the project's stylesheets.
+  let companionIndexes = null;
+  const getCompanionIndexes = () =>
+    (companionIndexes ||= [
+      ctx.options?.companionIndex,
+      typeof ctx.options?.companionIndexLoader === "function" ? ctx.options.companionIndexLoader() : null,
+      ctx.options?.repoContext?.companionIndex,
+    ]
+      .map(companionIndexMap)
+      .filter(Boolean));
   const companionEntryOf = (name) => {
     companionLocal ||= addCompanionClassDefs([...ctx.parsedSlices.flatMap((p) => p.cssBlocks), ...ctx.externalBlocks], new Map());
     const sum = [0, 0, 0, 0, []];
-    for (const e of [companionLocal.get(name), ...companionIndexes.map((m) => m.get(name))]) {
+    for (const e of [companionLocal.get(name), ...getCompanionIndexes().map((m) => m.get(name))]) {
       if (!e) continue;
       for (let i = 0; i < 3; i++) sum[i] += e[i];
       if (e[3] === 1) sum[3] = 1;
@@ -22719,12 +22800,20 @@ export function collectUiFiles(targetPath, options = {}) {
   const queue = [{ dir: abs }];
   const symQueue = [];
   const symFiles = [];
+  // `onlyExts` (a Set of extensions) narrows the walk to those files, without coverage notes for the others;
+  // `maxDirs` stops it after that many directories and sets `options.walkCapped` (the list is then incomplete).
+  const onlyExts = options.onlyExts instanceof Set ? options.onlyExts : null;
+  const maxDirs = Number.isFinite(options.maxDirs) && options.maxDirs > 0 ? options.maxDirs : Infinity;
   while (queue.length > 0 || symQueue.length > 0) {
     const { dir } = queue.length > 0 ? queue.shift() : symQueue.shift();
     const realDir = safeReal(dir);
     if (!isInsideRoot(realDir)) continue;
     const visitKey = normKey(realDir);
     if (visitedDirs.has(visitKey)) continue;
+    if (visitedDirs.size >= maxDirs) {
+      options.walkCapped = true;
+      break;
+    }
     visitedDirs.add(visitKey);
     let entries;
     try {
@@ -22770,6 +22859,7 @@ export function collectUiFiles(targetPath, options = {}) {
         continue;
       }
       if (!isFile) continue;
+      if (onlyExts && !onlyExts.has(extname(e.name).toLowerCase())) continue;
       if (UI_EXTS.has(extname(e.name).toLowerCase())) {
         const rel = relative(abs, full).replace(/\\/g, "/");
         const realFile = isSym ? resolvedEntry : join(realDir, e.name);
@@ -23139,6 +23229,20 @@ export function runHookStdin(rawStdin, options = {}) {
     return null;
   };
 
+  // dsaf/no-outline-none-naked: companion classes from the stylesheets of the file's project root, as `dsaf hook check
+  // <file>` and a scan of that root read them (buildFileProjectCompanionIndex, bounded for a per-edit hook).
+  // Read on first use only (companionIndexLoader): most edits have no uncovered outline removal to look up.
+  let projectStylesheets = null;
+  const loadProjectStylesheets = () => {
+    if (projectStylesheets) return projectStylesheets;
+    if (options.projectStylesheets === false) return (projectStylesheets = { rows: [], note: null });
+    try {
+      projectStylesheets = buildFileProjectCompanionIndex(filePath, { config: cfg, maxFileBytes });
+    } catch {
+      projectStylesheets = { rows: [], note: { status: "file-only", reason: "project stylesheets could not be read" } };
+    }
+    return projectStylesheets;
+  };
   let res;
   let proposedContent = null;
   if (isPreEdit) {
@@ -23243,6 +23347,7 @@ export function runHookStdin(rawStdin, options = {}) {
         config: cfg,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
+        companionIndexLoader: () => loadProjectStylesheets().rows,
       };
       res = withCustomRuleFile(filePath, () =>
         appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
@@ -23293,6 +23398,7 @@ export function runHookStdin(rawStdin, options = {}) {
         stylesheetCustomRules: true,
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
+        companionIndexLoader: () => loadProjectStylesheets().rows,
         ...(postExternalCss !== undefined
           ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
@@ -23348,7 +23454,13 @@ export function runHookStdin(rawStdin, options = {}) {
         : "Floor"
       : "Unused-Ignore";
   const prefixLabel = isPreEdit && hasFloor ? `DSAF pre-edit ${tierLabel} gate` : `DSAF edit-time ${tierLabel} check`;
-  const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}`;
+  // A capped project stylesheet pass is said where it can matter: next to an outline finding that a companion class
+  // defined in another stylesheet might have covered.
+  const projNote =
+    blocking.some((f) => f.ruleId === "dsaf/no-outline-none-naked") && loadProjectStylesheets().note?.status === "file-only"
+      ? `\nNote: project stylesheets were not read for companion classes (${loadProjectStylesheets().note.reason}); only this file and --ds-css were.`
+      : "";
+  const additionalMsg = `${prefixLabel} on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}${projNote}`;
   if (isPreEdit) {
     if (isCursorPayload) {
       return hasFloor
@@ -23582,6 +23694,7 @@ async function runSelfTest() {
     collectTwThemeColorNames,
     collectUiFiles,
     companionDefsOfCssText,
+    PROJECT_STYLESHEETS_MAX_FILES,
     createFocusSafetyChecker,
     decodeJsTwEscapesWithMap,
     decodeSourceBytes,
@@ -24054,7 +24167,17 @@ export function startCheckTarget(target, options = {}) {
     hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
   const scanTier = hasTierTransform ? "all" : tier;
   // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
-  const companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
+  // A single-file target reads the stylesheets of its project root (buildFileProjectCompanionIndex), so that it sees
+  // what a scan of that root sees; `projectStylesheets: false` keeps it to the file itself.
+  let companionIndex;
+  let projectStylesheets = null;
+  if (startDir !== absTarget && options.projectStylesheets !== false && files.length > 0) {
+    const fileIdx = buildFileProjectCompanionIndex(absTarget, { config: cfg, maxFileBytes, readText: options.readText });
+    companionIndex = fileIdx.rows;
+    projectStylesheets = fileIdx.note;
+  } else {
+    companionIndex = buildProjectCompanionIndex(indexFiles, { readText: options.readText, maxFileBytes }).rows;
+  }
   const ctx = {
     tier: scanTier,
     reportUnusedIgnores,
@@ -24086,10 +24209,10 @@ export function startCheckTarget(target, options = {}) {
     jobs > 1
       ? startWorkers({ moduleUrl: import.meta.url, exportName: "checkTargetFilesWorker", jobs, payload: { files, ctx, next: new SharedArrayBuffer(4) } })
       : null;
-  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform });
+  return () => finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated, ctx, pool, hasTierTransform, projectStylesheets });
 }
 
-function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform }) {
+function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, effectiveRuleSet, files, excluded, skipped, failed, generated = [], ctx, pool, hasTierTransform, projectStylesheets = null }) {
   let analysed = 0;
   let allActive = [];
   let allWaived = [];
@@ -24199,6 +24322,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
     // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
     ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
+    // Single-file target: whether the stylesheets of its project root were read for companion classes (present only then).
+    ...(projectStylesheets ? { projectStylesheets } : {}),
   };
   const result = {
     filesScanned: files.length,
@@ -24732,6 +24857,7 @@ function main() {
       ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}),
     };
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
+    if (coverage.projectStylesheets?.status === "file-only") console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
@@ -24750,6 +24876,7 @@ function main() {
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (coverage.projectStylesheets?.status === "file-only") console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);
     if (coverageStatus !== "complete") {

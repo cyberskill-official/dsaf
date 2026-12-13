@@ -26,6 +26,7 @@ export function runSelfTest({
   collectTwThemeColorNames,
   collectUiFiles,
   companionDefsOfCssText,
+  PROJECT_STYLESHEETS_MAX_FILES,
   createFocusSafetyChecker,
   decodeJsTwEscapesWithMap,
   decodeSourceBytes,
@@ -7524,7 +7525,8 @@ export function runSelfTest({
         const projCfg = loadConfig(join(projDir, "dsaf.config.json"));
         assert.equal(dirHits(projDir, { config: projCfg }), 0, "project stylesheet companion with a ring in every definition must cover outline-none");
         assert.equal(dirHits(projDir, { config: projCfg, jobs: 2 }), 0, "project companion index must not depend on --jobs");
-        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 1, "a single-file target does not read other project stylesheets");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg }), 0, "a single-file target reads the stylesheets of its project root");
+        assert.equal(dirHits(join(projDir, "src/ui/button.tsx"), { config: projCfg, projectStylesheets: false }), 1, "projectStylesheets: false keeps a single-file target to the file itself");
         assert.equal(dirHits(projDir), 1, "an ignored stylesheet that is scanned again (no config) vetoes the companion");
         put("src/styles/style-c.css", "@media (min-width: 1px) { .style-c .cn-button { @apply focus-visible:ring-2; } }\n.style-c .cn-button { @apply hover:bg-muted; }\n");
         assert.equal(dirHits(projDir, { config: projCfg }), 1, "project companion without a ring in one definition must still fail");
@@ -7555,6 +7557,68 @@ export function runSelfTest({
         assert.equal(dirHits(projDir, { config: projCfg }), 0, "companion focus background with the base in another stylesheet stays covering (base unknown)");
       } finally {
         rmSync(projDir, { recursive: true, force: true });
+      }
+
+      // Single-file and stdin checks read the project's stylesheets too: `hook check <root>`, `hook check <file>` and
+      // `hook stdin` (pre- and post-edit) report the same outline findings for the same project, through the real CLI.
+      const modeDir = mkdtempSync(join(tmpdir(), "dsaf-companion-modes-"));
+      try {
+        const put = (rel, txt) => {
+          mkdirSync(dirname(join(modeDir, rel)), { recursive: true });
+          writeFileSync(join(modeDir, rel), txt);
+        };
+        const hookCli = fileURLToPath(HOOK_MODULE_URL);
+        // A repository root, so that a check of a file below it finds dsaf.config.json (config.mjs findConfig).
+        mkdirSync(join(modeDir, ".git"));
+        put("package.json", "{}\n");
+        put("dsaf.config.json", JSON.stringify({ ignores: ["legacy/**"] }) + "\n");
+        put("src/ui/button.tsx", 'export const B = () => <button className="cn-button outline-none">Go</button>;\n');
+        put("src/ui/plain.tsx", 'export const P = () => <button className="cn-plain outline-none">Go</button>;\n');
+        put("src/ui/steps.svelte", '<div class="cn-steps *:has-[>[data-slot=step]]:outline-none"></div>\n');
+        put("src/ui/save.tsx", 'export const S = () => <button className="cn-save outline-none">Save</button>;\n');
+        put("src/styles/a.css", ".style-a .cn-button { @apply focus-visible:ring-2; }\n.cn-plain { @apply hover:bg-muted; }\n");
+        put("src/styles/b.css", ".style-b .cn-button { @apply focus-visible:ring-3; }\n.cn-steps { @apply *:has-[>[data-slot=step]]:focus-visible:ring-2; }\n");
+        put("src/styles/save.css", ".cn-save { background: white; }\n.cn-save:focus { background-color: #fff; }\n");
+        // Ignored by the config, under node_modules or in build output: none of them vetoes the ring.
+        put("legacy/veto.css", ".style-x .cn-button { @apply rounded-md; }\n");
+        put("node_modules/pkg/veto.css", ".style-y .cn-button { @apply rounded-md; }\n");
+        put("dist/veto.css", ".style-z .cn-button { @apply rounded-md; }\n");
+        const outlineLines = (active, rel) =>
+          active
+            .filter((f) => f.ruleId === "dsaf/no-outline-none-naked" && (rel === null || String(f.file).replace(/\\/g, "/").endsWith(rel)))
+            .map((f) => f.line)
+            .sort((a, b) => a - b);
+        const dirRun = spawnSync(process.execPath, [hookCli, "check", modeDir, "--json"], { encoding: "utf8" });
+        const dirActive = JSON.parse(dirRun.stdout).active;
+        const files = ["src/ui/button.tsx", "src/ui/plain.tsx", "src/ui/steps.svelte", "src/ui/save.tsx"];
+        const expected = { "src/ui/button.tsx": [], "src/ui/plain.tsx": [1], "src/ui/steps.svelte": [], "src/ui/save.tsx": [1] };
+        for (const rel of files) {
+          const abs = join(modeDir, rel);
+          assert.deepEqual(outlineLines(dirActive, rel), expected[rel], `hook check <dir>: ${rel}`);
+          const fileRun = spawnSync(process.execPath, [hookCli, "check", abs, "--json"], { encoding: "utf8" });
+          const fileJson = JSON.parse(fileRun.stdout);
+          assert.deepEqual(outlineLines(fileJson.active, null), expected[rel], `hook check <file> equals hook check <dir>: ${rel}`);
+          assert.deepEqual(fileJson.files.projectStylesheets, { status: "complete", root: "../..", stylesheets: 3 }, `project stylesheets note: ${rel}`);
+          for (const ev of ["PostToolUse", "PreToolUse"]) {
+            const content = readFileSync(abs, "utf8");
+            const payload = JSON.stringify({ hook_event_name: ev, tool_name: "Write", tool_input: { file_path: abs, content }, cwd: modeDir });
+            const out = spawnSync(process.execPath, [hookCli, "stdin"], { input: payload, encoding: "utf8" }).stdout.trim();
+            const ctxText = out && out !== "{}" ? String(JSON.parse(out).hookSpecificOutput?.additionalContext ?? "") : "";
+            const stdinLines = [...ctxText.matchAll(/dsaf\/no-outline-none-naked \(line (\d+)\)/g)].map((m) => Number(m[1]));
+            assert.deepEqual(stdinLines, expected[rel], `hook stdin ${ev} equals hook check <dir>: ${rel}`);
+          }
+        }
+        // Beyond the stylesheet cap the single-file check falls back to the file itself and says so.
+        for (let i = 0; i <= PROJECT_STYLESHEETS_MAX_FILES; i++) put(`src/many/s${i}.css`, `.m${i} { color: red; }\n`);
+        const cappedRun = JSON.parse(spawnSync(process.execPath, [hookCli, "check", join(modeDir, "src/ui/button.tsx"), "--json"], { encoding: "utf8" }).stdout);
+        assert.equal(cappedRun.files.projectStylesheets.status, "file-only", "stylesheet cap reached: file-only");
+        assert.match(cappedRun.files.projectStylesheets.reason, /more than \d+ stylesheets/);
+        assert.deepEqual(outlineLines(cappedRun.active, null), [1], "stylesheet cap reached: the companion defined elsewhere is not seen");
+        const cappedPayload = JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: join(modeDir, "src/ui/button.tsx") }, cwd: modeDir });
+        const cappedStdin = spawnSync(process.execPath, [hookCli, "stdin"], { input: cappedPayload, encoding: "utf8" }).stdout;
+        assert.match(cappedStdin, /project stylesheets were not read for companion classes \(more than \d+ stylesheets/, "hook stdin says the project stylesheets were not read");
+      } finally {
+        rmSync(modeDir, { recursive: true, force: true });
       }
 
       // The project index is built in one pass per file: inputs four times as large must take about four times as long,

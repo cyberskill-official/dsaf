@@ -95,6 +95,8 @@ npx @cyberskill/dsaf hook check src/ --changed origin/main --tier floor
 - **Pre-edit gating (`pre-edit`):** Blocks edits introducing Floor accessibility or layout failures before they are written.
 - **Post-edit warnings (`post-edit`):** Reports Reflex and Finish drift inline while letting edits proceed.
 
+A hook check of one edited file sees the same companion classes for `dsaf/no-outline-none-naked` as a scan of its project: when an element drops its outline and a class on it draws the focus ring in a stylesheet elsewhere in the project, `dsaf hook stdin` and `dsaf hook check <file>` read the stylesheets of the file's project root (the nearest directory above it holding `dsaf.config.json`, `package.json` or `.git`), skipping `node_modules`, build output and the config's `ignores`, just as `dsaf hook check <root>` does. `hook stdin` reads them only when an outline removal needs them. Above 4000 directories, 400 stylesheets or 4 MiB of stylesheets the check keeps to the file itself and `--ds-css` and says so: `files.projectStylesheets` in `hook check --json`, a `DSAF_HOOK_PROJECT_STYLESHEETS` line in text output, and a note next to the finding in the hook message.
+
 ## 5. Agent-native contracts and lossless dense output
 
 Instead of feeding an entire rule book into every prompt, give coding agents exactly the context they need:

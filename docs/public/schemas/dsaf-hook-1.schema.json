@@ -140,6 +140,17 @@
               "heldByLock": { "type": "integer", "minimum": 1, "description": "Optional. Findings of this file that keep their tier because a locked config setting (profile, allowFloorWaivers or their rule) covers them and the vendored decision is not part of that locked policy." }
             }
           }
+        },
+        "projectStylesheets": {
+          "type": "object",
+          "description": "Optional. Present for a single-file target only. Whether the stylesheets of the file's project root (the nearest directory above it holding dsaf.config.json, package.json or .git) were read for dsaf/no-outline-none-naked companion classes, as a scan of that root reads them. status complete: they were. status file-only: they were not, because there is no project root or a cap was reached (more than 4000 directories, more than 400 stylesheets, or more than 4 MiB of stylesheets); companion classes then come from the file itself and --ds-css only, and reason says why.",
+          "required": ["status"],
+          "properties": {
+            "status": { "type": "string", "enum": ["complete", "file-only"] },
+            "root": { "type": "string", "description": "The project root, relative to the file's directory (status complete)." },
+            "stylesheets": { "type": "integer", "minimum": 0, "description": "Stylesheets read, the file itself left out (status complete)." },
+            "reason": { "type": "string", "description": "Why the project stylesheets were not read (status file-only)." }
+          }
         }
       }
     },
