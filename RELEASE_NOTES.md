@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.9 (2026-12-14)
+
 ### Behaviour change
 
 - Codex: `dsaf setup --agent codex` and `dsaf mcp install --agent codex` write a `[mcp_servers.dsaf]` table to `~/.codex/config.toml` (user scope) or `.codex/config.toml` (project scope), the only places Codex reads MCP servers from. The `mcp.json` files earlier releases wrote there were never loaded, so DSAF's MCP server was not available in Codex: run `dsaf setup --agent codex` again. Codex reads a project's `.codex/config.toml` only after you trust the project. DSAF edits only `command` and `args` in its own table and keeps the rest of the file byte for byte, including comments, other servers and keys you added to the dsaf table such as `enabled` or `[mcp_servers.dsaf.env]`. When the dsaf entry is written in a form it cannot edit safely (an inline table, dotted keys, `[[mcp_servers]]`), it changes nothing and prints the table to add by hand.
