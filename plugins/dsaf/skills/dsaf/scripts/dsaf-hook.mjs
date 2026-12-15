@@ -23,6 +23,7 @@ import { extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, wi
 import "./rules/index.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -567,13 +568,14 @@ export function projectMdxAsAstro(raw) {
       const fence = /^(`{3,}|~{3,})/.exec(s.slice(j, j + 256));
       if (fence) {
         const mark = fence[1];
+        const closeRe = new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`);
         let k = lineEnd(j);
         let end = n;
         while (k < n) {
           const ls = k + 1;
           const le = lineEnd(ls);
           const line = s.slice(ls, le).replace(/\r$/, "");
-          if (new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`).test(line)) {
+          if (closeRe.test(line)) {
             end = le;
             break;
           }
@@ -584,8 +586,66 @@ export function projectMdxAsAstro(raw) {
         continue;
       }
       if (depth === 0 && j === i && /^(?:import|export)[\s{*]/.test(s.slice(i, i + 7))) {
-        const blankLine = /\n[ \t]*\r?\n/.exec(s.slice(i));
-        const end = blankLine ? i + blankLine.index : n;
+        let brace = 0;
+        let paren = 0;
+        let brack = 0;
+        let q = null;
+        let end = n;
+        let p = i;
+        while (p < n) {
+          const c = s[p];
+          if (q) {
+            if (c === "\\" && p + 1 < n) {
+              p += 2;
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) q = null;
+            p++;
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "/") {
+            p = lineEnd(p);
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "*") {
+            const ce = s.indexOf("*/", p + 2);
+            p = ce === -1 ? n : ce + 2;
+            continue;
+          }
+          if (c === '"' || c === "'" || c === "`") {
+            q = c;
+            p++;
+            continue;
+          }
+          if (c === "{") brace++;
+          else if (c === "}" && brace > 0) brace--;
+          else if (c === "(") paren++;
+          else if (c === ")" && paren > 0) paren--;
+          else if (c === "[") brack++;
+          else if (c === "]" && brack > 0) brack--;
+          else if (brace === 0 && paren === 0 && brack === 0) {
+            if (c === ";") {
+              end = lineEnd(p);
+              break;
+            }
+            if (c === "\n") {
+              const stmt = s.slice(i, p).trimEnd();
+              const nextLs = p + 1;
+              const nextLine = s.slice(nextLs, lineEnd(nextLs));
+              const nextTrim = nextLine.trimStart();
+              if (
+                nextTrim === "" ||
+                /^[<#*+>`~]/.test(nextTrim) ||
+                /^(?:import|export)[\s{*]/.test(nextTrim) ||
+                /^(?:import\s+(?:["']|[^;\n]*\bfrom\s+["'])|export\s+(?:\*|\{[^}]*\})\s+from\s+["'])/.test(stmt)
+              ) {
+                end = p;
+                break;
+              }
+            }
+          }
+          p++;
+        }
         fill(i, end);
         i = end;
         continue;
@@ -13874,6 +13934,11 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
             if (!/^(?:"[^"\n]*"|'[^'\n]*'|`[^`$]*`)$/.test(inner)) return true;
           }
         }
+        for (const sm of tagSlice.matchAll(/\{\s*\.\.\./g)) {
+          const openB = t.start + sm.index;
+          const endB = findBal(nonStyleClean, openB, "{", "}");
+          if (endB !== -1 && endB < t.end && varRe.test(nonStyleClean.slice(openB + 1, endB))) return true;
+        }
         return false;
       });
       if (hasDynamicClassUsage && varRe.test(bodyStr)) return;
@@ -16268,7 +16333,8 @@ function a11yGuardsExclusive(g1, g2) {
     const eq = /^([A-Za-z_$][\w$.]*)\s*===?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)$/;
     const a = eq.exec(g1.cond);
     const b = eq.exec(g2.cond);
-    return Boolean(a && b && a[1] === b[1] && a[2].slice(1, -1) !== b[2].slice(1, -1) && a[2] !== b[2]);
+    const unq = (v) => (v[0] === '"' || v[0] === "'" ? v.slice(1, -1) : v);
+    return Boolean(a && b && a[1] === b[1] && unq(a[2]) !== unq(b[2]) && a[2] !== b[2]);
   }
   return false;
 }
@@ -16563,23 +16629,27 @@ function checkA11yNodes(a11yScan) {
       }
     }
 
-    // 4 & 5. dsaf/a11y-label & dsaf/a11y-select-name & dsaf/a11y-autocomplete-valid
+    // 4 & 5. dsaf/a11y-label & dsaf/a11y-select-name & dsaf/a11y-autocomplete-valid (& <input type="button"> name)
     if ((tag === "input" || tag === "textarea" || tag === "select") && !hasSpread && !isAriaHidden && !isPresRole && !notRendered) {
       const typeAttr = byBase.get("type");
       const staticType = tag === "input" ? (getStaticStringAttr(typeAttr) || "").trim().toLowerCase() : "";
-      const isExemptInputType = tag === "input" && (typeUnknown || /^(?:hidden|submit|reset|button)$/.test(staticType));
-      if (!isExemptInputType) {
-        const hasAriaName =
-          hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
-          // placeholder is the last accessible-name fallback for text fields (HTML-AAM): weak, but a name.
-          (tag !== "select" && hasNonEmptyOrDynamicAttr(byBase.get("placeholder"))) ||
-          (tag === "input" && staticType === "image" && hasNonEmptyOrDynamicAttr(byBase.get("alt")));
-        const hasIdMatch =
-          (staticId !== null && staticId.trim() && labelForStaticIds.has(staticId.trim())) ||
-          (idAttr && idAttr.isDynamic && (labelForDynamicExprs.has(idAttr.expr.trim()) || hasAnyDynamicLabelFor));
-        if (!hasAriaName && !nd.inLabel && !hasIdMatch) {
+      const hasAriaName =
+        hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+        // placeholder is the last accessible-name fallback for text fields (HTML-AAM), not checkboxes/radios/selects/buttons.
+        (tag !== "select" && staticType !== "checkbox" && staticType !== "radio" && staticType !== "button" && hasNonEmptyOrDynamicAttr(byBase.get("placeholder"))) ||
+        (tag === "input" && staticType === "image" && hasNonEmptyOrDynamicAttr(byBase.get("alt")));
+      const hasIdMatch =
+        (staticId !== null && staticId.trim() && labelForStaticIds.has(staticId.trim())) ||
+        (idAttr && idAttr.isDynamic && (labelForDynamicExprs.has(idAttr.expr.trim()) || hasAnyDynamicLabelFor));
+      if (tag === "input" && !typeUnknown && staticType === "button") {
+        if (!hasAriaName && !hasNonEmptyOrDynamicAttr(byBase.get("value")) && !nd.inLabel && !hasIdMatch) {
+          pushA11y(nd, "dsaf/a11y-button-name", '`<input type="button">` element has no accessible name (add `value`, `aria-label`, or `aria-labelledby`).');
+        }
+      } else {
+        const isExemptInputType = tag === "input" && (typeUnknown || /^(?:hidden|submit|reset)$/.test(staticType));
+        if (!isExemptInputType && !hasAriaName && !nd.inLabel && !hasIdMatch) {
           if (tag === "select") {
             pushA11y(nd, "dsaf/a11y-select-name", "`<select>` element is missing an accessible label (`<label>`, `aria-label`, or `aria-labelledby`).");
           } else {
@@ -16615,7 +16685,7 @@ function checkA11yNodes(a11yScan) {
           nd,
           (ch) =>
             ch.isCustomComponent ||
-            (ch.isNative && (ch.tag === "input" || ch.tag === "select" || ch.tag === "textarea" || ch.tag === "meter" || ch.tag === "output" || ch.tag === "progress"))
+            (ch.isNative && (ch.tag === "input" || ch.tag === "select" || ch.tag === "textarea" || ch.tag === "meter" || ch.tag === "output" || ch.tag === "progress" || ch.tag === "slot"))
         );
         const innerSlice = getInnerRawSlice(nd);
         const hasDynamicChildren = (braceExprs || allowJsxForFile) && /\{[^}]*[A-Za-z0-9_$][^}]*\}/.test(innerSlice);
@@ -16779,8 +16849,17 @@ function checkA11yNodes(a11yScan) {
         hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("innerhtml")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("innertext")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("textcontent")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("v-text")) ||
-        hasNonEmptyOrDynamicAttr(byBase.get("v-html"));
+        hasNonEmptyOrDynamicAttr(byBase.get("v-html")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("v-t")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("x-text")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
+        byBase.has("ref");
       if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
         pushA11y(nd, "dsaf/a11y-button-name", "`<button>` element has no accessible name (add text, `aria-label`, or `aria-labelledby`).");
       }
@@ -16809,8 +16888,17 @@ function checkA11yNodes(a11yScan) {
           hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("innerhtml")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("innertext")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("textcontent")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("v-text")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("v-html"));
+          hasNonEmptyOrDynamicAttr(byBase.get("v-html")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("v-t")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("x-text")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
+          byBase.has("ref");
         if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
           pushA11y(nd, "dsaf/a11y-link-name", "`<a>` element has no accessible link text (add text or `aria-label`).");
         }
@@ -17269,7 +17357,18 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (
         hasNonEmptyOrDynamicAttr(ch.byBase.get("aria-label")) ||
         hasNonEmptyOrDynamicAttr(ch.byBase.get("aria-labelledby")) ||
-        hasNonEmptyOrDynamicAttr(ch.byBase.get("title"))
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("title")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("children")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("dangerouslysetinnerhtml")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("innerhtml")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("innertext")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("textcontent")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-text")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-html")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-t")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("x-text")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("x-html")) ||
+        ch.byBase.has("ref")
       ) {
         return true;
       }
@@ -23639,6 +23738,20 @@ function scanReflexChecks(ctx) {
     }
     return chars.join("");
   };
+  const hexSpansSorted = [...hexSpansInFile].sort((a, b) => a[0] - b[0]);
+  const hasContainedHexSpan = (a, b) => {
+    let lo = 0;
+    let hi = hexSpansSorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (hexSpansSorted[mid][0] < a) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let k = lo; k < hexSpansSorted.length && hexSpansSorted[k][0] < b; k++) {
+      if (hexSpansSorted[k][1] <= b) return true;
+    }
+    return false;
+  };
   const emitHardcodedColorFns = (sliceText, baseOff, depth = 0) => {
     if (depth > 16 || !sliceText) return;
     for (const m of findHardcodedColorFunctions(sliceText)) {
@@ -23651,7 +23764,7 @@ function scanReflexChecks(ctx) {
         allowJsx: allowJsxForFile,
       });
       if (dynColor.tokenized) continue;
-      if (hexSpansInFile.some(([hs, he]) => hs >= absIndex && he <= absEnd)) {
+      if (hasContainedHexSpan(absIndex, absEnd)) {
         const fnHeadM = /^([a-z-]+)\s*\(/i.exec(m.text);
         const fnName = fnHeadM ? fnHeadM[1].toLowerCase() : "";
         if (fnName === "color-mix" || fnName === "light-dark") {
@@ -23680,7 +23793,7 @@ function scanReflexChecks(ctx) {
     }
   };
   if (declColorSurface.includes("(")) emitHardcodedColorFns(declColorSurface, 0, 0);
-  if (nonVars.includes("important") || nonVars.includes("IMPORTANT")) {
+  if (/important/i.test(nonVars)) {
     const impSurface = maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(nonVars, isStyle, markupOpts || {}));
     REFLEX_IMP_RE.lastIndex = 0;
     for (const m of impSurface.matchAll(REFLEX_IMP_RE)) {
@@ -23833,14 +23946,12 @@ function scanCssMotionAndPartReflex(ctx) {
           const prop = m[1].toLowerCase();
           if (prop.startsWith("--")) continue;
           const val = m[2];
-          let valNoVars = val;
-          for (let i = 0; i < 4; i++) {
-            const next = valNoVars.replace(/\bvar\s*\(\s*--[a-zA-Z0-9_-]+\s*\)/gi, " ");
-            if (next === valNoVars) break;
-            valNoVars = next;
-          }
+          const { masked: valNoVars } = replaceCssVarCallsWithTokenMarker(val);
+          const valVarMarker = valNoVars.replace(/__TOKEN__/g, "var(--_)");
           const hasImp = /!\s*important\b/i.test(val);
-          const hasRawColor = /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch|color)\s*\(/i.test(valNoVars);
+          const hasRawColor =
+            /#[0-9a-fA-F]{3,8}\b/.test(valNoVars) ||
+            findHardcodedColorFunctions(valVarMarker).some((fn) => !isTokenizedColorFn(fn.text));
           const isSpacingOrRadius = /^(?:padding|margin|gap|row-gap|column-gap|border-radius|border-(?:top|right|bottom|left|start|end)-[a-z-]*radius|font-size)$/i.test(prop);
           const hasRawPx =
             hasSemanticTokens &&

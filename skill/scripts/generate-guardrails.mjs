@@ -73,7 +73,7 @@ const SKIP = new Set([
   "__pycache__",
   ".venv",
 ]);
-const EXTS = new Set([".css", ".scss", ".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".html", ".htm", ".astro"]);
+const EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs", ".mdx", ".vue", ".svelte", ".html", ".htm", ".astro"]);
 const HEX_RE = /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["']/g;
 const SVG_PROP_HEX_RE =

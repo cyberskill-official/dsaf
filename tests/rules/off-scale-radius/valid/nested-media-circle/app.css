@@ -1,0 +1,7 @@
+.avatar {
+  width: 24px;
+  height: 24px;
+  @media (hover: hover) {
+    border-radius: 12px;
+  }
+}

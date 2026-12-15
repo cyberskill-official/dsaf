@@ -30,7 +30,9 @@ export function isOffGridPx(n) {
 export function spacingScaleOf(entries) {
   const byPx = new Map();
   for (const e of Array.isArray(entries) ? entries : []) {
-    if (!e || !Number.isFinite(e.px) || e.px <= 0 || !SCALE_STEP_NAME_RE.test(String(e.name || ""))) continue;
+    if (!e || !Number.isFinite(e.px) || e.px <= 0) continue;
+    const tokenLike = e.source === "dtcg" || e.source === "tailwind-config" || SCALE_STEP_NAME_RE.test(String(e.name || ""));
+    if (!tokenLike) continue;
     if (!byPx.has(e.px)) byPx.set(e.px, e);
   }
   const steps = [...byPx.values()].sort((a, b) => a.px - b.px);
@@ -87,7 +89,7 @@ export default defineRule({
         const above = steps.find((t) => t.px > first.px);
         const nearest = [below, above].filter(Boolean).sort((a, b) => Math.abs(a.px - first.px) - Math.abs(b.px - first.px))[0];
         const where = below && above ? `between ${below.name} (${below.px}px) and ${above.name} (${above.px}px)` : `nearest ${nearest.name} (${nearest.px}px)`;
-        const shown = off.map((l) => (l.text.endsWith("rem") ? `${l.text} (${Number(l.px.toFixed(2))}px)` : l.text)).join(", ");
+        const shown = off.map((l) => (l.text.toLowerCase().endsWith("rem") ? `${l.text} (${Number(l.px.toFixed(2))}px)` : l.text)).join(", ");
         const distance = Number(Math.abs(nearest.px - first.px).toFixed(2));
         context.report({
           decl,

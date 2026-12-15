@@ -11,7 +11,8 @@ export function absoluteFontSize(property, value) {
   }
   if (property === "font") {
     if (/[($#@]/.test(v)) return null; // var(), calc(), Sass/Less variables, interpolation
-    const sizes = v
+    const normFont = v.replace(/(?<=(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem))\s*\/\s*/gi, "/");
+    const sizes = normFont
       .split(/\s+/)
       .map((tok) => LENGTH_RE.exec(tok.split("/")[0]))
       .filter(Boolean);
@@ -61,9 +62,9 @@ export default defineRule({
   properties: ["font-size", "font"],
   sources: ["stylesheet", "style-block", "css-template"],
   create(context) {
+    const scale = fontSizeScaleOf(context.scales?.fontSizes);
     return {
       declaration(decl) {
-        const scale = fontSizeScaleOf(context.scales?.fontSizes);
         if (!scale) return; // no type scale, no contract to drift from
         const size = absoluteFontSize(decl.property, decl.value);
         if (!size || size.px === 0) return;
@@ -73,7 +74,7 @@ export default defineRule({
         const px = Number(size.px.toFixed(2));
         context.report({
           decl,
-          message: `Font size \`${size.text}\`${size.text.endsWith("px") ? "" : ` (${px}px)`} is not on the type scale (nearest ${nearest.name}: ${nearest.px}px); use a font-size token.`,
+          message: `Font size \`${size.text}\`${size.text.toLowerCase().endsWith("px") ? "" : ` (${px}px)`} is not on the type scale (nearest ${nearest.name}: ${nearest.px}px); use a font-size token.`,
           scale: context.matchScale("fontSize", size.px),
         });
       },

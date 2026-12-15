@@ -30,8 +30,9 @@ const THREE_LETTER_WITH_TWO = new Set(
 export function invalidLanguageTag(value) {
   const tag = String(value).trim();
   if (!/^[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "is not a well-formed BCP 47 tag (letters and digits in hyphen-separated subtags)";
-  const primary = tag.split("-")[0].toLowerCase();
-  if (primary === "x") return null; // private use
+  const parts = tag.split("-");
+  const primary = parts[0].toLowerCase();
+  if (primary === "x") return parts.length >= 2 ? null : "is an incomplete private-use tag (needs `x-` plus a subtag)";
   if (primary === "i") return "is a deprecated grandfathered tag";
   if (!/^[a-z]+$/.test(primary)) return "does not start with a language subtag";
   if (primary.length === 2) return TWO_LETTER.has(primary) ? null : `starts with \`${primary}\`, which is not a registered language subtag`;

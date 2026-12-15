@@ -1,0 +1,7 @@
+:where(.a) .b .c .d {
+  color: var(--x);
+}
+
+.icon\#hero {
+  color: var(--x);
+}

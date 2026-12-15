@@ -1,0 +1,5 @@
+my-btn::part(base) {
+  color: var(--fg, #111827);
+  background: rgb(var(--brand-rgb) / 0.15);
+  padding: var(--space-2, 8px);
+}

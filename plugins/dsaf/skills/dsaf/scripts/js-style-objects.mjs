@@ -18,32 +18,37 @@ import { fileURLToPath } from "node:url";
 
 const CSS_PROPERTY_KEYS = new Set(
   (
-    "accentColor alignContent alignItems alignSelf all animation animationDelay animationDirection animationDuration " +
+    "accentColor alignContent alignItems alignSelf all anchorName animation animationDelay animationDirection animationDuration " +
     "animationFillMode animationIterationCount animationName animationPlayState animationTimingFunction appearance aspectRatio " +
     "backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip backgroundColor " +
     "backgroundImage backgroundOrigin backgroundPosition backgroundRepeat backgroundSize blockSize border borderBlock " +
-    "borderBlockColor borderBlockEnd borderBlockStart borderBottom borderBottomColor borderBottomLeftRadius " +
+    "borderBlockColor borderBlockEnd borderBlockEndColor borderBlockEndStyle borderBlockEndWidth borderBlockStart " +
+    "borderBlockStartColor borderBlockStartStyle borderBlockStartWidth borderBottom borderBottomColor borderBottomLeftRadius " +
     "borderBottomRightRadius borderBottomStyle borderBottomWidth borderCollapse borderColor borderEndEndRadius " +
-    "borderEndStartRadius borderInline borderInlineColor borderInlineEnd borderInlineStart borderLeft borderLeftColor " +
-    "borderLeftStyle borderLeftWidth borderRadius borderRight borderRightColor borderRightStyle borderRightWidth borderSpacing " +
-    "borderStartEndRadius borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius " +
-    "borderTopStyle borderTopWidth borderWidth bottom boxShadow boxSizing caretColor clear clip clipPath color columnGap " +
-    "columnRule columnRuleColor columns content cursor direction display fill fillOpacity filter flex flexBasis " +
+    "borderEndStartRadius borderInline borderInlineColor borderInlineEnd borderInlineEndColor borderInlineEndStyle " +
+    "borderInlineEndWidth borderInlineStart borderInlineStartColor borderInlineStartStyle borderInlineStartWidth borderLeft " +
+    "borderLeftColor borderLeftStyle borderLeftWidth borderRadius borderRight borderRightColor borderRightStyle " +
+    "borderRightWidth borderSpacing borderStartEndRadius borderStartStartRadius borderStyle borderTop borderTopColor " +
+    "borderTopLeftRadius borderTopRightRadius borderTopStyle borderTopWidth borderWidth bottom boxShadow boxSizing caretColor " +
+    "clear clip clipPath color colorScheme columnGap columnRule columnRuleColor columns contain container containerName " +
+    "containerType content contentVisibility cursor direction display fieldSizing fill fillOpacity filter flex flexBasis " +
     "flexDirection flexFlow flexGrow flexShrink flexWrap float floodColor font fontFamily fontFeatureSettings fontSize " +
     "fontStyle fontVariant fontWeight gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd " +
     "gridColumnGap gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas " +
-    "gridTemplateColumns gridTemplateRows height hyphens inlineSize inset insetBlock insetInline isolation justifyContent " +
-    "justifyItems justifySelf left letterSpacing lightingColor lineClamp lineHeight listStyle listStyleType margin " +
+    "gridTemplateColumns gridTemplateRows height hyphens inlineSize inset insetBlock insetInline interpolateSize isolation " +
+    "justifyContent justifyItems justifySelf left letterSpacing lightingColor lineClamp lineHeight listStyle listStyleType margin " +
     "marginBlock marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft " +
     "marginRight marginTop mask maskImage maxBlockSize maxHeight maxInlineSize maxWidth minBlockSize minHeight " +
     "minInlineSize minWidth mixBlendMode objectFit objectPosition opacity order outline outlineColor outlineOffset " +
-    "outlineStyle outlineWidth overflow overflowWrap overflowX overflowY overscrollBehavior padding paddingBlock " +
-    "paddingBlockEnd paddingBlockStart paddingBottom paddingInline paddingInlineEnd paddingInlineStart paddingLeft " +
-    "paddingRight paddingTop placeContent placeItems placeSelf pointerEvents position resize right rotate rowGap scale " +
-    "scrollBehavior scrollMargin scrollPadding scrollbarColor scrollbarWidth stopColor stroke strokeDasharray strokeLinecap " +
-    "strokeOpacity strokeWidth tableLayout textAlign textDecoration textDecorationColor textDecorationLine textIndent " +
-    "textOverflow textShadow textTransform textUnderlineOffset top touchAction transform transformOrigin transition " +
-    "transitionDelay transitionDuration transitionProperty transitionTimingFunction translate userSelect verticalAlign " +
+    "outlineStyle outlineWidth overflow overflowWrap overflowX overflowY overscrollBehavior overscrollBehaviorX " +
+    "overscrollBehaviorY padding paddingBlock paddingBlockEnd paddingBlockStart paddingBottom paddingInline paddingInlineEnd " +
+    "paddingInlineStart paddingLeft paddingRight paddingTop placeContent placeItems placeSelf pointerEvents position " +
+    "positionAnchor resize right rotate rowGap scale scrollBehavior scrollMargin scrollMarginBlock scrollMarginInline " +
+    "scrollPadding scrollPaddingBlock scrollPaddingInline scrollSnapAlign scrollSnapType scrollbarColor scrollbarGutter " +
+    "scrollbarWidth stopColor stroke strokeDasharray strokeLinecap strokeOpacity strokeWidth tableLayout textAlign " +
+    "textDecoration textDecorationColor textDecorationLine textEmphasisColor textIndent textOverflow textShadow " +
+    "textTransform textUnderlineOffset textWrap top touchAction transform transformOrigin transition transitionDelay " +
+    "transitionDuration transitionProperty transitionTimingFunction translate userSelect verticalAlign viewTransitionName " +
     "visibility whiteSpace width willChange wordBreak wordSpacing wordWrap writingMode zIndex"
   ).split(" ")
 );
@@ -57,8 +62,8 @@ export const toKebabProperty = (key) =>
 const toCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
 function isCssPropertyKey(key, quoted) {
-  if (/^(?:Webkit|Moz|ms)[A-Z][a-zA-Z]+$/.test(key)) return true;
-  if (quoted && /^-?[a-z]+(?:-[a-z]+)+$/.test(key)) return CSS_PROPERTY_KEYS.has(toCamel(key.replace(/^-(?:webkit|moz|ms)-/, "")));
+  if (/^(?:Webkit|Moz|O|ms)[A-Z][a-zA-Z]+$/.test(key)) return true;
+  if (quoted && /^-?[a-z]+(?:-[a-z]+)+$/.test(key)) return CSS_PROPERTY_KEYS.has(toCamel(key.replace(/^-(?:webkit|moz|o|ms)-/, "")));
   return CSS_PROPERTY_KEYS.has(key);
 }
 
@@ -106,7 +111,7 @@ function scanJs(src) {
     }
     if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; continue; }
     if (ch === "`") { modes.push("tpl"); i++; continue; }
-    if (ch === "/" && (lastSig === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new)$/.test(lastWord))) {
+    if (ch === "/" && src[i - 1] !== "<" && src[i + 1] !== ">" && (lastSig === "" || /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new)$/.test(lastWord))) {
       const e = regexEnd(i);
       if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; continue; }
     }
@@ -180,7 +185,42 @@ function splitEntries(src, from, to) {
   return out;
 }
 
-const ENTRY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)'|(\[[\s\S]*\]))\s*(\??)\s*:\s*/;
+function matchEntryHeader(entry) {
+  let k = 0;
+  while (k < entry.length && /\s/.test(entry[k])) k++;
+  if (entry[k] !== "[") {
+    const m = ENTRY_RE.exec(entry);
+    if (!m) return null;
+    return [m[0], m[1], m[2], m[3], undefined, m[4]];
+  }
+  let depth = 0;
+  let q = null;
+  let i = k;
+  for (; i < entry.length; i++) {
+    const ch = entry[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < entry.length) {
+        i++;
+        continue;
+      }
+      if (ch === q || (q !== "`" && ch === "\n")) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      q = ch;
+      continue;
+    }
+    if (ch === "[") depth++;
+    else if (ch === "]" && --depth === 0) break;
+  }
+  if (depth !== 0) return null;
+  const computed = entry.slice(k, i + 1);
+  const restMatch = /^\s*(\??)\s*:\s*/.exec(entry.slice(i + 1));
+  if (!restMatch) return null;
+  return [entry.slice(0, k + computed.length + restMatch[0].length), undefined, undefined, undefined, computed, restMatch[1]];
+}
+
+const ENTRY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)')\s*(\??)\s*:\s*/;
 
 /**
  * Returns [{ property, rawProperty, value, valueStart, quote }] for string-literal values of CSS property keys in
@@ -207,7 +247,7 @@ export function extractJsStyleObjectDeclarations(src) {
       const entry = text.slice(e.start, e.end);
       if (!entry.trim()) continue;
       if (/^\s*\.\.\./.test(entry)) continue;
-      const m = ENTRY_RE.exec(entry);
+      const m = matchEntryHeader(entry);
       if (!m) {
         // shorthand `{ color }` keeps the object a style object; anything else (methods, statements) does not
         const sh = /^\s*([A-Za-z_$][\w$]*)\s*$/.exec(entry);

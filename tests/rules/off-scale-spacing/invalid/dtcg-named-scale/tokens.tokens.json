@@ -1,0 +1,8 @@
+{
+  "$description": "DTCG dimension spacing scale without 'spacing' in token names",
+  "layout": {
+    "tight": { "$type": "dimension", "$value": "4px" },
+    "regular": { "$type": "dimension", "$value": "8px" },
+    "loose": { "$type": "dimension", "$value": "16px" }
+  }
+}

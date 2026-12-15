@@ -13981,7 +13981,7 @@ export function parseInlineIgnores(raw, options = {}) {
     !isNonJsxTypeScriptPath(filePathStr);
   const directives = [];
   const lowerFp = filePathStr.toLowerCase();
-  const isCssOnlyFile = /\.(?:css|scss|sass|less)$/i.test(lowerFp);
+  const isCssOnlyFile = /\.(?:css|scss|sass|less|pcss|postcss)$/i.test(lowerFp);
   const sfcScanOpts = /\.(?:html?|htm)$/i.test(lowerFp)
     ? { isMarkupSfc: true, braceExprs: false, filePath: filePathStr }
     : /\.vue$/i.test(lowerFp)
@@ -14576,7 +14576,7 @@ export function parseInlineIgnores(raw, options = {}) {
 
   const preJsxCleanLines = jsxCleanChars.join("").split(/\r?\n/);
   const blockRe = /^\/\*\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([\s\S]*?))?\s*\*\/$/i;
-  const htmlRe = /^<!--\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([\s\S]*?))?\s*-->$/i;
+  const htmlRe = /^<!--\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([\s\S]*?))?\s*--!?>$/i;
   const lineRe = /^\/\/\s*dsaf-ignore\s+([a-z0-9/_-]+)(?:\s+--\s*([^\r\n]*?))?\s*$/i;
   const anyCommentLineSet = new Set();
   const scopeTokensByLine = new Map();
@@ -15004,7 +15004,7 @@ export function eslintA11yDisables(raw, filePath = "") {
   for (const t of [...tokens].sort((x, y) => x.start - y.start)) {
     const text0 = String(t.text || "");
     const isLine = t.kind === "line";
-    const inner = isLine ? text0.replace(/^\/\//, "") : t.kind === "html" ? text0.replace(/^<!--/, "").replace(/-->$/, "") : text0.replace(/^\/\*/, "").replace(/\*\/$/, "");
+    const inner = isLine ? text0.replace(/^\/\//, "") : t.kind === "html" ? text0.replace(/^<!--/, "").replace(/--!?>$/, "") : text0.replace(/^\/\*/, "").replace(/\*\/$/, "");
     const body = inner.replace(/^[\s*]+/, "");
     const d = /^eslint-(disable-next-line|disable-line|disable|enable)(?=\s|$)([\s\S]*)$/.exec(body);
     if (!d) continue;

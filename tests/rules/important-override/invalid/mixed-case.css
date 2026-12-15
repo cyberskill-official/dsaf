@@ -1,0 +1,4 @@
+/* expect: 1 */
+.a {
+  color: var(--a) !Important;
+}
