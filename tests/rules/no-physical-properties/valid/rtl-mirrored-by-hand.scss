@@ -1,0 +1,10 @@
+// RTL is handled by hand: the LTR declaration is mirrored in a [dir="rtl"] rule for the same element.
+:root[dir="rtl"] { --rtl: 1; }
+.hash {
+  border: 1px solid var(--border);
+  border-right: 0;
+  :root[dir="rtl"] & {
+    border-right: 1px solid var(--border);
+    border-left: 0;
+  }
+}

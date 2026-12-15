@@ -1,0 +1,9 @@
+// A top-level Sass variable definition is a token definition, like --name: in :root.
+$color-red-1: #ffe3e3;
+$color-blue-6: #228be6 !default;
+:root {
+  --color-danger: #{$color-red-1};
+}
+.alert {
+  color: var(--color-danger);
+}

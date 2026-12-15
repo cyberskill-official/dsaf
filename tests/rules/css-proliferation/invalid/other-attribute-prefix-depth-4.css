@@ -1,0 +1,2 @@
+/* expect: 1 (only theme and direction attributes are exempt: data-state is a real level) */
+[data-state="open"] .menu .item .icon { color: var(--fg); }

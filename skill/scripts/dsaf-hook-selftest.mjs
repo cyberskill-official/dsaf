@@ -419,6 +419,115 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
     {
+      // Story and example files stay in scope. Their Reflex findings are reported one level lower (Finish); a Floor
+      // finding keeps gating unless the reviewed config sets lowerStoryFloor, because a file's name or place is part of
+      // the scanned change. A locked config setting holds the tier, as for vendored files. Every output carries fileKind.
+      const sDir = join(scratch, "story-kind");
+      mkdirSync(join(sDir, "src/stories"), { recursive: true });
+      mkdirSync(join(sDir, ".git"), { recursive: true });
+      writeFileSync(join(sDir, "src/Button.stories.tsx"), 'export const A = () => <img src="a.png" />;\nexport const B = () => <div style={{ color: "#ff0000" }}>x</div>;\n');
+      writeFileSync(join(sDir, "src/stories/Plain.tsx"), 'export const A = () => <img src="a.png" />;\n');
+      writeFileSync(join(sDir, "src/App.tsx"), 'export const A = () => <img src="a.png" />;\n');
+      const sAll = checkTarget(sDir, { tier: "all" });
+      const byFile = (res, file) => res.active.filter((f) => f.file === file).map((f) => [f.ruleId, f.tier, f.severity, f.fileKind, f.fileKindFrom]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      assert.deepEqual(byFile(sAll, "src/Button.stories.tsx"), [
+        ["dsaf/a11y-image-alt", "floor", "error", "story", undefined],
+        ["dsaf/hardcoded-color", "finish", "note", "story", "reflex"],
+      ]);
+      assert.deepEqual(byFile(sAll, "src/stories/Plain.tsx"), [["dsaf/a11y-image-alt", "floor", "error", "story", undefined]]);
+      assert.deepEqual(byFile(sAll, "src/App.tsx"), [["dsaf/a11y-image-alt", "floor", "error", undefined, undefined]]);
+      assert.deepEqual([sAll.files.fileKindLoweredCount, sAll.files.fileKindFloorKept, sAll.files.fileKindHeldByLock], [1, 2, undefined]);
+      assert.equal(checkTarget(sDir).counts.floor, 3, "story Floor findings keep gating by default");
+      // A config level is applied before the file kind, so "error" makes a story finding Floor, and Floor stays.
+      const sCfg = checkTarget(sDir, { tier: "all", config: { rules: { "dsaf/hardcoded-color": "error" }, ignores: [], locked: [] } });
+      assert.deepEqual(byFile(sCfg, "src/Button.stories.tsx").map((x) => x[1]), ["floor", "floor"]);
+      // Opt-in: lowerStoryFloor lowers Floor findings to Reflex too.
+      const optIn = { lowerStoryFloor: true, ignores: [], locked: [] };
+      const sOpt = checkTarget(sDir, { tier: "all", config: optIn });
+      assert.deepEqual(byFile(sOpt, "src/Button.stories.tsx"), [
+        ["dsaf/a11y-image-alt", "reflex", "warning", "story", "floor"],
+        ["dsaf/hardcoded-color", "finish", "note", "story", "reflex"],
+      ]);
+      assert.deepEqual([sOpt.files.fileKindLoweredCount, sOpt.files.fileKindFloorKept], [3, undefined]);
+      assert.equal(checkTarget(sDir, { config: optIn }).counts.floor, 1, "with lowerStoryFloor only the authored file gates at Floor");
+      // A locked profile holds every story finding at its tier (no lock source releases it here).
+      const sLock = checkTarget(sDir, { tier: "all", config: { lowerStoryFloor: true, ignores: [], locked: ["profile"] } });
+      assert.deepEqual(byFile(sLock, "src/Button.stories.tsx").map((x) => x[1]), ["floor", "reflex"]);
+      assert.deepEqual([sLock.files.fileKindLoweredCount, sLock.files.fileKindHeldByLock], [undefined, 3]);
+      // An inline waiver is judged at the tier before the file kind: a story's Floor finding is never waivable inline,
+      // with or without lowerStoryFloor, while a story's Reflex finding is waived (at Finish).
+      writeFileSync(join(sDir, "src/Waived.stories.tsx"), '// dsaf-ignore dsaf/a11y-image-alt -- decorative sample image in the story\nexport const A = () => <img src="a.png" />;\n// dsaf-ignore dsaf/hardcoded-color -- sample of the legacy brand red for the docs\nexport const B = () => <div style={{ color: "#ff0000" }}>x</div>;\n');
+      for (const config of [undefined, optIn]) {
+        const sWaive = checkTarget(sDir, { tier: "all", ...(config ? { config } : {}) });
+        assert.deepEqual(sWaive.waived.filter((f) => f.file === "src/Waived.stories.tsx").map((f) => [f.ruleId, f.tier, f.fileKind]), [["dsaf/hardcoded-color", "finish", "story"]]);
+        assert.deepEqual(sWaive.active.filter((f) => f.ruleId === "dsaf/floor-waiver-rejected").map((f) => [f.file, f.tier]), [["src/Waived.stories.tsx", "floor"]]);
+      }
+      rmSync(join(sDir, "src/Waived.stories.tsx"));
+      const single = checkTarget(join(sDir, "src/stories/Plain.tsx"), { tier: "all", config: optIn });
+      assert.deepEqual(single.active.map((f) => [f.file, f.tier, f.fileKind]), [["Plain.tsx", "reflex", "story"]], "a single file is classified by its path in the repository");
+      const sCli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir], { encoding: "utf8" });
+      assert.equal(sCli.status, 1);
+      assert.match(sCli.stdout, /^DSAF_HOOK_STORY_EXAMPLE: 1 finding\(s\) reported one level lower; see fileKind in --json; 2 Floor finding\(s\) still gate/m);
+      rmSync(join(sDir, "src/App.tsx"));
+      assert.equal(spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir], { encoding: "utf8" }).status, 1, "story Floor findings fail the Floor gate by default");
+      assert.match(runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: sDir, tool_input: { file_path: "src/stories/Plain.tsx" } })).hookSpecificOutput.additionalContext, /a11y-image-alt/);
+      writeFileSync(join(sDir, "dsaf.config.json"), JSON.stringify({ lowerStoryFloor: true }));
+      assert.equal(spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir], { encoding: "utf8" }).status, 0, "with lowerStoryFloor, story findings alone pass the Floor gate");
+      assert.equal(spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir, "--fail-on", "reflex"], { encoding: "utf8" }).status, 1, "they still fail a Reflex gate");
+      assert.deepEqual(runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: sDir, tool_input: { file_path: "src/stories/Plain.tsx" } })), {}, "the stdin hook follows the config and the repository path");
+      rmSync(join(sDir, "dsaf.config.json"));
+    }
+    {
+      // eslint-disable comments naming the equivalent ESLint rule are waivers under the dsaf-ignore policy: never for a
+      // Floor finding (floor-waiver-rejected), only with a concrete `-- reason` (waiver-reason-weak), and only in real
+      // comments (`//`, `/* */`, JSX `{/* */}`, `<!-- -->`), not in strings. A disable of another rule waives nothing.
+      const eDir = join(scratch, "eslint-equiv");
+      mkdirSync(eDir, { recursive: true });
+      writeFileSync(
+        join(eDir, "Row.tsx"),
+        [
+          "// eslint-disable-next-line jsx-a11y/click-events-have-key-events -- Enter on the list handles it",
+          "export const R = ({ go }) => <div onClick={go}>r</div>;",
+          "// eslint-disable-next-line jsx-a11y/click-events-have-key-events",
+          "export const S = ({ go }) => <div onClick={go}>s</div>;",
+          "// eslint-disable-next-line jsx-a11y/no-static-element-interactions -- a different check entirely",
+          "export const T = ({ go }) => <div onClick={go}>t</div>;",
+          'const note = "// eslint-disable-next-line jsx-a11y/click-events-have-key-events -- inside a string literal";',
+          "export const U = ({ go }) => <div onClick={go} title={note}>u</div>;",
+          "export const V = ({ go }) => (",
+          "  <section>",
+          "    {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events -- the section handles Enter */}",
+          "    <div onClick={go}>v</div>",
+          "  </section>",
+          ");",
+          "/* eslint-disable jsx-a11y/click-events-have-key-events -- legacy grid uses the roving focus helper */",
+          "export const W = ({ go }) => <div onClick={go}>w</div>;",
+          "/* eslint-enable */",
+          "export const X = ({ go }) => <div onClick={go}>x</div>;",
+          "",
+        ].join("\n")
+      );
+      writeFileSync(join(eDir, "Close.vue"), '<template>\n  <!-- eslint-disable-next-line vuejs-accessibility/click-events-have-key-events -- Escape closes the dialog -->\n  <div @click="close">Close</div>\n</template>\n');
+      const RID = "dsaf/a11y-click-events-have-key-events";
+      const warnCfg = { rules: { [RID]: "warn" }, ignores: [], locked: [] };
+      const asReflex = checkFile(join(eDir, "Row.tsx"), { tier: "all", displayPath: "Row.tsx", config: warnCfg });
+      assert.deepEqual(asReflex.waived.map((f) => [f.line, f.tier, f.waiverSource, f.waiverLine, f.waiverReason]), [
+        [2, "reflex", "eslint-disable", 1, "Enter on the list handles it"],
+        [12, "reflex", "eslint-disable", 11, "the section handles Enter"],
+        [16, "reflex", "eslint-disable", 15, "legacy grid uses the roving focus helper"],
+      ]);
+      assert.deepEqual(asReflex.active.filter((f) => f.ruleId === RID).map((f) => f.line), [4, 6, 8, 18], "no reason, another rule, a string, after eslint-enable");
+      assert.deepEqual(asReflex.active.filter((f) => f.ruleId === "dsaf/waiver-reason-weak").map((f) => [f.line, f.waiverSource]), [[3, "eslint-disable"]]);
+      const vue = checkFile(join(eDir, "Close.vue"), { tier: "all", displayPath: "Close.vue", config: warnCfg });
+      assert.deepEqual(vue.waived.map((f) => [f.line, f.waiverSource]), [[3, "eslint-disable"]]);
+      const asFloor = checkFile(join(eDir, "Row.tsx"), { tier: "all", displayPath: "Row.tsx" });
+      assert.deepEqual(asFloor.waived, [], "an eslint-disable never waives a Floor finding");
+      assert.deepEqual(asFloor.active.filter((f) => f.ruleId === RID).map((f) => [f.line, f.tier]), [2, 4, 6, 8, 12, 16, 18].map((l) => [l, "floor"]));
+      const rejected = asFloor.active.filter((f) => f.ruleId === "dsaf/floor-waiver-rejected");
+      assert.deepEqual(rejected.map((f) => [f.line, f.tier, f.waiverSource]), [1, 3, 11, 15].map((l) => [l, "floor", "eslint-disable"]));
+      assert.match(rejected[0].message, /via eslint-disable-next-line jsx-a11y\/click-events-have-key-events/);
+    }
+    {
       // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored. A marker
       // in the file lowers Reflex findings only; its Floor findings move when the config vouches for the file
       // (trustVendoredMarkers, or a vendored glob).
@@ -2522,7 +2631,8 @@ export function runSelfTest({
     mkdirSync(join(r43DemoDir, "demos"), { recursive: true });
     writeFileSync(join(r43DemoDir, "demos/card.css"), ".card:focus { outline: none; }\n");
     assert.equal(checkTarget(r43DemoDir).counts.floor, 0, "R43 A3-M12: default checkTarget must skip demos/");
-    assert.equal(checkTarget(r43DemoDir, { includeDemos: true }).counts.floor, 1, "R43 A3-M12: includeDemos: true must scan demos/");
+    const r43Demos = checkTarget(r43DemoDir, { includeDemos: true, tier: "all" });
+    assert.deepEqual([r43Demos.counts.floor, r43Demos.active[0]?.fileKind], [1, "example"], "R43 A3-M12: includeDemos: true must scan demos/ (an example directory: Floor findings keep gating)");
 
     // Round 44 (R43-A2-H5 shadow vs ring, R43-A2-H6 @apply border/shadow suppression, R43-A2-H7 [outline:...], R43-A2-M8 focus-visible:[border:...]):
     assert.equal(analyzeTailwindOutline("shadow-none outline-none focus-visible:ring-2").naked, false, "R44 A2-H5: base shadow-none overridden by focus-visible:ring-2 must remain valid");
@@ -9203,7 +9313,7 @@ export function runSelfTest({
         assert.ok(performance.now() - tIme0 < 5000, "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<5000ms)");
         assert.equal(imeBombRes.active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"), false, "R15-SEC-M1: guarded handler should pass");
         const imeUnguardedTsx =
-          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <a onKeyDown={badKey} />; }\n`;
+          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <div onKeyDown={badKey} />; }\n`;
         assert.equal(
           scanUiContent(imeUnguardedTsx, "One.tsx", { tier: "all", dsCss: false }).active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
           true,

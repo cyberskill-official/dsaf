@@ -1,0 +1,5 @@
+/* A leading theme or direction compound switches the page theme; it adds no depth, so these are depth 3. */
+[data-theme="dark"] .markdown .code pre { color: var(--fg); }
+.dark .card .header .title { color: var(--fg); }
+:root[data-color-scheme="dark"] .nav .item a { color: var(--fg); }
+html[dir="rtl"] .menu .item .icon { transform: scaleX(-1); }

@@ -23,6 +23,8 @@ import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
+  applyFileKindDemotion,
+  dropOgTemplateStyleFindings,
   assertFailOn,
   assertGateProfile,
   applyCentralWaivers,
@@ -82,6 +84,7 @@ import { errorExitCode,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
   writeValidatedOutputFile,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -115,6 +118,7 @@ const SKIP_DIRS = new Set([
 
 // `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
 const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
+const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
 
 const isFrameworkInternalVar = (v) =>
@@ -6697,7 +6701,7 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null) {
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
@@ -6712,7 +6716,17 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       const colonIdx = stmt.indexOf(":");
       if (colonIdx === -1) return;
       const name = stmt.slice(0, colonIdx).trim();
-      if (!/^--[a-zA-Z0-9_-]+$/.test(name) || isFrameworkInternalVar(name)) return;
+      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) return;
+      if (isFrameworkInternalVar(name)) {
+        // The type scale a framework declares at the root (`--mantine-font-size-sm`, `--mantine-scale`) is kept apart
+        // for dsaf/off-scale-font-size only: in the framework's own repo it is the project's type scale.
+        const fwVal = stmt.slice(colonIdx + 1).replace(/!\s*(?:important|default|global)\s*$/i, "").trim();
+        if (frameworkScaleDefs && fwVal && /(?:^|-)(?:font-size|scale)(?:$|-)/i.test(name) && isRootLikeVarScope(preludeStack.join("\u0001"))) {
+          if (!frameworkScaleDefs.has(name)) frameworkScaleDefs.set(name, []);
+          frameworkScaleDefs.get(name).push(fwVal);
+        }
+        return;
+      }
       const val = stmt.slice(colonIdx + 1).replace(/!\s*(?:important|default|global)\s*$/i, "").trim();
       if (!val) return;
       if (!cssVarDefs.has(name)) cssVarDefs.set(name, []);
@@ -6769,7 +6783,31 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
   recordStmt(s.slice(stmtStart));
 }
 
-function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
+// A type scale written as `calc(0.75rem * var(--app-scale))` (or `calc(var(--app-scale) * 0.75rem)`), where the scale
+// factor is a plain number defined once (mantine `--mantine-scale: 1`): the px value of the step at that factor.
+function parseScaledCalcLengthToPx(expr, cssVarDefs) {
+  const m =
+    /^calc\(\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem))\s*\*\s*var\(\s*(--[\w-]+)\s*\)\s*\)$/i.exec(String(expr || "").trim()) ||
+    /^calc\(\s*var\(\s*(--[\w-]+)\s*\)\s*\*\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem))\s*\)$/i.exec(String(expr || "").trim());
+  if (!m) return null;
+  const [len, varName] = /^var|^--/.test(m[1]) ? [m[2], m[1]] : [m[1], m[2]];
+  const defs = [...new Set((cssVarDefs.get(varName) || []).map((v) => String(v).trim()))];
+  if (defs.length !== 1 || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(defs[0])) return null;
+  const factor = Number.parseFloat(defs[0]);
+  const dim = parseCssLengthToPx(len);
+  if (!dim || !(factor > 0)) return null;
+  return { px: dim.px * factor, rem: dim.rem !== null ? dim.rem * factor : null };
+}
+// Enclosing preludes (joined by \u0001) of a custom-property definition that sits at the document root: every selector
+// prelude is root-like (`:root`, `html`, `body`, `:host`, `*`, an attribute selector, a theme class such as `.dark`),
+// at-rules (@media, @layer, @supports, @theme) are transparent.
+const ROOT_LIKE_BRANCH_RE = /^(?::root|html|body|:host(?:\([^)]*\))?|\*|\.(?:dark|light|theme[\w-]*)|\[[^\]]+\])(?:\[[^\]]+\]|\.(?:dark|light|theme[\w-]*)|:[\w-]+(?:\([^)]*\))?)*$/i;
+function isRootLikeVarScope(scope) {
+  const preludes = String(scope || "").split("\u0001").map((p) => p.trim()).filter(Boolean);
+  return preludes.every((p) => p.startsWith("@") || p.split(",").every((b) => ROOT_LIKE_BRANCH_RE.test(b.trim())));
+}
+
+function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssVarDefMeta = null, frameworkScaleDefs = null) {
   const colors = [];
   const spacing = [];
   const radii = [];
@@ -6780,6 +6818,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
   const seenRadiiKeys = new Set();
   const seenFontSizeKeys = new Set();
   const seenZIndexKeys = new Set();
+  const fontSizeScopes = new Map(); // font-size entry -> enclosing block preludes of its CSS definition
   // Layer tokens: --z-modal, --z-index-toast, --zindex-popover, $z-dropdown, DTCG z.modal / zIndex.modal, holding an integer.
   const Z_TOKEN_NAME_RE = /(?:^|[-_$.])(?:z|zindex|z-index|zIndex)(?:$|[-_.])/;
   const addZIndexEntry = (name, raw, source) => {
@@ -6892,7 +6931,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
     [scssVarDefs, "scss"],
   ]) {
     for (const [name, rawVals] of varMap.entries()) {
-      for (const rawVal of rawVals) {
+      for (const [defIdx, rawVal] of rawVals.entries()) {
         const resolvedExpr = resolveVarExpr(rawVal, [name]);
         if (!resolvedExpr) continue;
         if (addZIndexEntry(name, resolvedExpr, source)) continue;
@@ -6914,22 +6953,55 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
           addColorEntry(name, sp, rgba, source);
           continue;
         }
-        const dim = parseCssLengthToPx(resolvedExpr);
+        const isFontSizeName =
+          /(?:^|[-_$])(?:font-size|text-size|fs|type-size)(?:$|[-_])/i.test(name) ||
+          (/^--text-(?!color|ink|fg|bg|surface|muted|subtle|primary|secondary|accent|shadow)[a-z0-9-]+$/i.test(name) &&
+            !/--(?:line-height|letter-spacing)$/i.test(name));
+        const dim =
+          parseCssLengthToPx(resolvedExpr) ||
+          (isFontSizeName && !/(?:^|[-_$])(?:radius|radii|rounded)(?:$|[-_])/i.test(name) ? parseScaledCalcLengthToPx(resolvedExpr, cssVarDefs) : null);
         if (dim) {
           if (/(?:^|[-_$])(?:radius|radii|rounded)(?:$|[-_])/i.test(name)) {
             addDimEntry(radii, seenRadiiKeys, name, dim, source);
-          } else if (
-            /(?:^|[-_$])(?:font-size|text-size|fs|type-size)(?:$|[-_])/i.test(name) ||
-            (/^--text-(?!color|ink|fg|bg|surface|muted|subtle|primary|secondary|accent|shadow)[a-z0-9-]+$/i.test(name) &&
-              !/--(?:line-height|letter-spacing)$/i.test(name))
-          ) {
-            addDimEntry(fontSizes, seenFontSizeKeys, name, dim, source);
+          } else if (isFontSizeName) {
+            const scope = source === "css" ? cssVarDefMeta?.get(name)?.[defIdx]?.scope : undefined;
+            const entry = { name, source, px: dim.px, ...(dim.rem !== null ? { rem: dim.rem } : {}) };
+            if (scope !== undefined) fontSizeScopes.set(entry, scope);
+            const key = `${name}\0${dim.px}`;
+            if (!seenFontSizeKeys.has(key)) {
+              seenFontSizeKeys.add(key);
+              fontSizes.push(entry);
+            }
           } else if (/(?:^|[-_$])(?:space|spacing|gap|pad|padding|margin|gutter|inset)(?:$|[-_])/i.test(name)) {
             addDimEntry(spacing, seenSpacingKeys, name, dim, source);
           }
         }
       }
     }
+  }
+
+  // dsaf/off-scale-font-size: when the custom properties declared at the root (`:root`, `html`, `:host`, theme
+  // attribute or class selectors, at-rules only around them) already form a type scale, the font-size variables a
+  // component declares for itself (`.root { --switch-label-font-size-xs: 5px }`) are private sizes, not steps of the
+  // project's scale. Without such a root scale every entry is kept, as before.
+  if (frameworkScaleDefs && frameworkScaleDefs.size > 0) {
+    const factorDefs = new Map([...cssVarDefs, ...frameworkScaleDefs]);
+    for (const [name, vals] of frameworkScaleDefs) {
+      if (!/(?:^|-)font-size(?:$|-)/i.test(name)) continue;
+      const v = String(vals[0] || "").trim();
+      const dim = parseCssLengthToPx(v) || parseScaledCalcLengthToPx(v, factorDefs);
+      if (!dim) continue;
+      const entry = { name, source: "css", px: dim.px, ...(dim.rem !== null ? { rem: dim.rem } : {}) };
+      const key = `${name}\0${dim.px}`;
+      if (seenFontSizeKeys.has(key)) continue;
+      seenFontSizeKeys.add(key);
+      fontSizeScopes.set(entry, ":root");
+      fontSizes.push(entry);
+    }
+  }
+  const rootFontSizes = fontSizes.filter((e) => !fontSizeScopes.has(e) || isRootLikeVarScope(fontSizeScopes.get(e)));
+  if (new Set(rootFontSizes.map((e) => e.px)).size >= 3 && rootFontSizes.length < fontSizes.length) {
+    fontSizes.splice(0, fontSizes.length, ...rootFontSizes);
   }
 
   // Tailwind config theme scales (tailwindConfigScales): `theme.fontSize` / `theme.extend.fontSize`, `borderRadius`.
@@ -7641,6 +7713,39 @@ function hasHardcodedCssColorOutsideVar(maskedVal) {
   return false;
 }
 
+// A theme or direction prefix: one compound made only of `[data-theme...]`, `[data-mode...]`, `[data-color-scheme...]` or
+// `[dir...]` attribute selectors and `.dark` / `.light` classes, optionally on `:root` or `html`. It switches the whole page
+// between themes or writing directions rather than nesting the element deeper, so it adds no selector depth.
+const THEME_PREFIX_COMPOUND_RE =
+  /^(?::root|html)?(?:\[\s*(?:data-(?:theme|mode|color-scheme)(?:-[\w-]*)?|dir)\s*(?:[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[\w-]+)\s*(?:[is]\s*)?)?\]|\.(?:dark|light)(?![\w-]))+$/i;
+
+/** `sel` without a leading theme or direction compound (THEME_PREFIX_COMPOUND_RE) when other compounds follow it. */
+export function stripThemePrefixCompound(sel) {
+  const s = String(sel || "");
+  let k = 0;
+  let bracket = 0;
+  let paren = 0;
+  let q = null;
+  for (; k < s.length; k++) {
+    const ch = s[k];
+    if (q) {
+      if (ch === "\\") { k++; continue; }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (bracket === 0 && paren === 0 && /[\s>+~]/.test(ch)) break;
+  }
+  const first = s.slice(0, k);
+  const rest = s.slice(k).replace(/^\s*[>+~]?\s*/, "");
+  return rest && THEME_PREFIX_COMPOUND_RE.test(first) ? rest : s;
+}
+
+const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
 function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
@@ -7649,6 +7754,12 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     if (!norm) return;
     if (!map.has(norm)) map.set(norm, { file, line });
   };
+  // The census counts raw literals only (as radius and font-size always did): a value that is just a token reference
+  // (`var(--duration-fast)`, `$z-modal`, `@ease`, `theme(...)`) is the scale being used, not a new value.
+  const addRawCensusItem = (map, val, file, line) => {
+    if (CENSUS_TOKEN_REF_RE.test(normalizeVal(val))) return;
+    addCensusItem(map, val, file, line);
+  };
   const maskAttrAndQuotes = (str) => {
     let out = "";
     let q = null;
@@ -7656,17 +7767,31 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     for (let k = 0; k < str.length; k++) {
       const ch = str[k];
       if (q) {
-        if (ch === "\\" && k + 1 < str.length) { out += "  "; k++; continue; }
+        if (ch === "\\" && k + 1 < str.length) { out += "__"; k++; continue; }
         if (ch === q) q = null;
-        out += " ";
+        out += "_";
         continue;
       }
-      if (ch === '"' || ch === "'") { q = ch; out += " "; continue; }
-      if (ch === "[") { bDepth++; out += " "; continue; }
-      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += " "; continue; }
-      out += bDepth > 0 ? " " : ch;
+      // Masked with `_`, not spaces: `.A[data-x]:not(...)` stays one compound.
+      if (ch === '"' || ch === "'") { q = ch; out += "_"; continue; }
+      if (ch === "[") { bDepth++; out += "_"; continue; }
+      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += "_"; continue; }
+      out += bDepth > 0 ? "_" : ch;
     }
     return out;
+  };
+  // `:global(<selector>)` (Svelte, CSS Modules) compiles to <selector>: `:global(& > code)` is `& > code`.
+  const unwrapGlobal = (str) => {
+    let cur = String(str || "");
+    for (let guard = 0; guard < 32; guard++) {
+      const gm = /:global\s*\(/i.exec(cur);
+      if (!gm) break;
+      const openIdx = gm.index + gm[0].length - 1;
+      const closeIdx = findBalancedCssParenEnd(cur, openIdx);
+      if (closeIdx === -1) break;
+      cur = cur.slice(0, gm.index) + cur.slice(openIdx + 1, closeIdx) + cur.slice(closeIdx + 1);
+    }
+    return cur;
   };
   const maskParensForCombinators = (str) => {
     let out = "";
@@ -7702,7 +7827,8 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const sels = splitCssTopLevel(rawHeader, ",");
     let maxDepth = parentDepth || 1;
     for (const rawSel of sels) {
-      const sel = rawSel.trim();
+      const shown = rawSel.trim();
+      const sel = stripThemePrefixCompound(unwrapGlobal(shown).trim());
       if (!sel) continue;
       const noAttr = maskAttrAndQuotes(sel);
       const noWhere = maskZeroSpecWhere(noAttr);
@@ -7726,7 +7852,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         acc.specificitySpikes.push({
           file: rel,
           line: lineOffset + offsetToLine(cleaned, headerOffset),
-          selector: normalizeVal(sel),
+          selector: normalizeVal(shown),
           hasId,
           depth: effDepth,
         });
@@ -7748,19 +7874,29 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const propLow = prop.toLowerCase();
     const line = lineOffset + offsetToLine(cleaned, declOffset);
     if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
-      acc.declarations.push({
+      const declRec = {
         file: rel,
         line,
         property: propLow,
         value: val.replace(/\s+/g, " "),
         important: val !== rawVal,
         source: declSource,
-      });
+      };
+      acc.declarations.push(declRec);
+      // dsaf/off-scale-radius: the radius declarations of a rule get `boxMinPx`, the smallest literal width or height
+      // the same rule sets (filled in when the rule closes), so a pill or circle radius can be told apart.
+      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (ruleTop && /^border-(?:[a-z]+-){0,2}radius$/.test(propLow)) (ruleTop.radiusDecls ||= []).push(declRec);
+    }
+    if (/^(?:width|height|inline-size|block-size)$/.test(propLow)) {
+      const sizeM = /^(\d+(?:\.\d+)?|\.\d+)(px|rem)$/i.exec(val);
+      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (sizeM && ruleTop) (ruleTop.boxSizes ||= []).push(Number.parseFloat(sizeM[1]) * (sizeM[2].toLowerCase() === "rem" ? 16 : 1));
     }
 
     if (propLow === "z-index") {
       if (!/^auto$/i.test(val)) {
-        addCensusItem(acc.uniqueZIndexes, val, rel, line);
+        addRawCensusItem(acc.uniqueZIndexes, val, rel, line);
         if (/^-?\d+(?:\.\d+)?$/.test(val)) {
           const n = Number(val);
           if (Math.abs(n) >= 9999) {
@@ -7771,21 +7907,21 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       return;
     }
     if (propLow === "box-shadow") {
-      if (!/^none$/i.test(val)) addCensusItem(acc.uniqueBoxShadows, val, rel, line);
+      if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
-      addCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
+      addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueDurations, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, line);
       }
     } else if (propLow === "transition-timing-function" || propLow === "animation-timing-function") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueTimingFunctions, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, line);
       }
     } else if (propLow === "transition" || propLow === "animation") {
       for (const item of splitCssTopLevel(val, ",")) {
@@ -7795,14 +7931,14 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
             !sawDur &&
             (/^(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(tok) || /^var\(--[^)]*(?:duration|time|speed)[^)]*\)$/i.test(tok))
           ) {
-            addCensusItem(acc.uniqueDurations, tok, rel, line);
+            addRawCensusItem(acc.uniqueDurations, tok, rel, line);
             sawDur = true;
           } else if (
             /^(?:ease(?:-in(?:-out)?|-out)?|linear|step-start|step-end)$/i.test(tok) ||
             /^(?:cubic-bezier|steps)\s*\(/i.test(tok) ||
             /^var\(--[^)]*(?:ease|timing|curve)[^)]*\)$/i.test(tok)
           ) {
-            addCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
+            addRawCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
           }
         }
       }
@@ -7953,7 +8089,11 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         const dStart = skipHeaderWs(stmtStart);
         inspectDeclaration(cleaned.slice(dStart, i), dStart);
       }
-      stack.pop();
+      const closed = stack.pop();
+      if (closed?.radiusDecls && closed.boxSizes) {
+        const boxMinPx = Math.min(...closed.boxSizes);
+        for (const d of closed.radiusDecls) d.boxMinPx = boxMinPx;
+      }
       stmtStart = i + 1;
     }
     i++;
@@ -8021,6 +8161,93 @@ const TW_PRIM_COLOR_RE =
 const TW_PRIM_PREFIX_HINT_RE = /(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-/;
 const TW_UTIL_COUNT_RE = /(?:^|[\s"'`:/!])([a-z]+-[a-zA-Z0-9_-]+)(?=(?:\/[^\s"'`!]+)?(?:$|[\s"'`!]))/g;
 const VAR_CALL_RE = /var\(\s*--([a-zA-Z0-9_-]+)/g;
+
+// dsaf/semantic-orphan-var: consumers outside the audited code files.
+// 1. Plain script modules (.ts/.js, never audited themselves): `var(--x)` in CSS-in-a-string, Tailwind v4 `w-(--x)`,
+//    and a string argument to a reader (`getPropertyValue("--x")`, `getColor("--x", ...)`). An object key that only SETS
+//    a variable (`'--x': 'red'`) is not a read. Tool config files (`*.config.js`) are left to tailwindConfigVarUses.
+// 2. Names built at runtime: a template or concatenation with a literal prefix (`var(--pill-height-${size})`,
+//    `"--color-" + name`) consumes every defined `--pill-height-*`; a helper whose template starts the name with a
+//    parameter (`var(--${prefix}-${size})`) consumes `--<literal>-*` for each kebab literal passed to it
+//    (`getSize(size, 'pill-height')`). A defined variable that no prefix covers stays an orphan.
+// `--` after a word character is a BEM modifier (`Button--color-${c}`), not a custom property name.
+const DYN_TEMPLATE_PREFIX_RE = /(?<![\w-])--([a-zA-Z_][a-zA-Z0-9_-]*-)\$\{/g;
+const DYN_CONCAT_PREFIX_RE = /["'`](?:var\(\s*)?--([a-zA-Z_][a-zA-Z0-9_-]*-)["'`]\s*\+/g;
+const DYN_HELPER_TEMPLATE_RE = /(?<![\w-])--\$\{\s*[A-Za-z_$][\w$]*\s*\}-/g;
+const SCRIPT_READER_CALL_RE = /\b(?:get|read|use)[A-Za-z0-9_$]*\(\s*["'`]--([a-zA-Z0-9_-]+)["'`]/g;
+const TOOL_CONFIG_FILE_RE = /(?:^|[\\/])[^\\/]*\.config\.[a-z]+$/i;
+function enclosingFunctionName(text, idx) {
+  const before = text.slice(Math.max(0, idx - 800), idx);
+  let name = null;
+  for (const m of before.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*[(<]|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>)/g)) {
+    name = m[1] || m[2];
+  }
+  return name;
+}
+function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFiles, readText }) {
+  const unread = [...definedVars].filter((v) => !usedVars.has(v));
+  if (unread.length === 0) return;
+  const prefixes = new Set();
+  const helpers = new Set();
+  const texts = [];
+  for (const file of [...codeFiles, ...scriptFiles]) {
+    const isScript = SCRIPT_CONSUMER_EXT_RE.test(file.toLowerCase());
+    if (isScript && TOOL_CONFIG_FILE_RE.test(file)) continue;
+    let raw;
+    try {
+      raw = readText(file, 2_000_000);
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "string") continue;
+    if (raw.length > 100_000 && raw.split("\n").length < 5) continue; // minified bundle
+    if (!raw.includes("--")) {
+      texts.push(raw); // may call a helper defined in another file
+      continue;
+    }
+    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx: /\.[jt]sx$/i.test(file) });
+    if (isScript) {
+      for (const re of [VAR_CALL_RE, TW_VAR_CALL_RE, GET_SET_PROP_VAR_RE, SCRIPT_READER_CALL_RE]) {
+        for (const m of text.matchAll(re)) {
+          const name = `--${m[1]}`;
+          if (!isFrameworkInternalVar(name)) usedVars.add(name);
+        }
+      }
+    }
+    texts.push(text); // may call a helper defined in another file
+    if (!/-\$\{|-["'`]\s*\+/.test(text)) continue;
+    for (const re of [DYN_TEMPLATE_PREFIX_RE, DYN_CONCAT_PREFIX_RE]) for (const m of text.matchAll(re)) prefixes.add(m[1]);
+    for (const m of text.matchAll(DYN_HELPER_TEMPLATE_RE)) {
+      const fn = enclosingFunctionName(text, m.index);
+      if (fn) helpers.add(fn);
+    }
+  }
+  if (helpers.size > 0) {
+    const callRe = new RegExp(`\\b(?:${[...helpers].map((h) => h.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
+    for (const text of texts) {
+      for (const m of text.matchAll(callRe)) {
+        // the argument list up to the balancing parenthesis (bounded)
+        let depth = 0;
+        let end = -1;
+        for (let k = m.index + m[0].length - 1; k < Math.min(text.length, m.index + 400); k++) {
+          if (text[k] === "(") depth++;
+          else if (text[k] === ")" && --depth === 0) {
+            end = k;
+            break;
+          }
+        }
+        if (end === -1) continue;
+        for (const lm of text.slice(m.index + m[0].length, end).matchAll(/["'`]([a-z][a-z0-9]*(?:-[a-z0-9]+)*)["'`]/g)) prefixes.add(`${lm[1]}-`);
+      }
+    }
+  }
+  const usable = [...prefixes].filter((p) => p.length >= 3);
+  if (usable.length === 0) return;
+  for (const name of unread) {
+    if (usable.some((p) => name.startsWith(`--${p}`) && name.length > p.length + 2)) usedVars.add(name);
+  }
+}
+
 const TW_VAR_CALL_RE = /(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--([a-zA-Z0-9_-]+)\)/g;
 const GET_SET_PROP_VAR_RE = /\b(?:getPropertyValue|setProperty)\(\s*["']--([a-zA-Z0-9_-]+)["']/g;
 const PRIMITIVE_VAR_NAME_RE = /^--(gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|palette|raw)-?\d+/i;
@@ -8398,6 +8625,8 @@ export function scanTarget(targetPath, options = {}) {
   const tokenJsonEntries = [];
   const tokenJsonFiles = [];
   const codeFiles = [];
+  // dsaf/semantic-orphan-var: plain script modules (.ts/.js), read only for custom-property consumers, never audited.
+  const scriptConsumerFiles = [];
   const demoFilesSkipped = [];
   const invalidTokenFiles = [];
   const ciFsGlobal = process.platform === "darwin" || process.platform === "win32";
@@ -8420,6 +8649,7 @@ export function scanTarget(targetPath, options = {}) {
   const collectFromDir = (scanBase, { jsonOnly = false } = {}) => {
     const foundTokens = [];
     const foundCode = [];
+    const foundScripts = [];
     const foundDemoSkipped = [];
     const rootReal = safeReal(scanBase) || scanBase;
     const isInsideRoot = (candidateReal) => {
@@ -8491,6 +8721,8 @@ export function scanTarget(targetPath, options = {}) {
         }
       } else if (!jsonOnly && CODE_EXTS.has(extname(lower))) {
         foundCode.push(full);
+      } else if (!jsonOnly && SCRIPT_CONSUMER_EXT_RE.test(lower)) {
+        foundScripts.push(full);
       }
     };
     const canUsePrecollected =
@@ -8513,7 +8745,7 @@ export function scanTarget(targetPath, options = {}) {
         const entryName = basename(full);
         const lowerName = entryName.toLowerCase();
         const isCandJson = lowerName.endsWith(".json");
-        const isCandCode = !jsonOnly && !isCandJson && CODE_EXTS.has(extname(lowerName));
+        const isCandCode = !jsonOnly && !isCandJson && (CODE_EXTS.has(extname(lowerName)) || SCRIPT_CONSUMER_EXT_RE.test(lowerName));
         if (!isCandJson && !isCandCode) continue;
         const rel = relative(scanBase, full).replace(/\\/g, "/");
         if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
@@ -8559,7 +8791,7 @@ export function scanTarget(targetPath, options = {}) {
         visitedFiles.add(sf.fileKey);
         classifyScannedFile(sf.full, sf.entryName, sf.rel);
       }
-      return { tokenEntries: foundTokens, codeFiles: foundCode, demoFilesSkipped: foundDemoSkipped };
+      return { tokenEntries: foundTokens, codeFiles: foundCode, scriptFiles: foundScripts, demoFilesSkipped: foundDemoSkipped };
     }
     const queue = [{ dir: scanBase, inDemoCtx: false }];
     const symQueue = [];
@@ -8640,7 +8872,7 @@ export function scanTarget(targetPath, options = {}) {
       visitedFiles.add(sf.fileKey);
       classifyScannedFile(sf.full, sf.entryName, sf.rel);
     }
-    return { tokenEntries: foundTokens, codeFiles: foundCode, demoFilesSkipped: foundDemoSkipped };
+    return { tokenEntries: foundTokens, codeFiles: foundCode, scriptFiles: foundScripts, demoFilesSkipped: foundDemoSkipped };
   };
 
   if (c5Part) {
@@ -8659,6 +8891,7 @@ export function scanTarget(targetPath, options = {}) {
     tokenJsonEntries.push(...primaryRes.tokenEntries);
     tokenJsonFiles.push(...primaryRes.tokenEntries.map((e) => e.path));
     codeFiles.push(...primaryRes.codeFiles);
+    scriptConsumerFiles.push(...primaryRes.scriptFiles);
     demoFilesSkipped.push(...primaryRes.demoFilesSkipped);
 
     const fbRootRaw = options.fallbackTokenRoot ?? (cleanScope ? targetRoot : null);
@@ -9071,6 +9304,7 @@ export function scanTarget(targetPath, options = {}) {
   const scssVarDefs = new Map();
   // Token fix (token-fix.mjs): scope of every custom-property definition, and definitions set from markup or script.
   const cssVarDefMeta = new Map();
+  const frameworkScaleDefs = new Map(); // root-scoped framework font-size steps and scale factors (buildRepoScales)
   const scriptVarDefs = new Map();
   const cssCensusAcc = createCssCensusAccumulator();
   const driftMetaByFinding = new WeakMap();
@@ -9099,7 +9333,8 @@ export function scanTarget(targetPath, options = {}) {
           /\.(?:scss|less)$/i.test(chosen),
           cssVarDefs,
           scssVarDefs,
-          cssVarDefMeta
+          cssVarDefMeta,
+          frameworkScaleDefs
         );
         const maskedDs = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanDs), new Set());
         for (const m of maskedDs.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
@@ -9316,7 +9551,7 @@ export function scanTarget(targetPath, options = {}) {
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
-  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs];
+  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs, frameworkScaleDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
@@ -9492,7 +9727,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta);
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, 0, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -9565,7 +9800,7 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta);
+          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,
@@ -10213,8 +10448,9 @@ export function scanTarget(targetPath, options = {}) {
 
       const hexSpansInFile = [];
       for (const m of colorScanSurface.matchAll(CSS_DECL_HEX_COLOR_RE)) {
-        fileColorDrift++;
         hexSpansInFile.push([m.index, m.index + m[0].length]);
+        if (hardcodedColorExemption(commentFreeRaw, m.index, m.index + m[0].length, { filePath: cf })) continue;
+        fileColorDrift++;
         const norm = normalizeHexKey(m[0]);
         if (norm) hardcodedHexSet.add(norm);
         const finding = {
@@ -10323,6 +10559,7 @@ export function scanTarget(targetPath, options = {}) {
             }
             continue;
           }
+          if (hardcodedColorExemption(commentFreeRaw, absIndex, absEnd, { filePath: cf })) continue;
           fileColorDrift++;
           const finding = {
             file: rel,
@@ -10878,7 +11115,7 @@ export function scanTarget(targetPath, options = {}) {
       }
     }
 
-    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") ? raw : "", ciFindings: fileCiFindings });
+    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") ? raw : "", ciFindings: fileCiFindings });
 
     if ((fileColorDrift > 0 || fileImportantHits > 0 || fileOffGrid > 0 || fileTwArbColors > 0 || fileTwArbSpacing > 0) && sampleViolations.length < 25) {
       sampleViolations.push({
@@ -11099,6 +11336,8 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  // Consumers the per-file scan above cannot see: plain script modules, and names built at runtime.
+  markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles: c5Files, scriptFiles: scriptConsumerFiles, readText });
   const orphanCssVars = [...definedVars].filter((v) => !usedVars.has(v) && !externalOnlyDsCssVars.has(v)).sort();
   const semanticOrphans = orphanCssVars.filter((v) => !isPaletteScaleVar(v));
   const paletteScaleUnused = orphanCssVars.filter((v) => isPaletteScaleVar(v));
@@ -11123,7 +11362,7 @@ export function scanTarget(targetPath, options = {}) {
     tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
     tailwindScaleExtra.radii.push(...sc.radii);
   }
-  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra);
+  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra, cssVarDefMeta, frameworkScaleDefs);
   const scaleClassification = {
     exact: 0,
     near: 0,
@@ -11355,7 +11594,9 @@ export function scanTarget(targetPath, options = {}) {
     options.profile || options.config?.profile || options.defaultProfile || (options.applyGatePolicy ? DEFAULT_GATE_PROFILE : undefined);
   for (const rec of fileRecords) {
     if (rec.ciFindings.length === 0 && !rec.raw) continue;
-    const ignored = applyIgnores(rec.ciFindings, rec.raw, rec.rel, {
+    // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs).
+    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel);
+    const ignored = applyIgnores(recFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
       profile: effectivePolicyProfile,
@@ -11393,6 +11634,9 @@ export function scanTarget(targetPath, options = {}) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);
       finalCiWaived = applyConfigRules(finalCiWaived, options.config);
     }
+    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    finalCiActive = applyFileKindDemotion(finalCiActive, { config: options.config || null }).findings;
+    finalCiWaived = applyFileKindDemotion(finalCiWaived, { config: options.config || null }).findings;
     if (options.waivers) {
       const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
       const tokCentral = applyCentralWaivers(finalCiActive, options.waivers, {

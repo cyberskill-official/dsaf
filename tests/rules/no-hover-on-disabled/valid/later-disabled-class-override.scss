@@ -1,0 +1,13 @@
+// A later .disabled rule of equal specificity redeclares every property the hover rule sets.
+.switch {
+  background: var(--track);
+  border: 1px solid var(--border);
+  &:hover {
+    background: var(--track-hover);
+    border: 1px solid var(--hover);
+  }
+  &.disabled {
+    background: var(--track);
+    border: 1px solid var(--disabled-border);
+  }
+}

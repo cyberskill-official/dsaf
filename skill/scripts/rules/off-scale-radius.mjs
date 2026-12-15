@@ -58,7 +58,7 @@ export default defineRule({
     defaultLevel: "warning",
     shortDescription: "Border radius literal that is not on the project's radius scale.",
     help:
-      "Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.",
+      "Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, a radius of at least half the smaller literal width or height set in the same rule (a circle or pill), radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.",
     basis: "design-system",
     standards: [],
     rationale:
@@ -79,11 +79,15 @@ export default defineRule({
         if (!lits || lits.length === 0) return;
         if (lits.some((l) => isOffGridPx(l.px))) return; // one finding per declaration: dsaf/off-grid-spacing has it
         const { steps, hasPill } = scale;
+        // A radius of at least half the box's smaller side (width / height set in the same rule) rounds it fully into a
+        // circle or pill: that is a shape, not a corner between two steps of the scale.
+        const pillOfBox = (l) => Number.isFinite(decl.boxMinPx) && decl.boxMinPx > 0 && l.px * 2 >= decl.boxMinPx;
         const off = lits.filter(
           (l) =>
             l.px > 0 &&
             l.px < PILL_MIN_PX &&
             !(hasPill && l.px >= 100) &&
+            !pillOfBox(l) &&
             !steps.some((t) => Math.abs(t.px - l.px) <= 0.01)
         );
         if (off.length === 0) return;

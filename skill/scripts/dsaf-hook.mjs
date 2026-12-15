@@ -84,6 +84,13 @@ import {
   detectVendoredFiles,
   formatVendoredSummary,
   vendoredFilesSection,
+  applyFileKindDemotion,
+  fileKindOf,
+  fileKindFilesSection,
+  formatFileKindSummary,
+  dropOgTemplateStyleFindings,
+  imageResponseSpans,
+  isOgTemplateFile,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
@@ -95,6 +102,7 @@ import {
   hasSortedSpanAt,
   mergeSortedSpans,
   EXIT_CODES_HELP,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
@@ -1388,6 +1396,77 @@ export function stripCssParens(val) {
 const CSS_100VW_VALUE_RE = /(?:^|[\s,(*/+-])100(?:\.0+)?vw(?=$|[\s,)*/+-]|!\s*important)/i;
 export function cssValueHas100vw(val) {
   return CSS_100VW_VALUE_RE.test(String(val || "").replace(/--[a-zA-Z0-9_-]+/g, " "));
+}
+
+// dsaf/no-100vw: a `max-width` / `max-inline-size` cap whose every `100vw` sits in a `calc()` that subtracts at least
+// 24px (1.5rem) can never be wider than the viewport minus a classic scrollbar (15 to 17px), so it cannot cause the
+// horizontal overflow the rule is about. Literal px / rem / em terms are summed (rem and em at 16px); a subtracted
+// var() counts when it is multiplied by 2 or more or names a layout width (navbar, sidebar, toc, aside, drawer), whose
+// value is a real column. Anything else (`calc(100vw - 1rem)`, `calc(100vw + 10px)`, a bare 100vw) stays reported.
+const VW_CAP_LAYOUT_VAR_RE = /^var\(\s*--[\w-]*(?:navbar|sidebar|side-bar|toc|aside|drawer|nav-width|navigation)[\w-]*/i;
+function vwCalcSubtractsGutter(inner) {
+  const terms = [];
+  let depth = 0;
+  let cur = "";
+  let sign = 1;
+  const src = String(inner || "").trim();
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === "(") depth++;
+    if (c === ")") depth--;
+    if (depth === 0 && (c === "+" || c === "-") && /\s/.test(src[i - 1] || "") && /\s/.test(src[i + 1] || "")) {
+      terms.push({ sign, text: cur.trim() });
+      cur = "";
+      sign = c === "-" ? -1 : 1;
+      continue;
+    }
+    cur += c;
+  }
+  terms.push({ sign, text: cur.trim() });
+  const vwTerms = terms.filter((t) => /^100(?:\.0+)?vw$/i.test(t.text));
+  if (vwTerms.length !== 1 || vwTerms[0].sign !== 1) return false;
+  let gutter = 0;
+  let layoutVar = false;
+  for (const t of terms) {
+    if (t === vwTerms[0] || !t.text) continue;
+    const lit = /^(-?(?:\d+\.?\d*|\.\d+))(px|rem|em)$/i.exec(t.text);
+    if (lit) {
+      gutter -= t.sign * parseFloat(lit[1]) * (lit[2].toLowerCase() === "px" ? 1 : 16);
+      continue;
+    }
+    if (t.sign !== -1) return false; // an added unknown term could make the cap wider than the viewport
+    const mult = /^(?:(\d+\.?\d*)\s*\*\s*(var\([^]*\))|(var\([^]*\))\s*\*\s*(\d+\.?\d*))$/i.exec(t.text);
+    if ((mult && parseFloat(mult[1] || mult[4]) >= 2) || VW_CAP_LAYOUT_VAR_RE.test(t.text)) layoutVar = true;
+    const nested = /^calc\(([^]*)\)$/i.exec(t.text);
+    if (nested) {
+      const lits = [...nested[1].matchAll(/(?<![\w.-])(\d+\.?\d*)(px|rem|em)\b/gi)];
+      if (/^[^-+]*$/.test(nested[1].replace(/\s[-+]\s/g, "")) && lits.length === 1) gutter += parseFloat(lits[0][1]) * (lits[0][2].toLowerCase() === "px" ? 1 : 16);
+    }
+  }
+  return gutter >= 24 || layoutVar;
+}
+export function cssMaxWidth100vwIsGutterCap(prop, val) {
+  if (!/^max-(?:width|inline-size)$|^maxwidth$|^maxinlinesize$/i.test(String(prop || "").trim())) return false;
+  const v = String(val || "").replace(/!\s*important\s*$/i, "");
+  // Every 100vw must be inside a calc() that subtracts a gutter.
+  let rest = v;
+  let found = false;
+  for (let guard = 0; guard < 16; guard++) {
+    const m = /calc\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/i.exec(rest);
+    if (!m) break;
+    if (cssValueHas100vw(m[1])) {
+      if (!vwCalcSubtractsGutter(m[1])) return false;
+      found = true;
+    }
+    rest = rest.slice(0, m.index) + " 0px " + rest.slice(m.index + m[0].length);
+  }
+  return found && !cssValueHas100vw(rest);
+}
+// dsaf/no-100vw: a `position: fixed` box (declared in the same rule) or a `<dialog>` in the top layer is laid out
+// against the viewport and does not add to the document's scrollable overflow.
+function cssBlockIsViewportLayer(body, selector) {
+  if (/(?<![\w-])position\s*:\s*fixed\b/i.test(topLevelCssDeclText(body))) return true;
+  return splitTopLevelCommas(String(selector || "")).every((b) => /^dialog(?![\w-])/i.test(stripNotPseudo(extractSubjectSelector(b.trim()))));
 }
 
 const CSS_TRANSITION_TIME_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)m?s$/i;
@@ -10163,6 +10242,234 @@ export function createPseudoFocusIndicatorIndex(cssBlocks) {
 }
 
 /**
+ * dsaf/no-outline-none-naked: indicators that the same stylesheet draws somewhere other than on the rule that removes
+ * the outline. Returns `(selector, blk) => boolean`, true when every comma branch of `selector` is covered by one of:
+ * - a `:focus-within` / `:has(:focus...)` rule drawing a visible indicator on the element itself or on one of the
+ *   compounds the branch descends from (`.wrap:focus-within` covers `.wrap input`); `:focus-within` also matches the
+ *   element when it is focused itself. Two naming conventions stand in for the ancestor relation that only markup
+ *   could prove: `.x-container` / `.x-wrapper` (and camelCase) around `.x`, and the `.root` of a CSS module;
+ * - a rule that draws the indicator on a descendant or `::before` / `::after` while the element is focused
+ *   (`.node:focus-visible > .label`, `.handle:focus-visible .thumb`, `.x:where(:focus-visible)::after` with content);
+ * - for a zero-specificity reset (`.root :where(*) { outline: 0 }`), a later focus rule under the same prefix that
+ *   draws a visible outline or ring, which wins over the reset;
+ * - a custom property the focus state sets (`&:focus { --bd: ... }`, `@variant focus { --tw-ring-color: ... }`)
+ *   that a border, box-shadow or outline of the same element consumes (`border: 1px solid var(--bd)`).
+ * Rules that only change on `:hover` or another non-focus state never count. Building the index is one pass over the
+ * blocks; a query looks up each compound of the branch.
+ */
+const RELATED_FOCUS_GROUP_RE = /:(?:where|is|has|not)\(/i;
+function stripFocusFromSelector(branch) {
+  let s = String(branch || "");
+  // Drop every functional pseudo-class group that mentions focus (`:where([data-x]:focus-within)`), innermost first.
+  for (let guard = 0; guard < 8 && RELATED_FOCUS_GROUP_RE.test(s); guard++) {
+    const next = s.replace(/:(?:where|is|has)\(([^()]*)\)/gi, (m, inner) => (/(?<!\\):focus/i.test(inner) ? "" : m.replace("(", "\u0001(").replace(/\)$/, "\u0002")));
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/\u0001/g, "").replace(/\u0002/g, ")").replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "").trim();
+}
+function splitSelectorCompounds(branch) {
+  const out = [];
+  let cur = "";
+  let paren = 0;
+  let br = 0;
+  for (const ch of String(branch || "")) {
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "[") br++;
+    else if (ch === "]") br = Math.max(0, br - 1);
+    if (paren === 0 && br === 0 && /[\s>+~]/.test(ch)) {
+      if (cur) out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+const SUBJECT_FOCUS_RE = /(?<!\\):focus(?:-visible)?(?![a-z-])/i;
+export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = {}) {
+  const isModule = /\.module\.(?:s?css|less|sass)$/i.test(String(filePath || ""));
+  // `:focus-within` / `:has(:focus)` hosts, as compound lists joined by one space, and their last compound alone. Each
+  // maps to what the focused descendant must be: "" for any, or the compound named inside `:has(input:focus)`.
+  const hostKeys = new Map();
+  const hostSingle = new Map();
+  const hostReqs = (subject) => {
+    const m = /:has\(([^]*)\)/i.exec(subject);
+    if (!m || /(?<!\\):focus-within/i.test(subject.replace(m[0], ""))) return [""];
+    return splitTopLevelCommas(m[1])
+      .filter((inner) => /(?<!\\):focus/i.test(inner))
+      .map((inner) => {
+        const last = splitSelectorCompounds(inner.trim()).pop() || "";
+        const req = stripFocusFromSelector(last).trim();
+        return req === "*" ? "" : req;
+      });
+  };
+  const reqMatches = (req, subject) => {
+    if (!req) return true;
+    if (subject === req) return true;
+    const parts = req.match(/^[a-z][\w-]*|[.#][\w-]+|\[[^\]]*\]/gi) || [];
+    return parts.length > 0 && parts.every((part) => (/^[a-z]/i.test(part) ? new RegExp(`^${part}(?![\\w-])`, "i").test(subject) : subject.includes(part)));
+  };
+  const descendantKeys = new Set(); // elements whose focus state paints a descendant or pseudo-element
+  const focusBranches = []; // [stripped base, block] of subject focus rules drawing an outline or ring
+  const focusPropSets = new Map(); // base key -> custom properties set in a focus state
+  const consumers = new Map(); // base key -> bodies of the element's own rules
+  const pseudoContent = new Set();
+  const pseudoRestBg = new Map(); // pseudo-element key without focus -> its background at rest
+  const keyOf = (sel) => splitSelectorCompounds(normalizeCssSelectorCase(sel)).join(" ");
+  // Attribute qualifiers written in `:where([...])` (zero specificity, a variant of the same element) and `:not(...)`
+  // exclusions do not change which element a rule styles: keys are also recorded without them.
+  const looseKeyOf = (key) => key.replace(/:where\((?:\s*\[[^\]]*\]\s*,?)+\)|:not\((?:[^()]|\([^()]*\))*\)/gi, "");
+  const addTo = (map, k, ...vs) => {
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(...vs);
+  };
+  const usable = (cssBlocks || []).filter((b) => b && !b.inKeyframes && !b.inStartingStyle);
+  for (const b of usable) {
+    const sel = String(b.resolvedSelector || b.selector || "");
+    if (/::?(?:before|after)/i.test(sel) && /(?<![a-zA-Z0-9_$@-])content\s*:/i.test(b.body || "")) {
+      for (const raw of splitTopLevelCommas(sel)) pseudoContent.add(keyOf(stripFocusFromSelector(raw.replace(/::?(?:before|after)\s*$/i, ""))));
+    }
+    if (/::?(?:before|after)/i.test(sel) && !/(?<!\\):focus/i.test(sel)) {
+      const bg = lastTopLevelBackgroundDecl(b.body);
+      for (const raw of splitTopLevelCommas(sel)) {
+        const pm = /::?(?:before|after)\s*$/i.exec(raw.trim());
+        if (pm && bg) pseudoRestBg.set(`${keyOf(raw.trim().slice(0, pm.index))}::${pm[0].replace(/^:+/, "").toLowerCase()}`, bg.val);
+      }
+    }
+  }
+  for (const b of usable) {
+    const sel = String(b.resolvedSelector || b.selector || "");
+    const body = String(b.body || "");
+    const isVariantFocus = /^@variant\s+focus/i.test(String(b.selector || "").trim());
+    const props = [...body.matchAll(/(?<![\w-])(--[\w-]+)\s*:/g)].map((m) => m[1]);
+    for (const raw of splitTopLevelCommas(sel)) {
+      const branch = normalizeCssSelectorCase(raw.trim());
+      if (!branch) continue;
+      const comps = splitSelectorCompounds(branch);
+      const subject = comps[comps.length - 1] || "";
+      const subjectNoNot = stripNotPseudo(subject);
+      const base = keyOf(stripFocusFromSelector(branch));
+      addTo(consumers, base, body);
+      const focusHere = isVariantFocus || /(?<!\\):focus/i.test(stripNotPseudo(branch));
+      if (!focusHere) continue;
+      if (props.length > 0 && (isVariantFocus || SUBJECT_FOCUS_RE.test(subjectNoNot) || /:focus-within/i.test(subjectNoNot))) {
+        for (const p of props) addTo(focusPropSets, base, p);
+      }
+      if (!body.trim() || isVariantFocus) continue;
+      // Mantine's PostCSS `rem(2px)` / `em(2px)` stand for the length they convert.
+      const draws = () => hasVisibleFocusIndicator(body.replace(/(?<![\w-])r?em\(\s*(-?[\d.]+px)\s*\)/gi, "$1"), branch, { treatAsFocusSelector: true });
+      const subjectFocusWithin = /(?<!\\):focus-within|:has\([^]*:focus/i.test(subjectNoNot);
+      const pseudoM = /::?(?:before|after)$/i.exec(subjectNoNot);
+      if (subjectFocusWithin && !pseudoM) {
+        // A variant utility in `@apply` (`focus-visible:ring-2`) needs its own state on the host, not on a descendant.
+        const hostBody = body.replace(/@apply\b([^;{}]*)/gi, (m, list) => `@apply ${list.split(/\s+/).filter((t) => t && !/^[^[]*:/.test(t)).join(" ")}`);
+        if (hasVisibleFocusIndicator(hostBody.replace(/(?<![\w-])r?em\(\s*(-?[\d.]+px)\s*\)/gi, "$1"), branch, { treatAsFocusSelector: true })) {
+          const reqs = hostReqs(subjectNoNot);
+          for (const k of new Set([base, looseKeyOf(base)])) {
+            addTo(hostKeys, k, ...reqs);
+            addTo(hostSingle, splitSelectorCompounds(k).pop() || "", ...reqs);
+          }
+        }
+        continue;
+      }
+      if (pseudoM) {
+        const owner = branch.replace(/::?(?:before|after)\s*$/i, "");
+        if (!SUBJECT_FOCUS_RE.test(stripNotPseudo(splitSelectorCompounds(owner).pop() || ""))) continue;
+        const ownerKey = keyOf(stripFocusFromSelector(owner));
+        if (!pseudoContent.has(ownerKey) || /(?<![\w$@-])display\s*:\s*none\b/i.test(body)) continue;
+        const bg = lastTopLevelBackgroundDecl(body);
+        const restBg = pseudoRestBg.get(`${ownerKey}::${pseudoM[0].replace(/^:+/, "").toLowerCase()}`);
+        // A background counts only when it changes the pseudo-element the element already renders at rest.
+        const bgChanges = bg && backgroundDeclDrawsColor(bg) && restBg !== undefined && focusBackgroundColorKey(restBg) !== focusBackgroundColorKey(bg.val);
+        if (draws() || bgChanges) descendantKeys.add(ownerKey);
+        continue;
+      }
+      if (SUBJECT_FOCUS_RE.test(subjectNoNot)) {
+        if (draws()) focusBranches.push(base);
+        continue;
+      }
+      // Focus on an earlier compound: the indicator is painted on a descendant of the focused element.
+      const fi = comps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
+      if (fi >= 0 && fi < comps.length - 1 && draws()) {
+        const k = keyOf(stripFocusFromSelector(comps.slice(0, fi + 1).join(" ")));
+        descendantKeys.add(k);
+        descendantKeys.add(looseKeyOf(k));
+      }
+    }
+  }
+  // Index of the first compound that is an ancestor (or the subject itself): compounds before the last `+` / `~`
+  // combinator are siblings, and a sibling's `:focus-within` says nothing about this element.
+  const firstAncestorIndex = (base) => {
+    let count = 0;
+    let start = 0;
+    let cur = "";
+    let paren = 0;
+    let br = 0;
+    for (const ch of base) {
+      if (ch === "(") paren++;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === "[") br++;
+      else if (ch === "]") br = Math.max(0, br - 1);
+      if (paren === 0 && br === 0 && /[\s>+~]/.test(ch)) {
+        if (cur) count++;
+        cur = "";
+        if (ch === "+" || ch === "~") start = count;
+        continue;
+      }
+      cur += ch;
+    }
+    return start;
+  };
+  // `selfToo` false: a `:focus` rule on the element itself is left to the cascade check of the caller, which weighs
+  // order and `!important` against the element's own `:focus-within` declarations.
+  const withinHost = (comps, from = 0, selfToo = true) => {
+    const subject = comps[comps.length - 1] || "";
+    const ok = (reqs) => (reqs || []).some((req) => reqMatches(req, subject));
+    for (let i = from; i < comps.length - (selfToo ? 0 : 1); i++) {
+      if (ok(hostKeys.get(comps.slice(0, i + 1).join(" "))) || ok(hostSingle.get(comps[i]))) return true;
+    }
+    for (const m of subject.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) {
+      const c = m[1];
+      for (const suffix of ["-container", "-wrapper", "-wrap", "Container", "Wrapper", "__wrapper", "__container"]) {
+        if (ok(hostSingle.get(`.${c}${suffix}`.toLowerCase())) || ok(hostSingle.get(`.${c}${suffix}`))) return true;
+      }
+    }
+    return isModule && ok(hostSingle.get(".root"));
+  };
+  const customPropRing = (base) => {
+    const set = focusPropSets.get(base);
+    if (!set || set.length === 0) return false;
+    return (consumers.get(base) || []).some((body) =>
+      [...String(body).matchAll(/(?<![a-zA-Z0-9_$@-])(?:border(?:-[a-z]+)*|box-shadow|outline(?:-color)?)\s*:\s*([^;{}]*)/gi)].some((m) =>
+        set.some((p) => m[1].includes(`var(${p}`))
+      )
+    );
+  };
+  const resetOverridden = (branch) => {
+    const comps = splitSelectorCompounds(branch);
+    const subject = comps[comps.length - 1] || "";
+    if (!/^:where\([^]*\)$/i.test(subject)) return false;
+    const prefix = comps.slice(0, -1).join(" ");
+    return focusBranches.some((fb) => (prefix ? fb.startsWith(`${prefix} `) : true));
+  };
+  return (selector) => {
+    const branches = splitTopLevelCommas(String(selector || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean);
+    if (branches.length === 0) return false;
+    return branches.every((branch) => {
+      const base = keyOf(stripFocusFromSelector(branch));
+      const comps = splitSelectorCompounds(base);
+      if (comps.length === 0) return false;
+      const fromIdx = firstAncestorIndex(normalizeCssSelectorCase(stripFocusFromSelector(branch)));
+      const branchSubject = stripNotPseudo(splitSelectorCompounds(branch).pop() || "");
+      return withinHost(comps, fromIdx, !/(?<!\\):focus/i.test(branchSubject)) || descendantKeys.has(base) || customPropRing(base) || resetOverridden(branch);
+    });
+  };
+}
+
+/**
  * dsaf/no-outline-none-naked: a `:focus` / `:focus-visible` rule that removes the outline and changes the background
  * to a colour that draws something is a visible indicator, the same as `focus:bg-*` on the Tailwind path. Every comma
  * branch must carry the focus state on its subject (`:hover` branches and `:focus-within` do not count). The winning
@@ -12546,6 +12853,65 @@ export function isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisable
   });
 }
 
+/**
+ * dsaf/no-hover-on-disabled: a `:hover` rule on a control is safe for disabled controls when the file already handles
+ * the disabled state for that element. Returns `(hoverBlk, selector) => boolean`, true when every unguarded control
+ * `:hover` branch is covered by one of:
+ * - the disabled styling of the file belongs to other elements: every disabled selector names classes, none of
+ *   which is a class of the hover subject (`.control[data-disabled]` says nothing about `button:empty:hover`);
+ * - an explicit reset: the same element with a disabled marker and `:hover` (`&:disabled { &:hover { ... } }`)
+ *   redeclares every property the hover rule sets;
+ * - a later rule for the same element with a disabled marker and no `:hover` (`&.disabled { ... }`, equal
+ *   specificity, later in the file) redeclares every property the hover rule sets.
+ * A disabled rule that changes only cursor or opacity, or overrides only some of the hover properties, covers nothing.
+ */
+const DISABLED_MARKER_STRIP_RE = /(?<!\\):disabled(?![\w-])|\[\s*(?:aria-disabled|disabled|data-disabled)[^\]]*\]|\.(?:is-)?disabled(?![\w-])/gi;
+function stripDisabledMarkers(branch) {
+  let s = String(branch || "");
+  s = s.replace(/:(?:where|is)\(([^()]*)\)/gi, (m, inner) => (DISABLED_CSS_SELECTOR_RE.test(inner) ? "" : m));
+  return s.replace(DISABLED_MARKER_STRIP_RE, "").trim();
+}
+const unwrapGlobalSel = (sel) => String(sel || "").replace(/:global\(((?:[^()]|\([^()]*\))*)\)/gi, "$1");
+function cssDeclPropSet(body) {
+  return new Set([...topLevelCssDeclText(body).matchAll(/(?<![\w$@-])(-{0,2}[a-zA-Z][\w-]*)\s*:(?!:)\s*[^;{}]/g)].map((m) => m[1].toLowerCase()));
+}
+export function createHoverDisabledCoverage(allDocBlocks) {
+  const blocks = (allDocBlocks || []).filter((b) => b && !b.inKeyframes && !b.inStartingStyle);
+  const disabled = [];
+  let genericDisabled = false;
+  for (const b of blocks) {
+    for (const raw of splitTopLevelCommas(unwrapGlobalSel(b.resolvedSelector || b.selector || ""))) {
+      const br = normalizeCssSelectorCase(raw.trim());
+      if (!br || !DISABLED_CSS_SELECTOR_RE.test(stripNotPseudo(br))) continue;
+      const stripped = stripDisabledMarkers(stripNotPseudo(br));
+      const subj = stripNotPseudo(extractSubjectSelector(stripped));
+      const classes = [...subj.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)].map((m) => m[1]);
+      if (classes.length === 0) genericDisabled = true;
+      disabled.push({ blk: b, base: stripped.replace(/(?<!\\):hover(?![\w-])/gi, "").trim(), hover: /(?<!\\):hover(?![\w-])/i.test(br), classes });
+    }
+  }
+  return (hoverBlk, selector) => {
+    const hoverProps = cssDeclPropSet(hoverBlk?.body);
+    const branches = splitTopLevelCommas(unwrapGlobalSel(selector)).map((r) => normalizeCssSelectorCase(r.trim())).filter(Boolean);
+    const offending = branches.filter((br) => /(?<!\\):hover(?![\w-])/i.test(stripNotPseudo(br)) && !DISABLED_CSS_SELECTOR_RE.test(stripNotPseudo(br)) && !HOVER_DISABLED_GUARD_RE.test(br));
+    if (offending.length === 0) return false;
+    return offending.every((br) => {
+      const base = br.replace(/(?<!\\):hover(?![\w-])/gi, "").trim();
+      const subjClasses = new Set([...stripNotPseudo(extractSubjectSelector(base)).matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)].map((m) => m[1]));
+      // Classes of one family (`.btn` and `.btn-combo`, `.card__action`) count as related.
+      const related = (a, h) => a === h || h.startsWith(`${a}-`) || h.startsWith(`${a}_`) || a.startsWith(`${h}-`) || a.startsWith(`${h}_`);
+      if (!genericDisabled && !disabled.some((d) => d.classes.some((c) => [...subjClasses].some((h) => related(c, h))))) return true;
+      if (hoverProps.size === 0) return false;
+      return disabled.some((d) => {
+        if (d.base !== base || d.blk === hoverBlk) return false;
+        if (!d.hover && !(d.blk.bodyStart > hoverBlk.bodyStart)) return false;
+        const dProps = cssDeclPropSet(d.blk.body);
+        return [...hoverProps].every((p) => dProps.has(p));
+      });
+    });
+  };
+}
+
 function isTwColorUtilityCore(core, allowedPrefixes = null) {
   const c = String(core || "");
   const m = /^(bg|text|border)(?:-[^\s/]+)?(?:\/[^\s]+)?$/i.exec(c);
@@ -12920,13 +13286,17 @@ export function collectTwThemeColorNames(text, out = new Set()) {
 }
 
 // dsaf/token-role-mismatch: the role a color token name declares is its last role segment (`surface-foreground` is a
-// text-role token, `card-background` a surface one, `on-primary` a text one).
+// text-role token, `card-background` a surface one, `on-primary` a text one). A role word followed by a scale step or
+// `contrast` names a tonal palette, not a role (Skeleton's `surface-50`..`surface-950`, the light/dark pairing
+// `surface-800-200`, the contrast colours `surface-contrast-50-950`), so it declares none.
 function twTokenNameRole(name) {
   const segs = String(name || "").toLowerCase().split("-");
   if (segs.length > 1 && segs[0] === "on") return "content";
   for (let i = segs.length - 1; i >= 0; i--) {
-    if (/^(?:foreground|fg|ink)$/.test(segs[i])) return "content";
-    if (/^(?:background|bg|surface|canvas)$/.test(segs[i])) return "surface";
+    const role = /^(?:foreground|fg|ink)$/.test(segs[i]) ? "content" : /^(?:background|bg|surface|canvas)$/.test(segs[i]) ? "surface" : null;
+    if (!role) continue;
+    if (segs.slice(i + 1).some((seg) => /^\d+$|^contrast$/.test(seg))) return null;
+    return role;
   }
   return null;
 }
@@ -13182,6 +13552,33 @@ function filterOpenTagsInSpan(markupCtx, bStart, bEnd) {
   return out;
 }
 
+// dsaf/no-unguarded-ime-keydown: only a text field (text-like <input>, <textarea>, contenteditable) or an element that
+// can contain one hosts an IME composition. A keydown handler written on a native or ARIA control that never holds
+// text (button, link, radio, checkbox, a role=button / tab / menuitem / option / treeitem element, an SVG shape) cannot
+// see a composing Enter or Escape. Components (capitalised tags) and plain containers stay reported.
+const IME_NON_TEXT_ROLE_RE = /(?:^|\s)role\s*=\s*\{?\s*["'`](?:button|tab|menuitem|menuitemcheckbox|menuitemradio|option|radio|checkbox|switch|treeitem|slider|link|separator|gridcell|row|columnheader)["'`]/;
+const IME_NON_TEXT_INPUT_TYPES_RE = /(?:^|\s):?type\s*=\s*\{?\s*["'`](?:radio|checkbox|button|submit|reset|range|color|file|image)["'`]/i;
+const SVG_SHAPE_TAG_RE = /^(?:svg|g|path|circle|rect|ellipse|line|polyline|polygon|use|text)$/;
+function isNonTextKeyTarget(tag, tagText) {
+  const name = String(tag?.rawTag || tag?.tag || "");
+  if (!name || !/^[a-z]/.test(name)) return false;
+  const lower = name.toLowerCase();
+  const text = String(tagText || "");
+  if (/contenteditable/i.test(text)) return false;
+  if (lower === "textarea") return false;
+  if (lower === "input") return IME_NON_TEXT_INPUT_TYPES_RE.test(text);
+  if (lower === "button" || lower === "a" || lower === "select" || SVG_SHAPE_TAG_RE.test(lower)) return true;
+  return IME_NON_TEXT_ROLE_RE.test(text);
+}
+// A handler whose only effect is to stop the event from reaching an ancestor (`event.stopPropagation()`) commits and
+// cancels nothing, so a composing Enter does no harm there.
+function isPropagationOnlyKeyHandler(body) {
+  const src = maskJsQuotedLiteralsPreservingLines(String(body || ""));
+  if (/\breturn\s+[^;\s}]/.test(src) || /(?<![=!<>])=(?!=)/.test(src.replace(/=>/g, ""))) return false;
+  const calls = [...src.matchAll(/([A-Za-z_$][\w$.]*)\s*\(/g)].map((m) => m[1]).filter((n) => !/^(?:if|switch|while|for)$/.test(n));
+  return calls.length > 0 && calls.some((n) => /\.stop(?:Immediate)?Propagation$/.test(n)) && calls.every((n) => /(?:^|\.)(?:stop(?:Immediate)?Propagation|preventDefault|includes|indexOf|has|toLowerCase|startsWith)$/.test(n));
+}
+
 function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJsxForFile, filePath, findings) {
   const findBal = (srcStr, openIdx, oCh, cCh) =>
     findBalancedDelimEndSimple(srcStr, openIdx, oCh, cCh, allowJsxForFile, false, false);
@@ -13318,6 +13715,9 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       bodyToCheck = expr;
     }
     if (!isBodyUnguarded(bodyToCheck, verdictKey)) return;
+    if (isPropagationOnlyKeyHandler(bodyToCheck)) return;
+    const ownerTag = markupCtx && Array.isArray(markupCtx.openTags) ? innermostOpenTagAt(markupCtx.openTags, reportOffset) : null;
+    if (ownerTag && isNonTextKeyTarget(ownerTag, nonStyleClean.slice(ownerTag.start, ownerTag.end))) return;
     const ln = offsetToLine(cleanComments, reportOffset);
     if (seenLines.has(ln)) return;
     seenLines.add(ln);
@@ -13407,12 +13807,37 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     findBalancedDelimEndSimple(srcStr, openIdx, oCh, cCh, allowJsxForFile, false, false);
   const isBlockedCodePos = createBlockedPosChecker(markupCtx, true);
 
+  // The props type annotation names every prop: an intersection of inline object types without `className` and
+  // `RefAttributes<...>` (also under Omit / Pick) cannot carry a caller className, so a spread clobbers nothing.
+  const typeCannotCarryClassName = (typeText) => {
+    const t = String(typeText || "").trim();
+    if (!t || /\bclassName\b/.test(t)) return false;
+    const members = [];
+    let depth = 0;
+    let cur = "";
+    for (const c of t) {
+      if ("{<([".includes(c)) depth++;
+      if ("}>)]".includes(c)) depth--;
+      if (depth === 0 && c === "&") {
+        members.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += c;
+    }
+    members.push(cur.trim());
+    return members.every(
+      (m) => /^\{[^]*\}$/.test(m) || /^(?:(?:Omit|Pick)\s*<\s*)?(?:React\.)?RefAttributes\s*<[^]*>$/.test(m)
+    );
+  };
   const parseComponentParams = (paramsRaw) => {
     const trimmed = String(paramsRaw || "").trim();
     if (!trimmed) return null;
     if (trimmed.startsWith("{")) {
       const closeBrace = findBalancedDelimEndSimple(trimmed, 0, "{", "}", false, false, true);
       if (closeBrace === -1) return null;
+      const afterDestruct = trimmed.slice(closeBrace + 1).trim();
+      if (afterDestruct.startsWith(":") && typeCannotCarryClassName(afterDestruct.slice(1).replace(/=[^]*$/, ""))) return null;
       const destruct = trimmed.slice(1, closeBrace);
       const classM = /(?:^|,)\s*className(?:\s*:\s*([A-Za-z_$][\w$]*))?(?=\s*(?:=|,|$))/.exec(destruct);
       const restM = /(?:^|,)\s*\.\.\.([A-Za-z_$][\w$]*)\s*$/.exec(destruct);
@@ -13425,6 +13850,8 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
     }
     const idM = /^([A-Za-z_$][\w$]*)\s*(?::|,|$)/.exec(trimmed);
     if (!idM) return null;
+    const identType = /^[A-Za-z_$][\w$]*\s*:([^]*)$/.exec(trimmed);
+    if (identType && typeCannotCarryClassName(identType[1])) return null;
     return { hasClassNameProp: false, classVarName: null, restVarName: idM[1], isBarePropsIdent: true };
   };
 
@@ -13770,6 +14197,16 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
   }
 }
 
+const loosenFocusKey = (key) => String(key || "").replace(/:(?:where|is)\(\s*\[[^\]]*focus[^\]]*\]\s*\)|\[[^\]]*focus[^\]]*\]/gi, "").replace(/\s+/g, " ").trim();
+const LOOSE_FOCUS_KEYS_CACHE = new WeakMap();
+function looseFocusKeys(keys) {
+  let out = LOOSE_FOCUS_KEYS_CACHE.get(keys);
+  if (!out) {
+    out = new Set([...keys].map(loosenFocusKey));
+    LOOSE_FOCUS_KEYS_CACHE.set(keys, out);
+  }
+  return out;
+}
 function normalizeCssFocusBranchBase(branch) {
   const norm = normalizeCssSelectorCase(String(branch || ""))
     .replace(/(?<!\\):focus(?=:focus-visible(?![a-z-]))/gi, "")
@@ -13867,13 +14304,62 @@ function collectFocusVisibleSiblingKeys(blocks) {
   return keys;
 }
 
-function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, filePath, findings, seenOffsets) {
+// dsaf/no-physical-properties: RTL already handled by hand. Declarations inside a `[dir="rtl"]` / `:dir(rtl)` / `.rtl`
+// rule are the mirror itself; a physical declaration whose element has such a rule declaring the opposite side
+// (`border-right: 0` mirrored by `:root[dir="rtl"] & { border-left: 0 }`) is mirrored. `createRtlMirrorIndex` maps the
+// selector of every rtl rule without its rtl part to the physical properties it declares.
+const RTL_SELECTOR_PART_RE = /(?:(?::root|html|body)?\[\s*dir\s*=\s*["']?rtl["']?\s*\]|:dir\(\s*rtl\s*\)|\.rtl(?![\w-]))/gi;
+const isRtlBranch = (br) => new RegExp(RTL_SELECTOR_PART_RE.source, "i").test(String(br || ""));
+const rtlBaseKey = (br) => normalizeCssSelectorCase(String(br || "").replace(RTL_SELECTOR_PART_RE, " ").replace(/\s+/g, " ").trim());
+function createRtlMirrorIndex(blocks) {
+  const index = new Map(); // rtl rule selector without its rtl part -> physical properties it declares
+  const ltr = new Map(); // plain rule selector -> physical properties it declares
+  for (const b of blocks || []) {
+    if (!b || b.inKeyframes) continue;
+    const branches = splitTopLevelCommas(String(b.resolvedSelector || b.selector || ""));
+    const props = new Set([...String(b.body || "").matchAll(/(?<![\w$@-])((?:margin|padding|border)-(?:left|right)(?:-(?:width|style|color))?|left|right|text-align)\s*:/gi)].map((m) => m[1].toLowerCase()));
+    if (props.size === 0) continue;
+    for (const br of branches) {
+      const rtl = isRtlBranch(br);
+      const key = rtl ? rtlBaseKey(br) : normalizeCssSelectorCase(br.trim());
+      const map = rtl ? index : ltr;
+      if (!map.has(key)) map.set(key, new Set());
+      for (const p of props) map.get(key).add(p);
+    }
+  }
+  index.ltr = ltr;
+  return index;
+}
+const oppositeSideProp = (prop) => prop.replace(/left|right/, (m) => (m === "left" ? "right" : "left"));
+
+function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, filePath, findings, seenOffsets, cssCtx = null) {
   if (isCssDecl) {
     const masked = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(srcSlice)));
-    for (const m of masked.matchAll(/(?<![a-zA-Z0-9_$@-])(margin-left|margin-right|padding-left|padding-right|border-left(?:-(?:width|style|color))?|border-right(?:-(?:width|style|color))?)\s*:\s*([^;{}]+)/gi)) {
+    const branches = cssCtx?.selector ? splitTopLevelCommas(cssCtx.selector) : [];
+    // Inside an rtl rule that overrides physical declarations of the same element's LTR rule: the mirror itself. A
+    // lone rtl rule (nothing to mirror) is still reported.
+    if (
+      branches.length > 0 &&
+      cssCtx?.rtlIndex &&
+      branches.every((br) => isRtlBranch(br) && (cssCtx.rtlIndex().ltr.get(rtlBaseKey(br))?.size || 0) > 0)
+    ) {
+      return;
+    }
+    const physDecls = [...masked.matchAll(/(?<![a-zA-Z0-9_$@-])(margin-left|margin-right|padding-left|padding-right|border-left(?:-(?:width|style|color))?|border-right(?:-(?:width|style|color))?)\s*:\s*([^;{}]+)/gi)];
+    const valueOf = new Map(physDecls.map((d) => [d[1].toLowerCase(), d[2].replace(/\s+/g, " ").trim().toLowerCase()]));
+    for (const m of physDecls) {
       const propLow = m[1].toLowerCase();
       const rep = CSS_PHYSICAL_LOGICAL_MAP[propLow];
       if (!rep) continue;
+      // `margin-left: auto; margin-right: auto` (same value on both sides) is direction-neutral.
+      if (valueOf.get(oppositeSideProp(propLow)) === valueOf.get(propLow)) continue;
+      if (
+        branches.length > 0 &&
+        cssCtx?.rtlIndex &&
+        branches.every((br) => cssCtx.rtlIndex().get(normalizeCssSelectorCase(br.trim()))?.has(oppositeSideProp(propLow)))
+      ) {
+        continue;
+      }
       const absOff = baseOff + m.index;
       if (seenOffsets.has(absOff)) continue;
       seenOffsets.add(absOff);
@@ -13977,6 +14463,8 @@ function checkCssBlocksWave1({
       ? collectFocusVisibleSiblingKeys([...allScopedDocBlocks, ...allUnscopedDocBlocks, ...externalBlocks])
       : unscopedFvKeys;
 
+  let hoverDisabledCoverage = null;
+  let rtlMirrorIndex = null;
   const isHoverGuardSkip = (br) => !/(?<!\\):focus(?:-visible)?(?![a-zA-Z0-9_-])/i.test(maskSelectorBrackets(stripNotPseudo(br)));
 
   for (const { slice, cssBlocks } of parsedSlices) {
@@ -13998,7 +14486,7 @@ function checkCssBlocksWave1({
       const docHeaderOffset = slice.baseOffset + selStart + (nonWsRel >= 0 ? nonWsRel : 0);
 
       // 1b (Floor): CSS :hover on button/control lacking :not(:disabled) when disabled styling exists in file
-      if (includeFloor && isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss, pointerOffSubjects)) {
+      if (includeFloor && isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisabledCss, pointerOffSubjects) && !(hoverDisabledCoverage ||= createHoverDisabledCoverage(allDocBlocks))(blk, effSelector)) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, docHeaderOffset),
@@ -14088,7 +14576,10 @@ function checkCssBlocksWave1({
 
       // 1d (Reflex, RTL-gated): physical CSS properties inside rule body
       if (rtlEnabled) {
-        scanPhysicalStylePropsForRtl(blk.body, docBodyStart, true, cleanComments, filePath, findings, seenPhysOffsets);
+        scanPhysicalStylePropsForRtl(blk.body, docBodyStart, true, cleanComments, filePath, findings, seenPhysOffsets, {
+          selector: effSelector,
+          rtlIndex: () => (rtlMirrorIndex ||= createRtlMirrorIndex(allDocBlocks)),
+        });
       }
 
       // 1e (Reflex): CSS :focus setting visible outline/box-shadow without :focus-visible sibling
@@ -14098,7 +14589,11 @@ function checkCssBlocksWave1({
         if (/(?<!\\):focus-visible(?![a-zA-Z0-9_-])/i.test(outerNoNot)) return false;
         if (!/(?<!\\):focus(?![a-zA-Z0-9_-])/i.test(outerNoNot)) return false;
         const baseKey = normalizeCssFocusBranchBase(br);
-        return !fvKeys || !fvKeys.has(baseKey);
+        if (!fvKeys) return true;
+        if (fvKeys.has(baseKey)) return false;
+        // A `:focus-visible` twin that differs only by a focus opt-in attribute (`[data-focus-ring='always']`:focus next
+        // to `[data-focus-ring='auto']`:focus-visible) covers the branch: the attribute picks the policy on purpose.
+        return !looseFocusKeys(fvKeys).has(loosenFocusKey(baseKey));
       });
       if (focusBranchesNeedingFv.length > 0 && hasVisibleCssFocusOutlineOrShadow(blk.body)) {
         const absOff = docHeaderOffset;
@@ -14191,7 +14686,7 @@ function scanMarkupTwAttrWave1({
     return res;
   };
   const nonInteractiveAttrCheckRe =
-    /(?<![a-zA-Z0-9_$-])(?:onClick(?:Capture)?|onDoubleClick|onKeyDown(?:Capture)?|onKeyUp|onKeyPress|onPointerDown|onMouseDown|on:(?:click|keydown)|(?:@|v-on:)(?:click|keydown)|onclick|onkeydown|role|tabIndex|tabindex|contentEditable|contenteditable)\s*=/;
+    /(?<![a-zA-Z0-9_$-])(?:onClick(?:Capture)?|onDoubleClick|onKeyDown(?:Capture)?|onKeyUp|onKeyPress|onPointerDown|onMouseDown|onMouseEnter|onMouseOver|onPointerEnter|on:(?:click|keydown|mouseenter|mouseover|pointerenter)|(?:@|v-on:)(?:click|keydown|mouseenter|mouseover|pointerenter)|onclick|onkeydown|onmouseenter|onmouseover|role|tabIndex|tabindex|contentEditable|contenteditable)\s*=/;
 
   for (const attr of tailwindSpans) {
     const decMap = scanSpanWithMap(attr);
@@ -14295,6 +14790,8 @@ function scanMarkupTwAttrWave1({
             const parts = splitTwTokenParts(item.tok);
             if (!parts.valid || parts.variantCount === 0) return false;
             const varSegs = splitTwColonSegmentsRaw(item.tok.slice(0, Math.max(0, parts.coreStart - 1)));
+            // `prose-a:hover:*`, `*:hover:*`, `[&_a]:hover:*` style descendants (links of a rich-text block), not the tag.
+            if (varSegs.some((s) => /^(?:prose-[a-z0-9]+|\*{1,2}|\[&[^\]]*[\s_>+~][^\]]*\])$/i.test(s.seg))) return false;
             return varSegs.some((s) => isSelfHoverTwSeg(s.seg));
           });
           if (hoverHit) {
@@ -15234,18 +15731,19 @@ function computeJsTopDeclIds(src, markupCtx, openTags) {
       braceDepth = Math.max(0, braceDepth - 1);
       if (braceDepth === 0 && parenDepth === 0) sawTopBoundary = true;
     } else if (ch === "(") {
+      // The first paren of a top-level statement opens a new declaration: arrow parameters or a concise arrow body
+      // (`const X = () => (...)`), a wrapping call (`meta.story(() => ...)`, `figma.connect(...)`), a parenthesised value.
       if (braceDepth === 0 && parenDepth === 0 && sawTopBoundary) {
-        // Concise arrow body `const X = () => (...)` after `=>`
-        const before = src.slice(Math.max(0, i - 24), i);
-        if (/=>\s*$/.test(before)) {
-          declId++;
-          sawTopBoundary = false;
-        }
+        declId++;
+        sawTopBoundary = false;
       }
       parenDepth++;
     } else if (ch === ")") {
       parenDepth = Math.max(0, parenDepth - 1);
     } else if (ch === ";" && braceDepth === 0 && parenDepth === 0) {
+      sawTopBoundary = true;
+    } else if (ch === "\n" && braceDepth === 0 && parenDepth === 0 && /^[A-Za-z_$@]/.test(src[i + 1] || "") && !/[=,([{+\-*/?:&|.!]\s*$/.test(src.slice(Math.max(0, i - 8), i))) {
+      // ASI (Prettier `semi: false`): a column-0 statement after a complete one starts a new declaration.
       sawTopBoundary = true;
     } else if (ch === "=" && src[i + 1] === ">" && braceDepth === 0 && parenDepth === 0 && sawTopBoundary) {
       // Handle `const X = () => <div...>`
@@ -15267,11 +15765,19 @@ function computeJsTopDeclIds(src, markupCtx, openTags) {
 // `display:none` / `visibility` only; stylesheet- or script-driven hiding is not decided here.
 function a11yInlineRenderState(byBase) {
   const hiddenAttr = byBase.get("hidden");
-  const style = (getStaticStringAttr(byBase.get("style")) || "").toLowerCase();
+  const styleAttr = byBase.get("style");
+  const style = (getStaticStringAttr(styleAttr) || "").toLowerCase();
   const vis = /(?:^|;)\s*visibility\s*:\s*(hidden|collapse|visible)\b/.exec(style);
+  // A literal style object (`style={{ display: "none" }}`, Vue `:style="{ display: 'none' }"`): only a key whose value is
+  // the literal itself counts; `display: open ? "block" : "none"` stays unknown.
+  const obj = styleAttr && styleAttr.isDynamic && typeof styleAttr.expr === "string" && /^\s*\{[\s\S]*\}\s*$/.test(styleAttr.expr) ? styleAttr.expr : "";
+  const objVis = obj ? /[{,]\s*["']?visibility["']?\s*:\s*(["'])(hidden|collapse|visible)\1\s*(?=[,}])/.exec(obj) : null;
   return {
-    displayNone: Boolean(hiddenAttr && !isAttrExplicitlyFalse(hiddenAttr)) || /(?:^|;)\s*display\s*:\s*none\b/.test(style),
-    visibility: vis ? (vis[1] === "visible" ? "visible" : "hidden") : null,
+    displayNone:
+      Boolean(hiddenAttr && !isAttrExplicitlyFalse(hiddenAttr)) ||
+      /(?:^|;)\s*display\s*:\s*none\b/.test(style) ||
+      (obj !== "" && /[{,]\s*["']?display["']?\s*:\s*(["'])none\1\s*(?=[,}])/.test(obj)),
+    visibility: vis ? (vis[1] === "visible" ? "visible" : "hidden") : objVis ? (objVis[2] === "visible" ? "visible" : "hidden") : null,
   };
 }
 
@@ -15534,12 +16040,363 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
   return state;
 }
 
+// Component attribute forwarding (dsaf/a11y-no-duplicate-id, dsaf/a11y-aria-roles). `id` or `role` written on a framework
+// component (`<Framework id="react">`, `<UChatMessage role="user">`) is a prop: it reaches the DOM only if the component
+// renders it. The resolver reads the component's own source when it can find it (a definition in the same file, or a
+// relative / tsconfig-`paths` import of a .tsx/.jsx/.vue/.svelte/.astro file inside the repo) and answers:
+//   true   the source can put the attribute on an element (a spread, `$attrs`, Vue attribute fallthrough, a bound `id=`)
+//   false  the source has markup and none of those, so the attribute never reaches the DOM
+//   null   no source was found (a package, a barrel re-export, a dotted member such as `FormControl.Caption`, auto-imports)
+// ponytail: forwarding is a textual test over the whole component source, so a component that binds the attribute on one
+// branch and not another counts as forwarding, and a spread anywhere counts too. That errs towards reporting.
+const A11Y_COMPONENT_EXTS = [".tsx", ".jsx", ".vue", ".svelte", ".astro", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
+const A11Y_PASCAL_TAG_RE = /^[A-Z][\w$]*$/;
+
+function escapeRegExpA11y(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** JSON with comments and trailing commas (tsconfig.json) -> object, or null. Strings are kept whole (`"@/*"`). */
+function parseJsoncLoose(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      const e = text.indexOf("*/", i + 2);
+      i = e === -1 ? text.length : e + 1;
+    } else out += c;
+  }
+  try {
+    return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+  } catch {
+    return null;
+  }
+}
+
+/** The source text of the top-level declaration of `name` (function or const/let), up to the next column-0 statement. */
+function extractTopLevelComponentDef(text, name) {
+  const esc = escapeRegExpA11y(name);
+  const re = new RegExp(`(?:^|\\n)(?:export[ \\t]+(?:default[ \\t]+)?)?(?:(?:async[ \\t]+)?function[ \\t]*\\*?[ \\t]*${esc}(?![\\w$])|(?:const|let|var)[ \\t]+${esc}(?![\\w$]))`);
+  const m = re.exec(text);
+  if (!m) return null;
+  const start = m.index + (text[m.index] === "\n" ? 1 : 0);
+  const endRe = /\n(?=[^\s})\]])/g;
+  endRe.lastIndex = m.index + m[0].length;
+  const e = endRe.exec(text);
+  return text.slice(start, e ? e.index : text.length);
+}
+
+/** The default-exported component of a JS/TS module, as source text; null when it is not defined in that file. */
+function extractDefaultExportDef(text) {
+  const fn = /(?:^|\n)export[ \t]+default[ \t]+(?:async[ \t]+)?function\b/.exec(text);
+  if (fn) {
+    const start = fn.index + (text[fn.index] === "\n" ? 1 : 0);
+    const endRe = /\n(?=[^\s})\]])/g;
+    endRe.lastIndex = fn.index + fn[0].length;
+    const e = endRe.exec(text);
+    return text.slice(start, e ? e.index : text.length);
+  }
+  const named = /(?:^|\n)export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*(?:\n|$)/.exec(text);
+  return named ? extractTopLevelComponentDef(text, named[1]) : null;
+}
+
+/** Can this component source put `attr` on a DOM element? true / false; null when it has no markup to judge. */
+function componentSourceForwardsAttr(text, attr, kind) {
+  if (!/<\/[A-Za-z]|\/>/.test(text)) return null;
+  const a = escapeRegExpA11y(attr);
+  if (kind === "vue") {
+    // A declared prop is not a fallthrough attribute: it reaches the DOM only through an explicit binding. Anything else
+    // falls through onto the root element unless the component sets `inheritAttrs: false` (then only `$attrs` carries it).
+    const script = (text.match(/<script\b[\s\S]*?<\/script>/gi) || []).join("\n");
+    // (`props.role` read anywhere also proves a declared prop: Vue's props object holds declared props only.)
+    const declaredProp =
+      (/\bdefineProps\b|\bprops\s*:/.test(script) && new RegExp(`(?:^|[\\s{;,])${a}\\??\\s*:`).test(script)) ||
+      new RegExp(`(?<![\\w$.])(?:\\$props|props|_props)\\.${a}(?![\\w$])`).test(text);
+    if (declaredProp) {
+      if (/\buseForwardProps(?:Emits)?\b/.test(script)) return true;
+      if (/\bv-bind\s*=\s*"\s*(?:\$props|props|_props)\s*"|\bv-bind\s*=\s*"\{[^"]*\.\.\.\s*(?:\$props|props|_props)\b(?!\.)/.test(text)) return true;
+    } else {
+      if (/\$attrs\b/.test(text)) return true;
+      if (!/\binheritAttrs\s*:\s*false\b/.test(text)) return true;
+    }
+    return new RegExp(`(?<![\\w$.-])(?::|v-bind:)${a}\\s*=`).test(text);
+  }
+  if (/\{\s*\.\.\./.test(text)) return true; // JSX / Astro / Svelte spread, or an object spread that may feed one
+  if (kind === "svelte" && /\$\$(?:restProps|props)\b/.test(text)) return true;
+  if (new RegExp(`(?<![\\w$.:-])${a}\\s*=\\s*(?:\\{|"[^"]*\\{|'[^']*\\{)`).test(text)) return true; // id={x}, id="a-{x}"
+  if (new RegExp(`(?<![\\w$.-])(?::|v-bind:)${a}\\s*=`).test(text)) return true; // Vue :id="x"
+  if (new RegExp(`<[A-Za-z][\\w.:-]*\\s(?:[^<>]*\\s)?\\{\\s*${a}\\s*\\}`).test(text)) return true; // Svelte / Astro shorthand <div {id}>
+  return false;
+}
+
+function makeComponentForwardResolver({ src, mdxRaw = null, filePath, fileDir }) {
+  const state = { followed: false };
+  const cache = new Map();
+  const isJsLike = /\.(?:[cm]?[jt]sx?|mdx)$/i.test(filePath || "");
+  let roots = null;
+  const repoRoots = () => {
+    if (roots) return roots;
+    roots = { pkg: null, top: null };
+    for (let cur = fileDir, lvl = 0; cur && lvl < 20; lvl++, cur = dirname(cur)) {
+      if (!roots.pkg && existsSync(join(cur, "package.json"))) roots.pkg = cur;
+      if (existsSync(join(cur, ".git"))) {
+        roots.top = cur;
+        break;
+      }
+      if (dirname(cur) === cur) break;
+    }
+    roots.top ||= roots.pkg;
+    return roots;
+  };
+  const inside = (abs) => {
+    const top = repoRoots().top;
+    if (!top) return false;
+    const rel = relative(top, abs);
+    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && !abs.split(/[\\/]/).includes("node_modules");
+  };
+  let aliasList = null; // [{ prefix, suffix, targets: [abs pattern] }] from the nearest tsconfig/jsconfig with `paths`
+  const aliases = () => {
+    if (aliasList) return aliasList;
+    aliasList = [];
+    const stop = repoRoots().top;
+    for (let cur = fileDir, lvl = 0; cur && lvl < 20; lvl++, cur = dirname(cur)) {
+      for (const cfgName of ["tsconfig.json", "jsconfig.json"]) {
+        const cfgPath = join(cur, cfgName);
+        if (!existsSync(cfgPath)) continue;
+        let cfg = null;
+        try {
+          if (lstatSync(cfgPath).size < 256_000) cfg = parseJsoncLoose(readFileSync(cfgPath, "utf8"));
+        } catch {}
+        const paths = cfg?.compilerOptions?.paths;
+        if (paths && typeof paths === "object") {
+          const base = resolve(cur, typeof cfg.compilerOptions.baseUrl === "string" ? cfg.compilerOptions.baseUrl : ".");
+          for (const [pat, targets] of Object.entries(paths)) {
+            if (!Array.isArray(targets)) continue;
+            const star = pat.indexOf("*");
+            aliasList.push({
+              prefix: star === -1 ? pat : pat.slice(0, star),
+              suffix: star === -1 ? "" : pat.slice(star + 1),
+              exact: star === -1,
+              targets: targets.filter((t) => typeof t === "string").map((t) => resolve(base, t)),
+            });
+          }
+          return aliasList;
+        }
+      }
+      if (cur === stop || dirname(cur) === cur) break;
+    }
+    return aliasList;
+  };
+  const resolveSpec = (spec) => {
+    let bases = [];
+    if (/^\.\.?\//.test(spec)) bases = [resolve(fileDir, spec)];
+    else {
+      for (const al of aliases()) {
+        if (al.exact ? spec === al.prefix : spec.startsWith(al.prefix) && spec.endsWith(al.suffix) && spec.length >= al.prefix.length + al.suffix.length) {
+          const mid = al.exact ? "" : spec.slice(al.prefix.length, spec.length - al.suffix.length);
+          bases = al.targets.map((t) => t.replace("*", mid));
+          break;
+        }
+      }
+    }
+    for (const b of bases) {
+      for (const suffix of ["", ...A11Y_COMPONENT_EXTS]) {
+        const cand = b + suffix;
+        if (!/\.(?:[jt]sx?|vue|svelte|astro)$/i.test(cand)) continue;
+        try {
+          if (existsSync(cand) && lstatSync(cand).isFile() && inside(cand)) return cand;
+        } catch {}
+      }
+    }
+    return null;
+  };
+  // MDX blanks its ESM lines out of the scanned text, so they are read from the original file (line-start `import` only).
+  const importSrc = typeof mdxRaw === "string" ? mdxRaw.split("\n").map((l) => (/^import\b/.test(l) ? l : "")).join("\n") : src;
+  const importOf = (name) => {
+    const esc = escapeRegExpA11y(name);
+    const def = new RegExp(`\\bimport\\s+${esc}\\s*(?:,\\s*\\{[^}]*\\})?\\s+from\\s*["']([^"']+)["']`).exec(importSrc);
+    if (def) return { spec: def[1], imported: "default" };
+    const re = /\bimport\s*(?:type\s+)?(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
+    let m;
+    while ((m = re.exec(importSrc)) !== null) {
+      for (const part of m[1].split(",")) {
+        const pm = /^\s*(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+        if (pm && (pm[2] || pm[1]) === name) return { spec: m[2], imported: pm[1] };
+      }
+    }
+    return null;
+  };
+  const lookup = (name, attr) => {
+    if (isJsLike) {
+      const local = extractTopLevelComponentDef(src, name);
+      if (local && !/^(?:export\s+)?import\b/.test(local)) return componentSourceForwardsAttr(local, attr, "jsx");
+    }
+    if (!fileDir) return null;
+    const imp = importOf(name);
+    if (!imp) return null;
+    state.followed = true; // the verdict now depends on another file, found or not
+    const abs = resolveSpec(imp.spec);
+    if (!abs) return null;
+    let text;
+    try {
+      if (lstatSync(abs).size > 256_000) return null;
+      text = stripCommentsPreservingLines(readFileSync(abs, "utf8"), { filePath: abs });
+    } catch {
+      return null;
+    }
+    const kind = /\.vue$/i.test(abs) ? "vue" : /\.svelte$/i.test(abs) ? "svelte" : /\.astro$/i.test(abs) ? "astro" : /\.[jt]sx$/i.test(abs) ? "jsx" : null;
+    if (!kind) return null; // a .ts/.js barrel or helper: the component is somewhere else
+    if (kind !== "jsx") return imp.imported === "default" ? componentSourceForwardsAttr(text, attr, kind) : null;
+    const def = imp.imported === "default" ? extractDefaultExportDef(text) : extractTopLevelComponentDef(text, imp.imported);
+    return def ? componentSourceForwardsAttr(def, attr, "jsx") : null;
+  };
+  state.forwards = (rawTag, attr) => {
+    if (!A11Y_PASCAL_TAG_RE.test(rawTag)) return null;
+    const key = `${rawTag}\u0000${attr}`;
+    if (!cache.has(key)) cache.set(key, lookup(rawTag, attr));
+    return cache.get(key);
+  };
+  return state;
+}
+
+/** A framework component tag (`<Framework>`, `<FormControl.Caption>`), as opposed to a native or custom (kebab) element. */
+function isA11yFrameworkComponent(nd) {
+  return !nd.isNative && nd.tag !== "" && /^[A-Z]/.test(String(nd.rawTag || ""));
+}
+
+// Storybook stories (`*.stories.*`, `*.story.*`) and Figma Code Connect files: each top-level declaration (story export,
+// `figma.connect(...)` call) renders on its own, so document-level checks (duplicate ids, landmark names) are scoped per
+// declaration there. Plain modules keep one scope: module-level constants such as icons can render side by side.
+const A11Y_STORY_FILE_RE = /\.(?:stories|story)\.[cm]?[jt]sx?$/i;
+const A11Y_FIGMA_CONNECT_RE = /\bfigma\.connect\s*\(/;
+
+// dsaf/a11y-no-autofocus: autofocus that is not a page-load focus jump.
+//  - forwarding: the value is the component's own prop (`autoFocus={autoFocus}`, `autoFocus={autoFocus && i === 0}`,
+//    `:autofocus="props.autofocus"`), so the consumer decides, and a hard-coded `autoFocus` at the call site is reported there;
+//  - a just-opened surface: inside a native `<dialog>`, `role="dialog|alertdialog"`, `aria-modal="true"`, a component named
+//    like a dialog, popover, menu, drawer or palette, or the swapped-in branch of an editing/open toggle. Moving focus into
+//    the surface the user just opened is what the APG dialog and menu patterns ask for.
+const A11Y_AUTOFOCUS_PROP_RE = /^\s*(?:(?:props|\$props|this\.props)\.[A-Za-z_$][\w$]*|autoFocus|autofocus)\s*(?:&&[\s\S]*)?$/;
+const A11Y_TRANSIENT_COMPONENT_RE = /(?:Dialog|Modal|Popover|Popup|Dropdown|Drawer|Sheet|Slideover|Menu|Palette|Combobox)$/;
+const A11Y_TRANSIENT_GUARD_RE = /(?:^|[^A-Za-z])(?:is|show|set)?(?:edit|editing|open|opened|show|showing|visible|expanded|renaming|adding|creating)(?:$|[^a-z])/i;
+
+/** The conditional that mounts `nd`, when `nd` is the root element of a `{cond && ...}` or `{cond ? ... : ...}` branch. */
+function a11yBranchGuard(nd, src) {
+  if (!nd.parent) return null;
+  const siblings = nd.parent.children;
+  const k = siblings.indexOf(nd);
+  const prev = k > 0 ? siblings[k - 1] : null;
+  const from = prev ? Math.max(prev.closeEnd, prev.end) : nd.parent.end;
+  const pre = src.slice(Math.max(from, nd.start - 400), nd.start);
+  const and = /\{\s*([^{}]*?)\s*&&\s*\(?\s*$/.exec(pre);
+  if (and) return { kind: "and", cond: and[1].trim(), at: nd.start - pre.length + and.index };
+  const then = /\{\s*([^{}]*?)\s*\?\s*\(?\s*$/.exec(pre);
+  if (then) return { kind: "then", cond: then[1].trim(), at: nd.start - pre.length + then.index };
+  if (prev && prev.branchGuard && prev.branchGuard.kind === "then" && /^\s*\)?\s*:\s*\(?\s*$/.test(pre)) {
+    return { kind: "else", cond: prev.branchGuard.cond, at: prev.branchGuard.at };
+  }
+  return null;
+}
+
+/** Two branch guards that can never both hold: the arms of one ternary, or `x === "a" &&` next to `x === "b" &&`. */
+function a11yGuardsExclusive(g1, g2) {
+  if (!g1 || !g2) return false;
+  if (g1.kind !== "and" && g2.kind !== "and") return g1.at === g2.at && g1.kind !== g2.kind;
+  if (g1.kind === "and" && g2.kind === "and") {
+    const eq = /^([A-Za-z_$][\w$.]*)\s*===?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)$/;
+    const a = eq.exec(g1.cond);
+    const b = eq.exec(g2.cond);
+    return Boolean(a && b && a[1] === b[1] && a[2].slice(1, -1) !== b[2].slice(1, -1) && a[2] !== b[2]);
+  }
+  return false;
+}
+
+/** Branch guards of `nd` and its ancestors (nearest first). */
+function a11yGuardChain(nd) {
+  const out = [];
+  for (let cur = nd; cur; cur = cur.parent) if (cur.branchGuard) out.push(cur.branchGuard);
+  return out;
+}
+
+function a11yInTransientSurface(nd) {
+  for (let cur = nd; cur; cur = cur.parent) {
+    if (cur.isNative) {
+      if (cur.tag === "dialog") return true;
+      const role = (getStaticStringAttr(cur.byBase.get("role")) || "").trim().toLowerCase();
+      if (role === "dialog" || role === "alertdialog") return true;
+      if (isAttrAriaTrue(cur.byBase.get("aria-modal"))) return true;
+    } else if (String(cur.rawTag || "").split(/[.:]/).some((seg) => A11Y_TRANSIENT_COMPONENT_RE.test(seg))) {
+      return true;
+    }
+    const g = cur.branchGuard;
+    if (g && g.kind !== "else" && A11Y_TRANSIENT_GUARD_RE.test(g.cond)) return true;
+  }
+  return false;
+}
+
+/** An inline click handler that only cancels the default action or propagation (`e => { if (...) e.preventDefault() }`). */
+function a11yClickOnlyCancels(attr) {
+  if (!attr || !attr.isDynamic || typeof attr.expr !== "string") return false;
+  const m = /^\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|([A-Za-z_$][\w$]*))\s*=>\s*([\s\S]*)$/.exec(attr.expr);
+  if (!m) return false;
+  const p = escapeRegExpA11y(m[1] || m[2]);
+  let body = m[3];
+  // Drop `if (<condition>)` heads (balanced), then the cancel calls themselves; nothing else may remain.
+  for (let i = body.search(/\bif\s*\(/); i !== -1; i = body.search(/\bif\s*\(/)) {
+    const open = body.indexOf("(", i);
+    const close = findBalancedDelimEndSimple(body, open, "(", ")", false);
+    if (close === -1) return false;
+    body = body.slice(0, i) + body.slice(close + 1);
+  }
+  body = body.replace(new RegExp(`(?<![\\w$.])${p}\\s*\\.\\s*(?:preventDefault|stopPropagation|stopImmediatePropagation)\\s*\\(\\s*\\)`, "g"), "");
+  return /^[\s{};]*$/.test(body) && new RegExp(`(?<![\\w$.])${p}\\s*\\.`).test(m[3]);
+}
+
+// Open Graph image templates (ci-report.mjs isOgTemplateFile, imageResponseSpans) are rasterised to a PNG and never
+// reach a browser DOM, so DOM accessibility rules do not apply to them.
+
+// dsaf/a11y-landmark-main: an SPA shell (`<div id="root"></div>` plus scripts, `%sveltekit.body%`) is a mount point, not
+// the page: the app mounted into it decides whether a `<main>` exists, so the shell alone is not judged.
+const A11Y_MOUNT_PLACEHOLDER_RE = /%sveltekit\.body%|<!--\s*(?:app-html|ssr-outlet|app)\s*-->|\{\{\s*APP\s*\}\}/g;
+function a11yIsSpaMountShell(body, src) {
+  if (!body || body.closeStart <= body.end) return false;
+  const inner = src.slice(body.end, body.closeStart);
+  let mount = A11Y_MOUNT_PLACEHOLDER_RE.test(inner);
+  A11Y_MOUNT_PLACEHOLDER_RE.lastIndex = 0;
+  const chars = inner.replace(A11Y_MOUNT_PLACEHOLDER_RE, (s) => " ".repeat(s.length)).split("");
+  const mask = (s, e) => {
+    for (let i = Math.max(0, s - body.end); i < Math.min(chars.length, e - body.end); i++) chars[i] = " ";
+  };
+  const stack = [...body.children];
+  while (stack.length > 0) {
+    const ch = stack.pop();
+    if (ch.isNative && /^(?:script|noscript|template|style|link|meta)$/.test(ch.tag)) {
+      mask(ch.start, Math.max(ch.end, ch.closeEnd));
+      continue;
+    }
+    if (!ch.isNative || ch.hasSpread) return false; // a component or spread renders content of its own
+    if (ch.byBase.has("id") && ch.children.length === 0) mount = true;
+    mask(ch.start, ch.end);
+    if (ch.closeEnd > ch.closeStart) mask(ch.closeStart, ch.closeEnd);
+    stack.push(...ch.children);
+  }
+  return mount && chars.join("").trim() === "";
+}
+
 // scanStaticA11yFindings driver: the per-element static a11y checks over the node tree, in document order (inline
 // rules and rule-module element visitors). Updates prevHeadingScope, prevHeadingLevel and hasMainLandmark on a11yScan.
 function checkA11yNodes(a11yScan) {
-  const { allowJsxForFile, braceExprs, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, unknown, visitRuleElement } = a11yScan;
+  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement } = a11yScan;
   for (const nd of nodes) {
-    if (nd.inRawScript || nd.tag === "") continue;
+    if (nd.inRawScript || nd.tag === "" || nd.inOgTemplate) continue;
     const { tag, byBase, hasSpread, isNative } = nd;
     const ariaHiddenAttr = byBase.get("aria-hidden");
     const isAriaHidden = isAttrAriaTrue(ariaHiddenAttr);
@@ -15571,20 +16428,31 @@ function checkA11yNodes(a11yScan) {
     }
 
     // 18. dsaf/a11y-no-duplicate-id
+    // On a framework component `id` is a prop: a component whose source shows it never renders `id` is left out; one whose
+    // source was not found is still compared (most design-system components forward `id`), and the message says so.
+    // In story files the ids are compared per story export, and copies in provably exclusive branches are not duplicates.
     const idAttr = byBase.get("id");
     const staticId = getStaticStringAttr(idAttr);
-    if (staticId !== null && staticId.trim().length > 0) {
+    const idForward = isA11yFrameworkComponent(nd) ? componentForwards(nd.rawTag, "id") : true;
+    if (staticId !== null && staticId.trim().length > 0 && idForward !== false) {
       const cleanId = staticId.trim();
-      const prevIdNode = seenIds.get(cleanId);
+      const idKey = storyScoped ? `${declScopes.get(nd.start) ?? 0}\u0000${cleanId}` : cleanId;
+      const prevIdNodes = seenIds.get(idKey) || [];
+      const guards = a11yGuardChain(nd);
+      const prevIdNode = prevIdNodes.find((p) => !a11yGuardChain(p).some((g1) => guards.some((g2) => a11yGuardsExclusive(g1, g2))));
       if (prevIdNode) {
+        const unresolved = [nd, prevIdNode].find((x) => isA11yFrameworkComponent(x) && x.idForward === null);
         pushA11y(
           nd,
           "dsaf/a11y-no-duplicate-id",
-          `Duplicate static \`id="${cleanId}"\` (first declared at line ${offsetToLine(nonStyleClean, prevIdNode.start)}).`,
+          `Duplicate static \`id="${cleanId}"\` (first declared at line ${offsetToLine(nonStyleClean, prevIdNode.start)}).` +
+            (unresolved ? ` \`<${unresolved.rawTag}>\` is a component whose source DSAF could not read, so this is a duplicate DOM id if it renders \`id\` on an element.` : ""),
           idAttr.offset
         );
       } else {
-        seenIds.set(cleanId, nd);
+        nd.idForward = idForward;
+        prevIdNodes.push(nd);
+        seenIds.set(idKey, prevIdNodes);
       }
     }
 
@@ -15611,7 +16479,8 @@ function checkA11yNodes(a11yScan) {
     // 9. dsaf/a11y-no-autofocus
     const autoFocusAttr = byBase.get("autofocus");
     if (autoFocusAttr && !(isAttrExplicitlyFalse(autoFocusAttr) && !(isMarkupSfc && autoFocusAttr.kind === "string"))) {
-      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr))) {
+      const forwardsOwnProp = autoFocusAttr.isDynamic && typeof autoFocusAttr.expr === "string" && A11Y_AUTOFOCUS_PROP_RE.test(autoFocusAttr.expr);
+      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr)) && !forwardsOwnProp && !a11yInTransientSurface(nd)) {
         pushA11y(
           nd,
           "dsaf/a11y-no-autofocus",
@@ -15623,7 +16492,8 @@ function checkA11yNodes(a11yScan) {
 
     // 10. dsaf/a11y-aria-roles
     // An empty role is ignored by browsers; a token list is valid when at least one token is (fallback roles).
-    if (roleAttr && staticRoleRaw !== null && !notRendered) {
+    // On a framework component `role` is a prop (`<UChatMessage role="assistant">`): judged only when its source forwards it.
+    if (roleAttr && staticRoleRaw !== null && !notRendered && (!isA11yFrameworkComponent(nd) || componentForwards(nd.rawTag, "role") === true)) {
       if (roleTokens.length > 0 && !primaryRole && !roleTokens.some((rt) => A11Y_EXTENSION_ARIA_ROLE_RE.test(rt))) {
         pushA11y(
           nd,
@@ -15803,7 +16673,8 @@ function checkA11yNodes(a11yScan) {
 
     // 6. dsaf/a11y-click-events-have-key-events
     if (A11Y_NON_INTERACTIVE_TAGS.has(tag) && !hasSpread && !isAriaHidden && !isPresRole) {
-      const hasClick = Boolean(byBase.get("onclick"));
+      // A handler that only cancels navigation or propagation (`e => { if (...) e.preventDefault() }`) activates nothing.
+      const hasClick = Boolean(byBase.get("onclick")) && !a11yClickOnlyCancels(byBase.get("onclick"));
       if (hasClick) {
         const hasKey = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
         if (!hasKey) {
@@ -16124,7 +16995,40 @@ function isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDo
   return checkStrippedTextOrExpr(chars.join(""));
 }
 
-function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null }) {
+// dsaf/a11y-landmark-unique over one page's `<nav>` landmarks: flag the first unlabelled-or-duplicate one after the first.
+function reportNavLandmarkNames(navNodes, pushA11y) {
+  if (navNodes.length > 1) {
+    const seenNavLabels = new Set();
+    let flaggedNav = false;
+    for (const nav of navNodes) {
+      const lblAttr = nav.byBase.get("aria-label");
+      const lblByAttr = nav.byBase.get("aria-labelledby");
+      if (lblAttr?.isDynamic || lblByAttr?.isDynamic) continue;
+      const lbl = getStaticStringAttr(lblAttr);
+      const lblBy = getStaticStringAttr(lblByAttr);
+      const nameKey = lbl && lbl.trim() ? `l:${lbl.trim().toLowerCase()}` : lblBy && lblBy.trim() ? `id:${lblBy.trim()}` : "";
+      if (!nameKey || seenNavLabels.has(nameKey)) {
+        if (!flaggedNav) {
+          // Flag the 2nd+ unlabeled/duplicate navigation landmark
+          if (!nameKey && seenNavLabels.size === 0 && nav === navNodes[0]) {
+            seenNavLabels.add("");
+            continue;
+          }
+          pushA11y(
+            nav,
+            "dsaf/a11y-landmark-unique",
+            "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names."
+          );
+          flaggedNav = true;
+        }
+      } else {
+        seenNavLabels.add(nameKey);
+      }
+    }
+  }
+}
+
+function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null }) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return;
   let openTags = rawOpenTags;
@@ -16293,6 +17197,16 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
+  // Conditional mounting (`{cond && <x/>}`, `{cond ? <a/> : <b/>}`), in document order so an else arm can see its then arm.
+  if (braceExprs || allowJsxForFile) {
+    for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
+  }
+  // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
+  if (isOgTemplateFile(filePath || "")) return false;
+  if (allowJsxForFile && nonStyleClean.includes("ImageResponse")) {
+    const ogSpans = imageResponseSpans(nonStyleClean);
+    for (const nd of nodes) if (ogSpans.some(([a, b]) => nd.start > a && nd.start < b)) nd.inOgTemplate = true;
+  }
 
   // Helper: check if subtree has accessible text, dynamic {expr}/{{expr}}, or accessible child
   const getInnerRawSlice = (nd) => (nd.isVoid || nd.closeStart <= nd.end ? "" : nonStyleClean.slice(nd.end, nd.closeStart));
@@ -16451,7 +17365,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 
   const visitRuleElement = elementVisitor({ filePath, findings, lineOf: (offset) => offsetToLine(nonStyleClean, offset), hasTextContent: hasNonEmptyTextOrExpr });
   const seenIds = new Map();
-  const declScopes = !isMarkupSfc && headingCandidateCount >= 2 ? computeJsTopDeclIds(nonStyleClean, markupCtx, openTags) : null;
+  const storyScoped = !isMarkupSfc && (A11Y_STORY_FILE_RE.test(filePath || "") || A11Y_FIGMA_CONNECT_RE.test(nonStyleClean));
+  const declScopes = !isMarkupSfc && (headingCandidateCount >= 2 || storyScoped) ? computeJsTopDeclIds(nonStyleClean, markupCtx, openTags) : null;
+  const componentResolver = makeComponentForwardResolver({ src: nonStyleClean, mdxRaw, filePath, fileDir: follow ? fileDir : null });
 
   let docHtmlNode = null;
   let docHeadNode = null;
@@ -16468,6 +17384,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   const a11yScan = {
     allowJsxForFile,
     braceExprs,
+    componentForwards: componentResolver.forwards,
     declScopes,
     getInnerRawSlice,
     hasAccessibleChildName,
@@ -16483,6 +17400,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     nonStyleClean,
     pushA11y,
     seenIds,
+    storyScoped,
     unknown,
     visitRuleElement,
     prevHeadingScope: null,
@@ -16503,7 +17421,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   }
 
   // 25. dsaf/a11y-landmark-unique
-  if (docHtmlNode && !docHtmlNode.hasSpread && !a11yScan.hasMainLandmark) {
+  if (docHtmlNode && !docHtmlNode.hasSpread && !a11yScan.hasMainLandmark && !(isHtmlDocFile && a11yIsSpaMountShell(docBodyNode, nonStyleClean))) {
     const bodyHasDynChildren =
       docBodyNode &&
       ((braceExprs || allowJsxForFile) && /\{[^}]*[A-Za-z0-9_$][^}]*\}/.test(getInnerRawSlice(docBodyNode)) ||
@@ -16520,36 +17438,15 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       });
     }
   }
-  if (navNodes.length > 1) {
-    const seenNavLabels = new Set();
-    let flaggedNav = false;
-    for (const nav of navNodes) {
-      const lblAttr = nav.byBase.get("aria-label");
-      const lblByAttr = nav.byBase.get("aria-labelledby");
-      if (lblAttr?.isDynamic || lblByAttr?.isDynamic) continue;
-      const lbl = getStaticStringAttr(lblAttr);
-      const lblBy = getStaticStringAttr(lblByAttr);
-      const nameKey = lbl && lbl.trim() ? `l:${lbl.trim().toLowerCase()}` : lblBy && lblBy.trim() ? `id:${lblBy.trim()}` : "";
-      if (!nameKey || seenNavLabels.has(nameKey)) {
-        if (!flaggedNav) {
-          // Flag the 2nd+ unlabeled/duplicate navigation landmark
-          if (!nameKey && seenNavLabels.size === 0 && nav === navNodes[0]) {
-            seenNavLabels.add("");
-            continue;
-          }
-          pushA11y(
-            nav,
-            "dsaf/a11y-landmark-unique",
-            "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names."
-          );
-          flaggedNav = true;
-        }
-      } else {
-        seenNavLabels.add(nameKey);
-      }
-    }
+  // In story files each story export is its own page, so navigation landmarks are compared per export.
+  const navGroups = new Map();
+  for (const nav of navNodes) {
+    const key = storyScoped ? declScopes.get(nav.start) ?? 0 : 0;
+    if (!navGroups.has(key)) navGroups.set(key, []);
+    navGroups.get(key).push(nav);
   }
-  return Boolean(refResolver && refResolver.followed);
+  for (const group of navGroups.values()) reportNavLandmarkNames(group, pushA11y);
+  return Boolean((refResolver && refResolver.followed) || componentResolver.followed);
 }
 
 // B7: Lit `html\`...\`` templates are markup. Returns one projection per template (nested ones included) in the Vue
@@ -16740,7 +17637,8 @@ function scanDialectContent(raw, filePath, options, ext) {
   const less = ext === ".less" ? projectLessAsScss(raw, { blankVarDefs: true }) : null;
   const text = less ? less.text : ext === ".mdx" ? projectMdxAsAstro(raw) : String(raw || "");
   const alias = `${filePath}${DIALECT_SCAN_EXT.get(ext)}`;
-  const res = scanUiContent(text, alias, options);
+  // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
+  const res = scanUiContent(text, alias, ext === ".mdx" ? { ...options, mdxRaw: String(raw || "") } : options);
   for (const key of ["active", "waived", "unusedIgnores"]) {
     for (const f of Array.isArray(res[key]) ? res[key] : []) {
       if (!f || typeof f !== "object") continue;
@@ -17398,6 +18296,19 @@ function createJsExprScanHelpers(allowJsxForFile) {
   };
 }
 
+// dsaf/no-outline-none-naked: `outline: 1px solid transparent` is the Windows High Contrast technique (the outline is
+// invisible until forced colours paint it), not a removal, when it sits inside `@media (forced-colors: active)` or on
+// a rule without any focus state (base, `:hover`, `[data-active]`). A focus rule whose only outline is transparent
+// still fails. Every removal of the block must be such a transparent outline.
+function isHcmTransparentOutline(removals, selector, blk) {
+  if (!Array.isArray(removals) || removals.length === 0) return false;
+  if (!removals.every((r) => /^outline(?:-color)?$/.test(r.prop) && /(?<![\w-])transparent(?![\w-])/i.test(r.value) && !/(?<![\w.-])(?:none|0)(?![\w.%-])/i.test(r.value))) return false;
+  if ((blk?.conditions || []).some((c) => /forced-colors\s*:\s*active/i.test(c))) return true;
+  // Outside forced-colors only a plain rest-state declaration: `!important` would also beat the focus outline.
+  if (removals.some((r) => /!\s*important/i.test(r.value) || r.important)) return false;
+  return !/(?<!\\):focus/i.test(stripNotPseudo(String(selector || "")));
+}
+
 // Floor checks on the declarations of one CSS rule block (used for stylesheet slices, CSS-in-JS templates and inline
 // style attributes). Returns the per-file checker bound to the file's text, path and findings sink.
 function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
@@ -17407,10 +18318,18 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
     const maskedBody = maskCssQuotedStringsPreservingLines(body);
     const cssDeclBody = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskedBody));
     // 1 & 2. Floor: transition: all & layout-reflow transitions (width, height, top, left) scoped inside declaration bodies
-    for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])transition(?:-property)?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))*)/gi)) {
+    const transDecls = [...cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])transition(?:-property)?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))*)/gi)];
+    for (const [ti, m] of transDecls.entries()) {
       const declOffset = baseOff + m.index;
       const strippedTrans = stripCssParens(m[1]);
-      if (cssTransitionTargetsAll(m[1], /^transition\s*:/i.test(m[0]))) {
+      const isShorthand = /^transition\s*:/i.test(m[0]);
+      // `transition: 80ms ease` followed in the same rule by `transition-property: color, ...` transitions only the
+      // listed properties: the later longhand overrides the `all` the shorthand implied. An explicit `all` still fails.
+      const narrowedLater =
+        isShorthand &&
+        !/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(strippedTrans) &&
+        transDecls.slice(ti + 1).some((n) => /^transition-property\s*:/i.test(n[0]) && !cssTransitionTargetsAll(n[1], false));
+      if (!narrowedLater && cssTransitionTargetsAll(m[1], isShorthand)) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, declOffset),
@@ -17435,7 +18354,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
 
     // 3. Floor: 100vw horizontal overflow trap (width / inline-size & CSS math functions; excludes @media & CSS custom prop names)
     for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])((?:min-|max-)?(?:width|inline-size))\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
-      if (cssValueHas100vw(m[2])) {
+      if (cssValueHas100vw(m[2]) && !cssMaxWidth100vwIsGutterCap(m[1], m[2]) && !(effSelector && cssBlockIsViewportLayer(body, effSelector))) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, baseOff + m.index),
@@ -17573,7 +18492,9 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const hasReplacement =
         hasVisibleFocusIndicator(focusBody, effSelector, borderSupp) ||
         hasFocusBackgroundIndicator(focusBody, effSelector, checkOpts?.siblingBlocks, blk) ||
-        (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk));
+        (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(effSelector, blk)) ||
+        isHcmTransparentOutline(outRemovals, effSelector, blk) ||
+        (typeof checkOpts?.relatedFocusIndicator === "function" && checkOpts.relatedFocusIndicator(effSelector, blk));
       if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
         findings.push({
           file: filePath,
@@ -17841,10 +18762,12 @@ export function scanUiContent(raw, filePath, options = {}) {
 
     // Non-CSS markup / JSX checks (with <style> blocks masked to prevent duplicate findings on @apply)
     if (!isStyle) {
+      const markupFloorStart = findings.length;
       Object.assign(ctx, scanTailwindFloor(ctx));
       if (ext === ".svelte") scanSvelteClassFloor(ctx);
       // 5b. CSS-in-JS templates, HTML style="...", JSX/Vue style={{...}} / :style, and Svelte style:* Floor checks
       scanStyleSurfacesFloor(ctx); // may update ctx.nonStyleClean; later phases read it from ctx
+      dropNegativeTabindexOutlineFindings(ctx, markupFloorStart);
       // 5. Floor: <video autoplay> without muted
       scanVideoAutoplayFloor(ctx);
     }
@@ -17876,6 +18799,55 @@ export function scanUiContent(raw, filePath, options = {}) {
   return finalizeScanResult(ctx);
 }
 
+// dsaf/no-outline-none-naked (markup): an element whose own tag carries a literal `tabindex="-1"` / `tabIndex={-1}`
+// is out of the tab order (a skip-link target, a chart node, an icon line), so dropping its outline hides no keyboard
+// focus. A removal finding is dropped when every tag on its line that removes the outline (class or inline style) is
+// such a tag. Native controls (a, button, input, select, textarea, summary), contenteditable and a computed tabindex
+// (`tabIndex={active ? 0 : -1}`, roving focus) keep the finding.
+const NEG_TABINDEX_RE = /(?<![\w-])tab[iI]ndex\s*=\s*(?:"\s*-1\s*"|'\s*-1\s*'|\{\s*-1\s*\}|-1(?![\w.]))/;
+const TAG_OUTLINE_REMOVAL_RE = /(?<![\w-])outline-(?:none|0|hidden)(?![\w-])|(?<![\w-])outline(?:-style|-width)?["']?\s*:\s*["'`]?\s*(?:none|0)(?![\w.%])/i;
+function dropNegativeTabindexOutlineFindings(ctx, fromIdx) {
+  const { findings } = ctx;
+  const tags = ctx.markupCtx?.openTags;
+  if (!Array.isArray(tags) || tags.length === 0) return;
+  if (!findings.slice(fromIdx).some((f) => f.ruleId === "dsaf/no-outline-none-naked")) return;
+  const text = String(ctx.nonStyleClean || "");
+  const lineStarts = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  const lineOf = (off) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const perLine = new Map(); // line -> { neg, other }
+  for (const t of tags) {
+    if (!t || !(t.end > t.start)) continue;
+    const tagText = text.slice(t.start, t.end);
+    if (!TAG_OUTLINE_REMOVAL_RE.test(tagText)) continue;
+    const neg =
+      NEG_TABINDEX_RE.test(tagText) &&
+      !/^(?:a|button|input|select|textarea|summary|iframe)$/i.test(String(t.tag || t.rawTag || "")) &&
+      !/contenteditable/i.test(tagText);
+    for (let l = lineOf(t.start), last = lineOf(t.end - 1); l <= last; l++) {
+      const e = perLine.get(l) || { neg: 0, other: 0 };
+      if (neg) e.neg++;
+      else e.other++;
+      perLine.set(l, e);
+    }
+  }
+  for (let i = findings.length - 1; i >= fromIdx; i--) {
+    const f = findings[i];
+    if (f.ruleId !== "dsaf/no-outline-none-naked") continue;
+    const e = perLine.get(f.line);
+    if (e && e.neg > 0 && e.other === 0) findings.splice(i, 1);
+  }
+}
+
 // Floor phase: declaration checks for every rule block of the stylesheet slices (the whole CSS/SCSS file, or the
 // <style> blocks of a markup file), with the focus-safety index that matches the slice scope.
 function scanCssSlicesFloor(ctx) {
@@ -17893,9 +18865,11 @@ function scanCssSlicesFloor(ctx) {
       : unscopedChecker;
 
     const pseudoFocusIndicator = createPseudoFocusIndicatorIndex(cssBlocks);
+    let relatedIndex = null;
+    const relatedFocusIndicator = (sel, blk) => (relatedIndex ||= createRelatedFocusIndicatorIndex(cssBlocks, { filePath: ctx.filePath }))(sel, blk);
     for (const blk of cssBlocks) {
       const effSelector = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, siblingBlocks: cssBlocks });
+      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, relatedFocusIndicator, siblingBlocks: cssBlocks });
     }
   }
 }
@@ -18376,7 +19350,7 @@ function createStyleValueExtractors(styleScan) {
         });
       }
     } else if (VW_WIDTH_KEYS.has(lowerKey)) {
-      if (cssValueHas100vw(rawVal)) {
+      if (cssValueHas100vw(rawVal) && !cssMaxWidth100vwIsGutterCap(lowerKey, rawVal)) {
         findings.push({
           file: filePath,
           line: offsetToLine(cleanComments, valOffset),
@@ -22632,6 +23606,7 @@ function scanReflexChecks(ctx) {
     REFLEX_HEX_RE.lastIndex = 0;
     for (const m of declColorSurface.matchAll(REFLEX_HEX_RE)) {
       hexSpansInFile.push([m.index, m.index + m[0].length]);
+      if (hardcodedColorExemption(cleanComments, m.index, m.index + m[0].length, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, m.index),
@@ -22720,6 +23695,7 @@ function scanReflexChecks(ctx) {
         }
         continue;
       }
+      if (hardcodedColorExemption(cleanComments, absIndex, absEnd, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, absIndex),
@@ -22944,6 +23920,7 @@ function scanMarkupWave1AndA11y(ctx) {
         fileDir: options.fileDir || null,
         follow: !options.litProjection, // a Lit projection has lost the script around the template
         unknown: unknownByRule,
+        mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
       });
       colLastLine = 0;
       findings.push(...a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex)));
@@ -23015,6 +23992,13 @@ function finalizeScanResult(ctx) {
       for (const [rid, n] of Object.entries(inner.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
     }
   }
+  // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs
+  // dropOgTemplateStyleFindings).
+  const keptFindings = dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath);
+  if (keptFindings !== findings) {
+    findings.length = 0;
+    for (const f of keptFindings) findings.push(f);
+  }
   // B7(b): present only when something was left unjudged, so results of files without such values keep their shape.
   const unknownExtra = { ...(Object.keys(unknownByRule).length > 0 ? { unknownValues: unknownByRule } : {}), ...(followedImports ? { followedImports: true } : {}) };
 
@@ -23045,6 +24029,7 @@ function finalizeScanResult(ctx) {
     profile: effectiveProfile,
     ruleSet: effectiveRuleSet,
     config: options.config,
+    ...(options.fileKindPath ? { fileKindPath: options.fileKindPath } : {}),
   });
   if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
     const metaKey = (x) => `${x.line}:${x.ruleId}:${x.targetRuleId || ""}`;
@@ -23230,7 +24215,11 @@ export function collectUiFiles(targetPath, options = {}) {
       noteSkipped(relFile, "unsupported-extension");
       return [];
     }
-    return [{ full: abs, rel: relFile }];
+    // A single file is listed by its name; its path in the repository says whether it is a story or example file.
+    const gitRoot = findGitRoot(dirname(abs));
+    const repoRel = gitRoot ? relative(gitRoot, abs).replace(/\\/g, "/") : "";
+    const kindPath = repoRel && !repoRel.startsWith("../") && !isAbsolute(repoRel) && repoRel !== relFile && fileKindOf(repoRel) ? repoRel : null;
+    return [{ full: abs, rel: relFile, ...(kindPath ? { kindPath } : {}) }];
   }
   if (!st.isDirectory()) throw new Error(`Target is not a regular file or directory: ${abs}`);
   const includeDemos = Boolean(options.includeDemos);
@@ -23741,8 +24730,16 @@ export function runHookStdin(rawStdin, options = {}) {
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
   const stdinHasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  // Story and example files (applyFileKindDemotion) are classified by the file's path in its repository.
+  const stdinKindPath = (() => {
+    if (!filePath) return "";
+    const root = findGitRoot(dirname(filePath)) || payloadCwd;
+    const rel = root ? relative(root, filePath).replace(/\\/g, "/") : "";
+    return rel && !rel.startsWith("../") && !isAbsolute(rel) ? rel : basename(filePath);
+  })();
+  const stdinFileKind = fileKindOf(stdinKindPath);
   const stdinHasTierTransform =
-    stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores);
+    stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores) || Boolean(stdinFileKind);
   const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
   const applySingleEdit = (baseStr, oldS, newS, replaceAll = false) => {
@@ -23874,6 +24871,7 @@ export function runHookStdin(rawStdin, options = {}) {
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
         companionIndexLoader: () => loadProjectStylesheets().rows,
+        ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
       };
       res = withCustomRuleFile(filePath, () =>
         appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
@@ -23925,6 +24923,7 @@ export function runHookStdin(rawStdin, options = {}) {
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
         companionIndexLoader: () => loadProjectStylesheets().rows,
+        ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
         ...(postExternalCss !== undefined
           ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
@@ -23941,6 +24940,7 @@ export function runHookStdin(rawStdin, options = {}) {
       gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
     }
     if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+    if (stdinFileKind) gatedActive = applyFileKindDemotion(gatedActive, { fileOf: () => stdinKindPath, config: cfg || null }).findings;
     if (waivers) {
       gatedActive = applyCentralWaivers(gatedActive, waivers, {
         allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
@@ -24449,6 +25449,7 @@ function scanOneTargetFile(f, ctx, state) {
         checkFile(f.full, {
           tier: ctx.tier,
           displayPath: f.rel,
+          ...(f.kindPath ? { fileKindPath: f.kindPath } : {}),
           reportUnusedIgnores: ctx.reportUnusedIgnores,
           externalCssBlocks: ctx.externalCssBlocks,
           companionIndex: ctx.companionIndex,
@@ -24689,8 +25690,9 @@ export function startCheckTarget(target, options = {}) {
   }
   const effectiveRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const hasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
+  // Story and example files lower their findings one level (applyFileKindDemotion), so their files are scanned at every tier.
   const hasTierTransform =
-    hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
+    hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores || files.some((f) => fileKindOf(f.kindPath || f.rel));
   const scanTier = hasTierTransform ? "all" : tier;
   // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
   // A single-file target reads the stylesheets of its project root (buildFileProjectCompanionIndex), so that it sees
@@ -24806,6 +25808,17 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
   let vendoredMoved = 0;
   if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored, { config: cfg }));
+  // Story and example files: Reflex findings one level lower (Floor too only with config lowerStoryFloor), after the
+  // profile, config and vendored levels. With `vendoredDetectOnly` (audit-pipeline.mjs) the caller lowers the merged
+  // findings of every scanner instead.
+  let fileKindRes = null;
+  if (!options.vendoredDetectOnly) {
+    const kindPathOf = new Map(files.filter((f) => f.kindPath).map((f) => [f.rel, f.kindPath]));
+    const fileOf = (f) => kindPathOf.get(f?.file) || f?.file;
+    fileKindRes = applyFileKindDemotion(allActive, { fileOf, config: cfg });
+    allActive = fileKindRes.findings;
+    allWaived = applyFileKindDemotion(allWaived, { fileOf, config: cfg }).findings;
+  }
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
@@ -24848,6 +25861,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
     // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
     ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
+    // Findings in story or example files: lowered, or kept at Floor (present only when there are some).
+    ...fileKindFilesSection(fileKindRes),
     // Single-file target: whether the stylesheets of its project root were read for companion classes (present only then).
     ...(projectStylesheets ? { projectStylesheets } : {}),
   };
@@ -25390,6 +26405,7 @@ function main() {
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
     if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (formatFileKindSummary(coverage)) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
     console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
@@ -25403,10 +26419,11 @@ function main() {
     // --changed-lines: gating findings first (stable sort), pre-existing ones after them.
     const textList = changedLinesSummary ? [...allActive].sort((a, b) => (a.scope === "pre-existing") - (b.scope === "pre-existing")) : allActive;
     for (const f of textList.slice(0, 30)) {
-      console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
+      console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.fileKindFrom ? ` (${escCtl(f.fileKind)} file: lowered from ${escCtl(f.fileKindFrom)})` : ""}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (formatFileKindSummary(coverage)) console.log(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage).replace(/^Story and example files: /, ""))}`);
     if (projectStylesheetsNote) console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);

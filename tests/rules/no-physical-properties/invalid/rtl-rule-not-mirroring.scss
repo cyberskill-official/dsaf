@@ -1,0 +1,13 @@
+// expect: 3
+// The rtl rule mirrors only the radius, and the two margins differ.
+:root[dir="rtl"] { --rtl: 1; }
+.input {
+  padding-left: 0.25rem;
+  :root[dir="rtl"] & {
+    border-radius: 0;
+  }
+}
+.item {
+  margin-left: auto;
+  margin-right: 0;
+}

@@ -1,0 +1,2 @@
+/* expect: 2 (the same stops as a mask, but painted as a background) */
+.paint { background-image: linear-gradient(75deg, #000 30%, rgb(0 0 0 / 0.65) 80%); }

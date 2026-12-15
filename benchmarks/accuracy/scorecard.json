@@ -1,6 +1,6 @@
 {
   "act": {
-    "dsafVersion": "2026.12.6",
+    "dsafVersion": "2026.12.10",
     "corpus": {
       "repo": "w3c/wcag-act-rules",
       "commit": "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d",
@@ -18,7 +18,7 @@
       "topBlockers": [
         {
           "rule": "dsaf/a11y-landmark-main",
-          "pages": 284
+          "pages": 283
         },
         {
           "rule": "dsaf/a11y-document-title",

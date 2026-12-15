@@ -1,0 +1,2 @@
+/* expect: 1 (the theme prefix adds nothing, but four compounds remain) */
+[data-theme="dark"] .page .main .card .title { color: var(--fg); }

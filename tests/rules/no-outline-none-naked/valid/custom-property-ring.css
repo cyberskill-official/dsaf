@@ -1,0 +1,17 @@
+/* The focus state switches a custom property that the border or box-shadow ring consumes. */
+@utility input {
+  outline-color: transparent;
+  --tw-ring-color: var(--color-surface-300);
+  box-shadow: 0 0 0 1px var(--tw-ring-color);
+  @variant focus {
+    --tw-ring-color: var(--color-primary-500);
+  }
+}
+.input {
+  border: 1px solid var(--input-bd);
+  &:focus,
+  &:focus-within {
+    outline: none;
+    --input-bd: var(--input-bd-focus);
+  }
+}

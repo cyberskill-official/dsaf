@@ -1,0 +1,4 @@
+/* expect: 2 */
+/* 1rem is about one scrollbar, and an added length makes the cap wider than the viewport. */
+.menu { max-width: calc(100vw - 1rem); }
+.wide { max-width: calc(100vw + 10px); }

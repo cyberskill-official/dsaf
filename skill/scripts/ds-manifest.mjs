@@ -1160,6 +1160,15 @@ export function renderDsManifestMarkdown(manifest) {
   return lines.join("\n");
 }
 
+// dsaf/component-parity-gap: folders of a docs site, sandbox, playground or example app; their components are not the DS.
+const PARITY_NON_DS_SEGMENT_RE = /\/(?:www|website|site|docs?|documentation|sandbox(?:es)?|playgrounds?|examples?|demos?|stories|storybook|e2e|templates?)\//i;
+// Folders whose files are never DS components: test fixtures and mocks, internal helpers, hooks.
+const PARITY_NOT_COMPONENT_SEGMENT_RE = /\/(?:__tests__|__mocks__|mocks?|__fixtures__|fixtures|tests?|internal|hooks|utils?|helpers?)\//i;
+// Families judged per repository: DS package sources are ranked first, so app folders only fill what is left.
+const PARITY_MAX_COMPONENTS = 200;
+// An agent index: `llms.txt` / `llms-full.txt` as a file, or served by a framework route (`app/(llms)/llms.txt/route.ts`).
+const LLMS_FILE_OR_ROUTE_RE = /(?:^|\/)llms(?:-full)?\.txt(?:\/route\.[cm]?[jt]sx?)?$/i;
+
 /**
  * Audit 5-way Mode S component parity across Component / Story / Test / Docs / AI-Manifest
  * (`dsaf/component-parity-gap`, Reflex). Context-gated to Mode S unless `opts.force === true`.
@@ -1229,16 +1238,28 @@ export function auditComponentParity(rootDir, opts = {}) {
     walk(absRoot);
   }
 
-  const compFiles = allFiles.filter(
+  // Candidates: component sources of the design system itself. Code Connect files (`X.figma.tsx`) and internal files
+  // (`_X.tsx`) are not components; a docs site, sandbox or playground app (`apps/www/components/**`) is not the DS.
+  const compCandidates = allFiles.filter(
     (rel) =>
       /\.(?:tsx|jsx|vue|svelte)$/i.test(rel) &&
-      !/(?:\.stories\.|\.test\.|\.spec\.|__tests__\/|^index\.)/i.test(basename(rel)) &&
+      !/(?:\.stories\.|\.story\.|\.test\.|\.spec\.|\.figma\.|\.docs\.|\.examples?\.|^index\.|^_|^use[A-Z])/.test(basename(rel)) &&
+      !PARITY_NOT_COMPONENT_SEGMENT_RE.test(`/${dirname(rel)}/`) &&
       /(?:^|\/)(?:components?|ui|primitives|packages\/[^/]+\/src)\//i.test(rel)
   );
-  const storyFiles = allFiles.filter((rel) => /\.stories\.(?:[jt]sx?|mdx)$/i.test(rel));
+  const isNonDsAppPath = (rel) => PARITY_NON_DS_SEGMENT_RE.test(`/${dirname(rel)}/`);
+  const dsCandidates = compCandidates.filter((rel) => !isNonDsAppPath(rel));
+  // DS package sources first (`packages/*/src`, root `src/`), so the cap below never spends itself on app code.
+  const dsRank = (rel) => (/^(?:packages\/[^/]+\/src|src)\//i.test(rel) ? 0 : 1);
+  const compFiles = (dsCandidates.length > 0 ? dsCandidates : compCandidates)
+    .map((rel, i) => [rel, i])
+    .sort((a, b) => dsRank(a[0]) - dsRank(b[0]) || a[1] - b[1])
+    .map(([rel]) => rel);
+  const storyFiles = allFiles.filter((rel) => /\.(?:stories|story)\.(?:[jt]sx?|mdx|svelte|vue)$/i.test(rel));
   const testFiles = allFiles.filter((rel) => /(?:\.(?:test|spec)\.(?:[cm]?[jt]sx?)$|__tests__\/)/i.test(rel));
-  const docFiles = allFiles.filter((rel) => /(?:^docs\/|\.mdx$|DESIGN\.md$)/i.test(rel));
-  const hasLlms = allFiles.some((rel) => /(?:^|\/)llms\.txt$/i.test(rel));
+  // Docs: a docs/ tree, MDX, DESIGN.md, or a per-component docs source (`X.docs.json`, Primer's components.json input).
+  const docFiles = allFiles.filter((rel) => /(?:^docs\/|\.mdx$|DESIGN\.md$|\.docs\.json$)/i.test(rel));
+  const hasLlms = allFiles.some((rel) => LLMS_FILE_OR_ROUTE_RE.test(rel));
   const hasManifest = existsSync(join(absRoot, ".dsaf/ds-manifest.json")) || existsSync(join(absRoot, "_ds_manifest.json"));
   const designMdAbs = join(absRoot, "DESIGN.md");
   const designMdText = (() => {
@@ -1253,30 +1274,74 @@ export function auditComponentParity(rootDir, opts = {}) {
     return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
   })();
 
+  const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const evidenceFor = (compName) => {
+    const lowName = compName.toLowerCase();
+    const inDesignMd = new RegExp(`\\b${escRe(compName)}\\b`).test(designMdText);
+    return {
+      story: storyFiles.some((s) => basename(s).toLowerCase().startsWith(`${lowName}.`)),
+      test: testFiles.some((t) => basename(t).toLowerCase().includes(lowName)),
+      docs: docFiles.some((d) => basename(d).toLowerCase().includes(lowName)) || inDesignMd,
+      ownDocsJson: docFiles.some((d) => basename(d).toLowerCase() === `${lowName}.docs.json`),
+      ai: hasLlms || hasManifest || inDesignMd,
+    };
+  };
+  // Family: a compound sub-part or helper file is judged with the component it belongs to. `ActionList/Divider.tsx`
+  // belongs to ActionList (the folder holds ActionList.tsx); `rich-text-editor-menu.tsx` belongs to the sibling
+  // `rich-text-editor.tsx`. A file with its own story or own `X.docs.json` is a public component and is judged alone.
+  const filesByDir = new Map();
+  for (const rel of compCandidates) {
+    const d = dirname(rel);
+    if (!filesByDir.has(d)) filesByDir.set(d, []);
+    filesByDir.get(d).push(basename(rel).replace(/\.[^.]+$/, ""));
+  }
+  const familyOf = (rel) => {
+    const own = basename(rel).replace(/\.[^.]+$/, "");
+    const dir = dirname(rel);
+    const siblings = filesByDir.get(dir) || [];
+    const ev = evidenceFor(own);
+    if (ev.story || ev.ownDocsJson) return own;
+    // `KeybindingHint/components/Key.tsx`: the family folder is the one above a nested `components/` or `parts/`
+    const dirName = /^(?:components|parts)$/i.test(basename(dir)) && !/(?:^|\/)src$/.test(dirname(dir)) ? basename(dirname(dir)) : basename(dir);
+    if (dirName && dirName !== "." && dirName.toLowerCase() !== own.toLowerCase()) {
+      // the folder is a component family: it holds `<Folder>.tsx`, or a story / docs source named after the folder
+      const sib = [...siblings, ...(filesByDir.get(dirname(dir)) || [])].find((n) => n.toLowerCase() === dirName.toLowerCase());
+      if (sib) return sib;
+      const dirEv = evidenceFor(dirName);
+      if (dirEv.ownDocsJson || dirEv.story) return dirName;
+    }
+    const low = own.toLowerCase();
+    const parent = siblings
+      .filter((n) => n.length < own.length && (low.startsWith(`${n.toLowerCase()}-`) || (/^[A-Z]/.test(n) && own.startsWith(n) && /^[A-Z]/.test(own.slice(n.length)))))
+      .sort((a, b) => b.length - a.length)[0];
+    return parent || own;
+  };
+
   const components = [];
   const findings = [];
-  for (const cf of compFiles.slice(0, 120)) {
-    const compName = basename(cf).replace(/\.[^.]+$/, "");
+  const seenFamilies = new Set();
+  for (const cf of compFiles) {
+    if (components.length >= PARITY_MAX_COMPONENTS) break;
+    const compName = familyOf(cf);
     if (!compName || compName.toLowerCase() === "index") continue;
-    const lowName = compName.toLowerCase();
-    const hasStory = storyFiles.some((s) => basename(s).toLowerCase().startsWith(`${lowName}.`));
-    const hasTest = testFiles.some((t) => basename(t).toLowerCase().includes(lowName));
-    const hasDocs =
-      docFiles.some((d) => basename(d).toLowerCase().includes(lowName)) ||
-      new RegExp(`\\b${compName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(designMdText);
-    const hasAi =
-      hasLlms ||
-      hasManifest ||
-      new RegExp(`\\b${compName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(designMdText);
+    const familyKey = `${dirname(cf)}\0${compName.toLowerCase()}`;
+    if (seenFamilies.has(familyKey)) continue;
+    seenFamilies.add(familyKey);
+    const ev = evidenceFor(compName);
+    const hasStory = ev.story;
+    const hasTest = ev.test;
+    const hasDocs = ev.docs;
+    const hasAi = ev.ai;
 
     const missing = [];
     if (!hasStory) missing.push("story");
     if (!hasTest) missing.push("test");
     if (!hasDocs) missing.push("docs");
     if (!hasAi) missing.push("ai-manifest");
+    const mainFile = compFiles.find((f) => dirname(f) === dirname(cf) && basename(f).replace(/\.[^.]+$/, "").toLowerCase() === compName.toLowerCase()) || cf;
     components.push({
       name: compName,
-      file: cf,
+      file: mainFile,
       parity: { component: true, story: hasStory, test: hasTest, docs: hasDocs, aiManifest: hasAi },
       missing,
     });
@@ -1285,7 +1350,7 @@ export function auditComponentParity(rootDir, opts = {}) {
         ruleId: "dsaf/component-parity-gap",
         tier: "reflex",
         severity: "warning",
-        file: cf,
+        file: mainFile,
         line: 1,
         component: compName,
         missing,
@@ -1412,6 +1477,45 @@ export function auditBilingualParity(rootDir, _opts = {}) {
 }
 
 /**
+ * An `llms.txt` served by a framework route handler (Next.js `app/(llms)/llms.txt/route.ts`): a directory named
+ * `llms.txt` holding `route.{ts,js}`. Bounded walk (depth 8), skipping dependency and build folders.
+ */
+function findLlmsRoute(absRoot, precollectedFiles) {
+  const routeRe = /(?:^|\/)llms(?:-full)?\.txt\/route\.[cm]?[jt]sx?$/i;
+  if (Array.isArray(precollectedFiles)) {
+    for (const item of precollectedFiles) {
+      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!abs) continue;
+      const rel = relative(absRoot, abs).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("../") && !isAbsolute(rel) && !/(?:^|\/)node_modules\//.test(rel) && routeRe.test(rel)) return rel;
+    }
+    return null;
+  }
+  const skip = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "out"]);
+  const walk = (dirAbs, depth) => {
+    if (depth > 8) return null;
+    let entries = [];
+    try {
+      entries = readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.isSymbolicLink() || skip.has(ent.name)) continue;
+      const full = join(dirAbs, ent.name);
+      if (/^llms(?:-full)?\.txt$/i.test(ent.name)) {
+        const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) => existsSync(join(full, f)));
+        if (route) return relative(absRoot, join(full, route)).replace(/\\/g, "/");
+      }
+      const hit = walk(full, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(absRoot, 0);
+}
+
+/**
  * Check for `llms.txt` agent documentation entrypoint in Mode S (`dsaf/llms-txt-missing`, Finish).
  */
 export function checkLlmsTxt(rootDir, opts = {}) {
@@ -1427,11 +1531,12 @@ export function checkLlmsTxt(rootDir, opts = {}) {
         );
   const mode = opts.mode || reconRes?.recommendedMode || "P";
   const candidates = ["llms.txt", "public/llms.txt", "docs/llms.txt"];
-  const foundPath = candidates.find((rel) => existsSync(join(absRoot, rel))) || null;
+  const fileHit = candidates.find((rel) => existsSync(join(absRoot, rel))) || null;
 
   if (mode !== "S" && opts.force !== true) {
-    return { applicable: false, mode, present: Boolean(foundPath), path: foundPath, findings: [], passed: true };
+    return { applicable: false, mode, present: Boolean(fileHit), path: fileHit, findings: [], passed: true };
   }
+  const foundPath = fileHit || findLlmsRoute(absRoot, opts.precollectedFiles);
   const findings = [];
   if (!foundPath) {
     findings.push({

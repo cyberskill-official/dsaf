@@ -52,6 +52,7 @@ Any key not listed below fails validation with exit code `2`.
 | `vendored` | array of glob patterns | `[]` | Vendored or generated paths, matched like `ignores`. Their files are still analysed; their findings are reported at `Finish`. See [Vendored and generated files](#vendored-and-generated-files). |
 | `gateVendored` | boolean | `false` | `true` makes vendored and generated files gate like authored code. Equivalent to `--gate-vendored`. |
 | `trustVendoredMarkers` | boolean | `false` | `true` lets a marker a file carries (`DO NOT EDIT`, `@generated`) move its `Floor` findings to `Finish` too. By default a marker moves `Reflex` findings only. No command-line flag: the decision belongs in the reviewed config. |
+| `lowerStoryFloor` | boolean | `false` | `true` lets a story or example file's name or place lower its `Floor` findings to `Reflex` too. By default only `Reflex` findings in those files are lowered (to `Finish`). No command-line flag: the decision belongs in the reviewed config. |
 | `maxFileSize` | integer (bytes) | `1000000` | Files larger than this limit are skipped with a coverage reason rather than analyzed. |
 | `allowFloorWaivers` | boolean | `false` | Allows `.dsaf/waivers.json` entries containing `owner`, `approvedBy`, and non-expired `expires` to waive Floor findings. |
 | `locked` | array of strings | `[]` | Configuration keys or rule identifiers that child policies may not weaken. |
@@ -72,7 +73,7 @@ All rule identifiers are listed in the [Rule Reference](rules-reference.md).
 
 Organizations can lock baseline standards in a shared parent configuration:
 
-- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"`, `"gateVendored"` or `"trustVendoredMarkers"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
+- Locking `"profile"`, `"ruleSet"`, `"failOnUnanalysed"`, `"maxFileSize"`, `"allowFloorWaivers"`, `"ignores"`, `"vendored"`, `"gateVendored"`, `"trustVendoredMarkers"` or `"lowerStoryFloor"` rejects any child value that differs from the parent. An organization that wants generated files to gate everywhere sets `"gateVendored": true` and locks it; a `--gate-vendored` flag or MCP `gateVendored` that contradicts a locked value exits with code `2`.
 - Locking a rule identifier prevents child policies from lowering its severity (for example from `"error"` to `"warn"` or `"off"`); a locked rule with no explicit level in the parent defaults to `"error"`.
 
 Any lock violation — including passing `--profile`, `--rule-set`, `--max-file-size`, or explicit `--config` on the command line (or via Model Context Protocol) that weakens or contradicts a locked setting in a parent or repository config — exits with code `2` and names the locking configuration file.
@@ -124,6 +125,25 @@ A marker is a self-declaration, so a contributor could add one to a hand-written
 
 Scope: the move applies to `dsaf check`, `dsaf audit`, `dsaf hook check`, the Node API and the MCP tools `dsaf_audit` and `dsaf_hook_check`, which all take the opt-out. `dsaf doctor` counts Floor findings the same way, and `dsaf fix` (and the MCP `dsaf_fix_preview`) does not plan Floor fixes for findings that were moved (files under a `vendored` glob, or marked files with `trustVendoredMarkers`), since regenerating the file would drop them (token replacements come from the separate token scan and are still offered); both follow `"gateVendored"` in the config. `dsaf hook stdin` (the edit-time hook) checks the one file being edited as authored code, and the standalone `dsaf tokens` and `dsaf adoption` commands do not read markers. Files left out of analysis (by `ignores`, the default patterns such as `vendor/`, or a size limit) are not listed.
 
+## Story and example files
+
+Storybook stories and usage examples stay in scope, but they are scaffolding around a component, not the product, so their `Reflex` findings (severity `warning`) are reported one level lower, at `Finish` (`note`). `Floor` findings (`error`) in them keep gating by default: a file's name and place are part of the change under review, so renaming a file to `*.stories.tsx` or moving it under `examples/` must not switch off the accessibility gate. The reviewed config can opt in with `"lowerStoryFloor": true`, which reports those `Floor` findings at `Reflex` too. The lowering changes the tier, and the severity follows it, because the gate counts tiers: under `--fail-on floor` a lowered finding is listed but does not fail the build, while `--fail-on reflex` still fails on a story's `Floor`-to-`Reflex` finding.
+
+A file is a story file when its name has a `.stories.` or `.story.` part (`Button.stories.tsx`, `Button.story.svelte`, `Intro.stories.mdx`) or it sits under a `stories/` or `__stories__/` directory. It is an example file when its name has an `.example.` or `.examples.` part (`Button.examples.tsx`) or it sits under an `examples/`, `demo/` or `demos/` directory. Directory names are whole path segments and are matched without regard to case; the path is the one the finding reports, relative to the scanned directory (a single-file target such as `dsaf hook check src/stories/Card.tsx`, and the file an agent edits under `dsaf hook stdin`, are classified by their path in their repository). Nothing else counts: `*.demo.tsx`, `sample/`, `playground/`, `my-stories/` and `examples.ts` are authored code. The `examples/` and `demo(s)/` directories are left out of the scan by the default ignore patterns, so the lowering applies to them only with `--include-demos`.
+
+The lowering happens after the gate profile, the `rules` levels of the config and the vendored move, and before central waivers, so a `"error"` level in `rules` makes a story finding `Floor`, and it stays there unless `lowerStoryFloor` is set. A locked config is not weakened, as for vendored files: when `locked` names `profile`, `allowFloorWaivers` or the finding's own rule, the finding keeps its tier, unless it is a `Floor` finding and every config file that locks the covering setting also locks `lowerStoryFloor`. An inline `dsaf-ignore` is judged at the tier before the file kind for `Floor` findings, so a story's `Floor` finding is never waivable inline (with or without `lowerStoryFloor`), while a story's `Reflex` finding is waived at `Finish`. Findings of rules about DSAF itself or about waivers (basis `meta`) keep their tier.
+
+Outputs:
+
+- Every finding in a story or example file carries `fileKind` (`"story"` or `"example"`). A lowered finding also carries `fileKindFrom` (its tier before, `"reflex"`, or `"floor"` with `lowerStoryFloor`), and `demotedBy: "file-kind:story"` or `"file-kind:example"` when no earlier step (a profile, a vendored file) already set `demotedBy`. This holds in `check --json`, `audit --json`, `audit-summary.json`, `--findings-ndjson`, `hook check --json`, the MCP results and the Node API; SARIF (level from the tier, `demotedBy` in the result properties), JUnit and GitLab Code Quality show the reported level.
+- `files.fileKindLoweredCount` counts the lowered findings, `files.fileKindFloorKept` the `Floor` findings that kept gating, and `files.fileKindHeldByLock` the findings a locked setting held. The text summary of `dsaf check` prints one `Story and example files: ...` line, `audit-summary.md` one bullet, and `dsaf hook check` one `DSAF_HOOK_STORY_EXAMPLE:` line; the `hook check` text listing adds `(story file: lowered from reflex)` to each lowered finding.
+
+Scope: `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf adoption`, the Node API and the MCP tools `dsaf_audit` and `dsaf_hook_check`. Page URLs and routes of the runtime audit are not files and are not classified.
+
+## Open Graph image templates
+
+An Open Graph image template is markup that satori or takumi rasterise to a fixed-size PNG: the argument of `new ImageResponse(...)`, Next.js `opengraph-image` and `twitter-image` modules, `og-image` and `open-graph-image` modules, `*.satori.*` and `*.takumi.*` files, and Nuxt OG Image components under an `OgImage/` directory. The renderer has no access to the page's stylesheets or design tokens, so the literals in it are the template's own. The DOM accessibility rules skip these templates, and so do the token, spacing, typography and scale rules: `dsaf/hardcoded-color`, `dsaf/named-color`, `dsaf/style-object-color`, `dsaf/no-spectral-tailwind-color`, `dsaf/tailwind-arbitrary`, `dsaf/off-grid-spacing`, `dsaf/off-scale-spacing`, `dsaf/off-scale-font-size`, `dsaf/off-scale-radius` and `dsaf/off-scale-z-index`. In a template file every finding of those rules is left out; in any other script file only the lines of the `new ImageResponse(...)` call are, so a page element next to the call is still checked. Other rules still apply. The values still count in the `dsaf/css-proliferation` census and in the token compliance percentage.
+
 ## Configuration hash
 
 `hash` is the first 12 hexadecimal characters of the SHA-256 digest of the resolved effective policy. Because it depends strictly on resolved content, identical configurations in different paths share the same hash. `check --json`, `audit --json`, and `hook check --json` attach `config: { path, hash }`, and findings modified by `rules` include `raisedBy` or `demotedBy` referencing that hash.
@@ -134,6 +154,32 @@ Waivers are stored outside `dsaf.config.json` so policy changes and temporary ex
 
 - **Inline waivers:** Place `dsaf-ignore <rule-id> -- <concrete reason, at least 12 characters>` in a comment adjacent to the code. Valid for `Reflex` and `Finish` findings; rejected on `Floor` findings (`dsaf/floor-waiver-rejected`). Unused inline waivers are listed with `--report-unused-ignores` and fail with exit `1` under `--fail-on-unused-ignores`.
 - **Central waivers (`.dsaf/waivers.json`):** Discovered upward from the target like `dsaf.config.json`. Inspect status via `dsaf waivers list [dir] [--expiring] [--days <n>] [--json]` (`active`, `expiring` within `--days` default `30`, or `expired`).
+- **ESLint disable comments for accessibility rules:** An `eslint-disable-next-line`, `eslint-disable-line`, or block `/* eslint-disable ... */ ... /* eslint-enable */` comment (also `<!-- eslint-disable... -->` in Vue and HTML templates and `{/* ... */}` in JSX) that names the ESLint rule making the same check as a DSAF accessibility rule (listed below) is a waiver under exactly the `dsaf-ignore` policy: it never waives a `Floor` finding (the finding stays active and `dsaf/floor-waiver-rejected` is reported at the comment), and it needs a concrete reason after ` -- `, as in `// eslint-disable-next-line jsx-a11y/click-events-have-key-events -- Enter on the list handles it` (without one, or with a boilerplate reason, the finding stays active and `dsaf/waiver-reason-weak` is reported). Since these rules are `Floor` rules, such a comment waives a finding only where the profile or a `"warn"` level in `rules` makes the rule `Reflex`. A bare `eslint-disable` with no rule list, and a disable of any other rule, waive nothing and report nothing. Only real comments count: the same text in a string or template literal is ignored. A waived finding is listed with the other waived findings (counted in `waived`), with `waiverSource: "eslint-disable"`, `waiverReason` holding the reason and `waiverLine` the comment's line; the rejected-waiver and weak-reason findings carry `waiverSource` too. A block disable runs to the next `eslint-enable` that names the rule or names no rule, or to the end of the file. An eslint-disable that matches no DSAF finding is ESLint's business and is not reported as unused.
+
+| DSAF rule | ESLint rules that waive it |
+|---|---|
+| `dsaf/a11y-click-events-have-key-events` | `jsx-a11y/click-events-have-key-events`, `vuejs-accessibility/click-events-have-key-events` |
+| `dsaf/a11y-mouse-events-have-key-events` | `jsx-a11y/mouse-events-have-key-events`, `vuejs-accessibility/mouse-events-have-key-events` |
+| `dsaf/a11y-interactive-supports-focus` | `jsx-a11y/interactive-supports-focus`, `vuejs-accessibility/interactive-supports-focus` |
+| `dsaf/a11y-no-autofocus` | `jsx-a11y/no-autofocus`, `vuejs-accessibility/no-autofocus` |
+| `dsaf/a11y-no-distracting-elements` | `jsx-a11y/no-distracting-elements`, `vuejs-accessibility/no-distracting-elements` |
+| `dsaf/a11y-heading-has-content` | `jsx-a11y/heading-has-content`, `vuejs-accessibility/heading-has-content` |
+| `dsaf/a11y-media-has-caption` | `jsx-a11y/media-has-caption`, `vuejs-accessibility/media-has-caption` |
+| `dsaf/a11y-aria-props` | `jsx-a11y/aria-props`, `vuejs-accessibility/aria-props` |
+| `dsaf/a11y-aria-roles` | `jsx-a11y/aria-role`, `vuejs-accessibility/aria-role` |
+| `dsaf/a11y-aria-required-attr` | `jsx-a11y/role-has-required-aria-props`, `vuejs-accessibility/role-has-required-aria-props` |
+| `dsaf/a11y-positive-tabindex` | `jsx-a11y/tabindex-no-positive`, `vuejs-accessibility/tabindex-no-positive` |
+| `dsaf/a11y-frame-title` | `jsx-a11y/iframe-has-title`, `vuejs-accessibility/iframe-has-title` |
+| `dsaf/a11y-image-alt`, `dsaf/a11y-area-alt`, `dsaf/a11y-object-alt` | `jsx-a11y/alt-text`, `vuejs-accessibility/alt-text` |
+| `dsaf/a11y-link-name` | `jsx-a11y/anchor-has-content`, `vuejs-accessibility/anchor-has-content` |
+| `dsaf/a11y-anchor-is-valid` | `jsx-a11y/anchor-is-valid` |
+| `dsaf/a11y-aria-valid-attr-value` | `jsx-a11y/aria-proptypes` |
+| `dsaf/a11y-aria-allowed-attr` | `jsx-a11y/role-supports-aria-props` |
+| `dsaf/a11y-autocomplete-valid` | `jsx-a11y/autocomplete-valid` |
+| `dsaf/a11y-html-has-lang` | `jsx-a11y/html-has-lang` |
+| `dsaf/a11y-html-lang-valid` | `jsx-a11y/lang` |
+
+Rules with no exact ESLint equivalent are not waived by any ESLint comment, for example `dsaf/a11y-label` (`jsx-a11y/label-has-associated-control` checks the `<label>`, not the control), `dsaf/a11y-button-name` (`control-has-associated-label` covers more elements), `dsaf/a11y-aria-hidden-focus` (`no-aria-hidden-on-focusable` checks the element itself, DSAF its focusable descendants) and `dsaf/a11y-no-duplicate-id`.
 
 ```json
 {

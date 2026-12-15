@@ -1,0 +1,18 @@
+// The wrapper draws the indicator when the input inside it (or the wrapper itself) has focus.
+.TextField__input {
+  border: 1px solid var(--border);
+  &:focus-within {
+    border: 1px solid var(--accent);
+  }
+  & input {
+    border: none;
+    outline: none;
+  }
+}
+.Wrapper {
+  border: 1px solid var(--border);
+  outline: none;
+  &:where([data-no-trailing-action]:focus-within) {
+    outline: 2px solid var(--accent);
+  }
+}

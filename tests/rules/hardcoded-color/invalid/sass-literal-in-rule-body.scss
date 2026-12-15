@@ -1,0 +1,7 @@
+// expect: 2 (a literal in a rule body, and a local Sass variable inside a rule)
+$color-blue-6: #228be6;
+.toast {
+  background: #228be6;
+  $local-border: #e5e7eb;
+  border-color: $local-border;
+}

@@ -1513,9 +1513,10 @@ export function ruleIsNewerThan(ruleId, ruleSet) {
 export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
   if (!Array.isArray(findings)) return findings;
   const parsedRuleSet = parseRuleSet(ruleSet);
+  // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+      f && !f.fileKind && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
@@ -1523,11 +1524,11 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   if (profile === "strict") {
     // strict: axe best-practice rules block the gate too.
     return findings.map((f) =>
-      f && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
+      f && !f.fileKind && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
     );
   }
   return findings.map((f) =>
-    f && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+    f && !f.fileKind && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
   );
 }
 
@@ -1816,6 +1817,179 @@ export function formatVendoredSummary(files) {
     (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
     " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );
+}
+
+/**
+ * Story and example files. A file is a story file when its name has a `.stories.` or `.story.` part
+ * (`Button.stories.tsx`, `Button.story.svelte`) or it sits under a `stories/` or `__stories__/` directory; it is an
+ * example file when its name has an `.example.` or `.examples.` part (`Button.examples.tsx`) or it sits under an
+ * `examples/`, `demo/` or `demos/` directory. Directory names are whole path segments, matched without regard to case,
+ * in the path as the finding reports it (relative to the scanned directory; a single-file target by its path in its
+ * repository). Page URLs and routes of the runtime audit are not files. Nothing else counts: not `*.demo.*`, not
+ * `sample/`, not `playground/`.
+ */
+const STORY_FILE_KIND_RE = /\.(?:stories|story)\.[^\\/]+$|(?:^|[\\/])(?:stories|__stories__)[\\/]/i;
+const EXAMPLE_FILE_KIND_RE = /\.examples?\.[^\\/]+$|(?:^|[\\/])(?:examples|demos?)[\\/]/i;
+
+/** "story", "example" or null for a file path (see STORY_FILE_KIND_RE and EXAMPLE_FILE_KIND_RE). */
+export function fileKindOf(filePath) {
+  const p = typeof filePath === "string" ? filePath : "";
+  // Only source files: not a page URL or route of the runtime audit.
+  if (!p || p === "." || p.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(p)) return null;
+  if (STORY_FILE_KIND_RE.test(p)) return "story";
+  if (EXAMPLE_FILE_KIND_RE.test(p)) return "example";
+  return null;
+}
+
+/** One level lower: Floor (error) to Reflex (warning), Reflex (warning) to Finish (note); Finish is the lowest level. */
+export function lowerFindingLevel(tier, severity) {
+  if (tier === "floor") return { tier: "reflex", severity: "warning" };
+  if (tier === "reflex") return { tier: "finish", severity: "note" };
+  return { tier, severity };
+}
+
+/**
+ * Whether a locked config setting covers `finding`, so that its file kind may not lower it (as vendoredHeldByLock): a lock
+ * on `profile`, `allowFloorWaivers` or the finding's own rule holds it, unless, for a Floor finding, every config file that
+ * locks the covering setting also locks `lowerStoryFloor`. Reflex findings have no such switch: a covering lock holds them.
+ */
+export function fileKindHeldByLock(finding, config) {
+  const locked = Array.isArray(config?.locked) ? config.locked : [];
+  if (locked.length === 0) return false;
+  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  if (covering.length === 0) return false;
+  if (finding?.tier !== "floor" || !locked.includes("lowerStoryFloor")) return true;
+  const sources = lockSourcesOf(config);
+  if (!sources) return true;
+  const decisionSources = new Set(sources.lowerStoryFloor || []);
+  return !covering.every((n) => Array.isArray(sources[n]) && sources[n].length > 0 && sources[n].every((src) => decisionSources.has(src)));
+}
+
+/**
+ * Story and example files stay in scope, and their Reflex findings are reported one level lower, at Finish, after the
+ * gate profile, the config levels and the vendored demotion, and before central waivers. A file's name or place is part
+ * of the scanned change, so it does not lower a Floor finding by itself: Floor findings keep gating unless the reviewed
+ * config sets `lowerStoryFloor: true` (then Floor to Reflex). A finding a locked setting covers keeps its tier
+ * (fileKindHeldByLock). A lowered finding gains `fileKind` ("story" or "example") and `fileKindFrom` (its tier before),
+ * and `demotedBy: "file-kind:<kind>"` when no earlier step set `demotedBy`; a finding that keeps its tier only gains
+ * `fileKind`. Rules about the tool or waivers themselves (basis "meta") are left as they are. A finding that carries
+ * `fileKind` has had the whole policy applied: applyGateProfile and applyConfigRules leave it as it is, and this function
+ * does not lower it twice. `fileOf(f)` gives the path to classify. Returns `{ findings, moved, floorKept, heldByLock }`.
+ */
+export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, config = null } = {}) {
+  if (!Array.isArray(findings)) return { findings, moved: 0, floorKept: 0, heldByLock: 0 };
+  let moved = 0;
+  let floorKept = 0;
+  let heldByLock = 0;
+  const out = findings.map((f) => {
+    if (!f || typeof f !== "object" || f.fileKind) return f;
+    const kind = fileKindOf(fileOf(f));
+    if (!kind) return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
+    if (cat?.basis === "meta") return f;
+    if (f.tier === "finish") return { ...f, fileKind: kind };
+    if (f.tier === "floor" && config?.lowerStoryFloor !== true) {
+      floorKept++;
+      return { ...f, fileKind: kind };
+    }
+    if (fileKindHeldByLock(f, config)) {
+      heldByLock++;
+      return { ...f, fileKind: kind };
+    }
+    const lowered = lowerFindingLevel(f.tier, f.severity);
+    if (lowered.tier === f.tier) return { ...f, fileKind: kind };
+    moved++;
+    return { ...f, ...lowered, fileKind: kind, fileKindFrom: f.tier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
+  });
+  return { findings: out, moved, floorKept, heldByLock };
+}
+
+/** The additive `files` fields for story and example files; {} when nothing was lowered or kept. */
+export function fileKindFilesSection(res) {
+  return {
+    ...(res?.moved > 0 ? { fileKindLoweredCount: res.moved } : {}),
+    ...(res?.floorKept > 0 ? { fileKindFloorKept: res.floorKept } : {}),
+    ...(res?.heldByLock > 0 ? { fileKindHeldByLock: res.heldByLock } : {}),
+  };
+}
+
+/** The one summary line for story and example files (from a `files` section), or "" when there is nothing to say. */
+export function formatFileKindSummary(files) {
+  const moved = files?.fileKindLoweredCount || 0;
+  const kept = files?.fileKindFloorKept || 0;
+  const held = files?.fileKindHeldByLock || 0;
+  if (!(moved > 0 || kept > 0 || held > 0)) return "";
+  return (
+    `Story and example files: ${moved} finding(s) reported one level lower; see fileKind in --json` +
+    (kept > 0 ? `; ${kept} Floor finding(s) still gate, since a file's name or place lowers Reflex findings only (set "lowerStoryFloor": true in dsaf.config.json to report them at Reflex)` : "") +
+    (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
+    "."
+  );
+}
+
+/**
+ * Open Graph image templates: markup handed to satori / takumi (`new ImageResponse(...)`, Next.js `opengraph-image.tsx`
+ * / `twitter-image.tsx`, `og-image.*`, `open-graph-image.*`, `*.satori.*` / `*.takumi.*`, Nuxt OG Image `OgImage/*.vue`
+ * components) is rasterised to a fixed-size PNG and never reaches a browser DOM. DOM accessibility rules do not apply to
+ * it (dsaf-hook.mjs), and neither do the token, spacing, typography and scale rules (OG_TEMPLATE_STYLE_RULES): the
+ * renderer has no access to the page's design tokens, so the literals are the template's own.
+ */
+export const OG_TEMPLATE_FILE_RE = /(?:^|[\\/])(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^\\/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|[\\/])OgImage[\\/][^\\/]+\.vue$/i;
+
+export function isOgTemplateFile(filePath) {
+  return OG_TEMPLATE_FILE_RE.test(typeof filePath === "string" ? filePath : "");
+}
+
+/** [start, end) spans of the argument lists of `new ImageResponse(...)` in `src`. */
+export function imageResponseSpans(src) {
+  const spans = [];
+  const s = typeof src === "string" ? src : "";
+  if (!s.includes("ImageResponse")) return spans;
+  const re = /\bnew\s+ImageResponse\s*\(/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = findBalancedDelimEndSimple(s, open, "(", ")", true);
+    spans.push([open, close === -1 ? s.length : close]);
+  }
+  return spans;
+}
+
+// Rules whose fix is "use a design token or a scale value": out of scope in Open Graph image templates.
+export const OG_TEMPLATE_STYLE_RULES = new Set([
+  "dsaf/hardcoded-color",
+  "dsaf/named-color",
+  "dsaf/style-object-color",
+  "dsaf/no-spectral-tailwind-color",
+  "dsaf/tailwind-arbitrary",
+  "dsaf/off-grid-spacing",
+  "dsaf/off-scale-spacing",
+  "dsaf/off-scale-font-size",
+  "dsaf/off-scale-radius",
+  "dsaf/off-scale-z-index",
+  "dsaf/css-proliferation",
+]);
+
+/**
+ * Drop findings of OG_TEMPLATE_STYLE_RULES that sit in an Open Graph image template: every such finding of a template
+ * file (isOgTemplateFile), and in other script files the ones on the lines of a `new ImageResponse(...)` call. `raw` is
+ * the file's text (for the ImageResponse lines). Returns the kept findings (the same array when nothing was dropped).
+ */
+export function dropOgTemplateStyleFindings(findings, raw, filePath) {
+  if (!Array.isArray(findings) || findings.length === 0) return findings;
+  if (!findings.some((f) => f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId))) return findings;
+  if (isOgTemplateFile(filePath)) return findings.filter((f) => !(f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId)));
+  if (!/\.[cm]?[jt]sx?$/i.test(String(filePath || ""))) return findings;
+  const spans = imageResponseSpans(raw);
+  if (spans.length === 0) return findings;
+  const lineAt = (offset) => {
+    let line = 1;
+    for (let i = raw.indexOf("\n"); i !== -1 && i < offset; i = raw.indexOf("\n", i + 1)) line++;
+    return line;
+  };
+  const ranges = spans.map(([a, b]) => [lineAt(a), lineAt(b)]);
+  const kept = findings.filter((f) => !(f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId) && ranges.some(([a, b]) => f.line >= a && f.line <= b)));
+  return kept.length === findings.length ? findings : kept;
 }
 
 /**
@@ -7959,6 +8133,160 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
   }
   return chars.join("");
 }
+
+// dsaf/hardcoded-color: colour literals in a place where they are not a theme colour. `text` is the source with the
+// same offsets as the scan surface (comments blanked), [start, end) the literal. Returns the reason, or null:
+//   "alpha-zero"     fully transparent (`rgba(0,0,0,0)`, `#0000`): the keyword `transparent`, which is never reported
+//   "var-fallback"   the fallback argument of `var(--token, <literal>)`: the token is the value, the literal a safety net
+//   "mask"           a stop in `mask` / `mask-image` / `mask-border*` (and `-webkit-`): only its alpha is used
+//   "sass-variable"  a top-level Sass variable definition (`$red-1: #ffe3e3;`): a token definition, like `--x:` in :root
+//   "color-picker"   a hue spectrum or saturation/value plane in a colour-picker rule: content, not theme
+const HC_PURE_HUES = new Set(["255,0,0", "255,255,0", "0,255,0", "0,255,255", "0,0,255", "255,0,255"]);
+const HC_NAMED_RGB = { red: "255,0,0", yellow: "255,255,0", lime: "0,255,0", aqua: "0,255,255", cyan: "0,255,255", blue: "0,0,255", fuchsia: "255,0,255", magenta: "255,0,255", black: "0,0,0", white: "255,255,255" };
+const HC_PICKER_CONTEXT_RE = /colou?r[-_ ]?(?:picker|wheel|area|plane|slider|spectrum|input)|saturation|\bhue\b|[-_]hue|hue[-_]/i;
+function hcNumber(t) {
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))(%?)\s*$/.exec(String(t));
+  if (!m) return NaN;
+  return m[2] ? Number(m[1]) / 100 : Number(m[1]);
+}
+/** Alpha of a colour literal (hex or functional), or NaN when it is not written as a number. */
+export function colorLiteralAlpha(lit) {
+  const s = String(lit || "").trim();
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(s);
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 4) return parseInt(h[3] + h[3], 16) / 255;
+    if (h.length === 8) return parseInt(h.slice(6), 16) / 255;
+    return h.length === 3 || h.length === 6 ? 1 : NaN;
+  }
+  const fn = /^([a-z-]+)\(([\s\S]*)\)$/i.exec(s);
+  if (!fn || !/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)$/i.test(fn[1])) return NaN;
+  const inner = fn[2];
+  if (/\bvar\s*\(|\$|@|calc\s*\(/i.test(inner)) return NaN;
+  if (inner.includes("/")) return hcNumber(inner.slice(inner.lastIndexOf("/") + 1));
+  const parts = inner.split(",");
+  if (parts.length === 4) return hcNumber(parts[3]);
+  return 1;
+}
+function hcRgbKey(lit) {
+  const s = String(lit || "").trim().toLowerCase();
+  if (HC_NAMED_RGB[s]) return HC_NAMED_RGB[s];
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(s);
+  if (hex) {
+    const h = hex[1].length === 3 ? hex[1].replace(/./g, "$&$&") : hex[1];
+    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)).join(",");
+  }
+  const fn = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(s);
+  return fn ? `${fn[1]},${fn[2]},${fn[3]}` : null;
+}
+// The declaration around `start`: scans back to the `;`, `{` or `}` that opens it (outside parentheses).
+function hcDeclarationAt(text, start) {
+  let depth = 0;
+  let k = start - 1;
+  for (; k >= 0 && start - k < 6000; k--) {
+    const c = text[k];
+    if (c === ")") depth++;
+    else if (c === "(") depth = Math.max(0, depth - 1);
+    else if ((c === ";" || c === "{" || c === "}") && depth === 0) break;
+  }
+  const segStart = k + 1;
+  const seg = text.slice(segStart, start);
+  let property = null;
+  let colonAt = -1;
+  for (const m of seg.matchAll(/([A-Za-z_-][\w-]*)["']?\s*:(?!:)/g)) {
+    const before = seg.slice(0, m.index);
+    const d = (before.match(/\(/g) || []).length - (before.match(/\)/g) || []).length;
+    if (d === 0) {
+      property = m[1];
+      colonAt = segStart + m.index + m[0].length;
+    }
+  }
+  if (property) property = property.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`).replace(/^webkit-/, "-webkit-").toLowerCase();
+  // the value runs to the next `;` / `}` / `,"` outside parentheses
+  let end = colonAt === -1 ? start : colonAt;
+  for (let d = 0; end < text.length && end - start < 6000; end++) {
+    const c = text[end];
+    if (c === "(") d++;
+    else if (c === ")") d = Math.max(0, d - 1);
+    else if ((c === ";" || c === "}" || c === "{" || c === "\n") && d === 0) break;
+  }
+  const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
+  const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
+  return {
+    segStart,
+    statement: seg,
+    property,
+    value: colonAt === -1 ? "" : text.slice(colonAt, end),
+    selector: openBrace > 0 ? text.slice(selectorStart, openBrace) : "",
+  };
+}
+function hcInVarFallback(text, start) {
+  let depth = 0;
+  for (let k = start - 1; k >= 0 && start - k < 4000; k--) {
+    const c = text[k];
+    if (c === ")") depth++;
+    else if (c === "(") {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      if (/\bvar\s*$/i.test(text.slice(Math.max(0, k - 8), k))) {
+        let d = 0;
+        for (let j = k + 1; j < start; j++) {
+          if (text[j] === "(") d++;
+          else if (text[j] === ")") d--;
+          else if (text[j] === "," && d === 0) return true;
+        }
+        return false;
+      }
+    } else if ((c === ";" || c === "{" || c === "}") && depth === 0) return false;
+  }
+  return false;
+}
+function hcBraceDepthAt(text, pos) {
+  const t = text.slice(0, pos).replace(/#\{[^{}]*\}/g, "");
+  return (t.match(/\{/g) || []).length - (t.match(/\}/g) || []).length;
+}
+function hcColorLiterals(value) {
+  const out = [];
+  for (const m of String(value).matchAll(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\([^()]*\)|\b(?:transparent|red|yellow|lime|aqua|cyan|blue|fuchsia|magenta|black|white)\b|\b[a-z]{3,}\b/gi)) out.push(m[0]);
+  return out;
+}
+function hcIsPickerSpectrum(value) {
+  if (!/gradient\s*\(/i.test(value)) return false;
+  const lits = hcColorLiterals(value.replace(/\b(?:repeating-)?(?:linear|radial|conic)-gradient\b|\b(?:to|top|bottom|left|right|from|at|in|deg|turn|circle|ellipse|closest|farthest|side|corner)\b/gi, " "));
+  const hues = new Set();
+  let plane = true;
+  for (const lit of lits) {
+    if (/^transparent$/i.test(lit)) continue;
+    const key = hcRgbKey(lit);
+    if (key && HC_PURE_HUES.has(key)) hues.add(key);
+    if (key !== "0,0,0" && key !== "255,255,255") plane = false;
+  }
+  return hues.size >= 5 || (plane && lits.some((l) => !/^transparent$/i.test(l)));
+}
+export function hardcodedColorExemption(text, start, end, options = {}) {
+  const src = String(text || "");
+  if (!(start >= 0 && end <= src.length)) return null;
+  const lit = src.slice(start, end);
+  if (colorLiteralAlpha(lit) === 0) return "alpha-zero";
+  if (hcInVarFallback(src, start)) return "var-fallback";
+  const decl = hcDeclarationAt(src, start);
+  if (decl.property && /^(?:-webkit-)?mask(?:-image|-border(?:-source)?)?$/.test(decl.property)) return "mask";
+  if (/\.(?:scss|sass)$/i.test(options.filePath || "") && /^\s*\$[\w-]+\s*:/.test(decl.statement) && hcBraceDepthAt(src, decl.segStart) === 0) return "sass-variable";
+  if (decl.property && /^background(?:-image)?$/.test(decl.property) && HC_PICKER_CONTEXT_RE.test(`${options.filePath || ""} ${decl.selector}`) && hcIsPickerSpectrum(decl.value)) {
+    return "color-picker";
+  }
+  return null;
+}
+
+// The same exemption as source text, for the zero-dependency checker that `dsaf guardrails` writes into a repository.
+export const HARDCODED_COLOR_EXEMPTION_SRC = [
+  `const HC_PURE_HUES = new Set(${JSON.stringify([...HC_PURE_HUES])});`,
+  `const HC_NAMED_RGB = ${JSON.stringify(HC_NAMED_RGB)};`,
+  `const HC_PICKER_CONTEXT_RE = ${HC_PICKER_CONTEXT_RE};`,
+  ...[hcNumber, colorLiteralAlpha, hcRgbKey, hcDeclarationAt, hcInVarFallback, hcBraceDepthAt, hcColorLiterals, hcIsPickerSpectrum, hardcodedColorExemption].map(String),
+].join("\n");
 
 export function findHardcodedColorFunctions(src) {
   const s = String(src || "");
@@ -14712,6 +15040,119 @@ export function parseInlineIgnores(raw, options = {}) {
   return directives;
 }
 
+// eslint-disable comments for the DSAF a11y rules that have an exact ESLint equivalent: a disable names the plugin rule
+// whose check is the same one DSAF makes (eslint-plugin-jsx-a11y, eslint-plugin-vuejs-accessibility). Only these pairs
+// count; a bare `eslint-disable...` with no rule list, or a disable of any other rule, waives nothing. applyIgnores
+// treats such a comment as a dsaf-ignore: it never waives a Floor finding, and it needs a concrete `-- <reason>`.
+export const ESLINT_A11Y_EQUIVALENTS = Object.freeze({
+  "dsaf/a11y-click-events-have-key-events": ["jsx-a11y/click-events-have-key-events", "vuejs-accessibility/click-events-have-key-events"],
+  "dsaf/a11y-mouse-events-have-key-events": ["jsx-a11y/mouse-events-have-key-events", "vuejs-accessibility/mouse-events-have-key-events"],
+  "dsaf/a11y-interactive-supports-focus": ["jsx-a11y/interactive-supports-focus", "vuejs-accessibility/interactive-supports-focus"],
+  "dsaf/a11y-no-autofocus": ["jsx-a11y/no-autofocus", "vuejs-accessibility/no-autofocus"],
+  "dsaf/a11y-no-distracting-elements": ["jsx-a11y/no-distracting-elements", "vuejs-accessibility/no-distracting-elements"],
+  "dsaf/a11y-heading-has-content": ["jsx-a11y/heading-has-content", "vuejs-accessibility/heading-has-content"],
+  "dsaf/a11y-media-has-caption": ["jsx-a11y/media-has-caption", "vuejs-accessibility/media-has-caption"],
+  "dsaf/a11y-aria-props": ["jsx-a11y/aria-props", "vuejs-accessibility/aria-props"],
+  "dsaf/a11y-aria-roles": ["jsx-a11y/aria-role", "vuejs-accessibility/aria-role"],
+  "dsaf/a11y-aria-required-attr": ["jsx-a11y/role-has-required-aria-props", "vuejs-accessibility/role-has-required-aria-props"],
+  "dsaf/a11y-positive-tabindex": ["jsx-a11y/tabindex-no-positive", "vuejs-accessibility/tabindex-no-positive"],
+  "dsaf/a11y-frame-title": ["jsx-a11y/iframe-has-title", "vuejs-accessibility/iframe-has-title"],
+  "dsaf/a11y-image-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-area-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-object-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-link-name": ["jsx-a11y/anchor-has-content", "vuejs-accessibility/anchor-has-content"],
+  "dsaf/a11y-anchor-is-valid": ["jsx-a11y/anchor-is-valid"],
+  "dsaf/a11y-aria-valid-attr-value": ["jsx-a11y/aria-proptypes"],
+  "dsaf/a11y-aria-allowed-attr": ["jsx-a11y/role-supports-aria-props"],
+  "dsaf/a11y-autocomplete-valid": ["jsx-a11y/autocomplete-valid"],
+  "dsaf/a11y-html-has-lang": ["jsx-a11y/html-has-lang"],
+  "dsaf/a11y-html-lang-valid": ["jsx-a11y/lang"],
+});
+const ESLINT_TO_DSAF_A11Y = new Map();
+for (const [dsafId, eslintIds] of Object.entries(ESLINT_A11Y_EQUIVALENTS)) {
+  for (const id of eslintIds) {
+    if (!ESLINT_TO_DSAF_A11Y.has(id)) ESLINT_TO_DSAF_A11Y.set(id, new Set());
+    ESLINT_TO_DSAF_A11Y.get(id).add(dsafId);
+  }
+}
+
+/**
+ * The eslint-disable directives in the real comments of `raw` (scanCommentsPreservingLines: `//`, `/* *\/`, JSX
+ * `{/* *\/}`, and `<!-- -->` in HTML and SFC templates; text in strings and template literals is not a comment) that
+ * name an equivalent of a DSAF a11y rule: [{ ruleId (DSAF), from, to, line, endLine, text, reason }], where the directive
+ * covers lines from..to (inclusive). `eslint-disable-next-line r` covers the line after the comment; `eslint-disable-line
+ * r` the comment's own line; a block or HTML comment `eslint-disable r` covers the lines from it to the next
+ * `eslint-enable` that names r or names no rule (or to the end of the file). `reason` is the text after ` -- `.
+ */
+export function eslintA11yDisables(raw, filePath = "") {
+  const src = typeof raw === "string" ? raw : "";
+  const out = [];
+  if (!src.includes("eslint-")) return out;
+  const fp = String(filePath || "");
+  const lowerFp = fp.toLowerCase();
+  const scanOpts = /\.(?:html?|htm)$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: false, filePath: fp }
+    : /\.vue$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: fp }
+    : /\.(?:svelte|astro)$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: true, filePath: fp }
+    : /\.(?:css|scss|sass|less)$/.test(lowerFp)
+    ? { allowJsx: false, filePath: fp }
+    : { filePath: fp };
+  const { tokens } = scanCommentsPreservingLines(src, true, false, scanOpts);
+  if (!tokens || tokens.length === 0) return out;
+  const lineStarts = [0];
+  for (let i = src.indexOf("\n"); i !== -1; i = src.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+  const lineOf = (offset) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const open = new Map(); // DSAF rule id -> the open block `eslint-disable` directive
+  for (const t of [...tokens].sort((x, y) => x.start - y.start)) {
+    const text0 = String(t.text || "");
+    const isLine = t.kind === "line";
+    const inner = isLine ? text0.replace(/^\/\//, "") : t.kind === "html" ? text0.replace(/^<!--/, "").replace(/-->$/, "") : text0.replace(/^\/\*/, "").replace(/\*\/$/, "");
+    const body = inner.replace(/^[\s*]+/, "");
+    const d = /^eslint-(disable-next-line|disable-line|disable|enable)(?=\s|$)([\s\S]*)$/.exec(body);
+    if (!d) continue;
+    const kind = d[1];
+    // A block `eslint-disable` / `eslint-enable` must be a block or HTML comment, as in ESLint.
+    if (isLine && (kind === "disable" || kind === "enable")) continue;
+    const parts = d[2].split(/\s--(?:\s|$)/);
+    const eslintIds = parts[0].split(",").map((x) => x.trim()).filter(Boolean);
+    const reason = parts.length > 1 ? parts.slice(1).join(" -- ").replace(/\s+/g, " ").trim() : "";
+    const startLine = lineOf(t.start);
+    const endLine = lineOf(Math.max(t.start, t.end - 1));
+    const text = `eslint-${kind}${eslintIds.length > 0 ? ` ${eslintIds.join(", ")}` : ""}`;
+    if (kind === "enable") {
+      const closing = eslintIds.length === 0 ? [...open.keys()] : eslintIds.flatMap((id) => [...(ESLINT_TO_DSAF_A11Y.get(id) || [])]);
+      for (const ruleId of closing) {
+        const o = open.get(ruleId);
+        if (!o) continue;
+        out.push({ ...o, to: Math.max(o.from, startLine - 1) });
+        open.delete(ruleId);
+      }
+      continue;
+    }
+    for (const id of eslintIds) {
+      for (const ruleId of ESLINT_TO_DSAF_A11Y.get(id) || []) {
+        const base = { ruleId, line: startLine, endLine, text, reason, source: "eslint-disable" };
+        if (kind === "disable-next-line") out.push({ ...base, from: endLine + 1, to: endLine + 1 });
+        else if (kind === "disable-line") out.push({ ...base, from: startLine, to: endLine });
+        else if (!open.has(ruleId)) open.set(ruleId, { ...base, from: startLine });
+      }
+    }
+  }
+  for (const o of open.values()) out.push({ ...o, to: lineStarts.length });
+  return out;
+}
+
 function normalizeRuleId(rawRuleId) {
   const clean = String(rawRuleId || "").trim().toLowerCase();
   if (!clean) return "dsaf/unknown";
@@ -14729,7 +15170,15 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
   const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
   const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  // Story and example files (applyFileKindDemotion): a Reflex finding there is judged at Finish. A Floor finding is judged
+  // at Floor whatever the file kind: a file's name or place never makes a Floor finding waivable inline.
+  const fileKind = fileKindOf(options.fileKindPath ?? filePath);
   const resolveEffectivePolicy = (finding) => {
+    const pol = resolveBasePolicy(finding);
+    if (!fileKind || pol.tier !== "reflex" || (Object.prototype.hasOwnProperty.call(RULE_CATALOG, finding.ruleId) && RULE_CATALOG[finding.ruleId].basis === "meta")) return pol;
+    return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
+  };
+  const resolveBasePolicy = (finding) => {
     const lvl = cfgRuleLevel(finding.ruleId);
     if (lvl === "off") return { tier: "finish", severity: "note" };
     const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
@@ -14787,6 +15236,16 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       pushDirSlot(dirByRuleLine, `${d.ruleId}:${d.targetLine}`, d);
     }
   }
+  // eslint-disable comments naming the ESLint rule that makes the same check as a DSAF a11y rule (ESLINT_A11Y_EQUIVALENTS)
+  // are waivers under the dsaf-ignore policy below: never for a Floor finding, and only with a concrete `-- <reason>`.
+  const eslintDirs =
+    typeof rawContent === "string" &&
+    rawContent.includes("eslint-") &&
+    findings.some((f) => f && Object.prototype.hasOwnProperty.call(ESLINT_A11Y_EQUIVALENTS, normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "")))
+      ? eslintA11yDisables(rawContent, filePath)
+      : [];
+  const findEslintDirective = (ruleId, line) =>
+    eslintDirs.length > 0 && Number.isInteger(line) ? eslintDirs.find((d) => d.ruleId === ruleId && line >= d.from && line <= d.to) || null : null;
   const findMatchingDirective = (ruleId, line) => {
     const exact = dirByRuleLine.get(`${ruleId}:${line}`);
     let best = exact ? exact[0] : null;
@@ -14815,7 +15274,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const effPol = resolveEffectivePolicy(norm);
     const effectiveTier = effPol.tier;
 
-    const matchingDir = findMatchingDirective(norm.ruleId, norm.line);
+    const matchingDir = findMatchingDirective(norm.ruleId, norm.line) || findEslintDirective(norm.ruleId, norm.line);
+    const via = matchingDir?.source === "eslint-disable" ? matchingDir.text : "dsaf-ignore";
 
     if (!matchingDir) {
       active.push(norm);
@@ -14835,7 +15295,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
             tier: "floor",
             severity: "error",
             targetRuleId: norm.ruleId,
-            message: `Cannot waive Floor rule '${norm.ruleId}' via dsaf-ignore; fix the underlying Floor defect.`,
+            message: `Cannot waive Floor rule '${norm.ruleId}' via ${via}; fix the underlying Floor defect.`,
+            ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
           });
         }
       }
@@ -14855,7 +15316,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
             tier: "reflex",
             severity: "warning",
             targetRuleId: norm.ruleId,
-            message: `Reflex waiver for '${norm.ruleId}' requires concrete justification (-- <reason >= 12 chars>).`,
+            message: `Reflex waiver for '${norm.ruleId}' ${matchingDir.source ? `(${via}) ` : ""}requires concrete justification (-- <reason >= 12 chars>).`,
+            ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
           });
         }
       }
@@ -14870,8 +15332,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       severity: effPol.severity,
       ...(effPol.demotedBy ? { demotedBy: effPol.demotedBy } : {}),
       ...(effPol.raisedBy ? { raisedBy: effPol.raisedBy } : {}),
+      ...(effPol.fileKind ? { fileKind: effPol.fileKind, fileKindFrom: effPol.fileKindFrom } : {}),
       waiverReason: matchingDir.reason,
       waiverLine: matchingDir.line,
+      ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
     });
   }
 
@@ -15387,9 +15851,10 @@ function resolveCatalogRule(rawRuleId) {
 function resolveFindingTier(f, cat = null) {
   const rawTier = typeof f?.tier === "string" ? f.tier.trim().toLowerCase() : "";
   const validCallerTier = rawTier === "floor" || rawTier === "reflex" || rawTier === "finish" ? rawTier : "";
-  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile) or it
-  // sits in a vendored file (applyVendoredDemotion).
-  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored):/.test(f.demotedBy);
+  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile), it
+  // sits in a vendored file (applyVendoredDemotion) or in a story or example file (applyFileKindDemotion).
+  const demotedByProfile =
+    (typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored|file-kind):/.test(f.demotedBy)) || typeof f?.fileKindFrom === "string";
   return cat?.tier === "floor" && !demotedByProfile ? "floor" : validCallerTier || cat?.tier || "reflex";
 }
 
@@ -16226,6 +16691,9 @@ async function runSelfTest() {
     applyCentralWaivers,
     applyGateProfile,
     applyVendoredDemotion,
+    applyFileKindDemotion,
+    fileKindOf,
+    dropOgTemplateStyleFindings,
     detectVendoredFiles,
     detectVendoredMarker,
     formatVendoredSummary,

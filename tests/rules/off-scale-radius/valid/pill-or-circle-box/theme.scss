@@ -1,0 +1,15 @@
+:root {
+  --border-radius-md: 0.375rem;
+  --border-radius-lg: 0.5rem;
+}
+/* A radius of at least half the smaller side rounds the box into a circle or pill. */
+.icon {
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: 2.5rem;
+}
+.switch {
+  width: 40px;
+  height: 20px;
+  border-radius: 12px;
+}

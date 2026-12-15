@@ -1,0 +1,10 @@
+:root {
+  --border-radius-md: 0.375rem;
+  --border-radius-lg: 0.5rem;
+}
+/* A 12px corner on a 5rem card is a radius between steps, not a pill. */
+.card {
+  width: 5rem;
+  height: 5rem;
+  border-radius: 12px;
+}

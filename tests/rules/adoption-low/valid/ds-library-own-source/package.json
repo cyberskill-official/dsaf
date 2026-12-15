@@ -1,0 +1,7 @@
+{
+  "name": "@acme/ui",
+  "version": "1.0.0",
+  "exports": { ".": "./dist/module.mjs" },
+  "devDependencies": { "nuxt": "^4.0.0" },
+  "peerDependencies": { "vue": "^3.5" }
+}

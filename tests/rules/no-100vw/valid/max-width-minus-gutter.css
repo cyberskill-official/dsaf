@@ -1,0 +1,4 @@
+/* A cap that subtracts more than any scrollbar width can never be wider than the viewport. */
+.toast { max-width: min(360px, calc(100vw - 32px)); }
+.overlay { max-width: calc(100vw - 2rem); }
+.dialog { max-width: calc(100vw - var(--spacing-xl) * 2); }

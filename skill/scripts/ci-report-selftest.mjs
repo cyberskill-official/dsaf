@@ -21,6 +21,9 @@ export function runSelfTest({
   applyCentralWaivers,
   applyGateProfile,
   applyVendoredDemotion,
+  applyFileKindDemotion,
+  fileKindOf,
+  dropOgTemplateStyleFindings,
   detectVendoredFiles,
   detectVendoredMarker,
   formatVendoredSummary,
@@ -7264,6 +7267,69 @@ export function runSelfTest({
           assert.equal(dem.findings[0].demotedBy, "vendored:@generated");
           assert.equal(dem.findings[1].demotedBy, "vendored:config");
           assert.equal(fs0[0].tier, "floor", "the input is not mutated");
+          {
+            // Story and example files: the narrow path definition, one level lower, idempotent, and final for the
+            // profile and config steps that callers apply again.
+            const kinds = [
+              "src/Button.stories.tsx", "src/Button.story.svelte", "docs/stories/intro.mdx", "src/__stories__/a.tsx",
+              "src/Button.examples.tsx", "src/Button.example.vue", "examples/basic/App.tsx", "apps/web/demo/Page.tsx", "Demos/x.css",
+              "src/Button.tsx", "src/Button.demo.tsx", "src/sample/A.tsx", "src/playground/A.tsx", "src/storybook.ts", "src/examples.ts",
+              "src/my-stories/A.tsx", "/routes/examples/", "https://example.test/stories/a", ".",
+            ].map((p) => fileKindOf(p));
+            assert.deepEqual(kinds, ["story", "story", "story", "story", "example", "example", "example", "example", "example", null, null, null, null, null, null, null, null, null, null]);
+            const fk0 = [
+              { ruleId: "dsaf/a11y-image-alt", tier: "floor", severity: "error", file: "src/A.stories.tsx", line: 1, message: "img" },
+              { ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", file: "examples/b.css", line: 1, message: "color" },
+              { ruleId: "dsaf/css-proliferation", tier: "finish", severity: "note", file: "src/A.stories.tsx", line: 2, message: "census" },
+              { ruleId: "dsaf/floor-waiver-rejected", tier: "floor", severity: "error", file: "src/A.stories.tsx", line: 3, message: "meta" },
+              { ruleId: "dsaf/a11y-image-alt", tier: "reflex", severity: "warning", file: "src/A.stories.tsx", line: 4, message: "img", demotedBy: "profile:wcag21-aa" },
+              { ruleId: "dsaf/a11y-image-alt", tier: "floor", severity: "error", file: "src/A.tsx", line: 1, message: "img" },
+            ];
+            const fk = applyFileKindDemotion(fk0);
+            assert.deepEqual([fk.moved, fk.floorKept, fk.heldByLock], [2, 1, 0]);
+            assert.deepEqual(
+              fk.findings.map((f) => [f.tier, f.severity, f.fileKind, f.fileKindFrom, f.demotedBy]),
+              [
+                ["floor", "error", "story", undefined, undefined],
+                ["finish", "note", "example", "reflex", "file-kind:example"],
+                ["finish", "note", "story", undefined, undefined],
+                ["floor", "error", undefined, undefined, undefined],
+                ["finish", "note", "story", "reflex", "profile:wcag21-aa"],
+                ["floor", "error", undefined, undefined, undefined],
+              ],
+              "Reflex to Finish, Floor and Finish stay; meta rules and authored files keep their level; an earlier demotedBy is kept"
+            );
+            assert.equal(applyFileKindDemotion(fk.findings, { config: { lowerStoryFloor: true } }).moved, 0, "a classified finding is not lowered twice");
+            const fkOpt = applyFileKindDemotion(fk0, { config: { lowerStoryFloor: true } });
+            assert.deepEqual([fkOpt.moved, fkOpt.findings[0].tier, fkOpt.findings[0].severity, fkOpt.findings[0].fileKindFrom], [3, "reflex", "warning", "floor"], "lowerStoryFloor lowers Floor findings too");
+            // A locked setting that covers the finding holds it, as for vendored files (unknown lock sources hold it).
+            const fkLock = applyFileKindDemotion(fk0, { config: { lowerStoryFloor: true, locked: ["dsaf/hardcoded-color"] } });
+            assert.deepEqual([fkLock.moved, fkLock.heldByLock, fkLock.findings[1].tier], [2, 1, "reflex"]);
+            assert.equal(applyFileKindDemotion(fk0, { config: { lowerStoryFloor: true, locked: ["profile"] } }).moved, 0);
+            assert.deepEqual(applyGateProfile(fk.findings, "wcag22-aa").map((f) => f.tier), fk.findings.map((f) => f.tier), "the profile leaves classified findings alone");
+            assert.equal(applyGateProfile([{ ...fkOpt.findings[0], engine: "axe", tags: ["best-practice"] }], "strict")[0].tier, "reflex", "strict does not raise a lowered axe finding");
+            // An inline waiver is judged at the tier before the file kind for Floor: a story's Floor finding stays unwaivable.
+            const storySrc = "// dsaf-ignore dsaf/a11y-image-alt -- decorative sample image in this story\n<img src=a.png>\n";
+            const wStory = applyIgnores([{ ruleId: "dsaf/a11y-image-alt", tier: "floor", severity: "error", line: 2, message: "img" }], storySrc, "src/A.stories.tsx");
+            assert.deepEqual([wStory.waived.length, wStory.active.map((f) => f.ruleId).sort()], [0, ["dsaf/a11y-image-alt", "dsaf/floor-waiver-rejected"]]);
+            const colorSrc = "// dsaf-ignore dsaf/hardcoded-color -- legacy brand red kept for this story\n.a { color: #f00 }\n";
+            const wColor = applyIgnores([{ ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", line: 2, message: "c" }], colorSrc, "A.tsx", { fileKindPath: "src/stories/A.tsx" });
+            assert.deepEqual(wColor.waived.map((f) => [f.tier, f.fileKind, f.fileKindFrom]), [["finish", "story", "reflex"]], "a story's Reflex finding is waived at Finish; fileKindPath classifies a file listed by its name");
+            // Open Graph image templates: token, spacing, typography and scale rules are dropped, other rules stay.
+            const og = [
+              { ruleId: "dsaf/hardcoded-color", tier: "reflex", line: 2, message: "c" },
+              { ruleId: "dsaf/tailwind-arbitrary", tier: "reflex", line: 6, message: "t" },
+              { ruleId: "dsaf/a11y-image-alt", tier: "floor", line: 2, message: "img" },
+              { ruleId: "dsaf/off-scale-z-index", tier: "reflex", line: 3, message: "z" },
+            ];
+            assert.deepEqual(dropOgTemplateStyleFindings(og, "", "app/opengraph-image.tsx").map((f) => f.ruleId), ["dsaf/a11y-image-alt"]);
+            assert.deepEqual(dropOgTemplateStyleFindings(og, "", "components/OgImage/Home.vue").map((f) => f.ruleId), ["dsaf/a11y-image-alt"]);
+            assert.deepEqual(dropOgTemplateStyleFindings(og, "", "og/Home.takumi.vue").map((f) => f.ruleId), ["dsaf/a11y-image-alt"]);
+            const ogSrc = 'export function GET() {\n  return new ImageResponse(\n    <div style={{ color: "#123456", zIndex: 5 }} />\n  );\n}\nexport const P = () => <div className="p-[13px]" />;\n';
+            assert.deepEqual(dropOgTemplateStyleFindings(og, ogSrc, "app/api/og/route.tsx").map((f) => f.line), [6, 2], "lines 2-4 hold the ImageResponse call; line 6 is a page element");
+            assert.equal(dropOgTemplateStyleFindings(og, ogSrc, "styles/og.css"), og, "a stylesheet has no ImageResponse call");
+            assert.equal(dropOgTemplateStyleFindings(og, "", "app/page.tsx"), og);
+          }
           // A locked config setting is a policy the scanned code may not weaken. A lock on the profile, on
           // allowFloorWaivers or on the finding's rule holds the finding, unless the same policy also locks the vendored
           // decision: for a marker a file puts on itself trustVendoredMarkers at Floor and gateVendored below it, vendored

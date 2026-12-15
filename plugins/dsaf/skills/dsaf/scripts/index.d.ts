@@ -27,8 +27,14 @@ export interface Finding {
   scope?: "changed" | "pre-existing" | "project";
   /** "custom" on findings of a project rule declared in dsaf.config.json `customRules` (experimental); absent on built-in rules. */
   source?: "custom";
-  /** Why the finding is below its rule's tier: `profile:<name>`, `profile:config <hash>`, `rule-set:<version>` or `vendored:<marker>`. */
+  /** Why the finding is below its rule's tier: `profile:<name>`, `profile:config <hash>`, `rule-set:<version>`, `vendored:<marker>` or `file-kind:story` / `file-kind:example`. */
   demotedBy?: string;
+  /** Present when the finding is in a story or example file; such findings are reported one level lower. */
+  fileKind?: "story" | "example";
+  /** The tier before the story or example lowering (absent when the finding kept its tier). */
+  fileKindFrom?: "floor" | "reflex";
+  /** On waived findings: "eslint-disable" when an eslint-disable comment naming the equivalent ESLint rule waived it. */
+  waiverSource?: "eslint-disable";
   [key: string]: unknown;
 }
 
@@ -54,6 +60,12 @@ export interface Coverage {
   vendoredCount?: number;
   vendoredFindingsCount?: number;
   vendored?: VendoredFile[];
+  /** Present only when findings were reported one level lower because they are in story or example files. */
+  fileKindLoweredCount?: number;
+  /** Present only when Floor findings in story or example files kept their tier (see `lowerStoryFloor`). */
+  fileKindFloorKept?: number;
+  /** Present only when findings in story or example files kept their tier under a locked config setting. */
+  fileKindHeldByLock?: number;
 }
 
 export interface VendoredFile {
@@ -137,6 +149,8 @@ export interface Config {
   gateVendored?: boolean;
   /** true: a marker a file carries (DO NOT EDIT, @generated) lowers its Floor findings too, not only its Reflex findings. */
   trustVendoredMarkers?: boolean;
+  /** true: Floor findings in story and example files are reported at Reflex too (default: only Reflex findings are lowered). */
+  lowerStoryFloor?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];

@@ -1,0 +1,9 @@
+/* In mask / mask-image only the alpha of a stop is used: #000 means "opaque", not black. */
+.shimmer { mask-image: linear-gradient(75deg, #000 30%, rgb(0 0 0 / 0.65) 80%); }
+.ring {
+  -webkit-mask: radial-gradient(
+    circle farthest-side,
+    transparent calc(100% - 4px),
+    #000 calc(100% - 3px)
+  );
+}
