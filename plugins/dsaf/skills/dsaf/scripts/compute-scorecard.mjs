@@ -529,7 +529,8 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
     }
   }
 
-  let total = scoredWeightSum > 0 ? normZero(Number((weightedPointsSum * normFactor).toFixed(2))) : null;
+  const uncappedTotal = scoredWeightSum > 0 ? normZero(Number((weightedPointsSum * normFactor).toFixed(2))) : null;
+  let total = uncappedTotal;
   let proseOnly = false;
   let proseOnlyCapped = false;
   if (auditType === "system" && total !== null) {
@@ -547,7 +548,7 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
       }
     }
   }
-  return {
+  const phaseRes = {
     pillars: pillarResults,
     scored_weight_sum: Number(scoredWeightSum.toFixed(2)),
     total,
@@ -557,6 +558,10 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
     grade: gradeFor(auditType, total, blockers),
     criterion_unit_points: criterionUnitPoints,
   };
+  if (uncappedTotal !== null) {
+    Object.defineProperty(phaseRes, "_uncappedTotal", { value: uncappedTotal, enumerable: false });
+  }
+  return phaseRes;
 }
 
 function validateWaivers(rawWaivers) {
@@ -799,12 +804,20 @@ export function compute(payload, options = {}) {
   const criterionDeltas = {};
   const baseTotal = phases.before.total;
   const beforeUnits = phases.before.criterion_unit_points;
+  const beforeCapScale =
+    phases.before.prose_only_capped && phases.before._uncappedTotal > 0
+      ? phases.before.total / phases.before._uncappedTotal
+      : 1;
   for (const key of ["after_track_a", "after_track_b"]) {
     if (phases[key] && baseTotal != null && phases[key].total != null) {
       deltas[key] = Number((phases[key].total - baseTotal).toFixed(2));
       const cmap = {};
       const afterUnits = phases[key].criterion_unit_points;
-    for (const cid of validIds) {
+      const afterCapScale =
+        phases[key].prose_only_capped && phases[key]._uncappedTotal > 0
+          ? phases[key].total / phases[key]._uncappedTotal
+          : 1;
+      for (const cid of validIds) {
         const bs = beforeScores[cid].score;
         const as = mergedScores[key][cid].score;
         const bExact = beforeUnits[cid]?.exact_step;
@@ -812,7 +825,7 @@ export function compute(payload, options = {}) {
         const rawDelta =
           bs === "N/A" || as === "N/A" || bExact == null || aExact == null
             ? null
-            : Number((as * aExact - bs * bExact).toFixed(2));
+            : Number((as * aExact * afterCapScale - bs * bExact * beforeCapScale).toFixed(2));
         cmap[cid] = rawDelta === 0 ? 0 : rawDelta;
       }
       criterionDeltas[key] = cmap;

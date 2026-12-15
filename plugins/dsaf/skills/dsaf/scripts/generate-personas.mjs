@@ -394,7 +394,8 @@ function loadCustomPersonas(absTarget, customPath) {
       }
       const realRoot = (realpathSync.native || realpathSync)(absTarget);
       const realCustom = (realpathSync.native || realpathSync)(defaultCustom);
-      const relCustom = relative(realRoot, realCustom);
+      const ciFs = process.platform === "darwin" || process.platform === "win32";
+      const relCustom = relative(ciFs ? realRoot.toLowerCase() : realRoot, ciFs ? realCustom.toLowerCase() : realCustom);
       if (relCustom === ".." || relCustom.startsWith(`..${sep}`) || isAbsolute(relCustom)) {
         throw new Error(`Custom personas symlink escapes target directory: ${defaultCustom}`);
       }

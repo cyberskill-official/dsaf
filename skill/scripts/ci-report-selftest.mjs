@@ -7392,6 +7392,43 @@ export function runSelfTest({
           assert.match(formatVendoredSummary(sect), /^Vendored: 3 file\(s\) declare themselves vendored or generated; 2 finding\(s\) moved to Finish; 1 file\(s\) gate as authored code/);
           assert.equal(formatVendoredSummary({}), "");
           assert.deepEqual(vendoredFilesSection(new Map(), 0), {});
+
+          // eslint-disable floor-waiver-rejected demotes alongside its demoted target in vendored/lowerStoryFloor files, while explicit dsaf-ignore stays Floor.
+          const esV = {
+            file: "vendor/c.css",
+            line: 2,
+            ruleId: "dsaf/floor-waiver-rejected",
+            tier: "floor",
+            severity: "error",
+            targetRuleId: "dsaf/a11y-image-alt",
+            waiverSource: "eslint-disable",
+            message: "Cannot waive Floor rule 'dsaf/a11y-image-alt' via eslint-disable",
+          };
+          const explicitV = {
+            file: "vendor/c.css",
+            line: 3,
+            ruleId: "dsaf/floor-waiver-rejected",
+            tier: "floor",
+            severity: "error",
+            targetRuleId: "dsaf/a11y-image-alt",
+            waiverSource: "dsaf-ignore",
+            message: "Cannot waive Floor rule 'dsaf/a11y-image-alt' via dsaf-ignore",
+          };
+          const vcCopy = new Map([...vc.entries()].map(([k, v]) => [k, { ...v }]));
+          const vDemotedEs = applyVendoredDemotion([esV, explicitV], vcCopy, { config: null });
+          assert.deepEqual(
+            vDemotedEs.findings.map((f) => f.tier),
+            ["finish", "floor"],
+            "eslint-disable rejection demotes with vendored file while explicit dsaf-ignore stays Floor"
+          );
+          const storyEs = { ...esV, file: "Button.stories.tsx" };
+          const storyExplicit = { ...explicitV, file: "Button.stories.tsx" };
+          assert.deepEqual(
+            applyFileKindDemotion([storyEs, storyExplicit], { config: { lowerStoryFloor: true } }).findings.map((f) => f.tier),
+            ["reflex", "floor"],
+            "eslint-disable rejection lowers under lowerStoryFloor while explicit dsaf-ignore stays Floor"
+          );
+
         }
         for (const pin of ["2026.12", "2026.12.1", "2027.1"]) assert.deepEqual(pinTiers(pin), pf.map(() => "floor"), `--rule-set ${pin} includes every rule of the first release`);
         // One rule newer than the pin, built explicitly: give a catalogued rule a later `since` for these assertions only.

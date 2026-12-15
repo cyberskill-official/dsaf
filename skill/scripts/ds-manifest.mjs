@@ -847,7 +847,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
 
   const primary = runSafeGit(
     absRoot,
-    ["diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", ref, "--", "."],
+    ["-c", "core.quotepath=false", "diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", ref, "--", "."],
     { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!primary.error && primary.status === 0) {
@@ -871,7 +871,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   // Fallback 1: single-commit / shallow clone where HEAD~1 does not exist -> inspect HEAD tree
   const treeRes = runSafeGit(
     absRoot,
-    ["diff-tree", "--relative", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."],
+    ["-c", "core.quotepath=false", "diff-tree", "--relative", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."],
     { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!treeRes.error && treeRes.status === 0) {
@@ -887,7 +887,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   }
 
   // Fallback 2: unborn HEAD or working tree status
-  const statusRes = runSafeGit(absRoot, ["status", "--porcelain", "-uall", "--", "."], { maxBuffer: 10 * 1024 * 1024 });
+  const statusRes = runSafeGit(absRoot, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", "."], { maxBuffer: 10 * 1024 * 1024 });
   if (!statusRes.error && statusRes.status === 0) {
     const prefixRes = runSafeGit(absRoot, ["rev-parse", "--show-prefix"], { maxBuffer: 1024 * 1024 });
     const showPrefix =
@@ -1276,13 +1276,28 @@ export function auditComponentParity(rootDir, opts = {}) {
   })();
 
   const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const normStem = (name) =>
+    String(name || "")
+      .replace(/(?:\.(?:stories|story|test|spec|docs))?\.[^.]+$/i, "")
+      .replace(/[-_.]+/g, "")
+      .toLowerCase();
   const evidenceFor = (compName) => {
     const lowName = compName.toLowerCase();
+    const stemKey = normStem(compName);
     const inDesignMd = new RegExp(`\\b${escRe(compName)}\\b`).test(designMdText);
     return {
-      story: storyFiles.some((s) => basename(s).toLowerCase().startsWith(`${lowName}.`)),
-      test: testFiles.some((t) => basename(t).toLowerCase().includes(lowName)),
-      docs: docFiles.some((d) => basename(d).toLowerCase().includes(lowName)) || inDesignMd,
+      story: storyFiles.some((s) => {
+        const b = basename(s).toLowerCase();
+        return b.startsWith(`${lowName}.`) || normStem(b) === stemKey;
+      }),
+      test: testFiles.some((t) => {
+        const b = basename(t).toLowerCase();
+        return b.startsWith(`${lowName}.`) || normStem(b) === stemKey;
+      }),
+      docs: docFiles.some((d) => {
+        const b = basename(d).toLowerCase();
+        return b.startsWith(`${lowName}.`) || normStem(b) === stemKey;
+      }) || inDesignMd,
       ownDocsJson: docFiles.some((d) => basename(d).toLowerCase() === `${lowName}.docs.json`),
       ai: hasLlms || hasManifest || inDesignMd,
     };
@@ -1401,11 +1416,15 @@ export function auditBilingualParity(rootDir, _opts = {}) {
       const dirReal = (realpathSync.native || realpathSync)(dirAbs);
       if (!isWithinRootDir(rootReal, dirReal) || !statSync(dirAbs).isDirectory()) continue;
       const readLocaleJsonIfSafe = (fp) => {
-        const lst = lstatSync(fp);
-        if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
-        const fpReal = (realpathSync.native || realpathSync)(fp);
-        if (!isWithinRootDir(rootReal, fpReal)) return null;
-        return JSON.parse(readFileSync(fpReal, "utf8"));
+        try {
+          const lst = lstatSync(fp);
+          if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
+          const fpReal = (realpathSync.native || realpathSync)(fp);
+          if (!isWithinRootDir(rootReal, fpReal)) return null;
+          return JSON.parse(readFileSync(fpReal, "utf8"));
+        } catch {
+          return null;
+        }
       };
       for (const ent of readdirSync(dirAbs, { withFileTypes: true })) {
         if (ent.isFile() && ent.name.endsWith(".json")) {

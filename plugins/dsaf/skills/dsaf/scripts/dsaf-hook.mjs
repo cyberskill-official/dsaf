@@ -1466,7 +1466,7 @@ export function cssMaxWidth100vwIsGutterCap(prop, val) {
 }
 // dsaf/no-100vw: a `position: fixed` box (declared in the same rule) or a `<dialog>` in the top layer is laid out
 // against the viewport and does not add to the document's scrollable overflow.
-function cssBlockIsViewportLayer(body, selector) {
+export function cssBlockIsViewportLayer(body, selector) {
   if (/(?<![\w-])position\s*:\s*fixed\b/i.test(topLevelCssDeclText(body))) return true;
   return splitTopLevelCommas(String(selector || "")).every((b) => /^dialog(?![\w-])/i.test(stripNotPseudo(extractSubjectSelector(b.trim()))));
 }
@@ -1491,6 +1491,25 @@ export function cssTransitionTargetsAll(val, isShorthand = true) {
       toks.every((t) => CSS_TRANSITION_TIME_RE.test(t) || CSS_TRANSITION_NON_PROPERTY_RE.test(t))
     );
   });
+}
+
+/**
+ * `transition: 80ms ease` followed in the same rule by `transition-property: color, ...` transitions only the
+ * listed properties: the later longhand overrides the `all` the shorthand implied. An explicit `all` still fails.
+ */
+export function cssTransitionNarrowedLater(cssDeclBody, declStartOffset, precomputedDecls = null, declIndex = -1) {
+  const transDecls =
+    Array.isArray(precomputedDecls)
+      ? precomputedDecls
+      : [...String(cssDeclBody || "").matchAll(/(?<![a-zA-Z0-9_$@-])transition(?:-property)?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))*)/gi)];
+  const ti = declIndex >= 0 ? declIndex : transDecls.findIndex((d) => d.index === declStartOffset);
+  if (ti < 0 || ti >= transDecls.length) return false;
+  const m = transDecls[ti];
+  const isShorthand = /^transition\s*:/i.test(m[0]);
+  if (!isShorthand) return false;
+  const strippedTrans = stripCssParens(m[1]);
+  if (/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(strippedTrans)) return false;
+  return transDecls.slice(ti + 1).some((n) => /^transition-property\s*:/i.test(n[0]) && !cssTransitionTargetsAll(n[1], false));
 }
 
 function stripBalancedCssFns(src, fnNameRe) {
@@ -16963,9 +16982,8 @@ function reportNavLandmarkNames(navNodes, pushA11y) {
   }
 }
 
-function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null, lockedRules = null }) {
+function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir = null, follow = true }) {
   const rawOpenTags = markupCtx?.openTags || [];
-  if (rawOpenTags.length === 0) return;
   let openTags = rawOpenTags;
   for (let i = 1; i < rawOpenTags.length; i++) {
     if (rawOpenTags[i].start < rawOpenTags[i - 1].start) {
@@ -17002,10 +17020,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     }
   }
 
-  // Build element nodes and parent-child relationships
   let headingCandidateCount = 0;
   const nodes = new Array(openTags.length);
-  let refResolver = null; // B7(b): built on the first followed attribute that holds a plain reference
+  let refResolver = null;
   for (let idx = 0; idx < openTags.length; idx++) {
     const t = openTags[idx];
     const isVoid = t.selfClosing || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
@@ -17014,7 +17031,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     const parsed = t.tag === "" ? { attrs: [], byBase: new Map(), hasSpread: false } : parseA11yTagAttributes(nonStyleClean, t, allowJsxForFile);
     if (follow) {
       for (const attr of parsed.attrs) {
-        // `{alt}` shorthand (rawName === expr) has the shape of a destructuring pattern, so it is left unknown.
         if (!attr.isDynamic || attr.rawName === attr.expr || !A11Y_FOLLOWED_ATTRS.has(attr.baseName) || !A11Y_SIMPLE_REF_RE.test(attr.expr.trim())) continue;
         refResolver ||= makeStaticRefResolver({ src: nonStyleClean, tagSpans: openTags.map((o) => [o.start, o.end]), fileDir, isMarkupSfc });
         const lit = refResolver.resolve(attr.expr.trim());
@@ -17055,7 +17071,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     };
   }
 
-  // Event sweep: open-start (t.start), open-end (t.end for non-void), close (c.start)
   const events = [];
   for (const nd of nodes) {
     events.push({ pos: nd.start, kind: 1, nd });
@@ -17078,7 +17093,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (nd.isNative && nd.tag === "script" && !A11Y_RAW_SCRIPT_LANG_RE.test(nonStyleClean.slice(nd.start, nd.end))) {
         nd.isRawScriptTag = true;
       }
-      // If opening inside an enclosing openTag's own expression prop, it is not a DOM child of that enclosing tag
       const parentEl = top && nd.start >= top.end ? top : null;
       if (parentEl) {
         nd.parent = parentEl;
@@ -17091,7 +17105,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (top) {
         nd.inSvg = top.inSvg || (top.isNative && top.tag === "svg");
         nd.inLabel = top.inLabel || (top.isNative && top.tag === "label");
-        // An <a> without href has no link role, so it does not make its content "nested interactive".
         nd.inInteractiveAnchorOrButton =
           top.inInteractiveAnchorOrButton || (top.isNative && ((top.tag === "a" && top.byBase.has("href")) || top.tag === "button"));
         nd.hasHiddenAncestor = top.hasHiddenAncestor || isAttrAriaTrue(top.byBase.get("aria-hidden"));
@@ -17132,10 +17145,38 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
-  // Conditional mounting (`{cond && <x/>}`, `{cond ? <a/> : <b/>}`), in document order so an else arm can see its then arm.
   if (braceExprs || allowJsxForFile) {
     for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
   }
+  return { openTags, nodes, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
+}
+
+export function collectTransientSurfaceTagStarts(nonStyleClean, markupCtx, filePath, allowJsxForFile) {
+  const rawOpenTags = markupCtx?.openTags || [];
+  if (rawOpenTags.length === 0) return new Set();
+  const { nodes } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, follow: false });
+  const starts = new Set();
+  for (const nd of nodes) {
+    if (!nd.inRawScript && a11yInTransientSurface(nd)) starts.add(nd.start);
+  }
+  return starts;
+}
+
+function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null, lockedRules = null }) {
+  const rawOpenTags = markupCtx?.openTags || [];
+  if (rawOpenTags.length === 0) return;
+  const {
+    openTags,
+    nodes,
+    headingCandidateCount,
+    isHtmlDocFile,
+    isMarkupSfc,
+    braceExprs,
+    mustacheExprs,
+    jsStringSpans,
+    attrValSpans,
+    refResolver,
+  } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir, follow });
   // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
   if (isOgTemplateFile(filePath || "")) {
     const hasLockedA11y = Boolean(lockedRules && lockedRules.size > 0 && ([...lockedRules].some((r) => String(r).startsWith("dsaf/a11y-")) || lockedRules.has("profile") || lockedRules.has("ruleSet")));
@@ -18263,10 +18304,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const isShorthand = /^transition\s*:/i.test(m[0]);
       // `transition: 80ms ease` followed in the same rule by `transition-property: color, ...` transitions only the
       // listed properties: the later longhand overrides the `all` the shorthand implied. An explicit `all` still fails.
-      const narrowedLater =
-        isShorthand &&
-        !/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(strippedTrans) &&
-        transDecls.slice(ti + 1).some((n) => /^transition-property\s*:/i.test(n[0]) && !cssTransitionTargetsAll(n[1], false));
+      const narrowedLater = cssTransitionNarrowedLater(cssDeclBody, m.index, transDecls, ti);
       if (!narrowedLater && cssTransitionTargetsAll(m[1], isShorthand)) {
         findings.push({
           file: filePath,
@@ -25820,7 +25858,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       byRule: Object.fromEntries(Object.entries(unknownByRule).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     },
   };
-  if (options.vendoredDetectOnly) Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  if (ctx.companionIndex) Object.defineProperty(result, "companionIndex", { value: ctx.companionIndex, enumerable: false });
   return result;
 }
 

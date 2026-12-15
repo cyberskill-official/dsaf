@@ -134,6 +134,15 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
     // nothing) and empty each one. A name git cannot take as `-c` (it contains "=") stops the command instead.
     const cfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^filter\\."], spawnOpts);
     if (cfg.error) return cfg;
+    if (cfg.signal || (cfg.status !== 0 && cfg.status !== 1)) {
+      return {
+        status: cfg.status ?? 128,
+        signal: cfg.signal ?? null,
+        stdout: "",
+        stderr: String(cfg.stderr || "").trim() || `fatal: refusing to run git: failed to read filter configuration (status ${cfg.status ?? "signal"})`,
+        error: undefined,
+      };
+    }
     const names = new Set();
     for (const entry of String(cfg.stdout || "").split("\0")) {
       // -z: "key\nvalue" (or just "key" for a key without a value); the name is what lies between "filter." and the last ".".
@@ -1784,12 +1793,14 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
     const v = f && typeof f.file === "string" ? vendored.get(fileOf(f)) : undefined;
     if (!v || v.gated || f.tier === "finish") return f;
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    if (cat?.basis === "meta") return f;
-    if (f.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
+    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
+    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    if (lockProbe.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
       v.floorKept = (v.floorKept || 0) + 1;
       return f;
     }
-    if (vendoredHeldByLock(f, v, config)) {
+    if (vendoredHeldByLock(lockProbe, v, config)) {
       v.heldByLock = (v.heldByLock || 0) + 1;
       return f;
     }
@@ -1889,13 +1900,15 @@ export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, confi
     const kind = fileKindOf(fileOf(f));
     if (!kind) return f;
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    if (cat?.basis === "meta") return f;
+    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
     if (f.tier === "finish") return { ...f, fileKind: kind };
     if (f.tier === "floor" && config?.lowerStoryFloor !== true) {
       floorKept++;
       return { ...f, fileKind: kind };
     }
-    if (fileKindHeldByLock(f, config)) {
+    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    if (fileKindHeldByLock(lockProbe, config)) {
       heldByLock++;
       return { ...f, fileKind: kind };
     }
@@ -15050,6 +15063,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const resolveEffectivePolicy = (finding) => {
     const pol = resolveBasePolicy(finding);
     if (!fileKind || pol.tier !== "reflex" || (Object.prototype.hasOwnProperty.call(RULE_CATALOG, finding.ruleId) && RULE_CATALOG[finding.ruleId].basis === "meta")) return pol;
+    if (fileKindHeldByLock({ ...finding, tier: pol.tier }, effectiveConfig)) return pol;
     return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
   };
   const resolveBasePolicy = (finding) => {
@@ -15081,7 +15095,9 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const extraFindings = [];
   const rejectedDirs = new Set();
 
-  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off";
+  const lockedList = Array.isArray(effectiveConfig?.locked) ? effectiveConfig.locked : [];
+  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
+  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off" && !floorRejectedLocked;
   const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
   const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
 

@@ -32,8 +32,10 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { emitErrorJsonAndExit } from "./command-manifest.mjs";
+import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+
+export { shouldSuppressUpdateCheck };
 
 export const UPDATE_CHECK_VERSION = DSAF_VERSION;
 export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/%40cyberskill%2Fdsaf/latest";
@@ -132,42 +134,6 @@ export function proxyWouldBeBypassed(url, env = process.env, execArgv = process.
   const nodeSupportsEnvProxy = maj > 24 || maj === 24 || (maj === 22 && min >= 21);
   const enabled = env.NODE_USE_ENV_PROXY === "1" || execArgv.includes("--use-env-proxy") || /(^|\s)--use-env-proxy(\s|$)/.test(String(env.NODE_OPTIONS || ""));
   return !(nodeSupportsEnvProxy && enabled);
-}
-
-export function shouldSuppressUpdateCheck({ command = "", argv = [], env = process.env } = {}) {
-  if (env.DSAF_NO_UPDATE_CHECK === "1" || env.DSAF_NO_UPDATE_CHECK === "true") return true;
-  // F5: one switch for restricted networks — no outbound request of any kind.
-  if (env.DSAF_OFFLINE === "1" || env.DSAF_OFFLINE === "true") return true;
-  if (env.CI === "true" || env.CI === "1") return true;
-  const cmdLow = String(command || "").toLowerCase();
-  if (["mcp", "hook", "integrity", "verify", "version", "update", "upgrade", "doctor", "help", "recon"].includes(cmdLow)) {
-    return true;
-  }
-  const args = Array.isArray(argv) ? argv : [];
-  let explicitFormat = null;
-  for (let i = 0; i < args.length; i++) {
-    const low = String(args[i]).toLowerCase();
-    if (
-      low === "--help" ||
-      low === "-h" ||
-      low === "--json" ||
-      low === "--sarif" ||
-      low.startsWith("--sarif=") ||
-      low === "--github" ||
-      low === "--self-test" ||
-      low === "--offline"
-    ) {
-      return true;
-    }
-    if (low === "--format=json" || low === "--format=sarif") return true;
-    if (low === "--format" && ["json", "sarif"].includes(String(args[i + 1] || "").toLowerCase())) return true;
-    if (low.startsWith("--format=")) explicitFormat = low.slice(9);
-    else if (low === "--format" && i + 1 < args.length) explicitFormat = String(args[i + 1] || "").toLowerCase();
-  }
-  if (cmdLow === "figma-diff" && (!explicitFormat || explicitFormat === "json" || explicitFormat === "sarif")) {
-    return true;
-  }
-  return false;
 }
 
 export function readCachedUpdate(

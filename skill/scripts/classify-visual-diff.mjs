@@ -378,6 +378,13 @@ function parseDiffGitLine(line) {
     const p = normalizePosixPath(midMatch[2]);
     return { oldPath: p, newPath: p };
   }
+  const twoDiffMatch = /^(?:a|i|c|o)\/(.+?)\s+(?:b|w)\/(.+)$/.exec(rest);
+  if (twoDiffMatch) {
+    return {
+      oldPath: normalizePosixPath(twoDiffMatch[1]),
+      newPath: normalizePosixPath(twoDiffMatch[2]),
+    };
+  }
   const sp = rest.split(/\s+/);
   if (sp.length >= 2) {
     return {
@@ -402,6 +409,7 @@ export function parseUnifiedDiff(diffText) {
   const files = [];
   let currentFile = null;
   let currentHunk = null;
+  let currentHasHeaders = false;
   let oldLineNo = 0;
   let newLineNo = 0;
   let oldRemaining = 0;
@@ -416,6 +424,7 @@ export function parseUnifiedDiff(diffText) {
         isBinary: false,
         hunks: [],
       };
+      currentHasHeaders = false;
       files.push(currentFile);
     }
     return currentFile;
@@ -432,6 +441,7 @@ export function parseUnifiedDiff(diffText) {
         isBinary: false,
         hunks: [],
       };
+      currentHasHeaders = false;
       files.push(currentFile);
       currentHunk = null;
       oldRemaining = 0;
@@ -493,7 +503,10 @@ export function parseUnifiedDiff(diffText) {
     if (line.startsWith("--- ")) {
       const rawOld = stripDiffHeaderTimestamp(line.slice(4));
       const nextLine = idx + 1 < lines.length ? lines[idx + 1] : "";
-      if (!currentFile && nextLine.startsWith("+++ ")) {
+      if (
+        (!currentFile || (!currentHunk && (currentFile.hunks.length > 0 || currentHasHeaders))) &&
+        nextLine.startsWith("+++ ")
+      ) {
         currentFile = {
           path: "",
           oldPath: rawOld === "/dev/null" ? "" : stripDiffPrefix(rawOld, "a"),
@@ -501,7 +514,9 @@ export function parseUnifiedDiff(diffText) {
           isBinary: false,
           hunks: [],
         };
-        files.push(currentFile);
+        currentHasHeaders = false;
+        currentHasHeaders = false;
+      files.push(currentFile);
       } else if (currentFile) {
         if (rawOld === "/dev/null") {
           currentFile.status = "added";
@@ -515,6 +530,7 @@ export function parseUnifiedDiff(diffText) {
     if (line.startsWith("+++ ")) {
       const rawNew = stripDiffHeaderTimestamp(line.slice(4));
       const fileObj = ensureFile();
+      currentHasHeaders = true;
       if (rawNew === "/dev/null") {
         fileObj.status = "deleted";
         if (fileObj.oldPath) fileObj.path = fileObj.oldPath;
@@ -1750,9 +1766,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
       continue;
     }
     scannedFiles.push(fileMeta.path);
-    if (fileMeta.isStyleSurface) {
-      styleSurfaceFiles.push(fileMeta.path);
-    }
+    let fileHasActiveSignal = Boolean(fileEntry.isBinary || fileEntry.status === "added" || fileEntry.status === "deleted");
 
     for (const hunk of fileEntry.hunks) {
       hunksAnalyzed++;
@@ -1798,6 +1812,9 @@ export function classifyVisualDiff(diffText, opts = {}) {
       ];
 
       for (const ev of activeEvents) {
+        if (ev.cssDecls.length > 0 || ev.tokenRefs.length > 0 || ev.hasStructuralOrTw || ev.interactionTw.length > 0 || ev.interactionAttrs.length > 0) {
+          fileHasActiveSignal = true;
+        }
         if (ev.cssDecls.length > 0) {
           cssPropertyHits.push({
             file: fileMeta.path,
@@ -1904,6 +1921,12 @@ export function classifyVisualDiff(diffText, opts = {}) {
           `${fileMeta.path}:${a.line} attribute '${a.property}' added (${a.value})`
         );
       }
+      if (twDiff.netRemoved.length > 0 || twDiff.netAdded.length > 0 || attrDiff.netRemoved.length > 0 || attrDiff.netAdded.length > 0) {
+        fileHasActiveSignal = true;
+      }
+    }
+    if (fileMeta.isStyleSurface && fileHasActiveSignal) {
+      styleSurfaceFiles.push(fileMeta.path);
     }
   }
 

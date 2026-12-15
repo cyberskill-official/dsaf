@@ -1035,7 +1035,12 @@ function rgbaColorsClose(strA, strB) {
   const a = parseRgbaColorStr(strA);
   const b = parseRgbaColorStr(strB);
   if (!a || !b) return false;
-  return a.r === b.r && a.g === b.g && a.b === b.b && Math.abs(a.a - b.a) <= 0.5 / 255 + 1e-4;
+  return (
+    Math.abs(a.r - b.r) <= 1 &&
+    Math.abs(a.g - b.g) <= 1 &&
+    Math.abs(a.b - b.b) <= 1 &&
+    Math.abs(a.a - b.a) <= 1 / 255 + 1e-4
+  );
 }
 
 function shadowsClose(shadowA, shadowB, mode = null) {
@@ -3866,7 +3871,12 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
       if (!isWithinRoot(realCur, rootReal)) return;
       if (visitedDirs.has(realCur)) return;
       visitedDirs.add(realCur);
-      const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
+      let entries = [];
+      try {
+        entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
+      } catch {
+        return;
+      }
       for (const e of entries) {
         if (skip.has(e.name)) continue;
         const full = join(cur, e.name);
@@ -3944,7 +3954,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
               queueTokenJson(parsed, rel, full);
             } catch {}
           } else if (!jsonOnly && (low.endsWith(".css") || low.endsWith(".scss"))) {
-            if (statSync(full).size <= 10_000_000) cssTexts.push(readFileSync(full, "utf8"));
+            try {
+              if (statSync(full).size <= 10_000_000) cssTexts.push(readFileSync(full, "utf8"));
+            } catch {}
           }
         }
       }
@@ -4539,12 +4551,13 @@ export function scanCodeConnect(codeConnectDir) {
   const visitedFiles = new Set();
 
   const scanFile = (full, relDisplay) => {
+    let txt;
     try {
       if (statSync(full).size > 5_000_000) return;
+      txt = readFileSync(full, "utf8");
     } catch {
       return;
     }
-    const txt = readFileSync(full, "utf8");
     const cleanTxt = stripCommentsPreservingLines(txt, { filePath: full });
     const strSpans = computeJsOuterStringSpans(txt, { filePath: full });
     const inJsStr = (idx) => {
@@ -4778,7 +4791,7 @@ export function scanCodeConnect(codeConnectDir) {
   };
 
   if (rootSt.isFile()) {
-    if (/\.figma(?:\.batch)?\.(ts|tsx|js|jsx)$/i.test(abs)) {
+    if (/\.figma(?:\.batch)?\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(abs)) {
       visitedFiles.add(rootReal);
       scanFile(abs, abs.split(/[/\\]/).pop() || abs);
     }
@@ -4805,7 +4818,13 @@ export function scanCodeConnect(codeConnectDir) {
       if (!isWithinRoot(realDir, rootReal)) return;
       if (visitedDirs.has(realDir)) return;
       visitedDirs.add(realDir);
-      for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
+      let dirEntries = [];
+      try {
+        dirEntries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
+      } catch {
+        return;
+      }
+      for (const e of dirEntries) {
         if (skip.has(e.name)) continue;
         const full = join(dir, e.name);
         let isDir = e.isDirectory();
@@ -4841,7 +4860,7 @@ export function scanCodeConnect(codeConnectDir) {
           continue;
         }
         if (!isFile) continue;
-        if (/\.figma(?:\.batch)?\.(ts|tsx|js|jsx)$/i.test(e.name)) {
+        if (/\.figma(?:\.batch)?\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(e.name)) {
           let realFile = resolvedEntry;
           if (!realFile) {
             try {
@@ -5236,7 +5255,6 @@ function buildDesignMdCandidateKeys(category, rawKey) {
     if (mode === "dark") {
       pushC(`dark.${joined}`);
       if (cp) pushC(`${cp}.dark.${rest}`);
-      pushC(joined);
     } else if (mode === "light") {
       pushC(`light.${joined}`);
       if (cp) pushC(`${cp}.light.${rest}`);
@@ -6781,13 +6799,14 @@ function main() {
     console.error(`Error: Code Connect directory not found: ${resolve(values["code-connect"])}`);
     process.exit(2);
   }
-  let outRootDir = null;
+  let outRootDirs = null;
   if (values.out !== undefined) {
     try {
       const tokensAbs = resolve(values.tokens);
       const tokensDir = statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
-      outRootDir = findGitRoot(tokensDir) || tokensDir;
-      assertWritableOutputFile(values.out, "--out", { rootDir: outRootDir });
+      const primaryOutRoot = findGitRoot(tokensDir) || tokensDir;
+      outRootDirs = [...new Set([primaryOutRoot, process.cwd(), findGitRoot(process.cwd())].filter(Boolean))];
+      assertWritableOutputFile(values.out, "--out", { rootDirs: outRootDirs });
     } catch (err) {
       console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
@@ -6816,7 +6835,7 @@ function main() {
     const fmt = values.json ? "json" : cleanFmt;
     const output = fmt === "markdown" ? renderMarkdown(res) + "\n" : JSON.stringify(res, null, 2) + "\n";
     if (values.out) {
-      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: outRootDir });
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDirs: outRootDirs });
     }
     process.stdout.write(output);
   } catch (err) {

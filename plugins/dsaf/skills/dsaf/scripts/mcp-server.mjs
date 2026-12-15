@@ -81,7 +81,29 @@ function optNonNegInt(args, key) {
   return args[key];
 }
 
-function validateJsonObjectFile(filePath, label) {
+function assertNoSymlinkSegments(rootDir, targetPath, label) {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const rel = relative(ci ? absRoot.toLowerCase() : absRoot, ci ? absTarget.toLowerCase() : absTarget);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
+  const parts = relative(absRoot, absTarget).split(sep).filter(Boolean);
+  let cur = absRoot;
+  for (const seg of parts) {
+    cur = join(cur, seg);
+    let lst;
+    try {
+      lst = lstatSync(cur);
+    } catch {
+      continue;
+    }
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in ${label} path: ${cur}`);
+    }
+  }
+}
+
+function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
   const abs = resolve(filePath);
   let lst;
   try {
@@ -91,6 +113,27 @@ function validateJsonObjectFile(filePath, label) {
   }
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error(`Refusing symlink or non-regular ${label} file: ${abs}`);
+  }
+  if (findNonSymlinkAncestorRoot(dirname(abs))) {
+    throw new Error(`Refusing symlinked directory in ${label} path: ${abs}`);
+  }
+  if (Array.isArray(rootDirs) && rootDirs.length > 0) {
+    const absReal = canonPathSimple(abs);
+    const ci = process.platform === "darwin" || process.platform === "win32";
+    let matchedRoot = null;
+    for (const rd of rootDirs) {
+      if (!rd) continue;
+      const rReal = canonPathSimple(rd);
+      const rel = relative(ci ? rReal.toLowerCase() : rReal, ci ? absReal.toLowerCase() : absReal);
+      if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+        matchedRoot = rd;
+        break;
+      }
+    }
+    if (!matchedRoot) {
+      throw new Error(`${label} path escapes workspace root: ${filePath}`);
+    }
+    assertNoSymlinkSegments(matchedRoot, abs, label);
   }
   if (lst.size > 10_000_000) {
     throw new Error(`${label} file exceeds 10 MB size limit (${lst.size} bytes): ${abs}`);
@@ -107,7 +150,7 @@ function validateJsonObjectFile(filePath, label) {
   return abs;
 }
 
-async function assertMcpAuxPathsContained(absTarget, paths, label, { splitCommas = true } = {}) {
+async function assertMcpAuxPathsContained(absTarget, paths, label, { splitCommas = true, rootDirOverride = null } = {}) {
   const list = Array.isArray(paths) ? paths : [paths];
   const entries = [];
   for (const raw of list) {
@@ -120,17 +163,25 @@ async function assertMcpAuxPathsContained(absTarget, paths, label, { splitCommas
   if (entries.length === 0) return [];
   const baseDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
   const { findGitRoot } = await import("./ci-report.mjs");
-  const rootDir = findGitRoot(baseDir) || baseDir;
+  const rootDir = rootDirOverride || findGitRoot(baseDir) || baseDir;
   const rootReal = canonPathSimple(rootDir);
   const ci = process.platform === "darwin" || process.platform === "win32";
   const resolvedOut = [];
   for (const p of entries) {
     const cand = isAbsolute(p) ? resolve(p) : resolve(baseDir, p);
+    try {
+      if (lstatSync(cand).isSymbolicLink()) {
+        throw new Error(`Refusing symlink in '${label}' path: ${p}`);
+      }
+    } catch (err) {
+      if (err?.message?.startsWith("Refusing symlink")) throw err;
+    }
     const candReal = canonPathSimple(cand);
     const rel = relative(ci ? rootReal.toLowerCase() : rootReal, ci ? candReal.toLowerCase() : candReal);
     if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new Error(`Parameter '${label}' path escapes repository root: ${p}`);
     }
+    assertNoSymlinkSegments(rootDir, cand, label);
     resolvedOut.push(cand);
   }
   return resolvedOut;
@@ -342,16 +393,19 @@ async function executeTool(name, args = {}) {
       const rawScope = optString(args, "scope");
       const includeDemos = optBool(args, "includeDemos");
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores");
-      const { cfg, waivers, profile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope: rawScope });
+      const { cfg, waivers, profile, ruleSet, maxFileSize, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope: rawScope });
       let normScope;
+      let scopedTarget = absTarget;
       if (rawScope !== undefined) {
         if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
           throw new Error(`Target must be a directory when 'scope' is specified: ${absTarget}`);
         }
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
-        ({ normScope } = resolveScopedDir(absTarget, rawScope));
+        const scRes = resolveScopedDir(absTarget, rawScope);
+        normScope = scRes.normScope;
+        scopedTarget = scRes.scopedDir;
       }
-      const [{ scanTarget }, { portableTargetPath }] = await Promise.all([
+      const [{ scanTarget }, { applyVendoredDemotion, portableTargetPath }] = await Promise.all([
         import("./audit-tokens.mjs"),
         import("./ci-report.mjs"),
       ]);
@@ -366,6 +420,35 @@ async function executeTool(name, args = {}) {
         ruleSet,
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
+      const gateVendored = reqGateVendored !== undefined ? reqGateVendored : cfg?.gateVendored === true;
+      if (!gateVendored && tokRes?.ciFindings?.active?.length > 0 && existsSync(scopedTarget)) {
+        const { checkTarget } = await import("./dsaf-hook.mjs");
+        const vendDetect = checkTarget(scopedTarget, {
+          tier: "all",
+          vendoredDetectOnly: true,
+          gateVendored: false,
+          config: cfg,
+          configBaseDir: absTarget,
+          ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
+        });
+        if (vendDetect?.vendoredFiles?.size > 0) {
+          const vendMap = new Map();
+          for (const [k, v] of vendDetect.vendoredFiles) {
+            const mappedKey = normScope ? `${normScope}/${k}` : k;
+            vendMap.set(mappedKey, { ...v, path: mappedKey });
+          }
+          const demoted = applyVendoredDemotion(tokRes.ciFindings.active, vendMap, { config: cfg }).findings;
+          tokRes.ciFindings.active = demoted;
+          if (tokRes.ciFindings.summary) {
+            tokRes.ciFindings.summary = {
+              ...tokRes.ciFindings.summary,
+              floor: demoted.filter((f) => f.tier === "floor").length,
+              reflex: demoted.filter((f) => f.tier === "reflex").length,
+              finish: demoted.filter((f) => f.tier === "finish").length,
+            };
+          }
+        }
+      }
       return { ...tokRes, target: portableTargetPath(tokRes.target) };
     }
     case "dsaf_doctor": {
@@ -374,6 +457,8 @@ async function executeTool(name, args = {}) {
       const dsCss = optStringArray(args, "dsCss");
       const offline =
         optBool(args, "offline") ||
+        process.env.DSAF_OFFLINE === "1" ||
+        process.env.DSAF_OFFLINE === "true" ||
         process.env.DSAF_NO_UPDATE_CHECK === "1" ||
         process.env.DSAF_NO_UPDATE_CHECK === "true" ||
         process.env.CI === "true" ||
@@ -556,35 +641,64 @@ async function executeTool(name, args = {}) {
       if (typeof args.tokens !== "string" || args.tokens.trim().length === 0) {
         throw new Error("Parameter 'tokens' is required.");
       }
+      const absTokens = resolve(args.tokens);
+      let tokLst;
+      try {
+        tokLst = lstatSync(absTokens);
+      } catch {
+        throw new Error(`Tokens path not found: ${args.tokens}`);
+      }
+      if (tokLst.isSymbolicLink() || findNonSymlinkAncestorRoot(dirname(absTokens))) {
+        throw new Error(`Refusing symlink in 'tokens' path: ${args.tokens}`);
+      }
+      const tokBase = tokLst.isFile() ? dirname(absTokens) : absTokens;
+      const { findGitRoot } = await import("./ci-report.mjs");
+      const tokGit = findGitRoot(tokBase);
+      const tokParent = dirname(tokBase);
+      const tokContainRoot = tokGit || (tokLst.isDirectory() && dirname(tokParent) !== tokParent ? tokParent : tokBase);
       const figmaPath = optString(args, "figma");
       const runtimePath = optString(args, "runtime");
       const rawCodeConnect = optString(args, "codeConnect") || null;
-      let codeConnectDir = null;
-      if (rawCodeConnect) {
-        codeConnectDir = resolve(rawCodeConnect);
-        if (!existsSync(codeConnectDir) || !statSync(codeConnectDir).isDirectory()) {
-          throw new Error(`Parameter 'codeConnect' must be an existing directory: ${rawCodeConnect}`);
-        }
-      }
       const prefix = optString(args, "prefix") || null;
       if (!figmaPath && !runtimePath) {
         throw new Error("Either 'figma' (3-vertex) or 'runtime' (2-vertex) must be supplied.");
       }
-      if (figmaPath) validateJsonObjectFile(figmaPath, "Figma variables");
-      if (runtimePath) validateJsonObjectFile(runtimePath, "Runtime audit");
-      const { compareDefinedToShipped, compareVertices } = await import("./audit-figma-diff.mjs");
+      let safeFigmaPath = null;
       if (figmaPath) {
+        safeFigmaPath = (await assertMcpAuxPathsContained(tokBase, figmaPath, "figma", { splitCommas: false, rootDirOverride: tokContainRoot }))[0];
+        validateJsonObjectFile(safeFigmaPath, "Figma variables", { rootDirs: [tokContainRoot] });
+      }
+      let safeRuntimePath = null;
+      if (runtimePath) {
+        safeRuntimePath = (await assertMcpAuxPathsContained(tokBase, runtimePath, "runtime", { splitCommas: false, rootDirOverride: tokContainRoot }))[0];
+        validateJsonObjectFile(safeRuntimePath, "Runtime audit", { rootDirs: [tokContainRoot] });
+      }
+      let codeConnectDir = null;
+      if (rawCodeConnect) {
+        codeConnectDir = (await assertMcpAuxPathsContained(tokBase, rawCodeConnect, "codeConnect", { splitCommas: false, rootDirOverride: tokContainRoot }))[0];
+        let ccLst;
+        try {
+          ccLst = lstatSync(codeConnectDir);
+        } catch {
+          throw new Error(`Parameter 'codeConnect' must be an existing directory: ${rawCodeConnect}`);
+        }
+        if (ccLst.isSymbolicLink() || findNonSymlinkAncestorRoot(dirname(codeConnectDir)) || !statSync(codeConnectDir).isDirectory()) {
+          throw new Error(`Parameter 'codeConnect' must be an existing non-symlink directory: ${rawCodeConnect}`);
+        }
+      }
+      const { compareDefinedToShipped, compareVertices } = await import("./audit-figma-diff.mjs");
+      if (safeFigmaPath) {
         return compareVertices({
-          figmaPath,
+          figmaPath: safeFigmaPath,
           tokensArg: args.tokens,
           codeConnectDir,
-          runtimePath: runtimePath || null,
+          runtimePath: safeRuntimePath || null,
           prefix,
         });
       }
       return compareDefinedToShipped({
         tokensArg: args.tokens,
-        runtimePath,
+        runtimePath: safeRuntimePath,
         codeConnectDir,
         prefix,
       });
@@ -596,10 +710,32 @@ async function executeTool(name, args = {}) {
       const figmaPath = optString(args, "figmaPath");
       const outDir = optString(args, "outDir");
       const dsCss = optStringArray(args, "dsCss");
+      const rawFailOn = optString(args, "failOn");
+      const failOnUnusedIgnores = optBool(args, "failOnUnusedIgnores");
+      const reportUnusedIgnores = optBool(args, "reportUnusedIgnores") || failOnUnusedIgnores;
+      const includeDemos = optBool(args, "includeDemos");
+      const rtl = optBool(args, "rtl");
+      const rawDesignMdPath = optString(args, "designMdPath");
+      const rawFindingBaselinePath = optString(args, "findingBaselinePath");
+      const scopeNew = optBool(args, "scopeNew");
+      const failOnNew = optBool(args, "failOnNew");
+      let jobs;
+      if (args.jobs !== undefined && args.jobs !== null) {
+        if (typeof args.jobs !== "number" && typeof args.jobs !== "string") {
+          throw new Error("Parameter 'jobs' must be a positive integer or 'auto'.");
+        }
+        const { parseJobs } = await import("./worker-pool.mjs");
+        jobs = parseJobs(String(args.jobs));
+      }
       const rawChangedLines = optString(args, "changedLines");
       const changedLines = rawChangedLines !== undefined ? (await import("./changed-lines.mjs")).assertSafeGitRef(rawChangedLines, "changedLines") : undefined;
-      const { agentConfigDirIn, assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
+      const { agentConfigDirIn, assertFailOn, assertPathWithinRoot, assertWritableOutputDir, portableTargetPath } = await import("./ci-report.mjs");
+      const failOn = rawFailOn !== undefined ? assertFailOn(rawFailOn) : undefined;
       const safeFigmaPath = figmaPath ? (await assertMcpAuxPathsContained(absTarget, figmaPath, "figmaPath", { splitCommas: false }))[0] : undefined;
+      const safeDesignMdPath = rawDesignMdPath ? (await assertMcpAuxPathsContained(absTarget, rawDesignMdPath, "designMdPath", { splitCommas: false }))[0] : undefined;
+      const safeFindingBaselinePath = rawFindingBaselinePath
+        ? (await assertMcpAuxPathsContained(absTarget, rawFindingBaselinePath, "findingBaselinePath", { splitCommas: false }))[0]
+        : undefined;
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
       const { cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqFailOnUnanalysed, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope, allowScopeNew: true });
       let effectiveOutDir = outDir;
@@ -678,6 +814,16 @@ async function executeTool(name, args = {}) {
         profile: rawProfile,
         defaultProfile: profile,
         ruleSet,
+        ...(failOn !== undefined ? { failOn } : {}),
+        ...(failOnUnusedIgnores ? { failOnUnusedIgnores: true } : {}),
+        ...(reportUnusedIgnores ? { reportUnusedIgnores: true } : {}),
+        ...(includeDemos ? { includeDemos: true } : {}),
+        ...(rtl ? { rtl: true } : {}),
+        ...(safeDesignMdPath ? { designMdPath: safeDesignMdPath } : {}),
+        ...(safeFindingBaselinePath ? { findingBaselinePath: safeFindingBaselinePath } : {}),
+        ...(scopeNew ? { scopeNew: true } : {}),
+        ...(failOnNew ? { failOnNew: true } : {}),
+        ...(jobs !== undefined ? { jobs } : {}),
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
         ...(reqFailOnUnanalysed !== undefined ? { failOnUnanalysed: reqFailOnUnanalysed } : {}),
         ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
@@ -697,7 +843,7 @@ async function executeTool(name, args = {}) {
       const allowNear = optBool(args, "allowNear");
       const dsCss = optStringArray(args, "dsCss");
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize }, { planFloorFixes }] = await Promise.all([
+      const [{ cfg, waivers, profile, rawProfile, ruleSet, maxFileSize, reqGateVendored }, { planFloorFixes }] = await Promise.all([
         resolveMcpGatePolicy(absTarget, args),
         import("./fix-floor.mjs"),
       ]);
@@ -712,6 +858,7 @@ async function executeTool(name, args = {}) {
         profile: rawProfile,
         defaultProfile: profile,
         ruleSet,
+        ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
       return {
@@ -865,10 +1012,11 @@ async function executeTool(name, args = {}) {
       const cdp = optString(args, "cdp");
       if (cdp) {
         validateInspectCdp(cdp);
-        rtArgs.push("--cdp", cdp);
-        // The page to inspect is the one the caller named, never whichever tab happens to be first.
         const cdpTarget = optString(args, "target");
-        if (cdpTarget) rtArgs.push("--target", cdpTarget);
+        if (!cdpTarget || !cdpTarget.trim()) {
+          throw new Error("Parameter 'target' is required when 'cdp' is set.");
+        }
+        rtArgs.push("--cdp", cdp, "--target", cdpTarget, "--same-origin-only");
       } else {
         const t = requireTarget(args);
         if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) {
@@ -904,8 +1052,14 @@ async function executeTool(name, args = {}) {
       // playwright / axe-core / lighthouse from the target's node_modules.
       const res = spawnSync(process.execPath, [rtPath, ...rtArgs], {
         encoding: "utf8",
+        timeout: 60_000,
+        maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, DSAF_NO_TARGET_PEERS: "1", DSAF_BLOCK_PRIVATE_HOSTS: "1" },
       });
+      if (res.error?.code === "ETIMEDOUT") {
+        throw new Error("dsaf_inspect timed out after 60000ms.");
+      }
+      const sanitizeInspectErr = (m) => String(m || "").replace(/\s*Open pages:[\s\S]*$/i, "").trim();
       let parsed = null;
       if (res.stdout && res.stdout.trim().startsWith("{")) {
         try {
@@ -913,11 +1067,11 @@ async function executeTool(name, args = {}) {
         } catch {}
       }
       if (parsed?.schema === "dsaf-error/1") {
-        throw new Error(`dsaf_inspect failed: ${parsed.error?.message || "unknown error"}`);
+        throw new Error(`dsaf_inspect failed: ${sanitizeInspectErr(parsed.error?.message || "unknown error")}`);
       }
       if (res.status !== 0 && !(res.status === 1 && parsed)) {
         const msg = res.stderr || res.stdout || `exit ${res.status ?? "unknown"}`;
-        throw new Error(`dsaf_inspect failed: ${String(msg).trim()}`);
+        throw new Error(`dsaf_inspect failed: ${sanitizeInspectErr(msg)}`);
       }
       if (parsed) return parsed;
       throw new Error(`dsaf_inspect failed: ${res.stderr || res.stdout || "unknown runtime error"}`);
@@ -1098,6 +1252,13 @@ export function createMcpDispatcher() {
           jsonrpc: "2.0",
           id: null,
           error: { code: -32600, message: "Invalid JSON-RPC 2.0 request: empty batch" },
+        };
+      }
+      if (msg.length > 32) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid JSON-RPC 2.0 request: batch exceeds 32 items" },
         };
       }
       const batchOut = [];
@@ -2139,6 +2300,19 @@ function skipWsNlComments(src, i) {
 
 const ESCAPES = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
 
+function decodeTomlEscape(src, j) {
+  const e = src[j + 1];
+  if (Object.hasOwn(ESCAPES, e)) return { ch: ESCAPES[e], next: j + 2 };
+  const len = e === "u" ? 4 : e === "U" ? 8 : e === "x" ? 2 : 0;
+  const hex = src.slice(j + 2, j + 2 + len);
+  if (!len || hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) fail(src, j, "invalid escape in a string");
+  const cp = Number.parseInt(hex, 16);
+  if (!Number.isInteger(cp) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    fail(src, j, "invalid Unicode scalar in escape");
+  }
+  return { ch: String.fromCodePoint(cp), next: j + 2 + len };
+}
+
 function parseBasicString(src, i) {
   let j = i + 1;
   let out = "";
@@ -2147,17 +2321,9 @@ function parseBasicString(src, i) {
     if (ch === '"') return { value: out, end: j + 1 };
     if (ch === "\n" || ch === "\r") fail(src, j, "newline inside a string");
     if (ch === "\\") {
-      const e = src[j + 1];
-      if (Object.hasOwn(ESCAPES, e)) {
-        out += ESCAPES[e];
-        j += 2;
-        continue;
-      }
-      const len = e === "u" ? 4 : e === "U" ? 8 : e === "x" ? 2 : 0;
-      const hex = src.slice(j + 2, j + 2 + len);
-      if (!len || hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) fail(src, j, "invalid escape in a string");
-      out += String.fromCodePoint(Number.parseInt(hex, 16));
-      j += 2 + len;
+      const dec = decodeTomlEscape(src, j);
+      out += dec.ch;
+      j = dec.next;
       continue;
     }
     out += ch;
@@ -2173,21 +2339,33 @@ function parseLiteralString(src, i) {
   return { value: src.slice(i + 1, j), end: j + 1 };
 }
 
-// Multi-line strings are skipped, not decoded: DSAF never needs their value.
-function skipMultilineString(src, i, quote) {
+function parseMultilineString(src, i, quote) {
   const delim = quote.repeat(3);
   let j = i + 3;
+  if (src[j] === "\r" && src[j + 1] === "\n") j += 2;
+  else if (src[j] === "\n") j += 1;
+  let out = "";
   while (j < src.length) {
     if (quote === '"' && src[j] === "\\") {
-      j += 2;
+      let k = j + 1;
+      while (k < src.length && (src[k] === " " || src[k] === "\t")) k++;
+      if (src[k] === "\r" || src[k] === "\n") {
+        while (k < src.length && (src[k] === " " || src[k] === "\t" || src[k] === "\r" || src[k] === "\n")) k++;
+        j = k;
+        continue;
+      }
+      const dec = decodeTomlEscape(src, j);
+      out += dec.ch;
+      j = dec.next;
       continue;
     }
     if (src.startsWith(delim, j)) {
-      let end = j + 3;
-      // Up to two quote characters may sit right before the closing delimiter.
-      for (let k = 0; k < 2 && src[end] === quote; k++) end++;
-      return { value: undefined, end };
+      let extra = 0;
+      while (extra < 2 && src[j + 3 + extra] === quote) extra++;
+      out += quote.repeat(extra);
+      return { value: out, end: j + 3 + extra };
     }
+    out += src[j];
     j++;
   }
   return fail(src, i, "unterminated multi-line string");
@@ -2220,8 +2398,8 @@ function parseKey(src, i) {
 }
 
 function parseValue(src, i) {
-  if (src.startsWith('"""', i)) return { kind: "string", ...skipMultilineString(src, i, '"') };
-  if (src.startsWith("'''", i)) return { kind: "string", ...skipMultilineString(src, i, "'") };
+  if (src.startsWith('"""', i)) return { kind: "string", ...parseMultilineString(src, i, '"') };
+  if (src.startsWith("'''", i)) return { kind: "string", ...parseMultilineString(src, i, "'") };
   if (src[i] === '"') return { kind: "string", ...parseBasicString(src, i) };
   if (src[i] === "'") return { kind: "string", ...parseLiteralString(src, i) };
   if (src[i] === "[") {
@@ -2249,7 +2427,7 @@ function parseValue(src, i) {
       keys.push(k.path);
       j = skipWs(src, k.end);
       if (src[j] !== "=") fail(src, j, "expected '=' in an inline table");
-      const v = parseValue(src, skipWs(src, j + 1));
+      const v = parseValue(src, skipWsNlComments(src, j + 1));
       j = skipWsNlComments(src, v.end);
       if (src[j] === ",") j++;
       else if (src[j] !== "}") fail(src, j, "expected ',' or '}' in an inline table");
@@ -2350,7 +2528,7 @@ export function locateMcpServerTable(src, name = "dsaf") {
   const subs = [];
   for (const st of stmts) {
     if (st.kind === "table") {
-      if (st.path[0] === "mcp_servers" && st.isArray) {
+      if (st.isArray && ((st.path.length === 1 && st.path[0] === "mcp_servers") || pathStartsWith(st.path, own))) {
         throw new CodexTomlError(`line ${lineOf(src, st.start)}: 'mcp_servers' is written as an array of tables ([[...]]), which Codex does not read as MCP servers`);
       }
       if (pathStartsWith(st.path, own)) (st.path.length === 2 ? mains : subs).push(st);
@@ -2387,8 +2565,18 @@ export function readMcpServerEntry(src, name = "dsaf") {
   const entry = {};
   for (const kv of kvs) {
     if (kv.key.length !== 1) continue;
-    if (kv.key[0] === "command" && kv.value.kind === "string") entry.command = kv.value.value;
-    if (kv.key[0] === "args" && kv.value.kind === "array") entry.args = kv.value.value;
+    if (kv.key[0] === "command" && kv.value.kind === "string") {
+      if (typeof kv.value.value !== "string") {
+        throw new CodexTomlError(`line ${lineOf(src, kv.start)}: 'command' must be a string`);
+      }
+      entry.command = kv.value.value;
+    }
+    if (kv.key[0] === "args" && kv.value.kind === "array") {
+      if (kv.value.value.some((v) => typeof v !== "string")) {
+        throw new CodexTomlError(`line ${lineOf(src, kv.start)}: 'args' must be an array of strings`);
+      }
+      entry.args = kv.value.value;
+    }
   }
   return entry;
 }
@@ -2963,13 +3151,23 @@ function writeStdout(chunk) {
 function runStdioServer() {
   const dispatch = createMcpDispatcher();
   let queue = Promise.resolve();
+  let pendingCount = 0;
+  let stdinEnded = false;
   const enqueue = (task) => {
-    queue = queue.then(task).catch(async (err) => {
-      try {
-        const { safeErr } = await import("./term-safe.mjs");
-        process.stderr.write(`MCP stdio queue error: ${safeErr(err)}\n`);
-      } catch {}
-    });
+    pendingCount++;
+    if (pendingCount >= 16) process.stdin.pause();
+    queue = queue
+      .then(task)
+      .catch(async (err) => {
+        try {
+          const { safeErr } = await import("./term-safe.mjs");
+          process.stderr.write(`MCP stdio queue error: ${safeErr(err)}\n`);
+        } catch {}
+      })
+      .finally(() => {
+        pendingCount--;
+        if (pendingCount < 8 && !stdinEnded) process.stdin.resume();
+      });
     return queue;
   };
 
@@ -3008,6 +3206,7 @@ function runStdioServer() {
   );
   process.stdin.on("data", (chunk) => push(chunk));
   process.stdin.on("end", () => {
+    stdinEnded = true;
     queue.then(() => writeStdout("")).then(() => process.exit(0));
   });
 }

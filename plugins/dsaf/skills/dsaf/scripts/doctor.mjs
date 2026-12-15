@@ -22,7 +22,7 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { assertGateProfile, assertWritableOutputFile, applyCentralWaivers, applyGateProfile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules } from "./custom-rules.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
@@ -715,7 +715,7 @@ export function runDoctor(targetDir = ".", options = {}) {
         if (m) versions.add(m[1]);
       } catch {}
     }
-    const stale = [...versions].filter((v) => v !== currentVersion);
+    const stale = [...versions].filter((v) => compareSemver(v, currentVersion) < 0);
     checks.push(
       versions.size === 0 || stale.length > 0
         ? {
@@ -1049,6 +1049,15 @@ export function runDoctor(targetDir = ".", options = {}) {
     tokActive = applyGateProfile(tokActive, profile, { ruleSet });
   }
   if (cfg) tokActive = applyConfigRules(tokActive, cfg);
+  if (hookRes.vendoredFiles?.size > 0 && tokActive.length > 0) {
+    const vendoredMap = new Map();
+    for (const [rel, entry] of hookRes.vendoredFiles) {
+      const key = relFromScoped(rel);
+      vendoredMap.set(key, { ...entry, path: key });
+    }
+    tokActive = applyVendoredDemotion(tokActive, vendoredMap, { config: cfg }).findings;
+  }
+  tokActive = applyFileKindDemotion(tokActive, { config: cfg }).findings;
   const tokCentral = applyCentralWaivers(tokActive, waivers, {
     allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
     profile,
@@ -1802,8 +1811,9 @@ async function main() {
   if (cliDsCss.length > 0) {
     discoverExternalDsCss(scopedRoot, cliDsCss, [absRoot]);
   }
+  const outRootDirs = [...new Set([absRoot, process.cwd()])];
   if (values.out !== undefined) {
-    assertWritableOutputFile(values.out, "--out", { rootDir: absRoot });
+    assertWritableOutputFile(values.out, "--out", { rootDirs: outRootDirs });
   }
   if (values["refresh-receipts"]) {
     const refreshed = refreshReceipts(target, {
@@ -1812,13 +1822,15 @@ async function main() {
     });
     const refreshJson = JSON.stringify(refreshed, null, 2) + "\n";
     if (values.out) {
-      writeValidatedOutputFile(values.out, refreshJson, { label: "--out", rootDir: absRoot });
+      writeValidatedOutputFile(values.out, refreshJson, { label: "--out", rootDirs: outRootDirs });
     }
     process.stdout.write(refreshJson);
     return exitAfterStdoutFlush(0);
   }
   const noUpdateCheck =
     Boolean(values.offline) ||
+    process.env.DSAF_OFFLINE === "1" ||
+    process.env.DSAF_OFFLINE === "true" ||
     process.env.DSAF_NO_UPDATE_CHECK === "1" ||
     process.env.DSAF_NO_UPDATE_CHECK === "true" ||
     process.env.CI === "true" ||
@@ -1847,7 +1859,7 @@ async function main() {
   });
   const jsonStr = JSON.stringify(report, null, 2) + "\n";
   if (values.out) {
-    writeValidatedOutputFile(values.out, jsonStr, { label: "--out", rootDir: absRoot });
+    writeValidatedOutputFile(values.out, jsonStr, { label: "--out", rootDirs: outRootDirs });
   }
   process.stdout.write(values.json ? jsonStr : renderDoctorText(report));
   return exitAfterStdoutFlush(report.passed ? 0 : 1);

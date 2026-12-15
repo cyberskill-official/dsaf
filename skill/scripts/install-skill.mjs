@@ -13,7 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot } from "./ci-report.mjs";
+import { assertPathWithinRoot, errorExitCode } from "./ci-report.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_SRC = resolve(SCRIPT_DIR, "..");
@@ -495,7 +495,7 @@ if (isEntry) {
     main();
   } catch (err) {
     console.error("ERROR:", err.message || err);
-    process.exit(2);
+    process.exit(errorExitCode(err));
   }
 }
 export { installSkills, resolveTargets };

@@ -713,6 +713,51 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(tableDups.length, 1, `Schema B: one conflicting row in one table: ${JSON.stringify(tableDups)}`);
       assert.equal(tableDups[0].line, 9);
       assert.match(tableDups[0].message, /'Primary' is defined twice in the same table: #2563eb here and #1d4ed8 at line 7/);
+
+      // Export dark-mode CSS vars + YAML parser hardening (flow map, invalid #gggggg, multiline flow, block scalars, fence length, CRLF fixSectionOrder)
+      const dmDarkCss = exportDesignMd("---\ncolors:\n  canvas: \"#ffffff\"\n  dark:\n    canvas: \"#0b1120\"\n---\n# D\n", "css", { markdown: true });
+      assert.match(dmDarkCss, /:root\s*\{[\s\S]*--color-canvas:\s*#ffffff;/);
+      assert.match(dmDarkCss, /\[data-theme="dark"\],\s*\.dark\s*\{[\s\S]*--color-canvas:\s*#0b1120;/, "dark mode must emit --color-canvas, not --color-dark-canvas");
+
+      const parserMd = [
+        "---",
+        "name: \"Quoted\\\"Name\"",
+        "colors:",
+        "  palette: { primary: #1d4ed8, ink: #111827 }",
+        "  jsonMap: {\"a\":\"#fff\"}",
+        "  badHex: #gggggg",
+        "  badCommentHex: #12345 # typo",
+        "  \"dotted.key\": #2563eb",
+        "omitted: [",
+        "  \"motion\",",
+        "]",
+        "description: >",
+        "  First paragraph.",
+        "",
+        "  Second paragraph.",
+        "---",
+        "# T",
+        "````yaml",
+        "notClosed: [",
+        "```",
+        "stillInside: true",
+        "````",
+        "## Components",
+        "## Colors",
+      ].join("\n");
+      const pRes = parseDesignMd(parserMd);
+      assert.equal(pRes.rawFrontmatter.colors.palette.primary, "#1d4ed8");
+      assert.equal(pRes.rawFrontmatter.colors.jsonMap.a, "#fff");
+      assert.equal(pRes.rawFrontmatter.colors["dotted.key"], "#2563eb");
+      assert.deepEqual(pRes.rawFrontmatter.omitted, ["motion"]);
+      assert.match(pRes.rawFrontmatter.description, /First paragraph\.\n\nSecond paragraph\./);
+      const pMd = join(scratch, "parser-DESIGN.md");
+      writeFileSync(pMd, parserMd);
+      const pAudit = auditDesignMd(pMd);
+      assert.ok(pAudit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color" && /badHex/.test(f.path)));
+      assert.ok(pAudit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color" && /badCommentHex/.test(f.path)));
+      const crFixed = fixSectionOrder("# D\r\n\r\n## Components\r\n\r\nA\r\n\r\n## Colors\r\n\r\nB\r\n");
+      assert.ok(crFixed.includes("\r\n") && !/[^\r]\n/.test(crFixed), "fixSectionOrder preserves CRLF");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

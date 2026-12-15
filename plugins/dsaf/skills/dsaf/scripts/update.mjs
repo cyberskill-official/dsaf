@@ -401,7 +401,7 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(@cyberskill\/dsaf@)(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?= hook\b)/g;
+const HOOK_PIN_RE = /(@cyberskill\/dsaf@)(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=(?:\\?["'`])?\s+hook\b)/g;
 function collectHookTargets(absTarget) {
   const items = [];
   for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
@@ -414,7 +414,7 @@ function collectHookTargets(absTarget) {
     } catch {
       continue;
     }
-    const pins = [...raw.matchAll(HOOK_PIN_RE)].map((m) => m[2]);
+    const pins = [...raw.matchAll(HOOK_PIN_RE)].map((m) => m[2].replace(/^v/i, ""));
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
     items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
@@ -777,7 +777,7 @@ function inspectLocalUpdateState(targetDir = ".", opts = {}) {
   return { absTarget, home, skills, personas, guardrails, workflows, mcpConfigs, hooks };
 }
 
-function planAndValidateApply({ absTarget, home, before }) {
+function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
   let personaUpdatePlan = null;
   if (before.personas?.status === "outdated") {
     const dsafDir = join(absTarget, ".dsaf");
@@ -842,6 +842,8 @@ function planAndValidateApply({ absTarget, home, before }) {
       home,
       packageTag: UPDATE_VERSION,
       dryRun: true,
+      dsafBin,
+      tmpRoots,
     });
   }
   for (const hk of before.hooks) {
@@ -894,6 +896,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     guardrails: local.guardrails,
     workflows: local.workflows,
     mcpConfigs: local.mcpConfigs,
+    hooks: local.hooks,
     outdatedCount,
   };
 }
@@ -905,7 +908,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
   // Pre-validate all local targets, personas, guardrails, workflows, and MCP targets BEFORE any npm fetch or cache write
   const localBefore = inspectLocalUpdateState(targetDir, opts);
   const { absTarget, home } = localBefore;
-  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore }) : { personaUpdatePlan: null, guardrailUpdatePlan: null };
+  const applyPlan = !checkOnly ? planAndValidateApply({ absTarget, home, before: localBefore, dsafBin: opts.dsafBin, tmpRoots: opts.tmpRoots }) : { personaUpdatePlan: null, guardrailUpdatePlan: null };
 
   const cli = await checkLatestVersion({
     currentVersion: opts.currentVersion || UPDATE_VERSION,
@@ -1011,7 +1014,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
       const raw = readBoundedUtf8(hk.fullPath, hk.file);
-      const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver, UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
+      const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver.replace(/^v/i, ""), UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
         writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });

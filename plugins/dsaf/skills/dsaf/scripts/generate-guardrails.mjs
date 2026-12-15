@@ -11029,8 +11029,27 @@ function escMdInlineText(raw) {
 }
 
 function guardRootsFor(absTarget) {
-  const gitRoot = findGitRoot(absTarget);
-  return gitRoot ? [absTarget, gitRoot] : [absTarget];
+  const cwd = process.cwd();
+  return [...new Set([absTarget, findGitRoot(absTarget), cwd, findGitRoot(cwd)].filter(Boolean))];
+}
+
+const VALID_GUARDRAIL_STACKS = new Set(["css", "tailwind", "react"]);
+const VALID_GUARDRAIL_MODES = new Set(["S", "C", "P"]);
+
+function assertGuardrailStack(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!VALID_GUARDRAIL_STACKS.has(s)) {
+    throw new Error(`Unsupported guardrail stack '${String(raw || "").replace(/[\r\n]/g, " ")}'. Expected css, tailwind, or react.`);
+  }
+  return s;
+}
+
+function assertGuardrailMode(raw) {
+  const m = String(raw || "").trim().toUpperCase();
+  if (!VALID_GUARDRAIL_MODES.has(m)) {
+    throw new Error(`Unsupported guardrail mode '${String(raw || "").replace(/[\r\n]/g, " ")}'. Expected S, C, or P.`);
+  }
+  return m;
 }
 
 function parseHexToRgbForContrast(rawHex) {
@@ -11346,8 +11365,8 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
     : inferredFrameworks.some((f) => f === "react" || f === "next")
     ? "react"
     : "css";
-  const effStack = stack || inferredStack;
-  const effMode = mode || manifest?.topology?.mode || "C";
+  const effStack = assertGuardrailStack(stack ?? inferredStack);
+  const effMode = assertGuardrailMode(mode ?? manifest?.topology?.mode ?? "C");
   const effSurface = manifest?.topology?.surfaceMode || "operate";
 
   const rawNameSource =
@@ -11634,8 +11653,8 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
     });
   }
 
-  const effStack = stack || "tailwind";
-  const effMode = mode || "C";
+  const effStack = assertGuardrailStack(stack ?? "tailwind");
+  const effMode = assertGuardrailMode(mode ?? "C");
   const absTarget = resolve(targetDir || ".");
   const roots = guardRootsFor(absTarget);
   const absOut = assertWritableOutputDir(outDir, "--out", { rootDirs: roots });

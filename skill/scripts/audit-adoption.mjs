@@ -44,7 +44,7 @@ import {
   scanTwTokensWithOffsets,
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
-import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, isDesignSystemLibraryName } from "./recon.mjs";
+import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
 import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -554,7 +554,15 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
 }
 
 function discoverPackagesMetadata(allFiles, readTextOpt = null) {
-  const pkgFiles = allFiles.filter((f) => f.rel === "package.json" || /^packages\/[^/]+\/package\.json$/i.test(f.rel) || /^(?:libs|modules|apps)\/[^/]+\/package\.json$/i.test(f.rel));
+  const byRel = new Map(allFiles.map((f) => [f.rel, f]));
+  const { globs: wsGlobs, ordered: wsOrdered } = extractWorkspaceGlobsFromRoot((rf) => {
+    const f = byRel.get(rf);
+    return f ? readTextWithCache(f.abs, readTextOpt, 256_000) : null;
+  });
+  const wsRels = resolveWorkspacePackageRels(allFiles.map((f) => f.rel), wsGlobs, { ordered: wsOrdered });
+  const pkgFiles = allFiles.filter(
+    (f) => wsRels.has(f.rel) || /^(?:apps|packages|libs|modules)\/[^/]+\/package\.json$/i.test(f.rel)
+  );
   const dsPackageNames = new Set();
   const dsPackageDirs = new Set();
   const pkgByDir = new Map();
@@ -1839,11 +1847,13 @@ export function scanAdoption(targetPath, opts = {}) {
     if (!CODE_EXTS.has(ext) && ext !== ".ts" && ext !== ".js") return false;
     if (/(?:^|\/)(?:use[A-Z][^/]*|utils?|helpers?|types?|constants?|tokens?|styles?|cn|theme)\.[^.]+$/i.test(relPath)) return false;
     if (/^(?:apps|sites|demos?|examples?)\//i.test(relPath)) return false;
-    if (/^packages\/[^/]+\/src\//i.test(relPath)) {
-      const pkgDir = relPath.split("/").slice(0, 2).join("/");
-      const meta = pkgsMeta.pkgByDir.get(pkgDir);
+    const matchedPkgDir = [...pkgsMeta.pkgByDir.keys()]
+      .filter((d) => d !== "." && (relPath.startsWith(`${d}/src/`) || relPath === `${d}/src`))
+      .sort((a, b) => b.length - a.length)[0];
+    if (matchedPkgDir) {
+      const meta = pkgsMeta.pkgByDir.get(matchedPkgDir);
       if (meta?.hasAppDep) return false;
-      if (pkgsMeta.dsPackageDirs.size > 0 && !pkgsMeta.dsPackageDirs.has(pkgDir)) return false;
+      if (pkgsMeta.dsPackageDirs.size > 0 && !pkgsMeta.dsPackageDirs.has(matchedPkgDir)) return false;
       return true;
     }
     if (rootPkgIsDs && /^src\//i.test(relPath) && !/^src\/(?:pages|routes|app|views|screens|features)\//i.test(relPath)) {
@@ -2736,7 +2746,7 @@ export function validateRegistryJson(rootDir, opts = {}) {
               return;
             }
             const cleanP = p.trim();
-            if (isAbsolute(cleanP) || cleanP.startsWith("/") || cleanP.split(/[\\/]/).includes("..")) {
+            if (isAbsolute(cleanP) || /^[A-Za-z]:/.test(cleanP) || /^[\\/]/.test(cleanP) || cleanP.split(/[\\/]/).includes("..")) {
               errors.push(`items[${idx}].files[${fIdx}].path contains unsafe traversal or absolute path '${cleanP}'`);
             }
             if (typeof f === "object" && (typeof f.type !== "string" || !f.type.trim())) {
@@ -2854,7 +2864,8 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       const full = join(dirAbs, ent.name);
       try {
         const real = (realpathSync.native || realpathSync)(full);
-        const relCheck = relative(rootReal, real);
+        const ciFs = process.platform === "darwin" || process.platform === "win32";
+        const relCheck = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? real.toLowerCase() : real);
         if (relCheck === ".." || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
       } catch {
         continue;
@@ -2878,7 +2889,8 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       if (segs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
       const real = (typeof item === "object" && item?.real) || safeReal(abs);
       if (!real) continue;
-      const relCheck = relative(rootReal, real);
+      const ciFs = process.platform === "darwin" || process.platform === "win32";
+      const relCheck = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? real.toLowerCase() : real);
       if (relCheck === ".." || relCheck.startsWith(`..${sep}`) || isAbsolute(relCheck)) continue;
       if (!isConfigIgnoredAbs(abs)) nonBuildFiles.push(abs);
     }
@@ -2886,40 +2898,62 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     nonBuildFiles = walk(absRoot, 0, true).filter((p) => !isConfigIgnoredAbs(p));
   }
 
-  // 1. Package inspection (animation libraries & optional peers)
-  const optionalPeers = new Set();
-  const entryCandidates = [];
+  // 1. Package inspection (optional peers scoped per package; animation libraries checked per package + across workspace)
+  const pkgScopes = [];
   const pkgPaths = nonBuildFiles.filter((p) => basename(p) === "package.json");
+  let animPkgFile = null;
+  let reportedAnimFinding = false;
   for (const pkgPath of pkgPaths) {
     try {
       const rawPkg = readTextWithCache(pkgPath, opts.readText, 512_000);
       if (rawPkg === null) continue;
       const pkg = JSON.parse(rawPkg);
       const pkgDir = dirname(pkgPath);
+      const pkgRel = toPosix(relative(absRoot, pkgPath)) || "package.json";
       const declared = { ...(pkg.dependencies || {}), ...(pkg.peerDependencies || {}) };
+      const pkgAnimFams = new Set();
       for (const [depName, fam] of ANIMATION_LIB_FAMILIES) {
-        if (Object.prototype.hasOwnProperty.call(declared, depName)) animationFamilies.add(fam);
+        if (Object.prototype.hasOwnProperty.call(declared, depName)) {
+          animationFamilies.add(fam);
+          pkgAnimFams.add(fam);
+          if (!animPkgFile) animPkgFile = pkgRel;
+        }
       }
+      if (pkgAnimFams.size >= 2) {
+        const fams = [...pkgAnimFams].sort();
+        reportedAnimFinding = true;
+        findings.push({
+          ruleId: "dsaf/duplicate-animation-lib",
+          tier: "reflex",
+          severity: "warning",
+          file: pkgRel,
+          line: 1,
+          message: `Mode S package declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
+        });
+      }
+      const pkgOptional = new Set();
       const meta = pkg.peerDependenciesMeta || {};
       for (const [peerName, info] of Object.entries(meta)) {
-        if (info && info.optional === true) optionalPeers.add(peerName);
+        if (info && info.optional === true) pkgOptional.add(peerName);
       }
-      if (typeof pkg.main === "string" && pkg.main.trim()) entryCandidates.push(resolve(pkgDir, pkg.main.trim()));
-      if (typeof pkg.module === "string" && pkg.module.trim()) entryCandidates.push(resolve(pkgDir, pkg.module.trim()));
+      const pkgEntries = new Set();
+      if (typeof pkg.main === "string" && pkg.main.trim()) pkgEntries.add(resolve(pkgDir, pkg.main.trim()));
+      if (typeof pkg.module === "string" && pkg.module.trim()) pkgEntries.add(resolve(pkgDir, pkg.module.trim()));
+      pkgScopes.push({ pkgDir, pkgRel, optionalPeers: pkgOptional, entryCandidates: pkgEntries });
     } catch {}
   }
-
-  if (animationFamilies.size >= 2) {
+  if (!reportedAnimFinding && animationFamilies.size >= 2) {
     const fams = [...animationFamilies].sort();
     findings.push({
       ruleId: "dsaf/duplicate-animation-lib",
       tier: "reflex",
       severity: "warning",
-      file: "package.json",
+      file: existsSync(join(absRoot, "package.json")) ? "package.json" : animPkgFile || "package.json",
       line: 1,
-      message: `Mode S package declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
+      message: `Mode S repository declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
     });
   }
+  pkgScopes.sort((a, b) => b.pkgDir.length - a.pkgDir.length);
 
   // 2. Barrel files ('use client' blanket directive + transitive optional-peer BFS graph)
   const sourceFiles = nonBuildFiles.filter((p) => /\.(?:[cm]?[jt]sx?)$/i.test(p) && !TEST_OR_FIXTURE_RE.test(relative(absRoot, p).split(sep).join("/")));
@@ -2946,10 +2980,17 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   };
 
   const extractRuntimeSpecifiers = (cleanCode) => {
-    // Drop TS type-only imports/exports so `import type { X } from "optional-peer"` never triggers runtime leak warnings.
+    // Drop TS type-only imports/exports so `import type { X }` and `import { type X } from "optional-peer"` never trigger runtime leak warnings.
     const runtimeOnly = String(cleanCode || "")
       .replace(/^\s*import\s+type\b[^\n;]*;?/gm, " ")
-      .replace(/^\s*export\s+type\b[^\n;]*;?/gm, " ");
+      .replace(/^\s*export\s+type\b[^\n;]*;?/gm, " ")
+      .replace(/\bimport\s*\{([^}]*)\}\s*from\s*["']([^"'\n]+)["']/g, (full, specsBody) => {
+        const rem = specsBody
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s && !/^type\s+/.test(s));
+        return rem.length === 0 ? " " : full;
+      });
     const specs = [];
     for (const hit of scanStaticImportsLinear(runtimeOnly, { allowSideEffect: true })) {
       specs.push(hit.source);
@@ -2961,6 +3002,12 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       let p = m.index + m[0].length;
       if (runtimeOnly[p] === "*") {
         p++;
+        while (p < runtimeOnly.length && /\s/.test(runtimeOnly[p])) p++;
+        if (runtimeOnly.startsWith("as", p) && /\s/.test(runtimeOnly[p + 2] || "")) {
+          p += 2;
+          while (p < runtimeOnly.length && /\s/.test(runtimeOnly[p])) p++;
+          while (p < runtimeOnly.length && /[A-Za-z0-9_$]/.test(runtimeOnly[p])) p++;
+        }
       } else if (runtimeOnly[p] === "{") {
         let q = null;
         p++;
@@ -3029,7 +3076,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
 
     const trimmedStart = raw.replace(/^\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/, "");
     if (isIndex && /^["']use client["']\s*;?/.test(trimmedStart)) {
-      const reExportCount = (clean.match(/\bexport\b(?:\s+\*|\s+\{[^};]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
+      const reExportCount = (clean.match(/\bexport\b(?:\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\s+\{[^};]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
       if (reExportCount >= 2) {
         rscBarrelViolations.push({ file: rel, reExports: reExportCount });
         findings.push({
@@ -3044,9 +3091,13 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     }
   }
 
-  if (optionalPeers.size > 0) {
+  const ownerScopeForFile = (fileAbs) =>
+    pkgScopes.find((s) => s.pkgDir === absRoot || fileAbs === s.pkgDir || fileAbs.startsWith(s.pkgDir + sep)) || null;
+  if (pkgScopes.some((s) => s.optionalPeers.size > 0)) {
     for (const [sf, info] of sourceContentMap.entries()) {
-      const isCoreEntry = info.isIndex || entryCandidates.some((ep) => ep === sf);
+      const ownerScope = ownerScopeForFile(sf);
+      if (!ownerScope || ownerScope.optionalPeers.size === 0) continue;
+      const isCoreEntry = info.isIndex || ownerScope.entryCandidates.has(sf);
       if (!isCoreEntry) continue;
       const queue = [{ file: sf, chain: [info.rel], depth: 0 }];
       const visited = new Set([sf]);
@@ -3066,7 +3117,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
             }
             continue;
           }
-          for (const peer of optionalPeers) {
+          for (const peer of ownerScope.optionalPeers) {
             if (spec === peer || spec.startsWith(`${peer}/`)) {
               const dedupeKey = `${info.rel}\0${peer}`;
               if (seenPeerLeaks.has(dedupeKey)) continue;
