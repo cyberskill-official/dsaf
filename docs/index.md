@@ -33,7 +33,7 @@ features:
     link: /design-system-auditing#_4-component-adoption-and-override-governance-dsaf-adoption
     linkText: Adoption & override auditing
   - title: Forensic Browser Verification
-    details: Audit live pages and Storybook stories across Chromium, Firefox, and WebKit for WCAG 2.2 Level AA, APCA lightness contrast, WAI-ARIA keyboard contracts, and visual craft.
+    details: Audit live pages and Storybook stories across Chromium, Firefox, and WebKit for WCAG 2.2 Level AA, WAI-ARIA keyboard contracts, and visual craft.
     link: /browser-verification
     linkText: Browser verification guide
   - title: Three-Tier Policy Gates
