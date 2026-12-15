@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parseArgs } from "node:util";
 import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
+import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -2207,7 +2208,12 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         }
         let targetText;
         try {
-          targetText = readFileSync(targetReal, "utf8");
+          const decoded = decodeSourceBytes(readFileSync(targetReal));
+          if (typeof decoded !== "string") {
+            errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot read referenced file '${rawTarget}'.` });
+            continue;
+          }
+          targetText = decoded.replace(/^\uFEFF/, "");
         } catch {
           errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot read referenced file '${rawTarget}'.` });
           continue;
@@ -2480,7 +2486,11 @@ export function readDesignMdBounded(fileAbs, maxBytes = 5_000_000) {
   if (fileStat.size > maxBytes) {
     throw new Error(`DESIGN.md exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${fileStat.size} bytes): ${fileAbs}`);
   }
-  return readFileSync(fileAbs, "utf8");
+  const decoded = decodeSourceBytes(readFileSync(fileAbs));
+  if (typeof decoded !== "string") {
+    throw new Error(`DESIGN.md contains binary or unreadable content: ${fileAbs}`);
+  }
+  return decoded.replace(/^\uFEFF/, "");
 }
 
 export function auditDesignMd(targetPath, opts = {}) {

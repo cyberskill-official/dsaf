@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
@@ -1432,7 +1432,7 @@ export function stripQuotedAttrValues(attrs) {
           const prefix = s.slice(Math.max(0, attrStart - 32), attrStart);
           const inner = s.slice(attrStart + 1, i).trim();
           if (
-            /(?:^|\s)(?:v-bind|bind)?:(?:muted|autoplay|controls)\s*=\s*$/i.test(prefix) &&
+            /(?:^|\s)(?:v-bind|bind)?:(?:muted|autoplay|controls|loop)\s*=\s*$/i.test(prefix) &&
             /^(?:true|false|0|null|undefined|''|""|``)$/i.test(inner)
           ) {
             for (let k = attrStart + 1; k < i; k++) chars[k] = s[k];
@@ -1526,7 +1526,7 @@ function hasActiveBooleanAttr(cleanAttrs, attrName) {
   const presentRe = new RegExp(`(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?${attrName}(?=\\s|=|/|$)|\\{\\s*${attrName}\\s*\\})`, "i");
   if (!presentRe.test(cleanAttrs)) return false;
   const falsyRe = new RegExp(
-    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?${attrName}\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:${attrName}\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
+    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?${attrName}\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:${attrName}\\s*=\\s*["']\\s*${FALSY_ATTR_LITERAL_RE}\\s*["'])`,
     "i"
   );
   return !falsyRe.test(cleanAttrs);
@@ -11295,6 +11295,26 @@ export const PROJECT_STYLESHEETS_MAX_FILES = 400;
 export const PROJECT_STYLESHEETS_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 const PROJECT_ROOT_MARKERS = ["dsaf.config.json", "package.json", ".git"];
 
+function canonicalizePathWithAncestor(targetP) {
+  const abs = resolve(targetP);
+  const realOf = (x) => (realpathSync.native || realpathSync)(x);
+  try {
+    return realOf(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    for (;;) {
+      const par = dirname(cur);
+      if (!par || par === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = par;
+      try {
+        return join(realOf(cur), ...tail);
+      } catch {}
+    }
+  }
+}
+
 /** Nearest directory at or above `startDir` holding dsaf.config.json, package.json or .git (at most 32 levels), or null. */
 export function findProjectRootDir(startDir) {
   let cur = resolve(startDir || ".");
@@ -11330,9 +11350,9 @@ export function buildFileProjectCompanionIndex(absFile, { config = null, maxFile
   if (walk.walkCapped) return fileOnly(`more than ${PROJECT_STYLESHEETS_MAX_DIRS} directories under the project root`);
   if (config && config.ignores && config.ignores.length > 0) {
     const isIgnored = ignoreMatcher(config);
-    const cfgDir = config.path ? dirname(config.path) : root;
+    const cfgDir = canonicalizePathWithAncestor(config.path ? dirname(config.path) : root);
     sheets = sheets.filter((f) => {
-      const relFromCfg = relative(cfgDir, f.full).replace(/\\/g, "/");
+      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(f.full)).replace(/\\/g, "/");
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg));
     });
   }
@@ -16836,11 +16856,30 @@ function makeComponentForwardResolver({ src, mdxRaw = null, filePath, fileDir })
     roots.top ||= roots.pkg;
     return roots;
   };
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const nativeReal = (p) => (realpathSync.native || realpathSync)(p);
+  let topReal = null;
   const inside = (abs) => {
     const top = repoRoots().top;
     if (!top) return false;
-    const rel = relative(top, abs);
-    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && !abs.split(/[\\/]/).includes("node_modules");
+    const norm = (p) => (ciFs ? p.toLowerCase() : p);
+    const rel = relative(norm(top), norm(abs));
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+    if (norm(abs).split(/[\\/]/).includes("node_modules")) return false;
+    try {
+      if (topReal === null) topReal = nativeReal(top);
+      const candReal = nativeReal(abs);
+      const realRel = relative(norm(topReal), norm(candReal));
+      return (
+        Boolean(realRel) &&
+        realRel !== ".." &&
+        !realRel.startsWith(`..${sep}`) &&
+        !isAbsolute(realRel) &&
+        !norm(candReal).split(/[\\/]/).includes("node_modules")
+      );
+    } catch {
+      return false;
+    }
   };
   let aliasList = null; // [{ prefix, suffix, targets: [abs pattern] }] from the nearest tsconfig/jsconfig with `paths`
   const aliases = () => {
@@ -25602,13 +25641,24 @@ export function runHookStdin(rawStdin, options = {}) {
     const baseDirs = [];
     if (payloadCwd) baseDirs.push(payloadCwd);
     if (filePath && (!payloadCwd || inWorkspaceCwd)) baseDirs.push(dirname(filePath));
-    preloadedDsCss = discoverExternalDsCss(effectiveContextDir, options.dsCss, baseDirs);
+    try {
+      preloadedDsCss = discoverExternalDsCss(effectiveContextDir, options.dsCss, baseDirs);
+    } catch (err) {
+      if (isPreEdit) return emitHookAnalysisError(err);
+      throw err;
+    }
   }
   const hasExplicitConfigPath = options.config === undefined && options.configPath !== undefined && options.configPath !== null;
-  if (typeof options.ruleSet === "string" && !options.ruleSet.trim()) {
-    throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+  let reqStdinRuleSet = null;
+  try {
+    if (typeof options.ruleSet === "string" && !options.ruleSet.trim()) {
+      throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
+    }
+    reqStdinRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
+  } catch (err) {
+    if (isPreEdit) return emitHookAnalysisError(err, "stdin");
+    throw err;
   }
-  const reqStdinRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
   const nearestExistingDir = (startD) => {
     let cur = startD;
     for (let i = 0; i < 64; i++) {
@@ -25633,36 +25683,37 @@ export function runHookStdin(rawStdin, options = {}) {
       : payloadCwd || process.cwd();
   let cfg = options.config !== undefined ? options.config : null;
   let waivers = options.waivers !== undefined ? options.waivers : null;
-  if (options.config === undefined) {
-    if (hasExplicitConfigPath) {
-      cfg = loadEffectiveConfig(cfgLookupDir, {
-        configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
-        fallbackDir: payloadCwd || null,
-      });
-    } else if (filePath || payloadCwd) {
-      try {
-        cfg = loadConfig(cfgLookupDir) || (payloadCwd ? loadConfig(payloadCwd) : null);
-      } catch (err) {
-        if (isPreEdit) return emitHookAnalysisError(err, "dsaf.config.json");
-        throw err;
+  const cfgFallbackDir = payloadCwd || (filePath ? findGitRoot(cfgLookupDir) : null);
+  try {
+    if (options.config === undefined) {
+      if (hasExplicitConfigPath) {
+        cfg = loadEffectiveConfig(cfgLookupDir, {
+          configPath: typeof options.configPath === "string" && options.configPath.trim() ? resolve(options.configPath) : options.configPath,
+          fallbackDir: cfgFallbackDir,
+        });
+      } else if (filePath || payloadCwd) {
+        cfg = loadEffectiveConfig(cfgLookupDir, { fallbackDir: cfgFallbackDir });
       }
     }
-  }
-  if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
-    throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-  }
-  if (cfg?.locked?.includes("ruleSet") && reqStdinRuleSet) {
-    const reqRs = reqStdinRuleSet.join(".");
-    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-    if (reqRs !== cfgRs) {
-      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+    if (cfg?.locked?.includes("profile") && options.profile && options.profile !== cfg.profile) {
+      throw new Error(`--profile ${options.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
     }
-  }
-  if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
-    throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-  }
-  if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
-    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
+    if (cfg?.locked?.includes("ruleSet") && reqStdinRuleSet) {
+      const reqRs = reqStdinRuleSet.join(".");
+      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
+      if (reqRs !== cfgRs) {
+        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
+      }
+    }
+    if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
+      throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
+    if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
+      throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
+    }
+  } catch (err) {
+    if (isPreEdit) return emitHookAnalysisError(err, "dsaf.config.json");
+    throw err;
   }
   if (parseErr) {
     return isPreEdit ? emitHookAnalysisError(parseErr, "stdin") : {};
@@ -25689,25 +25740,6 @@ export function runHookStdin(rawStdin, options = {}) {
       return emitHookAnalysisError(err);
     }
   }
-  const canonicalizePathWithAncestor = (targetP) => {
-    const abs = resolve(targetP);
-    const realOf = (x) => (realpathSync.native || realpathSync)(x);
-    try {
-      return realOf(abs);
-    } catch {
-      const tail = [];
-      let cur = abs;
-      for (;;) {
-        const par = dirname(cur);
-        if (!par || par === cur) return abs;
-        tail.unshift(basename(cur));
-        cur = par;
-        try {
-          return join(realOf(cur), ...tail);
-        } catch {}
-      }
-    }
-  };
   const canonFilePath = canonicalizePathWithAncestor(filePath);
   const canonCfgBaseDir = canonicalizePathWithAncestor(options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir));
   const canonCfg = cfg?.path ? { ...cfg, path: canonicalizePathWithAncestor(cfg.path) } : cfg;
@@ -26045,7 +26077,7 @@ export function runHookStdin(rawStdin, options = {}) {
 }
 
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
-const DSAF_NPX_HOOK_RE = /@cyberskill\/dsaf(?:@[^\s"']+)?["']?\s+hook\b/;
+const DSAF_NPX_HOOK_RE = /@cyberskill\/dsaf(?:@[^\s"'`]+)?["'`]?\s+hook\b/;
 const isDsafHookCmd = (command) =>
   typeof command === "string" && (command.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(command));
 export function agentHookCommand(agent = "claude", { trackLatest = false } = {}) {
@@ -26251,6 +26283,7 @@ async function runSelfTest() {
     HOOK_MODULE_URL: import.meta.url,
     agentHookCommand,
     analyzeTailwindOutline,
+    buildFileProjectCompanionIndex,
     buildProjectCompanionIndex,
     checkFile,
     checkTarget,
@@ -26688,9 +26721,9 @@ export function startCheckTarget(target, options = {}) {
   syncCustomRules(cfg); // catalogs and gate of this thread see the config's custom rules (workers compile their own)
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnored = ignoreMatcher(cfg);
-    const cfgDir = cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir;
+    const cfgDir = canonicalizePathWithAncestor(cfg.path ? dirname(cfg.path) : options.configBaseDir ? resolve(options.configBaseDir) : startDir);
     for (let i = files.length - 1; i >= 0; i--) {
-      const relFromCfg = relative(cfgDir, files[i].full).replace(/\\/g, "/");
+      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(files[i].full)).replace(/\\/g, "/");
       if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg)) {
         excluded.push(files[i].rel);
         files.splice(i, 1);

@@ -3349,6 +3349,48 @@ export async function runSelfTest({
       assert.equal(actCli.status, 2, "R21-SEC-L1: >10 MB --actions file must exit 2 before reading");
     }
 
+    // R3-04: fetchStorybookJson blocks IPv4-mapped/embedded IPv6 metadata and link-local/0.0.0.0 URLs even when blockPrivateHosts=false
+    {
+      for (const badMetaUrl of [
+        "http://[::ffff:169.254.169.254]/index.json",
+        "http://[::ffff:a9fe:a9fe]/index.json",
+        "http://[64:ff9b::169.254.169.254]/index.json",
+        "http://[fe90::1]/index.json",
+        "http://[fd00:0ec2::254]/index.json",
+        "http://0.0.0.0/index.json",
+        "http://[::ffff:0.0.0.0]/index.json",
+      ]) {
+        await assert.rejects(
+          () => fetchStorybookJson(badMetaUrl, { blockPrivateHosts: false }),
+          /Disallowed private or metadata host/,
+          `R3-04: must reject ${badMetaUrl} even with blockPrivateHosts=false`
+        );
+      }
+
+      const sbSrv = http.createServer((req, res) => {
+        if (req.url === "/redir-mapped") {
+          res.writeHead(302, { Location: "http://[::ffff:169.254.169.254]/latest/meta-data/" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ v: 5, entries: {} }));
+      });
+      await new Promise((r) => sbSrv.listen(0, "127.0.0.1", r));
+      try {
+        const port = sbSrv.address().port;
+        await assert.rejects(
+          () => fetchStorybookJson(`http://127.0.0.1:${port}/redir-mapped`, { blockPrivateHosts: false }),
+          /Disallowed private or metadata host/,
+          "R3-04: redirect to IPv4-mapped IPv6 metadata address must be rejected"
+        );
+        const okSb = await fetchStorybookJson(`http://127.0.0.1:${port}/index.json`, { blockPrivateHosts: false });
+        assert.deepEqual(okSb, { v: 5, entries: {} }, "R3-04 control: loopback Storybook JSON must succeed");
+      } finally {
+        await new Promise((r) => sbSrv.close(r));
+      }
+    }
+
     // Read-only flag, hardened CSS --patch validation, and valid buildInspectReport hint rule IDs
     {
       const roParsed = parseArgs(["--read-only", "https://example.com"]);
@@ -3769,6 +3811,194 @@ export async function runSelfTest({
               !r206PassJson.findings.some((f) => ["dsaf/runtime-disabled-hover", "dsaf/runtime-disabled-cursor", "dsaf/runtime-forced-colors"].includes(f.ruleId)),
               `R2-06 control: compliant shadow controls must pass: ${JSON.stringify(r206PassJson.findings)}`
             );
+          }
+
+          // R3-01: checkBgIsolated pierces Shadow DOM for dialog containment and [inert]/[aria-hidden="true"] isolation
+          {
+            const r301Pass = join(scratch, "r3-01-pass.html");
+            writeFileSync(
+              r301Pass,
+              rtPageWrap(
+                `<h1>R3-01 Pass</h1><main aria-hidden="true"><x-r301-bg></x-r301-bg></main><x-r301-dlg role="dialog" aria-modal="true" aria-label="Shadow Modal"></x-r301-dlg>` +
+                  `<script>customElements.define("x-r301-bg", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Bg</button>';}});customElements.define("x-r301-dlg", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Close</button>';}});</script>`
+              )
+            );
+            const { json: r301PassJson } = runRtJson(r301Pass, ["--live"]);
+            assert.ok(
+              !r301PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail" && /background interactive controls exposed/i.test(f.message || "")),
+              `R3-01 control: shadow bg under aria-hidden and shadow dialog button must isolate cleanly: ${JSON.stringify(r301PassJson.findings)}`
+            );
+
+            const r301Fail = join(scratch, "r3-01-fail.html");
+            writeFileSync(
+              r301Fail,
+              rtPageWrap(
+                `<h1>R3-01 Fail</h1><section><x-r301-bg-exposed></x-r301-bg-exposed></section><x-r301-dlg-exposed role="dialog" aria-modal="true" aria-label="Shadow Modal Exposed"></x-r301-dlg-exposed>` +
+                  `<script>customElements.define("x-r301-bg-exposed", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Exposed Bg</button>';}});customElements.define("x-r301-dlg-exposed", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px">Close</button>';}});</script>`
+              )
+            );
+            const { json: r301FailJson } = runRtJson(r301Fail, ["--live"]);
+            assert.ok(
+              r301FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail" && /background interactive controls exposed/i.test(f.message || "")),
+              "R3-01: unhidden shadow bg control behind aria-modal shadow dialog must fail wai-aria"
+            );
+          }
+
+          // R3-02: captureWiringInventoryOf aborts and emits Floor dsaf/runtime-check-failed when initial navigation is blocked
+          {
+            const wSrv = http.createServer((req, res) => {
+              if (req.url === "/redir-meta") {
+                res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                res.end();
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(`<!doctype html><title>Ok</title><a href="/home" id="nav-home" data-testid="home">Home</a>`);
+            });
+            await new Promise((r) => wSrv.listen(0, "127.0.0.1", r));
+            try {
+              const port = wSrv.address().port;
+              const runWiring = (beforePath, afterPath) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(
+                    process.execPath,
+                    [rtSelfPath, "--wiring-before", `http://127.0.0.1:${port}${beforePath}`, "--wiring-after", `http://127.0.0.1:${port}${afterPath}`, "--json", "--no-timestamp"],
+                    { encoding: "utf8", env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" }, stdio: ["ignore", "pipe", "pipe"] }
+                  );
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+
+              const bothBlocked = await runWiring("/redir-meta", "/redir-meta");
+              assert.equal(bothBlocked.status, 1, `R3-02: blocked wiring-before & wiring-after must exit 1: ${bothBlocked.stderr}`);
+              const bothJson = JSON.parse(bothBlocked.stdout);
+              assert.equal(bothJson.allPassed, false);
+              assert.equal(bothJson.wiringDiff, null);
+              assert.ok(bothJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor"), "R3-02: must emit Floor dsaf/runtime-check-failed");
+              assert.ok(!bothJson.findings.some((f) => f.ruleId === "dsaf/runtime-wiring-diff"));
+
+              const afterBlocked = await runWiring("/ok", "/redir-meta");
+              assert.equal(afterBlocked.status, 1, `R3-02: blocked wiring-after must exit 1: ${afterBlocked.stderr}`);
+              const afterJson = JSON.parse(afterBlocked.stdout);
+              assert.equal(afterJson.allPassed, false);
+              assert.equal(afterJson.wiringDiff, null);
+              assert.ok(afterJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed" && f.tier === "floor"));
+              assert.ok(!afterJson.findings.some((f) => f.ruleId === "dsaf/runtime-wiring-diff"), "R3-02: blocked wiring-after must not misattribute to wiring-diff");
+
+              const cleanWiring = await runWiring("/ok", "/ok");
+              assert.equal(cleanWiring.status, 0, `R3-02 control: clean wiring diff must exit 0: ${cleanWiring.stderr}`);
+              const cleanJson = JSON.parse(cleanWiring.stdout);
+              assert.equal(cleanJson.allPassed, true);
+              assert.equal(cleanJson.wiringDiff?.passed, true);
+              assert.deepEqual(cleanJson.findings, []);
+            } finally {
+              await new Promise((r) => wSrv.close(r));
+            }
+          }
+
+          // R3-03: auditFocusPixelAppearance checks deep [inert]/fieldset[disabled] and blurs deep shadow activeElement
+          {
+            const r303Pass = join(scratch, "r3-03-pass.html");
+            writeFileSync(
+              r303Pass,
+              rtPageWrap(
+                `<h1>R3-03 Pass</h1><div inert><x-r303-skip></x-r303-skip></div><fieldset disabled><x-r303-skip></x-r303-skip></fieldset>` +
+                  `<button id="ok-fp" type="button" style="padding:12px 16px;background:#fff;color:#111;border:1px solid #111">Ok</button>` +
+                  `<style>#ok-fp:focus{outline:3px solid #1d4ed8;outline-offset:2px}</style>` +
+                  `<script>customElements.define("x-r303-skip", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="outline:none;padding:12px 16px">Skip</button>';}});</script>`
+              )
+            );
+            const { json: r303PassJson } = runRtJson(r303Pass);
+            assert.equal(r303PassJson.files[0].focusPixelDiff?.eligibleCount, 1, "R3-03 control: shadow controls under inert/disabled fieldset must be excluded");
+            assert.equal(r303PassJson.files[0].focusPixelDiff?.passed, true);
+            assert.ok(!r303PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-focus-pixel-fail"));
+
+            const r303Fail = join(scratch, "r3-03-fail.html");
+            writeFileSync(
+              r303Fail,
+              rtPageWrap(
+                `<h1>R3-03 Fail</h1><x-r303-bad></x-r303-bad><x-r303-bad></x-r303-bad>` +
+                  `<script>customElements.define("x-r303-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="outline:none;background:#fff;color:#111;border:1px solid #111;padding:12px 16px">NoRing</button>';}});</script>`
+              )
+            );
+            const { json: r303FailJson } = runRtJson(r303Fail);
+            assert.equal(r303FailJson.files[0].focusPixelDiff?.eligibleCount, 2);
+            assert.equal(r303FailJson.files[0].focusPixelDiff?.testedCount, 2);
+            assert.ok(r303FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-focus-pixel-fail"), "R3-03: active shadow button lacking focus indicator must fail");
+          }
+
+          // R3-18: auditModalEscapeStack & auditPointerCancellation pierce Shadow DOM
+          {
+            const r318FailModal = join(scratch, "r3-18-fail-modal.html");
+            writeFileSync(
+              r318FailModal,
+              rtPageWrap(
+                `<h1>R3-18 Modal Fail</h1><x-r318-modal-bad></x-r318-modal-bad>` +
+                  `<script>customElements.define("x-r318-modal-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div role="dialog" aria-modal="true" aria-label="Stuck Shadow Modal" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:24px"><button type="button" style="padding:12px 16px">Inside</button></div>';}});</script>`
+              )
+            );
+            const { json: r318ModalFailJson } = runRtJson(r318FailModal, ["--live"]);
+            assert.ok((r318ModalFailJson.files[0].modalEscapeStack?.dialogsTested || 0) >= 1, "R3-18: shadow open dialog must be discovered");
+            assert.ok(r318ModalFailJson.findings.some((f) => f.ruleId === "dsaf/runtime-modal-stack"), "R3-18: stuck shadow dialog must fail runtime-modal-stack");
+
+            const r318FailPc = join(scratch, "r3-18-fail-pc.html");
+            writeFileSync(
+              r318FailPc,
+              rtPageWrap(
+                `<h1>R3-18 PC Fail</h1><x-r318-pc-bad></x-r318-pc-bad>` +
+                  `<script>customElements.define("x-r318-pc-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<button type="button" style="padding:12px 16px" onmousedown="this.textContent=\\'FiredDown\\'">Press</button>';}});</script>`
+              )
+            );
+            const { json: r318PcFailJson } = runRtJson(r318FailPc, ["--live"]);
+            assert.ok((r318PcFailJson.files[0].wcag22Probes?.pointerCancellation?.eligibleCount || 0) >= 1, "R3-18: shadow control must be eligible for pointer cancellation");
+            assert.ok(r318PcFailJson.findings.some((f) => f.ruleId === "dsaf/runtime-pointer-cancellation"), "R3-18: shadow down-event mutation must fail pointer cancellation");
+
+            const r318Pass = join(scratch, "r3-18-pass.html");
+            writeFileSync(
+              r318Pass,
+              rtPageWrap(
+                `<h1>R3-18 Pass</h1><x-r318-ok></x-r318-ok>` +
+                  `<script>customElements.define("x-r318-ok", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button id="open-d" type="button" data-modal-trigger style="padding:12px 16px">Open</button><button id="safe-pc" type="button" style="padding:12px 16px" onclick="this.dataset.ok=1">Safe Click</button><dialog aria-label="Shadow Confirm"><button id="cls-d" type="button" style="padding:12px 16px">Close</button></dialog>';const openBtn=s.getElementById("open-d");const dlg=s.querySelector("dialog");const clsBtn=s.getElementById("cls-d");openBtn.addEventListener("click",()=>{dlg.showModal();clsBtn.focus();});clsBtn.addEventListener("click",()=>{dlg.close();openBtn.focus();});dlg.addEventListener("close",()=>{openBtn.focus();});}});</script>`
+              )
+            );
+            const { json: r318PassJson } = runRtJson(r318Pass, ["--live"]);
+            assert.ok((r318PassJson.files[0].modalEscapeStack?.dialogsTested || 0) >= 1 && r318PassJson.files[0].modalEscapeStack?.passed === true, `R3-18 control: compliant shadow dialog must pass: ${JSON.stringify(r318PassJson.files[0].modalEscapeStack)}`);
+            assert.ok((r318PassJson.files[0].wcag22Probes?.pointerCancellation?.eligibleCount || 0) >= 2 && r318PassJson.files[0].wcag22Probes?.pointerCancellation?.passed === true, `R3-18 control: compliant shadow pointer controls must pass: ${JSON.stringify(r318PassJson.files[0].wcag22Probes?.pointerCancellation)}`);
+          }
+
+          // R3-19: inspectElement --interactive omits interactiveOverlayInjected (does not report true) when strict CSP blocks eval(src)
+          {
+            const r319Csp = join(scratch, "r3-19-csp.html");
+            writeFileSync(
+              r319Csp,
+              `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'"><title>CSP Inspect</title></head><body><button id="csp-btn" type="button" style="padding:12px 16px;color:#111;background:#fff">Inspect</button></body></html>`
+            );
+            const cspRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, "--inspect", "--selector", "#csp-btn", "--interactive", "--json", r319Csp],
+              { encoding: "utf8", maxBuffer: 1 << 26 }
+            );
+            assert.equal(cspRes.status, 0, `R3-19: inspect under strict CSP failed: ${cspRes.stderr}`);
+            const cspJson = JSON.parse(cspRes.stdout);
+            assert.equal(cspJson.interactiveOverlayInjected, undefined, "R3-19: strict CSP blocking eval(src) must not report interactiveOverlayInjected=true");
+
+            const r319Ok = join(scratch, "r3-19-ok.html");
+            writeFileSync(
+              r319Ok,
+              `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Open Inspect</title></head><body><button id="ok-btn" type="button" style="padding:12px 16px;color:#111;background:#fff">Inspect</button></body></html>`
+            );
+            const okRes = spawnSync(
+              process.execPath,
+              [rtSelfPath, "--inspect", "--selector", "#ok-btn", "--interactive", "--json", r319Ok],
+              { encoding: "utf8", maxBuffer: 1 << 26 }
+            );
+            assert.equal(okRes.status, 0, `R3-19 control: inspect without CSP failed: ${okRes.stderr}`);
+            const okJson = JSON.parse(okRes.stdout);
+            assert.equal(okJson.interactiveOverlayInjected, true, "R3-19 control: inspect without CSP must report interactiveOverlayInjected=true");
           }
         }
       }

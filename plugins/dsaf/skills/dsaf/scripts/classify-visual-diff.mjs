@@ -911,6 +911,7 @@ function stripLineComments(rawLine, state, isCssMode) {
 function camelToKebab(prop) {
   const k = String(prop || "")
     .trim()
+    .replace(/^O(?=[A-Z])/, "O-")
     .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
     .toLowerCase()
     .replace(/^(?:webkit|moz|ms|o)-/, "-$&");
@@ -982,9 +983,55 @@ function extractCssDeclsFromCssText(rawCssText, allowMissingSemicolon = false) {
   let quote = null;
   let pDepth = 0;
   let interpDepth = 0;
+  const interpTplStack = [];
 
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
+    if (interpDepth > 0) {
+      cur += ch;
+      const top = interpTplStack.length > 0 ? interpTplStack[interpTplStack.length - 1] : null;
+      if (top && top.type === "tpl") {
+        if (ch === "\\" && i + 1 < s.length) {
+          cur += s[++i];
+          continue;
+        }
+        if (ch === "$" && s[i + 1] === "{") {
+          interpTplStack.push({ type: "expr", depth: 1 });
+          cur += "{";
+          i++;
+          continue;
+        }
+        if (ch === "`") interpTplStack.pop();
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\" && i + 1 < s.length) {
+          cur += s[++i];
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "`") {
+        interpTplStack.push({ type: "tpl" });
+        continue;
+      }
+      if (top && top.type === "expr") {
+        if (ch === "{") top.depth++;
+        else if (ch === "}") {
+          top.depth--;
+          if (top.depth === 0) interpTplStack.pop();
+        }
+        continue;
+      }
+      if (ch === "{") interpDepth++;
+      else if (ch === "}") interpDepth--;
+      continue;
+    }
     if (quote) {
       cur += ch;
       if (ch === "\\" && i + 1 < s.length) {
@@ -999,16 +1046,10 @@ function extractCssDeclsFromCssText(rawCssText, allowMissingSemicolon = false) {
       cur += ch;
       continue;
     }
-    if (ch === "#" && s[i + 1] === "{") {
+    if ((ch === "#" || ch === "$") && s[i + 1] === "{") {
       interpDepth++;
-      cur += "#{";
+      cur += `${ch}{`;
       i++;
-      continue;
-    }
-    if (interpDepth > 0) {
-      cur += ch;
-      if (ch === "{") interpDepth++;
-      else if (ch === "}") interpDepth--;
       continue;
     }
     if (ch === "(") {
@@ -1054,6 +1095,14 @@ function extractCssDeclsFromCssText(rawCssText, allowMissingSemicolon = false) {
       continue;
     }
     if (TS_TYPE_VALUE_RE.test(rawVal)) continue;
+    const pseudoHead = rawVal.split("(")[0].trim().toLowerCase();
+    if (
+      !isKnownCssPropertyName(prop) &&
+      (CSS_PSEUDO_SELECTOR_NAMES.has(pseudoHead) ||
+        (allowMissingSemicolon && !cand.terminated && !/^\s/.test(seg.slice(colonIdx + 1))))
+    ) {
+      continue;
+    }
     if (!cand.terminated && !allowMissingSemicolon && !isKnownCssPropertyName(prop)) continue;
     out.push({ prop, value: rawVal });
   }
@@ -1061,18 +1110,19 @@ function extractCssDeclsFromCssText(rawCssText, allowMissingSemicolon = false) {
 }
 
 function stripStyleFactoryPrefix(text, isVanillaExtract = false) {
-  const callRe = isVanillaExtract
-    ? /(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|style|styled(?:\.[A-Za-z0-9_$]+|\([^(){}\n]{0,120}\)))[ \t]*\(/g
-    : /(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+|\([^(){}\n]{0,120}\)))[ \t]*\(/g;
   const calls = [];
-  for (const m of text.matchAll(callRe)) {
-    calls.push(m.index + m[0].length);
-  }
+  iterStyleCallArgOpenParens(text, isVanillaExtract, (pos) => {
+    calls.push(pos + 1);
+    const closeCall = extractBalancedDelim(text, pos, "(", ")");
+    if (closeCall === -1) return { stop: true };
+    return { nextEnd: closeCall + 1 };
+  });
   if (calls.length === 0) return text;
   let ci = 0;
   let prevSegHasCall = false;
   let curSegHasCall = false;
   let wsSinceComma = false;
+  let quote = null;
   for (let i = 0; i < text.length; i++) {
     while (ci < calls.length && calls[ci] <= i) {
       curSegHasCall = true;
@@ -1080,6 +1130,19 @@ function stripStyleFactoryPrefix(text, isVanillaExtract = false) {
       ci++;
     }
     const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      if (wsSinceComma) wsSinceComma = false;
+      continue;
+    }
     if (ch === "{") {
       if (curSegHasCall || (prevSegHasCall && wsSinceComma)) {
         return text.slice(i + 1);
@@ -1273,7 +1336,7 @@ function classifyTailwindToken(rawTok) {
   }
 
   if (/^pointer-events-(?:none|auto)$/.test(core)) return { token: tok, property: "pointer-events" };
-  if (/^cursor-[a-z-]+(?:\[[^\]]+\])?$/.test(core)) return { token: tok, property: "cursor" };
+  if (/^cursor-(?:[a-z-]+|\[[^\]]+\])$/.test(core)) return { token: tok, property: "cursor" };
   if (/^overflow-(?:auto|hidden|clip|visible|scroll)$/.test(core)) return { token: tok, property: "overflow" };
   if (/^overflow-x-(?:auto|hidden|clip|visible|scroll)$/.test(core)) return { token: tok, property: "overflow-x" };
   if (/^overflow-y-(?:auto|hidden|clip|visible|scroll)$/.test(core)) return { token: tok, property: "overflow-y" };
@@ -1303,8 +1366,23 @@ function classifyTailwindToken(rawTok) {
 function extractBalancedDelim(str, openIdx, openCh, closeCh) {
   let depth = 0;
   let quote = null;
+  const tplStack = [];
   for (let i = openIdx; i < str.length; i++) {
     const ch = str[i];
+    const top = tplStack.length > 0 ? tplStack[tplStack.length - 1] : null;
+    if (top && top.type === "tpl") {
+      if (ch === "\\" && i + 1 < str.length) {
+        i++;
+        continue;
+      }
+      if (ch === "$" && str[i + 1] === "{") {
+        tplStack.push({ type: "expr", depth: 1 });
+        i++;
+        continue;
+      }
+      if (ch === "`") tplStack.pop();
+      continue;
+    }
     if (quote) {
       if (ch === "\\" && i + 1 < str.length) {
         i++;
@@ -1313,9 +1391,24 @@ function extractBalancedDelim(str, openIdx, openCh, closeCh) {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === '"' || ch === "'") {
       quote = ch;
       continue;
+    }
+    if (ch === "`") {
+      tplStack.push({ type: "tpl" });
+      continue;
+    }
+    if (top && top.type === "expr") {
+      if (ch === "{") {
+        top.depth++;
+        continue;
+      }
+      if (ch === "}") {
+        top.depth--;
+        if (top.depth === 0) tplStack.pop();
+        continue;
+      }
     }
     if (ch === openCh) depth++;
     else if (ch === closeCh) {
@@ -1328,10 +1421,60 @@ function extractBalancedDelim(str, openIdx, openCh, closeCh) {
 
 function extractTailwindClassTokens(line, inClassAttr) {
   const tokens = [];
+  const pushTokensFromText = (txt) => {
+    for (const tok of txt.split(/\s+/)) if (tok) tokens.push(tok);
+  };
   const pushFromStringExpr = (expr) => {
-    for (const sm of expr.matchAll(/(?:"([^"]*)"|'([^']*)'|`([^`]*)`)/g)) {
-      const inner = (sm[1] ?? sm[2] ?? sm[3] ?? "").replace(/\$\{[^}]*\}/g, " ");
-      for (const tok of inner.split(/\s+/)) if (tok) tokens.push(tok);
+    const stack = [];
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i];
+      const top = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (top && top.type === "tpl") {
+        if (ch === "\\" && i + 1 < expr.length) {
+          i++;
+          continue;
+        }
+        if (ch === "$" && expr[i + 1] === "{") {
+          pushTokensFromText(expr.slice(top.segStart, i));
+          stack.push({ type: "expr", depth: 1 });
+          i++;
+          continue;
+        }
+        if (ch === "`") {
+          pushTokensFromText(expr.slice(top.segStart, i));
+          stack.pop();
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < expr.length && expr[j] !== ch) {
+          if (expr[j] === "\\" && j + 1 < expr.length) j += 2;
+          else j++;
+        }
+        pushTokensFromText(expr.slice(i + 1, j));
+        i = j;
+        continue;
+      }
+      if (ch === "`") {
+        stack.push({ type: "tpl", segStart: i + 1 });
+        continue;
+      }
+      if (top && top.type === "expr") {
+        if (ch === "{") top.depth++;
+        else if (ch === "}") {
+          top.depth--;
+          if (top.depth === 0) {
+            stack.pop();
+            const newTop = stack.length > 0 ? stack[stack.length - 1] : null;
+            if (newTop && newTop.type === "tpl") newTop.segStart = i + 1;
+          }
+        }
+      }
+    }
+    const tailTop = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (tailTop && tailTop.type === "tpl") {
+      pushTokensFromText(expr.slice(tailTop.segStart));
     }
   };
 
@@ -1724,7 +1867,16 @@ function advanceJsxOpenTagState(code, state) {
   scanJsxOpenTagLine(code, state, false);
 }
 
-const STYLE_CALL_HEAD_RE = /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+)?)\s*(?=\()/g;
+const STYLE_CALL_HEAD_RE = /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+)?)\s*(?=[(<])/g;
+const STYLE_CALL_HEAD_VE_RE = /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|style|styled(?:\.[A-Za-z0-9_$]+)?)\s*(?=[(<])/g;
+
+function skipOptionalAngles(str, startIdx) {
+  let i = startIdx;
+  while (i < str.length && /\s/.test(str[i])) i++;
+  if (str[i] !== "<") return startIdx;
+  const endAng = skipBalancedAngles(str, i);
+  return endAng === -1 ? -1 : endAng + 1;
+}
 
 function skipStyledBaseParenEnd(str, startIdx) {
   let i = startIdx;
@@ -1733,58 +1885,107 @@ function skipStyledBaseParenEnd(str, startIdx) {
   return extractBalancedDelim(str, i, "(", ")");
 }
 
-function hasStyleCallHeader(text, isVanillaExtract) {
-  if (!text) return false;
-  if (isVanillaExtract && /\bstyle\s*\(/.test(text)) return true;
+function findTopLevelComma(str, startIdx, endIdx) {
+  let quote = null;
+  let pDepth = 0;
+  let bDepth = 0;
+  for (let i = startIdx; i < endIdx; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < endIdx) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "(") pDepth++;
+    else if (ch === ")" && pDepth > 0) pDepth--;
+    else if (ch === "{") bDepth++;
+    else if (ch === "}" && bDepth > 0) bDepth--;
+    else if (ch === "," && pDepth === 0 && bDepth === 0) return i;
+  }
+  return -1;
+}
+
+function iterStyleCallArgOpenParens(code, isVanillaExtract, onCall) {
+  if (!code) return;
+  const re = isVanillaExtract ? STYLE_CALL_HEAD_VE_RE : STYLE_CALL_HEAD_RE;
+  re.lastIndex = 0;
   let lastEnd = -1;
-  for (const m of text.matchAll(STYLE_CALL_HEAD_RE)) {
+  for (const m of code.matchAll(re)) {
     if (m.index < lastEnd) continue;
     const head = m[0];
-    let pos = m.index + head.length;
+    let pos = skipOptionalAngles(code, m.index + head.length);
+    if (pos === -1) break;
     if (/^styled\s*$/.test(head)) {
-      const afterStyled = skipStyledBaseParenEnd(text, pos);
-      if (afterStyled === -1) break;
-      lastEnd = afterStyled + 1;
-      pos = afterStyled + 1;
+      const afterStyled = skipStyledBaseParenEnd(code, pos);
+      if (afterStyled !== -1) {
+        pos = skipOptionalAngles(code, afterStyled + 1);
+        if (pos === -1) break;
+      } else {
+        let k = pos;
+        while (k < code.length && (code[k] === " " || code[k] === "\t")) k++;
+        if (code[k] === "(") break;
+      }
     }
-    while (pos < text.length && /\s/.test(text[pos])) pos++;
-    if (text[pos] === "(") return true;
+    while (pos < code.length && /\s/.test(code[pos])) pos++;
+    lastEnd = pos;
+    if (code[pos] !== "(") continue;
+    const res = onCall(pos);
+    if (res?.stop) break;
+    if (typeof res?.nextEnd === "number") lastEnd = Math.max(lastEnd, res.nextEnd);
   }
-  return false;
+}
+
+function hasStyleCallHeader(text, isVanillaExtract) {
+  let hit = false;
+  iterStyleCallArgOpenParens(text, isVanillaExtract, () => {
+    hit = true;
+    return { stop: true };
+  });
+  return hit;
+}
+
+function findStyleCallObjectOpenIdx(code, isVanillaExtract) {
+  let foundIdx = -1;
+  iterStyleCallArgOpenParens(code, isVanillaExtract, (pos) => {
+    const closeCall = extractBalancedDelim(code, pos, "(", ")");
+    const scanEnd = closeCall !== -1 ? closeCall : code.length;
+    let p = pos + 1;
+    while (p < scanEnd && /\s/.test(code[p])) p++;
+    let isObjArg = false;
+    if (code[p] === "{") {
+      isObjArg = true;
+    } else if (code[p] === "(") {
+      const endArrow = extractBalancedDelim(code, p, "(", ")");
+      if (endArrow !== -1 && endArrow < scanEnd && /^\s*=>\s*\(?\s*\{/.test(code.slice(endArrow + 1, scanEnd))) {
+        isObjArg = true;
+      }
+    } else if (/^[A-Za-z_$][A-Za-z0-9_$]*\s*=>\s*\(?\s*\{/.test(code.slice(p, scanEnd))) {
+      isObjArg = true;
+    }
+    if (!isObjArg) {
+      const commaIdx = findTopLevelComma(code, p, scanEnd);
+      if (commaIdx !== -1) {
+        let q = commaIdx + 1;
+        while (q < scanEnd && /\s/.test(code[q])) q++;
+        if (code[q] === "{") isObjArg = true;
+      }
+    }
+    if (isObjArg) {
+      foundIdx = pos;
+      return { stop: true };
+    }
+    if (closeCall === -1) return { stop: true };
+    return { nextEnd: closeCall + 1 };
+  });
+  return foundIdx;
 }
 
 function hasStyleCallObject(code, isVanillaExtract) {
-  if (!code) return false;
-  if (isVanillaExtract && /\bstyle\s*\(\s*\{/.test(code)) return true;
-  let lastEnd = -1;
-  for (const m of code.matchAll(STYLE_CALL_HEAD_RE)) {
-    if (m.index < lastEnd) continue;
-    const head = m[0];
-    let pos = m.index + head.length;
-    if (/^styled\s*$/.test(head)) {
-      const afterStyled = skipStyledBaseParenEnd(code, pos);
-      if (afterStyled === -1) break;
-      lastEnd = afterStyled + 1;
-      pos = afterStyled + 1;
-    }
-    while (pos < code.length && /\s/.test(code[pos])) pos++;
-    if (code[pos] !== "(") continue;
-    const closeCall = extractBalancedDelim(code, pos, "(", ")");
-    const scanEnd = closeCall !== -1 ? closeCall : code.length;
-    if (closeCall !== -1) lastEnd = closeCall + 1;
-    let p = pos + 1;
-    while (p < scanEnd && /\s/.test(code[p])) p++;
-    if (code[p] === "{") return true;
-    if (/^(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\(?\s*\{/.test(code.slice(p, scanEnd))) return true;
-    const commaIdx = code.indexOf(",", p);
-    if (commaIdx !== -1 && commaIdx < scanEnd) {
-      let q = commaIdx + 1;
-      while (q < scanEnd && /\s/.test(code[q])) q++;
-      if (code[q] === "{") return true;
-    }
-    if (closeCall === -1) break;
-  }
-  return false;
+  return findStyleCallObjectOpenIdx(code, isVanillaExtract) !== -1;
 }
 
 function findStyledTemplateStart(code) {
@@ -1794,20 +1995,70 @@ function findStyledTemplateStart(code) {
   let lastStyledEnd = -1;
   for (const m of code.matchAll(/\b(?:styled(?:\.[A-Za-z0-9_$]+)?|css|createGlobalStyle|keyframes|injectGlobal)\b/g)) {
     if (m.index < lastStyledEnd) continue;
-    let pos = m.index + m[0].length;
+    let pos = skipOptionalAngles(code, m.index + m[0].length);
+    if (pos === -1) break;
     if (m[0] === "styled") {
       while (pos < code.length && /\s/.test(code[pos])) pos++;
       if (code[pos] === "(") {
         const endStyled = extractBalancedDelim(code, pos, "(", ")");
         if (endStyled === -1) break;
-        lastStyledEnd = endStyled + 1;
-        pos = endStyled + 1;
+        pos = skipOptionalAngles(code, endStyled + 1);
+        if (pos === -1) break;
       }
     }
     while (pos < code.length && /\s/.test(code[pos])) pos++;
+    if (pos > m.index + m[0].length) lastStyledEnd = pos;
     if (code[pos] === "`") return pos;
   }
   return -1;
+}
+
+function sliceStyledTemplateText(code) {
+  const btStart = findStyledTemplateStart(code);
+  if (btStart === -1) return code;
+  const stack = [{ type: "tpl" }];
+  let quote = null;
+  let i = btStart + 1;
+  for (; i < code.length; i++) {
+    const ch = code[i];
+    const top = stack[stack.length - 1];
+    if (top && top.type === "tpl") {
+      if (ch === "\\" && i + 1 < code.length) {
+        i++;
+        continue;
+      }
+      if (ch === "$" && code[i + 1] === "{") {
+        stack.push({ type: "expr", depth: 1 });
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        stack.pop();
+        if (stack.length === 0) break;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\" && i + 1 < code.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "`") {
+      stack.push({ type: "tpl" });
+    } else if (top && top.type === "expr") {
+      if (ch === "{") top.depth++;
+      else if (ch === "}") {
+        top.depth--;
+        if (top.depth === 0) stack.pop();
+      }
+    }
+  }
+  return code.slice(btStart + 1, i);
 }
 
 function hasStyledTemplateLiteral(code) {
@@ -1866,6 +2117,10 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
     if (fileMeta.isTokenJson) {
       if (isChanged) {
         const tokenRefs = findTokenRefsOnLine(raw, fileMeta);
+        if (tokenRefs.length === 0) {
+          const valMatch = /(?:^|[{,\s])"(\$?value)"\s*:/.exec(raw);
+          if (valMatch) tokenRefs.push(valMatch[1]);
+        }
         if (tokenRefs.length > 0) {
           lineEvents.push({
             kind: item.kind,
@@ -1939,7 +2194,8 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
     if (isChanged && code.trim()) {
       const cssDecls = [];
       if (cssModeForLine || cssDeclLookahead) {
-        cssDecls.push(...extractCssDeclsFromCssText(code, fileMeta.isSassIndented));
+        const cssSlice = opensStyledTpl && !inStyledTemplate ? sliceStyledTemplateText(code) : code;
+        cssDecls.push(...extractCssDeclsFromCssText(cssSlice, fileMeta.isSassIndented));
       }
       if (objStyleModeForLine) {
         cssDecls.push(...extractCssDeclsFromJsStyleObjText(code, 0, fileMeta.isVanillaExtractFile));
@@ -1979,16 +2235,17 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
     const bDelta = countBraceDelta(code);
     if (opensInlineStyleObj) {
       // Inline style={{ ... }} might open & close on the same line
-      const subIdx = code.search(/\b(?:style|sx|css)\s*=\s*\{\s*\{|:style\s*=\s*["']\s*\{/);
-      const subDelta = countBraceDelta(code.slice(subIdx));
+      const inlineObjMatch = /\b(?:style|sx|css)\s*=\s*\{\s*\{|:style\s*=\s*["']\s*\{/.exec(code);
+      const subIdx = inlineObjMatch ? code.indexOf("{", inlineObjMatch.index) : -1;
+      const subDelta = subIdx !== -1 ? countBraceDelta(code.slice(subIdx)) : bDelta;
       inInlineStyleObjDepth = Math.max(0, inInlineStyleObjDepth + subDelta);
     } else if (inInlineStyleObjDepth > 0) {
       inInlineStyleObjDepth = Math.max(0, inInlineStyleObjDepth + bDelta);
     }
 
     if (opensStyleCallObj) {
-      const subIdx = code.search(/\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|style|styled(?:\.[A-Za-z0-9_$]+|\([^)]*\)))\s*\(/);
-      const subDelta = countBraceDelta(code.slice(subIdx));
+      const subIdx = findStyleCallObjectOpenIdx(code, fileMeta.isVanillaExtractFile);
+      const subDelta = subIdx !== -1 ? countBraceDelta(code.slice(subIdx)) : bDelta;
       inStyleCallObjDepth = Math.max(0, inStyleCallObjDepth + subDelta);
     } else if (inStyleCallObjDepth > 0) {
       inStyleCallObjDepth = Math.max(0, inStyleCallObjDepth + bDelta);
@@ -2141,19 +2398,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
             properties: ev.cssDecls.map((d) => d.prop),
           });
           for (const decl of ev.cssDecls) {
-            if (INTERACTION_AFFECTING_PROPERTIES.has(decl.prop)) {
-              interactionProperties.push({
-                file: fileMeta.path,
-                line: ev.line,
-                side: ev.side,
-                kind: "css-property",
-                property: decl.prop,
-                value: decl.value,
-              });
-              interactionAffectingReasons.push(
-                `${fileMeta.path}:${ev.line} CSS property '${decl.prop}' ${ev.side}${decl.value ? ` (${decl.value})` : ""}`
-              );
-            } else {
+            if (!INTERACTION_AFFECTING_PROPERTIES.has(decl.prop)) {
               appearancePropertiesSet.add(decl.prop);
             }
           }
@@ -2177,6 +2422,41 @@ export function classifyVisualDiff(diffText, opts = {}) {
             side: ev.side,
           });
         }
+      }
+
+      // Compute symmetric difference for interaction-affecting CSS decls, Tailwind utilities & markup attrs
+      const oldCssInter = filteredOldEvents.flatMap((e) =>
+        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line }))
+      );
+      const newCssInter = filteredNewEvents.flatMap((e) =>
+        e.cssDecls.filter((d) => INTERACTION_AFFECTING_PROPERTIES.has(d.prop)).map((d) => ({ ...d, line: e.line }))
+      );
+      const cssInterDiff = multisetSymmetricDiff(oldCssInter, newCssInter, (d) => `${d.prop}:${d.value}`);
+      for (const decl of cssInterDiff.netRemoved) {
+        interactionProperties.push({
+          file: fileMeta.path,
+          line: decl.line,
+          side: "removed",
+          kind: "css-property",
+          property: decl.prop,
+          value: decl.value,
+        });
+        interactionAffectingReasons.push(
+          `${fileMeta.path}:${decl.line} CSS property '${decl.prop}' removed${decl.value ? ` (${decl.value})` : ""}`
+        );
+      }
+      for (const decl of cssInterDiff.netAdded) {
+        interactionProperties.push({
+          file: fileMeta.path,
+          line: decl.line,
+          side: "added",
+          kind: "css-property",
+          property: decl.prop,
+          value: decl.value,
+        });
+        interactionAffectingReasons.push(
+          `${fileMeta.path}:${decl.line} CSS property '${decl.prop}' added${decl.value ? ` (${decl.value})` : ""}`
+        );
       }
 
       // Compute symmetric difference for Tailwind interaction utilities & HTML/JSX interaction attrs
@@ -2239,7 +2519,7 @@ export function classifyVisualDiff(diffText, opts = {}) {
           `${fileMeta.path}:${a.line} attribute '${a.property}' added (${a.value})`
         );
       }
-      if (twDiff.netRemoved.length > 0 || twDiff.netAdded.length > 0 || attrDiff.netRemoved.length > 0 || attrDiff.netAdded.length > 0) {
+      if (cssInterDiff.netRemoved.length > 0 || cssInterDiff.netAdded.length > 0 || twDiff.netRemoved.length > 0 || twDiff.netAdded.length > 0 || attrDiff.netRemoved.length > 0 || attrDiff.netAdded.length > 0) {
         fileHasActiveSignal = true;
       }
     }

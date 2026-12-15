@@ -188,6 +188,79 @@ function stripCssOrScssFragment(str, dialect = "css", { maskStrings = false } = 
   return out.join("");
 }
 
+const COLOR_FN_DISQUALIFY_RE = /[$#@]|var\s*\(|env\s*\(|\bfrom\b/i;
+
+function buildColorFnParenMap(text, vs, ve, dialect) {
+  const map = new Map();
+  const stack = [];
+  for (let k = vs; k < ve; ) {
+    const c = text[k];
+    if (c === '"' || c === "'") {
+      const e = skipString(text, k, ve);
+      if (stack.length > 0 && !stack[stack.length - 1].hasDisq && COLOR_FN_DISQUALIFY_RE.test(text.slice(k, e))) {
+        stack[stack.length - 1].hasDisq = true;
+      }
+      k = e;
+      continue;
+    }
+    if (c === "/" && text[k + 1] === "*") {
+      const ce = text.indexOf("*/", k + 2);
+      const e = ce === -1 || ce >= ve ? ve : ce + 2;
+      if (stack.length > 0 && !stack[stack.length - 1].hasDisq && COLOR_FN_DISQUALIFY_RE.test(text.slice(k, e))) {
+        stack[stack.length - 1].hasDisq = true;
+      }
+      k = e;
+      continue;
+    }
+    if (dialect === "scss" && isScssLineCommentStart(text, k, ve)) {
+      const nl = text.indexOf("\n", k);
+      const e = nl === -1 || nl >= ve ? ve : nl;
+      if (stack.length > 0 && !stack[stack.length - 1].hasDisq && COLOR_FN_DISQUALIFY_RE.test(text.slice(k, e))) {
+        stack[stack.length - 1].hasDisq = true;
+      }
+      k = e;
+      continue;
+    }
+    if (c === "(") {
+      stack.push({ openIdx: k, hasDisq: false });
+      k++;
+      continue;
+    }
+    if (c === ")") {
+      if (stack.length > 0) {
+        const frame = stack.pop();
+        map.set(frame.openIdx, { close: k + 1, hasDisq: frame.hasDisq });
+        if (frame.hasDisq && stack.length > 0) stack[stack.length - 1].hasDisq = true;
+      }
+      k++;
+      continue;
+    }
+    if (c === "$" || c === "#" || c === "@") {
+      if (stack.length > 0) stack[stack.length - 1].hasDisq = true;
+      k++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(c)) {
+      let wEnd = k + 1;
+      while (wEnd < ve && /\w/.test(text[wEnd])) wEnd++;
+      if (stack.length > 0) {
+        const low = text.slice(k, wEnd).toLowerCase();
+        if (low === "from" && (k === vs || !/\w/.test(text[k - 1]))) {
+          stack[stack.length - 1].hasDisq = true;
+        } else if (low.endsWith("var") || low.endsWith("env")) {
+          let sp = wEnd;
+          while (sp < ve && /\s/.test(text[sp])) sp++;
+          if (text[sp] === "(") stack[stack.length - 1].hasDisq = true;
+        }
+      }
+      k = wEnd;
+      continue;
+    }
+    k++;
+  }
+  return map;
+}
+
 function skipBalanced(text, open, end, dialect) {
   let depth = 0;
   for (let k = open; k < end; k++) {
@@ -237,6 +310,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
 
   const analyzeValue = (vs, ve, property, ctxReason, block) => {
     const fnStack = [];
+    let colorParenMap = null;
     for (let j = vs; j < ve; ) {
       const c = text[j];
       if (c === '"' || c === "'") {
@@ -260,7 +334,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         continue;
       }
       if (c === "(") {
-        fnStack.push({ name: "", close: skipBalanced(text, j, ve, dialect) - 1 });
+        fnStack.push({ name: "" });
         j++;
         continue;
       }
@@ -289,19 +363,22 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         while (n < ve && (text[n] === " " || text[n] === "\t")) n++;
         if (text[n] === "(") {
           const name = word.toLowerCase();
-          const close = skipBalanced(text, n, ve, name === "url" ? "css" : dialect);
           if (name === "url") {
+            const close = skipBalanced(text, n, ve, "css");
             ignored.push([j, close]);
             j = close;
             continue;
           }
-          const inner = text.slice(n + 1, close - 1);
-          if (COLOR_FN_RE.test(name) && !/[$#@]|var\s*\(|env\s*\(|\bfrom\b/i.test(inner)) {
-            addSite({ kind: "function", start: j, end: close, property, reason: siteReason(ctxReason, fnStack) }, block);
-            j = close;
-            continue;
+          if (COLOR_FN_RE.test(name)) {
+            colorParenMap ??= buildColorFnParenMap(text, vs, ve, dialect);
+            const info = colorParenMap.get(n);
+            if (info && !info.hasDisq) {
+              addSite({ kind: "function", start: j, end: info.close, property, reason: siteReason(ctxReason, fnStack) }, block);
+              j = info.close;
+              continue;
+            }
           }
-          fnStack.push({ name, close: close - 1 });
+          fnStack.push({ name });
           j = n + 1;
           continue;
         }

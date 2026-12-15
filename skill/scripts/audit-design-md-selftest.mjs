@@ -1140,6 +1140,48 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(s225Ok.status, 0, `S2-25 control: valid CLI invocation must succeed: ${s225Ok.stderr}`);
     }
 
+    // Round 3 Audit Fixes: S3-15 (UTF-16 LE/BE BOM decoding in readDesignMdBounded and validateExternalRefs)
+    {
+      const dmCliPath = fileURLToPath(DESIGN_MD_MODULE_URL);
+      const s315Dir = join(scratch, "s315-utf16");
+      mkdirSync(s315Dir, { recursive: true });
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const dmBody = [
+        "---",
+        "colors:",
+        '  canvas: "#888888"',
+        '  ink: "#777777"',
+        "---",
+        "# S3-15",
+        "",
+        "Read [Guide](guide.md#missing-anchor).",
+        "",
+      ].join("\n");
+      writeFileSync(join(s315Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmBody, "utf16le")]));
+      writeFileSync(join(s315Dir, "guide.md"), toUtf16BeBom("# Real Section\n\nAll good.\n"));
+
+      const s315Audit = auditDesignMd(s315Dir, { rootDir: s315Dir });
+      assert.equal(s315Audit.hasFrontmatter, true, "S3-15: UTF-16 LE BOM DESIGN.md must parse YAML frontmatter");
+      assert.equal(s315Audit.passed, false, "S3-15: failing contrast in UTF-16 LE BOM DESIGN.md must fail");
+      assert.equal(s315Audit.findings.some((f) => f.ruleId === "dsaf/design-md-contrast-fail"), true);
+      assert.equal(s315Audit.externalRefs.brokenCount, 1, "S3-15: missing anchor in UTF-16 BE BOM guide.md must be flagged");
+
+      const s315ExpCli = spawnSync(process.execPath, [dmCliPath, "export", join(s315Dir, "DESIGN.md"), "--format", "dtcg"], { encoding: "utf8" });
+      assert.equal(s315ExpCli.status, 0, `S3-15: export on UTF-16 LE BOM DESIGN.md must succeed: ${s315ExpCli.stderr}`);
+      assert.equal(JSON.parse(s315ExpCli.stdout).color?.ink?.$value, "#777777");
+
+      // Clean control: valid anchor in UTF-16 BE BOM guide.md passes externalRefs
+      const dmCleanBody = dmBody.replace("guide.md#missing-anchor", "guide.md#real-section").replace("#888888", "#ffffff").replace("#777777", "#0f172a");
+      writeFileSync(join(s315Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmCleanBody, "utf16le")]));
+      const s315Clean = auditDesignMd(s315Dir, { rootDir: s315Dir });
+      assert.equal(s315Clean.externalRefs.brokenCount, 0, "S3-15 control: valid anchor in UTF-16 BE BOM guide.md must pass");
+      assert.equal(s315Clean.passed, true);
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {

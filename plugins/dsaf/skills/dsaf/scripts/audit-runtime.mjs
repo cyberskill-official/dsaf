@@ -1656,6 +1656,82 @@ function isDisallowedIpv4Runtime(a, b, c, d, blockLoopback = false) {
   return false;
 }
 
+function parseIpv6Words(rawHost) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!host.includes(":")) return null;
+  let ipv6 = host;
+  const lastColon = host.lastIndexOf(":");
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return null;
+    const [a, b, c, d] = tail.split(".").map(Number);
+    if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = ipv6.split("::");
+  if (halves.length > 2) return null;
+  const parseParts = (s) => (s === "" ? [] : s.split(":").map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? Number.parseInt(p, 16) : -1)));
+  const left = parseParts(halves[0]);
+  const right = halves.length === 2 ? parseParts(halves[1]) : [];
+  if (left.includes(-1) || right.includes(-1)) return null;
+  return halves.length === 2
+    ? left.length + right.length < 8
+      ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
+      : null
+    : left.length === 8
+    ? left
+    : null;
+}
+
+function extractEmbeddedIpv4FromWords(words) {
+  const ip4 = [words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff];
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && (words[5] === 0xffff || words[5] === 0)) {
+    return ip4;
+  }
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) {
+    return ip4;
+  }
+  if (words[0] === 0x0064 && words[1] === 0xff9b && (words[2] === 0 || words[2] === 1) && words[3] === 0 && words[4] === 0 && words[5] === 0) {
+    return ip4;
+  }
+  if (words[0] === 0x2002) {
+    return [words[1] >> 8, words[1] & 0xff, words[2] >> 8, words[2] & 0xff];
+  }
+  return null;
+}
+
+function isDisallowedStorybookMetadataHost(rawHost) {
+  const clean = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
+  if (!clean) return true;
+  if (
+    clean === "metadata" ||
+    clean === "metadata.google.internal" ||
+    clean === "metadata.goog" ||
+    clean === "instance-data"
+  ) {
+    return true;
+  }
+  const isLinkLocalOrZeroV4 = (a, b) => a === 0 || (a === 169 && b === 254);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) {
+    const [a, b] = clean.split(".").map(Number);
+    return isLinkLocalOrZeroV4(a, b);
+  }
+  if (!clean.includes(":")) return false;
+  const words = parseIpv6Words(clean);
+  if (!words) return true;
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 1) {
+    return false;
+  }
+  if (words.every((w) => w === 0)) return true;
+  if ((words[0] & 0xffc0) === 0xfe80) return true;
+  if (words[0] === 0xfd00 && words[1] === 0x0ec2 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 0x0254) {
+    return true;
+  }
+  const ip4 = extractEmbeddedIpv4FromWords(words);
+  if (ip4) return isLinkLocalOrZeroV4(ip4[0], ip4[1]);
+  return false;
+}
+
 export function isDisallowedPrivateHost(rawHost, { blockLoopback = false } = {}) {
   const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*/, "");
   if (!host || host === "metadata" || host === "metadata.google.internal" || host === "metadata.goog" || host === "instance-data") return true;
@@ -1665,29 +1741,7 @@ export function isDisallowedPrivateHost(rawHost, { blockLoopback = false } = {})
     return isDisallowedIpv4Runtime(a, b, c, d, blockLoopback);
   }
   if (!host.includes(":")) return false;
-  let ipv6 = host;
-  const lastColon = host.lastIndexOf(":");
-  const tail = host.slice(lastColon + 1);
-  if (tail.includes(".")) {
-    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return true;
-    const [a, b, c, d] = tail.split(".").map(Number);
-    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
-    ipv6 = `${host.slice(0, lastColon)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  }
-  const halves = ipv6.split("::");
-  if (halves.length > 2) return true;
-  const parseParts = (s) => (s === "" ? [] : s.split(":").map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? Number.parseInt(p, 16) : -1)));
-  const left = parseParts(halves[0]);
-  const right = halves.length === 2 ? parseParts(halves[1]) : [];
-  if (left.includes(-1) || right.includes(-1)) return true;
-  const words =
-    halves.length === 2
-      ? left.length + right.length < 8
-        ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
-        : null
-      : left.length === 8
-      ? left
-      : null;
+  const words = parseIpv6Words(host);
   if (!words) return true;
   if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 1) {
     return blockLoopback;
@@ -2399,16 +2453,7 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
     if (curUrl.protocol !== "http:" && curUrl.protocol !== "https:") {
       throw new StorybookSecurityError(`Disallowed URL scheme '${curUrl.protocol}' for '--storybook' redirect.`);
     }
-    const cleanMetaHost = String(curUrl.hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-    if (
-      cleanMetaHost === "metadata" ||
-      cleanMetaHost === "metadata.google.internal" ||
-      cleanMetaHost === "metadata.goog" ||
-      cleanMetaHost === "instance-data" ||
-      /^169\.254\./.test(cleanMetaHost) ||
-      /^fe80:/i.test(cleanMetaHost) ||
-      cleanMetaHost === "fd00:ec2::254"
-    ) {
+    if (isDisallowedStorybookMetadataHost(curUrl.hostname)) {
       throw new StorybookSecurityError(`Disallowed private or metadata host (link-local) for '--storybook': ${curUrl.hostname}`);
     }
     const blockLoopback = hop === 0 ? false : !startIsLoopback;
@@ -6247,10 +6292,53 @@ export async function auditModalEscapeStack(page, opts = {}) {
     page.evaluate(() => {
       const DEV_SEL =
         "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+      const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          try {
+            if (cur.matches(sel)) return true;
+          } catch {}
+        }
+        return false;
+      };
+      const queryAllDeep = (selector, root = document) => {
+        const out = [];
+        const seen = new Set();
+        const visitedScopes = new Set();
+        const walk = (scope) => {
+          if (!scope || visitedScopes.has(scope)) return;
+          visitedScopes.add(scope);
+          if (typeof scope.querySelectorAll === "function") {
+            for (const node of scope.querySelectorAll(selector)) {
+              if (!seen.has(node)) {
+                seen.add(node);
+                out.push(node);
+              }
+            }
+            for (const host of scope.querySelectorAll("*")) {
+              if (host.shadowRoot) walk(host.shadowRoot);
+              if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                for (const ae of host.assignedElements({ flatten: true })) {
+                  try {
+                    if (ae.matches(selector) && !seen.has(ae)) {
+                      seen.add(ae);
+                      out.push(ae);
+                    }
+                  } catch {}
+                  walk(ae);
+                }
+              }
+            }
+          }
+          if (scope.shadowRoot) walk(scope.shadowRoot);
+        };
+        walk(root);
+        return out;
+      };
       const out = [];
-      const nodes = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]'));
+      const nodes = queryAllDeep('dialog[open], [role="dialog"], [role="alertdialog"]');
       nodes.forEach((el, domIdx) => {
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden]")) return;
+        if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden]")) return;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return;
         const r = el.getBoundingClientRect();
@@ -6263,7 +6351,7 @@ export async function auditModalEscapeStack(page, opts = {}) {
         const z = Number.isFinite(zRaw) ? zRaw : 0;
         const label = (
           el.getAttribute("aria-label") ||
-          el.querySelector("h1, h2, h3, h4")?.textContent ||
+          queryAllDeep("h1, h2, h3, h4", el)[0]?.textContent ||
           el.id ||
           el.tagName
         )
@@ -6312,11 +6400,20 @@ export async function auditModalEscapeStack(page, opts = {}) {
         const dismissedWrongOrder = !topStillOpen && (closed.length > 1 || (closed.length === 1 && closed[0] !== top.label));
         const activeInfo = await page
           .evaluate(() => {
-            const ae = document.activeElement;
+            const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+            const hasDeepClosest = (el, sel) => {
+              for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+                try {
+                  if (cur.matches(sel)) return true;
+                } catch {}
+              }
+              return false;
+            };
+            let ae = document.activeElement;
+            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
             const inClosedDialog = Boolean(
               ae &&
-                ae.closest &&
-                ae.closest('dialog:not([open]), [role="dialog"][aria-hidden="true"], [role="dialog"][hidden]')
+                hasDeepClosest(ae, 'dialog:not([open]), [role="dialog"][aria-hidden="true"], [role="dialog"][hidden]')
             );
             return {
               activeTag: ae ? ae.tagName.toLowerCase() : "none",
@@ -6344,18 +6441,70 @@ export async function auditModalEscapeStack(page, opts = {}) {
       // closed dialog and nothing explicit, a plain button whose id, class, label or inline handler names
       // "dialog"/"modal" or that dialog's id. Other buttons are never clicked.
       const discovery = await page.evaluate(() => {
+        const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+        const hasDeepClosest = (el, sel) => {
+          for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+            try {
+              if (cur.matches(sel)) return true;
+            } catch {}
+          }
+          return false;
+        };
+        const queryAllDeep = (selector, root = document) => {
+          const out = [];
+          const seen = new Set();
+          const visitedScopes = new Set();
+          const walk = (scope) => {
+            if (!scope || visitedScopes.has(scope)) return;
+            visitedScopes.add(scope);
+            if (typeof scope.querySelectorAll === "function") {
+              for (const node of scope.querySelectorAll(selector)) {
+                if (!seen.has(node)) {
+                  seen.add(node);
+                  out.push(node);
+                }
+              }
+              for (const host of scope.querySelectorAll("*")) {
+                if (host.shadowRoot) walk(host.shadowRoot);
+                if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                  for (const ae of host.assignedElements({ flatten: true })) {
+                    try {
+                      if (ae.matches(selector) && !seen.has(ae)) {
+                        seen.add(ae);
+                        out.push(ae);
+                      }
+                    } catch {}
+                    walk(ae);
+                  }
+                }
+              }
+            }
+            if (scope.shadowRoot) walk(scope.shadowRoot);
+          };
+          walk(root);
+          return out;
+        };
+        const findIdDeep = (el, id) => {
+          if (!id) return null;
+          const rn = el && typeof el.getRootNode === "function" ? el.getRootNode() : document;
+          if (rn && typeof rn.getElementById === "function") {
+            const hit = rn.getElementById(id);
+            if (hit) return hit;
+          }
+          return document.getElementById(id);
+        };
         const isDialogEl = (t) => Boolean(t && (t.tagName === "DIALOG" || ["dialog", "alertdialog"].includes((t.getAttribute("role") || "").toLowerCase())));
         const shown = (el) => {
           const cs = getComputedStyle(el);
           const r = el.getBoundingClientRect();
           return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity) !== 0 && r.width > 0 && r.height > 0;
         };
-        const closed = Array.from(document.querySelectorAll('dialog, [role="dialog"], [role="alertdialog"]')).filter((d) => !shown(d));
+        const closed = queryAllDeep('dialog, [role="dialog"], [role="alertdialog"]').filter((d) => !shown(d));
         const closedIds = closed.map((d) => d.id).filter(Boolean);
         const explicit = [];
         const hinted = [];
-        for (const el of document.querySelectorAll('button, [role="button"], input[type="button"], [data-modal-trigger], [data-dialog-trigger]')) {
-          if (el.disabled || el.getAttribute("aria-disabled") === "true" || el.closest('[inert], [hidden], dialog, [role="dialog"], [role="alertdialog"]')) continue;
+        for (const el of queryAllDeep('button, [role="button"], input[type="button"], [data-modal-trigger], [data-dialog-trigger]')) {
+          if (el.disabled || el.getAttribute("aria-disabled") === "true" || hasDeepClosest(el, '[inert], [hidden], dialog, [role="dialog"], [role="alertdialog"]')) continue;
           if (!shown(el)) continue;
           const ref = ["aria-controls", "popovertarget", "commandfor", "data-target", "data-bs-target"]
             .map((a) => (el.getAttribute(a) || "").replace(/^#/, ""))
@@ -6366,7 +6515,7 @@ export async function auditModalEscapeStack(page, opts = {}) {
             el.hasAttribute("data-modal-trigger") ||
             el.hasAttribute("data-dialog-trigger") ||
             ["data-toggle", "data-bs-toggle"].some((a) => el.getAttribute(a) === "modal") ||
-            (ref && isDialogEl(document.getElementById(ref)))
+            (ref && isDialogEl(findIdDeep(el, ref)))
           ) {
             explicit.push(el);
             continue;
@@ -6407,25 +6556,80 @@ export async function auditModalEscapeStack(page, opts = {}) {
               page
                 .evaluate(
                   ({ sel, domIdx, focusFirst }) => {
+                    const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+                    const hasDeepClosest = (el, s) => {
+                      for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+                        try {
+                          if (cur.matches(s)) return true;
+                        } catch {}
+                      }
+                      return false;
+                    };
+                    const containsDeep = (anc, desc) => {
+                      for (let cur = desc; cur; cur = nextParent(cur)) {
+                        if (cur === anc) return true;
+                      }
+                      return false;
+                    };
+                    const queryAllDeep = (selector, root = document) => {
+                      const out = [];
+                      const seen = new Set();
+                      const visitedScopes = new Set();
+                      const walk = (scope) => {
+                        if (!scope || visitedScopes.has(scope)) return;
+                        visitedScopes.add(scope);
+                        if (typeof scope.querySelectorAll === "function") {
+                          for (const node of scope.querySelectorAll(selector)) {
+                            if (!seen.has(node)) {
+                              seen.add(node);
+                              out.push(node);
+                            }
+                          }
+                          for (const host of scope.querySelectorAll("*")) {
+                            if (host.shadowRoot) walk(host.shadowRoot);
+                            if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                              for (const ae of host.assignedElements({ flatten: true })) {
+                                try {
+                                  if (ae.matches(selector) && !seen.has(ae)) {
+                                    seen.add(ae);
+                                    out.push(ae);
+                                  }
+                                } catch {}
+                                walk(ae);
+                              }
+                            }
+                          }
+                        }
+                        if (scope.shadowRoot) walk(scope.shadowRoot);
+                      };
+                      walk(root);
+                      return out;
+                    };
+                    const deepActive = () => {
+                      let ae = document.activeElement;
+                      while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+                      return ae;
+                    };
                     const isVisibleDlg = (d) => {
-                      if (!d || d.closest("[inert], [hidden]") || d.getAttribute("aria-hidden") === "true") return false;
+                      if (!d || hasDeepClosest(d, "[inert], [hidden]") || d.getAttribute("aria-hidden") === "true") return false;
                       const cs = getComputedStyle(d);
                       if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
                       const r = d.getBoundingClientRect();
                       return r.width > 0 && r.height > 0;
                     };
-                    const allOpen = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]'));
+                    const allOpen = queryAllDeep('dialog[open], [role="dialog"], [role="alertdialog"]');
                     const byIdx = Number.isInteger(domIdx) ? allOpen[domIdx] : null;
                     const dlg =
                       byIdx && isVisibleDlg(byIdx)
                         ? byIdx
-                        : Array.from(document.querySelectorAll(sel)).filter(isVisibleDlg).pop() || null;
+                        : queryAllDeep(sel).filter(isVisibleDlg).pop() || null;
                     if (!dlg) return null;
-                    const focusables = Array.from(dlg.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
-                    if (focusFirst && !dlg.contains(document.activeElement)) (focusables[0] || dlg).focus();
-                    const ae = document.activeElement;
-                    const outside = Boolean(ae && ae !== document.body && ae !== document.documentElement && !dlg.contains(ae));
-                    return { inside: dlg.contains(ae), outside, count: focusables.length, active: ae ? `${ae.tagName.toLowerCase()}${ae.id ? `#${ae.id}` : ""}` : "none" };
+                    const focusables = queryAllDeep('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', dlg);
+                    if (focusFirst && !containsDeep(dlg, deepActive())) (focusables[0] || dlg).focus();
+                    const ae = deepActive();
+                    const inside = containsDeep(dlg, ae);
+                    const outside = Boolean(ae && ae !== document.body && ae !== document.documentElement && !inside);
+                    return { inside, outside, count: focusables.length, active: ae ? `${ae.tagName.toLowerCase()}${ae.id ? `#${ae.id}` : ""}` : "none" };
                   },
                   { sel: dlgSel, domIdx: top.domIdx, focusFirst }
                 )
@@ -6453,14 +6657,63 @@ export async function auditModalEscapeStack(page, opts = {}) {
           const openStackRecord = [{ triggerSelector: trig.selector, triggerLabel: trig.label, dialog: stack[stack.length - 1] }];
           const nestedTriggerSel = await page
             .evaluate(() => {
-              const dlgs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')).filter((el) => {
+              const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+              const hasDeepClosest = (el, s) => {
+                for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+                  try {
+                    if (cur.matches(s)) return true;
+                  } catch {}
+                }
+                return false;
+              };
+              const queryAllDeep = (selector, root = document) => {
+                const out = [];
+                const seen = new Set();
+                const visitedScopes = new Set();
+                const walk = (scope) => {
+                  if (!scope || visitedScopes.has(scope)) return;
+                  visitedScopes.add(scope);
+                  if (typeof scope.querySelectorAll === "function") {
+                    for (const node of scope.querySelectorAll(selector)) {
+                      if (!seen.has(node)) {
+                        seen.add(node);
+                        out.push(node);
+                      }
+                    }
+                    for (const host of scope.querySelectorAll("*")) {
+                      if (host.shadowRoot) walk(host.shadowRoot);
+                      if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                        for (const ae of host.assignedElements({ flatten: true })) {
+                          try {
+                            if (ae.matches(selector) && !seen.has(ae)) {
+                              seen.add(ae);
+                              out.push(ae);
+                            }
+                          } catch {}
+                          walk(ae);
+                        }
+                      }
+                    }
+                  }
+                  if (scope.shadowRoot) walk(scope.shadowRoot);
+                };
+                walk(root);
+                return out;
+              };
+              const DEV_SEL =
+                "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+              const dlgs = queryAllDeep('dialog[open], [role="dialog"], [role="alertdialog"]').filter((el) => {
+                if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden]")) return false;
                 const cs = getComputedStyle(el);
                 return cs.display !== "none" && cs.visibility !== "hidden" && el.getBoundingClientRect().width > 0;
               });
               const topDlg = dlgs[dlgs.length - 1];
               if (!topDlg) return null;
-              const nestedBtn = topDlg.querySelector('button[aria-haspopup="dialog"], [data-modal-trigger], [data-dialog-trigger]');
-              if (!nestedBtn || nestedBtn.disabled) return null;
+              const nestedBtn =
+                queryAllDeep('button[aria-haspopup="dialog"], [data-modal-trigger], [data-dialog-trigger]', topDlg).find(
+                  (b) => !b.disabled && b.getAttribute("aria-disabled") !== "true"
+                ) || null;
+              if (!nestedBtn) return null;
               nestedBtn.setAttribute("data-dsaf-dlg-nested", "1");
               return {
                 selector: '[data-dsaf-dlg-nested="1"]',
@@ -6501,9 +6754,51 @@ export async function auditModalEscapeStack(page, opts = {}) {
             const dismissedWrongOrder = !topStillOpen && (closed.length > 1 || (closed.length === 1 && closed[0] !== top.label));
             const focusCheck = await page
               .evaluate((tSel) => {
-                const trigEl = document.querySelector(tSel);
-                const ae = document.activeElement;
-                const restored = Boolean(trigEl && ae && (ae === trigEl || trigEl.contains(ae)));
+                const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+                const containsDeep = (anc, desc) => {
+                  for (let cur = desc; cur; cur = nextParent(cur)) {
+                    if (cur === anc) return true;
+                  }
+                  return false;
+                };
+                const queryAllDeep = (selector, root = document) => {
+                  const out = [];
+                  const seen = new Set();
+                  const visitedScopes = new Set();
+                  const walk = (scope) => {
+                    if (!scope || visitedScopes.has(scope)) return;
+                    visitedScopes.add(scope);
+                    if (typeof scope.querySelectorAll === "function") {
+                      for (const node of scope.querySelectorAll(selector)) {
+                        if (!seen.has(node)) {
+                          seen.add(node);
+                          out.push(node);
+                        }
+                      }
+                      for (const host of scope.querySelectorAll("*")) {
+                        if (host.shadowRoot) walk(host.shadowRoot);
+                        if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                          for (const ae of host.assignedElements({ flatten: true })) {
+                            try {
+                              if (ae.matches(selector) && !seen.has(ae)) {
+                                seen.add(ae);
+                                out.push(ae);
+                              }
+                            } catch {}
+                            walk(ae);
+                          }
+                        }
+                      }
+                    }
+                    if (scope.shadowRoot) walk(scope.shadowRoot);
+                  };
+                  walk(root);
+                  return out;
+                };
+                const trigEl = queryAllDeep(tSel)[0] || null;
+                let ae = document.activeElement;
+                while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+                const restored = Boolean(trigEl && ae && (ae === trigEl || containsDeep(trigEl, ae)));
                 return {
                   restored,
                   activeTag: ae ? `${ae.tagName.toLowerCase()}${ae.id ? `#${ae.id}` : ""}` : "none",
@@ -6530,16 +6825,50 @@ export async function auditModalEscapeStack(page, opts = {}) {
             // Restore: the probe opened it and Escape did not close it. Native dialogs close(); others get their close control clicked.
             await page
               .evaluate(() => {
-                for (const d of document.querySelectorAll("dialog[open]")) {
+                const queryAllDeep = (selector, root = document) => {
+                  const out = [];
+                  const seen = new Set();
+                  const visitedScopes = new Set();
+                  const walk = (scope) => {
+                    if (!scope || visitedScopes.has(scope)) return;
+                    visitedScopes.add(scope);
+                    if (typeof scope.querySelectorAll === "function") {
+                      for (const node of scope.querySelectorAll(selector)) {
+                        if (!seen.has(node)) {
+                          seen.add(node);
+                          out.push(node);
+                        }
+                      }
+                      for (const host of scope.querySelectorAll("*")) {
+                        if (host.shadowRoot) walk(host.shadowRoot);
+                        if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                          for (const ae of host.assignedElements({ flatten: true })) {
+                            try {
+                              if (ae.matches(selector) && !seen.has(ae)) {
+                                seen.add(ae);
+                                out.push(ae);
+                              }
+                            } catch {}
+                            walk(ae);
+                          }
+                        }
+                      }
+                    }
+                    if (scope.shadowRoot) walk(scope.shadowRoot);
+                  };
+                  walk(root);
+                  return out;
+                };
+                for (const d of queryAllDeep("dialog[open]")) {
                   try {
                     d.close();
                   } catch {
                     d.removeAttribute("open");
                   }
                 }
-                for (const d of document.querySelectorAll('[role="dialog"], [role="alertdialog"]')) {
+                for (const d of queryAllDeep('[role="dialog"], [role="alertdialog"]')) {
                   if (d.tagName === "DIALOG" || getComputedStyle(d).display === "none") continue;
-                  const btn = Array.from(d.querySelectorAll('[data-dismiss], [data-bs-dismiss], [data-close], [aria-label*="close" i], button')).find(
+                  const btn = queryAllDeep('[data-dismiss], [data-bs-dismiss], [data-close], [aria-label*="close" i], button', d).find(
                     (b) => b.hasAttribute("data-dismiss") || b.hasAttribute("data-bs-dismiss") || b.hasAttribute("data-close") || /close|cancel|dismiss|đóng|hủy|×/i.test(`${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`)
                   );
                   if (btn) btn.click();
@@ -6549,18 +6878,26 @@ export async function auditModalEscapeStack(page, opts = {}) {
             await page.waitForTimeout(40);
           }
           await page.evaluate(() => {
-            document.querySelectorAll("[data-dsaf-dlg-nested]").forEach((el) => el.removeAttribute("data-dsaf-dlg-nested"));
+            const walk = (scope) => {
+              if (!scope || typeof scope.querySelectorAll !== "function") return;
+              for (const el of scope.querySelectorAll("[data-dsaf-dlg-nested]")) el.removeAttribute("data-dsaf-dlg-nested");
+              for (const h of scope.querySelectorAll("*")) if (h.shadowRoot) walk(h.shadowRoot);
+            };
+            walk(document);
           }).catch(() => {});
         }
       } finally {
         await page
           .evaluate(() => {
-            document
-              .querySelectorAll("[data-dsaf-dlg-trigger], [data-dsaf-dlg-nested]")
-              .forEach((el) => {
+            const walk = (scope) => {
+              if (!scope || typeof scope.querySelectorAll !== "function") return;
+              for (const el of scope.querySelectorAll("[data-dsaf-dlg-trigger], [data-dsaf-dlg-nested]")) {
                 el.removeAttribute("data-dsaf-dlg-trigger");
                 el.removeAttribute("data-dsaf-dlg-nested");
-              });
+              }
+              for (const h of scope.querySelectorAll("*")) if (h.shadowRoot) walk(h.shadowRoot);
+            };
+            walk(document);
           })
           .catch(() => {});
       }
@@ -6684,6 +7021,15 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
     const targets = await page.evaluate(() => {
       const DEV_SEL =
         "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+      const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          try {
+            if (cur.matches(sel)) return true;
+          } catch {}
+        }
+        return false;
+      };
       const queryAllDeep = (selector, root = document) => {
         const out = [];
         const seen = new Set();
@@ -6704,7 +7050,7 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
       };
       const isVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest('[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
+        if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, '[hidden], [inert], [aria-hidden="true"], details:not([open])')) return false;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
         const r = el.getBoundingClientRect();
@@ -6716,7 +7062,7 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
       let idx = 0;
       for (const el of queryAllDeep(sel)) {
         if (out.length >= 6) break;
-        if (!isVisible(el) || el.getAttribute("aria-disabled") === "true" || el.closest("fieldset[disabled]")) continue;
+        if (!isVisible(el) || el.getAttribute("aria-disabled") === "true" || hasDeepClosest(el, "fieldset[disabled]")) continue;
         const tok = `dsaf-fp-${idx++}`;
         el.setAttribute("data-dsaf-fp", tok);
         const r = el.getBoundingClientRect();
@@ -6753,7 +7099,8 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
         if (typeof el.scrollIntoView === "function") {
           el.scrollIntoView({ block: "nearest", inline: "nearest" });
         }
-        const active = document.activeElement;
+        let active = document.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
         if (active && typeof active.blur === "function") active.blur();
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return null;
@@ -6835,7 +7182,8 @@ export async function auditFocusPixelAppearance(page, opts = {}) {
           walk(root);
           return out;
         };
-        const ae = document.activeElement;
+        let ae = document.activeElement;
+        while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
         if (ae && typeof ae.blur === "function") ae.blur();
         for (const el of queryAllDeep("[data-dsaf-fp]")) el.removeAttribute("data-dsaf-fp");
       })
@@ -9572,20 +9920,63 @@ export async function auditPointerCancellation(page, opts = {}) {
     const DEV_SEL =
       "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
     const ACTION_RE = /(?:location|href|submit|click\(|toggle|open|close|setAttribute|classList|remove\(|dispatchEvent|dataset\.|window\.|document\.|\.value\s*=|\[\s*['"][^'"]+['"]\s*\]\s*=|(?<![=!<>])=(?![=>])\s*(?:true|false|['"\d]))/i;
+    const nextParent = (cur) => (cur && cur.assignedSlot) || (cur && cur.parentElement) || (cur && cur.getRootNode && cur.getRootNode().host) || null;
+    const hasDeepClosest = (el, sel) => {
+      for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+        try {
+          if (cur.matches(sel)) return true;
+        } catch {}
+      }
+      return false;
+    };
+    const queryAllDeep = (selector, root = document) => {
+      const out = [];
+      const seen = new Set();
+      const visitedScopes = new Set();
+      const walk = (scope) => {
+        if (!scope || visitedScopes.has(scope)) return;
+        visitedScopes.add(scope);
+        if (typeof scope.querySelectorAll === "function") {
+          for (const node of scope.querySelectorAll(selector)) {
+            if (!seen.has(node)) {
+              seen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+            if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+              for (const ae of host.assignedElements({ flatten: true })) {
+                try {
+                  if (ae.matches(selector) && !seen.has(ae)) {
+                    seen.add(ae);
+                    out.push(ae);
+                  }
+                } catch {}
+                walk(ae);
+              }
+            }
+          }
+        }
+        if (scope.shadowRoot) walk(scope.shadowRoot);
+      };
+      walk(root);
+      return out;
+    };
     const isVisible = (el) => {
       if (!el || el.nodeType !== 1) return false;
-      if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest('[inert], [hidden], [aria-hidden="true"], details:not([open])')) return false;
+      if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, '[inert], [hidden], [aria-hidden="true"], details:not([open])')) return false;
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
       const r = el.getBoundingClientRect();
       return r.width > 1 && r.height > 1;
     };
     const isDisabled = (el) =>
-      Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || Boolean(el.closest("fieldset[disabled], [aria-disabled='true']"));
+      Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || hasDeepClosest(el, "fieldset[disabled], [aria-disabled='true']");
 
     const list = [];
     let idx = 0;
-    for (const el of document.querySelectorAll('button, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], a[href]')) {
+    for (const el of queryAllDeep('button, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], a[href]')) {
       if (list.length >= 12) break;
       if (!isVisible(el) || isDisabled(el)) continue;
       if (el.getAttribute("data-pointer-essential") === "true") continue;
@@ -9632,14 +10023,49 @@ export async function auditPointerCancellation(page, opts = {}) {
           for (let k = 0; k < s.length; k++) h = ((h << 5) + h + s.charCodeAt(k)) | 0;
           h = ((h << 5) + h + 10) | 0;
         };
+        const queryAllDeep = (selector, root = document) => {
+          const out = [];
+          const seen = new Set();
+          const visitedScopes = new Set();
+          const walk = (scope) => {
+            if (!scope || visitedScopes.has(scope)) return;
+            visitedScopes.add(scope);
+            if (typeof scope.querySelectorAll === "function") {
+              for (const node of scope.querySelectorAll(selector)) {
+                if (!seen.has(node)) {
+                  seen.add(node);
+                  out.push(node);
+                }
+              }
+              for (const host of scope.querySelectorAll("*")) {
+                if (host.shadowRoot) walk(host.shadowRoot);
+                if (String(host.tagName || "").toUpperCase() === "SLOT" && typeof host.assignedElements === "function") {
+                  for (const ae of host.assignedElements({ flatten: true })) {
+                    try {
+                      if (ae.matches(selector) && !seen.has(ae)) {
+                        seen.add(ae);
+                        out.push(ae);
+                      }
+                    } catch {}
+                    walk(ae);
+                  }
+                }
+              }
+            }
+            if (scope.shadowRoot) walk(scope.shadowRoot);
+          };
+          walk(root);
+          return out;
+        };
         mix(window.location.href);
         // Use DOM textContent (not layout-dependent innerText) so CSS visibility fade-out transitions from a prior hover menu cannot shift pageSig() mid-probe.
         mix(document.body ? document.body.textContent : "");
-        const nodes = document.body ? document.body.querySelectorAll("*") : [];
+        const nodes = document.body ? queryAllDeep("*", document.body) : [];
         const cap = Math.min(nodes.length, 2000);
         for (let i = 0; i < cap; i++) {
           const n = nodes[i];
           mix(`${n.tagName}:${n.childElementCount}`);
+          if (n.shadowRoot) mix(n.shadowRoot.textContent || "");
           const attrs = n.attributes;
           for (let ai = 0; ai < attrs.length; ai++) {
             const a = attrs[ai];
@@ -9647,7 +10073,7 @@ export async function auditPointerCancellation(page, opts = {}) {
             mix(`${a.name}=${a.value}`);
           }
         }
-        const inputs = document.querySelectorAll("input, select, textarea");
+        const inputs = queryAllDeep("input, select, textarea");
         for (let i = 0; i < Math.min(inputs.length, 150); i++) {
           const f = inputs[i];
           mix(`${f.value}:${f.checked ? 1 : 0}:${typeof f.selectedIndex === "number" ? f.selectedIndex : ""}`);
@@ -9686,7 +10112,13 @@ export async function auditPointerCancellation(page, opts = {}) {
       } finally {
         await page.mouse.up().catch(() => {});
       }
-      await page.evaluate(() => document.activeElement && typeof document.activeElement.blur === "function" && document.activeElement.blur()).catch(() => {});
+      await page
+        .evaluate(() => {
+          let ae = document.activeElement;
+          while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+          if (ae && typeof ae.blur === "function") ae.blur();
+        })
+        .catch(() => {});
       await page.waitForTimeout(25).catch(() => {});
       const released = await pageSig();
       if (!hovered || !pressed || !released) continue;
@@ -9719,8 +10151,15 @@ export async function auditPointerCancellation(page, opts = {}) {
   } finally {
     await page
       .evaluate(() => {
-        if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
-        document.querySelectorAll("[data-dsaf-pc]").forEach((el) => el.removeAttribute("data-dsaf-pc"));
+        let ae = document.activeElement;
+        while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+        if (ae && typeof ae.blur === "function") ae.blur();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const el of scope.querySelectorAll("[data-dsaf-pc]")) el.removeAttribute("data-dsaf-pc");
+          for (const h of scope.querySelectorAll("*")) if (h.shadowRoot) walk(h.shadowRoot);
+        };
+        walk(document);
       })
       .catch(() => {});
   }
@@ -10780,8 +11219,9 @@ export async function inspectElement(page, selector = "", opts = {}) {
 
   let interactiveOverlayInjected = false;
   if (opts.interactive) {
-    await page.evaluate((src) => Boolean(eval(src)), buildInteractiveInspectOverlaySource()).catch(() => {});
-    interactiveOverlayInjected = true;
+    interactiveOverlayInjected = await page
+      .evaluate((src) => Boolean(eval(src)), buildInteractiveInspectOverlaySource())
+      .catch(() => false);
   }
 
   return buildInspectReport(res.raw, {
@@ -10811,6 +11251,12 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
           if (cur.matches(sel)) return true;
         } catch {}
         cur = nextParent(cur);
+      }
+      return false;
+    };
+    const containsDeep = (anc, desc) => {
+      for (let cur = desc; cur; cur = nextParent(cur)) {
+        if (cur === anc) return true;
       }
       return false;
     };
@@ -10885,9 +11331,9 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
       if (!isModal) return true;
       if (isTopLayer) return true;
       const bgControls = queryAllDeep('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])')
-        .filter((el) => !dialogEl.contains(el) && isVisible(el));
+        .filter((el) => !containsDeep(dialogEl, el) && isVisible(el));
       if (bgControls.length === 0) return true;
-      return bgControls.every((el) => Boolean(el.closest('[inert], [aria-hidden="true"]')));
+      return bgControls.every((el) => hasDeepClosest(el, '[inert], [aria-hidden="true"]'));
     };
 
     const dialogs = [];
@@ -12812,9 +13258,9 @@ export async function collectCraftAndBrandSnapshot(page, ctx = {}) {
   };
 }
 
-async function captureWiringInventory(page, target, sameOriginOnly = false) {
+async function captureWiringInventory(page, target, sameOriginOnly = false, notes = []) {
   const url = toUrl(target);
-  const nav = await installNavPolicy(page, url, { sameOriginOnly });
+  const nav = await installNavPolicy(page, url, { sameOriginOnly, notes });
   try {
     return await captureWiringInventoryOf(page, url, nav);
   } finally {
@@ -12825,8 +13271,11 @@ async function captureWiringInventory(page, target, sameOriginOnly = false) {
 async function captureWiringInventoryOf(page, url, nav) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
   await nav.arm();
+  if (nav.hasBlockedInitial()) return { blocked: true };
   await page.waitForLoadState("load", { timeout: 10000 }).catch(() => null);
+  if (nav.hasBlockedInitial()) return { blocked: true };
   await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => null);
+  if (nav.hasBlockedInitial()) return { blocked: true };
   if (/^https?:\/\//i.test(url)) await page.waitForTimeout(250);
   return page.evaluate(() => {
     const uniq = (arr) => Array.from(new Set(arr.filter(Boolean))).sort();
@@ -13518,6 +13967,7 @@ async function main() {
   const annotatedByTarget = [];
   let screenshotSaved = false;
   let screenshotDiffDone = false;
+  let wiringBlockedNotes = null;
 
   try {
     const matrix = buildViewportMatrix(args.extendedViewports);
@@ -14829,9 +15279,14 @@ async function main() {
     if (args.wiringBefore && args.wiringAfter) {
       const page = await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
       try {
-        const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly);
-        const a = await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly);
-        report.wiringDiff = diffWiring(b, a);
+        const wiringNotes = [];
+        const b = await captureWiringInventory(page, args.wiringBefore, args.sameOriginOnly, wiringNotes);
+        const a = b?.blocked ? null : await captureWiringInventory(page, args.wiringAfter, args.sameOriginOnly, wiringNotes);
+        if (b?.blocked || a?.blocked) {
+          wiringBlockedNotes = wiringNotes;
+        } else {
+          report.wiringDiff = diffWiring(b, a);
+        }
       } finally {
         await page.close();
       }
@@ -14853,7 +15308,17 @@ async function main() {
     };
   }
   const wiringFindings = applyRuntimePolicy(
-    report.wiringDiff && !report.wiringDiff.passed
+    wiringBlockedNotes
+      ? [{
+          ruleId: "dsaf/runtime-check-failed",
+          tier: "floor",
+          severity: "error",
+          engine: "dsaf",
+          file: "runtime",
+          line: 1,
+          message: `dsaf navigation policy: disallowed initial navigation; wiring diff aborted.${wiringBlockedNotes.length > 0 ? ` (${wiringBlockedNotes.join("; ")})` : ""}`,
+        }]
+      : report.wiringDiff && !report.wiringDiff.passed
       ? [{
           ruleId: "dsaf/runtime-wiring-diff",
           tier: "floor",

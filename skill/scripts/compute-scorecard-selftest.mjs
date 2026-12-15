@@ -972,6 +972,19 @@ export function runSelfTest({
     const badSchemaIn = join(fr5CliTmp, "bad-schema.json");
     writeFileSync(badSchemaIn, JSON.stringify({ type: "bogus", before: {} }));
     assert.equal(spawnSync(process.execPath, [scSelfPath, "--input", badSchemaIn], { encoding: "utf8" }).status, 2, "ScorecardError must exit 2");
+
+    // C3-10: parseArgs / flag / path errors escape ANSI and control characters on stderr
+    for (const args of [
+      [`--bad\x1b[31mflag`],
+      ["--input", ownedPath, "--format", "bad\x1b[31mfmt\n::error::inj"],
+      ["--input", join(fr5CliTmp, "missing\x1b[31mfile.json")],
+      ["--input", fr5CliTmp],
+    ]) {
+      const res = spawnSync(process.execPath, [scSelfPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+      assert.equal(res.stderr.includes("\x1b"), false, `C3-10: compute-scorecard stderr must escape ESC: ${res.stderr}`);
+      assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: compute-scorecard stderr must escape newlines");
+    }
   } finally {
     rmSync(fr5CliTmp, { recursive: true, force: true });
   }

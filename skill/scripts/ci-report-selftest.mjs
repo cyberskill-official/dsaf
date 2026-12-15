@@ -8451,6 +8451,73 @@ export function runSelfTest({
       const tUrl0 = performance.now();
       maskCssUrlsPreservingLines("url(".repeat(15_000));
       assert.ok(performance.now() - tUrl0 < 1000, "#97: unclosed url( must scan in linear time (<1000ms)");
+
+      // C3-01: scanCommentsPreservingLinesCore stays O(N) on unclosed url( / unclosed ${ interpolation
+      const tC301a = performance.now();
+      assert.deepEqual(parseInlineIgnores("url(".repeat(10_000), { filePath: "a.css" }), [], "C3-01: repeated unclosed url( emits no waivers");
+      assert.ok(performance.now() - tC301a < 5000, "C3-01: 10k unclosed url( must scan in linear time (<5000ms)");
+
+      const tC301b = performance.now();
+      assert.deepEqual(parseInlineIgnores("(url(${".repeat(5_000), { filePath: "a.scss" }), [], "C3-01: repeated unclosed url(${ emits no waivers");
+      assert.ok(performance.now() - tC301b < 5000, "C3-01: 5k unclosed url(${ must scan in linear time (<5000ms)");
+
+      const tC301c = performance.now();
+      assert.deepEqual(
+        parseInlineIgnores("url(${".repeat(5_000) + "}".repeat(5_000), { filePath: "a.scss" }),
+        [],
+        "C3-01: nested balanced ${} without closing ) must scan in linear time"
+      );
+      assert.ok(performance.now() - tC301c < 5000, "C3-01: 5k balanced url(${...} without ) must scan in linear time (<5000ms)");
+
+      assert.equal(
+        parseInlineIgnores(
+          "url(${ x ? url(https://a.example/path) : 1 /* dsaf-ignore dsaf/important-override -- valid waiver after closed inner url */\n",
+          { filePath: "a.js" }
+        ).length,
+        1,
+        "C3-01 clean control: closed inner url(https://...) inside unclosed outer ${ must not turn // into line comment"
+      );
+
+      // S3-06 (ci-report.mjs): detectVendoredFiles canonicalizes cfgDir and f.full across symlinked roots
+      {
+        const s306Real = join(scratch, "s306-sym-real");
+        const s306Link = join(scratch, "s306-sym-link");
+        mkdirSync(join(s306Real, "third_party"), { recursive: true });
+        mkdirSync(join(s306Real, "src"), { recursive: true });
+        writeFileSync(join(s306Real, "dsaf.config.json"), JSON.stringify({ vendored: ["third_party/**"] }));
+        writeFileSync(join(s306Real, "third_party/v.jsx"), "export const V = () => <div />;\n");
+        writeFileSync(join(s306Real, "src/app.jsx"), "export const A = () => <div />;\n");
+        let s306SymOk = false;
+        try {
+          symlinkSync(s306Real, s306Link, process.platform === "win32" ? "junction" : "dir");
+          s306SymOk = true;
+        } catch {}
+        if (s306SymOk) {
+          const s306CfgReal = { path: join(realpathSync(s306Real), "dsaf.config.json"), vendored: ["third_party/**"] };
+          const s306Map = detectVendoredFiles(
+            [
+              { rel: "third_party/v.jsx", full: join(s306Link, "third_party/v.jsx") },
+              { rel: "third_party/future/missing.jsx", full: join(s306Link, "third_party/future/missing.jsx") },
+              { rel: "src/app.jsx", full: join(s306Link, "src/app.jsx") },
+            ],
+            { config: s306CfgReal, readHead: () => "" }
+          );
+          assert.equal(s306Map.get("third_party/v.jsx")?.marker, "config", "S3-06: symlinked target must still match config.vendored");
+          assert.equal(s306Map.get("third_party/future/missing.jsx")?.marker, "config", "S3-06: non-existent child under symlinked dir still canonicalizes via ancestor");
+          assert.equal(s306Map.has("src/app.jsx"), false, "S3-06 clean control: non-vendored file under symlinked dir is not marked vendored");
+
+          const s306CfgSym = { path: join(s306Link, "dsaf.config.json"), vendored: ["third_party/**"] };
+          const s306Map2 = detectVendoredFiles(
+            [
+              { rel: "third_party/v.jsx", full: join(realpathSync(s306Real), "third_party/v.jsx") },
+              { rel: "src/app.jsx", full: join(realpathSync(s306Real), "src/app.jsx") },
+            ],
+            { config: s306CfgSym, readHead: () => "" }
+          );
+          assert.equal(s306Map2.get("third_party/v.jsx")?.marker, "config", "S3-06: symlinked config.path must match canonical target file");
+          assert.equal(s306Map2.has("src/app.jsx"), false, "S3-06 clean control: non-vendored canonical file is not marked vendored");
+        }
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

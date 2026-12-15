@@ -489,7 +489,9 @@ export function runSelfTest({
       "+`;",
     ].join("\n");
     const r25Res = classifyVisualDiff(r25Diff);
-    assert.equal(r25Res.bucket, "logic-only", "R-25: nested template backticks inside styled.div must not leak CSS mode to emailBody");
+    assert.equal(r25Res.bucket, "appearance-only", "R-25: nested template backticks inside styled.div must extract content without leaking CSS mode to emailBody");
+    assert.ok(r25Res.evidence.cssPropertyHits.some((h) => h.properties.includes("content")), "R-25: single-line styled.div content declaration must be extracted");
+    assert.equal(r25Res.evidence.interactionProperties.length, 0, "R-25: emailBody must not leak position/display interaction properties");
 
     // R-26: Mixed quoted/unquoted diff --git paths and quoted +++ header with tab timestamp
     const r26Diff = [
@@ -723,11 +725,230 @@ export function runSelfTest({
       const r221Res = classifyVisualDiff(r221Diff);
       assert.equal(r221Res.bucket, "appearance-only", "R2-21: Webkit*/Moz*/O* JS style properties must be recognized");
       assert.ok(r221Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-webkit-user-select")));
+      assert.ok(r221Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-moz-user-select")));
+      assert.ok(r221Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-o-transition")));
 
       const r222Res = spawnSync(process.execPath, [selfScript, "--target", join(scratch, "nope\n::error::pwn")], { encoding: "utf8" });
       assert.equal(r222Res.status, 2);
       assert.equal(r222Res.stderr.includes("\n::error::pwn"), false, "R2-22: --target error must escape newlines");
       assert.ok(r222Res.stderr.includes("\\x0a::error::pwn"));
+    }
+
+    // R3-10..R3-15, R3-20, R3-21: Round 3 regressions + clean controls
+    {
+      // R3-10: Tailwind utilities inside ${...} of single-line template literals + linear O(N) safety
+      const r310Fail = [
+        "diff --git a/src/D.tsx b/src/D.tsx",
+        "+++ b/src/D.tsx",
+        "@@ -1 +1 @@",
+        '+export const D = ({o}:{o:boolean}) => <div className={`px-4 ${o ? "fixed z-50" : "hidden"}`} />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r310Fail).bucket, "interaction-affecting", "R3-10: interpolated Tailwind fixed/z-50/hidden must classify as interaction-affecting");
+
+      const r310Nested = [
+        "diff --git a/src/D2.tsx b/src/D2.tsx",
+        "+++ b/src/D2.tsx",
+        "@@ -1 +1 @@",
+        '+export const D2 = ({a,b}:{a:boolean;b:boolean}) => <div className={`px-4 ${a ? `py-2 ${b ? "pointer-events-none" : ""}` : "text-sm"}`} />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r310Nested).bucket, "interaction-affecting", "R3-10: nested template inside ${...} must extract pointer-events-none");
+
+      const r310Control = [
+        "diff --git a/src/D3.tsx b/src/D3.tsx",
+        "+++ b/src/D3.tsx",
+        "@@ -1 +1 @@",
+        '+export const D3 = ({o}:{o:boolean}) => <div className={`px-4 ${o ? "bg-blue-500 text-white" : "bg-gray-200"}`} />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r310Control).bucket, "appearance-only", "R3-10 control: interpolated color-only Tailwind stays appearance-only");
+
+      const r310Bomb = [
+        "diff --git a/src/BombTpl.tsx b/src/BombTpl.tsx",
+        "+++ b/src/BombTpl.tsx",
+        "@@ -1 +1 @@",
+        `+export const B = <div className={${"`${`".repeat(5000)}} />;`,
+      ].join("\n");
+      const tTpl0 = performance.now();
+      classifyVisualDiff(r310Bomb);
+      assert.ok(performance.now() - tTpl0 < 1000, "R3-10: unclosed template interpolations must scan linearly");
+
+      // R3-11: TS generics & nested parens in styled / css / makeStyles
+      const r311GenTpl = [
+        "diff --git a/src/B.tsx b/src/B.tsx",
+        "+++ b/src/B.tsx",
+        "@@ -1 +1,4 @@",
+        "+const B = styled.button<{ onClick: () => void }>`",
+        '+  cursor: ${(p)=>p.d?"not-allowed":"pointer"};',
+        "+  &[disabled]{pointer-events:none;}",
+        "+`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r311GenTpl).bucket, "interaction-affecting", "R3-11: styled.button<Props>`...` with => inside generic must classify as interaction-affecting");
+
+      const r311GenObj = [
+        "diff --git a/src/C.tsx b/src/C.tsx",
+        "+++ b/src/C.tsx",
+        "@@ -1 +1 @@",
+        '+const C = css<{ a: number }>({ pointerEvents: "none" });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r311GenObj).bucket, "interaction-affecting", "R3-11: single-line css<Props>({...}) must classify as interaction-affecting");
+
+      const r311NestedParen = [
+        "diff --git a/src/P.tsx b/src/P.tsx",
+        "+++ b/src/P.tsx",
+        "@@ -1,3 +1,4 @@",
+        ' const P = styled(memo(() => <div />))({ color: "red",',
+        '+  pointerEvents: "none",',
+        " });",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r311NestedParen).bucket, "interaction-affecting", "R3-11: multi-line styled(memo(() => <div />))({...}) must preserve objStyleMode");
+
+      const r311NestedSingle = [
+        "diff --git a/src/Ps.tsx b/src/Ps.tsx",
+        "+++ b/src/Ps.tsx",
+        "@@ -1 +1 @@",
+        '+const Ps = styled(memo(() => { return <div />; }))<{ x: number }>({ pointerEvents: "none" });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r311NestedSingle).bucket, "interaction-affecting", "R3-11: single-line styled(memo(...))<Props>({...}) must strip prefix cleanly");
+
+      const r311Control = [
+        "diff --git a/src/Pc.tsx b/src/Pc.tsx",
+        "+++ b/src/Pc.tsx",
+        "@@ -1,3 +1,4 @@",
+        ' const Pc = styled(memo(() => <div />))<Props>({ color: "red",',
+        '+  backgroundColor: "blue",',
+        " });",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r311Control).bucket, "appearance-only", "R3-11 control: appearance-only edit inside generic/nested styled stays appearance-only");
+
+      // R3-12: Multi-line Vue :style="{ ... }"
+      const r312Fail = [
+        "diff --git a/src/C.vue b/src/C.vue",
+        "+++ b/src/C.vue",
+        "@@ -1,5 +1,6 @@",
+        " <template>",
+        "   <div",
+        '     :style="{',
+        "+      pointerEvents: 'none',",
+        '     }"',
+        "   />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r312Fail).bucket, "interaction-affecting", "R3-12: multi-line Vue :style='{...}' must track obj depth");
+
+      const r312Control = [
+        "diff --git a/src/C2.vue b/src/C2.vue",
+        "+++ b/src/C2.vue",
+        "@@ -1,5 +1,6 @@",
+        " <template>",
+        "   <div",
+        '     :style="{',
+        "+      color: 'red',",
+        '     }"',
+        "   />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r312Control).bucket, "appearance-only", "R3-12 control: appearance-only Vue :style stays appearance-only");
+
+      // R3-13: Multi-line OTransition JS style property
+      const r313Multi = [
+        "diff --git a/src/Op.tsx b/src/Op.tsx",
+        "+++ b/src/Op.tsx",
+        "@@ -1,3 +1,4 @@",
+        " export const Op = () => <div style={{",
+        '+  OTransition: "none",',
+        " }} />;",
+      ].join("\n");
+      const r313Res = classifyVisualDiff(r313Multi);
+      assert.equal(r313Res.bucket, "appearance-only", "R3-13: multi-line OTransition must be appearance-only");
+      assert.ok(r313Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-o-transition")), "R3-13: OTransition must map to -o-transition");
+
+      // R3-14: Unchanged interaction-affecting CSS decls on edited single-line rule must symmetric-diff per hunk
+      const r314Control = [
+        "diff --git a/src/B.css b/src/B.css",
+        "+++ b/src/B.css",
+        "@@ -1 +1 @@",
+        "-.btn { color: red; cursor: pointer; pointer-events: none; }",
+        "+.btn { color: blue; cursor: pointer; pointer-events: none; }",
+      ].join("\n");
+      const r314ControlRes = classifyVisualDiff(r314Control);
+      assert.equal(r314ControlRes.bucket, "appearance-only", "R3-14 control: unchanged cursor/pointer-events on color-edited line must stay appearance-only");
+      assert.deepEqual(r314ControlRes.evidence.interactionProperties, []);
+
+      const r314Changed = [
+        "diff --git a/src/B.css b/src/B.css",
+        "+++ b/src/B.css",
+        "@@ -1 +1 @@",
+        "-.btn { color: red; cursor: pointer; }",
+        "+.btn { color: red; cursor: not-allowed; }",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r314Changed).bucket, "interaction-affecting", "R3-14: changed cursor value must stay interaction-affecting");
+
+      // R3-15: Single-line styled.div`...` / css`...` declarations
+      const r315Fail = [
+        "diff --git a/src/B15.tsx b/src/B15.tsx",
+        "+++ b/src/B15.tsx",
+        "@@ -1 +1 @@",
+        "+const Box = styled.div`pointer-events: none;`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r315Fail).bucket, "interaction-affecting", "R3-15: single-line styled.div`pointer-events: none;` must extract declaration");
+
+      const r315Control = [
+        "diff --git a/src/B15c.tsx b/src/B15c.tsx",
+        "+++ b/src/B15c.tsx",
+        "@@ -1 +1 @@",
+        "+const Box = styled.div`color: red;`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r315Control).bucket, "appearance-only", "R3-15 control: single-line styled.div`color: red;` must be appearance-only");
+
+      // R3-20: Literal $value / value edits in DTCG token JSON
+      const r320Fail = [
+        "diff --git a/tokens/p.tokens.json b/tokens/p.tokens.json",
+        "+++ b/tokens/p.tokens.json",
+        "@@ -1,3 +1,3 @@",
+        ' "brand": {',
+        '-"$value": "#1d4ed8"',
+        '+"$value": "#1e40af"',
+        " }",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r320Fail).bucket, "appearance-only", "R3-20: literal $value edit in tokens.json must classify as appearance-only");
+
+      const r320Control = [
+        "diff --git a/tokens/p.tokens.json b/tokens/p.tokens.json",
+        "+++ b/tokens/p.tokens.json",
+        "@@ -1,3 +1,3 @@",
+        ' "brand": {',
+        '-"$description": "old"',
+        '+"$description": "new"',
+        " }",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r320Control).bucket, "logic-only", "R3-20 control: $description-only edit in tokens.json stays logic-only");
+
+      // R3-21: cursor-[grab] Tailwind arbitrary cursor & .sass pseudo-selector +button:hover
+      const r321Tw = [
+        "diff --git a/src/Grab.tsx b/src/Grab.tsx",
+        "+++ b/src/Grab.tsx",
+        "@@ -1 +1 @@",
+        '+export const G = () => <div className="cursor-[grab]" />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r321Tw).bucket, "interaction-affecting", "R3-21: cursor-[grab] must classify as interaction-affecting");
+
+      const r321SassPseudo = [
+        "diff --git a/src/a.sass b/src/a.sass",
+        "+++ b/src/a.sass",
+        "@@ -1 +1 @@",
+        "+button:hover",
+      ].join("\n");
+      const r321SassPseudoRes = classifyVisualDiff(r321SassPseudo);
+      assert.equal(r321SassPseudoRes.bucket, "logic-only", "R3-21: .sass +button:hover selector must not parse button as CSS property");
+      assert.deepEqual(r321SassPseudoRes.evidence.cssPropertyHits, []);
+
+      const r321SassProp = [
+        "diff --git a/src/a.sass b/src/a.sass",
+        "+++ b/src/a.sass",
+        "@@ -1 +1,2 @@",
+        "+button:hover",
+        "+  color: red",
+      ].join("\n");
+      const r321SassPropRes = classifyVisualDiff(r321SassProp);
+      assert.equal(r321SassPropRes.bucket, "appearance-only", "R3-21 control: .sass property declaration stays appearance-only");
+      assert.deepEqual(r321SassPropRes.evidence.cssPropertyHits[0]?.properties, ["color"]);
     }
 
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);

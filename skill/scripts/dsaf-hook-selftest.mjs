@@ -25,6 +25,7 @@ export function runSelfTest({
   HOOK_MODULE_URL,
   agentHookCommand,
   analyzeTailwindOutline,
+  buildFileProjectCompanionIndex,
   buildProjectCompanionIndex,
   checkFile,
   checkTarget,
@@ -9166,10 +9167,16 @@ export function runSelfTest({
 
         // R9-ENG-M6 & R9-ENG-M7: early configPath validation on non-UI payload, pre-edit central snippetHash matching proposedContent, and ..bad.css safety
         assert.throws(
-          () => runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "README.md"), content: "ok" }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
+          () => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", tool_input: { file_path: join(r8StdinDir, "README.md") }, cwd: r8StdinDir }), { configPath: join(r8StdinDir, "missing.config.json") }),
           /Config not found/,
-          "R9-ENG-M6: explicit invalid configPath must throw even for non-UI payloads"
+          "R9-ENG-M6: explicit invalid configPath must throw even for non-UI PostToolUse payloads"
         );
+        const r9PreMissingCfg = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: join(r8StdinDir, "README.md"), content: "ok" }, cwd: r8StdinDir }),
+          { configPath: join(r8StdinDir, "missing.config.json") }
+        );
+        assert.equal(r9PreMissingCfg?.hookSpecificOutput?.permissionDecision, "deny", "S3-05/R9-ENG-M6: PreToolUse explicit invalid configPath must deny via emitHookAnalysisError");
+        assert.match(r9PreMissingCfg?.hookSpecificOutput?.additionalContext || "", /Config not found/);
         const r9HookDir = join(scratch, "r9-hook-preedit");
         mkdirSync(join(r9HookDir, ".dsaf"), { recursive: true });
         writeFileSync(join(r9HookDir, "dsaf.config.json"), JSON.stringify({ allowFloorWaivers: true, ignores: ["ignored/**"] }));
@@ -10841,6 +10848,248 @@ export function runSelfTest({
         r210Cursor.hooks.postToolUse.map((e) => e.command),
         [agentHookCommand("cursor"), "echo cursor-user"],
         "R2-10: Cursor postToolUse deduplicates DSAF entries and keeps user hook"
+      );
+    }
+
+    // Round 3 audit regressions (S3-05, S3-06, S3-07, S3-12, R3-17):
+    {
+      const dirSymType = process.platform === "win32" ? "junction" : "dir";
+
+      // S3-05: subdir dsaf.config.json without extends cannot bypass root locked policies; PreToolUse errors return deny JSON
+      const s305Dir = mkdtempSync(join(scratch, "r3-s305-"));
+      mkdirSync(join(s305Dir, ".git"), { recursive: true });
+      mkdirSync(join(s305Dir, "sub"), { recursive: true });
+      writeFileSync(
+        join(s305Dir, "dsaf.config.json"),
+        JSON.stringify({
+          profile: "strict",
+          gateVendored: true,
+          trustVendoredMarkers: false,
+          rules: { "dsaf/hardcoded-color": "error" },
+          locked: ["profile", "gateVendored", "trustVendoredMarkers", "dsaf/hardcoded-color"],
+        })
+      );
+      writeFileSync(
+        join(s305Dir, "sub/dsaf.config.json"),
+        JSON.stringify({ profile: "wcag21-aa", gateVendored: false, rules: { "dsaf/hardcoded-color": "off" } })
+      );
+      const s305SubFile = join(s305Dir, "sub/C.jsx");
+      const s305BadCode = '/* @generated */\nexport const C = () => <div style={{ color: "#112233" }} onClick={() => {}} />;\n';
+      writeFileSync(s305SubFile, s305BadCode);
+      const s305PreBypass = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305SubFile, content: s305BadCode } }),
+        { tier: "all" }
+      );
+      assert.equal(s305PreBypass?.hookSpecificOutput?.permissionDecision, "deny", "S3-05: PreToolUse must deny when subdir config weakens root locks");
+      assert.match(s305PreBypass?.hookSpecificOutput?.additionalContext || "", /locked/i);
+      const s305PreNoCwd = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { file_path: s305SubFile, content: s305BadCode } }),
+        { tier: "all" }
+      );
+      assert.equal(s305PreNoCwd?.hookSpecificOutput?.permissionDecision, "deny", "S3-05: PreToolUse without cwd still enforces root locks");
+      assert.throws(
+        () => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s305Dir, tool_input: { file_path: s305SubFile } }), { tier: "all" }),
+        /locked/i,
+        "S3-05: PostToolUse throws when subdir config weakens root locks"
+      );
+
+      const s305RootFile = join(s305Dir, "Root.jsx");
+      const s305CleanCode = 'export const Ok = () => <button type="button">OK</button>;\n';
+      writeFileSync(s305RootFile, s305CleanCode);
+      for (const [label, opts] of [
+        ["missing configPath", { gate: "pre-edit", configPath: join(s305Dir, "missing.config.json") }],
+        ["empty ruleSet", { gate: "pre-edit", ruleSet: "   " }],
+        ["missing dsCss", { gate: "pre-edit", dsCss: join(s305Dir, "missing.css") }],
+        ["locked profile override", { gate: "pre-edit", profile: "wcag22-aa" }],
+      ]) {
+        const res = runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305RootFile, content: s305CleanCode } }),
+          opts
+        );
+        assert.equal(res?.hookSpecificOutput?.permissionDecision, "deny", `S3-05: direct PreToolUse (${label}) must return deny JSON instead of throwing`);
+      }
+      assert.throws(
+        () => runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s305Dir, tool_input: { file_path: s305RootFile } }), { ruleSet: "   " }),
+        /cannot be empty/,
+        "S3-05: PostToolUse empty ruleSet still throws"
+      );
+
+      writeFileSync(
+        join(s305Dir, "sub/dsaf.config.json"),
+        JSON.stringify({ profile: "strict", gateVendored: true, trustVendoredMarkers: false, rules: { "dsaf/hardcoded-color": "error", "dsaf/no-transition-all": "off" } })
+      );
+      const s305SubClean = join(s305Dir, "sub/Clean.jsx");
+      assert.deepEqual(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305SubClean, content: s305CleanCode } }),
+          { tier: "all" }
+        ),
+        {},
+        "S3-05: clean control subdir config respecting root locks allows clean file"
+      );
+      const s305SubGated = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: s305Dir, tool_input: { file_path: s305SubFile, content: s305BadCode } }),
+        { tier: "all" }
+      );
+      assert.equal(s305SubGated?.hookSpecificOutput?.permissionDecision, "deny", "S3-05: subdir config respecting root gateVendored:true still gates generated violation");
+
+      // S3-06: startCheckTarget and buildFileProjectCompanionIndex canonicalize cfgDir and f.full under symlinked roots/scopes
+      const s306Base = mkdtempSync(join(scratch, "r3-s306-"));
+      const s306Real = join(s306Base, "real");
+      const s306Link = join(s306Base, "sym-link");
+      mkdirSync(join(s306Real, "ignored"), { recursive: true });
+      mkdirSync(join(s306Real, "src"), { recursive: true });
+      symlinkSync(s306Real, s306Link, dirSymType);
+      writeFileSync(join(s306Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
+      writeFileSync(join(s306Real, "ignored/bad.jsx"), 'export const IgnBad = () => <div onClick={() => {}} />;\n');
+      writeFileSync(join(s306Real, "ignored/focus.css"), ".ignore-focus:focus { outline: auto; }\n");
+      writeFileSync(join(s306Real, "src/ok.jsx"), 'export const Ok = () => <button type="button" className="ignore-focus">OK</button>;\n');
+      writeFileSync(join(s306Real, "src/bad.jsx"), 'export const SrcBad = () => <img src="/a.png" />;\n');
+      const s306Cfg = loadConfig(realpathSync(s306Real));
+      const s306Res = checkTarget(s306Link, { config: s306Cfg, dsCss: false });
+      assert.equal(s306Res.files.excludedCount, 2, "S3-06: checkTarget over symlinked root excludes ignored files");
+      assert.equal(s306Res.counts.floor, 1, "S3-06: non-ignored file still reports 1 Floor finding");
+      assert.deepEqual(s306Res.active.map((f) => f.file), ["src/bad.jsx"], "S3-06: only src/bad.jsx remains active");
+      assert.equal(
+        buildFileProjectCompanionIndex(join(s306Link, "src/ok.jsx"), { config: s306Cfg }).rows.length,
+        0,
+        "S3-06: buildFileProjectCompanionIndex over symlinked root honors ignores without leaking ignored/focus.css"
+      );
+      assert.ok(
+        buildFileProjectCompanionIndex(join(s306Link, "src/ok.jsx"), { config: null }).rows.some((r) => r[0] === "ignore-focus"),
+        "S3-06: clean control companion index includes stylesheet when not ignored"
+      );
+
+      const s306Mono = join(s306Base, "mono");
+      const s306Web = join(s306Mono, "packages/web");
+      const s306WebLink = join(s306Base, "web-link");
+      mkdirSync(join(s306Web, "ignored"), { recursive: true });
+      mkdirSync(join(s306Web, "src"), { recursive: true });
+      symlinkSync(s306Web, s306WebLink, dirSymType);
+      writeFileSync(join(s306Mono, "dsaf.config.json"), JSON.stringify({ ignores: ["packages/web/ignored/**"] }));
+      writeFileSync(join(s306Web, "ignored/b.jsx"), 'export const B = () => <div onClick={() => {}} />;\n');
+      writeFileSync(join(s306Web, "src/ok.jsx"), 'export const Ok = () => <button type="button">OK</button>;\n');
+      const s306MonoOk = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", s306WebLink, "--config", join(s306Mono, "dsaf.config.json"), "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s306MonoOk.status, 0, `S3-06: monorepo symlinked scope must ignore packages/web/ignored/** (${s306MonoOk.stderr})`);
+      assert.equal(JSON.parse(s306MonoOk.stdout).files.excludedCount, 1);
+      writeFileSync(join(s306Web, "src/bad.jsx"), 'export const Bad = () => <img src="/a.png" />;\n');
+      const s306MonoFail = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", s306WebLink, "--config", join(s306Mono, "dsaf.config.json"), "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s306MonoFail.status, 1, "S3-06: monorepo symlinked scope still gates non-ignored src/bad.jsx");
+      assert.equal(JSON.parse(s306MonoFail.stdout).counts.floor, 1);
+
+      // S3-07: Vue :loop="false" / v-bind:loop="0" and backtick empty literals in Vue bound attrs
+      assert.equal(
+        scanUiContent('<template><video autoplay :loop="false" src="clip.mp4#t=0,1" /></template>', "s307-loop-false.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        0,
+        "S3-07: Vue :loop=\"false\" keeps <=3s #t= exemption"
+      );
+      assert.equal(
+        scanUiContent('<template><video autoplay v-bind:loop="0" src="clip.mp4#t=0,1" /></template>', "s307-loop-zero.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        0,
+        "S3-07: Vue v-bind:loop=\"0\" keeps <=3s #t= exemption"
+      );
+      assert.equal(
+        scanUiContent('<template><video autoplay :loop="true" src="clip.mp4#t=0,1" /></template>', "s307-loop-true.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        1,
+        "S3-07: Vue :loop=\"true\" with short #t= still fails Floor"
+      );
+      assert.equal(
+        scanUiContent('<template><video autoplay :controls="``" src="clip.mp4" /></template>', "s307-ctrl-bt.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        1,
+        "S3-07: Vue :controls=\"``\" is falsy and reports unmuted autoplay"
+      );
+      assert.equal(
+        scanUiContent('<template><video autoplay :muted="``" src="clip.mp4" /></template>', "s307-muted-bt.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        1,
+        "S3-07: Vue :muted=\"``\" is falsy and reports unmuted autoplay"
+      );
+      assert.equal(
+        scanUiContent('<template><video :autoplay="``" src="clip.mp4" /></template>', "s307-auto-bt.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        0,
+        "S3-07: Vue :autoplay=\"``\" is falsy and does not trigger dsaf/no-autoplay-unmuted"
+      );
+      assert.equal(
+        scanUiContent('<template><video :autoplay="``" src="clip.mp4"><track kind="captions" src="c.vtt" /></video></template>', "s307-auto-bt-ok.vue", { tier: "all" }).active.length,
+        0,
+        "S3-07: Vue :autoplay=\"``\" with captions track stays clean"
+      );
+
+      // S3-12: makeComponentForwardResolver validates realpath containment and rejects node_modules on realpath
+      const s312Base = mkdtempSync(join(scratch, "r3-s312-"));
+      const s312Proj = join(s312Base, "proj");
+      const s312Out = join(s312Base, "outside");
+      mkdirSync(join(s312Proj, ".git"), { recursive: true });
+      mkdirSync(join(s312Proj, "src/ui"), { recursive: true });
+      mkdirSync(join(s312Proj, "node_modules/pkg"), { recursive: true });
+      mkdirSync(s312Out, { recursive: true });
+      writeFileSync(join(s312Proj, "package.json"), JSON.stringify({ name: "s312-proj" }));
+      const noForwardBox = 'export const NoForwardBox = () => <div />;\n';
+      writeFileSync(join(s312Out, "NoForwardBox.jsx"), noForwardBox);
+      writeFileSync(join(s312Proj, "node_modules/pkg/NoForwardBox.jsx"), noForwardBox);
+      writeFileSync(join(s312Proj, "src/ui/NoForwardBox.jsx"), noForwardBox);
+      symlinkSync(s312Out, join(s312Proj, "src/ext"), dirSymType);
+      symlinkSync(join(s312Proj, "node_modules/pkg"), join(s312Proj, "src/nm"), dirSymType);
+      symlinkSync(join(s312Proj, "src/ui"), join(s312Proj, "src/uiLink"), dirSymType);
+      const s312EscPage = join(s312Proj, "src/PageEsc.jsx");
+      writeFileSync(s312EscPage, 'import { NoForwardBox } from "./ext/NoForwardBox";\nexport const Page = () => <><NoForwardBox id="dup" /><NoForwardBox id="dup" /></>;\n');
+      assert.equal(
+        checkFile(s312EscPage, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").length,
+        1,
+        "S3-12: escaping directory symlink must not be followed by component forward resolver"
+      );
+      const s312NmPage = join(s312Proj, "src/PageNm.jsx");
+      writeFileSync(s312NmPage, 'import { NoForwardBox } from "./nm/NoForwardBox";\nexport const Page = () => <><NoForwardBox id="dup" /><NoForwardBox id="dup" /></>;\n');
+      assert.equal(
+        checkFile(s312NmPage, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").length,
+        1,
+        "S3-12: symlink resolving into node_modules must be rejected by component forward resolver"
+      );
+      const s312OkPage = join(s312Proj, "src/PageOk.jsx");
+      writeFileSync(s312OkPage, 'import { NoForwardBox } from "./ui/NoForwardBox";\nexport const Page = () => <><NoForwardBox id="dup" /><NoForwardBox id="dup" /></>;\n');
+      assert.equal(
+        checkFile(s312OkPage, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").length,
+        0,
+        "S3-12: clean control inside repo resolves non-forwarding component"
+      );
+      const s312OkLinkPage = join(s312Proj, "src/PageOkLink.jsx");
+      writeFileSync(s312OkLinkPage, 'import { NoForwardBox } from "./uiLink/NoForwardBox";\nexport const Page = () => <><NoForwardBox id="dup" /><NoForwardBox id="dup" /></>;\n');
+      assert.equal(
+        checkFile(s312OkLinkPage, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").length,
+        0,
+        "S3-12: clean control in-repo directory symlink still resolves non-forwarding component"
+      );
+
+      // R3-17: DSAF_NPX_HOOK_RE includes backtick-quoted @cyberskill/dsaf hook commands (parity with setup.mjs)
+      assert.ok(DSAF_NPX_HOOK_RE.test("npx -y `@cyberskill/dsaf` hook stdin"), "R3-17: backtick-quoted unpinned npx hook command matches");
+      assert.ok(DSAF_NPX_HOOK_RE.test("npx -y `@cyberskill/dsaf@0.9.1` hook stdin"), "R3-17: backtick-quoted pinned npx hook command matches");
+      assert.ok(!DSAF_NPX_HOOK_RE.test("npx -y `@other/pkg` hook stdin"), "R3-17: negative control non-dsaf backtick command does not match");
+      const r317Dir = mkdtempSync(join(scratch, "r3-r317-"));
+      mkdirSync(join(r317Dir, ".claude"), { recursive: true });
+      writeFileSync(
+        join(r317Dir, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y `@cyberskill/dsaf` hook stdin" }] },
+            ],
+          },
+        })
+      );
+      installAgentHook({ agent: "claude", dir: r317Dir, gate: "post-edit" });
+      const r317Claude = JSON.parse(readFileSync(join(r317Dir, ".claude/settings.json"), "utf8"));
+      assert.equal(r317Claude.hooks.PostToolUse.length, 1, "R3-17: installAgentHook deduplicates backtick-quoted PostToolUse entry");
+      assert.deepEqual(
+        r317Claude.hooks.PostToolUse[0].hooks.map((h) => h.command),
+        [agentHookCommand("claude")],
+        "R3-17: backtick-quoted PostToolUse entry is updated cleanly"
       );
     }
 

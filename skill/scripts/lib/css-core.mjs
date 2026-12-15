@@ -154,20 +154,31 @@ export function findBalancedCssParenEnd(str, openIdx) {
   return -1;
 }
 
-/** Replace balanced `var(...)` calls with ` __TOKEN__ `, avoiding O(N^2) slicing on non-`var` characters. */
+/** Replace balanced `var(...)` calls with ` __TOKEN__ ` in a single O(N) stack pass. */
 export function replaceCssVarCallsWithTokenMarker(valStr) {
   const s = String(valStr || "");
   if (!s.includes("(") || (!s.includes("v") && !s.includes("V"))) {
     return { masked: s, hasVar: false };
   }
-  let out = "";
-  let pos = 0;
-  let i = 0;
-  let hasVar = false;
-  while (i < s.length) {
-    const c = s[i];
+  const frames = [];
+  const spans = [];
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
     if (
-      (c === "v" || c === "V") &&
+      (ch === "v" || ch === "V") &&
       (s[i + 1] === "a" || s[i + 1] === "A") &&
       (s[i + 2] === "r" || s[i + 2] === "R") &&
       (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]))
@@ -175,17 +186,30 @@ export function replaceCssVarCallsWithTokenMarker(valStr) {
       let k = i + 3;
       while (k < s.length && /\s/.test(s[k])) k++;
       if (s[k] === "(") {
-        const closeIdx = findBalancedCssParenEnd(s, k);
-        if (closeIdx !== -1) {
-          hasVar = true;
-          out += s.slice(pos, i) + " __TOKEN__ ";
-          pos = closeIdx + 1;
-          i = pos;
-          continue;
-        }
+        frames.push({ varStart: i });
+        i = k;
+        continue;
       }
     }
-    i++;
+    if (ch === "(") {
+      frames.push({ varStart: -1 });
+    } else if (ch === ")" && frames.length > 0) {
+      const frame = frames.pop();
+      if (frame.varStart !== -1) {
+        // An enclosing balanced var(...) closes after any nested var(...) inside it, so drop enclosed spans.
+        while (spans.length > 0 && spans[spans.length - 1][0] >= frame.varStart) {
+          spans.pop();
+        }
+        spans.push([frame.varStart, i]);
+      }
+    }
   }
-  return hasVar ? { masked: out + s.slice(pos), hasVar: true } : { masked: s, hasVar: false };
+  if (spans.length === 0) return { masked: s, hasVar: false };
+  let out = "";
+  let pos = 0;
+  for (const [start, end] of spans) {
+    out += s.slice(pos, start) + " __TOKEN__ ";
+    pos = end + 1;
+  }
+  return { masked: out + s.slice(pos), hasVar: true };
 }

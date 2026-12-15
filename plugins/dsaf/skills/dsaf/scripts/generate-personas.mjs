@@ -428,7 +428,7 @@ function loadCustomPersonas(absTarget, customPath) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(file, "utf8"));
+      parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     } catch (err) {
       // The parser message quotes the file's bytes: escape them here so every caller (personas, update, audit) gets a one-line message.
       throw new SyntaxError(`Invalid JSON in custom personas file: ${safeErr(err)}`); // still a SyntaxError: callers match on the type
@@ -884,6 +884,21 @@ function runSelfTest() {
       assert.doesNotMatch(badMaxRun.stderr, /^::error::/m, "C2-25: invalid --max stderr must escape newlines");
       const okMaxRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), appDir, "--max", "5", "--json"], { encoding: "utf8" });
       assert.equal(okMaxRun.status, 0, "C2-25 clean control: valid --max 5 must exit 0");
+
+      // C3-12: UTF-8 BOM-prefixed custom personas JSON parses cleanly
+      const bomPersDir = join(scratch, "c3-bom-personas");
+      mkdirSync(join(bomPersDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(bomPersDir, "index.html"), "<html><body><main>hi</main></body></html>\n", "utf8");
+      writeFileSync(
+        join(bomPersDir, ".dsaf/personas.custom.json"),
+        `\uFEFF${JSON.stringify([{ id: "bom1", name: "BOM Custom Lead", axis: "Custom: BOM" }])}`,
+        "utf8"
+      );
+      const bomRes = generatePersonas(bomPersDir, { depth: "quick" });
+      assert.equal(bomRes.customPersonaCount, 1, "C3-12: BOM-prefixed .dsaf/personas.custom.json must parse");
+      assert.ok(bomRes.personas.some((p) => p.name === "BOM Custom Lead"), "C3-12: BOM custom persona must be included");
+      const bomCliRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), bomPersDir, "--depth", "quick", "--json"], { encoding: "utf8" });
+      assert.equal(bomCliRun.status, 0, `C3-12 CLI BOM control must exit 0: ${bomCliRun.stderr}`);
     }
 
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);

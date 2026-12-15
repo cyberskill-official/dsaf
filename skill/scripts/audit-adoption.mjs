@@ -44,6 +44,7 @@ import {
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
+  decodeSourceBytes,
   maskTailwindQuotedContentPreservingLines,
   scanTwTokensWithOffsets,
   splitTwTokenParts,
@@ -148,6 +149,12 @@ function canonClosest(p) {
   return join(canonSimple(cur), ...tail);
 }
 
+function canonParent(p) {
+  const abs = resolve(p);
+  const d = safeReal(dirname(abs));
+  return d ? join(d, basename(abs)) : abs;
+}
+
 function stripBom(text) {
   return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
@@ -178,7 +185,8 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
   try {
     const st = statSync(absPath);
     if (!st.isFile() || (maxBytes > 0 && st.size > maxBytes)) return null;
-    return stripBom(readFileSync(absPath, "utf8"));
+    const decoded = decodeSourceBytes(readFileSync(absPath));
+    return typeof decoded === "string" ? stripBom(decoded) : null;
   } catch {
     return null;
   }
@@ -186,8 +194,15 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
 
 function readTextWithCache(absPath, readTextOpt, maxBytes = 1_000_000) {
   if (typeof readTextOpt === "function") {
-    const res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
-    if (res !== undefined) return typeof res === "string" ? stripBom(res) : res;
+    let res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
+    if (res !== undefined) {
+      if (typeof res === "string" && (res.includes("\u0000") || res.charCodeAt(0) === 0xfffd)) {
+        try {
+          res = decodeSourceBytes(readFileSync(absPath));
+        } catch {}
+      }
+      return typeof res === "string" ? stripBom(res) : res;
+    }
   }
   return safeReadText(absPath, maxBytes);
 }
@@ -228,11 +243,12 @@ export function resolveScopedTarget(targetPath, scope) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new Error("Target path is required.");
   }
-  const absRoot = resolve(targetPath);
-  if (!existsSync(absRoot)) {
-    throw new Error(`Target not found: ${absRoot}`);
+  const rawAbs = resolve(targetPath);
+  if (!existsSync(rawAbs)) {
+    throw new Error(`Target not found: ${rawAbs}`);
   }
-  const stRoot = statSync(absRoot);
+  const stRoot = statSync(rawAbs);
+  const absRoot = stRoot.isDirectory() ? canonSimple(rawAbs) : canonParent(rawAbs);
   if (scope === undefined || scope === null) {
     return { absRoot, scanRoot: absRoot, normScope: "", isSingleFile: stRoot.isFile() };
   }
@@ -251,7 +267,7 @@ export function resolveScopedTarget(targetPath, scope) {
   if (!existsSync(scopedAbs) || !statSync(scopedAbs).isDirectory()) {
     throw new Error(`Audit --scope directory not found: ${scopedAbs}`);
   }
-  const realRoot = canonSimple(absRoot);
+  const realRoot = absRoot;
   const realScoped = canonSimple(scopedAbs);
   if (!isWithinDir(realRoot, realScoped)) {
     throw new Error(`Audit --scope escapes target root: ${scope}`);
@@ -260,7 +276,7 @@ export function resolveScopedTarget(targetPath, scope) {
   const normScope = canonicalRel && canonicalRel !== "." && canonicalRel !== ".." && !canonicalRel.startsWith("../") ? canonicalRel : "";
   return {
     absRoot,
-    scanRoot: normScope ? join(absRoot, normScope) : absRoot,
+    scanRoot: normScope ? realScoped : absRoot,
     normScope,
     isSingleFile: false,
   };
@@ -392,7 +408,11 @@ function loadRulesHierarchy(startDir, opts = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(stripBom(readFileSync(rulesFile, "utf8")));
+      const rawRules = decodeSourceBytes(readFileSync(rulesFile));
+      if (typeof rawRules !== "string") {
+        throw new Error("Binary or unreadable content.");
+      }
+      parsed = JSON.parse(stripBom(rawRules));
     } catch (err) {
       throw new Error(`Invalid JSON in ${rulesFile}: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
@@ -447,10 +467,10 @@ function loadRulesHierarchy(startDir, opts = {}) {
 function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
   const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
   const fallbackBase = isSingleFile ? dirname(resolve(scanRoot)) : scanRoot;
-  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : fallbackBase;
+  const cfgBaseDir = canonClosest(opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : fallbackBase);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
-    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    const relCfg = toPosix(relative(cfgBaseDir, canonParent(absPath)));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
   };
 
@@ -470,9 +490,14 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
     const files = [];
     const symFiles = [];
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(scanRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const relRaw = relative(scanRoot, abs);
+      const rawAbs = typeof item === "string" ? resolve(scanRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      let abs = rawAbs;
+      let relRaw = relative(scanRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        abs = canonParent(rawAbs);
+        relRaw = relative(scanRoot, abs);
+      }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
       const rel = toPosix(relRaw);
       const dirSegs = rel.split("/").slice(0, -1);
@@ -2653,7 +2678,7 @@ export function scanAdoption(targetPath, opts = {}) {
         : opts.config?.gateVendored === true;
     if (!gateVendored) {
       const vendoredCandidateRoot = isSingleFile ? dirname(scanRoot) : scanRoot;
-      const vendoredCandidates = allFiles.map((f) => ({ rel: f.rel, full: f.abs }));
+      const vendoredCandidates = allFiles.map((f) => ({ rel: f.rel, full: canonParent(f.abs) }));
       const seenCandRel = new Set(vendoredCandidates.map((c) => c.rel));
       const candRootReal = canonSimple(vendoredCandidateRoot);
       for (const f of gated) {
@@ -2663,15 +2688,18 @@ export function scanAdoption(targetPath, opts = {}) {
         const fullReal = safeReal(full);
         if (!fullReal || !isWithinDir(candRootReal, fullReal)) continue;
         seenCandRel.add(rel);
-        vendoredCandidates.push({ rel, full });
+        vendoredCandidates.push({ rel, full: canonParent(full) });
       }
+      const vendoredConfig = opts.config?.path ? { ...opts.config, path: canonParent(opts.config.path) } : opts.config || null;
       vendored = detectVendoredFiles(vendoredCandidates, {
-        config: opts.config || null,
-        configBaseDir: opts.configBaseDir || baseDir,
+        config: vendoredConfig,
+        configBaseDir: canonClosest(opts.configBaseDir || baseDir),
         changedLines: opts.vendoredChangedLines || null,
       });
       if (vendored.size > 0 && !opts.vendoredDetectOnly) {
         ({ findings: gated, moved: vendoredMoved } = applyVendoredDemotion(gated, vendored, { config: opts.config || null }));
+        const waivedVendoredClone = new Map([...vendored.entries()].map(([k, v]) => [k, { ...v }]));
+        gatedWaived = applyVendoredDemotion(gatedWaived, waivedVendoredClone, { config: opts.config || null }).findings;
       }
     }
     // Story and example files: Reflex findings one level lower, after the profile, config and vendored levels (ci-report.mjs applyFileKindDemotion).
@@ -2861,11 +2889,18 @@ export function validateRegistryJson(rootDir, opts = {}) {
       errors.push(`registry.json exceeds 2 MB size limit (${targetSt.size} bytes)`);
     } else if (errors.length === 0) {
       try {
-        const rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
+        let rawReg = typeof opts.readText === "function" ? opts.readText(candPath, 2_000_000) : undefined;
         if (rawReg === null) {
           errors.push("registry.json exceeds 2 MB size limit or could not be read");
         } else {
-          parsed = JSON.parse(stripBom(rawReg !== undefined ? rawReg : readFileSync(candPath, "utf8")));
+          if (rawReg === undefined || (typeof rawReg === "string" && (rawReg.includes("\u0000") || rawReg.charCodeAt(0) === 0xfffd))) {
+            rawReg = decodeSourceBytes(readFileSync(candPath));
+          }
+          if (typeof rawReg !== "string") {
+            errors.push("registry.json contains binary or unreadable content");
+          } else {
+            parsed = JSON.parse(stripBom(rawReg));
+          }
         }
       } catch (err) {
         errors.push(`Invalid JSON in registry.json: ${safeErr(err)}`);
@@ -2950,7 +2985,7 @@ const ANIMATION_LIB_FAMILIES = [
  * - `registry.json` schema validation (`dsaf/registry-schema-invalid`, Floor)
  */
 export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
-  const absRoot = resolve(rootDir || ".");
+  const absRoot = canonSimple(resolve(rootDir || "."));
   const isModeS = opts.mode === "S" || opts.force === true;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -2959,10 +2994,10 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       ? opts.config.maxFileSize
       : 1_000_000;
   const cfgIgnorePred = opts.config?.ignores?.length ? ignoreMatcher(opts.config) : null;
-  const cfgBaseDir = opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : absRoot;
+  const cfgBaseDir = canonClosest(opts.config?.path ? dirname(opts.config.path) : opts.configBaseDir ? resolve(opts.configBaseDir) : absRoot);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
-    const relCfg = toPosix(relative(cfgBaseDir, absPath));
+    const relCfg = toPosix(relative(cfgBaseDir, canonParent(absPath)));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
   };
   const maxCssGzipBytes =
@@ -3033,9 +3068,14 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   if (Array.isArray(opts.precollectedFiles)) {
     nonBuildFiles = [];
     for (const item of opts.precollectedFiles) {
-      const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
-      if (!abs) continue;
-      const relRaw = relative(absRoot, abs);
+      const rawAbs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
+      if (!rawAbs) continue;
+      let abs = rawAbs;
+      let relRaw = relative(absRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        abs = canonParent(rawAbs);
+        relRaw = relative(absRoot, abs);
+      }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
       const segs = toPosix(relRaw).split("/");
       if (segs.length > 9) continue;
@@ -3555,10 +3595,11 @@ function main() {
       if (!String(values["rule-set"]).trim()) throw new Error("Option '--rule-set' cannot be empty. Expected a version such as 2026.12.");
       parseRuleSet(values["rule-set"]);
     }
-    const cfgBaseDir = values.scope ? (realpathSync.native || realpathSync)(resolve(rootDir, values.scope)) : rootDir;
+    const realRootDir = (realpathSync.native || realpathSync)(rootDir);
+    const cfgBaseDir = values.scope ? (realpathSync.native || realpathSync)(resolve(rootDir, values.scope)) : realRootDir;
     const cfg = loadEffectiveConfig(cfgBaseDir, {
       configPath: values.config !== undefined ? resolve(values.config) : null,
-      fallbackDir: rootDir,
+      fallbackDir: realRootDir,
     });
     if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
       throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
@@ -3577,7 +3618,7 @@ function main() {
       throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
     syncCustomRules(cfg);
-    const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== rootDir ? loadWaivers(rootDir) : null);
+    const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     report = scanAdoption(positionals[0], {

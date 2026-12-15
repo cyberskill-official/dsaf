@@ -13,6 +13,8 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
 import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts } from "./token-fix.mjs";
+import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { loadConfig } from "./config.mjs";
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -6198,11 +6200,9 @@ export function runSelfTest({
           { $type: "color", $value: "#000000", $extensions: { mode: { dark: "#fff" + nl + "::error::INJ" } } },
         ];
         for (const evilTok of evilValues) {
-          for (const fmt of ["css", "tailwind-v4", "android-xml"]) {
+          for (const fmt of ["css", "tailwind-v4", "android-xml", "ios-swift"]) {
             assert.throws(() => exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, fmt), (err) => /contains a control character/.test(err.message) && !ctlRe.test(err.message) && !err.message.includes(nl), `${fmt} export refuses ${evilTok.$type} with a control character`);
           }
-          const swift = exportDtcgTokens({ color: { brand }, misc: { note: evilTok } }, "ios-swift");
-          assert.ok(!ctlRe.test(swift) && !/^::error::/m.test(swift), "swift export quotes the value");
         }
         const evilDir = join(scratch, "export-ctl");
         mkdirSync(evilDir, { recursive: true });
@@ -7179,6 +7179,148 @@ export function runSelfTest({
         assert.equal(r.stderr.includes("\n::error::"), false, `S2-26: raw newline injection in stderr for ${JSON.stringify(args)}`);
         assert.match(r.stderr, /\\x1b\[31m/);
       }
+    }
+
+    // Round 3 Audit Fixes: S3-01, S3-02, S3-03, S3-08, S3-09, S3-10, S3-13
+    {
+      const r3TokDir = join(scratch, "r3-tokens-fixes");
+      mkdirSync(r3TokDir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const dirSymType = process.platform === "win32" ? "junction" : "dir";
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+
+      // S3-01: replaceCssVarCallsWithTokenMarker linear O(N) on unclosed var( + nested balanced inner var()
+      const tVar0 = performance.now();
+      const unclosedVarIn = "var(".repeat(10_000);
+      const unclosedVarRes = replaceCssVarCallsWithTokenMarker(unclosedVarIn);
+      assert.ok(performance.now() - tVar0 < 5000, "S3-01: replaceCssVarCallsWithTokenMarker must stay linear on 10k unclosed var(");
+      assert.equal(unclosedVarRes.hasVar, false);
+      assert.equal(unclosedVarRes.masked, unclosedVarIn);
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b)"), { masked: "var(--a,  __TOKEN__ ", hasVar: true });
+      assert.deepEqual(replaceCssVarCallsWithTokenMarker("var(--a, var(--b))"), { masked: " __TOKEN__ ", hasVar: true }, "S3-01 control: balanced nested var() masks outer call");
+
+      // S3-02: single-pass O(N) brace scanning across maskCssSelectorHeadersInRange, blankJsCustomPropEntriesPreservingLines, maskInlineCssAttrsAndCallsForVarScan
+      const s302Dir = join(r3TokDir, "s302-perf");
+      mkdirSync(s302Dir, { recursive: true });
+      writeFileSync(join(s302Dir, "a.scss"), `${"#{".repeat(5000)} { color: #ff0000; }\n`);
+      writeFileSync(join(s302Dir, "b.tsx"), `export const s = { "--x": \`${"${".repeat(5000)}\` };\n`);
+      writeFileSync(join(s302Dir, "c.svelte"), `<div style="--x: 1; ${"{".repeat(5000)}"></div>\n`);
+      writeFileSync(join(s302Dir, "ok.css"), ".ok { color: #ff0000; }\n");
+      const tBrace0 = performance.now();
+      const s302Scan = scanTarget(s302Dir);
+      assert.ok(performance.now() - tBrace0 < 5000, "S3-02: scanTarget must stay linear on 5k unclosed #{, ${, and Svelte {");
+      assert.equal(s302Scan.ciFindings.active.some((f) => f.file === "ok.css" && f.ruleId === "dsaf/hardcoded-color"), true, "S3-02 control: real hardcoded color in ok.css still detected");
+
+      // S3-03: --scope under symlinked root preserves config.vendored and ignores
+      const s303Real = join(r3TokDir, "s303-real-git");
+      const s303Link = join(r3TokDir, "s303-link-git");
+      mkdirSync(join(s303Real, ".git"), { recursive: true });
+      mkdirSync(join(s303Real, "src"), { recursive: true });
+      writeFileSync(join(s303Real, "dsaf.config.json"), JSON.stringify({ vendored: ["src/vend.css"], ignores: ["src/ignored.css"] }));
+      writeFileSync(join(s303Real, "src/vend.css"), ".v { color: #ff0000; }\n");
+      writeFileSync(join(s303Real, "src/app.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(s303Real, "src/ignored.css"), ".ign { color: #ff0000; }\n");
+      let s303SymOk = true;
+      try {
+        symlinkSync(s303Real, s303Link, dirSymType);
+      } catch (err) {
+        if (process.platform === "win32" && err?.code === "EPERM") s303SymOk = false;
+        else throw err;
+      }
+      if (s303SymOk) {
+        const s303Cli = spawnSync(process.execPath, [tokCliPath, s303Link, "--scope", "src", "--json"], { encoding: "utf8" });
+        assert.equal(s303Cli.status, 0, `S3-03: CLI --scope under symlinked git root must succeed: ${s303Cli.stderr}`);
+        const s303Json = JSON.parse(s303Cli.stdout);
+        assert.equal(s303Json.files.vendoredCount, 1, "S3-03: config.vendored must match under symlinked root + --scope");
+        assert.equal(s303Json.filesScanned.uiAndStyle, 2, "S3-03: config.ignores must skip ignored.css under symlinked root + --scope");
+        const vendFinding = s303Json.ciFindings.active.find((f) => f.file === "vend.css");
+        const appFinding = s303Json.ciFindings.active.find((f) => f.file === "app.css");
+        assert.equal(vendFinding?.tier, "finish");
+        assert.equal(vendFinding?.demotedBy, "vendored:config");
+        assert.equal(appFinding?.tier, "reflex", "S3-03 control: non-vendored app.css remains reflex");
+      }
+
+      // S3-08: collectColorLiteralSites / buildTokenFixEdits linear O(N) on unclosed ( and rgb(
+      const tFix0 = performance.now();
+      const s308Parens = `.a { color: ${"(".repeat(10_000)} red; }\n`;
+      const s308ParenRes = collectColorLiteralSites(s308Parens);
+      assert.ok(performance.now() - tFix0 < 5000, "S3-08: collectColorLiteralSites must stay linear on 10k unclosed (");
+      assert.equal(s308ParenRes.sites.length, 1);
+      assert.match(String(s308ParenRes.sites[0].reason || ""), /inside parentheses/);
+
+      const tFixRgb0 = performance.now();
+      const s308Rgb = `.a { color: ${"rgb(".repeat(5000)} #ff0000; }\n`;
+      const s308RgbPlan = buildTokenFixEdits(s308Rgb, "a.css", [
+        { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
+      ]);
+      assert.ok(performance.now() - tFixRgb0 < 5000, "S3-08: buildTokenFixEdits must stay linear on 5k unclosed rgb(");
+      assert.equal(s308RgbPlan.edits.length, 0);
+      assert.equal(s308RgbPlan.skipped.length, 1);
+      assert.match(s308RgbPlan.skipped[0].reason, /argument of rgb\(\)/);
+
+      const s308CtrlCss = ".a { color: rgb(255, 0, 0); background: #ff0000; }\n";
+      const s308CtrlPlan = buildTokenFixEdits(s308CtrlCss, "a.css", [
+        { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c)" } },
+      ]);
+      assert.equal(s308CtrlPlan.edits.length, 1, "S3-08 control: valid #ff0000 outside rgb() remains fixable");
+
+      // S3-09: UTF-16 LE/BE BOM decoding in scanTarget and scanTargetFilesWorker (jobs: 2)
+      const s309Dir = join(r3TokDir, "s309-utf16");
+      mkdirSync(s309Dir, { recursive: true });
+      writeFileSync(
+        join(s309Dir, "gen-le.css"),
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("/* @generated */\n.a { color: #ff0000; }\n", "utf16le")])
+      );
+      writeFileSync(join(s309Dir, "live-be.css"), toUtf16BeBom(".b { color: #00ff00; }\n"));
+      for (const scanOpts of [{ applyGatePolicy: true }, { applyGatePolicy: true, jobs: 2 }]) {
+        const s309Res = scanTarget(s309Dir, scanOpts);
+        assert.equal(s309Res.files.vendoredCount, 1, "S3-09: UTF-16 LE BOM @generated must be marked vendored");
+        assert.equal(s309Res.ciFindings.active.some((f) => f.ruleId === "dsaf/css-proliferation"), false, "S3-09: no NUL-mojibake css-proliferation false positive");
+        const leColor = s309Res.ciFindings.active.find((f) => f.file === "gen-le.css" && f.ruleId === "dsaf/hardcoded-color");
+        const beColor = s309Res.ciFindings.active.find((f) => f.file === "live-be.css" && f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(leColor?.tier, "finish", "S3-09: UTF-16 LE BOM color finding detected and demoted via @generated");
+        assert.equal(beColor?.tier, "reflex", "S3-09 control: UTF-16 BE BOM color finding detected at reflex");
+      }
+
+      // S3-10: UTF-8 BOM (\uFEFF) and UTF-16 BOM in DTCG JSON discovery, scanTarget, and --export
+      const s310Dir = join(r3TokDir, "s310-dtcg-bom");
+      mkdirSync(s310Dir, { recursive: true });
+      const s310TokJson = JSON.stringify({
+        color: {
+          bg: { $type: "color", $value: "#ffffff" },
+          ink: { $type: "color", $value: "#0f172a" },
+        },
+      });
+      writeFileSync(join(s310Dir, "design.tokens.json"), `\uFEFF${s310TokJson}`);
+      const s310Scan = scanTarget(s310Dir);
+      assert.equal(s310Scan.invalidTokenFiles.length, 0, "S3-10: UTF-8 BOM DTCG JSON must not fail discovery");
+      assert.equal(s310Scan.filesScanned.tokenJson, 1);
+      assert.equal(s310Scan.dtcg.tokenCount, 2);
+      const s310ExpCli = spawnSync(process.execPath, [tokCliPath, s310Dir, "--export", "css"], { encoding: "utf8" });
+      assert.equal(s310ExpCli.status, 0, `S3-10: --export css with UTF-8 BOM must exit 0: ${s310ExpCli.stderr}`);
+      assert.match(s310ExpCli.stdout, /--color-bg:\s*#ffffff;/);
+
+      writeFileSync(join(s310Dir, "broken.tokens.json"), "\uFEFF{ bad json");
+      const s310BadScan = scanTarget(s310Dir);
+      assert.equal(s310BadScan.invalidTokenFiles.length, 1, "S3-10 control: genuinely invalid BOM JSON still reports invalidTokenFiles");
+
+      // S3-13: ios-swift rejects control chars like css/tailwind-v4/android-xml and emits \u{...} escapes
+      const s313Dir = join(r3TokDir, "s313-swift-ctl");
+      mkdirSync(s313Dir, { recursive: true });
+      writeFileSync(join(s313Dir, "tokens.json"), JSON.stringify({ sp: { $type: "dimension", $value: "16px\x1b[31m" } }));
+      const s313Cli = spawnSync(process.execPath, [tokCliPath, s313Dir, "--export", "ios-swift"], { encoding: "utf8" });
+      assert.equal(s313Cli.status, 2, "S3-13: CLI --export ios-swift must exit 2 on control characters");
+      assert.match(s313Cli.stderr, /contains a control character/);
+      assert.equal(s313Cli.stderr.includes("\x1b"), false);
+      const s313Surr = exportDtcgTokens({ note: { $type: "string", $value: "hi\uD800" } }, "ios-swift");
+      assert.match(s313Surr, /\\u\{D800\}/);
+      const s313Clean = exportDtcgTokens({ sp: { $type: "dimension", $value: "16px" }, note: { $type: "string", $value: "ok" } }, "ios-swift");
+      assert.match(s313Clean, /public static let sp: CGFloat = 16\.0/);
+      assert.match(s313Clean, /public static let note: String = "ok"/);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

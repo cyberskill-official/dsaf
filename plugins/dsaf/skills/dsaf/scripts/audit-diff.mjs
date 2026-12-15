@@ -1351,11 +1351,11 @@ async function main() {
     if (positionals.length > 0) {
       const isPrune = positionals[0] === "prune";
       if (positionals[0] !== "write" && !isPrune) {
-        console.error(`Error: unexpected positional argument '${positionals[0]}'. Use 'write [target-dir]', 'prune [target-dir]' or named flags.`);
+        console.error(`Error: unexpected positional argument '${escCtl(positionals[0])}'. Use 'write [target-dir]', 'prune [target-dir]' or named flags.`);
         process.exit(2);
       }
       if (positionals.length > 2) {
-        console.error(`Error: unexpected extra positional argument '${positionals[2]}'.`);
+        console.error(`Error: unexpected extra positional argument '${escCtl(positionals[2])}'.`);
         process.exit(2);
       }
       if (values.baseline !== undefined || values.current !== undefined || (!isPrune && values["finding-baseline"] !== undefined) || values["fail-on-new"]) {
@@ -1380,12 +1380,12 @@ async function main() {
       const rawTarget = positionals[1] !== undefined ? positionals[1] : ".";
       const trimmedTarget = String(rawTarget || "").trim();
       if (!trimmedTarget || trimmedTarget.startsWith("--") || trimmedTarget === "-h") {
-        console.error(`Error: invalid target directory '${rawTarget}'.`);
+        console.error(`Error: invalid target directory '${escCtl(rawTarget)}'.`);
         process.exit(2);
       }
       const absTarget = resolve(trimmedTarget);
       if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
-        console.error(`Error: target directory not found: ${absTarget}`);
+        console.error(`Error: target directory not found: ${escCtl(absTarget)}`);
         process.exit(2);
       }
       const outFlag = values.out !== undefined ? "--out" : values["write-baseline"] !== undefined ? "--write-baseline" : "--out";
@@ -1414,7 +1414,7 @@ async function main() {
         if (values.scope !== undefined) {
           const sTrim = String(values.scope || "").trim();
           if (!sTrim || sTrim.startsWith("--") || sTrim === "-h") {
-            console.error(`Error: invalid --scope '${values.scope}'.`);
+            console.error(`Error: invalid --scope '${escCtl(values.scope)}'.`);
             process.exit(2);
           }
           pipeArgs.push("--scope", sTrim);
@@ -1592,7 +1592,7 @@ async function main() {
 
     const cleanPhase = String(values.phase || "").trim().toLowerCase();
     if (!["before", "after_track_a", "after_track_b"].includes(cleanPhase)) {
-      console.error(`Error: invalid --phase '${values.phase}'. Expected before|after_track_a|after_track_b.`);
+      console.error(`Error: invalid --phase '${escCtl(values.phase)}'. Expected before|after_track_a|after_track_b.`);
       process.exit(2);
     }
     if (!values.baseline && !values.current && process.env.DSAF_CLI_COMMAND === "baseline") {

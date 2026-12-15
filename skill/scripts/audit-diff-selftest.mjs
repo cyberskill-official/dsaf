@@ -1203,6 +1203,23 @@ export function runSelfTest({
       const c20SafePath = join(c20GuardDir, "sub/baseline.json");
       writeFindingBaseline({ findings: [] }, c20SafePath, { rootDirs: [c20GuardDir] });
       assert.equal(existsSync(c20SafePath), true, "C2-20 clean control: in-root writeFindingBaseline with rootDirs succeeds");
+
+      // C3-10: CLI positional / flag / parseArgs errors escape ANSI and control chars on stderr
+      const c310WriteDir = join(d6Tmp, "c3-10-write-dir");
+      mkdirSync(c310WriteDir, { recursive: true });
+      for (const args of [
+        [`--bad\x1b[31mflag`],
+        [`bad\x1b[31mpos\n::error::inj`],
+        ["write", c310WriteDir, `extra\x1b[31mpos`],
+        ["write", `--help\x1b[31m`],
+        ["write", c310WriteDir, "--scope", `--help\x1b[31m`],
+        ["--baseline", emptyTolBase, "--current", emptyTolCurr, "--phase", "bad\x1b[31mphase\n::error::inj"],
+      ]) {
+        const res = spawnSync(process.execPath, [r1DiffSelf, ...args], { encoding: "utf8" });
+        assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+        assert.equal(res.stderr.includes("\x1b"), false, `C3-10: audit-diff stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
+        assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: audit-diff stderr must escape newlines");
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

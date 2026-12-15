@@ -1419,6 +1419,67 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.match(dsCssFlagRun.stderr, /looks like a CLI flag/i);
       const dsCssSpaceFlagRun = spawnSync(process.execPath, [docCli, r1ScopeDoc, "--ds-css", "--json"], { encoding: "utf8" });
       assert.equal(dsCssSpaceFlagRun.status, 2, "C-37: --ds-css --json must exit 2");
+
+      // R3-08 / C3-06 (incomplete C2-10): compact /* @dsaf-provenance: ... */ / /* @ds-bundle: ... */ headers on >16KB minified single-line bundles
+      const r3ProvDir = join(scratch, "r3-prov-compact");
+      mkdirSync(join(r3ProvDir, "tokens"), { recursive: true });
+      mkdirSync(join(r3ProvDir, "dist"), { recursive: true });
+      const r3SrcTxt = '{"color":{"primary":{"$type":"color","$value":"#1e40af"}}}\n';
+      writeFileSync(join(r3ProvDir, "tokens/base.json"), r3SrcTxt);
+      const validHash = computeFileReceipt(r3ProvDir, "tokens/base.json");
+      const validProvHdr = `/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": validHash } })} */`;
+      writeFileSync(join(r3ProvDir, "dist/tokens.css"), `${validProvHdr}:root{${"--c:#111;".repeat(2500)}}\n`);
+      const r3ProvOk = runDoctor(r3ProvDir, { offline: true });
+      const r3ProvOkChk = r3ProvOk.checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r3ProvOkChk?.status, "OK", `R3-08: compact valid provenance on >16KB line must be OK: ${JSON.stringify(r3ProvOkChk)}`);
+      assert.equal(r3ProvOkChk?.checked, 1, "R3-08: compact valid header must verify 1 source hash");
+      assert.equal(integrityFindings(r3ProvDir).some((f) => f.ruleId === "dsaf/provenance-stale"), false);
+
+      const staleBundleHdr = `/* @ds-bundle: ${JSON.stringify({ sources: { "tokens/base.json": `sha256:${"0".repeat(64)}` } })} */`;
+      writeFileSync(join(r3ProvDir, "dist/tokens.css"), `${staleBundleHdr}:root{${"--c:#111;".repeat(2500)}}\n`);
+      const r3ProvStale = runDoctor(r3ProvDir, { offline: true });
+      const r3ProvStaleChk = r3ProvStale.checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r3ProvStaleChk?.status, "WARN", "R3-08: compact stale provenance on >16KB line must WARN");
+      assert.equal(r3ProvStaleChk?.checked, 1);
+      assert.equal(r3ProvStaleChk?.changed?.length, 1);
+      assert.equal(r3ProvStaleChk?.malformed?.length, 0);
+      assert.ok(integrityFindings(r3ProvDir).some((f) => f.ruleId === "dsaf/provenance-stale"), "R3-08: stale compact header must emit dsaf/provenance-stale");
+
+      // R3-09 / C3-07: quoted @cyberskill/dsaf commands in edit_time_hook and ci_regression_gate
+      for (const [label, hookCmd, ciRunCmd] of [
+        ["double-escaped", 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin', `npx -y "@cyberskill/dsaf@${DOCTOR_VERSION}" check .`],
+        ["single-quoted", "npx -y '@cyberskill/dsaf@0.9.1' hook stdin", "npx -y '@cyberskill/dsaf' check ."],
+        ["backtick-quoted", "npx -y `@cyberskill/dsaf` hook stdin", `npx -y \`@cyberskill/dsaf@${DOCTOR_VERSION}\` audit .`],
+      ]) {
+        const qDocDir = join(scratch, `r3-quoted-${label}`);
+        mkdirSync(join(qDocDir, ".claude"), { recursive: true });
+        mkdirSync(join(qDocDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(qDocDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: hookCmd }] }] } }));
+        writeFileSync(join(qDocDir, ".github/workflows/ci.yml"), `name: CI\non: push\njobs:\n  test:\n    steps:\n      - run: ${ciRunCmd}\n`);
+        const qRes = runDoctor(qDocDir, { offline: true });
+        assert.equal(qRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R3-09 (${label}): edit_time_hook must recognize quoted command`);
+        assert.equal(qRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `R3-09 (${label}): ci_regression_gate must recognize quoted command`);
+      }
+      const qNegDir = join(scratch, "r3-quoted-neg");
+      mkdirSync(join(qNegDir, ".claude"), { recursive: true });
+      mkdirSync(join(qNegDir, ".github/workflows"), { recursive: true });
+      writeFileSync(join(qNegDir, ".claude/settings.json"), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "echo noop" }] }] } }));
+      writeFileSync(join(qNegDir, ".github/workflows/ci.yml"), "name: CI\njobs:\n  test:\n    steps:\n      - run: echo noop\n");
+      const qNegRes = runDoctor(qNegDir, { offline: true });
+      assert.equal(qNegRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", "R3-09 negative control: unrelated hook warns");
+      assert.equal(qNegRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", "R3-09 negative control: unrelated workflow warns");
+
+      // C3-11: non-directory regular file .dsaf / <scope>/.dsaf skips default waivers.json cleanly without ENOTDIR, preserving explicit path errors
+      const c311Dir = join(scratch, "r3-c311-reg-dsaf");
+      mkdirSync(join(c311Dir, "packages/web"), { recursive: true });
+      writeFileSync(join(c311Dir, ".dsaf"), "not a directory\n");
+      writeFileSync(join(c311Dir, "packages/web/.dsaf"), "not a directory\n");
+      const c311Doc = runDoctor(c311Dir, { offline: true, scope: "packages/web" });
+      const c311Rec = c311Doc.checks.find((c) => c.id === "receipt_drift");
+      assert.equal(c311Rec?.status, "OK", `C3-11: regular-file .dsaf and scoped .dsaf must yield OK, got: ${JSON.stringify(c311Rec)}`);
+      assert.doesNotThrow(() => refreshReceipts(c311Dir, { scope: "packages/web" }), "C3-11: refreshReceipts must skip default .dsaf/waivers.json when .dsaf is a regular file");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", waiversPath: ".dsaf/waivers.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit waiversPath under regular-file .dsaf must still error");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", scoresPath: ".dsaf/scores.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit scoresPath under regular-file .dsaf must still error");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

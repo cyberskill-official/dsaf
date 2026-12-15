@@ -3046,6 +3046,20 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
 
     if (outLines.size > 0) {
+      const lineStarts = [0];
+      for (let li = nonStyleClean.indexOf("\n"); li !== -1; li = nonStyleClean.indexOf("\n", li + 1)) {
+        lineStarts.push(li + 1);
+      }
+      const outColOffsets = [];
+      const outFallbackLines = new Set();
+      for (const f of wantedFindings) {
+        if (f.ruleId !== "dsaf/no-outline-none-naked") continue;
+        if (Number.isInteger(f.column) && f.column >= 1 && Number.isInteger(f.line) && f.line >= 1 && f.line <= lineStarts.length) {
+          outColOffsets.push(lineStarts[f.line - 1] + f.column - 1);
+        } else if (Number.isInteger(f.line)) {
+          outFallbackLines.add(f.line);
+        }
+      }
       for (const attr of extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })) {
         const decMap = decodeTwSpan(attr.content, attr.isJsString);
         const maskedContent = decMap.text;
@@ -3058,11 +3072,20 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings, "", { siblingAltGroups: maskedAltGroups });
         const twUncovered = twOut.uncovered || (twOut.firstRemoval ? [twOut.firstRemoval] : []);
         if (!twOut.hasRemoval || !twOut.naked || twUncovered.length === 0) continue;
+        const spanStart = attr.contentStart;
+        const spanEnd = typeof attr.contentEnd === "number" ? attr.contentEnd : attr.contentStart + attr.content.length;
         const firstLn = offsetToLine(nonStyleClean, attr.contentStart + mapDecRange(decMap, twOut.firstRemoval.tokIdx, twOut.firstRemoval.tokIdx)[0]);
-        const anyInOutLines =
-          twUncovered.some((u) => outLines.has(offsetToLine(nonStyleClean, attr.contentStart + mapDecRange(decMap, u.tokIdx, u.tokIdx)[0]))) ||
-          outLines.has(firstLn);
-        if (!anyInOutLines) continue;
+        const matchesCol = outColOffsets.some(
+          (fOff) =>
+            fOff >= spanStart &&
+            fOff <= spanEnd &&
+            (attr.quote !== "`" || fOff >= spanEnd || attr.content[fOff - spanStart] !== " ")
+        );
+        const matchesFallback =
+          outFallbackLines.size > 0 &&
+          (twUncovered.some((u) => outFallbackLines.has(offsetToLine(nonStyleClean, attr.contentStart + mapDecRange(decMap, u.tokIdx, u.tokIdx)[0]))) ||
+            outFallbackLines.has(firstLn));
+        if (!matchesCol && !matchesFallback) continue;
         const seenTargetPrefs = new Set();
         for (const rem of twUncovered) {
           const { tokStr, tokIdx } = rem;
@@ -3623,6 +3646,42 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
   return null;
 }
 
+function isCentralWaiverRel(p) {
+  const n = String(p || "").replace(/\\/g, "/");
+  return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
+}
+
+const FLOOR_DEDUP_WAIVER_RULES = new Set(["dsaf/floor-waiver-rejected", "dsaf/waiver-reason-weak"]);
+function floorDedupKey(f) {
+  if (f.ruleId === "dsaf/unused-ignore" || f.ruleId === "dsaf/waiver-malformed" || FLOOR_DEDUP_WAIVER_RULES.has(f.ruleId)) {
+    const targetRule = f.targetRuleId || f.message?.match(/'(dsaf\/[^']+)'/)?.[1] || "";
+    return `${f.file}:${f.line}:${f.ruleId}:${targetRule}`;
+  }
+  return `${f.file}:${f.line}:${f.ruleId}`;
+}
+
+function countExtraScanTargetFloor(scanActive, checkActive, floorFiles = null) {
+  const checkFloorCounts = new Map();
+  for (const f of checkActive || []) {
+    if (!f || f.tier !== "floor" || isCentralWaiverRel(f.file)) continue;
+    const k = floorDedupKey(f);
+    checkFloorCounts.set(k, (checkFloorCounts.get(k) || 0) + 1);
+  }
+  let extra = 0;
+  for (const sf of scanActive || []) {
+    if (!sf || sf.tier !== "floor" || isCentralWaiverRel(sf.file)) continue;
+    const k = floorDedupKey(sf);
+    const rem = checkFloorCounts.get(k) || 0;
+    if (rem > 0) {
+      checkFloorCounts.set(k, rem - 1);
+      continue;
+    }
+    extra++;
+    if (floorFiles && sf.file) floorFiles.add(sf.file);
+  }
+  return extra;
+}
+
 export function planFloorFixes(target = ".", options = {}) {
   const absTarget = resolve(target);
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
@@ -3676,14 +3735,10 @@ export function planFloorFixes(target = ".", options = {}) {
 
   const floorFiles = new Set();
   const findingsByFile = new Map();
-  const isCentralWaiverFile = (p) => {
-    const n = String(p || "").replace(/\\/g, "/");
-    return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
-  };
   for (const f of baseline.active) {
-    if (isCentralWaiverFile(f.file)) continue;
-    if (TOKEN_FIX_RULES.has(f.ruleId)) continue; // token findings come from the token scan below
+    if (isCentralWaiverRel(f.file)) continue;
     if (f.tier === "floor") floorFiles.add(f.file);
+    if (TOKEN_FIX_RULES.has(f.ruleId)) continue; // token findings come from the token scan below
     const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
     // A rule named with --rule is planned even when the gate profile reports it at Reflex (for example
     // a11y-positive-tabindex under wcag22-aa): naming it is the request. A config or rule-set demotion still excludes it.
@@ -3698,27 +3753,32 @@ export function planFloorFixes(target = ".", options = {}) {
 
   // Token replacement: hardcoded-color and named-color findings come from the token scan, which computes the
   // `tokenFix` marker (token-fix.mjs). They are Reflex by nature, so a config "warn" does not exclude them; a profile
-  // or rule-set demotion, a config "off" and waivers do.
+  // or rule-set demotion, a config "off" and waivers do. Also run scanTarget unconditionally for Floor-promoted
+  // scanTarget-only findings (e.g. dsaf/named-color at "error") so beforeFloor and filesWithFloor stay accurate.
   const tokenRulesWanted = [...TOKEN_FIX_RULES].filter((r) => !ruleFilter || ruleFilter.has(r));
+  const tokenScan = scanTarget(target, {
+    dsCss: options.dsCss === false ? [] : options.dsCss,
+    config: options.config || null,
+    profile: options.profile,
+    defaultProfile: options.defaultProfile,
+    ruleSet: options.ruleSet,
+    applyGatePolicy: true,
+    ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
+    ...(options.waivers ? { waivers: options.waivers } : {}),
+    ...(options.rtl ? { rtl: true } : {}),
+    ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
+  });
+  const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
+  let scanActive = tokenScan?.ciFindings?.active || [];
+  if (!effectiveGateVendored && baseline.vendoredFiles?.size > 0 && scanActive.length > 0) {
+    const vendClone = new Map([...baseline.vendoredFiles.entries()].map(([k, v]) => [k, { ...v }]));
+    scanActive = applyVendoredDemotion(scanActive, vendClone, { config: options.config || null }).findings;
+  }
+  const extraTokenFloorCount = countExtraScanTargetFloor(scanActive, baseline.active || [], floorFiles);
   if (tokenRulesWanted.length > 0) {
-    const tokenScan = scanTarget(target, {
-      dsCss: options.dsCss === false ? [] : options.dsCss,
-      config: options.config || null,
-      profile: options.profile,
-      defaultProfile: options.defaultProfile,
-      ruleSet: options.ruleSet,
-      applyGatePolicy: true,
-      ...(options.waivers ? { waivers: options.waivers } : {}),
-      ...(options.rtl ? { rtl: true } : {}),
-      ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
-    });
-    let tokenFindings = (tokenScan?.ciFindings?.active || []).filter((f) => tokenRulesWanted.includes(f.ruleId));
-    const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
-    if (!effectiveGateVendored && baseline.vendoredFiles?.size > 0 && tokenFindings.length > 0) {
-      tokenFindings = applyVendoredDemotion(tokenFindings, baseline.vendoredFiles, { config: options.config || null }).findings;
-    }
+    const tokenFindings = scanActive.filter((f) => tokenRulesWanted.includes(f.ruleId));
     for (const f of tokenFindings) {
-      if (f.demotedBy || isCentralWaiverFile(f.file) || !absByRel.has(f.file)) continue;
+      if (f.demotedBy || isCentralWaiverRel(f.file) || !absByRel.has(f.file)) continue;
       if (!f.tokenFix && !ruleFilter) continue;
       if (!findingsByFile.has(f.file)) findingsByFile.set(f.file, []);
       findingsByFile.get(f.file).push(f);
@@ -3850,7 +3910,7 @@ export function planFloorFixes(target = ".", options = {}) {
     version: FIX_VERSION,
     target: absTarget,
     dryRun: true,
-    beforeFloor: baseline.counts.floor + dmFloorFindings.length,
+    beforeFloor: baseline.counts.floor + dmFloorFindings.length + extraTokenFloorCount,
     filesWithFloor: floorFiles.size,
     filesPlanned: filePlans.length,
     patchesPlanned: filePlans.reduce((n, f) => n + f.patchCount, 0),
@@ -3957,6 +4017,26 @@ export function applyFloorFixes(target = ".", options = {}) {
   const postDmState = evaluateDesignMdOrderState(plan.target, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options);
   const postDmFloor = postDmState ? postDmState.orderFindings.filter((f) => f.tier === "floor").length : 0;
 
+  const postTokScan = scanTarget(target, {
+    dsCss: options.dsCss === false ? [] : options.dsCss,
+    config: options.config || null,
+    profile: options.profile,
+    defaultProfile: options.defaultProfile,
+    ruleSet: options.ruleSet,
+    applyGatePolicy: true,
+    ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
+    ...(options.waivers ? { waivers: options.waivers } : {}),
+    ...(options.rtl ? { rtl: true } : {}),
+    ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
+  });
+  const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
+  let postScanActive = postTokScan?.ciFindings?.active || [];
+  if (!effectiveGateVendored && post.vendoredFiles?.size > 0 && postScanActive.length > 0) {
+    const postVendClone = new Map([...post.vendoredFiles.entries()].map(([k, v]) => [k, { ...v }]));
+    postScanActive = applyVendoredDemotion(postScanActive, postVendClone, { config: options.config || null }).findings;
+  }
+  const postExtraTokenFloor = countExtraScanTargetFloor(postScanActive, post.active || []);
+
   let requestedRemaining;
   if (postRules) {
     const hookRemList = (post.active || []).filter((f) => {
@@ -3969,22 +4049,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     });
     requestedRemaining = hookRemList.length;
     if ([...postRules].some((r) => TOKEN_FIX_RULES.has(r))) {
-      const postTokScan = scanTarget(target, {
-        dsCss: options.dsCss === false ? [] : options.dsCss,
-        config: options.config || null,
-        profile: options.profile,
-        defaultProfile: options.defaultProfile,
-        ruleSet: options.ruleSet,
-        applyGatePolicy: true,
-        ...(options.waivers ? { waivers: options.waivers } : {}),
-        ...(options.rtl ? { rtl: true } : {}),
-        ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
-      });
-      let tokRem = (postTokScan?.ciFindings?.active || []).filter((f) => postRules.has(f.ruleId) && !f.demotedBy);
-      const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
-      if (!effectiveGateVendored && post.vendoredFiles?.size > 0 && tokRem.length > 0) {
-        tokRem = applyVendoredDemotion(tokRem, post.vendoredFiles, { config: options.config || null }).findings.filter((f) => !f.demotedBy);
-      }
+      const tokRem = postScanActive.filter((f) => postRules.has(f.ruleId) && !f.demotedBy);
       requestedRemaining += tokRem.length;
     }
     if (postRules.has("dsaf/design-md-section-order") && postDmState) {
@@ -4003,7 +4068,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     target: plan.target,
     dryRun: false,
     beforeFloor: plan.beforeFloor,
-    afterFloor: post.counts.floor + postDmFloor,
+    afterFloor: post.counts.floor + postDmFloor + postExtraTokenFloor,
     filesModified: modified.length,
     patchesApplied: modified.reduce((n, f) => n + f.patchesApplied, 0),
     backups,

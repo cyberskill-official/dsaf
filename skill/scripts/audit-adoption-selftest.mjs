@@ -1359,4 +1359,128 @@ function runHardeningR1SelfTest(scratch, {
     assert.equal(c04Bad.status, 2, "C-04 control: undeclared custom/* rule in waivers.json must still exit 2");
     assert.match(c04Bad.stderr, /unknown rule id/);
   }
+
+  // Round 3 Audit Fixes: S3-04, S3-11, S3-14
+  {
+    const dirSymType = process.platform === "win32" ? "junction" : "dir";
+    const toUtf16BeBom = (str) => {
+      const le = Buffer.from(str, "utf16le");
+      le.swap16();
+      return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+    };
+
+    // S3-04: --scope under symlinked root preserves config.vendored and ignores (git + scoped non-git)
+    const s304GitReal = join(scratch, "r3-s304-git-real");
+    const s304GitLink = join(scratch, "r3-s304-git-link");
+    mkdirSync(join(s304GitReal, ".git"), { recursive: true });
+    write(
+      s304GitReal,
+      "dsaf.config.json",
+      JSON.stringify({ vendored: ["apps/web/src/VendorByConfig.tsx"], ignores: ["apps/web/src/Ignored.tsx"] })
+    );
+    write(s304GitReal, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }));
+    write(s304GitReal, "package.json", JSON.stringify({ name: "s304-monorepo", private: true, workspaces: ["apps/*"] }));
+    write(s304GitReal, "apps/web/package.json", JSON.stringify({ name: "@acme/web", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(
+      s304GitReal,
+      "apps/web/src/VendorByConfig.tsx",
+      'import { Button } from "@acme/ui";\nexport const Vendor = () => <Button oldProp="x" />;\n'
+    );
+    write(
+      s304GitReal,
+      "apps/web/src/Active.tsx",
+      'import { Button } from "@acme/ui";\nexport const Active = () => <Button oldProp="x" />;\n'
+    );
+    write(
+      s304GitReal,
+      "apps/web/src/Ignored.tsx",
+      'import { Button } from "@acme/ui";\nexport const Ignored = () => <Button oldProp="x" />;\n'
+    );
+    let s304SymOk = true;
+    try {
+      symlinkSync(s304GitReal, s304GitLink, dirSymType);
+    } catch (err) {
+      if (process.platform === "win32" && err?.code === "EPERM") s304SymOk = false;
+      else throw err;
+    }
+    if (s304SymOk) {
+      const s304Cli = spawnSync(process.execPath, [selfScript, s304GitLink, "--scope", "apps/web", "--json"], { encoding: "utf8" });
+      assert.equal(s304Cli.status, 0, `S3-04: CLI --scope under symlinked git root must succeed: ${s304Cli.stderr}`);
+      const s304Json = JSON.parse(s304Cli.stdout);
+      assert.equal(s304Json.filesScanned.consumerFiles, 2, "S3-04: ignores must skip Ignored.tsx under symlinked root + --scope");
+      assert.equal(s304Json.filesScanned.vendored?.length, 1, "S3-04: vendored entry must be reported under symlinked root + --scope");
+      assert.equal(s304Json.filesScanned.vendored?.[0]?.marker, "config");
+      const vendF = s304Json.findings.find((f) => f.file === "src/VendorByConfig.tsx");
+      const activeF = s304Json.findings.find((f) => f.file === "src/Active.tsx");
+      assert.equal(vendF?.tier, "finish");
+      assert.equal(vendF?.demotedBy, "vendored:config");
+      assert.equal(activeF?.tier, "reflex", "S3-04 control: non-vendored Active.tsx remains reflex");
+    }
+
+    // S3-11: UTF-16 LE/BE BOM source, .dsaf/rules.json, and registry.json decoding
+    const s311Dir = join(scratch, "r3-s311-utf16");
+    write(s311Dir, "package.json", JSON.stringify({ name: "@acme/ds", exports: "./src/index.ts", keywords: ["design-system"], workspaces: ["apps/*"] }));
+    write(
+      s311Dir,
+      ".dsaf/rules.json",
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }), "utf16le")])
+    );
+    write(
+      s311Dir,
+      "registry.json",
+      Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(JSON.stringify({ name: "acme-ui", items: [{ name: "button", type: "registry:ui", files: ["src/Button.tsx"] }] }), "utf16le"),
+      ])
+    );
+    write(s311Dir, "src/Button.tsx", "export const Button = (p: any) => <button {...p} />;\n");
+    write(s311Dir, "src/Input.tsx", "export const Input = (p: any) => <input {...p} />;\n");
+    write(
+      s311Dir,
+      "src/index.ts",
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('"use client";\nexport * from "./Button";\nexport * from "./Input";\n', "utf16le")])
+    );
+    write(s311Dir, "apps/web/package.json", JSON.stringify({ name: "@acme/web", dependencies: { "@acme/ds": "*" } }));
+    write(
+      s311Dir,
+      "apps/web/src/App16.tsx",
+      toUtf16BeBom('import { Button } from "@acme/ds";\nexport const App16 = () => <><Button oldProp="z" /><button>raw</button></>;\n')
+    );
+    const s311Rep = scanAdoption(s311Dir, { mode: "S" });
+    assert.equal(s311Rep.dsInstances, 1, "S3-11: UTF-16 BE BOM TSX component usage must be counted");
+    assert.equal(s311Rep.rawHtmlInstances, 1, "S3-11: UTF-16 BE BOM raw HTML must be counted");
+    assert.equal(s311Rep.deprecatedPropHits, 1, "S3-11: UTF-16 LE BOM .dsaf/rules.json deprecatedProp must match");
+    assert.equal(s311Rep.engineeringDiscipline.registry.present, true);
+    assert.equal(s311Rep.engineeringDiscipline.registry.valid, true, "S3-11: UTF-16 LE BOM registry.json must validate");
+    assert.equal(s311Rep.engineeringDiscipline.rscBarrelViolations.length, 1, "S3-11: UTF-16 LE BOM RSC barrel must be flagged");
+
+    write(s311Dir, "registry.json", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('{"name":""}', "utf16le")]));
+    const s311BadReg = scanAdoption(s311Dir, { mode: "S" });
+    assert.equal(s311BadReg.engineeringDiscipline.registry.valid, false, "S3-11 control: invalid UTF-16 registry.json must still fail validation");
+
+    // S3-14: gatedWaived must receive applyVendoredDemotion without corrupting filesScanned.vendored[].findings
+    const s314Dir = join(scratch, "r3-s314-waived-vendored");
+    write(s314Dir, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }));
+    write(s314Dir, "package.json", JSON.stringify({ name: "s314-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(
+      s314Dir,
+      "src/Gen.tsx",
+      [
+        "/* @generated */",
+        'import { Button } from "@acme/ui";',
+        "export const Gen = () => (",
+        "  <>",
+        "    {/* dsaf-ignore dsaf/deprecated-prop-used -- legacy generated */}",
+        '    <Button oldProp="y" />',
+        "  </>",
+        ");",
+        "",
+      ].join("\n")
+    );
+    const s314Rep = scanAdoption(s314Dir, { applyGatePolicy: true });
+    assert.equal(s314Rep.waivedFindings.length, 1);
+    assert.equal(s314Rep.waivedFindings[0].tier, "finish", "S3-14: waived finding in @generated file must demote to finish");
+    assert.equal(s314Rep.waivedFindings[0].demotedBy, "vendored:@generated");
+    assert.equal(s314Rep.filesScanned.vendored?.[0]?.findings, 0, "S3-14 control: filesScanned.vendored[].findings counts only active demotions");
+  }
 }

@@ -3790,6 +3790,102 @@ export function runSelfTest({
       assert.match(fixDsCssFlag.stderr, /looks like a CLI flag/i);
       const fixDsCssSpaceFlag = spawnSync(process.execPath, [fixCliPath, mixCli, "--ds-css", "--json"], { encoding: "utf8" });
       assert.equal(fixDsCssSpaceFlag.status, 2, "C-37: --ds-css --json must exit 2");
+
+      // C3-04: scanTarget-only Floor-promoted findings (e.g. dsaf/named-color at "error") count in beforeFloor, filesWithFloor, afterFloor, and --apply exit status
+      {
+        const c304NoTok = join(scratch, "c3-04-named-floor-notok");
+        mkdirSync(join(c304NoTok, ".git"), { recursive: true });
+        const c304Cfg = { rules: { "dsaf/named-color": "error" } };
+        writeFileSync(join(c304NoTok, "dsaf.config.json"), JSON.stringify(c304Cfg));
+        writeFileSync(join(c304NoTok, "a.css"), ".a { color: red; }\n");
+        const c304PlanNoTok = planFloorFixes(c304NoTok, { dsCss: false, config: c304Cfg });
+        assert.equal(c304PlanNoTok.beforeFloor, 1, "C3-04: beforeFloor must include Floor-promoted dsaf/named-color without tokens");
+        assert.equal(c304PlanNoTok.filesWithFloor, 1, "C3-04: filesWithFloor must include file with Floor-promoted dsaf/named-color");
+        assert.equal(c304PlanNoTok.filesPlanned, 0);
+        const c304CliNoTok = spawnSync(process.execPath, [fixCliPath, c304NoTok, "--apply", "--json"], { encoding: "utf8" });
+        assert.equal(c304CliNoTok.status, 1, `C3-04: --apply must exit 1 when Floor-promoted dsaf/named-color remains: ${c304CliNoTok.stdout}`);
+        const c304CliNoTokDoc = JSON.parse(c304CliNoTok.stdout);
+        assert.equal(c304CliNoTokDoc.beforeFloor, 1);
+        assert.equal(c304CliNoTokDoc.afterFloor, 1, "C3-04: afterFloor must include remaining Floor-promoted dsaf/named-color");
+
+        const c304Tok = join(scratch, "c3-04-named-floor-tok");
+        mkdirSync(join(c304Tok, ".git"), { recursive: true });
+        writeFileSync(join(c304Tok, "dsaf.config.json"), JSON.stringify(c304Cfg));
+        writeFileSync(join(c304Tok, "tokens.css"), ":root { --danger: #ff0000; }\n");
+        writeFileSync(join(c304Tok, "a.css"), ".a { color: red; }\n");
+        const c304PlanTok = planFloorFixes(c304Tok, { dsCss: false, config: c304Cfg });
+        assert.equal(c304PlanTok.beforeFloor, 1, "C3-04: beforeFloor must include Floor-promoted dsaf/named-color when fixable");
+        assert.equal(c304PlanTok.filesWithFloor, 1);
+        assert.equal(c304PlanTok.filesPlanned, 1);
+        const c304CliTok = spawnSync(process.execPath, [fixCliPath, c304Tok, "--apply", "--json"], { encoding: "utf8" });
+        assert.equal(c304CliTok.status, 0, `C3-04 clean control: fixed Floor-promoted dsaf/named-color exits 0: ${c304CliTok.stdout}\n${c304CliTok.stderr}`);
+        const c304CliTokDoc = JSON.parse(c304CliTok.stdout);
+        assert.equal(c304CliTokDoc.beforeFloor, 1);
+        assert.equal(c304CliTokDoc.afterFloor, 0);
+        assert.match(readFileSync(join(c304Tok, "a.css"), "utf8"), /var\(--danger\)/);
+
+        const c304Dedup = join(scratch, "c3-04-named-floor-dedup");
+        mkdirSync(join(c304Dedup, ".git"), { recursive: true });
+        const c304DedupCfg = { rules: { "dsaf/named-color": "error", "dsaf/hardcoded-color": "error" } };
+        writeFileSync(join(c304Dedup, "dsaf.config.json"), JSON.stringify(c304DedupCfg));
+        writeFileSync(join(c304Dedup, "tokens.css"), ":root { --danger: #ff0000; }\n");
+        writeFileSync(join(c304Dedup, "a.css"), ".a { color: red; border-color: #123456; }\n");
+        const c304DedupPlan = planFloorFixes(c304Dedup, { dsCss: false, config: c304DedupCfg });
+        assert.equal(c304DedupPlan.beforeFloor, 2, "C3-04 dedup: checkTarget + scanTarget hardcoded-color must not double-count");
+        assert.equal(c304DedupPlan.filesWithFloor, 1);
+        const c304DedupApplied = applyFloorFixes(c304Dedup, { dryRun: false, dsCss: false, config: c304DedupCfg });
+        assert.equal(c304DedupApplied.beforeFloor, 2);
+        assert.equal(c304DedupApplied.afterFloor, 1, "C3-04 dedup: only unfixed #123456 remains after fixing red");
+      }
+
+      // C3-05: column-matched Tailwind dsaf/no-outline-none-naked does not mutate already-safe same-line siblings
+      {
+        const c305Dir = join(scratch, "c3-05-same-line-tw-outline");
+        mkdirSync(join(c305Dir, ".git"), { recursive: true });
+        writeFileSync(join(c305Dir, "styles.css"), ".custom-ring { @apply focus-visible:ring-2; }\n");
+        writeFileSync(
+          join(c305Dir, "App.tsx"),
+          [
+            'export const Row1 = () => <><button type="button" className="outline-none">bad</button><a href="/x" className="outline-none custom-ring">ok</a></>;',
+            'export const Row2 = () => <><div className="focus-within:ring-2"><button type="button" className="outline-none">ok</button></div><button type="button" className="outline-none">bad2</button></>;',
+            'export const Row3 = () => <><button type="button" className="group outline-none"><span className="group-focus-visible:ring-2">ok</span></button><button type="button" className="outline-none">bad3</button></>;',
+            'export const Row4 = () => <><div><input type="checkbox" aria-label="agree" className="peer outline-none" /><span className="peer-focus-visible:ring-2">ok</span></div><button type="button" className="outline-none">bad4</button></>;',
+            'export const Row5 = () => <><button type="button" className="outline-none">both1</button><button type="button" className="outline-none">both2</button></>;',
+            "",
+          ].join("\n")
+        );
+        const c305Plan = planFloorFixes(c305Dir, { dsCss: false });
+        assert.equal(c305Plan.beforeFloor, 6, `C3-05: expected 6 Floor findings across 5 rows, got ${c305Plan.beforeFloor}`);
+        assert.equal(c305Plan.patchesPlanned, 6, `C3-05: expected 6 patches (skipping 4 safe siblings), got ${c305Plan.patchesPlanned}`);
+        const c305Applied = applyFloorFixes(c305Dir, { dryRun: false, dsCss: false });
+        assert.equal(c305Applied.afterFloor, 0);
+        const appAfter = readFileSync(join(c305Dir, "App.tsx"), "utf8").split("\n");
+        assert.equal(
+          appAfter[0],
+          'export const Row1 = () => <><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad</button><a href="/x" className="outline-none custom-ring">ok</a></>;',
+          "C3-05: companion-covered <a> on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[1],
+          'export const Row2 = () => <><div className="focus-within:ring-2"><button type="button" className="outline-none">ok</button></div><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad2</button></>;',
+          "C3-05: focus-within-covered button on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[2],
+          'export const Row3 = () => <><button type="button" className="group outline-none"><span className="group-focus-visible:ring-2">ok</span></button><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad3</button></>;',
+          "C3-05: group-focus-visible-covered button on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[3],
+          'export const Row4 = () => <><div><input type="checkbox" aria-label="agree" className="peer outline-none" /><span className="peer-focus-visible:ring-2">ok</span></div><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">bad4</button></>;',
+          "C3-05: peer-focus-visible-covered input on same line must not be mutated"
+        );
+        assert.equal(
+          appAfter[4],
+          'export const Row5 = () => <><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both1</button><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both2</button></>;',
+          "C3-05 clean control: two naked buttons on same line are both fixed"
+        );
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

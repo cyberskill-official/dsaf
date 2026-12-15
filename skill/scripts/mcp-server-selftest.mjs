@@ -1925,6 +1925,134 @@ export async function runMcpSelfTest({
       assert.equal(r217Res.stdout.includes("\x1b["), false, "R2-17: stdout must escape ANSI ESC sequences");
       assert.equal(r217Res.stdout.includes("\n::error::pwn"), false, "R2-17: stdout must escape embedded newlines");
       assert.ok(r217Res.stdout.includes("\\x1b[31m\\x0a::error::pwn"), `R2-17: expected escaped path in stdout: ${r217Res.stdout}`);
+
+      // R3-16: ensureSafePrefixDir refuses symlinked .dsaf even when .dsaf/npx already exists
+      const r316Out = join(scratch, "r316-out");
+      mkdirSync(join(r316Out, "npx"), { recursive: true });
+      const r316SymHome = join(scratch, "r316-sym-home");
+      mkdirSync(r316SymHome, { recursive: true });
+      symlinkSync(r316Out, join(r316SymHome, ".dsaf"), process.platform === "win32" ? "junction" : "dir");
+      assert.throws(
+        () => installMcpConfig({ agent: "claude", scope: "user", home: r316SymHome, dryRun: true, dsafBin: r211NpxBin }),
+        /Refusing symlinked parent for npx --prefix directory/i,
+        "R3-16: symlinked .dsaf with pre-existing npx subdir must be refused"
+      );
+      const r316RealHome = join(scratch, "r316-real-home");
+      mkdirSync(join(r316RealHome, ".dsaf", "npx"), { recursive: true });
+      const r316Ok = installMcpConfig({ agent: "claude", scope: "user", home: r316RealHome, dryRun: true, dsafBin: r211NpxBin });
+      assert.equal(r316Ok[0].launch, "npx-prefix", "R3-16 control: real .dsaf/npx directory must succeed");
+    }
+
+    // R3-05, R3-06, R3-07: scoped root customRules waiver merge, scoped configPath containment/locks, and dsaf_doctor malformed waivers
+    {
+      // R3-05
+      const r305Repo = join(scratch, "r305-repo");
+      mkdirSync(join(r305Repo, "src"), { recursive: true });
+      mkdirSync(join(r305Repo, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(r305Repo, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] }),
+        "utf8"
+      );
+      writeFileSync(join(r305Repo, "src/dsaf.config.json"), JSON.stringify({ ignores: ["ignored.css"] }), "utf8");
+      writeFileSync(join(r305Repo, "src/app.css"), ".a { color: #112233; }\n", "utf8");
+      writeFileSync(
+        join(r305Repo, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] }),
+        "utf8"
+      );
+      for (const [toolName, extraArgs] of [
+        ["dsaf_tokens", {}],
+        ["dsaf_audit", {}],
+        ["dsaf_doctor", { offline: true }],
+        ["dsaf_adoption", {}],
+      ]) {
+        const res = await dispatch({
+          jsonrpc: "2.0",
+          id: 8050,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: r305Repo, scope: "src", ...extraArgs } },
+        });
+        assert.equal(res.result.isError, false, `R3-05: ${toolName} with scope + root customRules waiver failed: ${res.result.content[0].text}`);
+      }
+      const r305Bad = join(scratch, "r305-bad");
+      mkdirSync(join(r305Bad, "src"), { recursive: true });
+      mkdirSync(join(r305Bad, ".dsaf"), { recursive: true });
+      writeFileSync(join(r305Bad, "src/app.css"), ".a { color: #112233; }\n", "utf8");
+      writeFileSync(
+        join(r305Bad, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/not-defined", files: ["src/**"], owner: "eng", reason: "Unknown custom rule waiver" }] }),
+        "utf8"
+      );
+      const r305BadRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8051,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r305Bad, scope: "src" } },
+      });
+      assert.equal(r305BadRes.result.isError, true, "R3-05 control: undeclared custom rule in waiver must still fail");
+      assert.match(r305BadRes.result.content[0].text, /unknown rule id "custom\/not-defined"/i);
+
+      // R3-06
+      const r306Repo = join(scratch, "r306-repo");
+      mkdirSync(join(r306Repo, "apps/web"), { recursive: true });
+      writeFileSync(join(r306Repo, "apps/web/a.css"), ".a { color: #ff00aa; }\n", "utf8");
+      writeFileSync(join(r306Repo, "custom.config.json"), JSON.stringify({ profile: "strict" }), "utf8");
+      const r306Pass = await dispatch({
+        jsonrpc: "2.0",
+        id: 8052,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r306Repo, scope: "apps/web", configPath: "custom.config.json" } },
+      });
+      assert.equal(r306Pass.result.isError, false, `R3-06: non-git scope + root configPath must pass: ${r306Pass.result.content[0].text}`);
+
+      writeFileSync(join(scratch, "r306-outside.config.json"), JSON.stringify({ profile: "strict" }), "utf8");
+      const r306Outside = await dispatch({
+        jsonrpc: "2.0",
+        id: 8053,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r306Repo, scope: "apps/web", configPath: "../r306-outside.config.json" } },
+      });
+      assert.equal(r306Outside.result.isError, true, "R3-06 control: configPath outside target root must still be rejected");
+      assert.match(r306Outside.result.content[0].text, /outside repository root/i);
+
+      const r306Locked = join(scratch, "r306-locked");
+      mkdirSync(join(r306Locked, "apps/web"), { recursive: true });
+      writeFileSync(join(r306Locked, "apps/web/a.css"), ".a { color: #ff00aa; }\n", "utf8");
+      writeFileSync(join(r306Locked, "dsaf.config.json"), JSON.stringify({ profile: "strict", locked: ["profile"] }), "utf8");
+      writeFileSync(join(r306Locked, "bad.config.json"), JSON.stringify({ profile: "wcag22-aa" }), "utf8");
+      const r306LockRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8054,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r306Locked, scope: "apps/web", configPath: "bad.config.json" } },
+      });
+      assert.equal(r306LockRes.result.isError, true, "R3-06 control: explicit config lowering locked profile must be rejected");
+      assert.match(r306LockRes.result.content[0].text, /"profile" is locked/i);
+
+      // R3-07
+      const r307Dir = join(scratch, "r307-bad-waivers");
+      mkdirSync(join(r307Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r307Dir, "a.css"), ".a { color: #112233; }\n", "utf8");
+      writeFileSync(join(r307Dir, ".dsaf/waivers.json"), "{broken", "utf8");
+      const r307DocRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8055,
+        method: "tools/call",
+        params: { name: "dsaf_doctor", arguments: { target: r307Dir, offline: true } },
+      });
+      assert.equal(r307DocRes.result.isError, false, `R3-07: dsaf_doctor must return report on malformed waivers: ${r307DocRes.result.content[0].text}`);
+      const r307DocJson = JSON.parse(r307DocRes.result.content[0].text);
+      assert.equal(r307DocJson.schema, "dsaf-doctor/1");
+      assert.equal(r307DocJson.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "ACTION");
+
+      const r307TokRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8056,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r307Dir } },
+      });
+      assert.equal(r307TokRes.result.isError, true, "R3-07 control: non-doctor tools must still fail on malformed waivers");
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

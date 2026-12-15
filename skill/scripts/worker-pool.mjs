@@ -39,12 +39,17 @@ const WORKER_DISALLOWED_BOOL_FLAGS = new Set([
   "--enable-etw-stack-walking",
   "--enable-fips",
   "--enable-fips-indicator-events",
+  "--experimental-permission",
+  "--experimental-shadow-realm",
   "--expose-gc",
   "--force-fips",
   "--heap-prof",
+  "--inspect-brk",
+  "--inspect-wait",
   "--interpreted-frames-native-stack",
   "--jitless",
   "--node-memory-debug",
+  "--node-snapshot",
   "--openssl-legacy-provider",
   "--openssl-shared-config",
   "--perf-basic-prof",
@@ -56,6 +61,7 @@ const WORKER_DISALLOWED_BOOL_FLAGS = new Set([
   "--report-compact",
   "--report-on-fatalerror",
   "--report-on-process-timeout",
+  "--trace-events-enabled",
   "--trace-gc",
   "--trace-opt",
   "--trace-deopt",
@@ -448,6 +454,23 @@ function runSelfTest() {
     ["--enable-source-maps"],
     "C2-05: workerExecArgv strips cpu/heap/perf profiling and --experimental-default-type flags"
   );
+  assert.deepEqual(
+    workerExecArgv([
+      "--trace-events-enabled",
+      "--trace_events_enabled=1",
+      "--no-node-snapshot",
+      "--node-snapshot",
+      "--experimental-shadow-realm",
+      "--experimental-permission",
+      "--inspect-brk",
+      "--inspect-brk=127.0.0.1:0",
+      "--inspect-wait",
+      "--inspect_wait=0",
+      "--enable-source-maps",
+    ]),
+    ["--enable-source-maps"],
+    "C3-03: workerExecArgv strips Worker-disallowed and debugger-blocking flags across bool, =..., and prefix forms"
+  );
   assert.deepEqual(workerExecArgv([]), []);
   // End to end: a caller with inline-script + Worker-forbidden V8/process flags gets its results instead of failing.
   const inline = spawnSync(
@@ -511,13 +534,27 @@ console.log("INLINE_WORKERS_OK " + out.length);`,
       "-e",
       `import { Worker } from "node:worker_threads";
 const { workerExecArgv } = await import(${JSON.stringify(import.meta.url)});
-const filtered = workerExecArgv(["--cpu-prof", "--heap-prof", "--perf-basic-prof", "--experimental-default-type=module", "--enable-source-maps"]);
+const filtered = workerExecArgv([
+  "--cpu-prof",
+  "--heap-prof",
+  "--perf-basic-prof",
+  "--experimental-default-type=module",
+  "--trace-events-enabled",
+  "--no-node-snapshot",
+  "--experimental-shadow-realm",
+  "--experimental-permission",
+  "--inspect-brk",
+  "--inspect-brk=0",
+  "--inspect-wait",
+  "--inspect-wait=0",
+  "--enable-source-maps",
+]);
 const w = new Worker(";", { eval: true, execArgv: filtered });
 w.on("exit", (code) => process.exit(code));`,
     ],
     { encoding: "utf8", timeout: 15_000 }
   );
-  assert.equal(workerFilteredRun.status, 0, `C2-05: Worker must accept filtered execArgv: ${workerFilteredRun.stderr}`);
+  assert.equal(workerFilteredRun.status, 0, `C2-05/C3-03: Worker must accept filtered execArgv without hanging: ${workerFilteredRun.stderr}`);
   assert.ok(!ids(3).collect().some((id) => idsA.includes(id)), "a later batch gets fresh threads");
   console.log("WORKER_POOL_SELF_TEST_PASSED");
   return 0;

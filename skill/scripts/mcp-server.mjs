@@ -356,14 +356,14 @@ function resolveMcpDesignMdRoot(absTarget, rawRootDir, findGitRoot) {
   return reqRoot;
 }
 
-async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scope = undefined, allowScopeNew = false } = {}) {
+async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scope = undefined, allowScopeNew = false, allowWaiverError = false } = {}) {
   const rawProfile = optString(args, "profile");
   const rawRuleSet = optString(args, "ruleSet");
   const rawConfigPath = optString(args, "configPath");
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }, { syncCustomRules }] = await Promise.all([
+  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
     import("./custom-rules.mjs"),
@@ -381,14 +381,45 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
     }
     const resolvedCfgPath =
       rawConfigPath !== undefined ? (isAbsolute(rawConfigPath) ? resolve(rawConfigPath) : resolve(cfgDir, rawConfigPath)) : null;
-    cfg = loadEffectiveConfig(lookupDir, {
-      configPath: resolvedCfgPath,
-      containInRepo: true,
-      fallbackDir: cfgDir,
-    });
+    if (resolvedCfgPath !== null && lookupDir !== cfgDir) {
+      const workspaceCfg = loadEffectiveConfig(lookupDir, { fallbackDir: cfgDir });
+      const explicitCfg = loadConfig(cfgDir, { configPath: resolvedCfgPath, containInRepo: true });
+      if (workspaceCfg) {
+        assertConfigRespectsLocks(explicitCfg, workspaceCfg, String(resolvedCfgPath));
+        const mergedLocked = [...new Set([...(explicitCfg.locked || []), ...(workspaceCfg.locked || [])])].sort();
+        const eff = mergedLocked.length > (explicitCfg.locked?.length || 0) ? { ...explicitCfg, locked: mergedLocked } : explicitCfg;
+        cfg = withLockSources(eff, explicitCfg, workspaceCfg);
+      } else {
+        cfg = explicitCfg;
+      }
+    } else {
+      cfg = loadEffectiveConfig(lookupDir, {
+        configPath: resolvedCfgPath,
+        containInRepo: true,
+        fallbackDir: cfgDir,
+      });
+    }
     syncCustomRules(cfg ?? null);
-    const waiverOpts = cfg ? { config: cfg } : undefined;
-    waivers = loadWaivers(lookupDir, waiverOpts) || (lookupDir !== cfgDir ? loadWaivers(cfgDir, waiverOpts) : null);
+    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
+    if (lookupDir !== cfgDir) {
+      const fbCfg = loadConfig(cfgDir);
+      if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
+        const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
+        for (const r of fbCfg.customRules) {
+          if (r?.id && !seenCr.has(r.id)) {
+            seenCr.add(r.id);
+            waiverCustomRules.push(r);
+          }
+        }
+      }
+    }
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : cfg ? { config: cfg } : undefined;
+    try {
+      waivers = loadWaivers(lookupDir, waiverOpts) || (lookupDir !== cfgDir ? loadWaivers(cfgDir, waiverOpts) : null);
+    } catch (err) {
+      if (!allowWaiverError) throw err;
+      waivers = undefined;
+    }
   } else {
     syncCustomRules(null);
   }
@@ -480,7 +511,7 @@ async function executeTool(name, args = {}) {
         throw new Error(`Target directory not found: ${absTarget}`);
       }
       const safeDsCss = dsCss && dsCss.length > 0 ? await assertMcpAuxPathsContained(absTarget, dsCss, "dsCss") : undefined;
-      const { cfg, waivers, rawProfile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { scope });
+      const { cfg, waivers, rawProfile, ruleSet, maxFileSize } = await resolveMcpGatePolicy(absTarget, args, { scope, allowWaiverError: true });
       let scopedDir = absTarget;
       if (scope !== undefined) {
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
@@ -3176,6 +3207,17 @@ export function installMcpConfig(opts = {}) {
   }
   const results = [];
   const ensureSafePrefixDir = (dirPath, create = true) => {
+    const parent = dirname(dirPath);
+    if (parent !== dirPath) {
+      try {
+        const pSt = lstatSync(parent);
+        if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
+        if (!pSt.isDirectory()) throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
+      } catch (pErr) {
+        if (pErr?.code === "ENOTDIR") throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
+        if (pErr?.code !== "ENOENT") throw pErr;
+      }
+    }
     try {
       const st = lstatSync(dirPath);
       if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -3186,17 +3228,6 @@ export function installMcpConfig(opts = {}) {
         throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
       }
       if (err?.code !== "ENOENT") throw err;
-      const parent = dirname(dirPath);
-      if (parent !== dirPath) {
-        try {
-          const pSt = lstatSync(parent);
-          if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
-          if (!pSt.isDirectory()) throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
-        } catch (pErr) {
-          if (pErr?.code === "ENOTDIR") throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
-          if (pErr?.code !== "ENOENT") throw pErr;
-        }
-      }
     }
     if (create) mkdirSync(dirPath, { recursive: true });
   };

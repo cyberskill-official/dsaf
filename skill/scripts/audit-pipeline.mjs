@@ -23,7 +23,7 @@ import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
-import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { agentConfigDirIn, applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
@@ -2521,18 +2521,18 @@ function main() {
   if (values.github) selectedOutputs.push("--github");
   if (values.compact) selectedOutputs.push("--compact");
   if (selectedOutputs.length > 1) {
-    console.error(`Error: conflicting output format flags (${selectedOutputs.join(", ")}). Choose only one stdout format.`);
+    console.error(`Error: conflicting output format flags (${selectedOutputs.map((s) => escCtl(s)).join(", ")}). Choose only one stdout format.`);
     process.exit(2);
   }
   const cleanFormat = String(values.format ?? "markdown").toLowerCase();
   if (!["markdown", "json", "sarif", "dense"].includes(cleanFormat)) {
-    console.error(`Unsupported --format '${values.format}'. Expected markdown|json|sarif|dense.`);
+    console.error(`Unsupported --format '${escCtl(values.format)}'. Expected markdown|json|sarif|dense.`);
     process.exit(2);
   }
   const format = values.json ? "json" : cleanFormat;
 
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <target> directory.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <target> directory.`);
     process.exit(2);
   }
   const target = positionals[0];
@@ -2543,7 +2543,7 @@ function main() {
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   };
@@ -2588,14 +2588,14 @@ function main() {
   if (values["ratchet-tolerance"] !== undefined) {
     const rtNum = Number(values["ratchet-tolerance"]);
     if (!Number.isFinite(rtNum) || rtNum < 0) {
-      console.error(`Error: invalid --ratchet-tolerance '${values["ratchet-tolerance"]}'. Expected non-negative number.`);
+      console.error(`Error: invalid --ratchet-tolerance '${escCtl(values["ratchet-tolerance"])}'. Expected non-negative number.`);
       process.exit(2);
     }
   }
   if (values["max-accent-area"] !== undefined) {
     const maNum = Number(values["max-accent-area"]);
     if (!Number.isFinite(maNum) || maNum <= 0 || maNum > 1) {
-      console.error(`Error: invalid --max-accent-area '${values["max-accent-area"]}'. Expected a finite number > 0 and <= 1.`);
+      console.error(`Error: invalid --max-accent-area '${escCtl(values["max-accent-area"])}'. Expected a finite number > 0 and <= 1.`);
       process.exit(2);
     }
   }
@@ -2611,7 +2611,7 @@ function main() {
     }
     const flagHead = trimmedPrefix.split("=")[0];
     if (PIPELINE_CLI_FLAGS.has(flagHead) || trimmedPrefix === "--") {
-      console.error(`Error: invalid value '${values.prefix}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(values.prefix)}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   }
@@ -2626,7 +2626,20 @@ function main() {
         : cliTargetAbs;
     cliConfig = loadEffectiveConfig(cfgLookupDir, { configPath: values.config, fallbackDir: cliTargetAbs });
     syncCustomRules(cliConfig ?? null);
-    const cliWaiverOpts = cliConfig?.customRules ? { customRules: cliConfig.customRules } : {};
+    let waiverCustomRules = cliConfig?.customRules ? [...cliConfig.customRules] : [];
+    if (cfgLookupDir !== cliTargetAbs) {
+      const fbCfg = loadConfig(cliTargetAbs);
+      if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
+        const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
+        for (const r of fbCfg.customRules) {
+          if (r?.id && !seenCr.has(r.id)) {
+            seenCr.add(r.id);
+            waiverCustomRules.push(r);
+          }
+        }
+      }
+    }
+    const cliWaiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     cliWaivers = loadWaivers(cfgLookupDir, cliWaiverOpts) || (cfgLookupDir !== cliTargetAbs ? loadWaivers(cliTargetAbs, cliWaiverOpts) : null);
     if (cliConfig?.locked.includes("profile") && values.profile && values.profile !== cliConfig.profile) {
       throw new Error(`--profile ${values.profile} conflicts with "profile": "${cliConfig.profile ?? "unset"}", locked by ${cliConfig.path}`);

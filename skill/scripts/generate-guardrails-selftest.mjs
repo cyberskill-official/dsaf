@@ -6121,6 +6121,88 @@ export const Logo = () => (
         const okLlmsRun = spawnSync(process.execPath, [r1SelfFile, r2LlmsDir, "--llms-txt", "--llms-full", "--out", join(colOutDir, "custom-llms.txt")], { encoding: "utf8" });
         assert.equal(okLlmsRun.status, 0, `C2-24 clean control: distinct --out must exit 0: ${okLlmsRun.stderr}`);
       }
+
+      // C3-08: skipJsRegexLiteral & stripComments alignment (<, >, instanceof, // line comment before regex, <div> / 2 arithmetic)
+      {
+        const r3MdxDir = join(scratch, "r3-c308-fail");
+        const r3MdxOut = join(scratch, "r3-c308-out");
+        mkdirSync(r3MdxDir, { recursive: true });
+        mkdirSync(r3MdxOut, { recursive: true });
+        const [r3Checker] = generateGuardrails({ targetDir: r3MdxDir, outDir: r3MdxOut, stack: "react" });
+        writeFileSync(join(r3MdxDir, "MdxGt.mdx"), 'export const a = x > /`/;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r3MdxDir, "MdxLineCmt.mdx"), 'export function f() {\n  return // note\n  /`/;\n}\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r3MdxDir, "MdxInstanceof.mdx"), 'export const a = x instanceof /`/;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r3MdxDir, "MdxDivSlash.mdx"), 'export const a = <div> / 2 + ` / 1`;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r3MdxDir, "MdxDivExpr.mdx"), '<Widget x={<div> / 2 + ` / 1`} />\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r3MdxDir, "MdxDotKw.mdx"), 'export const a = obj.instanceof / 2 + ` / 1`;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        const c308Fail = runGate(r3Checker, r3MdxDir);
+        assert.equal(c308Fail.status, 1, `C3-08: MDX regex/div edge cases must fail gate: ${c308Fail.stdout}`);
+        assert.match(c308Fail.stdout, /styleColors=6 \(max 0\)/, `C3-08: expected all 6 styleColors across MDX cases: ${c308Fail.stdout}`);
+
+        const r3CleanDir = join(scratch, "r3-c308-clean");
+        mkdirSync(r3CleanDir, { recursive: true });
+        writeFileSync(
+          join(r3CleanDir, "TsxGtComment.tsx"),
+          'export const a = x > /`/.test(y);\nexport const b = x < /`/.test(y);\n/* style={{ color: "#ff00aa" }} */\nexport const Ok = () => <div className="text-fg" />;\n'
+        );
+        writeFileSync(
+          join(r3CleanDir, "TsxDivClean.tsx"),
+          'export const A = () => <div>{1}</div> / 2 / 3;\n/* style={{ color: "#ff00aa" }} */\nexport const Ok2 = () => <div className="text-fg" />;\n'
+        );
+        const c308Clean = runGate(r3Checker, r3CleanDir);
+        assert.equal(c308Clean.status, 0, `C3-08 clean control: TSX >/< regex and </div> / 2 must strip comments cleanly: ${c308Clean.stdout}`);
+      }
+
+      // C3-09: O(N) unclosed-delimiter caching for url(, findColorFnParenEnd, and maskSupportsPreludesForFn
+      {
+        const perfOut = join(scratch, "r3-c309-out");
+        mkdirSync(perfOut, { recursive: true });
+        const [perfChecker] = generateGuardrails({ targetDir: appDir, outDir: perfOut, stack: "tailwind" });
+        const perfFixtures = [
+          ["unclosed-url.css", "url(".repeat(8000) + "\n.bad { color: #ff00aa; }\n", 1],
+          ["unclosed-apply-url.css", "@apply url(".repeat(5000) + "\n.bad { color: #ff00aa; }\n", 1],
+          ["unclosed-apply-semi.css", "@apply url(x; ".repeat(5000) + "\n.bad { color: #ff00aa; }\n", 1],
+          ["unclosed-supports.css", "@supports (".repeat(8000) + "\n@supports (color: red) { .bad { color: rgb(255, 0, 170); } }\n", 1],
+          ["unclosed-supports-close.css", "@supports (".repeat(5000) + ")".repeat(5000) + " {}\n", 0],
+          ["unclosed-rgb.css", "rgb(".repeat(8000) + "\n.bad { color: #ff00aa; }\n", 1],
+          ["unclosed-url-token.css", "@theme { --a: url(\n}\n".repeat(2500) + ".bad { color: #ff00aa; }\n", 1],
+          ["unclosed-url-token-clean.css", "@theme { --a: url(".repeat(2500) + "\n", 0],
+          ["unclosed-url-cprop.css", ".bad { color: #ff00aa; }\n--a: " + "url(".repeat(8000) + "\n", 1],
+          ["unclosed-url-cprop-clean.css", "--a: url(".repeat(8000) + "\n", 0],
+          ["unclosed-quoted-url.css", '"'.concat("url(".repeat(5000), '"\n.bad { color: #ff00aa; }\n'), 1],
+          ["supports-prelude-clean.css", "@supports (color: rgb(255, 0, 170)) { .ok { color: var(--fg); } }\n", 0],
+        ];
+        for (const [fname, body, expStatus] of perfFixtures) {
+          const pDir = join(scratch, `r3-c309-${fname}`);
+          mkdirSync(pDir, { recursive: true });
+          writeFileSync(join(pDir, fname), body);
+          const t0 = performance.now();
+          const res = runGate(perfChecker, pDir);
+          const dt = performance.now() - t0;
+          assert.equal(res.status, expStatus, `C3-09 (${fname}): expected exit ${expStatus}, got ${res.status}: ${res.stdout}`);
+          assert.ok(dt < 5000, `C3-09 (${fname}): expected < 5000ms (O(N)), took ${dt.toFixed(1)}ms`);
+        }
+      }
+
+      // C3-12: --plugin strips UTF-8 BOM from package.json before JSON.parse
+      {
+        const bomPlugRepo = join(scratch, "r3-bom-plug");
+        const bomPlugOut = join(scratch, "r3-bom-plug-out");
+        mkdirSync(bomPlugRepo, { recursive: true });
+        writeFileSync(join(bomPlugRepo, "package.json"), `\uFEFF${JSON.stringify({ name: "@acme/ui-tokens" })}`);
+        const plugFiles = generateGuardrails({ targetDir: bomPlugRepo, outDir: bomPlugOut, plugin: true });
+        const plugManifest = plugFiles.find((f) => f.endsWith("plugin.json"));
+        assert.ok(plugManifest, "C3-12: plugin manifest must be generated");
+        assert.equal(JSON.parse(readFileSync(plugManifest, "utf8")).name, "acme-ui-tokens-ds-plugin", "C3-12: BOM-prefixed package.json#name must drive plugin name");
+
+        const plainPlugRepo = join(scratch, "r3-plain-plug");
+        const plainPlugOut = join(scratch, "r3-plain-plug-out");
+        mkdirSync(plainPlugRepo, { recursive: true });
+        writeFileSync(join(plainPlugRepo, "package.json"), JSON.stringify({ name: "@acme/ui-tokens" }));
+        const plainFiles = generateGuardrails({ targetDir: plainPlugRepo, outDir: plainPlugOut, plugin: true });
+        const plainManifest = plainFiles.find((f) => f.endsWith("plugin.json"));
+        assert.equal(JSON.parse(readFileSync(plainManifest, "utf8")).name, "acme-ui-tokens-ds-plugin", "C3-12 clean control: non-BOM package.json#name matches");
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

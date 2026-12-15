@@ -21,7 +21,7 @@ import {
   rgbHexString,
   wcagContrast,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, decodeSourceBytes, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
@@ -4870,11 +4870,97 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
   return -1;
 }
 
+/**
+ * Single-pass O(N) stack-based brace matcher with per-slice Map caching so unclosed `{` / `${`
+ * loops never degrade to O(N^2) retries.
+ */
+function findBalBraceCached(srcStr, openIdx, maxLimit = srcStr.length, cache = null) {
+  if (openIdx < 0 || srcStr[openIdx] !== "{") return -1;
+  const limit = Math.min(maxLimit, srcStr.length);
+  if (cache) {
+    const hit = cache.get(openIdx);
+    if (hit !== undefined) return hit;
+  }
+  const frames = [{ openIdx, restoreQuote: null, restoreParenStack: [], restoreExprStart: openIdx + 1 }];
+  let q = null;
+  let lastSig = "{";
+  let parenStack = [];
+  let exprStart = openIdx + 1;
+  for (let k = openIdx + 1; k < limit; k++) {
+    const c = srcStr[k];
+    if (q) {
+      if (c === "\\" && k + 1 < limit) {
+        k += quotedEscLen(srcStr, k, limit) - 1;
+        continue;
+      }
+      if (q === "`" && c === "$" && k + 1 < limit && srcStr[k + 1] === "{") {
+        frames.push({
+          openIdx: k + 1,
+          restoreQuote: "`",
+          restoreParenStack: parenStack,
+          restoreExprStart: exprStart,
+        });
+        q = null;
+        lastSig = "{";
+        parenStack = [];
+        exprStart = k + 2;
+        k += 1;
+        continue;
+      }
+      if (c === q || (q !== "`" && c === "\n")) {
+        q = null;
+        lastSig = c;
+      }
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, exprStart);
+    if (reEnd !== -1 && reEnd <= limit) {
+      k = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      q = c;
+    } else if (c === "(") {
+      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 16), k)));
+      lastSig = "(";
+    } else if (c === "{") {
+      frames.push({
+        openIdx: k,
+        restoreQuote: null,
+        restoreParenStack: parenStack,
+        restoreExprStart: exprStart,
+      });
+      lastSig = "{";
+      parenStack = [];
+      exprStart = k + 1;
+    } else if (c === "}") {
+      const closed = frames.pop();
+      if (cache) cache.set(closed.openIdx, k);
+      if (frames.length === 0) return k;
+      q = closed.restoreQuote;
+      lastSig = "}";
+      parenStack = closed.restoreParenStack;
+      exprStart = closed.restoreExprStart;
+    } else if (c === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (!/\s/.test(c)) {
+      lastSig = c;
+    }
+  }
+  if (cache) {
+    for (const f of frames) cache.set(f.openIdx, -1);
+  }
+  return -1;
+}
+
 function maskCssSelectorHeadersInRange(chars, src, start, end, allowJsx = false, baseOffset = 0) {
   let headerStart = start;
   let quote = null;
   let parenDepth = 0;
   let interpSpans = [];
+  let braceCache = null;
+  const jsxHay = allowJsx && end < src.length ? src.slice(0, end) : src;
   const inInterp = (idx) => interpSpans.some(([s0, e0]) => idx >= s0 && idx <= e0);
   for (let i = start; i < end; i++) {
     const ch = src[i];
@@ -4909,7 +4995,9 @@ function maskCssSelectorHeadersInRange(chars, src, start, end, allowJsx = false,
     }
     if (ch === "{") {
       if (i > start && (src[i - 1] === "#" || src[i - 1] === "$")) {
-        const endI = findBalIdx(src, i, "{", "}", end, allowJsx);
+        const endI = allowJsx
+          ? findBalancedDelimEndSimple(jsxHay, i, "{", "}", true)
+          : findBalBraceCached(src, i, end, (braceCache ??= new Map()));
         if (endI !== -1) {
           interpSpans.push([i - 1, endI]);
           i = endI;
@@ -4966,6 +5054,7 @@ function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
   const s = String(src || "");
   const chars = s.split("");
   let quote = null;
+  let braceCache = null;
   let i = 0;
   while (i < s.length) {
     const ch = s[i];
@@ -4979,7 +5068,9 @@ function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
         continue;
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalIdx(s, i + 1, "{", "}", s.length, allowJsx);
+        const endE = allowJsx
+          ? findBalIdx(s, i + 1, "{", "}", s.length, true)
+          : findBalBraceCached(s, i + 1, s.length, (braceCache ??= new Map()));
         if (endE !== -1) {
           maskRangePreservingLines(chars, i, endE + 1);
           i = endE + 1;
@@ -4997,7 +5088,9 @@ function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalIdx(s, i + 1, "{", "}", s.length, allowJsx);
+      const endE = allowJsx
+        ? findBalIdx(s, i + 1, "{", "}", s.length, true)
+        : findBalBraceCached(s, i + 1, s.length, (braceCache ??= new Map()));
       if (endE !== -1) {
         i = endE + 1;
         continue;
@@ -5886,11 +5979,12 @@ function extractHtmlStyleValForSpacing(valStr) {
   const v = String(valStr || "");
   if (!v.includes("{")) return v;
   const parts = [];
+  let braceCache = null;
   let i = 0;
   let segStart = 0;
   while (i < v.length) {
     if (v[i] === "{") {
-      const endB = findBalIdx(v, i, "{", "}");
+      const endB = findBalBraceCached(v, i, v.length, (braceCache ??= new Map()));
       if (endB !== -1) {
         if (i > segStart) parts.push(v.slice(segStart, i));
         const exprBranches = extractSpacingValueBranches(v.slice(i + 1, endB));
@@ -5913,6 +6007,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
   const outerStrSpans = computeMarkupJsOuterStringSpans(s, scanOptions, effMarkupCtx);
   const outerStrMerged = mergeSortedSpans(outerStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
   const isInsideOuterString = (idx) => hasSortedSpanAt(outerStrMerged, idx);
+  let braceCache = null;
   for (const m of s.matchAll(/(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g)) {
     if (isInsideOuterString(m.index) || !isValidJsObjKeyPos(s, m.index, scanOptions, effMarkupCtx)) continue;
     let j = m.index + m[0].length;
@@ -5930,7 +6025,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
           continue;
         }
         if (q === "`" && c === "$" && j + 1 < s.length && s[j + 1] === "{") {
-          const se = findBalIdx(s, j + 1, "{", "}");
+          const se = findBalBraceCached(s, j + 1, s.length, (braceCache ??= new Map()));
           if (se !== -1) {
             j = se + 1;
             lastSig = "}";
@@ -8739,7 +8834,9 @@ export function scanTargetFilesWorker({ targetPath, scope, files, next, boundedR
   const readText = (absPath, maxBytes) => {
     try {
       const fst = statSync(absPath);
-      return fst.isFile() && (maxBytes <= 0 || fst.size <= maxBytes) ? readFileSync(absPath, "utf8") : null;
+      if (!fst.isFile() || (maxBytes > 0 && fst.size > maxBytes)) return null;
+      const decoded = decodeSourceBytes(readFileSync(absPath));
+      return typeof decoded === "string" ? decoded.replace(/^\uFEFF/, "") : null;
     } catch {
       return null;
     }
@@ -8773,7 +8870,13 @@ export function scanTarget(targetPath, options = {}) {
     typeof rawMaxCodeBytes === "number" && Number.isFinite(rawMaxCodeBytes) && rawMaxCodeBytes >= 0 ? rawMaxCodeBytes : 0;
   const readText = (absPath, maxBytes = 10_000_000) => {
     if (typeof options.readText === "function") {
-      return options.readText(absPath, maxBytes);
+      let r = options.readText(absPath, maxBytes);
+      if (typeof r === "string" && (r.includes("\u0000") || r.charCodeAt(0) === 0xfffd)) {
+        try {
+          r = decodeSourceBytes(readFileSync(absPath));
+        } catch {}
+      }
+      return typeof r === "string" ? r.replace(/^\uFEFF/, "") : r;
     }
     if (maxBytes > 0) {
       let fst = null;
@@ -8784,7 +8887,8 @@ export function scanTarget(targetPath, options = {}) {
       }
       if (fst && (!fst.isFile() || fst.size > maxBytes)) return null;
     }
-    return readFileSync(absPath, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(absPath));
+    return typeof decoded === "string" ? decoded.replace(/^\uFEFF/, "") : null;
   };
   const readCodeText = (absPath) => {
     const limit = effectiveMaxCodeBytes > 0 ? effectiveMaxCodeBytes : explicitUnlimited ? 0 : 10_000_000;
@@ -8826,12 +8930,34 @@ export function scanTarget(targetPath, options = {}) {
       return null;
     }
   };
+  const canonClosestPath = (p) => {
+    let cur = resolve(p);
+    const tail = [];
+    while (!existsSync(cur)) {
+      const par = dirname(cur);
+      if (par === cur) return cur;
+      tail.unshift(basename(cur));
+      cur = par;
+    }
+    const r = safeReal(cur) || cur;
+    return tail.length ? join(r, ...tail) : r;
+  };
+  const canonParentPath = (p) => {
+    const abs = resolve(p);
+    const d = safeReal(dirname(abs));
+    return d ? join(d, basename(abs)) : abs;
+  };
   const cfgIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
   const cfgBaseDir = options.config?.path ? dirname(options.config.path) : st.isFile() ? dirname(targetRoot) : targetRoot;
+  const cfgBaseDirReal = canonClosestPath(cfgBaseDir);
   const isConfigIgnoredAbs = (absPath) => {
     if (!cfgIgnorePred || !absPath) return false;
     const relCfg = relative(cfgBaseDir, absPath).replace(/\\/g, "/");
-    return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg));
+    if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnorePred(relCfg)) {
+      return true;
+    }
+    const relReal = relative(cfgBaseDirReal, canonParentPath(absPath)).replace(/\\/g, "/");
+    return Boolean(relReal && relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal) && cfgIgnorePred(relReal));
   };
   const normKey = (p) => (ciFsGlobal ? p.toLowerCase() : p);
 
@@ -8893,12 +9019,13 @@ export function scanTarget(targetPath, options = {}) {
           try {
             const rawJsonText = readText(full, 2_000_000);
             if (typeof rawJsonText === "string") {
-              const ev = hasDesignTokenEvidence(rawJsonText);
+              const cleanJsonText = rawJsonText.replace(/^\uFEFF/, "");
+              const ev = hasDesignTokenEvidence(cleanJsonText);
               if (isSoftAuthWordJson ? ev.dtcg : ev.valid) foundTokens.push({ path: full, relForMode: rel });
               else {
                 // A4: a token-named file that does not parse is reported, not dropped as "no tokens here".
                 try {
-                  JSON.parse(rawJsonText);
+                  JSON.parse(cleanJsonText);
                 } catch (parseErr) {
                   invalidTokenFiles.push({ path: rel, reason: `invalid-json (${String(parseErr.message).slice(0, 80)})` });
                 }
@@ -9139,7 +9266,8 @@ export function scanTarget(targetPath, options = {}) {
     try {
       const rawTokText = readText(tf, 5_000_000);
       if (typeof rawTokText !== "string") continue;
-      const json = JSON.parse(rawTokText);
+      const cleanTokText = rawTokText.replace(/^\uFEFF/, "");
+      const json = JSON.parse(cleanTokText);
       if (!json || typeof json !== "object" || Array.isArray(json)) continue;
       const flat = flattenTokensFromExpanded(json, []);
       if (flat.length === 0 && !hasExtendsDirective(json)) {
@@ -10179,6 +10307,7 @@ export function scanTarget(targetPath, options = {}) {
             if (lowerCf.endsWith(".svelte") && val.includes("{")) {
               let si = 0;
               let cssQ = null;
+              let valBraceCache = null;
               while (si < val.length) {
                 const ch = val[si];
                 if (cssQ) {
@@ -10189,7 +10318,7 @@ export function scanTarget(targetPath, options = {}) {
                     continue;
                   }
                   if (ch === "{") {
-                    const eb = findBalIdx(val, si, "{", "}", val.length, false);
+                    const eb = findBalBraceCached(val, si, val.length, (valBraceCache ??= new Map()));
                     if (eb !== -1) {
                       si = eb + 1;
                       continue;
@@ -10208,7 +10337,7 @@ export function scanTarget(targetPath, options = {}) {
                   continue;
                 }
                 if (ch === "{") {
-                  const eb = findBalIdx(val, si, "{", "}", val.length, false);
+                  const eb = findBalBraceCached(val, si, val.length, (valBraceCache ??= new Map()));
                   if (eb !== -1) {
                     si = eb + 1;
                     continue;
@@ -11885,15 +12014,19 @@ export function scanTarget(targetPath, options = {}) {
       const vendoredCandidates = [];
       for (const cf of c5Files) {
         const r = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
-        if (analyzedRelSet.has(r)) vendoredCandidates.push({ rel: r, full: cf });
+        if (analyzedRelSet.has(r)) vendoredCandidates.push({ rel: r, full: canonParentPath(cf) });
       }
       for (const te of tokenJsonEntries) {
         const r = st.isDirectory() ? relative(resolved, te.path).replace(/\\/g, "/") : basename(te.path);
-        vendoredCandidates.push({ rel: r, full: te.path });
+        vendoredCandidates.push({ rel: r, full: canonParentPath(te.path) });
       }
+      const vendoredConfig = options.config?.path
+        ? { ...options.config, path: canonParentPath(options.config.path) }
+        : options.config || null;
+      const vendoredConfigBaseRaw = st.isDirectory() ? targetRoot : dirname(targetRoot);
       vendoredMap = detectVendoredFiles(vendoredCandidates, {
-        config: options.config || null,
-        configBaseDir: st.isDirectory() ? targetRoot : dirname(targetRoot),
+        config: vendoredConfig,
+        configBaseDir: canonClosestPath(vendoredConfigBaseRaw),
       });
       if (vendoredMap.size > 0) {
         const vendoredRes = applyVendoredDemotion(finalCiActive, vendoredMap, { config: options.config || null });
@@ -12170,7 +12303,11 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
     }
     let json;
     try {
-      json = JSON.parse(readFileSync(absRoot, "utf8"));
+      const decoded = decodeSourceBytes(readFileSync(absRoot));
+      if (typeof decoded !== "string") {
+        throw new Error("Binary or unreadable content.");
+      }
+      json = JSON.parse(decoded.replace(/^\uFEFF/, ""));
     } catch (err) {
       throw new Error(`Invalid JSON in token file ${absRoot}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -12241,7 +12378,9 @@ function collectDtcgEntriesForExport(absRoot, opts = {}) {
       try {
         const fst = statSync(full);
         if (!fst.isFile() || fst.size > 5_000_000) return;
-        const rawText = readFileSync(full, "utf8");
+        const decoded = decodeSourceBytes(readFileSync(full));
+        if (typeof decoded !== "string") return;
+        const rawText = decoded.replace(/^\uFEFF/, "");
         const ev = hasDesignTokenEvidence(rawText);
         if (isSoftAuthWordJson ? ev.dtcg : ev.valid) {
           const parsedJson = JSON.parse(rawText);
@@ -13076,6 +13215,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
 
   // Format: iOS Swift
   if (cleanFmt === "ios-swift") {
+    const quoteSwiftString = (str) =>
+      JSON.stringify(str).replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => `\\u{${hex.toUpperCase()}}`);
     const emitSwiftDecl = (ent, mode, usedLower, indent = "    ") => {
       const ident = allocSwiftIdent(ent.basePath, usedLower);
       const tLow = typeof ent.type === "string" ? ent.type.toLowerCase() : "";
@@ -13120,8 +13261,8 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       if ((tLow === "number" || tLow === "opacity") && typeof ent.value === "number" && Number.isFinite(ent.value)) {
         return `${indent}public static let ${ident}: Double = ${fmtSwiftCgFloat(ent.value)}`;
       }
-      const strVal = formatCssVal(ent.value, ent.type, mode);
-      return `${indent}public static let ${ident}: String = ${JSON.stringify(strVal)}`;
+      const strVal = lineSafeVal(ent, mode);
+      return `${indent}public static let ${ident}: String = ${quoteSwiftString(strVal)}`;
     };
 
     const usedLightSwift = new Set();
@@ -13554,19 +13695,20 @@ function main() {
 
   try {
     const cleanCliScope = values.scope !== undefined ? values.scope.trim() : undefined;
-    const configTarget = resolvedScopeReal || targetRoot;
+    const realTargetRoot = (realpathSync.native || realpathSync)(targetRoot);
+    const configTarget = resolvedScopeReal || realTargetRoot;
     const cfg = loadEffectiveConfig(configTarget, {
       configPath: values.config !== undefined ? resolve(values.config) : null,
-      fallbackDir: targetRoot,
+      fallbackDir: realTargetRoot,
     });
-    const rootCfg = configTarget !== targetRoot ? loadConfig(targetRoot) : null;
+    const rootCfg = configTarget !== realTargetRoot ? loadConfig(realTargetRoot) : null;
     const waiverCustomRules = [
       ...(Array.isArray(cfg?.customRules) ? cfg.customRules : []),
       ...(Array.isArray(rootCfg?.customRules) ? rootCfg.customRules : []),
     ];
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     syncCustomRules(cfg);
-    const waivers = loadWaivers(configTarget, waiverOpts) || (configTarget !== targetRoot ? loadWaivers(targetRoot, waiverOpts) : null);
+    const waivers = loadWaivers(configTarget, waiverOpts) || (configTarget !== realTargetRoot ? loadWaivers(realTargetRoot, waiverOpts) : null);
     const reqProfile = values.profile !== undefined ? assertGateProfile(String(values.profile)) : undefined;
     const reqRuleSet = values["rule-set"] !== undefined ? parseRuleSet(String(values["rule-set"])) : null;
     const reqMaxBytes = values["max-file-size"] !== undefined ? Number(values["max-file-size"]) : undefined;

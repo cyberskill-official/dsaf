@@ -2325,6 +2325,50 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.equal(c04Cli.status, 0, `C-04: CLI must exit 0 on waived custom/* rule, got ${c04Cli.status}: ${c04Cli.stderr}`);
       const c04Doc = JSON.parse(c04Cli.stdout);
       assert.equal(c04Doc.ciGate.waived, 1, "C-04: custom/* central waiver must waive the finding");
+
+      // C3-02: CLI --scope merges root customRules for waiver validation while keeping syncCustomRules scoped
+      const c302Dir = join(scratch, "c3-02-scoped-custom-waiver");
+      mkdirSync(join(c302Dir, ".dsaf"), { recursive: true });
+      mkdirSync(join(c302Dir, "sub"), { recursive: true });
+      writeFileSync(
+        join(c302Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-opacity", message: "Avoid opacity.", level: "warn", declaration: { property: "opacity" } }] })
+      );
+      writeFileSync(join(c302Dir, "sub/dsaf.config.json"), JSON.stringify({}));
+      writeFileSync(
+        join(c302Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-opacity", files: ["sub/app.css"], reason: "Scoped migration pending for opacity tokens", owner: "ui" }] })
+      );
+      writeFileSync(join(c302Dir, "sub/app.css"), ".a { opacity: 0.5; }\n");
+      const c302Cli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c302Dir, "--scope", "sub", "--json"], { encoding: "utf8" });
+      assert.equal(c302Cli.status, 0, `C3-02: CLI --scope must validate waivers against root customRules: ${c302Cli.stderr}`);
+      const c302Doc = JSON.parse(c302Cli.stdout);
+      assert.equal(c302Doc.passed, true);
+      assert.equal(c302Doc.ciFindings.some((f) => f.ruleId === "custom/no-opacity"), false, "C3-02: syncCustomRules stays scoped to sub");
+
+      // C3-02 negative control: genuinely unknown rule in waiver still fails with exit 2
+      writeFileSync(
+        join(c302Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/unknown-rule", files: ["sub/app.css"], reason: "Should reject unknown rule id", owner: "ui" }] })
+      );
+      const c302Bad = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c302Dir, "--scope", "sub", "--json"], { encoding: "utf8" });
+      assert.equal(c302Bad.status, 2, "C3-02 clean control: unknown rule id in waiver under --scope still exits 2");
+
+      // C3-10: CLI flag / parseArgs errors escape ANSI and control characters on stderr
+      for (const args of [
+        [c04Dir, "--format", "bad\x1b[31mfmt\n::error::inj"],
+        [c04Dir, "extra\x1b[31mpos"],
+        [c04Dir, "--scope", "--help\x1b[31m"],
+        [c04Dir, "--ratchet-tolerance", "bad\x1b[31m"],
+        [c04Dir, "--max-accent-area", "bad\x1b[31m"],
+        [c04Dir, "--prefix", "--json\x1b[31m"],
+        [`--bad\x1b[31mflag`],
+      ]) {
+        const res = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), ...args], { encoding: "utf8" });
+        assert.equal(res.status, 2, `C3-10: expected exit 2 for ${JSON.stringify(args)}`);
+        assert.equal(res.stderr.includes("\x1b"), false, `C3-10: stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
+        assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: stderr must escape newlines");
+      }
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });

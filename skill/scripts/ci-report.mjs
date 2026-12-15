@@ -1746,17 +1746,38 @@ export function readVendoredHead(absPath) {
  * merge base, or that is new, is listed with `gated: true` and is not demoted (markVendoredInDiff): a marker cannot
  * exempt the change that adds it.
  */
+function canonicalizePathWithAncestor(targetP) {
+  const abs = resolve(targetP);
+  const realOf = (x) => (realpathSync.native || realpathSync)(x);
+  try {
+    return realOf(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    for (;;) {
+      const par = dirname(cur);
+      if (!par || par === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = par;
+      try {
+        return join(realOf(cur), ...tail);
+      } catch {}
+    }
+  }
+}
+
 export function detectVendoredFiles(files, { config = null, configBaseDir = null, readHead = readVendoredHead, changedLines = null } = {}) {
   const out = new Map();
   if (!Array.isArray(files) || config?.gateVendored === true) return out;
   const globs = Array.isArray(config?.vendored) ? config.vendored : [];
   const byGlob = globs.length > 0 ? globs.map((g) => ({ g, match: ignoreMatcher({ ignores: [g] }) })) : [];
   const cfgDir = config?.path ? dirname(config.path) : configBaseDir ? resolve(configBaseDir) : null;
+  const canonCfgDir = byGlob.length > 0 && cfgDir ? canonicalizePathWithAncestor(cfgDir) : null;
   for (const f of files) {
     const rel = String(f?.rel ?? "").replace(/\\/g, "/");
     if (!rel || out.has(rel)) continue;
     if (byGlob.length > 0 && f.full) {
-      const relCfg = cfgDir ? relative(cfgDir, f.full).replace(/\\/g, "/") : rel;
+      const relCfg = canonCfgDir ? relative(canonCfgDir, canonicalizePathWithAncestor(f.full)).replace(/\\/g, "/") : rel;
       if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg)) {
         const hit = byGlob.find((x) => x.match(relCfg));
         if (hit) {
@@ -5875,6 +5896,8 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
   const templateBraceStack = [];
   const parenStack = [];
   const scanCloseParenCtrl = new Map();
+  let failedCssUrlTop = null;
+  let interpCloseCache = null;
   const isInOpenMarkupAt = createOpenMarkupCursor(s, chars, optObj, strAt);
   while (i < s.length) {
     if (!quote && (scriptBodyStarts.has(i) || (!isCssOnlyScan && i > 0 && s[i - 1] === ">" && isInOpenMarkupAt.isScriptBodyStart(i)))) {
@@ -6206,31 +6229,60 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
         if (k < s.length && s[k] !== '"' && s[k] !== "'" && s[k] !== ")") {
           let j = k;
           let validCssUrl = true;
+          let segStart = k;
+          let topRanges = null;
+          let scannedTopChars = 0;
           while (j < s.length && s[j] !== ")" && !/\s/.test(s[j])) {
+            if (failedCssUrlTop && failedCssUrlTop[j]) {
+              validCssUrl = false;
+              break;
+            }
             if ((s[j] === "#" || s[j] === "$") && s[j + 1] === "{") {
-              let id = 1;
-              let iq = null;
-              let jp = j + 2;
-              while (jp < s.length && id > 0) {
-                const uc = s[jp];
-                if (iq) {
-                  if (uc === "\\" && jp + 1 < s.length) jp += quotedEscLen(s, jp, s.length);
-                  else {
-                    if (uc === iq || (iq !== "`" && uc === "\n")) iq = null;
-                    jp++;
+              scannedTopChars += j - segStart + 1;
+              if (!topRanges) topRanges = [];
+              topRanges.push(segStart, j + 1);
+              const openBraceIdx = j + 1;
+              let nextJp = interpCloseCache ? interpCloseCache.get(openBraceIdx) : undefined;
+              if (nextJp === undefined) {
+                const stack = [openBraceIdx];
+                const popped = [];
+                let iq = null;
+                let jp = j + 2;
+                while (jp < s.length && stack.length > 0) {
+                  const uc = s[jp];
+                  if (iq) {
+                    if (uc === "\\" && jp + 1 < s.length) jp += quotedEscLen(s, jp, s.length);
+                    else {
+                      if (uc === iq || (iq !== "`" && uc === "\n")) iq = null;
+                      jp++;
+                    }
+                    continue;
                   }
-                  continue;
+                  if (uc === '"' || uc === "'" || uc === "`") iq = uc;
+                  else if (uc === "{") stack.push(jp);
+                  else if (uc === "}") {
+                    const matchedOpen = stack.pop();
+                    popped.push(matchedOpen, jp + 1);
+                  }
+                  jp++;
                 }
-                if (uc === '"' || uc === "'" || uc === "`") iq = uc;
-                else if (uc === "{") id++;
-                else if (uc === "}") id--;
-                jp++;
+                nextJp = stack.length === 0 ? jp : -1;
+                if (nextJp === -1 || jp - (j + 2) > 64) {
+                  if (!interpCloseCache) interpCloseCache = new Map();
+                  for (let pi = 0; pi < popped.length; pi += 2) {
+                    interpCloseCache.set(popped[pi], popped[pi + 1]);
+                  }
+                  for (const unclosedOpen of stack) {
+                    interpCloseCache.set(unclosedOpen, -1);
+                  }
+                }
               }
-              if (id !== 0) {
+              if (nextJp === -1) {
                 validCssUrl = false;
                 break;
               }
-              j = jp;
+              j = nextJp;
+              segStart = j;
               continue;
             }
             if (s.startsWith("/*", j) || s[j] === "{" || s[j] === "}" || s[j] === '"' || s[j] === "'") {
@@ -6239,11 +6291,26 @@ function scanCommentsPreservingLinesCore(raw, collectTokens = false, collectStri
             }
             j++;
           }
+          const topEnd = j;
+          if (topEnd > segStart) {
+            scannedTopChars += topEnd - segStart;
+          }
           while (validCssUrl && j < s.length && /\s/.test(s[j])) j++;
           if (validCssUrl && j < s.length && s[j] === ")") {
             i = j + 1;
             lastSig = ")";
             continue;
+          }
+          if (scannedTopChars > 0 && (failedCssUrlTop || scannedTopChars >= 64)) {
+            if (!failedCssUrlTop) failedCssUrlTop = new Uint8Array(s.length);
+            if (topRanges) {
+              for (let ri = 0; ri < topRanges.length; ri += 2) {
+                failedCssUrlTop.fill(1, topRanges[ri], topRanges[ri + 1]);
+              }
+            }
+            if (topEnd > segStart) {
+              failedCssUrlTop.fill(1, segStart, topEnd);
+            }
           }
         }
       }
