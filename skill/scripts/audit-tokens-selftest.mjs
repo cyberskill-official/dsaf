@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
+import { tokenFixPositionVerdicts } from "./token-fix.mjs";
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -29,6 +30,7 @@ export function runSelfTest({
   extractAtThemeVars,
   extractSpacingValueBranches,
   flattenTokens,
+  findProjectConfigFiles,
   notAnalysedLine,
   parseCssColorToRgba,
   parseCssColorToSpaceColor,
@@ -6755,6 +6757,242 @@ export function runSelfTest({
         r20ScanFloor.ciFindings.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
         true,
         "R20-ENG-M1: promoted floor rule emits dsaf/floor-waiver-rejected"
+      );
+
+      // R1-analyzers: S-08, S-40, S-41, S-42, S-43, S-44, S-45, S-46, S-85, S-86, S-87, S-88, S-92, C-04
+      // S-08: "$type": "constructor" must not throw via Object.prototype lookup on DTCG_COMPOSITE_CHECKS
+      const s08File = join(r20TokDir, "s08-constructor.tokens.json");
+      writeFileSync(s08File, JSON.stringify({ a: { $type: "constructor", $value: "#fff" } }));
+      const s08Res = scanTarget(s08File);
+      assert.equal(s08Res.dtcg.tokenCount, 1, "S-08: $type 'constructor' must scan cleanly without TypeError");
+      assert.equal(s08Res.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-invalid-composite"), false);
+
+      // S-41: JSON Pointer sub-path type resolution + $ref inside composite sub-fields
+      const s41File = join(r20TokDir, "s41-ptr-subpath.tokens.json");
+      writeFileSync(
+        s41File,
+        JSON.stringify({
+          dur: { $type: "duration", $value: "200ms" },
+          borderBase: { $type: "border", $value: { color: "#112233", width: "2px", style: "solid" } },
+          shadowBase: { $type: "shadow", $value: [{ color: "#112233", offsetX: "0px", offsetY: "1px", blur: "2px", spread: "0px" }] },
+          colObj: { $type: "color", $value: { colorSpace: "srgb", components: [0.1, 0.2, 0.3], alpha: 0.5 } },
+          copyColor: { $type: "color", $ref: "#/borderBase/$value/color" },
+          shadowColor: { $type: "color", $ref: "#/shadowBase/$value/0/color" },
+          refAlphaField: { $type: "number", $ref: "#/colObj/$value/alpha" },
+          badSubPtrType: { $type: "duration", $ref: "#/borderBase/$value/color" },
+          goodCompositeSubRef: { $type: "border", $value: { color: { $ref: "#/borderBase/$value/color" }, width: "2px", style: "solid" } },
+          badCompositeSubRef: { $type: "border", $value: { color: { $ref: "#/dur/$value" }, width: "2px", style: "solid" } },
+        })
+      );
+      const s41Res = scanTarget(s41File);
+      const s41MismatchPaths = s41Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-type-mismatch").map((f) => f.message);
+      assert.equal(s41MismatchPaths.length, 1, `S-41: only badSubPtrType must emit dtcg-type-mismatch: ${JSON.stringify(s41MismatchPaths)}`);
+      assert.ok(s41MismatchPaths[0].includes("badSubPtrType"), "S-41: duration -> border.$value.color must fail type_mismatch");
+      const s41CompositeMsgs = s41Res.ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-composite").map((f) => f.message);
+      assert.equal(s41CompositeMsgs.length, 1, `S-41: only badCompositeSubRef must emit dtcg-invalid-composite: ${JSON.stringify(s41CompositeMsgs)}`);
+      assert.ok(s41CompositeMsgs[0].includes("badCompositeSubRef"), "S-41: composite sub-field $ref type mismatch must fail");
+
+      // S-42: validateDtcgTokens checks $extensions.mode override values & alias target types
+      const s42Res = validateDtcgTokens({
+        dimensionToken: { $type: "dimension", $value: "8px" },
+        palette: { dark: { $type: "color", $value: "#0f172a" } },
+        fg: { $type: "color", $value: "#ffffff", $extensions: { mode: { dark: "not-a-color", hc: "{dimensionToken}", ok: "{palette.dark}" } } },
+      });
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "dark" && v.type === "invalid_color"),
+        true,
+        "S-42: invalid color inside $extensions.mode must emit invalid_color"
+      );
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "hc" && v.type === "type_mismatch"),
+        true,
+        "S-42: mismatched alias inside $extensions.mode must emit type_mismatch"
+      );
+      assert.equal(
+        s42Res.valueIssues.some((v) => v.path === "fg" && v.mode === "ok"),
+        false,
+        "S-42: valid color alias inside $extensions.mode must pass"
+      );
+
+      // S-43: color-object {alias}/$ref in components & alpha resolve in resolveColorRgba and exportDtcgTokens
+      const s43File = join(r20TokDir, "s43-color-alias.tokens.json");
+      writeFileSync(
+        s43File,
+        JSON.stringify({
+          l: { $type: "number", $value: 0.98 },
+          ch: { $type: "number", $value: 0.5 },
+          surface: { $type: "color", $value: "#ffffff" },
+          text: { primary: { $type: "color", $value: { colorSpace: "oklch", components: ["{l}", 0.01, 250], alpha: "{ch}" } } },
+        })
+      );
+      const s43Res = scanTarget(s43File);
+      assert.equal(s43Res.dtcgModes.contrast.pairsEvaluated, 1, "S-43: oklch color object with {alias} component must evaluate contrast");
+      assert.equal(s43Res.dtcgModes.contrast.wcagFailures, 1, "S-43: low-contrast alias oklch color must fail WCAG contrast");
+      assert.equal(s43Res.drift.repoScales.colors, 2, "S-43: resolved color object must join repoScales.colors");
+      const s43Swift = exportDtcgTokens(s43File, "ios-swift");
+      assert.ok(s43Swift.includes("alpha: 0.5"), `S-43: exportDtcgTokens ios-swift must preserve resolved alpha alias: ${s43Swift}`);
+
+      // S-44 & S-85: dtcg export preserves $root + siblings, and subTypeMap guards prototype keys
+      const s44Export = JSON.parse(
+        exportDtcgTokens(
+          {
+            color: { $type: "color", $root: { $value: "#ff0000" }, hover: { $value: "#cc0000" } },
+            brand: { $type: "color", hover: { $value: "#0000cc" }, $root: { $value: "#0000ff" } },
+          },
+          "dtcg"
+        )
+      );
+      assert.equal(s44Export.color.$root.$value, "#ff0000", "S-44: $root before sibling must be preserved");
+      assert.equal(s44Export.color.hover.$value, "#cc0000", "S-44: sibling after $root must be preserved");
+      assert.equal(s44Export.brand.$root.$value, "#0000ff", "S-44: $root after sibling must be preserved");
+      assert.equal(s44Export.brand.hover.$value, "#0000cc", "S-44: sibling before $root must not be overwritten");
+      const s85Swift = exportDtcgTokens(
+        {
+          typo: { $type: "typography", $value: { fontFamily: "Inter", fontSize: "16px", fontWeight: 400, letterSpacing: "0px", lineHeight: 1.5, toString: 100 } },
+        },
+        "ios-swift"
+      );
+      assert.ok(s85Swift.includes('typoFontSize: CGFloat = 16.0') && !s85Swift.includes("[native code]"), "S-85: subTypeMap lookup must use hasOwn");
+
+      // S-45: multiline @apply + @theme 0/clamp/named-color/var values in findTailwindThemeContractGaps
+      const s45Dir = join(r20TokDir, "s45-tw-contract");
+      mkdirSync(s45Dir, { recursive: true });
+      writeFileSync(
+        join(s45Dir, "app.css"),
+        [
+          ":root { --pal-blue: #1d4ed8; }",
+          "@theme {",
+          "  --gutter: 0;",
+          "  --fluid: clamp(1rem, 2vw, 2rem);",
+          "  --red-name: red;",
+          "  --pal-ref: var(--pal-blue);",
+          "  --color-valid: #16a34a;",
+          "}",
+          ".btn {",
+          "  @apply",
+          "    p-missing",
+          "    rounded-missing",
+          "    gap-gutter",
+          "    p-fluid",
+          "    bg-red-name",
+          "    bg-pal-ref",
+          "    bg-valid;",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const s45Msgs = scanTarget(s45Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").map((f) => f.message);
+      assert.equal(s45Msgs.some((m) => m.includes("p-missing")), true, "S-45: multiline @apply p-missing must fire");
+      assert.equal(s45Msgs.some((m) => m.includes("rounded-missing")), true, "S-45: multiline @apply rounded-missing must fire");
+      assert.equal(s45Msgs.some((m) => m.includes("--gutter")), true, "S-45: @theme 0 must classify as length");
+      assert.equal(s45Msgs.some((m) => m.includes("--fluid")), true, "S-45: @theme clamp() must classify as length");
+      assert.equal(s45Msgs.some((m) => m.includes("--red-name")), true, "S-45: @theme named color must classify as color");
+      assert.equal(s45Msgs.some((m) => m.includes("--pal-ref")), true, "S-45: @theme var(--pal-blue) must classify as color");
+      assert.equal(s45Msgs.some((m) => m.includes("bg-valid")), false, "S-45: valid @theme --color-valid must stay clean");
+
+      // S-46: .mdx scanning parity & off-grid-spacing var() fallback masking
+      const s46Dir = join(r20TokDir, "s46-mdx-var");
+      mkdirSync(s46Dir, { recursive: true });
+      writeFileSync(
+        join(s46Dir, "doc.mdx"),
+        "# Heading\n\n```css\n.ignored { color: #abcdef !important; padding: 13px; }\n```\n\n<div style=\"color: #ff0000 !important; padding: var(--pad, 13px);\" className=\"text-[#123456] p-[13px]\" />\n"
+      );
+      writeFileSync(join(s46Dir, "style.css"), ".ok { padding: var(--pad, 13px); }\n.bad { padding: var(--pad, 13px) 7px; }\n");
+      const s46Res = scanTarget(s46Dir);
+      assert.equal(s46Res.ciFindings.active.filter((f) => f.file === "doc.mdx").length, 4, "S-46: doc.mdx must report #ff0000, !important, text-[#123456], p-[13px] while skipping fenced code & var() fallback");
+      const s46Spacing = s46Res.ciFindings.active.filter((f) => f.file === "style.css" && f.ruleId === "dsaf/off-grid-spacing");
+      assert.equal(s46Spacing.length, 1, "S-46: padding: var(--pad, 13px) must stay clean while 7px still fires");
+      assert.ok(s46Spacing[0].message.includes("7px"), "S-46: non-var spacing 7px must still fire");
+
+      // S-86: token-fix SCSS // comments in property header & var() fallback on same line
+      const s86Verdicts = tokenFixPositionVerdicts(
+        ".a {\n  border-color // note: todo\n    : #ff0000;\n  color: var(--x, #112233); background: #112233;\n}\n",
+        "a.scss",
+        [
+          { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } },
+          { line: 4, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#112233" } },
+        ]
+      );
+      assert.equal([...s86Verdicts.values()].every((v) => v.safe === true), true, "S-86: SCSS // comment and var() fallback on same line must both pinpoint cleanly");
+
+      // S-87: findProjectConfigFiles refuses symlinked configs escaping git root
+      const s87Out = join(r20TokDir, "s87-outside");
+      const s87Repo = join(r20TokDir, "s87-repo");
+      mkdirSync(s87Out, { recursive: true });
+      mkdirSync(join(s87Repo, ".git"), { recursive: true });
+      writeFileSync(join(s87Out, "tw.js"), "module.exports = {};\n");
+      symlinkSync(join(s87Out, "tw.js"), join(s87Repo, "tailwind.config.js"));
+      writeFileSync(join(s87Repo, "postcss.config.js"), "module.exports = {};\n");
+      const s87Found = findProjectConfigFiles(s87Repo);
+      assert.equal(s87Found.tailwind.length, 0, "S-87: symlinked tailwind.config.js outside git root must be skipped");
+      assert.equal(s87Found.postcss.length, 1, "S-87: regular in-repo postcss.config.js must be kept");
+
+      // S-88: dtcg-invalid-name fires on $type + $Value typo and $value: null files
+      const s88Typo = join(r20TokDir, "s88-typo.tokens.json");
+      writeFileSync(s88Typo, JSON.stringify({ space: { $type: "dimension", "bad.key": { $Value: "16px" } } }));
+      assert.equal(scanTarget(s88Typo).ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-name").length, 2, "S-88: $type + $Value file must report invalid names");
+      const s88Null = join(r20TokDir, "s88-null.tokens.json");
+      writeFileSync(s88Null, JSON.stringify({ space: { $type: "dimension", "bad.key": { $value: null } } }));
+      assert.equal(scanTarget(s88Null).ciFindings.active.filter((f) => f.ruleId === "dsaf/dtcg-invalid-name").length, 1, "S-88: $value: null file must report invalid names");
+
+      // S-92: component font-size var excluded from repoScales.fontSizes & css-template boxMinPx recorded
+      const s92Dir = join(r20TokDir, "s92-scales");
+      mkdirSync(s92Dir, { recursive: true });
+      writeFileSync(
+        join(s92Dir, "tokens.css"),
+        ":root {\n  --font-size-sm: 12px;\n  --font-size-md: 16px;\n  --font-size-lg: 20px;\n  --card-font-size: 13px;\n  --radius-sm: 4px;\n  --radius-md: 8px;\n}\n"
+      );
+      writeFileSync(
+        join(s92Dir, "Card.tsx"),
+        "import styled from 'styled-components';\nexport const Card = styled.div`font-size: 13px; width: 24px; height: 24px; border-radius: 12px;`;\n"
+      );
+      const s92Res = scanTarget(s92Dir);
+      const s92Font = s92Res.ciFindings.active.find((f) => f.ruleId === "dsaf/off-scale-font-size");
+      assert.equal(s92Font?.scaleClass, "near", "S-92: --card-font-size must not match repoScales.fontSizes as exact");
+      assert.equal(s92Res.ciFindings.active.some((f) => f.ruleId === "dsaf/off-scale-radius"), false, "S-92: styled.div 24x24 pill border-radius: 12px must not fire off-scale-radius");
+
+      // S-40 & C-04: standalone applyGatePolicy + CLI vendored demotion, --gate-vendored, locked gateVendored, custom/* central waiver
+      const s40Dir = join(r20TokDir, "s40-vendored-c04");
+      mkdirSync(join(s40Dir, "src/thirdparty"), { recursive: true });
+      mkdirSync(join(s40Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(s40Dir, "src/thirdparty/vendor.css"), ".v { color: #ff0000 !important; }\n");
+      writeFileSync(join(s40Dir, "src/gen.css"), "/* @generated */\n.g { color: #00ff00 !important; }\n");
+      writeFileSync(join(s40Dir, "src/app.css"), ".a { margin-left: 4px; color: #112233; }\n");
+      writeFileSync(
+        join(s40Dir, "dsaf.config.json"),
+        JSON.stringify({
+          vendored: ["src/thirdparty/**"],
+          gateVendored: false,
+          trustVendoredMarkers: true,
+          profile: "strict",
+          customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No margin-left" }],
+        })
+      );
+      writeFileSync(
+        join(s40Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/app.css"], owner: "eng", reason: "Approved custom rule waiver" }] })
+      );
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const s40Cli = spawnSync(process.execPath, [tokCliPath, s40Dir, "--json"], { encoding: "utf8" });
+      assert.equal(s40Cli.status, 0, `S-40/C-04 CLI must succeed: ${s40Cli.stderr}`);
+      const s40Json = JSON.parse(s40Cli.stdout);
+      assert.equal(s40Json.files?.vendoredCount, 2, "S-40: standalone tokens CLI must report vendoredCount");
+      assert.equal(
+        s40Json.ciFindings.active.filter((f) => f.file === "src/thirdparty/vendor.css" || f.file === "src/gen.css").every((f) => f.tier === "finish" && String(f.demotedBy || "").startsWith("vendored:")),
+        true,
+        "S-40: vendored and @generated findings must demote to finish"
+      );
+      assert.equal(s40Json.ciFindings.waived.some((f) => f.ruleId === "custom/no-ml"), true, "C-04: custom/* waiver must apply without unknown rule error");
+      const s40GatedCli = spawnSync(process.execPath, [tokCliPath, s40Dir, "--gate-vendored", "--json"], { encoding: "utf8" });
+      assert.equal(s40GatedCli.status, 0);
+      assert.equal(
+        JSON.parse(s40GatedCli.stdout).ciFindings.active.filter((f) => f.file === "src/gen.css").every((f) => f.tier === "reflex"),
+        true,
+        "S-40: --gate-vendored must keep vendored findings at active tier"
+      );
+      assert.throws(
+        () => scanTarget(s40Dir, { applyGatePolicy: true, gateVendored: true, config: { gateVendored: false, locked: ["gateVendored"] } }),
+        /gateVendored/,
+        "S-40: locked gateVendored must reject conflicting override"
       );
     }
 

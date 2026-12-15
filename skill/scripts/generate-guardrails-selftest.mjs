@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1098,8 +1098,14 @@ export const Logo = () => (
     assert.equal(runGate(checker, r21SymDir).status, 0, "R21 A4-M2: symlink into dist & broken symlink must not fail or crash");
     writeFileSync(join(r21ExtDs, "Ext.css"), ".ext { color: #ff00aa; }\n");
     symlinkSync(r21ExtDs, join(r21SymDir, "src/linked-ds"));
+    const r21EscRun = runGate(checker, r21SymDir);
+    assert.equal(r21EscRun.status, 0, "C-10: escaping symlink outside root must be skipped");
+    assert.match(r21EscRun.stdout, /styleColors=0\b/);
+    mkdirSync(join(r21SymDir, "packages/ui"), { recursive: true });
+    writeFileSync(join(r21SymDir, "packages/ui/InTree.css"), ".in-tree { color: #ff00aa; }\n");
+    symlinkSync(join(r21SymDir, "packages/ui"), join(r21SymDir, "src/in-tree-ds"));
     const r21ExtRun = runGate(checker, r21SymDir);
-    assert.equal(r21ExtRun.status, 1, "R21 A4-M2: symlinked component dir must be traversed");
+    assert.equal(r21ExtRun.status, 1, "R21 A4-M2: in-tree symlinked component dir must be traversed");
     assert.match(r21ExtRun.stdout, /styleColors=1\b/);
 
     const r21BangFn = join(appDir, "R21M1Fn.tsx");
@@ -1251,7 +1257,8 @@ export const Logo = () => (
     const r23MainApp = join(scratch, "deep/nested/main-app");
     mkdirSync(join(r23MainApp, "src"), { recursive: true });
     symlinkSync(r23BuildExt, join(r23MainApp, "src/linked-ext"));
-    assert.equal(runGate(checker, r23MainApp).status, 1);
+    assert.equal(runGate(checker, r23MainApp).status, 0, "C-10: symlink escaping root into external package must be skipped");
+    assert.equal(runGate(checker, r23BuildExt).status, 1, "repo checked out under build/ext-repo must still scan directly");
 
     const r23BangComment = join(appDir, "R23BangComment.tsx");
     writeFileSync(r23BangComment, "if (x /* ) */) !/`/.test(s);\n/* bg-[#ff00aa] !important */\nexport const Ok = () => <div />;\n");
@@ -5601,8 +5608,7 @@ export const Logo = () => (
         assert.equal(hookDoc.files.failedCount, 0, "dsaf hook check could not analyse every fixture");
         // The generated checker does not read the dialect files that dsaf-hook.mjs scans through a projection (Less,
         // PostCSS, MDX), so only the file types both read are compared.
-        const checkerReads = (file) => !/\.(?:less|pcss|postcss|mdx)$/i.test(String(file));
-        for (const f of hookDoc.active) if (Object.values(SYM_RULES).includes(f.ruleId) && checkerReads(f.file)) bump(f.file, f.ruleId, "hook", 1);
+        for (const f of hookDoc.active) if (Object.values(SYM_RULES).includes(f.ruleId)) bump(f.file, f.ruleId, "hook", 1);
         const drift = [...cell].filter(([, c]) => c.generated !== c.hook).map(([key, c]) => `${key} generated=${c.generated} hook=${c.hook}`).sort();
         const agreeing = [...cell.values()].filter((c) => c.generated === c.hook && c.hook > 0).length;
         assert.ok(agreeing >= 40, `symmetry test compared too little (${agreeing} agreeing file/rule pairs)`);
@@ -5855,6 +5861,162 @@ export const Logo = () => (
       );
       const r24ParityOut = spawnSync(process.execPath, [checkerPath, r24ParityDir], { encoding: "utf8" });
       assert.equal(r24ParityOut.status, 0, `R24-ENG-L1: outer + inline waiver parity must pass, got ${r24ParityOut.status}: ${r24ParityOut.stdout}`);
+    }
+
+    // Round 1 regressions (C-09/S-93, C-10, C-11, C-24, C-25, C-38, #19-1..11)
+    {
+      const r1SelfFile = fileURLToPath(GUARDRAILS_MODULE_URL);
+      const r1Dir = join(scratch, "r1-dialects");
+      mkdirSync(join(r1Dir, "src"), { recursive: true });
+
+      // C-09 / S-93 / #19-1: .less, .pcss, .postcss, .mdx scanning parity
+      const r1LessDir = join(scratch, "r1-less");
+      mkdirSync(r1LessDir, { recursive: true });
+      writeFileSync(join(r1LessDir, "Button.less"), "@brand: #ff00aa;\n@apply bg-[#ff00aa];\n.btn { color: #ff00aa !important; }\n");
+      const r1LessRun = runGate(checker, r1LessDir);
+      assert.equal(r1LessRun.status, 1, `C-09: .less must fail checker: ${r1LessRun.stdout}`);
+      assert.match(r1LessRun.stdout, /styleColors=1 .*important=1 .*twArbitrary=1/);
+
+      const r1PcssDir = join(scratch, "r1-pcss");
+      mkdirSync(r1PcssDir, { recursive: true });
+      writeFileSync(join(r1PcssDir, "Card.pcss"), ".x { color: #ff00aa !important; }\n");
+      writeFileSync(join(r1PcssDir, "Panel.postcss"), ".y { background: #123456; }\n");
+      const r1PcssRun = runGate(checker, r1PcssDir);
+      assert.equal(r1PcssRun.status, 1, `C-09: .pcss/.postcss must fail checker: ${r1PcssRun.stdout}`);
+      assert.match(r1PcssRun.stdout, /styleColors=2 .*important=1/);
+
+      const r1MdxDir = join(scratch, "r1-mdx");
+      mkdirSync(r1MdxDir, { recursive: true });
+      writeFileSync(join(r1MdxDir, "Guide.mdx"), "Don't\n<div style={{ color: \"#ff00aa\" }} className=\"bg-[#123456]\" />\n");
+      const r1MdxRun = runGate(checker, r1MdxDir);
+      assert.equal(r1MdxRun.status, 1, `C-09: .mdx must fail checker even with prose apostrophes: ${r1MdxRun.stdout}`);
+      assert.match(r1MdxRun.stdout, /styleColors=1 .*twArbitrary=1/);
+
+      // #19-4: ImageResponse exemption with JSX apostrophe and regex literal
+      const r1OgDir = join(scratch, "r1-og-jsx");
+      mkdirSync(r1OgDir, { recursive: true });
+      writeFileSync(join(r1OgDir, "og2.tsx"), "export const Note = () => <p>Don't fail</p>;\nconst r = /'/;\nexport function GET() { return new ImageResponse(<div style={{ color: \"#ff00aa\" }} />); }\n");
+      const r1OgRun = runGate(checker, r1OgDir);
+      assert.equal(r1OgRun.status, 0, `#19-4: ImageResponse must tolerate JSX apostrophes & regexes: ${r1OgRun.stdout}`);
+
+      // #19-5: HEX_RE lookbehind (?<![&\\#.])
+      const r1HexLbDir = join(scratch, "r1-hex-lb");
+      mkdirSync(r1HexLbDir, { recursive: true });
+      writeFileSync(join(r1HexLbDir, "HexLookbehind.css"), ".a { content: \\#abc; }\n.c { color: &#123; }\n");
+      writeFileSync(join(r1HexLbDir, "Icon.tsx"), "export const I = () => <svg><text>&#123;</text></svg>;\n");
+      const r1HexLbRun = runGate(checker, r1HexLbDir);
+      assert.equal(r1HexLbRun.status, 0, `#19-5: escaped \\#abc and HTML entity &#123; must not trigger HEX_RE: ${r1HexLbRun.stdout}`);
+
+      // #19-6: my.min.tsx must still scan (not skipped by EXCLUDED_REL_RE)
+      const r1MinTsxDir = join(scratch, "r1-min-tsx");
+      mkdirSync(r1MinTsxDir, { recursive: true });
+      writeFileSync(join(r1MinTsxDir, "my.min.tsx"), 'export const X = () => <div style={{ color: "#ff00aa" }} />;\n');
+      const r1MinTsxRun = runGate(checker, r1MinTsxDir);
+      assert.equal(r1MinTsxRun.status, 1, "#19-6: *.min.tsx source component must not be skipped");
+
+      // C-10 / #19-7: non-git root symlink escaping outside root
+      const r1NoGit = join(scratch, "r1-nogit/src");
+      const r1OutSecret = join(scratch, "r1-outside-gr");
+      mkdirSync(r1NoGit, { recursive: true });
+      mkdirSync(r1OutSecret, { recursive: true });
+      writeFileSync(join(r1OutSecret, "bad.css"), ".x { color: #ff00aa; }\n");
+      symlinkSync(r1OutSecret, join(r1NoGit, "escape"));
+      assert.equal(runGate(checker, join(scratch, "r1-nogit")).status, 0, "C-10: non-git symlink escape must be skipped");
+
+      // C-11 / #19-2: --plugin partial dark palette and conflicting mid-gray canvas both produce 0 contrastFailures
+      for (const [label, colorsBody] of [
+        ["dark-partial", "- `--color-canvas`: `#0f172a`\n- `--color-ink`: `#f8fafc`\n- `--color-primary`: `#60a5fa`\n"],
+        ["midgray-canvas", "- `--color-canvas`: `#64748b`\n"],
+      ]) {
+        const pRepo = join(scratch, `r1-dm-${label}`);
+        const pOut = join(scratch, `r1-dm-out-${label}`);
+        mkdirSync(pRepo, { recursive: true });
+        writeFileSync(join(pRepo, "package.json"), JSON.stringify({ name: `p-${label}`, dependencies: { react: "^19.0.0" } }));
+        writeFileSync(join(pRepo, "DESIGN.md"), `# ${label}\n\n## Colors\n${colorsBody}`);
+        const files = generateGuardrails({ targetDir: pRepo, outDir: pOut, plugin: true, pluginName: `p-${label}` });
+        const dmFile = files.find((f) => f.endsWith("DESIGN.md"));
+        const dmAudit = auditDesignMd(dmFile);
+        assert.equal(dmAudit.summary.contrastFailures, 0, `C-11 (${label}): plugin DESIGN.md must have 0 contrastFailures: ${JSON.stringify(dmAudit.findings)}`);
+      }
+
+      // #19-8: @tailwindcss/vite infers tailwind stack in --plugin
+      const r1TwV4 = join(scratch, "r1-tw-v4");
+      const r1TwV4Out = join(scratch, "r1-tw-v4-out");
+      mkdirSync(r1TwV4, { recursive: true });
+      writeFileSync(join(r1TwV4, "package.json"), JSON.stringify({ name: "tw-v4", devDependencies: { "@tailwindcss/vite": "^4.0.0" } }));
+      writeFileSync(join(r1TwV4, "Card.tsx"), 'export const Card = () => <div className="bg-[#ff00aa]" />;\n');
+      const twV4Files = generateGuardrails({ targetDir: r1TwV4, outDir: r1TwV4Out, plugin: true });
+      const twV4Checker = twV4Files.find((f) => f.endsWith("check-design-discipline.mjs"));
+      assert.equal(runGate(twV4Checker, r1TwV4).status, 1, "#19-8: @tailwindcss/vite plugin checker must gate Tailwind arbitrary classes");
+
+      // C-25 / #19-3: --out . and --plugin --out <targetDir> succeed
+      const r1DotTarget = join(scratch, "r1-dot-target");
+      const r1DotOut = join(scratch, "r1-dot-out");
+      mkdirSync(r1DotTarget, { recursive: true });
+      mkdirSync(r1DotOut, { recursive: true });
+      const r1DotCli = spawnSync(process.execPath, [r1SelfFile, r1DotTarget, "--out", "."], { cwd: r1DotOut, encoding: "utf8" });
+      assert.equal(r1DotCli.status, 0, `C-25: --out . must succeed: ${r1DotCli.stderr}`);
+      const r1SameTarget = join(scratch, "r1-same-plugin");
+      mkdirSync(r1SameTarget, { recursive: true });
+      writeFileSync(join(r1SameTarget, "package.json"), JSON.stringify({ name: "same-plugin" }));
+      const r1SameCli = spawnSync(process.execPath, [r1SelfFile, r1SameTarget, "--plugin", "--out", r1SameTarget], { encoding: "utf8" });
+      assert.equal(r1SameCli.status, 0, `C-25: --plugin --out <targetDir> must succeed: ${r1SameCli.stderr}`);
+
+      // C-24 / #19-10: DSAF_MAX_FILE_BYTES=0 disables cap (scans >2MB file)
+      const r1BigDir = join(scratch, "r1-big-zero");
+      mkdirSync(r1BigDir, { recursive: true });
+      writeFileSync(join(r1BigDir, "big.css"), `.bad { color: #ff00aa; }\n${"/* pad */\n".repeat(250_000)}`);
+      assert.equal(runGate(checker, r1BigDir, { DSAF_MAX_FILE_BYTES: "0" }).status, 1, "C-24: DSAF_MAX_FILE_BYTES=0 must disable size cap");
+
+      // #19-9: atomic pre-validation on guardrails & --llms-txt --llms-full
+      const r1SymOut = join(scratch, "r1-sym-atomic");
+      mkdirSync(r1SymOut, { recursive: true });
+      const r1SecYml = join(scratch, "r1-secret.yml");
+      writeFileSync(r1SecYml, "keep: true\n");
+      symlinkSync(r1SecYml, join(r1SymOut, "dsaf-regression-gate.yml"));
+      assert.throws(() => generateGuardrails({ targetDir: r1DotTarget, outDir: r1SymOut }), /symlink/i);
+      assert.equal(existsSync(join(r1SymOut, "check-design-discipline.mjs")), false, "#19-9: check-design-discipline.mjs must not be written when sibling is symlink");
+
+      const r1LlmsOut = join(scratch, "r1-llms-atomic");
+      mkdirSync(r1LlmsOut, { recursive: true });
+      const r1SecFull = join(scratch, "r1-secret-full.txt");
+      writeFileSync(r1SecFull, "keep\n");
+      symlinkSync(r1SecFull, join(r1LlmsOut, "llms-full.txt"));
+      assert.throws(() => generateGuardrails({ targetDir: r1DotTarget, outDir: r1LlmsOut, llmsTxt: true, llmsFull: true }), /symlink/i);
+      assert.equal(existsSync(join(r1LlmsOut, "llms.txt")), false, "#19-9: llms.txt must not be written when llms-full.txt is symlink");
+
+      // #19-11 & C-38: CLI arg sanitization, regular-file target rejection, --plugin+--llms-txt rejection, @apply under css stack, EACCES exit 2
+      const escFlagRun = spawnSync(process.execPath, [r1SelfFile, `--bad\x1b[31mflag`], { encoding: "utf8" });
+      assert.equal(escFlagRun.status, 2);
+      assert.equal(escFlagRun.stderr.includes("\x1b"), false, "#19-11a: CLI parse error must escape ANSI");
+      const r1FileTarget = join(scratch, "r1-file-target.txt");
+      writeFileSync(r1FileTarget, "not a dir\n");
+      assert.equal(spawnSync(process.execPath, [r1SelfFile, r1FileTarget, "--out", r1DotOut], { encoding: "utf8" }).status, 2, "#19-11b: regular file target must exit 2");
+      assert.equal(spawnSync(process.execPath, [r1SelfFile, r1DotTarget, "--plugin", "--llms-txt"], { encoding: "utf8" }).status, 2, "#19-11c: --plugin + --llms-txt must exit 2");
+
+      const r1CssStackDir = join(scratch, "r1-css-stack");
+      const r1CssStackOut = join(scratch, "r1-css-stack-out");
+      mkdirSync(r1CssStackDir, { recursive: true });
+      mkdirSync(r1CssStackOut, { recursive: true });
+      writeFileSync(join(r1CssStackDir, "a.css"), "@apply bg-[#123456];\n");
+      const [cssStackChecker] = generateGuardrails({ targetDir: r1CssStackDir, outDir: r1CssStackOut, stack: "css" });
+      const cssStackRun = runGate(cssStackChecker, r1CssStackDir);
+      assert.equal(cssStackRun.status, 0, `#19-11d: @apply arbitrary color must be masked from styleColors under --stack css: ${cssStackRun.stdout}`);
+
+      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+        const r1Unreadable = join(scratch, "r1-eacces");
+        mkdirSync(r1Unreadable, { recursive: true });
+        const unrdFile = join(r1Unreadable, "locked.css");
+        writeFileSync(unrdFile, ".a { color: #ff00aa; }\n");
+        chmodSync(unrdFile, 0o000);
+        try {
+          const eaccesRun = runGate(checker, r1Unreadable);
+          assert.equal(eaccesRun.status, 2, "C-38: unreadable file must exit 2 cleanly instead of uncaught throw");
+          assert.doesNotMatch(eaccesRun.stderr, /at readFileSync/);
+        } finally {
+          chmodSync(unrdFile, 0o644);
+        }
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

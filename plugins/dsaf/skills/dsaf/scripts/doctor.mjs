@@ -24,7 +24,7 @@ import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
-import { describeCustomRules } from "./custom-rules.mjs";
+import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
@@ -134,10 +134,12 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
       let isDir = e.isDirectory();
       let isFile = e.isFile();
       let dirReal = null;
+      let symTargetReal = null;
       if (e.isSymbolicLink()) {
         try {
           const targetReal = (realpathSync.native || realpathSync)(full);
           if (!isWithinRoot(targetReal)) continue;
+          symTargetReal = targetReal;
           const st = statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
@@ -151,6 +153,29 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
       }
       const rel = relative(root, full).replace(/\\/g, "/");
       if (/(^|\/)(?:ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
+      if (symTargetReal) {
+        const realRel = relative(rootReal, symTargetReal).replace(/\\/g, "/");
+        const segs = realRel.split("/").filter(Boolean);
+        const dirSegs = isDir ? segs : segs.slice(0, -1);
+        if (
+          dirSegs.some(
+            (seg) =>
+              SKIP_DIRS.has(seg) ||
+              (seg.startsWith(".") && !seg.startsWith("..") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(seg))
+          )
+        ) {
+          continue;
+        }
+        const checkRelPath = isDir ? realRel : dirSegs.join("/");
+        if (
+          checkRelPath &&
+          /(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(
+            checkRelPath
+          )
+        ) {
+          continue;
+        }
+      }
       if (isDir) {
         const realKey = ciFs ? (dirReal || safeRealpath(full)).toLowerCase() : (dirReal || safeRealpath(full));
         if (!isWithinRoot(dirReal || safeRealpath(full)) || seenDirs.has(realKey)) continue;
@@ -362,14 +387,30 @@ function collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithi
   if (cleanScope) {
     addCandidate(join(scopedRoot, "scores.json"), `${cleanScope}/scores.json`, false);
   }
+  const canonPendingPath = (p) => {
+    const resolved = resolve(p);
+    const tail = [];
+    let cur = resolved;
+    while (true) {
+      try {
+        const real = (realpathSync.native || realpathSync)(cur);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      } catch {
+        const parent = dirname(cur);
+        if (parent === cur) return resolved;
+        tail.push(basename(cur));
+        cur = parent;
+      }
+    }
+  };
   if (typeof options.waiversPath === "string" && options.waiversPath.trim()) {
     const absW = resolve(root, options.waiversPath.trim());
-    if (!isWithinRoot(absW)) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
+    if (!isWithinRoot(canonPendingPath(absW))) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
     addCandidate(absW, relative(root, absW).replace(/\\/g, "/") || "waivers.json", true);
   }
   if (typeof options.scoresPath === "string" && options.scoresPath.trim()) {
     const absS = resolve(root, options.scoresPath.trim());
-    if (!isWithinRoot(absS)) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
+    if (!isWithinRoot(canonPendingPath(absS))) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
     addCandidate(absS, relative(root, absS).replace(/\\/g, "/") || "scores.json", false);
   }
   return candidates;
@@ -377,6 +418,7 @@ function collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithi
 
 function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal, isWithinRoot) {
   let checked = 0;
+  const checkedEntries = [];
   const changed = [];
   const missing = [];
   const malformed = [];
@@ -457,13 +499,14 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
       }
       const res = verifyReceiptMap(root, c.evidence);
       checked += res.checked;
+      for (const relKey of Object.keys(c.evidence)) checkedEntries.push({ source: cand.displayRel, path: relKey });
       for (const item of res.changed) changed.push({ source: cand.displayRel, entry: c.label, ...item });
       for (const item of res.missing) missing.push({ source: cand.displayRel, entry: c.label, ...item });
       for (const item of res.malformed) malformed.push({ source: cand.displayRel, entry: c.label, ...item });
     }
   }
 
-  return { checked, changed, missing, malformed, sourcesRead };
+  return { checked, checkedEntries, changed, missing, malformed, sourcesRead };
 }
 
 /**
@@ -958,6 +1001,7 @@ export function runDoctor(targetDir = ".", options = {}) {
           configPath: explicitConfigPath,
           fallbackDir: root,
         });
+  syncCustomRules(cfg ?? null);
   let waivers = null;
   let waiversError = null;
   let waiversErrorPath = cleanScope ? `${cleanScope}/.dsaf/waivers.json` : ".dsaf/waivers.json";
@@ -966,10 +1010,11 @@ export function runDoctor(targetDir = ".", options = {}) {
   } else {
     let curWaiverDir = scopedRoot;
     try {
-      waivers = loadWaivers(scopedRoot);
+      const waiverOpts = cfg?.customRules ? { customRules: cfg.customRules } : undefined;
+      waivers = loadWaivers(scopedRoot, waiverOpts);
       if (!waivers && scopedRoot !== root) {
         curWaiverDir = root;
-        waivers = loadWaivers(root);
+        waivers = loadWaivers(root, waiverOpts);
       }
     } catch (err) {
       waiversError = err instanceof Error ? safeErr(err) : escCtl(String(err));
@@ -1571,12 +1616,21 @@ function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularF
       if (cleanScope && !inScopeRel(src) && (!item?.path || !inScopeRel(item.path))) return false;
       return true;
     });
+  const filteredChanged = rawReceipts ? filterReceiptList(rawReceipts.changed) : [];
+  const filteredMissing = rawReceipts ? filterReceiptList(rawReceipts.missing) : [];
+  const filteredMalformed = rawReceipts ? filterReceiptList(rawReceipts.malformed) : [];
+  const filteredCheckedEntries = rawReceipts && Array.isArray(rawReceipts.checkedEntries) ? filterReceiptList(rawReceipts.checkedEntries) : null;
+  const filteredSources = filteredCheckedEntries
+    ? [...new Set([...filteredCheckedEntries.map((x) => x.source), ...filteredMalformed.map((x) => x.source)].filter(Boolean))]
+    : rawReceipts?.sourcesRead || [];
   const receipts = rawReceipts
     ? {
         ...rawReceipts,
-        changed: filterReceiptList(rawReceipts.changed),
-        missing: filterReceiptList(rawReceipts.missing),
-        malformed: filterReceiptList(rawReceipts.malformed),
+        checked: filteredCheckedEntries ? filteredCheckedEntries.length : rawReceipts.checked,
+        sourcesRead: filteredSources,
+        changed: filteredChanged,
+        missing: filteredMissing,
+        malformed: filteredMalformed,
       }
     : null;
   const scopeIsDir = Boolean(cleanScope && scopedRoot !== root && existsSync(scopedRoot) && statSync(scopedRoot).isDirectory());
@@ -1805,6 +1859,7 @@ async function main() {
   }
   const { scopedRoot } = resolveDoctorScope(absRoot, values.scope);
   const cliDsCss = values["ds-css"] || [];
+  for (const val of cliDsCss) assertNotFlagValue(val, "--ds-css");
   if (cliDsCss.some((x) => typeof x !== "string" || x.trim().length === 0 || x.split(",").some((p) => p.trim().length === 0))) {
     throw new Error("Parameter '--ds-css' must be a non-empty file path.");
   }

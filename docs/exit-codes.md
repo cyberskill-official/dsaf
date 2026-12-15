@@ -10,7 +10,7 @@ Every DSAF command distinguishes cleanly between a passing check, a policy gate 
 | `1` | **Gate failed.** Active findings at or above the gated tier, or an opt-in failure condition triggered. | Fail the job and inspect the findings report. |
 | `2` | **Usage, configuration, or input error.** Unknown flag, invalid flag value, missing target, malformed `dsaf.config.json` or `.dsaf/waivers.json`, overridden lock, or `--fail-on-new` without `--finding-baseline`. Zero files analyzed. | Fail the job and fix the invocation or policy file. |
 | `3` | **Incomplete execution.** An in-scope file was unreadable, crashed the parser, nested deeper than 256 levels, contained invalid token JSON, or terminated a worker process. Analyzed files are still reported, but the run is not a pass. | Fail the job. Inspect `files.failed` or run with `DSAF_DEBUG=1` for stack traces. |
-| `130`, `143` | **Interrupted** by `SIGINT` or `SIGTERM` (forwarded to worker processes). | Treat as canceled run. |
+| `129`, `130`, `143` | **Interrupted** by `SIGHUP`, `SIGINT`, or `SIGTERM` (forwarded to worker processes). | Treat as canceled run. |
 
 A gate failure takes precedence over an incomplete run: active gated findings alongside an unreadable file exit with `1`.
 

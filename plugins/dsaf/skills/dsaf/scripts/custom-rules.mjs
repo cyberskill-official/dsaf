@@ -285,6 +285,26 @@ export function withCustomRuleFile(absPath, fn) {
   }
 }
 
+const stripDialectSuffix = (p) => {
+  const f = String(p);
+  if (/\.[cm]?[jt]sx?\.vue$/i.test(f)) return f.slice(0, -4);
+  if (/\.mdx\.astro$/i.test(f)) return f.slice(0, -6);
+  if (/\.less\.scss$/i.test(f)) return f.slice(0, -5);
+  if (/\.(?:pcss|postcss)\.css$/i.test(f)) return f.slice(0, -4);
+  return f;
+};
+
+const declDomains = (sources = SOURCES) => {
+  const out = new Set();
+  if (sources.includes("stylesheet")) out.add("css");
+  if (sources.includes("style-block")) {
+    out.add("html");
+    out.add("jsx");
+  }
+  if (sources.includes("js-object")) out.add("jsx");
+  return [...out].sort();
+};
+
 /** Compile one validated rule into a defineRule() object. `baseDir`: where `files` / `ignores` are relative to. */
 export function compileCustomRule(def, { baseDir = null } = {}) {
   const [tier, defaultLevel] = LEVELS[def.level];
@@ -293,10 +313,10 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   const excludeFiles = def.ignores ? def.ignores.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
   const inScope = (displayPath) => {
     if (!includeFiles && !excludeFiles) return true;
-    let rel = String(displayPath).replace(/\\/g, "/");
+    let rel = stripDialectSuffix(displayPath).replace(/\\/g, "/");
     if (CURRENT_FILE && baseDir) {
       const r = relative(baseDir, CURRENT_FILE);
-      rel = r && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r.split(sep).join("/") : null;
+      rel = r && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? stripDialectSuffix(r).split(sep).join("/") : null;
     }
     if (rel === null) return !includeFiles;
     if (includeFiles && !includeFiles.some((fn) => fn(rel))) return false;
@@ -306,7 +326,7 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   const replacement = def.token?.replacement;
   const domains =
     kind === "declaration"
-      ? (def.declaration.sources || SOURCES).includes("js-object") ? ["css", "jsx"] : ["css"]
+      ? declDomains(def.declaration.sources)
       : kind === "element"
       ? [...new Set((def.element.fileKinds || CUSTOM_RULE_FILE_KINDS).map((k) => (k === "html" ? "html" : "jsx")))].sort()
       : ["css", "html", "jsx", "tokens"];
@@ -368,9 +388,8 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
       components: true,
       create(ctx) {
         if (ctx.filePath !== "") {
-          // A Lit template of `a.ts` is scanned as `a.ts.vue`: it is still a JS file.
-          const p = String(ctx.filePath);
-          const ext = extname(/\.[cm]?[jt]sx?\.vue$/i.test(p) ? p.slice(0, -4) : p).toLowerCase();
+          // Dialect scans (Lit `a.ts.vue`, MDX `Doc.mdx.astro`, Less `a.less.scss`, PostCSS `a.pcss.css`) append a target extension.
+          const ext = extname(stripDialectSuffix(ctx.filePath)).toLowerCase();
           if (kinds && !kinds.has(FILE_KIND_BY_EXT[ext])) return {};
           if (!inScope(ctx.filePath)) return {};
         }
@@ -438,6 +457,10 @@ const LISTENERS = [];
 export function onCustomRulesChange(fn) {
   LISTENERS.push(fn);
   fn([...ACTIVE]);
+  return () => {
+    const idx = LISTENERS.indexOf(fn);
+    if (idx !== -1) LISTENERS.splice(idx, 1);
+  };
 }
 
 /** The active custom rules (compiled rule objects), in declaration order. */
@@ -471,6 +494,7 @@ export function syncCustomRules(config) {
     for (const r of ACTIVE) unregisterRule(r.meta.id);
     ACTIVE = [];
     setCustomCatalogRules([]);
+    for (const fn of LISTENERS) fn([]);
     throw err;
   }
   ACTIVE_KEY = key;
@@ -734,6 +758,44 @@ async function runSelfTest() {
   assert.equal(Object.keys(RULE_CATALOG).length, before, "no custom rules: the built-in catalog only");
   assert.ok(!registeredRules().some((r) => r.meta.source === "custom"));
   assert.throws(() => syncCustomRules({ path: "x.json", customRules: [{ ...base, id: "dsaf/x" }] }), /x\.json: customRules\[0\].*reserved/);
+  // S-50: custom declaration rule domains follow configured sources
+  const [sbRule, jsRule, ssRule, mdxRule] = ok([
+    { id: "custom/sb", message: "m", level: "warn", declaration: { property: "margin-left", sources: ["style-block"] } },
+    { id: "custom/js", message: "m", level: "warn", declaration: { property: "margin-left", sources: ["js-object"] } },
+    { id: "custom/ss", message: "m", level: "warn", declaration: { property: "margin-left", sources: ["stylesheet"] } },
+    { id: "custom/mdx-scoped", message: "m", level: "error", files: ["docs/*.mdx"], element: { name: "Badge", attributes: [{ name: "title", absent: true }] } },
+  ]).map((d) => compileCustomRule(d, { baseDir: "/repo" }));
+  assert.deepEqual(sbRule.meta.domains, ["html", "jsx"]);
+  assert.deepEqual(jsRule.meta.domains, ["jsx"]);
+  assert.deepEqual(ssRule.meta.domains, ["css"]);
+  // S-51: dialect projection extensions (.mdx.astro, .less.scss, .pcss.css) are stripped before matching globs & fileKinds
+  const mdxPass = [];
+  withCustomRuleFile("/repo/docs/Guide.mdx.astro", () => {
+    const h = mdxRule.create({ filePath: "docs/Guide.mdx.astro", report: (r) => mdxPass.push(r.message) });
+    if (h?.element) h.element({ isNative: false, rawTag: "Badge", tag: "badge", byBase: new Map() });
+  });
+  assert.equal(mdxPass.length, 1, "stripped .mdx.astro matches docs/*.mdx");
+  const mdxSkip = [];
+  withCustomRuleFile("/repo/src/Guide.mdx.astro", () => {
+    const h = mdxRule.create({ filePath: "src/Guide.mdx.astro", report: (r) => mdxSkip.push(r.message) });
+    if (h?.element) h.element({ isNative: false, rawTag: "Badge", tag: "badge", byBase: new Map() });
+  });
+  assert.equal(mdxSkip.length, 0, "stripped .mdx.astro respects non-matching dir globs");
+  // S-52: failed syncCustomRules notifies listeners after clearing stale rules
+  const { registerRule: rawRegRule, unregisterRule: rawUnregRule } = await import("./rule-api.mjs");
+  syncCustomRules({ path: "/repo/dsaf.config.json", customRules: [base] });
+  let listenerSaw = null;
+  const unsub = onCustomRulesChange((rules) => { listenerSaw = rules.map((r) => r.meta.id); });
+  rawRegRule({ meta: { id: "custom/pre-existing", tier: "reflex", defaultLevel: "warning", shortDescription: "x", help: "x", basis: "design-system", standards: [], rationale: "x", fixable: false, maturity: "stable", since: "custom", domains: ["css"] }, create: () => ({}) });
+  try {
+    assert.throws(() => syncCustomRules({ path: "/repo/dsaf.config.json", customRules: [{ ...base, id: "custom/pre-existing" }] }));
+  } finally {
+    rawUnregRule("custom/pre-existing");
+  }
+  assert.deepEqual(listenerSaw, [], "failed syncCustomRules notifies listeners with empty active set");
+  unsub();
+  syncCustomRules(null);
+  assert.ok(!registeredRules().some((r) => r.meta.source === "custom"));
   console.log("CUSTOM_RULES_SELF_TEST_PASSED (validation, globs, merge, matchers, extraction, activation)");
 }
 

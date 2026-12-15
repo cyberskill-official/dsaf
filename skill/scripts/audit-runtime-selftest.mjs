@@ -3370,6 +3370,202 @@ export async function runSelfTest({
       }, { selector: "#x", url: "https://example.com" });
       assert.ok(!unnamedInsp.hints.some((h) => h.includes("dsaf/unnamed-control")), "must not emit non-existent dsaf/unnamed-control rule ID");
       assert.ok(unnamedInsp.hints.some((h) => h.includes("dsaf/a11y-button-name")), "must cite catalogued a11y name rule IDs");
+
+      // R-02: --patch space-separated custom properties (--color: #111) are accepted while bare flags still throw
+      {
+        const patchDash = parseArgs(["--inspect", "button", "--patch", "--color: #111", "https://example.com"]);
+        assert.equal(patchDash.patch, "--color: #111", "R-02: custom property CSS declaration starting with -- must be accepted for --patch");
+        const patchEq = parseArgs(["--inspect", "button", "--patch=--accent: #222", "https://example.com"]);
+        assert.equal(patchEq.patch, "--accent: #222");
+        assert.throws(() => parseArgs(["--inspect", "button", "--patch", "--url"]), /ambiguous|Missing value/i, "R-02: flag token without colon must still reject");
+      }
+
+      // R-01, R-03..R-06, R-11..R-13, R-29 live runtime browser regressions
+      if (probeRuntimeDeps([scratch]).playwrightAvailable) {
+        const r1ProbeRes = spawnSync(process.execPath, [rtSelfPath, "http://169.254.169.254/", "--skip-shell-check", "--json", "--no-timestamp"], {
+          encoding: "utf8",
+          env: { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" },
+          maxBuffer: 1 << 26,
+        });
+        const r1MissingBrowser = /Executable doesn't exist|Playwright not found|browserType\.launch/i.test(r1ProbeRes.stderr || "");
+        if (!r1MissingBrowser) {
+          assert.equal(r1ProbeRes.status, 1, `R-01: blocked initial nav must exit 1: ${r1ProbeRes.stderr}`);
+          const r1Json = JSON.parse(r1ProbeRes.stdout);
+          assert.ok(r1Json.files[0].pageErrors.length > 0, "R-01: blocked initial nav must record pageErrors");
+          assert.equal(r1Json.files[0].webVitals, null, "R-01: blocked initial nav must skip webVitals");
+          assert.ok(!r1Json.findings.some((f) => String(f.ruleId || "").startsWith("axe/")), "R-01: blocked initial nav must skip axe probes");
+          assert.ok(r1Json.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R-01: blocked initial nav must attribute failure cleanly");
+
+          const rtPageWrap = (body, head = "") =>
+            `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>R1 Runtime Regressions</title><style>body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#fff;color:#111}main{padding:24px}</style>${head}</head><body><main>${body}</main></body></html>`;
+          const runRtJson = (htmlPath, extraArgs = [], cwdOverride = undefined) => {
+            const res = spawnSync(
+              process.execPath,
+              [rtSelfPath, htmlPath, "--skip-shell-check", "--json", "--no-timestamp", "--profile", "strict", ...extraArgs],
+              { encoding: "utf8", cwd: cwdOverride, maxBuffer: 1 << 26 }
+            );
+            let parsed;
+            try {
+              parsed = JSON.parse(res.stdout);
+            } catch {
+              assert.fail(`expected JSON report (exit ${res.status}): ${res.stderr}`);
+            }
+            return { res, json: parsed };
+          };
+
+          // R-03: inert light-DOM ancestor suppresses shadow-DOM focus-leak & spacing/target-size false positives
+          const r03Html = join(scratch, "r03-inert-shadow.html");
+          writeFileSync(
+            r03Html,
+            rtPageWrap(
+              `<h1>Inert Shadow</h1><div inert><x-inert-host></x-inert-host></div><a href="#ok" style="display:inline-block;padding:12px 16px">Visible Link</a>` +
+                `<script>class XInert extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<a href="#g1" style="font-size:10px;padding:1px">G1</a><a href="#g2" style="font-size:10px;padding:1px">G2</a>';}}customElements.define("x-inert-host",XInert);</script>`
+            )
+          );
+          const { json: r03Json } = runRtJson(r03Html);
+          assert.equal(r03Json.files[0].checks[0].focusLeaks.length, 0, "R-03: shadow links inside inert light ancestor must not be flagged as focusLeaks");
+          assert.ok(!r03Json.findings.some((f) => f.ruleId === "dsaf/runtime-target-spacing" || f.ruleId === "dsaf/runtime-focus-leak"), "R-03: inert light ancestor suppresses shadow spacing/focus-leak findings");
+
+          // R-04: Shadow DOM toolbar and menubar APG Phase 2 navigation
+          const r04Html = join(scratch, "r04-shadow-apg.html");
+          writeFileSync(
+            r04Html,
+            rtPageWrap(
+              `<h1>Shadow APG</h1><x-shadow-tb></x-shadow-tb><x-shadow-mb></x-shadow-mb>` +
+                `<script>
+                function wireRoving(root, sel) {
+                  const items = () => Array.from(root.querySelectorAll(sel));
+                  root.addEventListener("keydown", (e) => {
+                    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                    const list = items();
+                    const cur = list.indexOf(root.getRootNode().activeElement);
+                    if (cur < 0) return;
+                    const next = (cur + (e.key === "ArrowRight" ? 1 : -1) + list.length) % list.length;
+                    list.forEach((b, i) => b.setAttribute("tabindex", i === next ? "0" : "-1"));
+                    list[next].focus();
+                    e.preventDefault();
+                  });
+                }
+                customElements.define("x-shadow-tb", class extends HTMLElement {
+                  connectedCallback() {
+                    const s = this.attachShadow({ mode: "open" });
+                    s.innerHTML = '<div role="toolbar" aria-label="Edit Tools" style="display:flex;gap:12px"><button style="padding:12px 16px" tabindex="0">Cut</button><button style="padding:12px 16px" tabindex="-1">Copy</button></div>';
+                    wireRoving(s.firstElementChild, "button");
+                  }
+                });
+                customElements.define("x-shadow-mb", class extends HTMLElement {
+                  connectedCallback() {
+                    const s = this.attachShadow({ mode: "open" });
+                    s.innerHTML = '<div role="menubar" aria-label="Main Menu" style="display:flex;gap:12px"><button role="menuitem" style="padding:12px 16px" tabindex="0">File</button><button role="menuitem" style="padding:12px 16px" tabindex="-1">Edit</button></div>';
+                    wireRoving(s.firstElementChild, "[role=menuitem]");
+                  }
+                });
+                </script>`
+            )
+          );
+          const { json: r04Json } = runRtJson(r04Html);
+          assert.ok(!r04Json.findings.some((f) => f.ruleId === "dsaf/runtime-wai-aria-fail"), `R-04: Shadow DOM toolbar/menubar APG must pass: ${JSON.stringify(r04Json.findings)}`);
+
+          // R-05: label-in-name handles <slot> content inside Shadow DOM buttons (match passes, mismatch fails)
+          const r05PassHtml = join(scratch, "r05-slot-pass.html");
+          writeFileSync(
+            r05PassHtml,
+            rtPageWrap(
+              `<h1>Slot Label Match</h1><x-slot-btn>Discard Draft</x-slot-btn>` +
+                `<script>customElements.define("x-slot-btn", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button aria-label="Discard Draft Permanently" style="padding:12px 16px"><slot></slot></button>';}});</script>`
+            )
+          );
+          const { json: r05PassJson } = runRtJson(r05PassHtml);
+          assert.ok(!r05PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R-05: matching slotted label must pass");
+          const r05FailHtml = join(scratch, "r05-slot-fail.html");
+          writeFileSync(
+            r05FailHtml,
+            rtPageWrap(
+              `<h1>Slot Label Mismatch</h1><x-slot-bad>Discard Draft</x-slot-bad>` +
+                `<script>customElements.define("x-slot-bad", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<button aria-label="Submit Order" style="padding:12px 16px"><slot></slot></button>';}});</script>`
+            )
+          );
+          const { json: r05FailJson } = runRtJson(r05FailHtml);
+          assert.ok(r05FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R-05: mismatched slotted label must be detected");
+
+          // R-06: un-ID'd sibling dialogs sharing aria-label target exact DOM index top dialog
+          const r06Html = join(scratch, "r06-dialog-stack.html");
+          writeFileSync(
+            r06Html,
+            rtPageWrap(
+              `<h1>Dialog Stack</h1>` +
+                `<div id="d1" role="dialog" aria-label="Shared Dialog" style="padding:16px;border:1px solid #111">First dialog content</div>` +
+                `<div id="d2" role="dialog" aria-label="Shared Dialog" aria-modal="true" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:16px"><button id="d2close" style="padding:12px 16px">Close Top</button></div>` +
+                `<script>document.getElementById("d2").addEventListener("keydown",(e)=>{if(e.key==="Escape")document.getElementById("d2").style.display="none";});</script>`
+            )
+          );
+          const { json: r06Json } = runRtJson(r06Html);
+          assert.ok(!r06Json.findings.some((f) => f.ruleId === "dsaf/runtime-escape-stack" || /does not move focus inside itself/i.test(f.message || "")), `R-06: second un-ID'd dialog must be probed by DOM index: ${JSON.stringify(r06Json.findings)}`);
+
+          // R-11: scroll-behavior: smooth must not corrupt coveredText with instant scroll overrides
+          const r11Html = join(scratch, "r11-smooth-scroll.html");
+          writeFileSync(
+            r11Html,
+            rtPageWrap(
+              `<header style="position:fixed;top:0;left:0;right:0;height:80px;background:#111;color:#fff;padding:16px">Fixed Header</header>` +
+                `<div style="padding-top:120px"><h1>Smooth Scroll</h1><p style="margin-top:1800px;background:#fff;color:#111;padding:16px">Lower body paragraph</p></div>`,
+              `<style>html{scroll-behavior:smooth}</style>`
+            )
+          );
+          const { json: r11Json } = runRtJson(r11Html);
+          assert.equal(r11Json.files[0].checks[0].coveredText.length, 0, "R-11: coveredText must use instant scroll under scroll-behavior:smooth");
+
+          // R-12: translucent pointer-events:none scrim must not trigger dsaf/runtime-focus-obscured
+          const r12Html = join(scratch, "r12-translucent-overlay.html");
+          writeFileSync(
+            r12Html,
+            rtPageWrap(
+              `<div style="position:fixed;inset:0;pointer-events:none;background:rgba(0,0,0,0.04);z-index:50"></div>` +
+                `<h1>Focus Visible Under Scrim</h1><button style="padding:12px 16px;background:#111;color:#fff">Primary Action</button>`
+            )
+          );
+          const { json: r12Json } = runRtJson(r12Html);
+          assert.ok(!r12Json.findings.some((f) => f.ruleId === "dsaf/runtime-focus-obscured"), "R-12: translucent overlay must not fail focus-not-obscured");
+
+          // R-13: intentional modal focus trap inside Shadow DOM must not emit dsaf/runtime-keyboard-trap
+          const r13Html = join(scratch, "r13-shadow-modal-trap.html");
+          writeFileSync(
+            r13Html,
+            rtPageWrap(
+              `<h1>Shadow Modal Trap</h1><button style="padding:12px 16px">Outside</button><x-shadow-modal></x-shadow-modal>` +
+                `<script>customElements.define("x-shadow-modal", class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:"open"});s.innerHTML='<div role="dialog" aria-modal="true" aria-label="Shadow Confirm" style="position:fixed;inset:40px;background:#fff;border:2px solid #111;padding:24px"><button id="m1" style="padding:12px 16px">Confirm</button><button id="m2" style="padding:12px 16px">Cancel</button></div>';const [b1,b2]=s.querySelectorAll("button");s.firstElementChild.addEventListener("keydown",(e)=>{if(e.key==="Tab"){e.preventDefault();(s.activeElement===b1?b2:b1).focus();}});}});</script>`
+            )
+          );
+          const { json: r13Json } = runRtJson(r13Html);
+          assert.ok(!r13Json.findings.some((f) => f.ruleId === "dsaf/runtime-keyboard-trap"), `R-13: cycling inside Shadow DOM aria-modal=true must not fail keyboard-trap: ${JSON.stringify(r13Json.findings)}`);
+
+          // R-29: screenshot, screenshotDiff.baseline, and annotatedScreenshot paths in JSON output must be relative (portable)
+          const r29Raw = join(scratch, "r29-paths");
+          mkdirSync(join(r29Raw, "sub"), { recursive: true });
+          const r29Dir = realpathSync(r29Raw);
+          const r29Html = join(r29Dir, "defect.html");
+          writeFileSync(
+            r29Html,
+            rtPageWrap(`<h1>Clipped Box</h1><div style="width:60px;overflow:hidden;white-space:nowrap">This text overflows horizontally far beyond sixty pixels</div>`)
+          );
+          const { json: r29ShotJson } = runRtJson("defect.html", ["--screenshot", "shot.png", "--out", "sub/shot-out.json"], r29Dir);
+          assert.equal(r29ShotJson.files[0].sourcePath, "defect.html", "R-29: sourcePath must be relative");
+          assert.equal(r29ShotJson.files[0].screenshot, "shot.png", "R-29: screenshot path must be relative");
+          assert.ok(!JSON.stringify(r29ShotJson).includes(r29Dir), "R-29: shot report JSON must not contain absolute directory paths");
+
+          const { json: r29AnnJson } = runRtJson("defect.html", ["--annotate-failures", "--out", "sub/out.json"], r29Dir);
+          const outAnnDisk = JSON.parse(readFileSync(join(r29Dir, "sub/out.json"), "utf8"));
+          assert.equal(outAnnDisk.files[0].annotatedScreenshot, "annotated-1.png", "R-29: annotatedScreenshot must be relative to outDir for HTML inlining");
+          assert.equal(outAnnDisk.annotatedScreenshots?.[0]?.path, "annotated-1.png", "R-29: report.annotatedScreenshots[].path must be relative to outDir");
+          assert.ok(existsSync(join(r29Dir, "sub", outAnnDisk.files[0].annotatedScreenshot)), "R-29: annotatedScreenshot must resolve cleanly against outDir");
+          assert.ok(!JSON.stringify(r29AnnJson).includes(r29Dir), "R-29: annotated report JSON must not contain absolute directory paths");
+
+          const { json: r29DiffJson } = runRtJson("defect.html", ["--screenshot-diff", "shot.png", "--out", "sub/diff-out.json"], r29Dir);
+          assert.equal(r29DiffJson.screenshotDiff?.baseline, "shot.png", "R-29: screenshotDiff.baseline must be relative");
+          assert.equal(r29DiffJson.screenshotDiff?.passed, true);
+          assert.ok(!JSON.stringify(r29DiffJson).includes(r29Dir), "R-29: diff report JSON must not contain absolute directory paths");
+        }
+      }
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });

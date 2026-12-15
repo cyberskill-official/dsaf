@@ -278,6 +278,11 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         k = ce === -1 || ce >= e ? e : ce + 1;
         continue;
       }
+      if (dialect === "scss" && c === "/" && text[k + 1] === "/" && text[k - 1] !== ":") {
+        const nl = text.indexOf("\n", k);
+        k = nl === -1 || nl >= e ? e : nl;
+        continue;
+      }
       if (c === '"' || c === "'") {
         k = skipString(text, k, e) - 1;
         continue;
@@ -296,7 +301,8 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       if (text[i] === "@") analyzeValue(i, e, "", `inside ${text.slice(i).split(/[\s(;{]/)[0]} arguments`, block);
       return;
     }
-    const name = text.slice(i, colon).trim();
+    const rawName = text.slice(i, colon).replace(/\/\*[\s\S]*?\*\//g, " ");
+    const name = (dialect === "scss" ? rawName.replace(/(^|[^:])\/\/[^\n]*/g, "$1 ") : rawName).trim();
     if (name.startsWith("--") || name.startsWith("$") || name.startsWith("@")) {
       if (name.startsWith("--") && block) block.definesCustomProps = true;
       ignored.push([colon + 1, e]);
@@ -363,7 +369,8 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       continue;
     }
     if (depth === 0 && c === "{") {
-      const b = { prelude: text.slice(stmtStart, i).replace(/\/\*[\s\S]*?\*\//g, " ").trim(), definesCustomProps: false };
+      const rawPrelude = text.slice(stmtStart, i).replace(/\/\*[\s\S]*?\*\//g, " ");
+      const b = { prelude: (dialect === "scss" ? rawPrelude.replace(/(^|[^:])\/\/[^\n]*/g, "$1 ") : rawPrelude).trim(), definesCustomProps: false };
       blocks.push(b);
       stack.push(b);
       stmtStart = i + 1;
@@ -459,7 +466,11 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
     }
     const lineStart = starts[lineIdx];
     const lineEnd = lineIdx + 1 < starts.length ? starts[lineIdx + 1] - 1 : raw.length;
-    const occ = literalOccurrences(raw, lineStart, lineEnd, g.literal).filter((p) => !inIgnored(p));
+    const allOcc = literalOccurrences(raw, lineStart, lineEnd, g.literal).filter((p) => !inIgnored(p));
+    const occ =
+      allOcc.length === g.findings.length
+        ? allOcc
+        : allOcc.filter((p) => siteByStart.get(p)?.reason !== "fallback of var()");
     if (occ.length !== g.findings.length) {
       for (const f of g.findings) out.set(f, { safe: false, reason: "could not pinpoint the literal on its line" });
       continue;

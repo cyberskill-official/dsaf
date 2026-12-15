@@ -6,12 +6,19 @@
  */
 
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
-import { safeErr } from "./term-safe.mjs";
+import {
+  assertWritableOutputFile,
+  errorExitCode,
+  exitAfterStdoutFlush,
+  findGitRoot,
+  isDirectCliEntry,
+  writeValidatedOutputFile,
+} from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1414,7 +1421,9 @@ function extractPrimaryFontName(rawFont) {
  * Measures color palette, typography scale, border-radius, and spacing divergence across `--routes` snapshots.
  */
 export function evaluateMultiPageConsistency(routeSnapshots) {
-  const routes = Array.isArray(routeSnapshots) ? routeSnapshots.filter(Boolean) : [];
+  const routes = Array.isArray(routeSnapshots)
+    ? routeSnapshots.filter((r) => r && typeof r === "object" && !Array.isArray(r))
+    : [];
   if (routes.length < 2) {
     return {
       consistencyScore: 100,
@@ -1427,10 +1436,11 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
     };
   }
 
+  const arrOrEmpty = (val) => (Array.isArray(val) ? val : []);
   const routeNames = routes.map((r, i) => String(r.route || r.url || r.file || `route-${i + 1}`));
   const colorSets = routes.map((r) => {
     const out = new Set();
-    for (const c of [...(r.colors || []), ...(r.palette || [])]) {
+    for (const c of [...arrOrEmpty(r.colors), ...arrOrEmpty(r.palette)]) {
       const rgba = toRgbaTuple(c);
       if (rgba && rgba[3] > 0.05) out.add(rgbaToHex(rgba));
     }
@@ -1439,7 +1449,7 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 
   const fontSets = routes.map((r) => {
     const out = new Set();
-    for (const f of [...(r.fontFamilies || []), ...(r.typographyScale?.fontFamilies || [])]) {
+    for (const f of [...arrOrEmpty(r.fontFamilies), ...arrOrEmpty(r.typographyScale?.fontFamilies)]) {
       const norm = extractPrimaryFontName(f);
       if (norm) out.add(norm);
     }
@@ -1448,7 +1458,7 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 
   const fontSizeSets = routes.map((r) => {
     const out = new Set();
-    for (const fs of [...(r.fontSizes || []), ...(r.typographyScale?.fontSizes || [])]) {
+    for (const fs of [...arrOrEmpty(r.fontSizes), ...arrOrEmpty(r.typographyScale?.fontSizes)]) {
       const px = toPx(fs);
       if (px !== null && px > 0) out.add(String(Math.round(px)));
     }
@@ -1459,7 +1469,7 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 
   const radiusSets = routes.map((r) => {
     const out = new Set();
-    for (const rad of [...(r.borderRadii || []), ...(r.radii || [])]) {
+    for (const rad of [...arrOrEmpty(r.borderRadii), ...arrOrEmpty(r.radii)]) {
       const px = toPx(rad);
       if (px === null || px <= 0) continue;
       out.add(px >= 999 ? "pill" : String(Math.round(px)));
@@ -1469,7 +1479,7 @@ export function evaluateMultiPageConsistency(routeSnapshots) {
 
   const spacingSets = routes.map((r) => {
     const out = new Set();
-    for (const sp of [...(r.spacing || []), ...(r.spacings || [])]) {
+    for (const sp of [...arrOrEmpty(r.spacing), ...arrOrEmpty(r.spacings)]) {
       const px = toPx(sp);
       if (px !== null && px > 0) out.add(String(Math.round(px)));
     }
@@ -1601,21 +1611,32 @@ export function resolveSafeBrandDesignMd(rawPath, opts = {}) {
  * Parses `DESIGN.md` via `parseDesignMd` + `parseCssColorToRgba` and diffs live rendered
  * colors, fonts, and border-radii against declared `DESIGN.md` tokens.
  */
-export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
+export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts = {}) {
   if (typeof designMdPathOrText !== "string" || !designMdPathOrText.trim()) {
     throw new Error("DESIGN.md path or markdown content is required.");
   }
   const rawInput = designMdPathOrText.trim();
   let markdownText = designMdPathOrText;
-  if (!/\n/.test(rawInput)) {
+  if (!opts?.inline && !/\n/.test(rawInput)) {
     const abs = resolve(rawInput);
+    let lst = null;
+    try {
+      lst = lstatSync(abs);
+    } catch {}
     if (existsSync(abs)) {
       if (!statSync(abs).isFile()) {
         throw new Error(`DESIGN.md target is not a file: ${abs}`);
       }
       markdownText = resolveSafeBrandDesignMd(abs).markdownText;
-    } else if (/\.md$/i.test(rawInput)) {
-      throw new Error(`DESIGN.md file not found: ${abs}`);
+    } else {
+      const looksInlineMarkdown = /^\s*(?:#|---|[*+-]\s|\d+\.\s)/.test(rawInput);
+      const looksLikePath =
+        lst?.isSymbolicLink() ||
+        /\.md$/i.test(rawInput) ||
+        (!looksInlineMarkdown && (isAbsolute(rawInput) || /^\.\.?[/\\]/.test(rawInput) || /[/\\]/.test(rawInput) || /\.[a-z0-9]{1,8}$/i.test(rawInput)));
+      if (looksLikePath || opts?.requireFile) {
+        throw new Error(`DESIGN.md file not found: ${abs}`);
+      }
     }
   }
 
@@ -1627,6 +1648,15 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
   const semanticColors = new Map();
   const entriesList = flattenObjEntries(parsed.colors).filter(([, v]) => typeof v === "string");
   const hasNonDarkColor = entriesList.some(([k]) => !/^dark[._-]/i.test(k));
+  const darkBaseRoles = new Set();
+  if (modeHint === "dark") {
+    for (const [key, val] of entriesList) {
+      const lowK = key.toLowerCase();
+      if (/^dark[._-]/i.test(lowK) && parseCssColorToRgba(val, "dark")) {
+        darkBaseRoles.add(lowK.replace(/^dark[._-]/, ""));
+      }
+    }
+  }
   for (const [key, val] of entriesList) {
     const lowK = key.toLowerCase();
     const isDarkKey = /^dark[._-]/i.test(lowK);
@@ -1634,11 +1664,12 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
     if (modeHint === "light" && isDarkKey) continue;
     if (modeHint === "dark" && isLightKey) continue;
     if (!modeHint && hasNonDarkColor && isDarkKey) continue;
+    const baseRole = lowK.replace(/^(?:dark|light)[._-]/, "");
+    if (modeHint === "dark" && !isDarkKey && darkBaseRoles.has(baseRole)) continue;
     const rgba = parseCssColorToRgba(val, modeHint === "dark" ? "dark" : modeHint === "light" ? "light" : null);
     if (!rgba) continue;
     const entry = { key, hex: rgbaToHex(rgba), rgba };
     expectedColors.push(entry);
-    const baseRole = lowK.replace(/^(?:dark|light)[._-]/, "");
     if (modeHint === "dark") {
       if (isDarkKey || !semanticColors.has(baseRole)) semanticColors.set(baseRole, entry);
     } else {
@@ -1888,7 +1919,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1897,11 +1928,11 @@ function main() {
       "Usage: node skill/scripts/audit-craft-slop.mjs <snapshot.json> [--brand <DESIGN.md>] [--out <file>] [--json] [--self-test] [--help|-h]\n" +
         "Exit codes: 0 pass, 1 active Floor findings, 2 usage/input/I/O error, 3 internal error."
     ));
-    process.exit(0);
+    return exitAfterStdoutFlush(0);
   }
   if (values["self-test"]) {
     // Asynchronous only because the suite file is imported on demand; main() stays synchronous (no top-level await).
-    runSelfTest().then((code) => process.exit(code), (err) => process.nextTick(() => { throw err; }));
+    runSelfTest().then((code) => exitAfterStdoutFlush(code), (err) => process.nextTick(() => { throw err; }));
     return;
   }
 
@@ -1910,14 +1941,14 @@ function main() {
     process.exit(2);
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'.`);
     process.exit(2);
   }
 
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName}.`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${escCtl(flagName)}.`);
       process.exit(2);
     }
   };
@@ -1931,22 +1962,22 @@ function main() {
     snapLst = lstatSync(snapPath);
   } catch (err) {
     if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-      console.error(`Error: Snapshot JSON file not found: ${snapPath}`);
+      console.error(`Error: Snapshot JSON file not found: ${escCtl(snapPath)}`);
       process.exit(2);
     }
     throw err;
   }
   if (snapLst.isSymbolicLink() && !existsSync(snapPath)) {
-    console.error(`Error: Snapshot JSON file is a broken symlink: ${snapPath}`);
+    console.error(`Error: Snapshot JSON file is a broken symlink: ${escCtl(snapPath)}`);
     process.exit(2);
   }
   const snapSt = statSync(snapPath);
   if (!snapSt.isFile()) {
-    console.error(`Error: Snapshot path is not a regular file: ${snapPath}`);
+    console.error(`Error: Snapshot path is not a regular file: ${escCtl(snapPath)}`);
     process.exit(2);
   }
   if (snapSt.size > 50_000_000) {
-    console.error(`Error: Snapshot JSON exceeds 50 MB limit (${snapSt.size} bytes): ${snapPath}`);
+    console.error(`Error: Snapshot JSON exceeds 50 MB limit (${snapSt.size} bytes): ${escCtl(snapPath)}`);
     process.exit(2);
   }
   const snapRootDir = findGitRoot(dirname(snapPath)) || dirname(snapPath);
@@ -1963,15 +1994,30 @@ function main() {
   try {
     snap = JSON.parse(readFileSync(snapPath, "utf8"));
   } catch (err) {
-    console.error(`Error: Invalid JSON in ${snapPath}: ${safeErr(err)}`);
+    console.error(`Error: Invalid JSON in ${escCtl(snapPath)}: ${safeErr(err)}`);
     process.exit(2);
   }
   if (!snap || typeof snap !== "object" || Array.isArray(snap)) {
-    console.error(`Error: Invalid snapshot JSON in ${snapPath}: expected a JSON object.`);
+    console.error(`Error: Invalid snapshot JSON in ${escCtl(snapPath)}: expected a JSON object.`);
     process.exit(2);
   }
 
-  const grayOnColor = evaluateGrayOnColor(snap.graySamples || snap.textSamples || snap.colors || []);
+  const toGraySampleList = (val) =>
+    Array.isArray(val)
+      ? val
+      : Array.isArray(val?.samples)
+      ? val.samples
+      : Array.isArray(val?.textSamples)
+      ? val.textSamples
+      : [];
+  const graySamples = [
+    ...new Set([
+      ...toGraySampleList(snap.graySamples),
+      ...toGraySampleList(snap.textSamples),
+      ...toGraySampleList(snap.colors),
+    ]),
+  ];
+  const grayOnColor = evaluateGrayOnColor(graySamples);
   const concentricRadius = evaluateConcentricRadius(snap.concentricPairs || snap.radiusPairs || []);
   const controlRhythm = evaluateSiblingControlRhythm(snap.controlRows || snap.rows || []);
   const typographyCraft = evaluateTypographyCraft(snap);
@@ -1980,7 +2026,10 @@ function main() {
   let brandDrift = null;
   if (values.brand) {
     try {
-      brandDrift = evaluateBrandAgainstDesignMd(snap, values.brand);
+      const resolvedBrand = resolveSafeBrandDesignMd(values.brand, {
+        notFoundMessage: `DESIGN.md file not found for --brand: ${resolve(values.brand)}`,
+      });
+      brandDrift = evaluateBrandAgainstDesignMd(snap, resolvedBrand.markdownText, { inline: true });
     } catch (err) {
       console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
@@ -2024,7 +2073,7 @@ function main() {
     }
   }
   process.stdout.write(outStr);
-  process.exit(report.passed ? 0 : 1);
+  return exitAfterStdoutFlush(report.passed ? 0 : 1);
 }
 
 if (isDirectCliEntry(import.meta.url)) main();

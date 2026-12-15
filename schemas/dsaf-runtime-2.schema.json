@@ -103,10 +103,16 @@
           },
           "storyReadiness": {},
           "webVitals": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "computedVars": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "shell": {},
           "interactions": {},
@@ -116,31 +122,58 @@
             "type": "array"
           },
           "disabledAudit": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "forcedColors": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "wcag22Probes": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "modalEscapeStack": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "focusPixelDiff": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "textSpacingTorture": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "zoom200Resilience": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "darkLightPatches": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "diacriticsAndStates": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "zeroJsResilience": {},
           "accentArea": {
@@ -151,10 +184,16 @@
           },
           "annotatedScreenshot": {},
           "craftQuality": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "slopScore": {
-            "type": "object"
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "brandDrift": {},
           "findings": {

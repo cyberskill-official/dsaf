@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -787,6 +787,65 @@ export async function runSelfTest({
       writeFileSync(join(cxRepo, ".codex/config.toml"), 'mcp_servers.dsaf.command = "npx"\n');
       const cxOdd = await runUpdate(cxRepo, { check: true, offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
       assert.equal(cxOdd.mcpConfigs.find((m) => m.displayPath.replace(/\\/g, "/") === ".codex/config.toml").status, "unreadable");
+    }
+
+    // R-22: Hardlink pre-flight rejection in update dry-run & apply before mutating earlier targets
+    {
+      const hlUpRepo = join(scratch, "r22-update-hl");
+      mkdirSync(join(hlUpRepo, ".claude/skills/dsaf"), { recursive: true });
+      mkdirSync(join(hlUpRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(hlUpRepo, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      const hlWfSrc = join(scratch, "r22-wf-src.yml");
+      writeFileSync(hlWfSrc, "steps:\n  - uses: cyberskill-official/dsaf@v0.9.1\n");
+      linkSync(hlWfSrc, join(hlUpRepo, ".github/workflows/ci.yml"));
+      for (const dr of [true, false]) {
+        await assert.rejects(
+          () => runUpdate(hlUpRepo, { offline: true, scope: "project", home: fakeHome, dryRun: dr, cachePath: selfTestCache }),
+          /hardlink/i,
+          `R-22: hardlinked workflow must reject in dryRun=${dr}`
+        );
+      }
+      assert.match(readFileSync(join(hlUpRepo, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.9\.1/, "R-22: earlier skill must not mutate on hardlink pre-flight failure");
+    }
+
+    // R-35: Escaped stderr & ERROR: prefix on invalid --scope and extra positional
+    {
+      const badScope = spawnSync(process.execPath, [updateSelfPath, ".", "--scope", "bad\n::error::pwn"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badScope.status, 2);
+      assert.match(badScope.stderr, /^ERROR: Unsupported --scope 'bad\\x0a::error::pwn'/);
+      const badPos = spawnSync(process.execPath, [updateSelfPath, ".", "extra\n::error::pwn"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badPos.status, 2);
+      assert.match(badPos.stderr, /^ERROR: Unexpected extra positional argument 'extra\\x0a::error::pwn'/);
+    }
+
+    // R-36: collectHookTargets validates JSON strictly and handles uppercase @V pins
+    {
+      const hkRepo = join(scratch, "r36-hooks");
+      mkdirSync(join(hkRepo, ".claude"), { recursive: true });
+      writeFileSync(join(hkRepo, ".claude/settings.json"), "{ not json @cyberskill/dsaf@0.9.1 hook");
+      const badHookCli = spawnSync(process.execPath, [updateSelfPath, hkRepo, "--scope", "project", "--check", "--offline"], { encoding: "utf8", env: selfTestEnv });
+      assert.equal(badHookCli.status, 2, "R-36: corrupt hook JSON must fail closed with exit 2");
+      assert.match(badHookCli.stderr, /invalid JSON/i);
+
+      writeFileSync(
+        join(hkRepo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@V0.9.1 hook stdin" }] }] } })
+      );
+      const upCaseRes = await runUpdate(hkRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(upCaseRes.outdatedCount, 0);
+      assert.ok(readFileSync(join(hkRepo, ".claude/settings.json"), "utf8").includes(`@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`), "R-36: uppercase @V pin must update");
+    }
+
+    // R-37: UTF-8 BOM before line-1 # comment in YAML workflow
+    {
+      const bomStr = `\uFEFF# cyberskill-official/dsaf@v0.9.1\nsteps:\n  - uses: cyberskill-official/dsaf@v${String(UPDATE_VERSION).split(".")[0]}\n`;
+      const strippedBom = stripYamlComments(bomStr);
+      assert.equal(strippedBom.includes("0.9.1"), false, "R-37: BOM before line-1 # comment must still strip comment");
+      const bomRepo = join(scratch, "r37-bom");
+      mkdirSync(join(bomRepo, ".github/workflows"), { recursive: true });
+      writeFileSync(join(bomRepo, ".github/workflows/ci.yml"), bomStr);
+      const bomCheck = await inspectProjectUpdates(bomRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(bomCheck.outdatedCount, 0, "R-37: commented BOM line must not be flagged outdated");
     }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");

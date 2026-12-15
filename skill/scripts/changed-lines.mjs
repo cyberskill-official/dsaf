@@ -259,10 +259,7 @@ export function findingLineSpan(src, line, { column, stylesheet = false } = {}) 
     // No tag start on the line: inside a multi-line opening tag that starts above?
     for (let k = idx - 1; k >= Math.max(0, idx - SPAN_MAX_LINES + 1); k--) {
       const ks = [...src[k].matchAll(/<[A-Za-z]/g)].map((m) => m.index);
-      if (ks.length === 0) {
-        if (src[k].includes(">")) break;
-        continue;
-      }
+      if (ks.length === 0) continue;
       const end = tagEndIdx(src, k, ks[ks.length - 1] + 1, Math.min(src.length - 1, k + SPAN_MAX_LINES - 1));
       if (end >= idx) return [k + 1, end + 1];
       break;
@@ -535,6 +532,7 @@ export function runSelfTest() {
   ];
   assert.deepEqual(findingLineSpan(jsx, 3), [3, 6], "a multi-line tag spans to its closing '>' (not the one inside {...})");
   assert.deepEqual(findingLineSpan(jsx, 4), [3, 6], "a finding inside a tag spans the whole tag");
+  assert.deepEqual(findingLineSpan(jsx, 6), [3, 6], "C-17: a finding below an attribute line containing => / > still spans the enclosing opening tag");
   assert.deepEqual(findingLineSpan(jsx, 7, { column: 18 }), [7, 7]);
   assert.deepEqual(findingLineSpan(jsx, 2), [2, 2]);
   assert.deepEqual(findingLineSpan(jsx, 99), [99, 99]);

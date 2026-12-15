@@ -1316,6 +1316,36 @@ export function runSelfTest({
       const tImp0 = performance.now();
       analyzeDirectory(redosImp);
       assert.ok(performance.now() - tImp0 < 2500, "R12-SEC-M8: adversarial import clause must finish in <2500ms");
+
+      // Round 1 regressions (C-22, C-34, C-35)
+      // C-22 / #23-7: type-only specifiers and TS generic type-arg syntax must not trigger Mode C
+      const typeOnlyGeneric = mk("r1-type-generic", {
+        "package.json": JSON.stringify({ name: "type-gen", dependencies: { "@test/ui": "1.0.0", react: "^19.0.0" } }),
+        "src/App.tsx": 'import { type ButtonProps } from "@test/ui";\nexport const App = () => { const [x] = useState<ButtonProps | null>(null); return <div>{String(x)}</div>; };\n',
+      });
+      assert.equal(typeOnlyGeneric.recommendedMode, "P", "C-22: import { type ButtonProps } + useState<ButtonProps> must stay Mode P");
+      const valGeneric = mk("r1-val-generic", {
+        "package.json": JSON.stringify({ name: "val-gen", dependencies: { "@test/ui": "1.0.0", react: "^19.0.0" } }),
+        "src/App.tsx": 'import { Button } from "@test/ui";\nexport const App = () => { const [x] = useState<Button | null>(null); return <div>{String(x)}</div>; };\n',
+      });
+      assert.equal(valGeneric.recommendedMode, "P", "C-22: generic type-arg syntax useState<Button> must not trigger Mode C");
+
+      // C-34 / #23-11: WELL_KNOWN_DS_PACKAGE_RE in externalDsDeps while SCOPED_DS_PACKAGE_RE stays excluded
+      const herouiRes = mk("r1-heroui", {
+        "package.json": JSON.stringify({ name: "heroui-app", dependencies: { react: "^19.0.0", "@heroui/react": "^2.7.0" } }),
+      });
+      assert.equal(herouiRes.recommendedMode, "C", "C-34: @heroui/react dependency must trigger Mode C");
+      assert.ok(herouiRes.stack.designSystemPackages.includes("@heroui/react"), "C-34: @heroui/react must appear in designSystemPackages");
+      const vitestUiRes = mk("r1-vitest-ui", {
+        "package.json": JSON.stringify({ name: "vitest-app", devDependencies: { "@vitest/ui": "^1.0.0" } }),
+      });
+      assert.equal(vitestUiRes.recommendedMode, "P", "C-34: @vitest/ui must remain excluded from externalDsDeps");
+
+      // C-35 / #23-12: recon CLI escapes control characters in error output
+      const reconCli = fileURLToPath(RECON_MODULE_URL);
+      const reconEscRun = spawnSync(process.execPath, [reconCli, join(scratch, `missing\x1b[31mdir`)], { encoding: "utf8" });
+      assert.equal(reconEscRun.status, 2);
+      assert.equal(reconEscRun.stderr.includes("\x1b"), false, "C-35: recon CLI error must escape control characters");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

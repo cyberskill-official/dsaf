@@ -10,7 +10,8 @@ import { existsSync, readdirSync, readFileSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { CLI_COMMANDS, cliUsage, isDirectCliEntry } from "./command-manifest.mjs";
+import { CLI_COMMANDS, cliUsage, emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -193,10 +194,12 @@ function checkLinks(mdFiles) {
 }
 
 function main() {
+  const argv = process.argv.slice(2);
   let values;
   let positionals;
   try {
     ({ values, positionals } = parseArgs({
+      args: argv,
       allowPositionals: true,
       options: {
         json: { type: "boolean", default: false },
@@ -204,16 +207,14 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, safeErr(err), argv);
   }
   if (values.help) {
     console.log(cliUsage("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]"));
     process.exit(0);
   }
   if (positionals.length > 0) {
-    console.error(`Error: unexpected argument '${positionals[0]}'.`);
-    process.exit(2);
+    emitErrorJsonAndExit(2, `unexpected argument '${escCtl(positionals[0])}'.`, argv);
   }
   if (values.json) {
     // --json: progress lines become `steps`, the first error becomes `error`, and one dsaf-integrity/1 document is printed at exit.

@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -294,7 +294,7 @@ function buildSignalPersonas(recon, depth) {
     });
   }
 
-  if (surface === "persuade" || (!mode && isAuto) || isDeep) {
+  if (surface === "persuade" || isDeep) {
     push("signal:persuade_evaluator", {
       name: "Skeptical Technical Evaluator",
       axis: "Trust Signals & Technical Verification",
@@ -306,6 +306,21 @@ function buildSignalPersonas(recon, depth) {
       goal: "Verify real reliability and preview behavior before adopting into workflows",
       expectations: ["Accurate copy-paste snippets", "Transparent metrics/changelog", "Working interactive demo across modes"],
       failureModes: ["Mismatched doc claims vs live demo", "Broken viewport switchers inside preview", "Generic placeholder copy"],
+    });
+  }
+
+  if (surface === "experience" || isDeep) {
+    push("signal:experience_explorer", {
+      name: "Interactive Canvas & Reduced-Motion Explorer",
+      axis: "Spatial Timing, Reduced Motion & Entry Pacing",
+      basis: "Explores WebGL/gallery/scroll-choreographed views on varied refresh rates and reduced-motion settings",
+      device: "Desktop 1440x900 (60Hz)",
+      viewport: "1440x900",
+      network: "Normal",
+      assistive: "Prefers Reduced Motion + Keyboard",
+      goal: "Experience core narrative and controls cleanly without GPU stalls, scroll hijacking, or unreadable overlays",
+      expectations: ["Graceful prefers-reduced-motion fallback", "Crisp text contrast over visual scenes", "Non-blocking navigation controls"],
+      failureModes: ["Infinite preloader or scroll lock", "White text illegible over bright media", "Keyboard focus trapped off-canvas"],
     });
   }
 
@@ -344,9 +359,10 @@ function buildSignalPersonas(recon, depth) {
 
 function normalizeCustomEntry(item) {
   const name = item.name.trim();
+  const isPrimitiveStrSource = (x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean";
   const toArray = (v) =>
     Array.isArray(v)
-      ? v.map((x) => String(x || "").trim()).filter(Boolean)
+      ? v.filter(isPrimitiveStrSource).map((x) => String(x).trim()).filter(Boolean)
       : typeof v === "string" && v.trim()
       ? [v.trim()]
       : [];
@@ -832,6 +848,36 @@ function runSelfTest() {
       assert.equal(/^## Bad Heading|^- Route inspection:.*\n\[phish\]/m.test(mdEscaped), false);
     }
 
+    // C-26 / C-38 / #19-12..14: {toString: null} in expectations/failureModes, experience surface signal, hardlink preflight
+    {
+      const r1NullProtoDir = join(scratch, "r1-custom-null-proto");
+      mkdirSync(join(r1NullProtoDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r1NullProtoDir, "index.html"), "<html><body><main>hi</main></body></html>\n");
+      writeFileSync(
+        join(r1NullProtoDir, ".dsaf/personas.custom.json"),
+        JSON.stringify([{ name: "Ops", expectations: ["fast", { toString: null }, { a: 1 }, 42], failureModes: [{ toString: null }, "freeze"] }])
+      );
+      const r1NullRes = generatePersonas(r1NullProtoDir, { depth: "quick" });
+      const ops = r1NullRes.personas.find((p) => p.name === "Ops");
+      assert.deepEqual(ops?.expectations, ["fast", "42"], "C-26: non-primitive expectation items must be filtered before String()");
+      assert.deepEqual(ops?.failureModes, ["freeze"], "C-26: non-primitive failureModes items must be filtered before String()");
+
+      const expRes = generatePersonas(appDir, {
+        depth: "auto",
+        recon: { recommendedMode: "P", surfaceMode: "experience", stack: { frameworks: [], hasTailwindTheme: false }, counts: {}, samples: { routePages: [] } },
+      });
+      assert.ok(expRes.signalsMatched.includes("signal:experience_explorer"), "#19-13: experience surfaceMode must trigger signal:experience_explorer");
+
+      const hlSrc = join(r1NullProtoDir, "hl-target.md");
+      const hlMd = join(r1NullProtoDir, "hl-md.md");
+      const hlOut = join(r1NullProtoDir, "hl-out.json");
+      writeFileSync(hlSrc, "# keep\n");
+      linkSync(hlSrc, hlMd);
+      const hlRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r1NullProtoDir, "--out", hlOut, "--markdown", hlMd], { encoding: "utf8" });
+      assert.equal(hlRun.status, 2, "#19-14: hardlinked --markdown must reject with exit 2");
+      assert.equal(existsSync(hlOut), false, "#19-14: --out must not be written when --markdown fails hardlink preflight");
+    }
+
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
     return 0;
   } finally {
@@ -923,6 +969,19 @@ if (isDirectCliEntry(import.meta.url)) {
       max: maxCapArg,
     });
     const jsonStr = JSON.stringify(report, null, 2) + "\n";
+
+    for (const dest of [outPath, mdPath].filter(Boolean)) {
+      let lst;
+      try {
+        lst = lstatSync(dest);
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw err;
+      }
+      if (lst.nlink > 1) {
+        throw new Error(`Refusing to overwrite hardlinked output file: ${dest}`);
+      }
+    }
 
     if (outPath) {
       writeValidatedOutputFile(outPath, jsonStr, { label: "--out", rootDir: absTargetRoot });

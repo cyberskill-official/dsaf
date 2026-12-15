@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3638,6 +3638,84 @@ export function runSelfTest({
       assert.equal(conflictCli.status, 2, "--apply --dry-run must exit 2");
       const ruleCli = spawnSync(process.execPath, [fixCliPath, mixCli, "--apply", "--rule", "hardcoded-color"], { encoding: "utf8" });
       assert.equal(ruleCli.status, 0, "--rule hardcoded-color exits 0 when hardcoded-color fixes cleanly despite unrelated Floor finding");
+
+      // Round 1 regressions (C-18..C-21, C-31..C-33, C-35, C-37)
+      // C-18 / #23-2: Vue :lang="''" preserves outer delimiter
+      const r1VueDir = join(scratch, "r1-vue-lang");
+      mkdirSync(join(r1VueDir, ".git"), { recursive: true });
+      writeFileSync(join(r1VueDir, "App.vue"), '<template><html :lang="\'\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
+      const r1VueRes = applyFloorFixes(r1VueDir, { dryRun: false, dsCss: false });
+      assert.equal(r1VueRes.afterFloor, 0, "C-18: Vue :lang=\"''\" fix must yield afterFloor=0");
+      assert.equal(readFileSync(join(r1VueDir, "App.vue"), "utf8"), '<template><html :lang="\'en\'"><head><title>T</title></head><body><main>hi</main></body></html></template>\n');
+
+      // C-19 / #23-3: <style jsx>{"..."} :hover escapes inner double quotes
+      const r1JsxHover = join(scratch, "r1-jsx-hover");
+      mkdirSync(join(r1JsxHover, ".git"), { recursive: true });
+      writeFileSync(
+        join(r1JsxHover, "Btn.tsx"),
+        'export const Btn = () => <style jsx>{".btn:hover { color: red; } .btn:disabled { opacity: 0.5; }"}</style>;\n'
+      );
+      const r1HoverRes = applyFloorFixes(r1JsxHover, { dryRun: false, dsCss: false });
+      const fixedJsxHover = readFileSync(join(r1JsxHover, "Btn.tsx"), "utf8");
+      assert.ok(fixedJsxHover.includes('[aria-disabled=\\"true\\"]'), `C-19: double-quoted style jsx literal must escape quotes: ${fixedJsxHover}`);
+      assert.equal(r1HoverRes.afterFloor, 0, "C-19: fixed <style jsx> must have afterFloor=0");
+
+      // C-20 / #23-4: maxFileBytes=0 disables size cap (>10MB CSS fixes cleanly)
+      const r1ZeroCap = join(scratch, "r1-zero-cap");
+      mkdirSync(join(r1ZeroCap, ".git"), { recursive: true });
+      writeFileSync(join(r1ZeroCap, "big.css"), `.hero { width: 100vw; }\n${"/* pad */\n".repeat(1_050_000)}`);
+      const r1ZeroPlan = planFloorFixes(r1ZeroCap, { dsCss: false, maxFileBytes: 0 });
+      assert.equal(r1ZeroPlan.filesPlanned, 1, "C-20: maxFileBytes=0 must disable size cap in planFloorFixes");
+
+      // C-21 / #23-5: hardlinked second file aborts preflight before modifying first file
+      const r1HlDir = join(scratch, "r1-hardlink-atomic");
+      mkdirSync(join(r1HlDir, ".git"), { recursive: true });
+      writeFileSync(join(r1HlDir, "a.css"), ".a { width: 100vw; }\n");
+      const r1HlOutside = join(scratch, "r1-hl-outside.css");
+      writeFileSync(r1HlOutside, ".b { width: 100vw; }\n");
+      linkSync(r1HlOutside, join(r1HlDir, "b.css"));
+      assert.throws(() => applyFloorFixes(r1HlDir, { dryRun: false, dsCss: false }), /hardlinked file/i);
+      assert.equal(readFileSync(join(r1HlDir, "a.css"), "utf8"), ".a { width: 100vw; }\n", "C-21: a.css must remain unmodified when b.css fails hardlink preflight");
+
+      // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
+      const r1LockMaxDir = join(scratch, "r1-lock-maxsize");
+      mkdirSync(join(r1LockMaxDir, ".git"), { recursive: true });
+      writeFileSync(join(r1LockMaxDir, "dsaf.config.json"), JSON.stringify({ locked: ["maxFileSize"] }));
+      writeFileSync(join(r1LockMaxDir, "ok.css"), ".a { color: inherit; }\n");
+      const r1LockCli = spawnSync(process.execPath, [fixCliPath, r1LockMaxDir, "--dry-run"], {
+        encoding: "utf8",
+        env: { ...process.env, DSAF_MAX_FILE_BYTES: "50000" },
+      });
+      assert.equal(r1LockCli.status, 0, `C-31: DSAF_MAX_FILE_BYTES must not fail locked unset maxFileSize: ${r1LockCli.stderr}`);
+
+      // C-32 / #23-9: requestedRemaining does not double-count manual token skips
+      const r1TokRem = join(scratch, "r1-tok-rem");
+      mkdirSync(join(r1TokRem, ".git"), { recursive: true });
+      writeFileSync(join(r1TokRem, "Inline.tsx"), 'export const C = () => <div style={{ color: "#1d4ed8" }} />;\n');
+      const r1RemRes = applyFloorFixes(r1TokRem, { dryRun: false, dsCss: false, rules: ["hardcoded-color"] });
+      assert.equal(r1RemRes.requestedRemaining, 1, "C-32: 1 unfixed hardcoded-color finding must report requestedRemaining=1");
+
+      // C-33 / #23-10: --backup preserves restrictive source permissions
+      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+        const r1BakMode = join(scratch, "r1-bak-mode");
+        mkdirSync(join(r1BakMode, ".git"), { recursive: true });
+        const fSecret = join(r1BakMode, "secret.css");
+        writeFileSync(fSecret, ".s { width: 100vw; }\n");
+        chmodSync(fSecret, 0o600);
+        const r1BakRes = applyFloorFixes(r1BakMode, { dryRun: false, backup: true, dsCss: false });
+        assert.equal(r1BakRes.backups.length, 1);
+        assert.equal(statSync(r1BakRes.backups[0]).mode & 0o777, 0o600, "C-33: .dsaf.bak must preserve restrictive source mode 0o600");
+      }
+
+      // C-35 / #23-12 & C-37 / #23-14: escCtl on CLI error messages & --ds-css flag-like rejection
+      const escRuleRun = spawnSync(process.execPath, [fixCliPath, mixCli, "--rule", `bad\x1b[31mrule`], { encoding: "utf8" });
+      assert.equal(escRuleRun.status, 2);
+      assert.equal(escRuleRun.stderr.includes("\x1b"), false, "C-35: invalid --rule error must escape ANSI");
+      const fixDsCssFlag = spawnSync(process.execPath, [fixCliPath, mixCli, "--ds-css=--json"], { encoding: "utf8" });
+      assert.equal(fixDsCssFlag.status, 2, "C-37: --ds-css=--json must exit 2");
+      assert.match(fixDsCssFlag.stderr, /looks like a CLI flag/i);
+      const fixDsCssSpaceFlag = spawnSync(process.execPath, [fixCliPath, mixCli, "--ds-css", "--json"], { encoding: "utf8" });
+      assert.equal(fixDsCssSpaceFlag.status, 2, "C-37: --ds-css --json must exit 2");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

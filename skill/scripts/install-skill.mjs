@@ -14,6 +14,15 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode } from "./ci-report.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
+
+function safeHomedir() {
+  try {
+    return String(homedir() || "").trim();
+  } catch {
+    return "";
+  }
+}
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_SRC = resolve(SCRIPT_DIR, "..");
@@ -41,7 +50,7 @@ function shouldCopyEntry(srcPath) {
   return base !== ".DS_Store" && base !== "__pycache__" && base !== "node_modules";
 }
 
-function resolveTargets({ agent = "all", scope = "user", dir, cwd = process.cwd(), home = homedir() }) {
+function resolveTargets({ agent = "all", scope = "user", dir, cwd = process.cwd(), home } = {}) {
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : scope;
   if (normScope !== "user" && normScope !== "project") {
     throw new Error(`Unsupported --scope '${scope}'. Expected 'user' or 'project'.`);
@@ -76,10 +85,11 @@ function resolveTargets({ agent = "all", scope = "user", dir, cwd = process.cwd(
   if (cwd !== undefined && (cwd.trim().startsWith("--") || cwd.trim() === "-h")) {
     throw new Error(`Invalid value '${cwd}' for '--cwd' (looks like a CLI flag; provide an explicit path instead).`);
   }
-  if (normScope === "user" && (typeof home !== "string" || home.trim().length === 0)) {
+  const resolvedHome = normScope === "user" ? (home !== undefined ? home : safeHomedir()) : null;
+  if (normScope === "user" && (typeof resolvedHome !== "string" || resolvedHome.trim().length === 0)) {
     throw new Error("User home directory could not be resolved (HOME is empty).");
   }
-  const base = normScope === "user" ? resolve(home) : resolve(cwd);
+  const base = normScope === "user" ? resolve(resolvedHome) : resolve(cwd);
   const seen = new Set();
   const out = [];
   for (const key of requested) {
@@ -433,6 +443,24 @@ function runSelfTest() {
       assert.equal(existsSync(join(r146Cwd, "-h")), false);
       assert.equal(existsSync(join(r146Cwd, "--json")), false);
     }
+
+    // R-21 & R-35: project scope succeeds with empty HOME/USERPROFILE, and stderr/stdout escape control chars
+    {
+      const selfPath = fileURLToPath(import.meta.url);
+      const emptyEnv = { ...process.env, HOME: "", USERPROFILE: "" };
+      const projDry = spawnSync(process.execPath, [selfPath, "--agent", "claude", "--scope", "project", "--cwd", scratch, "--dry-run"], {
+        env: emptyEnv,
+        encoding: "utf8",
+      });
+      assert.equal(projDry.status, 0, projDry.stderr);
+      const ctlCwd = spawnSync(process.execPath, [selfPath, "--cwd", join(scratch, "bad\n::error::pwn"), "--scope", "project"], {
+        env: emptyEnv,
+        encoding: "utf8",
+      });
+      assert.equal(ctlCwd.status, 2);
+      assert.doesNotMatch(ctlCwd.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f]/, "R-35: stderr must escape control characters");
+      assert.match(ctlCwd.stderr, /\\x0a::error::pwn/);
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -475,7 +503,7 @@ function main() {
     process.stdout.write(JSON.stringify({ schema: "dsaf-install-skill/1", results }, null, 2) + "\n");
   } else {
     for (const r of results) {
-      console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Installed dsaf skill (${r.agent}/${r.scope}) -> ${r.path}`);
+      console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Installed dsaf skill (${r.agent}/${r.scope}) -> ${escCtl(r.path)}`);
     }
     console.log("DSAF_SKILL_INSTALL_COMPLETE");
   }
@@ -494,7 +522,7 @@ if (isEntry) {
   try {
     main();
   } catch (err) {
-    console.error("ERROR:", err.message || err);
+    console.error("ERROR:", safeErr(err));
     process.exit(errorExitCode(err));
   }
 }

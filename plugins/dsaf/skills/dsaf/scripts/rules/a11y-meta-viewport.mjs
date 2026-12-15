@@ -15,7 +15,7 @@ function translate(raw) {
 /** The properties of a viewport `content` value that stop the user from zooming to 200%, as readable strings. */
 export function zoomBlockers(content) {
   const latestByKey = new Map();
-  for (const m of String(content).matchAll(/([A-Za-z-]+)\s*=\s*([^\s,;]+)/g)) {
+  for (const m of String(content).matchAll(/([A-Za-z-]+)\s*=\s*([^\s,;]*)/g)) {
     const key = m[1].toLowerCase();
     latestByKey.set(key, { rawKey: m[1], rawVal: m[2], value: translate(m[2]) });
   }

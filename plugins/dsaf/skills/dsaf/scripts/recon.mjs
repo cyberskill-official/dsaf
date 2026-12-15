@@ -11,7 +11,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
@@ -994,7 +994,7 @@ export function analyzeDirectory(inputDir, options = {}) {
     if (varDefs) cssCustomPropCount += varDefs.length;
   }
 
-  const externalDsDeps = [...deps].filter((d) => DS_DEPENDENCY_RE.test(d));
+  const externalDsDeps = [...deps].filter((d) => DS_DEPENDENCY_RE.test(d) || WELL_KNOWN_DS_PACKAGE_RE.test(d));
   const nonHeadlessDsDeps = externalDsDeps.filter(
     (d) =>
       !/^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui|headlessui|react-aria|ark-ui|floating-ui)\/)/i.test(
@@ -1020,12 +1020,27 @@ export function analyzeDirectory(inputDir, options = {}) {
         const names = hit.clause
           .replace(/[{}*]/g, " ")
           .split(",")
-          .map((part) => part.trim().split(/\s+as\s+/).pop().replace(/^type\s+/, "").trim())
+          .map((part) => part.trim())
+          .filter((part) => part && !/^type\s+/i.test(part))
+          .map((part) => part.split(/\s+as\s+/).pop().trim())
           .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
         const tags = names.flatMap((n) => [n, n.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase()]).filter((t) => /[A-Z-]/.test(t)); // not a native tag
-        if (tags.length > 0 && new RegExp(`<(?:${tags.map((t) => t.replace(/\$/g, "\\$")).join("|")})[\\s/>.]`).test(clean)) {
-          importsDsPackage = true;
-          break;
+        if (tags.length > 0) {
+          const tagRe = new RegExp(`<(?:${tags.map((t) => t.replace(/\$/g, "\\$")).join("|")})[\\s/>.]`, "g");
+          let tm;
+          while ((tm = tagRe.exec(clean)) !== null) {
+            const idx = tm.index;
+            const prev = idx > 0 ? clean[idx - 1] : "";
+            if (/[\w$)\]]/.test(prev)) {
+              const before = clean.slice(Math.max(0, idx - 32), idx);
+              if (!/(?:^|[^\w$])(?:return|yield|await|else|case|default|throw)$/.test(before)) {
+                continue;
+              }
+            }
+            importsDsPackage = true;
+            break;
+          }
+          if (importsDsPackage) break;
         }
       }
       if (importsDsPackage) break;
@@ -1278,7 +1293,7 @@ function main() {
     return;
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <repo-dir-or-url>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <repo-dir-or-url>.`);
     process.exit(2);
   }
   const rawTarget = positionals[0];
@@ -1294,21 +1309,21 @@ function main() {
     try {
       parsedUrl = new URL(target);
     } catch {
-      console.error(`Error: Invalid URL target: ${sanitizeUrlForError(target)}`);
+      console.error(`Error: Invalid URL target: ${escCtl(sanitizeUrlForError(target))}`);
       process.exit(2);
     }
     if (!parsedUrl.hostname) {
-      console.error(`Error: URL target must include a hostname: ${sanitizeUrlForError(target)}`);
+      console.error(`Error: URL target must include a hostname: ${escCtl(sanitizeUrlForError(target))}`);
       process.exit(2);
     }
   } else {
     const absTarget = resolve(target);
     if (!existsSync(absTarget)) {
-      console.error(`Error: Target directory not found: ${absTarget}`);
+      console.error(`Error: Target directory not found: ${escCtl(absTarget)}`);
       process.exit(2);
     }
     if (!statSync(absTarget).isDirectory()) {
-      console.error(`Error: Target path must be a directory or http(s) URL (got non-directory): ${absTarget}`);
+      console.error(`Error: Target path must be a directory or http(s) URL (got non-directory): ${escCtl(absTarget)}`);
       process.exit(2);
     }
   }

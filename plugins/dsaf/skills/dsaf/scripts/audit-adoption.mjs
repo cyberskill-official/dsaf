@@ -10,16 +10,18 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
 import {
   applyCentralWaivers,
   applyFileKindDemotion,
   applyGateProfile,
   applyIgnores,
+  applyVendoredDemotion,
   assertGateProfile,
   assertWritableOutputFile,
   DEFAULT_GATE_PROFILE,
+  detectVendoredFiles,
   errorExitCode,
   escMdProseCell,
   escMdProseInline,
@@ -27,6 +29,7 @@ import {
   findBalancedDelimEndSimple,
   findScriptCloseRaw,
   formatMdCodeSpan,
+  formatVendoredSummary,
   isDirectCliEntry,
   loadWaivers,
   matchStarWildcard,
@@ -37,6 +40,7 @@ import {
   scanStaticImportsLinear,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
+  vendoredFilesSection,
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
@@ -46,13 +50,14 @@ import {
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
 import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const ADOPTION_VERSION = DSAF_VERSION;
 
 const CODE_EXTS = new Set([".jsx", ".tsx", ".vue", ".svelte"]);
-const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte"];
+const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".mts", ".cts", ".mjs", ".cjs"];
 const STORY_FILE_RE = /\.stories\.(?:js|jsx|ts|tsx|mdx)$/i;
 const TEST_OR_FIXTURE_RE =
   /(?:\.test\.|\.spec\.|__tests__\/|__mocks__\/|__fixtures__\/|(?:^|\/)(?:tests?|specs?|fixtures?|e2e|cypress|playwright|storybook-static|_audit|_vendor|vendor|coverage)\/|\.d\.ts$)/i;
@@ -91,7 +96,9 @@ const TW_NON_COLOR_BG_RE =
 const TW_NON_COLOR_TEXT_RE =
   /^text-(?:xs|sm|base|lg|xl|[2-9]xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|shadow(?:-[a-z0-9-]+)?)$/i;
 const TW_NON_COLOR_BORDER_RE =
-  /^border-(?:0|2|4|8|px|solid|dashed|dotted|double|hidden|none|collapse|separate|spacing(?:-[xy])?-[a-z0-9_[\].-]+|t|r|b|l|x|y|s|e|(?:t|r|b|l|x|y|s|e)-(?:0|2|4|8|px))$/i;
+  /^border-(?:0|2|4|8|px|solid|dashed|dotted|double|hidden|none|collapse|separate|spacing(?:-[xy])?-(?:\[[^\]]+\]|[a-z0-9_.-]+)|t|r|b|l|x|y|s|e|(?:t|r|b|l|x|y|s|e)-(?:0|2|4|8|px))$/i;
+const TW_BORDER_LENGTH_ARBITRARY_RE =
+  /^border-(?:(?:t|r|b|l|x|y|s|e)-)?\[\s*(?:length:\s*[^\]]+|thin|medium|thick|\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|vmin|vmax|pt|%)?)\s*\]$/i;
 const TW_SPACING_CORE_RE =
   /^-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me)-(?:\d+(?:\.\d+)?|px|auto|\[[^\]]+\]|(?:2xs|xs|sm|md|lg|xl|2xl|3xl|4xl|none|half|full|gutter|section|card)(?:-[a-z0-9-]+)?)$/i;
 
@@ -129,6 +136,22 @@ function canonSimple(p) {
   return safeReal(p) || resolve(p);
 }
 
+function canonClosest(p) {
+  let cur = resolve(p);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return cur;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return join(canonSimple(cur), ...tail);
+}
+
+function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function isCaseInsensitiveFs() {
   return process.platform === "darwin" || process.platform === "win32";
 }
@@ -155,7 +178,7 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
   try {
     const st = statSync(absPath);
     if (!st.isFile() || (maxBytes > 0 && st.size > maxBytes)) return null;
-    return readFileSync(absPath, "utf8");
+    return stripBom(readFileSync(absPath, "utf8"));
   } catch {
     return null;
   }
@@ -164,7 +187,7 @@ function safeReadText(absPath, maxBytes = 1_000_000) {
 function readTextWithCache(absPath, readTextOpt, maxBytes = 1_000_000) {
   if (typeof readTextOpt === "function") {
     const res = readTextOpt(absPath, maxBytes > 0 ? maxBytes : Number.MAX_SAFE_INTEGER);
-    if (res !== undefined) return res;
+    if (res !== undefined) return typeof res === "string" ? stripBom(res) : res;
   }
   return safeReadText(absPath, maxBytes);
 }
@@ -369,7 +392,7 @@ function loadRulesHierarchy(startDir, opts = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(rulesFile, "utf8"));
+      parsed = JSON.parse(stripBom(readFileSync(rulesFile, "utf8")));
     } catch (err) {
       throw new Error(`Invalid JSON in ${rulesFile}: ${safeErr(err)}`); // the parser message can quote the file's bytes
     }
@@ -412,7 +435,9 @@ function loadRulesHierarchy(startDir, opts = {}) {
     normalizeDeprecatedPropsMap(opts.deprecatedProps, deprecatedProps, "opts.deprecatedProps");
   }
   if (Array.isArray(opts.protectedFiles) && opts.protectedFiles.length > 0) {
-    protectedContexts.push({ rootDir: resolve(startDir), patterns: opts.protectedFiles });
+    const absStart = resolve(startDir);
+    const startBase = existsSync(absStart) && statSync(absStart).isFile() ? dirname(absStart) : absStart;
+    protectedContexts.push({ rootDir: startBase, patterns: opts.protectedFiles });
   }
 
   return { filesLoaded, componentSources, deprecatedProps, protectedContexts };
@@ -587,7 +612,8 @@ function discoverPackagesMetadata(allFiles, readTextOpt = null) {
     const isAppFramework = (d) => Boolean(d.next || d.nuxt || d["@sveltejs/kit"] || d.astro || d["react-router"]);
     const hasAppDep = isAppFramework(runtimeDeps) || (isAppFramework(deps) && (!hasExports || data.private === true));
     const hasDsKeywords =
-      Array.isArray(data.keywords) && data.keywords.some((kw) => /design[-_\s]?system|design[-_\s]?tokens|ui[-_\s]?kit|components/i.test(String(kw)));
+      Array.isArray(data.keywords) &&
+      data.keywords.some((kw) => typeof kw === "string" && /design[-_\s]?system|design[-_\s]?tokens|ui[-_\s]?kit|components/i.test(kw));
     const dirBase = pkgDir === "." ? "" : posix.basename(pkgDir);
     const dirLooksDs = /^(?:ui|design[-_]?system|ds|components|primitives|ui-kit)$/i.test(dirBase);
     const nameLooksDs = isDesignSystemLibraryName(name);
@@ -625,10 +651,17 @@ function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
   const candidates = [];
   if (s.startsWith("./") || s.startsWith("../")) {
     const absCand = resolve(dirname(fromAbs), s);
-    const realCand = safeReal(absCand) || absCand;
+    const realCand = safeReal(absCand) || canonClosest(absCand);
     const realRoot = canonSimple(scanRoot);
     if (!isWithinDir(realRoot, realCand)) return null;
-    candidates.push(toPosix(relative(scanRoot, absCand)));
+    const relReal = toPosix(relative(realRoot, realCand));
+    if (relReal && relReal !== ".." && !relReal.startsWith("../") && !isAbsolute(relReal)) {
+      candidates.push(relReal);
+    }
+    const relRaw = toPosix(relative(scanRoot, absCand));
+    if (relRaw && relRaw !== ".." && !relRaw.startsWith("../") && !isAbsolute(relRaw) && relRaw !== relReal) {
+      candidates.push(relRaw);
+    }
   } else if (s.startsWith("@/") || s.startsWith("~/") || s.startsWith("#/")) {
     const sub = s.slice(2);
     candidates.push(sub, `src/${sub}`);
@@ -644,6 +677,21 @@ function resolveImportToRelPath(fromAbs, spec, scanRoot, existingRelSet) {
   for (const base of candidates) {
     const clean = posix.normalize(base).replace(/^\.\//, "");
     if (existingRelSet.has(clean)) return clean;
+    const cleanExt = posix.extname(clean).toLowerCase();
+    if (/^\.(?:[cm]?jsx?)$/.test(cleanExt)) {
+      const stem = clean.slice(0, -cleanExt.length);
+      const tsCounterparts =
+        cleanExt === ".mjs"
+          ? [".mts", ".ts", ".tsx"]
+          : cleanExt === ".cjs"
+          ? [".cts", ".ts", ".tsx"]
+          : cleanExt === ".jsx"
+          ? [".tsx", ".ts", ".mts", ".cts"]
+          : [".ts", ".tsx", ".mts", ".cts"];
+      for (const tx of tsCounterparts) {
+        if (existingRelSet.has(`${stem}${tx}`)) return `${stem}${tx}`;
+      }
+    }
     for (const ext of RESOLVABLE_CODE_EXTS) {
       if (existingRelSet.has(`${clean}${ext}`)) return `${clean}${ext}`;
     }
@@ -676,7 +724,7 @@ function parseImportClause(specStr) {
   const named = [];
   let defaultName = null;
   let namespaceName = null;
-  const braceM = /\{([^}]*)\}/.exec(specStr);
+  const braceM = /\{([^}{]*)\}/.exec(specStr);
   if (braceM) {
     for (const item of braceM[1].split(",")) {
       const clean = item.trim();
@@ -689,7 +737,7 @@ function parseImportClause(specStr) {
       }
     }
   }
-  const withoutBraces = specStr.replace(/\{[^}]*\}/g, "");
+  const withoutBraces = specStr.replace(/\{[^}{]*\}/g, "");
   const nsM = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(withoutBraces);
   if (nsM) namespaceName = nsM[1];
   const defPart = withoutBraces.replace(/\*\s+as\s+[A-Za-z_$][\w$]*/g, "").replace(/,/g, "").trim();
@@ -715,7 +763,7 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
       if (!hit.clause) continue;
       imports.push({ source: hit.source, ...parseImportClause(hit.clause) });
     }
-    const cjsRe = /(?:^|[;\r\n}])[ \t]*(?:const|let|var)\s+(\{[^}\n;]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
+    const cjsRe = /(?:^|[;\r\n}])[ \t]*(?:const|let|var)\s+(\{[^}{\n;]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"'\n]+)["']\s*\)/g;
     for (const m of s.matchAll(cjsRe)) {
       const absIdx = sl.baseOffset + m.index;
       if (isBlockedPos(absIdx)) continue;
@@ -736,12 +784,6 @@ function rendersAsComponent(name, cleanComments) {
 }
 
 function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCtx) {
-  const ext = extname(relPath).toLowerCase();
-  if (ext === ".vue" || ext === ".svelte") {
-    const name = componentNameFromFile(relPath);
-    return name ? [{ name, relPath, isBarrelOnly: false }] : [];
-  }
-
   const isBlocked = (idx) =>
     markupCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
     markupCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
@@ -810,9 +852,12 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
       const orig = asM ? asM[1] : clean;
       const exp = asM ? asM[2] : clean;
       if (exp === "default") {
-        const defName = orig !== "default" && /^[A-Z]/.test(orig) ? orig : componentNameFromFile(relPath);
-        if (defName && !fromSpec) names.add(defName);
-        else if (defName && fromSpec) reExports.push({ exported: defName, imported: orig, fromSpec });
+        if (fromSpec) {
+          reExports.push({ exported: "default", imported: orig, fromSpec });
+        } else {
+          const defName = orig !== "default" && /^[A-Z]/.test(orig) ? orig : componentNameFromFile(relPath);
+          if (defName) names.add(defName);
+        }
         continue;
       }
       if (!/^[A-Z][A-Za-z0-9_$]*$/.test(exp) || /^[A-Z0-9_]+$/.test(exp)) continue;
@@ -1003,22 +1048,67 @@ function extractTagAttributes(src, tagObj, allowJsx, isSvelte) {
 
 function isColorUtilityCore(core) {
   const c = String(core || "");
-  const m = /^(bg|text|border)(?:-[^\s/]+)?(?:\/[^\s]+)?$/i.exec(c);
+  const m = /^(bg|text|border)-((?:\[[^\]]*\]|[^\s/[\]])+)(?:\/(\[[^\]]*\]|[^\s]+))?$/i.exec(c);
   if (!m) return false;
   const fam = m[1].toLowerCase();
   if (fam === "bg") return !TW_NON_COLOR_BG_RE.test(c) && /^bg-/i.test(c);
   if (fam === "text") {
     if (TW_NON_COLOR_TEXT_RE.test(c)) return false;
-    if (/^text-\[\s*-?\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|%)\s*\]$/i.test(c)) return false;
+    if (/^text-\[\s*(?:length:\s*[^\]]+|-?\d+(?:\.\d+)?(?:px|rem|em|ch|vw|vh|%))\s*\]$/i.test(c)) return false;
     return /^text-/i.test(c);
   }
-  return !TW_NON_COLOR_BORDER_RE.test(c) && /^border-/i.test(c);
+  if (TW_NON_COLOR_BORDER_RE.test(c) || TW_BORDER_LENGTH_ARBITRARY_RE.test(c)) return false;
+  return /^border-/i.test(c);
+}
+
+function maskTwBracketSpaces(tok) {
+  const s = String(tok || "");
+  if (!/\s/.test(s)) return s;
+  let br = 0;
+  let par = 0;
+  let q = null;
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += ch + s[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === q) q = null;
+      out += /\s/.test(ch) ? "\u001f" : ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      out += ch;
+    } else if (ch === "[") {
+      br++;
+      out += ch;
+    } else if (ch === "]") {
+      br = Math.max(0, br - 1);
+      out += ch;
+    } else if (ch === "(") {
+      par++;
+      out += ch;
+    } else if (ch === ")") {
+      par = Math.max(0, par - 1);
+      out += ch;
+    } else if ((br > 0 || par > 0) && /\s/.test(ch)) {
+      out += "\u001f";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function isColorOrSpacingUtility(tok) {
-  const parts = splitTwTokenParts(tok);
+  const parts = splitTwTokenParts(maskTwBracketSpaces(tok));
   if (!parts.valid) return false;
-  return isColorUtilityCore(parts.core) || TW_SPACING_CORE_RE.test(parts.core);
+  const core = parts.core.replace(/\u001f/g, " ");
+  return isColorUtilityCore(core) || TW_SPACING_CORE_RE.test(core);
 }
 
 function findMatchingClassOverrideTokens(rawStrings) {
@@ -1073,9 +1163,14 @@ function isNonEmptyStyleValue(attr, ext) {
   if (!attr.hasValue) return false;
   const trimmed = String(attr.valueText || "").trim();
   if (!trimmed) return false;
-  if (attr.valueKind === "expr") {
+  const isDynamicBinding =
+    attr.valueKind === "expr" ||
+    (ext === ".vue" && (attr.rawName === ":style" || attr.rawName === "v-bind:style"));
+  if (isDynamicBinding) {
     const inner = trimmed.replace(/^\{|\}$/g, "").trim();
-    if (!inner || trimmed === "{}" || trimmed === "undefined" || trimmed === "null" || trimmed === "false") return false;
+    if (!inner || trimmed === "{}" || trimmed === "[]" || trimmed === "undefined" || trimmed === "null" || trimmed === "false") {
+      return false;
+    }
   }
   return true;
 }
@@ -1457,7 +1552,7 @@ function wrapperFindDefinitions(ctx, relPath) {
     if (mask[off] || exports.has("default")) continue;
     exports.set("default", m[1]);
   }
-  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}]*)\}(?![ \t]*from\b)/g)) {
+  for (const m of src.matchAll(/(?:^|[;\r\n}])[ \t]*export[ \t]*\{([^}{]*)\}(?![ \t]*from\b)/g)) {
     const off = at(m, /export/);
     if (mask[off]) continue;
     for (const item of m[1].split(",")) {
@@ -1630,6 +1725,7 @@ function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readText
     }
     for (const re of info.reExports) {
       if (re.exported !== exportName && re.exported !== "*") continue;
+      if (re.exported === "*" && exportName === "default") continue;
       const target = resolveImportToRelPath(info.abs, re.fromSpec, scanRoot, existingRelSet);
       if (!target) continue;
       const hit = resolveExport(target, re.exported === "*" ? exportName : re.imported, hops + 1);
@@ -1755,6 +1851,19 @@ function createWrapperCollector({ scanRoot: scanRootIn, existingRelSet, readText
  */
 export function scanAdoption(targetPath, opts = {}) {
   const { absRoot, scanRoot, normScope, isSingleFile } = resolveScopedTarget(targetPath, opts.scope);
+  if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
+    throw new Error("Option 'gateVendored' must be a boolean when provided.");
+  }
+  if (
+    opts.config?.locked?.includes("gateVendored") &&
+    opts.gateVendored !== undefined &&
+    opts.gateVendored !== null &&
+    Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)
+  ) {
+    throw new Error(
+      `gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`
+    );
+  }
   const readTextFn = typeof opts.readText === "function" ? opts.readText : null;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -1762,7 +1871,8 @@ export function scanAdoption(targetPath, opts = {}) {
       : typeof opts.config?.maxFileSize === "number" && Number.isFinite(opts.config.maxFileSize) && opts.config.maxFileSize >= 0
       ? opts.config.maxFileSize
       : 1_000_000;
-  const scopedOpts = { ...opts, configBaseDir: opts.configBaseDir || absRoot, boundaryDir: absRoot };
+  const baseDir = isSingleFile ? dirname(absRoot) : absRoot;
+  const scopedOpts = { ...opts, configBaseDir: opts.configBaseDir || baseDir, boundaryDir: opts.boundaryDir || baseDir };
   const rules = loadRulesHierarchy(scanRoot, scopedOpts);
   const allFiles = collectWorkspaceFiles(scanRoot, isSingleFile, scopedOpts);
   const existingRelSet = new Set(allFiles.map((f) => f.rel));
@@ -1934,6 +2044,7 @@ export function scanAdoption(targetPath, opts = {}) {
         }
         const subMap = resolveBarrelForComp(targetRel, visited);
         for (const [k, set] of subMap.entries()) {
+          if (k === "default") continue;
           if (!map.has(k)) map.set(k, new Set());
           for (const ck of set) map.get(k).add(ck);
         }
@@ -2000,6 +2111,17 @@ export function scanAdoption(targetPath, opts = {}) {
             for (const [key, comp] of exportedComponentMap.entries()) {
               if (comp.file === resolvedRel) comp.storyFiles.add(sf.rel);
             }
+            const barrelMap = barrelExportTargets.get(resolvedRel);
+            if (barrelMap) {
+              if (imp.defaultName && barrelMap.has("default")) {
+                for (const ck of barrelMap.get("default")) exportedComponentMap.get(ck)?.storyFiles.add(sf.rel);
+              }
+              if (imp.namespaceName) {
+                for (const set of barrelMap.values()) {
+                  for (const ck of set) exportedComponentMap.get(ck)?.storyFiles.add(sf.rel);
+                }
+              }
+            }
           }
         } else {
           // Package-level import in story (e.g. import { Button } from "@acme/ui")
@@ -2059,7 +2181,7 @@ export function scanAdoption(targetPath, opts = {}) {
         if (!meta || !meta.hasAppDep) return true;
       }
     }
-    const resolvedRel = resolveImportToRelPath(fromAbs, s, absRoot, repoExistingRelSet);
+    const resolvedRel = resolveImportToRelPath(fromAbs, s, baseDir, repoExistingRelSet);
     if (resolvedRel) {
       if (isUnderDsDirectory(resolvedRel)) return true;
       if (dsComponentFilesSet.has(resolvedRel)) return true;
@@ -2508,21 +2630,51 @@ export function scanAdoption(targetPath, opts = {}) {
     precollectedFiles: opts.precollectedFiles,
     readText: readTextFn,
     config: opts.config,
-    configBaseDir: opts.configBaseDir || absRoot,
+    configBaseDir: opts.configBaseDir || baseDir,
     maxFileBytes: effectiveMaxFileBytes,
   });
   if (engineeringDiscipline.findings.length > 0) {
     allActiveFindings.push(...engineeringDiscipline.findings);
   }
 
+  let vendored = new Map();
+  let vendoredMoved = 0;
   if (shouldApplyPolicy) {
+    if (opts.config !== undefined) syncCustomRules(opts.config);
     let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
     let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
     if (opts.config) {
       gated = applyConfigRules(gated, opts.config);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
-    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    const gateVendored =
+      opts.gateVendored !== undefined && opts.gateVendored !== null
+        ? Boolean(opts.gateVendored)
+        : opts.config?.gateVendored === true;
+    if (!gateVendored) {
+      const vendoredCandidateRoot = isSingleFile ? dirname(scanRoot) : scanRoot;
+      const vendoredCandidates = allFiles.map((f) => ({ rel: f.rel, full: f.abs }));
+      const seenCandRel = new Set(vendoredCandidates.map((c) => c.rel));
+      const candRootReal = canonSimple(vendoredCandidateRoot);
+      for (const f of gated) {
+        const rel = typeof f?.file === "string" ? f.file : "";
+        if (!rel || rel === "." || rel === normScope || seenCandRel.has(rel)) continue;
+        const full = resolve(vendoredCandidateRoot, rel);
+        const fullReal = safeReal(full);
+        if (!fullReal || !isWithinDir(candRootReal, fullReal)) continue;
+        seenCandRel.add(rel);
+        vendoredCandidates.push({ rel, full });
+      }
+      vendored = detectVendoredFiles(vendoredCandidates, {
+        config: opts.config || null,
+        configBaseDir: opts.configBaseDir || baseDir,
+        changedLines: opts.vendoredChangedLines || null,
+      });
+      if (vendored.size > 0 && !opts.vendoredDetectOnly) {
+        ({ findings: gated, moved: vendoredMoved } = applyVendoredDemotion(gated, vendored, { config: opts.config || null }));
+      }
+    }
+    // Story and example files: Reflex findings one level lower, after the profile, config and vendored levels (ci-report.mjs applyFileKindDemotion).
     gated = applyFileKindDemotion(gated, { config: opts.config || null }).findings;
     gatedWaived = applyFileKindDemotion(gatedWaived, { config: opts.config || null }).findings;
     if (opts.waivers) {
@@ -2600,6 +2752,7 @@ export function scanAdoption(targetPath, opts = {}) {
       storyFiles: storyFiles.length,
       protectedSkipped: protectedSkipped.length,
       testSkipped: testSkippedCount,
+      ...(opts.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
     },
     componentAdoptionPct,
     dsInstances,
@@ -2638,7 +2791,7 @@ export function scanAdoption(targetPath, opts = {}) {
     protectedFilesSkipped: protectedSkipped,
     engineeringDiscipline,
     rulesConfig: {
-      filesLoaded: rules.filesLoaded.map((p) => toPosix(relative(absRoot, p) || basename(p))),
+      filesLoaded: rules.filesLoaded.map((p) => toPosix(relative(baseDir, p) || basename(p))),
       componentSources: rules.componentSources,
       deprecatedProps: deprecatedRulesObj,
       protectedFilesCount: rules.protectedContexts.reduce((n, c) => n + c.patterns.length, 0),
@@ -2712,10 +2865,10 @@ export function validateRegistryJson(rootDir, opts = {}) {
         if (rawReg === null) {
           errors.push("registry.json exceeds 2 MB size limit or could not be read");
         } else {
-          parsed = JSON.parse(rawReg !== undefined ? rawReg : readFileSync(candPath, "utf8"));
+          parsed = JSON.parse(stripBom(rawReg !== undefined ? rawReg : readFileSync(candPath, "utf8")));
         }
       } catch (err) {
-        errors.push(`Invalid JSON in registry.json: ${err instanceof Error ? err.message : String(err)}`);
+        errors.push(`Invalid JSON in registry.json: ${safeErr(err)}`);
       }
     }
   }
@@ -2908,9 +3061,13 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       const rawPkg = readTextWithCache(pkgPath, opts.readText, 512_000);
       if (rawPkg === null) continue;
       const pkg = JSON.parse(rawPkg);
+      if (!isPlainObject(pkg)) continue;
       const pkgDir = dirname(pkgPath);
       const pkgRel = toPosix(relative(absRoot, pkgPath)) || "package.json";
-      const declared = { ...(pkg.dependencies || {}), ...(pkg.peerDependencies || {}) };
+      const declared = {
+        ...(isPlainObject(pkg.dependencies) ? pkg.dependencies : {}),
+        ...(isPlainObject(pkg.peerDependencies) ? pkg.peerDependencies : {}),
+      };
       const pkgAnimFams = new Set();
       for (const [depName, fam] of ANIMATION_LIB_FAMILIES) {
         if (Object.prototype.hasOwnProperty.call(declared, depName)) {
@@ -2932,7 +3089,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
         });
       }
       const pkgOptional = new Set();
-      const meta = pkg.peerDependenciesMeta || {};
+      const meta = isPlainObject(pkg.peerDependenciesMeta) ? pkg.peerDependenciesMeta : {};
       for (const [peerName, info] of Object.entries(meta)) {
         if (info && info.optional === true) pkgOptional.add(peerName);
       }
@@ -2980,11 +3137,12 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   };
 
   const extractRuntimeSpecifiers = (cleanCode) => {
-    // Drop TS type-only imports/exports so `import type { X }` and `import { type X } from "optional-peer"` never trigger runtime leak warnings.
+    // Drop TS type-only imports/exports so `import type { X }`, `import { type X } from "optional-peer"`,
+    // and `export { type X } from "optional-peer"` never trigger runtime leak warnings.
     const runtimeOnly = String(cleanCode || "")
       .replace(/^\s*import\s+type\b[^\n;]*;?/gm, " ")
       .replace(/^\s*export\s+type\b[^\n;]*;?/gm, " ")
-      .replace(/\bimport\s*\{([^}]*)\}\s*from\s*["']([^"'\n]+)["']/g, (full, specsBody) => {
+      .replace(/\b(?:import|export)\s*\{([^}{]*)\}\s*from\s*["']([^"'\n]+)["']/g, (full, specsBody) => {
         const rem = specsBody
           .split(",")
           .map((s) => s.trim())
@@ -3074,9 +3232,9 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     const clean = stripCommentsPreservingLines(raw);
     sourceContentMap.set(sf, { rel, isIndex, raw, clean, specs: extractRuntimeSpecifiers(clean) });
 
-    const trimmedStart = raw.replace(/^\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/, "");
-    if (isIndex && /^["']use client["']\s*;?/.test(trimmedStart)) {
-      const reExportCount = (clean.match(/\bexport\b(?:\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\s+\{[^};]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
+    const trimmedStart = clean.trimStart();
+    if (isIndex && /^(?:"use client"|'use client')\s*;?/.test(trimmedStart)) {
+      const reExportCount = (clean.match(/\bexport\b(?:\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\s+\{[^}{;]{1,4000}\})\s+from\s+["'][^"'\n]+["']/g) || []).length;
       if (reExportCount >= 2) {
         rscBarrelViolations.push({ file: rel, reExports: reExportCount });
         findings.push({
@@ -3201,6 +3359,7 @@ export function renderAdoptionMarkdown(report) {
     `- **Override & Prop Census:** \`{...props}\` spreads=${report.propsSpreadCount} · inline \`style\` overrides=${report.inlineStyleOverrides} · \`className\` color/spacing overrides=${report.classNameColorSpacingOverrides} · deprecated prop hits=${report.deprecatedPropHits}`,
     `- **Story Coverage (Mode S):** **${storyStr}** (${report.coveredComponentsCount}/${report.exportedComponentsCount} exported components)`,
     `- **Files Scanned:** consumer=${report.filesScanned?.consumerFiles ?? 0}, dsSources=${report.filesScanned?.dsSourceFiles ?? 0}, stories=${report.filesScanned?.storyFiles ?? 0}, protectedSkipped=${report.filesScanned?.protectedSkipped ?? 0}`,
+    ...(report.filesScanned?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdProseInline(formatVendoredSummary(report.filesScanned).replace(/^Vendored: /, ""))}`] : []),
     "",
   ];
 
@@ -3317,6 +3476,7 @@ function main() {
         profile: { type: "string" },
         "rule-set": { type: "string" },
         "max-file-size": { type: "string" },
+        "gate-vendored": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -3327,7 +3487,7 @@ function main() {
   }
 
   if (values.help) {
-    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--self-test] [--help|-h]"));
+    console.log(cliUsage("Usage: node skill/scripts/audit-adoption.mjs <target> [--json] [--out <file>] [--scope <subpath>] [--config <file>] [--profile <p>] [--rule-set <ver>] [--max-file-size <bytes>] [--gate-vendored] [--self-test] [--help|-h]"));
     process.exit(0);
   }
   if (values["self-test"]) {
@@ -3340,14 +3500,14 @@ function main() {
     process.exit(2);
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <target>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <target>.`);
     process.exit(2);
   }
 
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName}.`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${escCtl(flagName)}.`);
       process.exit(2);
     }
   };
@@ -3361,7 +3521,7 @@ function main() {
 
   const absTarget = resolve(positionals[0]);
   if (!existsSync(absTarget)) {
-    console.error(`Error: Target not found: ${absTarget}`);
+    console.error(`Error: Target not found: ${escCtl(absTarget)}`);
     process.exit(2);
   }
   const rootDir = statSync(absTarget).isDirectory() ? absTarget : dirname(absTarget);
@@ -3413,6 +3573,10 @@ function main() {
     if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
       throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
+    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
+    syncCustomRules(cfg);
     const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== rootDir ? loadWaivers(rootDir) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
@@ -3423,6 +3587,7 @@ function main() {
       waivers,
       profile: effProfile,
       ruleSet: effRuleSet,
+      ...(values["gate-vendored"] ? { gateVendored: true } : {}),
       ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
     });
   } catch (err) {

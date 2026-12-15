@@ -63,7 +63,11 @@ const toCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCas
 
 function isCssPropertyKey(key, quoted) {
   if (/^(?:Webkit|Moz|O|ms)[A-Z][a-zA-Z]+$/.test(key)) return true;
-  if (quoted && /^-?[a-z]+(?:-[a-z]+)+$/.test(key)) return CSS_PROPERTY_KEYS.has(toCamel(key.replace(/^-(?:webkit|moz|o|ms)-/, "")));
+  if (quoted && /^-(?:webkit|moz|o|ms)-[a-z]+(?:-[a-z]+)*$/.test(key)) {
+    const stripped = toCamel(key.replace(/^-(?:webkit|moz|o|ms)-/, ""));
+    return CSS_PROPERTY_KEYS.has(stripped) || /^(?:text(?:Fill|Stroke)(?:Color|Width)|boxOrient|fontSmoothing)$/.test(stripped);
+  }
+  if (quoted && /^[a-z]+(?:-[a-z]+)+$/.test(key)) return CSS_PROPERTY_KEYS.has(toCamel(key));
   return CSS_PROPERTY_KEYS.has(key);
 }
 
@@ -111,7 +115,7 @@ function scanJs(src) {
     }
     if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; continue; }
     if (ch === "`") { modes.push("tpl"); i++; continue; }
-    if (ch === "/" && src[i - 1] !== "<" && src[i + 1] !== ">" && (lastSig === "" || /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new)$/.test(lastWord))) {
+    if (ch === "/" && src[i - 1] !== "<" && src[i + 1] !== ">" && (lastSig === "" || lastSig === "=>" || /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(lastWord))) {
       const e = regexEnd(i);
       if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; continue; }
     }
@@ -148,8 +152,12 @@ function scanJs(src) {
     if (ch === "(" || ch === "[") brackets.push(ch);
     else if ((ch === ")" || ch === "]") && brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
     if (!/\s/.test(ch)) {
-      lastSig = ch === "=" && src[i + 1] === ">" ? ">" : ch;
-      if (ch === "=" && src[i + 1] === ">") i++;
+      if (ch === "=" && src[i + 1] === ">") {
+        lastSig = "=>";
+        i++;
+      } else {
+        lastSig = ch;
+      }
       lastWord = "";
     }
     i++;
@@ -185,13 +193,30 @@ function splitEntries(src, from, to) {
   return out;
 }
 
+function consumeOptionalAndColon(entry, startPos) {
+  let pos = startPos;
+  while (pos < entry.length && /\s/.test(entry[pos])) pos++;
+  let opt = "";
+  if (entry[pos] === "?") {
+    opt = "?";
+    pos++;
+    while (pos < entry.length && /\s/.test(entry[pos])) pos++;
+  }
+  if (entry[pos] !== ":") return null;
+  pos++;
+  while (pos < entry.length && /\s/.test(entry[pos])) pos++;
+  return { end: pos, opt };
+}
+
 function matchEntryHeader(entry) {
   let k = 0;
   while (k < entry.length && /\s/.test(entry[k])) k++;
   if (entry[k] !== "[") {
-    const m = ENTRY_RE.exec(entry);
+    const m = ENTRY_KEY_RE.exec(entry);
     if (!m) return null;
-    return [m[0], m[1], m[2], m[3], undefined, m[4]];
+    const colon = consumeOptionalAndColon(entry, m[0].length);
+    if (!colon) return null;
+    return [entry.slice(0, colon.end), m[1], m[2], m[3], undefined, colon.opt];
   }
   let depth = 0;
   let q = null;
@@ -215,12 +240,12 @@ function matchEntryHeader(entry) {
   }
   if (depth !== 0) return null;
   const computed = entry.slice(k, i + 1);
-  const restMatch = /^\s*(\??)\s*:\s*/.exec(entry.slice(i + 1));
-  if (!restMatch) return null;
-  return [entry.slice(0, k + computed.length + restMatch[0].length), undefined, undefined, undefined, computed, restMatch[1]];
+  const colon = consumeOptionalAndColon(entry, i + 1);
+  if (!colon) return null;
+  return [entry.slice(0, colon.end), undefined, undefined, undefined, computed, colon.opt];
 }
 
-const ENTRY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)')\s*(\??)\s*:\s*/;
+const ENTRY_KEY_RE = /^\s*(?:([A-Za-z_$][\w$]*)|"([^"\\\n]*)"|'([^'\\\n]*)')/;
 
 /**
  * Returns [{ property, rawProperty, value, valueStart, quote }] for string-literal values of CSS property keys in
@@ -236,7 +261,7 @@ export function extractJsStyleObjectDeclarations(src) {
     if (b.jsxAttr) continue;
     // `expect(el).toHaveStyle({ ... })`: the expected value of an assertion, not a style applied to UI (any file name).
     if (/\.\s*toHaveStyle(?:Rule)?\s*\(\s*(?:[^(){};]*,\s*)?$/.test(text.slice(Math.max(0, b.open - 300), b.open))) continue;
-    if (b.prevSig === ")" || b.prevSig === ">" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
+    if (b.prevSig === ")" || b.prevSig === ">" || b.prevSig === "=>" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
       continue;
     }
     let cssKeys = 0;
@@ -271,7 +296,9 @@ export function extractJsStyleObjectDeclarations(src) {
         break;
       }
       cssKeys++;
-      const lit = /^(["'`])((?:\\.|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
+      const lit = value.startsWith("`")
+        ? /^(`)((?:\\.|[^\\`])*)\1(?:\s+as\s+const)?$/.exec(value)
+        : /^(["'])((?:\\.|(?!\1)[^\\\n])*)\1(?:\s+as\s+const)?$/.exec(value);
       if (lit && !(lit[1] === "`" && lit[2].includes("${"))) {
         const rel = text.indexOf(lit[0], valueOff);
         emitted.push({
@@ -312,6 +339,24 @@ async function runSelfTest() {
   assert.deepEqual(props('const r = /[{]/; const t = `{ color: "#fff", width: 1 }`; const s = "{ color: \'#fff\', width: 1 }";'), []);
   const off = extractJsStyleObjectDeclarations('x = { color: "#abc", width: "1px" }')[0];
   assert.equal('x = { color: "#abc", width: "1px" }'.slice(off.valueStart, off.valueStart + 4), "#abc");
+  // S-09: linear time on large whitespace before ":" without ReDoS backtracking
+  const t0 = Date.now();
+  assert.deepEqual(props(`const s = { a${" ".repeat(50000)} };`), []);
+  assert.deepEqual(props(`const s = { [k]${" ".repeat(50000)} };`), []);
+  assert.ok(Date.now() - t0 < 500, "whitespace without colon does not backtrack");
+  // S-47: regex after arrow =>, yield, and await does not eat the rest of the file
+  assert.deepEqual(props('const f = () => /[{]/; const s = { color: "#fff", margin: 0 };'), ["color=#fff"]);
+  assert.deepEqual(props('function* g() { yield /[{]/; } const s = { color: "#fff", margin: 0 };'), ["color=#fff"]);
+  assert.deepEqual(props('async function h(x) { await /[{]/; } const s = { color: "#fff", margin: 0 };'), ["color=#fff"]);
+  // S-48: static multiline backtick literals work; interpolated ones do not
+  assert.deepEqual(props("const s = { color: `#123\n456`, margin: 0 };"), ["color=#123\n456"]);
+  assert.deepEqual(props("const s = { color: `${x}\n#123`, margin: 0 };"), []);
+  // S-49: quoted hyphenated vendor CSS properties are accepted; unknown ones rejected
+  assert.deepEqual(
+    props('const s = { "-webkit-text-fill-color": "#000", "-webkit-text-stroke-color": "#111" };'),
+    ["-webkit-text-fill-color=#000", "-webkit-text-stroke-color=#111"]
+  );
+  assert.deepEqual(props('const s = { "-webkit-bogus-prop": "#000", color: "#fff" };'), []);
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }
 

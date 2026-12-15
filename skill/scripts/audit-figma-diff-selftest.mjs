@@ -2220,6 +2220,8 @@ export function runSelfTest({
       const r65PtrCmp = compareVertices({ figmaPath: r65PtrFig, tokensArg: r65PtrTok });
       assert.equal(r65PtrCmp.summary.matchedCount, 2, "R65 #10: JSON pointers with ~1 escape, $extensions/modes, and array sub-path must match");
       assert.equal(r65PtrCmp.summary.valueDriftCount, 0);
+      assert.equal(r65PtrCmp.summary.codeOnlyCount, 3, "R65 #10: mode-pinned $ref semantic.brand must not synthesize spurious dark.semantic.brand");
+      assert.equal(r65PtrCmp.codeOnlyTokens.some((t) => t.key === "dark.semantic.brand"), false, "R65 #10: dark.semantic.brand must not be synthesized");
 
       const r65PtrNegTok = join(r65Dir, "ptr-neg.tokens.json");
       writeFileSync(
@@ -5512,6 +5514,369 @@ spacing:
           /Refusing symlink tokens target/i,
           "R17-SEC-L5: single-file symlink --tokens must be refused"
         );
+      }
+
+      // Round 1 Audit Fixes: S-12, S-57, S-58, S-59, S-60, S-61, S-62, S-63, S-94
+      // S-12: ancestor symlink containment in loadDefinedTokens + clean in-repo symlink control
+      {
+        const s12Root = join(scratch, "s12-sym");
+        const s12Outside = join(s12Root, "outside");
+        const s12Repo = join(s12Root, "repo");
+        const s12ExtGit = join(s12Root, "ext-git");
+        mkdirSync(join(s12Outside, "sub"), { recursive: true });
+        mkdirSync(join(s12Repo, ".git"), { recursive: true });
+        mkdirSync(join(s12Repo, "real/sub"), { recursive: true });
+        mkdirSync(join(s12ExtGit, ".git"), { recursive: true });
+        writeFileSync(join(s12Outside, "sub/design.tokens.json"), JSON.stringify({ ext: { tok: { $type: "color", $value: "#ff0000" } } }));
+        writeFileSync(join(s12ExtGit, "design.tokens.json"), JSON.stringify({ ext: { git: { $type: "color", $value: "#00ff00" } } }));
+        writeFileSync(join(s12Repo, "real/sub/ok.tokens.json"), JSON.stringify({ ok: { tok: { $type: "color", $value: "#1d4ed8" } } }));
+        let s12SymMade = false;
+        try {
+          symlinkSync(s12Outside, join(s12Repo, "sym"));
+          symlinkSync(s12ExtGit, join(s12Repo, "ext-sym"));
+          symlinkSync(join(s12Repo, "real"), join(s12Repo, "inrepo-sym"));
+          s12SymMade = true;
+        } catch {}
+        if (s12SymMade) {
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym")), /Refusing symlink tokens target/, "S-12: escaping dir symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym/sub")), /Refusing symlink tokens target/, "S-12: child dir under escaping symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "sym/sub/design.tokens.json")), /Refusing symlink tokens target/, "S-12: file under escaping ancestor symlink must be refused");
+          assert.throws(() => loadDefinedTokens(join(s12Repo, "ext-sym/design.tokens.json")), /Refusing symlink tokens target/, "S-12: external git repo behind ancestor symlink must be refused");
+          const s12Clean = loadDefinedTokens(join(s12Repo, "inrepo-sym/sub/ok.tokens.json"));
+          assert.equal(s12Clean.get("ok.tok"), "#1d4ed8", "S-12 control: in-repo symlink inside git root must still load");
+        }
+      }
+
+      // S-57: mode-pinned $ref JSON pointers must not receive propagated modes; unpinned pointers still propagate
+      {
+        const s57Dir = join(scratch, "s57-ptr");
+        mkdirSync(s57Dir, { recursive: true });
+        const s57Tok = join(s57Dir, "tokens.json");
+        const s57Fig = join(s57Dir, "figma.json");
+        writeFileSync(
+          s57Tok,
+          JSON.stringify({
+            palette: {
+              "brand/primary": { $type: "color", $value: "#1d4ed8", $extensions: { modes: { light: "#1d4ed8", dark: "#60a5fa" } } },
+              swatches: { $type: "color", $value: ["#111827", "#f8fafc"], $extensions: { modes: { dark: ["#e2e8f0", "#0f172a"] } } },
+            },
+            semantic: {
+              brandLight: { $type: "color", $ref: "#/palette/brand~1primary/$extensions/modes/light" },
+              brandDark: { $type: "color", $ref: "#/palette/brand~1primary/$extensions/modes/dark" },
+              cardPinned: {
+                $type: "shadow",
+                $value: { offsetX: "0px", offsetY: "2px", blur: "4px", color: { $ref: "#/palette/brand~1primary/$extensions/modes/dark" } },
+              },
+              unpinned: { $type: "color", $ref: "#/palette/brand~1primary" },
+              unpinnedIdx: { $type: "color", $ref: "#/palette/swatches/$value/0" },
+            },
+          })
+        );
+        const s57Loaded = loadDefinedTokens(s57Tok);
+        assert.equal(s57Loaded.has("dark.semantic.brand.light"), false, "S-57: mode-pinned light $ref must not synthesize dark variant");
+        assert.equal(s57Loaded.has("light.semantic.brand.dark"), false, "S-57: mode-pinned dark $ref must not synthesize light variant");
+        assert.equal(s57Loaded.has("dark.semantic.card.pinned"), false, "S-57: composite with mode-pinned $ref must not synthesize dark variant");
+        assert.equal(s57Loaded.has("light.semantic.card.pinned"), false, "S-57: composite with mode-pinned $ref must not synthesize light variant");
+        assert.equal(s57Loaded.get("dark.semantic.unpinned"), "#60a5fa", "S-57 control: unpinned $ref must still propagate dark mode");
+        assert.equal(s57Loaded.get("dark.semantic.unpinned.idx"), "#e2e8f0", "S-57 control: unpinned array-subpath $ref must still propagate dark mode");
+
+        writeFileSync(
+          s57Fig,
+          JSON.stringify({
+            "palette.brand.primary": "#1d4ed8",
+            "dark.palette.brand.primary": "#60a5fa",
+            "palette.swatches": "#111827, #f8fafc",
+            "dark.palette.swatches": "#e2e8f0, #0f172a",
+            "semantic.brand.light": "#1d4ed8",
+            "semantic.brand.dark": "#60a5fa",
+            "semantic.card.pinned": "0 2px 4px #60a5fa",
+            "semantic.unpinned": "#1d4ed8",
+            "dark.semantic.unpinned": "#60a5fa",
+            "semantic.unpinned.idx": "#111827",
+            "dark.semantic.unpinned.idx": "#e2e8f0",
+          })
+        );
+        const s57Cmp = compareVertices({ figmaPath: s57Fig, tokensArg: s57Tok });
+        assert.equal(s57Cmp.summary.matchedCount, 11);
+        assert.equal(s57Cmp.summary.codeOnlyCount, 0, `S-57: expected 0 codeOnlyTokens, got ${JSON.stringify(s57Cmp.codeOnlyTokens)}`);
+        assert.equal(s57Cmp.summary.valueDriftCount, 0);
+      }
+
+      // S-58: computeDesignMdDrift prefix-twin dedup & Schema A { value / $value } unwrapping + COLOR_META_KEY_RE filtering
+      {
+        const s58Dir = join(scratch, "s58-dm");
+        mkdirSync(join(s58Dir, "tokens"), { recursive: true });
+        writeFileSync(
+          join(s58Dir, "tokens/base.tokens.json"),
+          JSON.stringify({
+            color: {
+              primary: { $type: "color", $value: "#1d4ed8" },
+              canvas: { $type: "color", $value: "#ffffff" },
+              accent: { $type: "color", $value: "#0ea5e9" },
+              danger: { $type: "color", $value: "#dc2626" },
+            },
+            rounded: { md: { $type: "dimension", $value: "8px" } },
+            spacing: { md: { $type: "dimension", $value: "16px" } },
+          })
+        );
+        writeFileSync(
+          join(s58Dir, "tokens/vars.css"),
+          ":root { --ds-color-primary: #1d4ed8; --ds-color-canvas: #ffffff; --ds-color-accent: #0ea5e9; --ds-color-danger: #dc2626; }\n"
+        );
+        const s58Fig = join(s58Dir, "figma.json");
+        writeFileSync(
+          s58Fig,
+          JSON.stringify({
+            "color.primary": "#1d4ed8",
+            "color.canvas": "#ffffff",
+            "color.accent": "#0ea5e9",
+            "rounded.md": "8px",
+            "spacing.md": "16px",
+          })
+        );
+        const s58Dm = join(s58Dir, "DESIGN.md");
+        writeFileSync(
+          s58Dm,
+          `---
+colors:
+  primary:
+    value: "#1d4ed8"
+    role: "Brand action"
+    description: "Primary button"
+  canvas:
+    $value: "#ffffff"
+    $type: "color"
+    $description: "Canvas background"
+  accent:
+    value: "#0284c7"
+    usage: "Links"
+  ghost:
+    value: "#64748b"
+    notes: "Unmatched token"
+rounded:
+  md:
+    value: "8px"
+    label: "Medium radius"
+spacing:
+  md:
+    $value:
+      value: 16
+      unit: "px"
+    title: "Medium space"
+---
+# S58 Spec
+`
+        );
+        const s58Cmp = compareVertices({ figmaPath: s58Fig, tokensArg: join(s58Dir, "tokens"), designMdPath: s58Dm });
+        assert.equal(s58Cmp.designMdDrift.checkedCount, 6, `S-58: Schema A objects must unwrap to 6 entries, got ${JSON.stringify(s58Cmp.designMdDrift)}`);
+        assert.equal(s58Cmp.designMdDrift.matchedCount, 4);
+        assert.deepEqual(
+          s58Cmp.designMdDrift.missingInCode.map((x) => x.key),
+          ["colors.ghost"],
+          "S-58: Schema A metadata keys must not leak into missingInCode"
+        );
+        assert.equal(s58Cmp.designMdDrift.valueMismatches.length, 1, "S-58 control: mismatched Schema A value must still report");
+        assert.equal(s58Cmp.designMdDrift.valueMismatches[0].key, "colors.accent");
+        assert.equal(
+          s58Cmp.designMdDrift.missingInDesignMd.some((x) => /color\.(?:primary|canvas|accent)$/.test(x.key)),
+          false,
+          `S-58: matched prefix twins must not appear in missingInDesignMd: ${JSON.stringify(s58Cmp.designMdDrift.missingInDesignMd)}`
+        );
+        const s58DangerMissing = s58Cmp.designMdDrift.missingInDesignMd.filter((x) => /color\.danger$/.test(x.key));
+        assert.equal(s58DangerMissing.length, 1, "S-58 control: truly missing color.danger must be reported once");
+      }
+
+      // S-59: wrapper prefix (semantic/theme/primitive) on Defined vs unprefixed Figma & Shipped
+      {
+        const s59Dir = join(scratch, "s59-wrap");
+        mkdirSync(s59Dir, { recursive: true });
+        const s59Def = join(s59Dir, "def.tokens.json");
+        const s59Fig = join(s59Dir, "figma.json");
+        const s59Rt = join(s59Dir, "runtime.json");
+        writeFileSync(
+          s59Def,
+          JSON.stringify({
+            semantic: {
+              color: {
+                bg: { $type: "color", $value: "#ffffff" },
+                fg: { $type: "color", $value: "#111827" },
+                accent: { $type: "color", $value: "#1d4ed8" },
+              },
+            },
+          })
+        );
+        writeFileSync(s59Fig, JSON.stringify({ "color/bg": "#ffffff", "color/fg": "#111827", "color/accent": "#1d4ed8" }));
+        writeFileSync(
+          s59Rt,
+          JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff", "--color-fg": "#111827", "--color-accent": "#1d4ed8" }, checks: [] }] })
+        );
+        const s59Vert = compareVertices({ figmaPath: s59Fig, tokensArg: s59Def, runtimePath: s59Rt });
+        assert.equal(s59Vert.summary.detectedPrefix, "semantic", "S-59: compareVertices must detect wrapper definedPrefix semantic");
+        assert.equal(s59Vert.summary.matchedCount, 3);
+        assert.equal(s59Vert.summary.designOnlyCount, 0);
+        assert.equal(s59Vert.summary.codeOnlyCount, 0);
+        assert.equal(s59Vert.shippedSummary.shippedMatchedCount, 3);
+        assert.equal(s59Vert.shippedSummary.definedNotShippedCount, 0);
+
+        const s59Ship = compareDefinedToShipped({ tokensArg: s59Def, runtimePath: s59Rt });
+        assert.equal(s59Ship.summary.detectedPrefix, "semantic", "S-59: compareDefinedToShipped must detect wrapper definedPrefix semantic");
+        assert.equal(s59Ship.summary.matchedCount, 3);
+        assert.equal(s59Ship.summary.definedNotShippedCount, 0);
+        assert.equal(s59Ship.summary.codeOnlyCount, 0);
+
+        const s59NegDef = join(s59Dir, "neg.tokens.json");
+        const s59NegFig = join(s59Dir, "neg-fig.json");
+        writeFileSync(
+          s59NegDef,
+          JSON.stringify({
+            color: {
+              bg: { $type: "color", $value: "#ffffff" },
+              fg: { $type: "color", $value: "#111827" },
+              accent: { $type: "color", $value: "#1d4ed8" },
+            },
+          })
+        );
+        writeFileSync(s59NegFig, JSON.stringify({ bg: "#ffffff", fg: "#111827", accent: "#1d4ed8" }));
+        const s59Neg = compareVertices({ figmaPath: s59NegFig, tokensArg: s59NegDef });
+        assert.equal(s59Neg.summary.detectedPrefix, null, "S-59 control: standard category 'color' must not be stripped as wrapper prefix");
+        assert.equal(s59Neg.summary.matchedCount, 0);
+      }
+
+      // S-60: multi-layer shadow arrays containing {alias} and $ref layers + font-stack control
+      {
+        const s60Dir = join(scratch, "s60-shadow");
+        mkdirSync(s60Dir, { recursive: true });
+        const s60Tok = join(s60Dir, "tokens.json");
+        const s60Fig = join(s60Dir, "figma.json");
+        writeFileSync(
+          s60Tok,
+          JSON.stringify({
+            shadow: {
+              sm: { $type: "shadow", $value: { offsetX: "0px", offsetY: "1px", blur: "2px", color: "#000000" } },
+              md: { $type: "shadow", $value: { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" } },
+              allAlias: { $type: "shadow", $value: ["{shadow.sm}", "{shadow.md}"] },
+              mixedAliasObj: { $type: "shadow", $value: ["{shadow.sm}", { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" }] },
+              mixedRefObj: { $type: "shadow", $value: [{ $ref: "#/shadow/sm" }, { offsetX: "0px", offsetY: "4px", blur: "8px", color: "#111111" }] },
+            },
+          })
+        );
+        writeFileSync(
+          s60Fig,
+          JSON.stringify({
+            "shadow.sm": "0 1px 2px #000000",
+            "shadow.md": "0 4px 8px #111111",
+            "shadow.allAlias": "0 1px 2px #000000, 0 4px 8px #111111",
+            "shadow.mixedAliasObj": "0 1px 2px #000000, 0 4px 8px #111111",
+            "shadow.mixedRefObj": "0 1px 2px #000000, 0 4px 8px #111111",
+          })
+        );
+        const s60Cmp = compareVertices({ figmaPath: s60Fig, tokensArg: s60Tok });
+        assert.equal(s60Cmp.summary.matchedCount, 5, `S-60: expected 5 matched shadow tokens, got drift ${JSON.stringify(s60Cmp.valueDrift)}`);
+        assert.equal(s60Cmp.summary.valueDriftCount, 0);
+        assert.equal(normalizeValue(["Inter", "Helvetica Neue", "sans-serif"]), 'inter, "helvetica neue", sans-serif', "S-60 control: font-stack array must still quote multi-word font names");
+      }
+
+      // S-61: UTF-8 BOM across JSON loaders + .figma.batch.mjs/.cjs companion JSON
+      {
+        const s61Dir = join(scratch, "s61-bom");
+        mkdirSync(join(s61Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s61Dir, "cc"), { recursive: true });
+        const s61Fig = join(s61Dir, "fig.json");
+        const s61SingleTok = join(s61Dir, "single.tokens.json");
+        const s61DirTok = join(s61Dir, "tokens/design.tokens.json");
+        const s61Manifest = join(s61Dir, "dsaf-tokens.json");
+        const s61Rt = join(s61Dir, "rt.json");
+        const s61BadBom = join(s61Dir, "bad-bom.json");
+        writeFileSync(s61Fig, "\uFEFF" + JSON.stringify({ "color.bg": "#ffffff" }));
+        writeFileSync(s61SingleTok, "\uFEFF" + JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s61DirTok, "\uFEFF" + JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s61Manifest, "\uFEFF" + JSON.stringify({ schema: "dsaf-tokens/2", dtcgFiles: [{ file: "tokens/design.tokens.json" }] }));
+        writeFileSync(s61Rt, "\uFEFF" + JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff" }, checks: [] }] }));
+        writeFileSync(s61BadBom, "\uFEFF{not-json");
+        writeFileSync(join(s61Dir, "cc/Icons.figma.batch.mjs"), "\uFEFF// batch mjs\n");
+        writeFileSync(join(s61Dir, "cc/Icons.figma.batch.json"), "\uFEFF" + JSON.stringify(["ArrowIcon", { component: "CheckIcon" }]));
+        writeFileSync(join(s61Dir, "cc/Cards.figma.batch.cjs"), "// batch cjs\n");
+        writeFileSync(join(s61Dir, "cc/Cards.figma.batch.json"), "\uFEFF" + JSON.stringify([{ name: "StatCard" }]));
+
+        const s61CmpSingle = compareVertices({ figmaPath: s61Fig, tokensArg: s61SingleTok, runtimePath: s61Rt, codeConnectDir: join(s61Dir, "cc") });
+        assert.equal(s61CmpSingle.summary.matchedCount, 1, "S-61: BOM-prefixed figma & single tokens JSON must load");
+        assert.equal(s61CmpSingle.shippedSummary.shippedMatchedCount, 1, "S-61: BOM-prefixed runtime JSON must load");
+        assert.equal(s61CmpSingle.codeConnect.batchEntriesCount, 3, "S-61: .figma.batch.mjs/.cjs must read .batch.json");
+        assert.deepEqual(s61CmpSingle.codeConnect.mappedComponents, ["ArrowIcon", "CheckIcon", "StatCard"]);
+        assert.equal(loadDefinedTokens(join(s61Dir, "tokens")).get("color.bg"), "#ffffff", "S-61: BOM-prefixed JSON in scanDir must load");
+        assert.equal(loadDefinedTokens(s61Manifest).get("color.bg"), "#ffffff", "S-61: BOM-prefixed dsaf-tokens manifest must load");
+        assert.throws(() => loadFigmaVariables(s61BadBom), SyntaxError, "S-61 control: invalid JSON with BOM must still throw SyntaxError");
+      }
+
+      // S-62: light-dark(...) with embedded \u0001LD:<n>\u0001 must not throw or corrupt sentinel strings
+      {
+        const s62Dir = join(scratch, "s62-ld");
+        mkdirSync(s62Dir, { recursive: true });
+        const s62Tok = join(s62Dir, "tokens.json");
+        const s62Css = join(s62Dir, "tokens.css");
+        writeFileSync(
+          s62Tok,
+          JSON.stringify({
+            a: { $type: "color", $value: "#ffffff" },
+            b: { $type: "color", $value: "light-dark({a}, #000000) \u0001LD:99\u0001 \u0001LD:0\u0001" },
+            clean: { $type: "color", $value: "light-dark({a}, #000000)" },
+          })
+        );
+        const s62Loaded = loadDefinedTokens(s62Tok);
+        assert.equal(s62Loaded.get("b"), "light-dark(#ffffff, #000000) \u0001ld:99\u0001 \u0001ld:0\u0001", "S-62: literal LD sentinels must survive intact without TypeError");
+        assert.equal(s62Loaded.get("light.clean"), "#ffffff", "S-62 control: normal light-dark light branch");
+        assert.equal(s62Loaded.get("dark.clean"), "#000000", "S-62 control: normal light-dark dark branch");
+        writeFileSync(s62Css, ":root { --a: #ffffff; --b: light-dark(var(--a), #000000) \u0001LD:99\u0001 \u0001LD:0\u0001; }\n");
+        const s62CssLoaded = loadDefinedTokens(s62Css);
+        assert.equal(s62CssLoaded.get("b"), "light-dark(#ffffff, #000000) \u0001ld:99\u0001 \u0001ld:0\u0001", "S-62: CSS composite light-dark with literal LD sentinels must survive intact");
+      }
+
+      // S-63: CSS Color 5 relative color syntax (`from ...`) across oklch/oklab/lab/lch/hwb/color()
+      {
+        assert.equal(valuesMatch("oklch(from #ff0000 l c h / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: oklch(from ...)");
+        assert.equal(valuesMatch("oklab(from #ff0000 l a b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: oklab(from ...)");
+        assert.equal(valuesMatch("lab(from #ff0000 l a b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: lab(from ...)");
+        assert.equal(valuesMatch("lch(from #ff0000 l c h / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: lch(from ...)");
+        assert.equal(valuesMatch("hwb(from #ff0000 h w b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: hwb(from ...)");
+        assert.equal(valuesMatch("color(from #ff0000 display-p3 r g b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: color(from ... display-p3)");
+        assert.equal(valuesMatch("color(from #ff0000 srgb r g b / 0.5)", "rgba(255, 0, 0, 0.5)"), true, "S-63: color(from ... srgb)");
+        assert.equal(valuesMatch("color(from #ff0000 xyz-d65 x y z)", "#ff0000"), true, "S-63: color(from ... xyz-d65)");
+        assert.equal(valuesMatch("oklch(from oklch(0.8 0.35 145) l c h)", "oklch(0.8 0.35 145)"), true, "S-63: out-of-gamut oklch(from ...)");
+        assert.equal(valuesMatch("color(from color(display-p3 1 0 0) display-p3 r g b)", "color(display-p3 1 0 0)"), true, "S-63: out-of-gamut color(from ...)");
+        assert.equal(valuesMatch("oklch(from #notacolor l c h)", "#ff0000"), false, "S-63 control: malformed relative color must not match");
+        assert.equal(valuesMatch("oklch(from #00ff00 l c h)", "#ff0000"), false, "S-63 control: distinct relative color must not match");
+      }
+
+      // S-94: CLI validation errors must escape control chars via escCtl / safeErr
+      {
+        const s94Self = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const s94Dir = join(scratch, "s94-cli");
+        mkdirSync(s94Dir, { recursive: true });
+        const s94Tok = join(s94Dir, "tokens.json");
+        const s94Fig = join(s94Dir, "figma.json");
+        writeFileSync(s94Tok, JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(s94Fig, JSON.stringify({ "color.bg": "#ffffff" }));
+        const inj = "x\n::error::pwn\u001b[31m";
+        const cases = [
+          ["--bogus" + inj],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--format", inj, "--json"],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--format", inj],
+          ["--tokens", s94Tok, "--figma", "--" + inj],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--prefix", "--help"],
+          ["--tokens", join(s94Dir, inj), "--figma", s94Fig],
+          ["--tokens", s94Tok, "--figma", join(s94Dir, inj)],
+          ["--tokens", s94Tok, "--runtime", join(s94Dir, inj)],
+          ["--tokens", s94Tok, "--figma", s94Fig, "--code-connect", join(s94Dir, inj)],
+        ];
+        for (const cliArgs of cases) {
+          const r = spawnSync(process.execPath, [s94Self, ...cliArgs], { encoding: "utf8" });
+          assert.equal(r.status, 2, `S-94: expected exit 2 for ${JSON.stringify(cliArgs)}, got ${r.status}`);
+          assert.equal(r.stderr.includes("\n::error::"), false, `S-94: raw newline log injection in stderr for ${JSON.stringify(cliArgs)}: ${r.stderr}`);
+          assert.equal(r.stderr.includes("\u001b"), false, `S-94: raw ESC control byte in stderr for ${JSON.stringify(cliArgs)}`);
+        }
+        const s94Ok = spawnSync(process.execPath, [s94Self, "--tokens", s94Tok, "--figma", s94Fig, "--json"], { encoding: "utf8" });
+        assert.equal(s94Ok.status, 0, `S-94 control: valid CLI invocation must succeed, stderr=${s94Ok.stderr}`);
+        assert.equal(JSON.parse(s94Ok.stdout).summary.matchedCount, 1);
       }
     }
 

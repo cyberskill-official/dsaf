@@ -28,7 +28,7 @@ import { agentConfigDirIn, applyCentralWaivers, loadWaivers, applyGateProfile, a
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
-import { activeCustomRules } from "./custom-rules.mjs";
+import { activeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, splitMaskSelectors } from "./audit-runtime.mjs";
@@ -1400,8 +1400,8 @@ export function runAuditPipeline(optsArg = {}) {
     let regressionPassed = true;
     if (opts.baselinePath && opts.currentPath) {
       const diffArgs = ["--baseline", resolve(opts.baselinePath), "--current", resolve(opts.currentPath)];
+      if (opts.ratchetTolerance !== undefined && opts.ratchetTolerance !== null) diffArgs.push("--ratchet-tolerance", String(opts.ratchetTolerance));
       if (opts.crossOsRatchet) diffArgs.push("--cross-os-ratchet");
-      else if (opts.ratchetTolerance !== undefined && opts.ratchetTolerance !== null) diffArgs.push("--ratchet-tolerance", String(opts.ratchetTolerance));
       const diffOutPath = outDir ? join(outDir, "audit-diff.md") : null;
       if (diffOutPath) {
         if (existsSync(diffOutPath)) rmSync(diffOutPath, { force: true });
@@ -2049,12 +2049,14 @@ export function runAuditPipeline(optsArg = {}) {
       writeValidatedOutputFile(join(outDir, "audit-summary.md"), renderAuditMarkdown(summary), { label: "--out/audit-summary.md", rootDirs: outGuardRoots });
     }
     if (absHtml) {
+      const htmlBaseDirs = outDir ? [outDir, target] : [target, process.cwd()];
       writeValidatedOutputFile(
         absHtml,
         renderHtmlReport(summary, {
           previewHref: opts.previewHref,
           inlineScreenshots: Boolean(opts.inlineScreenshots),
           baseDir: outDir || target,
+          baseDirs: htmlBaseDirs,
         }),
         { label: "--html", rootDirs: outGuardRoots }
       );
@@ -2623,7 +2625,9 @@ function main() {
         ? resolveScopedDir(cliTargetAbs, values.scope).scopedDir
         : cliTargetAbs;
     cliConfig = loadEffectiveConfig(cfgLookupDir, { configPath: values.config, fallbackDir: cliTargetAbs });
-    cliWaivers = loadWaivers(cfgLookupDir) || (cfgLookupDir !== cliTargetAbs ? loadWaivers(cliTargetAbs) : null);
+    syncCustomRules(cliConfig ?? null);
+    const cliWaiverOpts = cliConfig?.customRules ? { customRules: cliConfig.customRules } : {};
+    cliWaivers = loadWaivers(cfgLookupDir, cliWaiverOpts) || (cfgLookupDir !== cliTargetAbs ? loadWaivers(cliTargetAbs, cliWaiverOpts) : null);
     if (cliConfig?.locked.includes("profile") && values.profile && values.profile !== cliConfig.profile) {
       throw new Error(`--profile ${values.profile} conflicts with "profile": "${cliConfig.profile ?? "unset"}", locked by ${cliConfig.path}`);
     }

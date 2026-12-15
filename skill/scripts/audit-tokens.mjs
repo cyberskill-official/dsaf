@@ -21,12 +21,13 @@ import {
   rgbHexString,
   wcagContrast,
 } from "./audit-runtime.mjs";
-import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfaceWithMapPreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines, projectLessAsScss, projectMdxAsAstro, TW_ARB_FONT_SIZE_RE } from "./dsaf-hook.mjs";
 import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
   applyFileKindDemotion,
+  applyVendoredDemotion,
   dropOgTemplateStyleFindings,
   isOgTemplateFile,
   assertFailOn,
@@ -34,9 +35,11 @@ import { errorExitCode,
   applyCentralWaivers,
   applyGateProfile,
   DEFAULT_GATE_PROFILE,
+  detectVendoredFiles,
   EXIT_CODES_HELP,
   exitAfterStdoutFlush,
   failOnBlockingCount,
+  formatVendoredSummary,
   loadWaivers,
   parseRuleSet,
   ruleIsNewerThan,
@@ -87,6 +90,7 @@ import { errorExitCode,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
+  vendoredFilesSection,
   writeValidatedOutputFile,
   hardcodedColorExemption,
 } from "./ci-report.mjs";
@@ -123,7 +127,7 @@ const SKIP_DIRS = new Set([
 // `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
 const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
 const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
-const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
+const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".mdx", ".html", ".htm"]);
 
 const isFrameworkInternalVar = (v) =>
   /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
@@ -1041,6 +1045,70 @@ const fmtDtcgVal = (v) => {
 };
 const hasEmbeddedRef = (s) => /\{[^{}]+\}|\bvar\s*\(/i.test(s);
 
+const isDtcgRefObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v) && typeof v.$ref === "string");
+const DTCG_MODE_EXT_KEYS = new Set(["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]);
+function inferPointerTargetType(parentTypeRaw, rest) {
+  if (!Array.isArray(rest) || rest.length === 0) return { known: true, type: parentTypeRaw ?? null };
+  let sub = null;
+  if (rest[0] === "$value" || rest[0] === "value") {
+    sub = rest.slice(1);
+  } else if (rest[0] === "$extensions" || rest[0] === "extensions") {
+    const extRest = rest.slice(1);
+    if (extRest.length >= 2 && DTCG_MODE_EXT_KEYS.has(extRest[0])) {
+      if (extRest.length === 2 || (extRest.length === 3 && (extRest[2] === "$value" || extRest[2] === "value"))) {
+        return { known: true, type: parentTypeRaw ?? null };
+      }
+      sub = extRest[2] === "$value" || extRest[2] === "value" ? extRest.slice(3) : extRest.slice(2);
+    } else {
+      return { known: false, type: null };
+    }
+  } else {
+    return { known: false, type: null };
+  }
+  if (sub.length === 0) return { known: true, type: parentTypeRaw ?? null };
+  const ptLow = typeof parentTypeRaw === "string" ? parentTypeRaw.trim().toLowerCase() : null;
+  if (!ptLow) return { known: false, type: null };
+  if (ptLow === "border" && sub.length === 1) {
+    if (sub[0] === "color") return { known: true, type: "color" };
+    if (sub[0] === "width") return { known: true, type: "dimension" };
+    if (sub[0] === "style") return { known: true, type: "strokeStyle" };
+  } else if (ptLow === "shadow") {
+    const s = /^(?:0|[1-9]\d*)$/.test(sub[0]) ? sub.slice(1) : sub;
+    if (s.length === 0) return { known: true, type: "shadow" };
+    if (s.length === 1) {
+      if (s[0] === "color") return { known: true, type: "color" };
+      if (s[0] === "offsetX" || s[0] === "offsetY" || s[0] === "blur" || s[0] === "spread") {
+        return { known: true, type: "dimension" };
+      }
+    }
+  } else if (ptLow === "transition" && sub.length === 1) {
+    if (sub[0] === "duration" || sub[0] === "delay") return { known: true, type: "duration" };
+    if (sub[0] === "timingFunction") return { known: true, type: "cubicBezier" };
+  } else if (ptLow === "typography" && sub.length === 1) {
+    if (sub[0] === "fontFamily") return { known: true, type: "fontFamily" };
+    if (sub[0] === "fontSize" || sub[0] === "letterSpacing") return { known: true, type: "dimension" };
+    if (sub[0] === "fontWeight") return { known: true, type: "fontWeight" };
+    if (sub[0] === "lineHeight") return { known: true, type: "number" };
+  } else if (ptLow === "gradient") {
+    const s = /^(?:0|[1-9]\d*)$/.test(sub[0]) ? sub.slice(1) : sub;
+    if (s.length === 1) {
+      if (s[0] === "color") return { known: true, type: "color" };
+      if (s[0] === "position") return { known: true, type: "number" };
+    }
+  } else if (ptLow === "strokestyle" && sub.length === 2 && sub[0] === "dashArray" && /^(?:0|[1-9]\d*)$/.test(sub[1])) {
+    return { known: true, type: "dimension" };
+  } else if (ptLow === "color") {
+    if (sub.length === 1 && sub[0] === "alpha") return { known: true, type: "number" };
+    if (sub.length === 2 && sub[0] === "components" && /^[0-2]$/.test(sub[1])) return { known: true, type: "number" };
+    if (sub.length === 1 && sub[0] === "hex") return { known: true, type: "color" };
+  } else if ((ptLow === "dimension" || ptLow === "duration") && sub.length === 1 && sub[0] === "value") {
+    return { known: true, type: "number" };
+  } else if (ptLow === "cubicbezier" && sub.length === 1 && /^[0-3]$/.test(sub[0])) {
+    return { known: true, type: "number" };
+  }
+  return { known: false, type: null };
+}
+
 /** Returns null when `val` is a well-formed DTCG color value, otherwise a short reason. Aliases are handled by the caller. */
 export function dtcgColorValueProblem(val) {
   if (typeof val === "string") {
@@ -1082,9 +1150,9 @@ export function dtcgColorValueProblem(val) {
     if (!Array.isArray(comps) || comps.length !== 3) {
       return `components must be an array of 3 numbers (got ${Array.isArray(comps) ? `${comps.length} items` : fmtDtcgVal(comps)})`;
     }
-    const badComp = comps.find((c) => !(typeof c === "number" && Number.isFinite(c)) && c !== "none" && !(typeof c === "string" && aliasTarget(c)));
+    const badComp = comps.find((c) => !(typeof c === "number" && Number.isFinite(c)) && c !== "none" && !(typeof c === "string" && aliasTarget(c)) && !isDtcgRefObj(c));
     if (badComp !== undefined) return `non-numeric component ${fmtDtcgVal(badComp)}`;
-    if (hasOwn(val, "alpha") && !(typeof val.alpha === "number" && val.alpha >= 0 && val.alpha <= 1) && !(typeof val.alpha === "string" && aliasTarget(val.alpha))) {
+    if (hasOwn(val, "alpha") && !(typeof val.alpha === "number" && val.alpha >= 0 && val.alpha <= 1) && !(typeof val.alpha === "string" && aliasTarget(val.alpha)) && !isDtcgRefObj(val.alpha)) {
       return `alpha ${fmtDtcgVal(val.alpha)} must be a number from 0 to 1`;
     }
     if (hasOwn(val, "hex") && !(typeof val.hex === "string" && /^#[0-9a-f]{6}$/i.test(val.hex.trim()))) {
@@ -1107,7 +1175,7 @@ export function dtcgDimensionValueProblem(val) {
   }
   if (val && typeof val === "object" && !Array.isArray(val)) {
     if (typeof val.$ref === "string") return null;
-    const numOk = (typeof val.value === "number" && Number.isFinite(val.value)) || (typeof val.value === "string" && aliasTarget(val.value));
+    const numOk = (typeof val.value === "number" && Number.isFinite(val.value)) || (typeof val.value === "string" && aliasTarget(val.value)) || isDtcgRefObj(val.value);
     if (!numOk) return `dimension object value ${fmtDtcgVal(val.value)} must be a number`;
     if (val.unit !== "px" && val.unit !== "rem") return `unit ${fmtDtcgVal(val.unit)} must be "px" or "rem"`;
     return null;
@@ -1306,7 +1374,8 @@ function dtcgDurationValueProblem(val) {
     return hasEmbeddedRef(s) || /^(?:\d+\.?\d*|\.\d+)(?:ms|s)$/i.test(s) ? null : "not a duration such as \"200ms\"";
   }
   if (val && typeof val === "object" && !Array.isArray(val)) {
-    if (!(typeof val.value === "number" && Number.isFinite(val.value)) && !(typeof val.value === "string" && aliasTarget(val.value))) {
+    if (typeof val.$ref === "string") return null;
+    if (!(typeof val.value === "number" && Number.isFinite(val.value)) && !(typeof val.value === "string" && aliasTarget(val.value)) && !isDtcgRefObj(val.value)) {
       return `duration object value ${fmtDtcgVal(val.value)} must be a number`;
     }
     return val.unit === "ms" || val.unit === "s" ? null : `unit ${fmtDtcgVal(val.unit)} must be "ms" or "s"`;
@@ -1318,7 +1387,7 @@ function dtcgCubicBezierValueProblem(val) {
   if (!Array.isArray(val) || val.length !== 4) return "must be an array of 4 numbers";
   for (let i = 0; i < 4; i++) {
     const n = val[i];
-    if (typeof n === "string" && aliasTarget(n)) continue;
+    if ((typeof n === "string" && aliasTarget(n)) || isDtcgRefObj(n)) continue;
     if (!(typeof n === "number" && Number.isFinite(n))) return `non-numeric control point ${fmtDtcgVal(n)}`;
     if ((i === 0 || i === 2) && (n < 0 || n > 1)) return `x${i === 0 ? 1 : 2} ${n} is outside 0-1`;
   }
@@ -1332,11 +1401,11 @@ function dtcgStrokeStyleValueProblem(val) {
     if (missing.length > 0) return `missing ${missing.join(", ")}`;
     if (!Array.isArray(val.dashArray) || val.dashArray.length === 0) return "dashArray must be a non-empty array of dimensions";
     for (const d of val.dashArray) {
-      if (typeof d === "string" && aliasTarget(d)) continue;
+      if ((typeof d === "string" && aliasTarget(d)) || isDtcgRefObj(d)) continue;
       const r = dtcgDimensionValueProblem(d);
       if (r) return `dashArray item ${fmtDtcgVal(d)}: ${r}`;
     }
-    if (!(typeof val.lineCap === "string" && aliasTarget(val.lineCap)) && !DTCG_LINE_CAPS.has(val.lineCap)) {
+    if (!((typeof val.lineCap === "string" && aliasTarget(val.lineCap)) || isDtcgRefObj(val.lineCap)) && !DTCG_LINE_CAPS.has(val.lineCap)) {
       return `lineCap ${fmtDtcgVal(val.lineCap)} must be "round", "butt" or "square"`;
     }
     return null;
@@ -1355,7 +1424,7 @@ function dtcgFontFamilyValueProblem(val) {
 
 // Sub-value kinds of DTCG composite types: the $type an alias must point at, and the literal check. `fontWeight` only
 // checks presence and alias type; its literal value belongs to dsaf/dtcg-invalid-font-weight.
-const DTCG_SUB_KINDS = {
+const DTCG_SUB_KINDS = Object.assign(Object.create(null), {
   color: { type: "color", check: dtcgColorValueProblem },
   dimension: { type: "dimension", check: dtcgDimensionValueProblem },
   duration: { type: "duration", check: dtcgDurationValueProblem },
@@ -1366,7 +1435,7 @@ const DTCG_SUB_KINDS = {
   number: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
   // A gradient stop position outside 0-1 is valid: the DTCG format says to treat it as clamped to that range.
   position: { type: "number", check: (v) => (typeof v === "number" && Number.isFinite(v) ? null : `${fmtDtcgVal(v)} is not a number`) },
-};
+});
 
 /** Checks one composite object against { prop: kind }; returns problem strings prefixed with `label`. */
 function dtcgCompositeObjectProblems(obj, spec, label, subAliasType) {
@@ -1376,14 +1445,14 @@ function dtcgCompositeObjectProblems(obj, spec, label, subAliasType) {
   const problems = [];
   const pre = label ? `${label}.` : "";
   for (const [prop, kindName] of Object.entries(spec)) {
+    if (!hasOwn(DTCG_SUB_KINDS, kindName)) continue;
     const kind = DTCG_SUB_KINDS[kindName];
     if (!hasOwn(obj, prop)) {
       problems.push(`missing ${pre}${prop}`);
       continue;
     }
     const v = obj[prop];
-    if (v && typeof v === "object" && !Array.isArray(v) && typeof v.$ref === "string") continue;
-    if (typeof v === "string" && aliasTarget(v)) {
+    if ((typeof v === "string" && aliasTarget(v)) || isDtcgRefObj(v)) {
       const types = subAliasType(v);
       if (types && types.size > 0 && !types.has(kind.type)) {
         problems.push(`${pre}${prop} ${fmtDtcgVal(v)} points at a '${[...types][0]}' token, expected '${kind.type}'`);
@@ -1405,8 +1474,7 @@ function dtcgCompositeListProblems(val, spec, aliasType, label, subAliasType, { 
   const problems = [];
   val.forEach((item, idx) => {
     const itemLabel = `${label}[${idx}]`;
-    if (item && typeof item === "object" && !Array.isArray(item) && typeof item.$ref === "string") return;
-    if (typeof item === "string" && aliasTarget(item)) {
+    if ((typeof item === "string" && aliasTarget(item)) || isDtcgRefObj(item)) {
       const types = subAliasType(item);
       if (types && types.size > 0 && !types.has(aliasType)) problems.push(`${itemLabel} ${fmtDtcgVal(item)} points at a '${[...types][0]}' token, expected '${aliasType}'`);
       return;
@@ -1428,7 +1496,7 @@ const withInsetCheck = (val, problems) => {
   return problems;
 };
 // Keyed by lowercase $type. Each returns a list of problems (empty when the composite is well formed).
-const DTCG_COMPOSITE_CHECKS = {
+const DTCG_COMPOSITE_CHECKS = Object.assign(Object.create(null), {
   shadow: (val, sat) => withInsetCheck(val, dtcgCompositeListProblems(val, DTCG_SHADOW_SPEC, "shadow", "shadow", sat, { allowSingle: true })),
   border: (val, sat) => dtcgCompositeObjectProblems(val, { color: "color", width: "dimension", style: "strokeStyle" }, "", sat),
   transition: (val, sat) => dtcgCompositeObjectProblems(val, { duration: "duration", delay: "duration", timingFunction: "cubicBezier" }, "", sat),
@@ -1439,7 +1507,7 @@ const DTCG_COMPOSITE_CHECKS = {
     const r = dtcgStrokeStyleValueProblem(val);
     return r ? [r] : [];
   },
-};
+});
 
 export function validateDtcgTokens(source) {
   const tokens = Array.isArray(source) ? source : flattenTokens(source);
@@ -1551,9 +1619,9 @@ export function validateDtcgTokens(source) {
     }
     return [...new Set([...lightHits, ...darkHits])];
   };
-  const resolvePointerRefTargets = (rawRef, callerPath = "", explicitMode = null, requireFullModeParity = false) => {
+  const resolvePointerTargetEntries = (rawRef, callerPath = "", explicitMode = null, requireFullModeParity = false) => {
     if (typeof rawRef !== "string" || !rawRef.startsWith("#/")) {
-      return rawRef ? resolveRefTargets(rawRef, callerPath, explicitMode, requireFullModeParity) : [];
+      return rawRef ? resolveRefTargets(rawRef, callerPath, explicitMode, requireFullModeParity).map((path) => ({ path, rest: [] })) : [];
     }
     const segs = rawRef
       .slice(2)
@@ -1588,10 +1656,10 @@ export function validateDtcgTokens(source) {
       const candTargets = resolveRefTargets(candidate, callerPath, explicitMode, requireFullModeParity);
       if (candTargets.length === 0) continue;
       const rest = segs.slice(i);
-      if (rest.length === 0) return candTargets;
+      if (rest.length === 0) return candTargets.map((path) => ({ path, rest }));
       if (rest[0] === "$value" || rest[0] === "value") {
         const sub = rest.slice(1);
-        if (sub.length === 0) return candTargets;
+        if (sub.length === 0) return candTargets.map((path) => ({ path, rest }));
         const matching = candTargets.filter((cp) => tokHasSubForMode(byPath.get(cp), sub, effMode));
         if (requireFullModeParity) {
           const allMatch = matching.length === candTargets.length;
@@ -1616,20 +1684,30 @@ export function validateDtcgTokens(source) {
             Boolean(explicitMode) ||
             ((!hasLightModeTokens || candTargets.some((cp) => getCallerMode(cp)?.toLowerCase() === "light")) &&
               (!hasDarkModeTokens || candTargets.some((cp) => getCallerMode(cp)?.toLowerCase() === "dark")));
-          if (allMatch && (hasNeededModes || (byPath.has(candidate) && unscopedBaseOk))) return matching;
+          if (allMatch && (hasNeededModes || (byPath.has(candidate) && unscopedBaseOk))) {
+            return matching.map((path) => ({ path, rest }));
+          }
           continue;
         }
-        if (matching.length > 0) return matching;
+        if (matching.length > 0) return matching.map((path) => ({ path, rest }));
         continue;
       }
       if (rest[0] === "$extensions" || rest[0] === "extensions") {
         const sub = rest.slice(1);
         const matching = candTargets.filter((cp) => traversePointerSubPath(byPath.get(cp)?.rawExtensions, sub).found);
-        if (requireFullModeParity ? matching.length === candTargets.length : matching.length > 0) return matching;
+        if (requireFullModeParity ? matching.length === candTargets.length : matching.length > 0) {
+          return matching.map((path) => ({ path, rest }));
+        }
       }
     }
     return [];
   };
+  const resolvePointerRefTargets = (rawRef, callerPath = "", explicitMode = null, requireFullModeParity = false) =>
+    resolvePointerTargetEntries(rawRef, callerPath, explicitMode, requireFullModeParity).map((e) => e.path);
+  const resolveEntryTargetsWithMeta = (entry, callerPath = "", explicitMode = null, requireFullModeParity = false) =>
+    entry.rawRef
+      ? resolvePointerTargetEntries(entry.rawRef, callerPath, explicitMode, requireFullModeParity)
+      : resolveRefTargets(entry.target, callerPath, explicitMode, requireFullModeParity).map((path) => ({ path, rest: [] }));
   const resolveEntryTargets = (entry, callerPath = "", explicitMode = null, requireFullModeParity = false) =>
     entry.rawRef
       ? resolvePointerRefTargets(entry.rawRef, callerPath, explicitMode, requireFullModeParity)
@@ -1657,6 +1735,16 @@ export function validateDtcgTokens(source) {
       const rawValRef =
         cur.value && typeof cur.value === "object" && typeof cur.value.$ref === "string" ? cur.value.$ref.trim() : null;
       const rawTokRef = rawValRef || (typeof cur.ref === "string" ? cur.ref.trim() : null);
+      if (rawTokRef && rawTokRef.startsWith("#/")) {
+        const hitEntries = resolvePointerTargetEntries(rawTokRef, cur.path);
+        const subHit = hitEntries.find((e) => !seen.has(e.path) && e.rest && e.rest.length > 0);
+        if (subHit && byPath.has(subHit.path)) {
+          const parentType = depth < MAX_EXTENDS_DEPTH ? resolveType(byPath.get(subHit.path), seen, depth + 1) : byPath.get(subHit.path)?.type ?? null;
+          const inf = inferPointerTargetType(parentType, subHit.rest);
+          resolved = inf.known ? inf.type : null;
+          break;
+        }
+      }
       const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
       const target = aliasTarget(cur.value) ?? valRefTarget ?? (cur.ref ? pointerTarget(cur.ref, byPath) : null);
       const targets =
@@ -1858,69 +1946,118 @@ export function validateDtcgTokens(source) {
     if (usesDollarSyntax && Array.isArray(t.legacyKeys) && t.legacyKeys.length > 0) {
       valueIssues.push({ type: "legacy_key", path: t.path, keys: [...t.legacyKeys], value: t.value });
     }
-    const valIsObj = t.value && typeof t.value === "object" && !Array.isArray(t.value);
-    const isAlias =
-      aliasTarget(t.value) !== null ||
-      (valIsObj && typeof t.value.$ref === "string") ||
-      (t.value === null && typeof t.ref === "string");
-    if (isAlias) {
-      const declared = lowType(t.type);
-      if (!declared) continue;
-      const targetTypes = new Map();
-      let unresolvedTarget = false;
-      for (const entry of baseRefsByPath.get(t.path) ?? []) {
-        const rts = resolveEntryTargets(entry, t.path, entry.modeKey);
-        if (rts.length === 0) unresolvedTarget = true;
-        for (const rt of rts) {
-          const rty = lowType(typeByPath.get(rt));
-          if (!rty) unresolvedTarget = true;
-          else targetTypes.set(rty, { target: entry.target, resolvedPath: rt, type: typeByPath.get(rt) });
+    const validateOneValue = (val, refStr, declaredTypeRaw, literalTypeRaw, refEntries, modeKey = null, modeHint = null, requireParity = true) => {
+      const valIsObj = val && typeof val === "object" && !Array.isArray(val);
+      const isAlias =
+        aliasTarget(val) !== null ||
+        (valIsObj && typeof val.$ref === "string") ||
+        (val === null && typeof refStr === "string");
+      const modeField = modeKey ? { mode: modeKey } : {};
+      if (isAlias) {
+        const declared = lowType(declaredTypeRaw);
+        if (!declared) return;
+        const targetTypes = new Map();
+        let unresolvedTarget = false;
+        for (const entry of refEntries) {
+          const rts = resolveEntryTargetsWithMeta(entry, t.path, entry.modeKey ?? modeHint, requireParity);
+          if (rts.length === 0) unresolvedTarget = true;
+          for (const { path: rt, rest } of rts) {
+            const parentType = typeByPath.get(rt);
+            if (rest && rest.length > 0) {
+              const inf = inferPointerTargetType(parentType, rest);
+              if (!inf.known) continue;
+              const rty = lowType(inf.type);
+              if (!rty) unresolvedTarget = true;
+              else targetTypes.set(rty, { target: entry.target, resolvedPath: rt, type: inf.type });
+            } else {
+              const rty = lowType(parentType);
+              if (!rty) unresolvedTarget = true;
+              else targetTypes.set(rty, { target: entry.target, resolvedPath: rt, type: parentType });
+            }
+          }
+        }
+        if (!unresolvedTarget && targetTypes.size > 0 && !targetTypes.has(declared)) {
+          const first = [...targetTypes.values()][0];
+          valueIssues.push({
+            type: "type_mismatch",
+            path: t.path,
+            ...modeField,
+            target: first.target,
+            expectedType: declaredTypeRaw,
+            actualType: first.type,
+            value: val ?? refStr,
+          });
+        }
+        return;
+      }
+      if (val === null || val === undefined) return;
+      const ty = lowType(literalTypeRaw);
+      if (ty === "color") {
+        const reason = dtcgColorValueProblem(val);
+        if (reason) valueIssues.push({ type: "invalid_color", path: t.path, ...modeField, value: val, reason });
+      } else if (ty === "dimension") {
+        const reason = dtcgDimensionValueProblem(val);
+        if (reason) valueIssues.push({ type: "invalid_dimension", path: t.path, ...modeField, value: val, reason });
+      } else if (ty === "fontweight") {
+        const reason = dtcgFontWeightValueProblem(val);
+        if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, ...modeField, value: val, reason });
+      } else if (ty && hasOwn(DTCG_COMPOSITE_CHECKS, ty)) {
+        // dsaf/dtcg-invalid-composite: missing or wrongly typed sub-values; a typography fontWeight that is present but
+        // not a font weight is dsaf/dtcg-invalid-font-weight instead, so the two rules never report the same defect.
+        const subAliasType = (s) => {
+          if (isDtcgRefObj(s)) {
+            const rawRef = s.$ref.trim();
+            const rts = rawRef.startsWith("#/")
+              ? resolvePointerTargetEntries(rawRef, t.path, modeHint)
+              : (pointerTarget(rawRef, byPath) ? resolveRefTargets(pointerTarget(rawRef, byPath), t.path, modeHint).map((path) => ({ path, rest: [] })) : []);
+            const types = new Set();
+            for (const { path: rt, rest } of rts) {
+              const parentType = typeByPath.get(rt);
+              if (rest && rest.length > 0) {
+                const inf = inferPointerTargetType(parentType, rest);
+                const rty = inf.known ? lowType(inf.type) : null;
+                if (rty) types.add(rty);
+              } else {
+                const rty = lowType(parentType);
+                if (rty) types.add(rty);
+              }
+            }
+            return types;
+          }
+          const target = aliasTarget(s);
+          if (!target) return undefined;
+          const types = new Set();
+          for (const rt of resolveEntryTargets({ target, modeKey: modeHint, rawRef: null }, t.path, modeHint)) {
+            const rty = lowType(typeByPath.get(rt));
+            if (rty) types.add(rty);
+          }
+          return types;
+        };
+        const problems = DTCG_COMPOSITE_CHECKS[ty](val, subAliasType);
+        const weight = ty === "typography" && valIsObj ? val.fontWeight : undefined;
+        if (weight !== undefined && aliasTarget(weight) === null && !isDtcgRefObj(weight)) {
+          const reason = dtcgFontWeightValueProblem(weight);
+          if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, ...modeField, value: weight, reason, subValue: "fontWeight" });
+        }
+        if (problems.length > 0) {
+          valueIssues.push({ type: "invalid_composite", path: t.path, ...modeField, compositeType: literalTypeRaw, value: val, problems });
         }
       }
-      if (!unresolvedTarget && targetTypes.size > 0 && !targetTypes.has(declared)) {
-        const first = [...targetTypes.values()][0];
-        valueIssues.push({
-          type: "type_mismatch",
-          path: t.path,
-          target: first.target,
-          expectedType: t.type,
-          actualType: first.type,
-          value: t.value ?? t.ref,
-        });
+    };
+
+    validateOneValue(t.value, t.ref, t.type, typeByPath.get(t.path), baseRefsByPath.get(t.path) ?? [], null, null, true);
+
+    const extMode = getTokenExtModes(t);
+    if (extMode) {
+      const effTypeRaw = t.type ?? typeByPath.get(t.path);
+      for (const [mk, rawEntry] of Object.entries(extMode)) {
+        const mv = unwrapModeEntry(rawEntry);
+        if (mv === null || mv === undefined) continue;
+        const mkLow = mk.toLowerCase();
+        const mHint = mkLow === "light" || mkLow === "dark" ? mkLow : null;
+        const mRefs = collectRefsWithModeHints(mv, byPath, mHint);
+        validateOneValue(mv, null, effTypeRaw, effTypeRaw, mRefs, mk, mHint, false);
       }
-      continue;
-    }
-    if (t.value === null || t.value === undefined) continue;
-    const ty = lowType(typeByPath.get(t.path));
-    if (ty === "color") {
-      const reason = dtcgColorValueProblem(t.value);
-      if (reason) valueIssues.push({ type: "invalid_color", path: t.path, value: t.value, reason });
-    } else if (ty === "dimension") {
-      const reason = dtcgDimensionValueProblem(t.value);
-      if (reason) valueIssues.push({ type: "invalid_dimension", path: t.path, value: t.value, reason });
-    } else if (ty === "fontweight") {
-      const reason = dtcgFontWeightValueProblem(t.value);
-      if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: t.value, reason });
-    } else if (DTCG_COMPOSITE_CHECKS[ty]) {
-      // dsaf/dtcg-invalid-composite: missing or wrongly typed sub-values; a typography fontWeight that is present but
-      // not a font weight is dsaf/dtcg-invalid-font-weight instead, so the two rules never report the same defect.
-      const subAliasType = (s) => {
-        const target = aliasTarget(s);
-        if (!target) return undefined;
-        const types = new Set();
-        for (const rt of resolveEntryTargets({ target, modeKey: null, rawRef: null }, t.path, null)) {
-          const rty = lowType(typeByPath.get(rt));
-          if (rty) types.add(rty);
-        }
-        return types;
-      };
-      const problems = DTCG_COMPOSITE_CHECKS[ty](t.value, subAliasType);
-      const weight = ty === "typography" && valIsObj ? t.value.fontWeight : undefined;
-      if (weight !== undefined && aliasTarget(weight) === null && !(weight && typeof weight === "object" && typeof weight.$ref === "string")) {
-        const reason = dtcgFontWeightValueProblem(weight);
-        if (reason) valueIssues.push({ type: "invalid_font_weight", path: t.path, value: weight, reason, subValue: "fontWeight" });
-      }
-      if (problems.length > 0) valueIssues.push({ type: "invalid_composite", path: t.path, compositeType: t.type ?? typeByPath.get(t.path), value: t.value, problems });
     }
   }
 
@@ -3321,7 +3458,8 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
     if (Array.isArray(val.components) && val.components.length >= 3) {
       const rawCs = String(val.colorSpace || "srgb").toLowerCase();
       const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
-      const resolveCompNum = (rawItem) => {
+      const resolveCompNum = (rawItem, seenDepth = 0) => {
+        if (seenDepth > MAX_COLOR_RESOLVE_DEPTH) return null;
         if (typeof rawItem === "number" && Number.isFinite(rawItem)) return rawItem;
         if (typeof rawItem === "string") {
           const at = aliasTarget(rawItem);
@@ -3333,12 +3471,27 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
               if (Number.isFinite(n)) return n;
             }
           }
+        } else if (isDtcgRefObj(rawItem)) {
+          const ptrInfo = resolveModeScopedJsonPointerRef(rawItem.$ref, byPath, pickModeTarget, stack, normMode);
+          if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
+            const subVal = extractPointerValue(rawItem.$ref, byPath, normMode, ptrInfo, hitRef);
+            if (subVal != null) {
+              if (typeof subVal === "number" && Number.isFinite(subVal)) return subVal;
+              if (typeof subVal === "string") {
+                if (aliasTarget(subVal)) return resolveCompNum(subVal, seenDepth + 1);
+                const n = Number(subVal.trim());
+                if (Number.isFinite(n)) return n;
+              } else if (isDtcgRefObj(subVal)) {
+                return resolveCompNum(subVal, seenDepth + 1);
+              }
+            }
+          }
         }
         return null;
       };
       const hasNoneAlpha = typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim());
       let resolvedAlphaNum = typeof val.alpha === "number" && Number.isFinite(val.alpha) ? val.alpha : null;
-      if (!hasNoneAlpha && resolvedAlphaNum === null && typeof val.alpha === "string") {
+      if (!hasNoneAlpha && resolvedAlphaNum === null && val.alpha !== undefined && val.alpha !== null) {
         resolvedAlphaNum = resolveCompNum(val.alpha);
       }
       const alphaStr = hasNoneAlpha
@@ -3566,13 +3719,48 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, b
     }
     if (Array.isArray(val.components) && val.components.length >= 3) {
       const cs = String(val.colorSpace || "srgb").toLowerCase();
+      const resolveCompNum = (rawItem, seenDepth = 0) => {
+        if (seenDepth > MAX_COLOR_RESOLVE_DEPTH) return null;
+        if (typeof rawItem === "number" && Number.isFinite(rawItem)) return rawItem;
+        if (typeof rawItem === "string") {
+          const trimmed = rawItem.trim();
+          if (/^none$/i.test(trimmed)) return 0;
+          const at = aliasTarget(trimmed);
+          const pt = at ? pickModeTarget(at) : null;
+          if (pt) {
+            const s = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+            if (s != null) {
+              const n = Number(s);
+              if (Number.isFinite(n)) return n;
+            }
+          }
+        } else if (isDtcgRefObj(rawItem)) {
+          const ptrInfo = resolveModeScopedJsonPointerRef(rawItem.$ref, byPath, pickModeTarget, stack, normMode);
+          if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
+            const subVal = extractPointerValue(rawItem.$ref, byPath, normMode, ptrInfo, hitRef);
+            if (subVal != null) {
+              if (typeof subVal === "number" && Number.isFinite(subVal)) return subVal;
+              if (typeof subVal === "string") {
+                if (aliasTarget(subVal)) return resolveCompNum(subVal, seenDepth + 1);
+                const n = Number(subVal.trim());
+                if (Number.isFinite(n)) return n;
+              } else if (isDtcgRefObj(subVal)) {
+                return resolveCompNum(subVal, seenDepth + 1);
+              }
+            }
+          }
+        }
+        return null;
+      };
+      const hasAlphaProp = hasOwn(val, "alpha") && val.alpha !== undefined && val.alpha !== null;
       const hasNoneAlpha = typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim());
-      const alpha = hasNoneAlpha
-        ? 0
-        : typeof val.alpha === "number" && Number.isFinite(val.alpha)
-        ? clamp01(val.alpha)
-        : 1;
-      const nums = val.components.slice(0, 3).map((n) => (typeof n === "string" && /^none$/i.test(n.trim()) ? 0 : n));
+      let resolvedAlphaNum = null;
+      if (hasAlphaProp && !hasNoneAlpha) {
+        resolvedAlphaNum = resolveCompNum(val.alpha);
+        if (resolvedAlphaNum === null) return null;
+      }
+      const alpha = hasNoneAlpha ? 0 : resolvedAlphaNum !== null ? clamp01(resolvedAlphaNum) : 1;
+      const nums = val.components.slice(0, 3).map((n) => resolveCompNum(n));
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
       if (cs === "oklch") return [...oklchToSrgb(nums[0], nums[1], nums[2]), alpha];
       if (cs === "oklab") return [...oklabToSrgb(nums[0], nums[1], nums[2]), alpha];
@@ -3594,7 +3782,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, b
               hexRgba[0],
               hexRgba[1],
               hexRgba[2],
-              hasNoneAlpha ? 0 : typeof val.alpha === "number" && Number.isFinite(val.alpha) ? clamp01(val.alpha) : hexRgba[3],
+              hasNoneAlpha ? 0 : resolvedAlphaNum !== null ? clamp01(resolvedAlphaNum) : hexRgba[3],
             ];
           }
         }
@@ -5088,6 +5276,7 @@ function isOffGridPxValue(n) {
 }
 
 const stripCssVarNames = (v) => String(v || "").replace(/--[a-zA-Z0-9_-]+/g, "");
+const stripCssVarsAndFallbacks = (v) => stripCssVarNames(replaceCssVarCallsWithTokenMarker(v).masked);
 
 function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}) {
   const expr = String(rawExpr || "");
@@ -6395,7 +6584,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
       i++;
     }
     const rawExpr = src.slice(valStart, i);
-    const cleanedExpr = stripCssVarNames(extractSpacingValueBranches(rawExpr, { includeUnitlessPx: true }));
+    const cleanedExpr = stripCssVarsAndFallbacks(extractSpacingValueBranches(rawExpr, { includeUnitlessPx: true }));
     if (cleanedExpr.trim()) {
       entries.push({ index: baseOffset + m.index, val: cleanedExpr });
     }
@@ -6477,36 +6666,6 @@ function getLowerTokenPathSet(byPath) {
   return cached;
 }
 const NON_THEME_DTCG_LEAF_TYPES = new Set(["fontweight", "fontfamily", "duration", "cubicbezier"]);
-
-function countOffGridSpacing(text, isStyleFile) {
-  let hits = 0;
-  const scanValue = (valStr) => {
-    for (const { px: n } of spacingLengths(stripCssVarNames(valStr))) {
-      if (isOffGridPxValue(n)) hits++;
-    }
-  };
-  if (isStyleFile) {
-    for (const m of maskCssQuotedStringsPreservingLines(text).matchAll(/(?<![a-zA-Z0-9_$:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
-      if (SPACING_RADIUS_CSS_PROP_RE.test(m[1])) scanValue(m[2]);
-    }
-  } else {
-    for (const sd of findSvelteStyleDirectives(text)) {
-      if (!sd.isCustomProp && SPACING_RADIUS_CSS_PROP_RE.test(sd.prop)) {
-        scanValue(sd.isExpr ? extractSpacingValueBranches(sd.value) : sd.value);
-      }
-    }
-    for (const m of text.matchAll(/(?<![a-zA-Z0-9_-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
-      if (m.index > 0 && text[m.index - 1] === ":") continue;
-      for (const d of splitCssStyleDecls(m[1] ?? m[2] ?? "")) {
-        if (SPACING_RADIUS_CSS_PROP_RE.test(d.prop)) scanValue(extractHtmlStyleValForSpacing(d.val));
-      }
-    }
-    for (const e of extractJsStyleSpacingEntries(text)) {
-      scanValue(e.val);
-    }
-  }
-  return hits;
-}
 
 function countColorHitsInSegment(seg, maskSvgRefs = false) {
   let scan = String(seg || "");
@@ -7002,9 +7161,9 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssV
           continue;
         }
         const isFontSizeName =
-          /(?:^|[-_$])(?:font-size|text-size|fs|type-size)(?:$|[-_])/i.test(name) ||
+          /(?:^|[-_$])(?:font-?size|text-?size|fs|type-?size|typography-size)s?[-_.][a-z0-9]/i.test(name) ||
           (/^--text-(?!color|ink|fg|bg|surface|muted|subtle|primary|secondary|accent|shadow)[a-z0-9-]+$/i.test(name) &&
-            !/--(?:line-height|letter-spacing)$/i.test(name));
+            !/--(?:line-height|letter-spacing)|-(?:font-?size|text-?size|fs|type-?size|line-?height|letter-spacing)$/i.test(name));
         const dim =
           parseCssLengthToPx(resolvedExpr) ||
           (isFontSizeName && !/(?:^|[-_$])(?:radius|radii|rounded)(?:$|[-_])/i.test(name) ? parseScaledCalcLengthToPx(resolvedExpr, cssVarDefs) : null);
@@ -7035,7 +7194,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssV
   if (frameworkScaleDefs && frameworkScaleDefs.size > 0) {
     const factorDefs = new Map([...cssVarDefs, ...frameworkScaleDefs]);
     for (const [name, vals] of frameworkScaleDefs) {
-      if (!/(?:^|-)font-size(?:$|-)/i.test(name)) continue;
+      if (!/(?:^|-)font-?size[-_.][a-z0-9]/i.test(name)) continue;
       const v = String(vals[0] || "").trim();
       const dim = parseCssLengthToPx(v) || parseScaledCalcLengthToPx(v, factorDefs);
       if (!dim) continue;
@@ -7079,7 +7238,24 @@ export function findProjectConfigFiles(startDir) {
     if (up === dir) break;
     dir = up;
   }
+  const ciFsLocal = process.platform === "darwin" || process.platform === "win32";
+  const safeRealLocal = (p) => {
+    try {
+      return (realpathSync.native || realpathSync)(p);
+    } catch {
+      return null;
+    }
+  };
+  const boundaryDir = gitRootFound ? chain[chain.length - 1] : chain[0];
+  const rootReal = safeRealLocal(boundaryDir) || resolve(boundaryDir);
+  const isInsideBoundary = (candReal) => {
+    if (!candReal) return false;
+    const relPath = relative(ciFsLocal ? rootReal.toLowerCase() : rootReal, ciFsLocal ? candReal.toLowerCase() : candReal);
+    return relPath === "" || (!(relPath === ".." || relPath.startsWith(`..${sep}`)) && !isAbsolute(relPath));
+  };
   for (const dir of gitRootFound ? chain : chain.slice(0, 1)) {
+    const dirReal = safeRealLocal(dir);
+    if (!isInsideBoundary(dirReal)) continue;
     let names = [];
     try {
       names = readdirSync(dir);
@@ -7087,8 +7263,17 @@ export function findProjectConfigFiles(startDir) {
       break;
     }
     for (const n of names.sort()) {
-      if (TAILWIND_CONFIG_NAME_RE.test(n)) out.tailwind.push(join(dir, n));
-      else if (POSTCSS_CONFIG_NAME_RE.test(n)) out.postcss.push(join(dir, n));
+      if (!TAILWIND_CONFIG_NAME_RE.test(n) && !POSTCSS_CONFIG_NAME_RE.test(n)) continue;
+      const full = join(dir, n);
+      const realFile = safeRealLocal(full);
+      if (!isInsideBoundary(realFile)) continue;
+      try {
+        if (!statSync(full).isFile()) continue;
+      } catch {
+        continue;
+      }
+      if (TAILWIND_CONFIG_NAME_RE.test(n)) out.tailwind.push(full);
+      else out.postcss.push(full);
     }
     if (out.tailwind.length > 0) break;
   }
@@ -7796,6 +7981,7 @@ export function stripThemePrefixCompound(sel) {
 const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
 function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
+  const topRuleFrame = declSource === "css-template" ? { kind: "rule", depth: 0 } : null;
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
   const addCensusItem = (map, val, file, line) => {
     const norm = normalizeVal(val);
@@ -7944,6 +8130,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       for (let k = stack.length - 1; k >= 0; k--) {
         if (stack[k].kind === "rule") { ruleTop = stack[k]; break; }
       }
+      if (!ruleTop && topRuleFrame) ruleTop = topRuleFrame;
       if (ruleTop && /^border-(?:[a-z]+-){0,2}radius$/.test(propLow)) (ruleTop.radiusDecls ||= []).push(declRec);
     }
     if (/^(?:width|height|inline-size|block-size)$/.test(propLow)) {
@@ -7952,6 +8139,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       for (let k = stack.length - 1; k >= 0; k--) {
         if (stack[k].kind === "rule") { ruleTop = stack[k]; break; }
       }
+      if (!ruleTop && topRuleFrame) ruleTop = topRuleFrame;
       if (sizeM && ruleTop) (ruleTop.boxSizes ||= []).push(Number.parseFloat(sizeM[1]) * (sizeM[2].toLowerCase() === "rem" ? 16 : 1));
     }
 
@@ -8158,6 +8346,10 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       stmtStart = i + 1;
     }
     i++;
+  }
+  if (topRuleFrame?.radiusDecls && topRuleFrame.boxSizes) {
+    const boxMinPx = Math.min(...topRuleFrame.boxSizes);
+    for (const d of topRuleFrame.radiusDecls) d.boxMinPx = boxMinPx;
   }
 }
 
@@ -8390,7 +8582,27 @@ const TW_CONTRACT_SYNONYMS = [[/^colors-/, "color"], [/^space-/, "spacing"], [/^
 const TW_CONTRACT_KEYWORD_RE = /^(?:\d.*|\d?x[sl]|sm|md|lg|base|none|full|auto|px|screen|fit|min|max|prose|inherit|current|transparent|black|white|center|left|right|top|bottom|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|justify|fixed|local|scroll|cover|contain|repeat|reverse|inner)$/;
 const TW_CONTRACT_NAMESPACE_RE = /^(?:color|font|text|tracking|leading|breakpoint|container|spacing|radius|shadow|inset-shadow|drop-shadow|text-shadow|blur|perspective|aspect|ease|animate|default|background-color|border-color|text-color|padding|margin|width|height|size|inset)-/;
 const TW_CONTRACT_COLOR_VALUE_RE = /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\()/i;
-const TW_CONTRACT_LENGTH_VALUE_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:px|rem|em)$/i;
+const TW_CONTRACT_MATH_VALUE_RE = /^(?:calc|clamp|min|max)\s*\(/i;
+
+function classifyThemeVarValueKind(rawVal, cssVarDefs, seen = new Set()) {
+  const v = String(rawVal || "").trim();
+  if (!v) return null;
+  const vm = /^var\s*\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([\s\S]+))?\)$/i.exec(v);
+  if (vm) {
+    const target = vm[1];
+    if (!seen.has(target) && cssVarDefs?.has(target)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(target);
+      const tVals = (cssVarDefs.get(target) || []).map((x) => classifyThemeVarValueKind(x, cssVarDefs, nextSeen)).filter(Boolean);
+      if (tVals.length > 0 && tVals.every((k) => k === tVals[0])) return tVals[0];
+    }
+    if (vm[2]) return classifyThemeVarValueKind(vm[2], cssVarDefs, seen);
+    return null;
+  }
+  if (TW_CONTRACT_COLOR_VALUE_RE.test(v) || hasOwn(CSS_NAMED_COLORS, v.toLowerCase())) return "color";
+  if (v === "0" || CSS_LENGTH_RE.test(v) || TW_CONTRACT_MATH_VALUE_RE.test(v)) return "length";
+  return null;
+}
 
 function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUtilityClasses, cssVarDefs, varDefLocations, files, readText, relOf, colorPrefixes }) {
   // Every dash suffix of every theme variable: `--background-color-brand` backs `brand` as much as `--color-brand` does.
@@ -8411,7 +8623,8 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     const x = tv.slice(2);
     if (usedVars.has(tv) || themeFacts.has(`soft:${tv}`) || TW_CONTRACT_NAMESPACE_RE.test(x) || x === "spacing") continue;
     const values = cssVarDefs.get(tv) || [];
-    const kind = values.length === 0 ? null : values.every((v) => TW_CONTRACT_COLOR_VALUE_RE.test(v)) ? "color" : values.every((v) => TW_CONTRACT_LENGTH_VALUE_RE.test(v)) ? "length" : null;
+    const kinds = values.map((v) => classifyThemeVarValueKind(v, cssVarDefs));
+    const kind = values.length > 0 && kinds[0] && kinds.every((k) => k === kinds[0]) ? kinds[0] : null;
     if (!kind) continue;
     const synonym = TW_CONTRACT_SYNONYMS.find(([re]) => re.test(x));
     const slugs = synonym ? [[x, null], [x.replace(synonym[0], ""), synonym[1]]] : [[x, null]];
@@ -8441,7 +8654,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   // Step 2: locate the candidates and collect the reasons to stay silent.
   const alt = [...cands.keys()].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const quickRe = new RegExp(alt);
-  const useRe = new RegExp(`(?<![\\w./-])(!?-?(${alt}))(?=!?(?:[\\s"'\`;]|$))`, "g");
+  const useRe = new RegExp(`(?<![\\w./-])(!?-?(${alt}))(?=!?(?:[\\s"'\`;\\}]|$))`, "g");
   const defRe = new RegExp(`\\.(${alt})(?![\\w-])`, "g");
   const fileSet = new Set(files);
   const defined = new Set();
@@ -8462,11 +8675,12 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     }
     if (!quickRe.test(raw)) continue;
     const lower = cf.toLowerCase();
+    const scanSrc = lower.endsWith(".mdx") ? projectMdxAsAstro(raw) : raw;
     const text = stripCommentsPreservingLines(
-      raw,
+      scanSrc,
       STYLE_SHEET_FILE_RE.test(lower)
         ? { filePath: cf, allowJsx: false, isCssOnly: true }
-        : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: lower.endsWith(".astro") }
+        : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: /\.(?:astro|mdx)$/.test(lower) }
     );
     for (const m of text.matchAll(defRe)) defined.add(m[1]);
     const fileHasApply = text.includes("@apply");
@@ -8475,12 +8689,12 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
     const isApplyActiveAt = (targetP) => {
       if (!fileHasApply) return false;
       if (targetP < applyScanPos) {
-        const lineStart = text.lastIndexOf("\n", targetP) + 1;
-        return /@apply\b[^;{}]*$/.test(text.slice(lineStart, targetP));
+        const prevSep = Math.max(text.lastIndexOf(";", targetP), text.lastIndexOf("{", targetP), text.lastIndexOf("}", targetP));
+        return /(?:^|[^A-Za-z0-9_-])@apply(?![A-Za-z0-9_-])/.test(text.slice(prevSep + 1, targetP));
       }
       while (applyScanPos < targetP) {
         const ch = text[applyScanPos];
-        if (ch === "\n" || ch === ";" || ch === "{" || ch === "}") {
+        if (ch === ";" || ch === "{" || ch === "}") {
           inApplyStmt = false;
         } else if (
           ch === "@" &&
@@ -8909,6 +9123,16 @@ export function scanTarget(targetPath, options = {}) {
   }
 
   // 1. Validate W3C DTCG files (preserving mode from split light.json / dark.json filenames and resolving cross-file $extends)
+  const hasDtcgSyntaxHint = (node, depth = 0) => {
+    if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return false;
+    for (const [k, v] of Object.entries(node)) {
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+      if (/^\$(?:value|type|ref|extends|extensions|deprecated|root)$/i.test(k)) return true;
+      if (k.startsWith("$") || k === "extensions" || k === "value") continue;
+      if (v && typeof v === "object" && !Array.isArray(v) && hasDtcgSyntaxHint(v, depth + 1)) return true;
+    }
+    return false;
+  };
   const hasExtendsDirective = (node, depth = 0) => {
     if (depth > MAX_EXTENDS_DEPTH || !node || typeof node !== "object" || Array.isArray(node)) return false;
     if (hasOwn(node, "$extends")) return true;
@@ -8936,7 +9160,14 @@ export function scanTarget(targetPath, options = {}) {
       const json = JSON.parse(rawTokText);
       if (!json || typeof json !== "object" || Array.isArray(json)) continue;
       const flat = flattenTokensFromExpanded(json, []);
-      if (flat.length === 0 && !hasExtendsDirective(json)) continue;
+      if (flat.length === 0 && !hasExtendsDirective(json)) {
+        if (hasDtcgSyntaxHint(json)) {
+          const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
+          dtcgKeyLineByFile.set(relTf, jsonKeyLineIndex(rawTokText));
+          for (const iss of dtcgNameIssues(json)) dtcgNameIssueList.push({ ...iss, file: relTf });
+        }
+        continue;
+      }
       const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
       const modeTarget = (tfEntry.relForMode || relTf).replace(/\\/g, "/");
       const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
@@ -8982,7 +9213,7 @@ export function scanTarget(targetPath, options = {}) {
       // dsaf/dtcg-invalid-name is judged per file on the raw tree (merging loses key spelling and position); like
       // dsaf/dtcg-legacy-key it only applies to files that use the $-prefixed DTCG syntax.
       dtcgKeyLineByFile.set(relTf, jsonKeyLineIndex(rawTokText));
-      if (flat.some((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value")) && (t.value !== null || t.ref))) {
+      if (flat.some((t) => !(Array.isArray(t.legacyKeys) && t.legacyKeys.includes("value"))) || hasDtcgSyntaxHint(json)) {
         for (const iss of dtcgNameIssues(json)) dtcgNameIssueList.push({ ...iss, file: relTf });
       }
     } catch (err) {
@@ -9388,8 +9619,19 @@ export function scanTarget(targetPath, options = {}) {
     return best?.line ?? 1;
   };
   // Line of a token's $value (or of one sub-value inside it); falls back to the token key as above.
-  const dtcgValueLineOf = (file, tokPath, subKey) =>
-    dtcgLineOf(file, tokPath, [...(subKey ? [["$value", subKey]] : []), ["$value"], ["value"], ["$ref"]]);
+  const dtcgValueLineOf = (file, tokPath, subKey, modeKey = null) =>
+    dtcgLineOf(file, tokPath, [
+      ...(modeKey
+        ? ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"].flatMap((mk) => [
+            ...(subKey ? [["$extensions", mk, modeKey, subKey], ["$extensions", mk, modeKey, "$value", subKey]] : []),
+            ["$extensions", mk, modeKey],
+          ])
+        : []),
+      ...(subKey ? [["$value", subKey]] : []),
+      ["$value"],
+      ["value"],
+      ["$ref"],
+    ]);
   if (combinedDtcg) {
     for (const issue of combinedDtcg.blockingIssues) {
       const ruleId =
@@ -9429,35 +9671,36 @@ export function scanTarget(targetPath, options = {}) {
     }
     for (const issue of combinedDtcg.valueIssues || []) {
       const shown = fmtDtcgVal(issue.value);
+      const modeNote = issue.mode ? ` (mode ${issue.mode})` : "";
       if (issue.type === "invalid_color") {
         const file = dtcgFileOf(issue.path);
         ciActive.push({
           file,
-          line: dtcgValueLineOf(file, issue.path),
+          line: dtcgValueLineOf(file, issue.path, null, issue.mode),
           ruleId: "dsaf/dtcg-invalid-color",
           tier: "floor",
           severity: "error",
-          message: `Invalid color on token '${issue.path}': ${shown} (${issue.reason}). Expected a hex color such as "#1d4ed8", a valid CSS color, or a DTCG color object { "colorSpace": "srgb", "components": [r, g, b], "alpha"?: 0-1, "hex"?: "#rrggbb" }.`,
+          message: `Invalid color on token '${issue.path}'${modeNote}: ${shown} (${issue.reason}). Expected a hex color such as "#1d4ed8", a valid CSS color, or a DTCG color object { "colorSpace": "srgb", "components": [r, g, b], "alpha"?: 0-1, "hex"?: "#rrggbb" }.`,
         });
       } else if (issue.type === "invalid_dimension") {
         const file = dtcgFileOf(issue.path);
         ciActive.push({
           file,
-          line: dtcgValueLineOf(file, issue.path),
+          line: dtcgValueLineOf(file, issue.path, null, issue.mode),
           ruleId: "dsaf/dtcg-invalid-dimension",
           tier: "floor",
           severity: "error",
-          message: `Invalid dimension on token '${issue.path}': ${shown} (${issue.reason}). Expected a number with a unit such as "16px" or "1rem", 0, or a DTCG dimension object { "value": 16, "unit": "px" | "rem" }.`,
+          message: `Invalid dimension on token '${issue.path}'${modeNote}: ${shown} (${issue.reason}). Expected a number with a unit such as "16px" or "1rem", 0, or a DTCG dimension object { "value": 16, "unit": "px" | "rem" }.`,
         });
       } else if (issue.type === "type_mismatch") {
         const file = dtcgFileOf(issue.path);
         ciActive.push({
           file,
-          line: dtcgValueLineOf(file, issue.path),
+          line: dtcgValueLineOf(file, issue.path, null, issue.mode),
           ruleId: "dsaf/dtcg-type-mismatch",
           tier: "floor",
           severity: "error",
-          message: `Alias type mismatch on token '${issue.path}': it has $type '${issue.expectedType}' but ${shown} points at a '${issue.actualType}' token. Expected an alias to a token of $type '${issue.expectedType}'.`,
+          message: `Alias type mismatch on token '${issue.path}'${modeNote}: it has $type '${issue.expectedType}' but ${shown} points at a '${issue.actualType}' token. Expected an alias to a token of $type '${issue.expectedType}'.`,
         });
       } else if (issue.type === "legacy_key") {
         const file = dtcgFileOf(issue.path);
@@ -9474,22 +9717,22 @@ export function scanTarget(targetPath, options = {}) {
         const file = dtcgFileOf(issue.path);
         ciActive.push({
           file,
-          line: dtcgValueLineOf(file, issue.path, issue.subValue),
+          line: dtcgValueLineOf(file, issue.path, issue.subValue, issue.mode),
           ruleId: "dsaf/dtcg-invalid-font-weight",
           tier: "floor",
           severity: "error",
-          message: `Invalid font weight on token '${issue.path}'${issue.subValue ? ` (typography ${issue.subValue})` : ""}: ${shown} (${issue.reason}). Expected a number from 1 to 1000 or a DTCG keyword such as "regular", "semi-bold" or "bold".`,
+          message: `Invalid font weight on token '${issue.path}'${modeNote}${issue.subValue ? ` (typography ${issue.subValue})` : ""}: ${shown} (${issue.reason}). Expected a number from 1 to 1000 or a DTCG keyword such as "regular", "semi-bold" or "bold".`,
         });
       } else if (issue.type === "invalid_composite") {
         const file = dtcgFileOf(issue.path);
         const shownProblems = issue.problems.slice(0, 6).join("; ") + (issue.problems.length > 6 ? `; and ${issue.problems.length - 6} more` : "");
         ciActive.push({
           file,
-          line: dtcgValueLineOf(file, issue.path),
+          line: dtcgValueLineOf(file, issue.path, null, issue.mode),
           ruleId: "dsaf/dtcg-invalid-composite",
           tier: "floor",
           severity: "error",
-          message: `Invalid ${issue.compositeType} composite on token '${issue.path}': ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
+          message: `Invalid ${issue.compositeType} composite on token '${issue.path}'${modeNote}: ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,
         });
       }
     }
@@ -9641,8 +9884,12 @@ export function scanTarget(targetPath, options = {}) {
     try {
     let raw = readCodeText(cf);
     if (typeof raw !== "string") continue;
+    const isMdx = /\.mdx$/i.test(cf);
+    const rawBeforeMdx = isMdx ? raw : null;
     // Less is scanned as its SCSS projection: same offsets, `@name` variables read as `$name`.
+    // MDX is projected onto Astro markup (blanking markdown prose/fences while keeping JSX & <style>).
     if (/\.less$/i.test(cf)) raw = projectLessAsScss(raw).text;
+    else if (isMdx) raw = projectMdxAsAstro(raw);
     const rel = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
@@ -9660,10 +9907,10 @@ export function scanTarget(targetPath, options = {}) {
       ? null
       : {
           filePath: rel,
-          isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(lowerCf),
+          isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/i.test(lowerCf),
           braceExprs: !/\.(?:html?|vue)$/i.test(lowerCf),
           mustacheExprs: /\.vue$/i.test(lowerCf),
-          isAstro: /\.astro$/i.test(lowerCf),
+          isAstro: /\.(?:astro|mdx)$/i.test(lowerCf),
         };
     const allowJsxFile = !isStyle && !markupOpts?.isMarkupSfc && !isNonJsxPath(rel);
     const hasCommentHint = isStyle
@@ -9684,13 +9931,13 @@ export function scanTarget(targetPath, options = {}) {
     // dsaf/semantic-orphan-var: components that may come from a package, and custom properties set on them.
     const isVueFile = lowerCf.endsWith(".vue");
     let cachedImports = null;
-    const getImports = () => (cachedImports ??= importedLocalNames(commentFreeRaw));
+    const getImports = () => (cachedImports ??= importedLocalNames(isMdx ? rawBeforeMdx : commentFreeRaw));
     const noteComponentVarInput = (idx, name) => {
       const tag = openTagNameAt(commentFreeRaw, idx);
       const key = tag && externalComponentKey(tag, getImports(), isVueFile);
       if (key) componentVarInputs.add(`${key}\0${name}`);
     };
-    if (!isStyle && /\.(?:vue|svelte|tsx|jsx|astro)$/.test(lowerCf) && commentFreeRaw.includes("<")) {
+    if (!isStyle && /\.(?:vue|svelte|tsx|jsx|astro|mdx)$/.test(lowerCf) && commentFreeRaw.includes("<")) {
       for (const tm of commentFreeRaw.matchAll(/<([A-Z][\w$]*(?:\.[A-Z][\w$]*)*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?=[\s/>])/g)) {
         const key = externalComponentKey(tm[1], getImports(), isVueFile);
         if (key) externalComponentTags.add(key);
@@ -10614,7 +10861,7 @@ export function scanTarget(targetPath, options = {}) {
         const maskedSlice = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(sliceText), usedVars);
         for (const m of maskedSlice.matchAll(/(?<![a-zA-Z0-9_$@:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
-          for (const pxm of spacingLengths(stripCssVarNames(m[2]))) {
+          for (const pxm of spacingLengths(stripCssVarsAndFallbacks(m[2]))) {
             const n = pxm.px;
             if (isOffGridPxValue(n)) {
               fileOffGrid++;
@@ -10640,7 +10887,7 @@ export function scanTarget(targetPath, options = {}) {
         for (const d of splitCssStyleDecls(stripRawCssCommentsPreservingLines(attrVal))) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(d.prop)) continue;
           const resolvedVal = extractHtmlStyleValForSpacing(d.val);
-          for (const pxm of spacingLengths(stripCssVarNames(resolvedVal))) {
+          for (const pxm of spacingLengths(stripCssVarsAndFallbacks(resolvedVal))) {
             const n = pxm.px;
             if (isOffGridPxValue(n)) {
               fileOffGrid++;
@@ -10683,7 +10930,7 @@ export function scanTarget(targetPath, options = {}) {
               const endB = findBalIdx(cleanTpl, k + 1, "{", "}", cleanTpl.length, allowJsxFile);
               if (endB === -1) break;
               const expr = cleanTpl.slice(k + 2, endB);
-              const resolved = stripCssVarNames(extractSpacingValueBranches(expr));
+              const resolved = stripCssVarsAndFallbacks(extractSpacingValueBranches(expr));
               placeholders.push({ start: k, end: endB + 1, val: resolved });
               maskRangePreservingLines(tplChars, k, endB + 1);
               tplChars[k] = "_";
@@ -10703,7 +10950,7 @@ export function scanTarget(targetPath, options = {}) {
               }
             }
             const expandedVal = expandedParts.join(" ");
-            for (const pxm of spacingLengths(stripCssVarNames(expandedVal))) {
+            for (const pxm of spacingLengths(stripCssVarsAndFallbacks(expandedVal))) {
               const n = pxm.px;
               if (isOffGridPxValue(n)) {
                 fileOffGrid++;
@@ -10835,7 +11082,7 @@ export function scanTarget(targetPath, options = {}) {
                       ? extractHtmlStyleValForSpacing(valText)
                       : valText
                     : extractSpacingValueBranches(valText);
-                for (const pxm of spacingLengths(stripCssVarNames(branchVal))) {
+                for (const pxm of spacingLengths(stripCssVarsAndFallbacks(branchVal))) {
                   const n = pxm.px;
                   if (isOffGridPxValue(n)) {
                     fileOffGrid++;
@@ -11618,8 +11865,13 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  if (options.config?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(options.config.gateVendored)) {
+    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${options.config.gateVendored ?? "unset"}, locked by ${options.config.path || options.config.lockedBy || "config"}`);
+  }
   let finalCiActive = ciActive;
   let finalCiWaived = ciWaived;
+  let vendoredMap = null;
+  let vendoredMoved = 0;
   if (options.applyGatePolicy) {
     const policyProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
     const policyRuleSet =
@@ -11634,7 +11886,31 @@ export function scanTarget(targetPath, options = {}) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);
       finalCiWaived = applyConfigRules(finalCiWaived, options.config);
     }
-    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    const gateVendored = options.gateVendored === true || (options.gateVendored === undefined && options.config?.gateVendored === true);
+    if (!gateVendored) {
+      const analyzedRelSet = new Set(fileRecords.map((r) => r.rel));
+      const vendoredCandidates = [];
+      for (const cf of c5Files) {
+        const r = st.isDirectory() ? relative(resolved, cf).replace(/\\/g, "/") : basename(cf);
+        if (analyzedRelSet.has(r)) vendoredCandidates.push({ rel: r, full: cf });
+      }
+      for (const te of tokenJsonEntries) {
+        const r = st.isDirectory() ? relative(resolved, te.path).replace(/\\/g, "/") : basename(te.path);
+        vendoredCandidates.push({ rel: r, full: te.path });
+      }
+      vendoredMap = detectVendoredFiles(vendoredCandidates, {
+        config: options.config || null,
+        configBaseDir: st.isDirectory() ? targetRoot : dirname(targetRoot),
+      });
+      if (vendoredMap.size > 0) {
+        const vendoredRes = applyVendoredDemotion(finalCiActive, vendoredMap, { config: options.config || null });
+        finalCiActive = vendoredRes.findings;
+        vendoredMoved = vendoredRes.moved;
+        const waivedVendoredClone = new Map([...vendoredMap.entries()].map(([k, v]) => [k, { ...v }]));
+        finalCiWaived = applyVendoredDemotion(finalCiWaived, waivedVendoredClone, { config: options.config || null }).findings;
+      }
+    }
+    // Story and example files: Reflex findings one level lower, after the profile, config and vendored levels (ci-report.mjs applyFileKindDemotion).
     finalCiActive = applyFileKindDemotion(finalCiActive, { config: options.config || null }).findings;
     finalCiWaived = applyFileKindDemotion(finalCiWaived, { config: options.config || null }).findings;
     if (options.waivers) {
@@ -11671,6 +11947,7 @@ export function scanTarget(targetPath, options = {}) {
     generated: deterministicNowIso(),
     target: resolved,
     filesScanned: { tokenJson: tokenJsonFiles.length, uiAndStyle: codeFiles.length, invalidTokenJson: invalidTokenFiles.length },
+    ...(vendoredMap && vendoredMap.size > 0 ? { files: vendoredFilesSection(vendoredMap, vendoredMoved) } : {}),
     invalidTokenFiles,
     // A4: a token file that could not be read or parsed makes the scan incomplete (CLI exit 3), as in check/audit.
     coverageStatus: invalidTokenFiles.length > 0 ? "incomplete" : "complete",
@@ -12453,7 +12730,11 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       }
       if (Array.isArray(rawVal.components)) {
         const outCol = cloneSafeDtcgValue(rawVal);
-        outCol.components = outCol.components.map((c) => (typeof c === "string" && /^\{.+\}$/.test(c.trim()) ? resolveValue(c, mode, stack, callerPath, exprDepth + 1) : c));
+        const isRefOrAlias = (x) => (typeof x === "string" && /^\{.+\}$/.test(x.trim())) || isDtcgRefObj(x);
+        outCol.components = outCol.components.map((c) => (isRefOrAlias(c) ? resolveValue(c, mode, stack, callerPath, exprDepth + 1) : c));
+        if (hasOwn(outCol, "alpha") && isRefOrAlias(outCol.alpha)) {
+          outCol.alpha = resolveValue(outCol.alpha, mode, stack, callerPath, exprDepth + 1);
+        }
         return outCol;
       }
       const outObj = {};
@@ -12612,12 +12893,26 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
       let cur = rootTree;
       for (let i = 0; i < segs.length - 1; i++) {
         const s = segs[i];
-        if (!hasOwn(cur, s) || !cur[s] || typeof cur[s] !== "object" || hasOwn(cur[s], "$value")) {
+        if (!hasOwn(cur, s) || !cur[s] || typeof cur[s] !== "object" || Array.isArray(cur[s])) {
           cur[s] = {};
+        } else if (hasOwn(cur[s], "$value") || hasOwn(cur[s], "$ref")) {
+          cur[s] = { $root: cur[s] };
         }
         cur = cur[s];
       }
-      cur[segs[segs.length - 1]] = leafObj;
+      const last = segs[segs.length - 1];
+      if (
+        hasOwn(cur, last) &&
+        cur[last] &&
+        typeof cur[last] === "object" &&
+        !Array.isArray(cur[last]) &&
+        !hasOwn(cur[last], "$value") &&
+        !hasOwn(cur[last], "$ref")
+      ) {
+        cur[last].$root = leafObj;
+      } else {
+        cur[last] = leafObj;
+      }
     };
     for (const rec of dtcgOutRecords) {
       const leaf = {};
@@ -12645,7 +12940,7 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
         };
         for (const [k, v] of Object.entries(ent.value)) {
           if (DANGEROUS_OBJ_KEYS.has(k) || v == null) continue;
-          out.push({ ...ent, basePath: `${ent.basePath}.${k}`, type: subTypeMap[k] || ent.type, value: v });
+          out.push({ ...ent, basePath: `${ent.basePath}.${k}`, type: hasOwn(subTypeMap, k) ? subTypeMap[k] : ent.type, value: v });
         }
       } else {
         out.push(ent);
@@ -12918,6 +13213,7 @@ async function runSelfTest() {
     extractAtThemeVars,
     extractSpacingValueBranches,
     flattenTokens,
+    findProjectConfigFiles,
     notAnalysedLine,
     parseCssColorToRgba,
     parseCssColorToSpaceColor,
@@ -13068,6 +13364,7 @@ function main() {
         "rule-set": { type: "string" },
         config: { type: "string" },
         "max-file-size": { type: "string" },
+        "gate-vendored": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -13082,7 +13379,7 @@ function main() {
 
   if (values.help) {
     console.log(cliUsage(
-      "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--max-file-size <bytes>] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
+      "Usage:\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> [--scope <subdir>] [--include-demos] [--json] [--out <file>] [--sarif <file>] [--format json|sarif|dense] [--github] [--report-unused-ignores] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--max-file-size <bytes>] [--gate-vendored] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--self-test] [--help]\n  node skill/scripts/audit-tokens.mjs <dir-or-tokens-json> --export <dtcg|css|tailwind-v4|ios-swift|android-xml> [--out <file>]\n  node skill/scripts/audit-tokens.mjs export [dir-or-tokens-json] [--format <dtcg|css|tailwind-v4|ios-swift|android-xml>] [--out <file>]\n" +
         EXIT_CODES_HELP + " (tokens: default --fail-on none; 3 also when a token file is unreadable or invalid JSON)"
     ));
     process.exit(0);
@@ -13106,6 +13403,7 @@ function main() {
     if (values["rule-set"] !== undefined) incompatible.push("--rule-set");
     if (values.config !== undefined) incompatible.push("--config");
     if (values["max-file-size"] !== undefined) incompatible.push("--max-file-size");
+    if (values["gate-vendored"]) incompatible.push("--gate-vendored");
     if (values["fail-on"] !== undefined) incompatible.push(`--fail-on=${values["fail-on"]}`);
     if (values["sarif-max-results"] !== undefined) incompatible.push(`--sarif-max-results=${values["sarif-max-results"]}`);
     if (incompatible.length > 0) {
@@ -13247,6 +13545,7 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: targetRoot,
     });
+    syncCustomRules(cfg);
     const waivers = loadWaivers(configTarget) || (configTarget !== targetRoot ? loadWaivers(targetRoot) : null);
     const reqProfile = values.profile !== undefined ? assertGateProfile(String(values.profile)) : undefined;
     const reqRuleSet = values["rule-set"] !== undefined ? parseRuleSet(String(values["rule-set"])) : null;
@@ -13264,6 +13563,9 @@ function main() {
     if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
       throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
+    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
+    }
     const effProfile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
     const scanned = scanTarget(target, {
@@ -13275,6 +13577,7 @@ function main() {
       waivers,
       profile: effProfile,
       ruleSet: effRuleSet,
+      ...(values["gate-vendored"] ? { gateVendored: true } : {}),
       ...(reqMaxBytes !== undefined ? { maxFileBytes: reqMaxBytes } : {}),
     });
     // A6: no machine path in the document — the target is given from the git root ("." outside a checkout).
@@ -13346,6 +13649,8 @@ function main() {
       console.log(
         `CI Gate Tiers: floor=${cf.floor} reflex=${cf.reflex} finish=${cf.finish} waived=${cf.waived} unusedIgnores=${cf.unusedIgnores}`
       );
+      const vendLine = formatVendoredSummary(result.files);
+      if (vendLine) console.log(vendLine);
       for (const bad of result.invalidTokenFiles) console.log(notAnalysedLine(bad));
     }
     // Exit contract: 1 gate findings (--fail-on), 3 a token file could not be analysed, else 0.

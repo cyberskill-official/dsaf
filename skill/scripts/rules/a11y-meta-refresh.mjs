@@ -33,21 +33,43 @@ export default defineRule({
     domains: ["jsx", "html"],
   },
   create(context) {
-    let decided = false; // browsers act on the first valid refresh declaration only
+    const isJsx = /\.[cm]?[jt]sx?$/i.test(context.filePath || "");
+    const deciders = []; // browsers act on the first valid refresh declaration per active document tree
+    const guardChain = (node) => {
+      const out = [];
+      for (let cur = node; cur; cur = cur.parent) {
+        if (cur.branchGuard) out.push(cur.branchGuard);
+      }
+      return out;
+    };
+    const rootOf = (node) => {
+      let cur = node;
+      while (cur && cur.parent) cur = cur.parent;
+      return cur;
+    };
+    const isShadowedByPrior = (node, guards) => {
+      const root = isJsx ? rootOf(node) : null;
+      return deciders.some((prev) => {
+        if (isJsx && prev.root !== root) return false;
+        return prev.guards.every((pg) => guards.some((cg) => cg.at === pg.at && cg.kind === pg.kind));
+      });
+    };
     return {
       element(node) {
-        if (decided || !node.isNative || node.tag !== "meta" || node.hasSpread) return;
+        if (!node.isNative || node.tag !== "meta" || node.hasSpread) return;
         const equiv = attrValue(node.byBase.get("http-equiv") || node.byBase.get("httpequiv"));
         if (equiv === null || equiv.trim().toLowerCase() !== "refresh") return;
+        const guards = guardChain(node);
+        if (isShadowedByPrior(node, guards)) return;
         const contentAttr = node.byBase.get("content");
         const content = attrValue(contentAttr);
         if (content === null) {
-          if (contentAttr) decided = true; // dynamic value: the first refresh is unknown, so later ones are not judged either
+          if (contentAttr) deciders.push({ root: isJsx ? rootOf(node) : null, guards }); // dynamic value in this branch leaves later unconditional/same-branch ones unjudged
           return;
         }
         const delay = refreshDelay(content);
         if (delay === null) return;
-        decided = true;
+        deciders.push({ root: isJsx ? rootOf(node) : null, guards });
         if (delay > 0 && delay <= TWENTY_HOURS) {
           const kind = /[;,]\s*(?:url\s*=\s*)?\S/i.test(content) ? "redirects" : "refreshes";
           context.report({ offset: contentAttr.offset, message: `\`<meta http-equiv="refresh">\` ${kind} the page after ${delay} second${delay === 1 ? "" : "s"}; redirect on the server or with a delay of 0.` });

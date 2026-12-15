@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -29,12 +30,15 @@ import { auditDesignMd, generateContrastVerifiedDesignMd } from "../../skill/scr
 import { scanTarget } from "../../skill/scripts/audit-tokens.mjs";
 import {
   assertWritableOutputFile,
+  errorExitCode,
   escMdCell,
   escMdInline,
   exitAfterStdoutFlush,
   isDirectCliEntry,
+  writeValidatedOutputFile,
 } from "../../skill/scripts/ci-report.mjs";
 import { checkTarget, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
+import { escCtl, safeErr } from "../../skill/scripts/term-safe.mjs";
 import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
 
 export const VIBE_EVALS_VERSION = DSAF_VERSION;
@@ -1615,6 +1619,47 @@ function runSelfTest() {
     assert.equal(parsedOut.summary.totalPairs, 1);
     assert.equal(parsedOut.summary.passed, true);
 
+    // 6. S-22: --out refuses hardlinked targets (nlink > 1) while permitting clean unlinked overwrites
+    const secretFile = join(scratch, "s22-secret.txt");
+    const hardlinkOut = join(scratch, "s22-hardlink-out.json");
+    writeFileSync(secretFile, "keep-secret\n", "utf8");
+    let hardlinkMade = false;
+    try {
+      linkSync(secretFile, hardlinkOut);
+      hardlinkMade = lstatSync(hardlinkOut).nlink > 1;
+    } catch {}
+    if (hardlinkMade) {
+      const hlRes = spawnSync(
+        process.execPath,
+        [selfScript, "--suite", extSuiteDir, "--json", "--out", hardlinkOut],
+        { encoding: "utf8" }
+      );
+      assert.equal(hlRes.status, 2, `S-22: hardlinked --out must exit 2, got ${hlRes.status}`);
+      assert.match(hlRes.stderr, /hardlink/i);
+      assert.equal(readFileSync(secretFile, "utf8"), "keep-secret\n", "S-22: hardlinked target file must stay untouched");
+    }
+    const cliOverwriteClean = spawnSync(
+      process.execPath,
+      [selfScript, "--suite", extSuiteDir, "--json", "--out", outFile],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliOverwriteClean.status, 0, `S-22: clean overwrite of unlinked --out must pass: ${cliOverwriteClean.stderr}`);
+
+    // 7. S-98: CLI stderr escapes ANSI/control sequences via safeErr/escCtl
+    const s98BadFlag = spawnSync(process.execPath, [selfScript, "--bad\x1b[31mflag"], { encoding: "utf8" });
+    assert.equal(s98BadFlag.status, 2);
+    assert.equal(s98BadFlag.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in unknown flag");
+    assert.match(s98BadFlag.stderr, /\\x1b\[31m/);
+
+    const s98BadPos = spawnSync(process.execPath, [selfScript, "pos\x1b[31marg"], { encoding: "utf8" });
+    assert.equal(s98BadPos.status, 2);
+    assert.equal(s98BadPos.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in positional arg");
+
+    const s98BadSuite = spawnSync(process.execPath, [selfScript, "--suite", join(scratch, "no\x1b[31msuite")], { encoding: "utf8" });
+    assert.equal(s98BadSuite.status, 2);
+    assert.equal(s98BadSuite.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in --suite error");
+    assert.match(s98BadSuite.stderr, /\\x1b\[31m/);
+
     console.log(
       `VIBE_EVALS_SELF_TEST_PASSED (v${VIBE_EVALS_VERSION}: ${report.summary.totalPairs} pairs, hardenedFloor=0, baselineFloor=${report.summary.baseline.floor}, baselineReflex=${report.summary.baseline.reflex}, slopDelta=-${report.summary.deltas.slopScoreReduction})`
     );
@@ -1649,7 +1694,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1673,7 +1718,7 @@ function main() {
   }
 
   if (positionals.length > 0) {
-    console.error(`ERROR: unexpected positional argument '${positionals[0]}'.`);
+    console.error(`ERROR: unexpected positional argument '${escCtl(positionals[0])}'.`);
     process.exit(2);
   }
 
@@ -1688,9 +1733,16 @@ function main() {
     if (values.out !== undefined) {
       assertFlagValue(values.out, "--out");
       outPath = assertWritableOutputFile(values.out, "--out");
+      try {
+        if (lstatSync(outPath).nlink > 1) {
+          throw new Error(`Refusing hardlinked output path '--out': ${outPath}`);
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
     }
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -1698,14 +1750,18 @@ function main() {
   try {
     report = runVibeEvals({ suiteDir });
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
   const output = values.json ? JSON.stringify(report, null, 2) + "\n" : renderVibeMarkdown(report);
   if (outPath) {
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, output, "utf8");
+    try {
+      writeValidatedOutputFile(outPath, output, { label: "--out" });
+    } catch (err) {
+      console.error(`ERROR: ${safeErr(err)}`);
+      process.exit(errorExitCode(err));
+    }
   }
   process.stdout.write(output);
   return exitAfterStdoutFlush(report.summary.passed ? 0 : 1);

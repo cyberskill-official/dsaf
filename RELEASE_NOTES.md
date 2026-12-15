@@ -4,6 +4,21 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Behaviour change
+
+- `action.yml` adds `scope-new` (`--scope-new`), preserves `scope: "new"` in `scripts/action-validate-paths.mjs` instead of rewriting it to `./new`, evaluates `findingBaselineDiff.passed` and unbaselined Floor counts in `Check Floor Gate` when `fail-on-new` is enabled so baselined Floor findings do not fail the step, and normalizes boolean inputs case-insensitively.
+- `dsaf/floor-waiver-rejected` can no longer be disabled or downgraded via `rules` when `locked` includes `"allowFloorWaivers"` or `"dsaf/floor-waiver-rejected"`, `locked: ["customRules"]` rejects omitted or lowered custom rule levels, and central waivers normalize `ruleId`/`tier` case, enforce waiver-root containment, and support `custom/*` rules defined in `dsaf.config.json`.
+- `dsaf fix --apply` enforces `dsaf.config.json` locks, validates `--ds-css` flag values, preserves file mode on `.dsaf.bak` backups, and avoids double-counting manual token skips in `requestedRemaining`; `dsaf integrity --json` emits `dsaf-error/1` on exit `2`; and `dsaf waivers list --days` rejects out-of-range values with exit `2`.
+- `schemas/dsaf-tokens-2.schema.json` adds `"invalid_font_weight"` and `"invalid_composite"` to `dtcg.valueIssues[].type.enum`, `schemas/dsaf-recon-1.schema.json` (and `config.mjs`) separates `kind: "directory"` vs `kind: "url"` via `oneOf`, `schemas/dsaf-runtime-2.schema.json` allows `null` for probe fields skipped under `cdpViolated`, and `dsaf_inspect` in `command-manifest.mjs` requires `target` alongside `cdp`.
+- `dsaf/off-scale-font-size`, `dsaf/off-scale-radius`, `dsaf/off-scale-spacing`, and `dsaf/off-scale-z-index` include `"jsx"` in rule metadata domains (`docs/rules-reference.md` regenerated), and `skill/resources/preview-shell.html` wraps `.uxs-toolbar-controls` at `320px` reflow (`dsaf/runtime-reflow-400-overflow`), fixes dark-mode toggle theme scope/contrast (`dsaf/runtime-theme-scope-leak`), and aligns concentric radii and heading hierarchy.
+
+### Hardening and fixes
+
+- Eliminated quadratic scanning and parser breaks across `skill/scripts/lib/tailwind-core.mjs` (`scanTwHashVariantSpans`), `skill/scripts/rules/style-object-color.mjs`, `skill/scripts/classify-visual-diff.mjs`, and `skill/scripts/dsaf-hook.mjs` (Floor `customRules`, cache-key `tier`/`kindPath`/`lib/` isolation, CSS unclosed `(`/escaped `#`/`@` recovery, MDX regex literal projection, `@media`/`@supports` condition matching in `createRelatedFocusIndicatorIndex`, and rule precision fixes across `a11y-*`, `named-color`, and `off-scale-font-size`).
+- Hardened `audit-tokens.mjs`, `token-fix.mjs`, `audit-figma-diff.mjs`, `audit-design-md.mjs`, `audit-adoption.mjs`, `audit-craft-slop.mjs`, `ds-manifest.mjs`, and `benchmarks/vibe-evals/evaluate.mjs` for ancestor symlink containment, UTF-8 BOM/prototype/sentinel safety, mode-pinned `$ref` propagation, CSS Color 5 relative colors, `.less`/`.pcss`/`.postcss`/`.mdx` parsing, and control-character-safe CLI output.
+- Hardened `runSafeGit` (`--no-textconv` on `git show`), output symlink/hardlink containment across `audit-diff.mjs`, `generate-html-report.mjs`, `doctor.mjs`, and `generate-guardrails.mjs` (allowing `--out .`, pre-validating multi-file writes, scanning `.less`/`.pcss`/`.postcss`/`.mdx`, and contrast-verifying `--plugin` `DESIGN.md`), `worker-pool.mjs`, `changed-lines.mjs`, and `generate-personas.mjs`.
+- Hardened `audit-runtime.mjs` (`hasBlockedInitial()`, `--inspect --patch` custom properties, Shadow DOM / `<slot>` traversal in geometry/WAI-ARIA/label-in-name probes, open dialog selection in `auditModalEscapeStack`), `mcp-server.mjs` (framing/UTF-8/EOF/symlink containment), `setup.mjs` / `update.mjs` / `update-check.mjs` / `install-skill.mjs`, `skill/SKILL.md` (`dsaf doctor` receipt verification and `--html <report.html>`), and `docs/exit-codes.md` (exit `129` `SIGHUP`).
+
 ## v2026.12.12 (2026-12-15)
 
 ### Behaviour change

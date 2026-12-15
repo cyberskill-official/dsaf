@@ -38,6 +38,487 @@ const isNestedTokenModifierHeader = ${isNestedTokenModifierHeader};`;
 const TW_CORE_SRC = `${extractTwArbitraryBracket}
 ${scanTwHashVariantSpans}`;
 
+const LESS_AT_RULE_NAMES = new Set([
+  "media", "import", "supports", "font-face", "keyframes", "-webkit-keyframes", "-moz-keyframes", "-o-keyframes",
+  "plugin", "namespace", "charset", "page", "layer", "container",
+]);
+const MDX_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+
+function stripCssLineCommentsKeepingOffsets(src) {
+  const chars = String(src || "").split("");
+  stripComments(src, true, true, false, false, (_kind, s0, e0) => {
+    for (let p = s0; p < e0; p++) if (chars[p] !== "\n" && chars[p] !== "\r") chars[p] = " ";
+  });
+  return chars.join("");
+}
+
+function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
+  const src = String(raw || "");
+  const c = stripCssLineCommentsKeepingOffsets(src);
+  const out = src.split("");
+  const n = c.length;
+  const blank = (a, b) => {
+    for (let k = Math.max(0, a); k < b && k < n; k++) if (c[k] === src[k] && c[k] !== "\n" && c[k] !== "\r") out[k] = " ";
+  };
+  const atKeyword = new Set();
+  const atRefs = [];
+  const varNames = new Set();
+  const blocks = [];
+  let maskedDepth = 0;
+  const skipSpace = (k, end) => {
+    while (k < end && /\s/.test(c[k])) k++;
+    return k;
+  };
+  const closeParen = (open, end) => {
+    let d = 0;
+    let q = null;
+    for (let k = open; k < end; k++) {
+      const ch = c[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (ch === q || ch === "\n") q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") d++;
+      else if (ch === ")" && --d === 0) return k;
+    }
+    return -1;
+  };
+  const handleStmt = (s, e, term) => {
+    if (maskedDepth > 0) return false;
+    const f = skipSpace(s, e);
+    if (f >= e) return false;
+    const txt = c.slice(f, e);
+    const withTerm = term === ";" ? e + 1 : e;
+    if (txt[0] === "@" && txt[1] !== "{" && txt[1] !== "@") {
+      const m = /^@([A-Za-z_-][\w-]*)/.exec(txt);
+      if (!m) return false;
+      const name = m[1].toLowerCase();
+      const after = txt.slice(m[0].length);
+      if (!LESS_AT_RULE_NAMES.has(name) && /^\s*:/.test(after)) {
+        if (term === "{") return true;
+        varNames.add(m[1]);
+        atKeyword.add(f);
+        out[f] = "$";
+        if (blankVarDefs) blank(f, withTerm);
+        return false;
+      }
+      if (!LESS_AT_RULE_NAMES.has(name) && /^\s*\(/.test(after) && term !== "{") {
+        blank(f, withTerm);
+        return false;
+      }
+      atKeyword.add(f);
+      if (name === "import") {
+        const p = skipSpace(f + m[0].length, e);
+        if (c[p] === "(") {
+          const pe = closeParen(p, e);
+          if (pe !== -1) blank(p, pe + 1);
+        }
+      }
+      return false;
+    }
+    if (term !== "{") {
+      if (/^[.#&]/.test(txt) || /^[A-Za-z_-][\w-]*\s*\(/.test(txt)) blank(f, withTerm);
+      return false;
+    }
+    let depth = 0;
+    let q = null;
+    for (let k = f; k < e; k++) {
+      const ch = c[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (depth === 0 && /\s/.test(ch) && /^\s+when\b/.test(c.slice(k, k + 8))) {
+        blank(k, e);
+        e = k;
+        break;
+      }
+    }
+    for (const pm of c.slice(f, e).matchAll(/(?<!:)[.#][A-Za-z_-][\w-]*\s*\(/g)) {
+      const open = f + pm.index + pm[0].length - 1;
+      const close = closeParen(open, e);
+      if (close !== -1) {
+        blank(open, close + 1);
+        if (blocks.length > 0) blocks[blocks.length - 1].hasMixinDef = true;
+      }
+    }
+    return false;
+  };
+  let stmtStart = 0;
+  let paren = 0;
+  let q = null;
+  let closeBraceAt = 0;
+  for (let i = 0; i < n; i++) {
+    const ch = c[i];
+    if (q) {
+      if (ch === "\\") i++;
+      else if (ch === q || (ch === "\n" && q !== "`")) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      if (i > 0 && c[i - 1] === "~") out[i - 1] = " ";
+      q = ch;
+      continue;
+    }
+    if (ch === "@") {
+      atRefs.push(i);
+      if (c[i + 1] === "{") {
+        if (closeBraceAt !== -1 && closeBraceAt < i + 2) closeBraceAt = c.indexOf("}", i + 2);
+        const close = closeBraceAt;
+        if (close !== -1 && close - i < 256 && !/[;{\n]/.test(c.slice(i + 2, close))) i = close;
+      }
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (paren === 0 && (ch === ";" || ch === "{" || ch === "}")) {
+      if (ch === "}") {
+        handleStmt(stmtStart, i, "}");
+        const blk = blocks.pop();
+        if (blk && blk.masked) {
+          maskedDepth--;
+          if (maskedDepth === 0) blank(blk.start, i + 1);
+        } else if (blk && blk.hasMixinDef && /^#[A-Za-z_-][\w-]*\s*$/.test(c.slice(blk.start, blk.headerEnd))) {
+          out[blk.start] = "%";
+        }
+      } else if (ch === "{") {
+        const masked = handleStmt(stmtStart, i, "{");
+        blocks.push({ masked: masked || maskedDepth > 0, start: skipSpace(stmtStart, i), headerEnd: i, hasMixinDef: false });
+        if (masked || maskedDepth > 0) maskedDepth++;
+      } else {
+        handleStmt(stmtStart, i, ";");
+      }
+      stmtStart = i + 1;
+    }
+  }
+  if (q === null) handleStmt(stmtStart, n, "");
+  for (const i of atRefs) {
+    if (atKeyword.has(i) || out[i] !== "@") continue;
+    const next = c[i + 1];
+    if (next === "{") out[i] = "#";
+    else if (next === "@") out[i] = " ";
+    else if (next && /[A-Za-z_-]/.test(next)) {
+      out[i] = "$";
+      const m = /^[A-Za-z_-][\w-]*/.exec(c.slice(i + 1, i + 200));
+      if (m) varNames.add(m[0]);
+    }
+  }
+  const text = out.join("");
+  const restoreNames = (msg) =>
+    String(msg).replace(/\$([A-Za-z_-][\w-]*)|#\{([A-Za-z_-][\w-]*)\}/g, (all, v, interp) =>
+      v !== undefined ? (varNames.has(v) ? `@${v}` : all) : `@{${interp}}`
+    );
+  return { text, restoreNames };
+}
+
+function projectMdxAsAstro(raw) {
+  const s = String(raw || "");
+  const n = s.length;
+  const out = s.split("");
+  const fill = (a, b, ch = " ") => {
+    for (let k = Math.max(0, a); k < b && k < n; k++) if (out[k] !== "\n" && out[k] !== "\r") out[k] = ch;
+  };
+  const lineEnd = (k) => {
+    const e = s.indexOf("\n", k);
+    return e === -1 ? n : e;
+  };
+  let exprBudget = 32 * n + 100_000;
+  const exprEnd = (open) => {
+    let d = 0;
+    const stack = [];
+    let q = null;
+    for (let k = open; k < n; k++) {
+      if (--exprBudget < 0) return -1;
+      const ch = s[k];
+      if (q) {
+        if (ch === "\\") k++;
+        else if (q === "`" && ch === "$" && s[k + 1] === "{") {
+          stack.push(d);
+          d++;
+          q = null;
+          k++;
+        } else if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "*") {
+        const e = s.indexOf("*/", k + 2);
+        if (e === -1) return -1;
+        k = e + 1;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "/") {
+        k = lineEnd(k) - 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") q = ch;
+      else if (ch === "{") d++;
+      else if (ch === "}") {
+        d--;
+        if (stack.length > 0 && d === stack[stack.length - 1]) {
+          stack.pop();
+          q = "`";
+        } else if (d === 0) return k + 1;
+      }
+    }
+    return -1;
+  };
+  const tagEnd = (open) => {
+    let q = null;
+    for (let k = open + 1; k < n; k++) {
+      const ch = s[k];
+      if (q) {
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "{") {
+        const e = exprEnd(k);
+        if (e === -1) return -1;
+        k = e - 1;
+      } else if (ch === ">") return k + 1;
+      else if (ch === "<") return -1;
+      else if (ch === "\n" && /^\n[ \t]*\r?\n/.test(s.slice(k, k + 64))) return -1;
+    }
+    return -1;
+  };
+  const breaks = [];
+  for (const m of s.matchAll(/\n[ \t]*\r?(?=\n)/g)) breaks.push(m.index);
+  let breakIdx = 0;
+  const paragraphEnd = (k) => {
+    while (breakIdx < breaks.length && breaks[breakIdx] < k) breakIdx++;
+    return breakIdx < breaks.length ? breaks[breakIdx] : n;
+  };
+  const runCache = new Map();
+  const nextRun = (run, k) => {
+    const c0 = runCache.get(run);
+    if (c0 && k >= c0.from && (c0.at === -1 || k <= c0.at)) return c0.at;
+    const at = s.indexOf(run, k);
+    runCache.set(run, { from: k, at });
+    return at;
+  };
+  let i = 0;
+  const fm = /^\uFEFF?---[ \t]*\r?\n/.exec(s);
+  if (fm) {
+    const close = /\r?\n---[ \t]*(?=\r?\n|$)/.exec(s.slice(fm[0].length));
+    if (close) {
+      i = fm[0].length + close.index + close[0].length;
+      fill(0, i);
+    }
+  }
+  let atLineStart = i === 0 || s[i - 1] === "\n";
+  let depth = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "\n") {
+      atLineStart = true;
+      i++;
+      continue;
+    }
+    if (atLineStart) {
+      atLineStart = false;
+      let j = i;
+      while (j < n && (s[j] === " " || s[j] === "\t")) j++;
+      const fence = /^(`{3,}|~{3,})/.exec(s.slice(j, j + 256));
+      if (fence) {
+        const mark = fence[1];
+        const closeRe = new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`);
+        let k = lineEnd(j);
+        let end = n;
+        while (k < n) {
+          const ls = k + 1;
+          const le = lineEnd(ls);
+          const line = s.slice(ls, le).replace(/\r$/, "");
+          if (closeRe.test(line)) {
+            end = le;
+            break;
+          }
+          k = le;
+        }
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      if (depth === 0 && j === i && /^(?:import|export)[\s{*]/.test(s.slice(i, i + 7))) {
+        let brace = 0;
+        let paren = 0;
+        let brack = 0;
+        let q = null;
+        let end = n;
+        let p = i;
+        while (p < n) {
+          const c = s[p];
+          if (q) {
+            if (c === "\\" && p + 1 < n) {
+              p += 2;
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) q = null;
+            p++;
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "/") {
+            p = lineEnd(p);
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "*") {
+            const ce = s.indexOf("*/", p + 2);
+            p = ce === -1 ? n : ce + 2;
+            continue;
+          }
+          if (c === '"' || c === "'" || c === "`") {
+            q = c;
+            p++;
+            continue;
+          }
+          if (c === "{") brace++;
+          else if (c === "}" && brace > 0) brace--;
+          else if (c === "(") paren++;
+          else if (c === ")" && paren > 0) paren--;
+          else if (c === "[") brack++;
+          else if (c === "]" && brack > 0) brack--;
+          else if (brace === 0 && paren === 0 && brack === 0) {
+            if (c === ";") {
+              end = lineEnd(p);
+              break;
+            }
+            if (c === "\n") {
+              const stmt = s.slice(i, p).trimEnd();
+              const nextLs = p + 1;
+              const nextLine = s.slice(nextLs, lineEnd(nextLs));
+              const nextTrim = nextLine.trimStart();
+              if (
+                nextTrim === "" ||
+                /^[<#*+>`~]/.test(nextTrim) ||
+                /^(?:import|export)[\s{*]/.test(nextTrim) ||
+                /^(?:import\s+(?:["']|[^;\n]*\bfrom\s+["'])|export\s+(?:\*|\{[^}]*\})\s+from\s+["'])/.test(stmt)
+              ) {
+                end = p;
+                break;
+              }
+            }
+          }
+          p++;
+        }
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      if (depth === 0 && (j - i >= 4 || s.slice(i, j).includes("\t")) && j < lineEnd(j) && /(?:^|\n)[ \t]*\r?\n$/.test(s.slice(Math.max(0, i - 256), i))) {
+        let end = lineEnd(j);
+        while (end < n) {
+          const nl = /^\n((?:    |\t)[^\n]*|[ \t]*\r?)(?=\n|$)/.exec(s.slice(end, end + 4096));
+          if (!nl) break;
+          end += nl[0].length;
+        }
+        fill(i, end);
+        i = end;
+        continue;
+      }
+      if (/^(?:-{3,}|\*{3,}|_{3,}|={3,})[ \t]*\r?$/.test(s.slice(j, lineEnd(j)))) {
+        fill(j, lineEnd(j));
+        i = lineEnd(j);
+        continue;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n && /[!-/:-@[-`{-~]/.test(s[i + 1])) {
+      fill(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let L = 1;
+      while (s[i + L] === "`") L++;
+      const run = "`".repeat(L);
+      let k = i + L;
+      let close = -1;
+      const paraEnd = paragraphEnd(i + L);
+      while (k < paraEnd) {
+        const at = nextRun(run, k);
+        if (at === -1 || at >= paraEnd) break;
+        if (s[at + L] !== "`" && s[at - 1] !== "`") {
+          close = at;
+          break;
+        }
+        k = at + L;
+        while (s[k] === "`") k++;
+      }
+      if (close === -1) {
+        i += L;
+        continue;
+      }
+      fill(i, i + L);
+      fill(i + L, close, "x");
+      fill(close, close + L);
+      i = close + L;
+      continue;
+    }
+    if (ch === "{") {
+      const e = exprEnd(i);
+      if (e === -1) fill(i, i + 1);
+      i = e === -1 ? i + 1 : e;
+      continue;
+    }
+    if (ch === "<") {
+      if (s.startsWith("<!--", i)) {
+        const e = s.indexOf("-->", i + 4);
+        i = e === -1 ? n : e + 3;
+        continue;
+      }
+      const head = s.slice(i, i + 512);
+      const auto = /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@/]+@[^\s<>]+)>/.exec(head);
+      if (auto) {
+        fill(i, i + auto[0].length);
+        i += auto[0].length;
+        continue;
+      }
+      const tm = /^<(\/?)([A-Za-z][\w.:-]*)?/.exec(head);
+      const prev = i > 0 ? s[i - 1] : "";
+      const isTagStart = tm && (tm[2] || s[i + tm[0].length] === ">");
+      if (!isTagStart || (/[\w$]/.test(prev) && tm[1] !== "/" && !/^w?br$/i.test(tm[2] || ""))) {
+        fill(i, i + 1);
+        i++;
+        continue;
+      }
+      const e = tagEnd(i);
+      if (e === -1) {
+        fill(i, i + 1);
+        i++;
+        continue;
+      }
+      const name = (tm[2] || "").toLowerCase();
+      const closing = tm[1] === "/";
+      const selfClosing = /\/\s*>$/.test(s.slice(i, e)) || MDX_VOID_TAGS.has(name);
+      if (closing) depth = Math.max(0, depth - 1);
+      else if (!selfClosing) depth++;
+      i = e;
+      if (name === "code" && !closing && !selfClosing) {
+        const cm = /<\/code\s*>/i.exec(s.slice(i));
+        if (cm) {
+          fill(i, i + cm.index);
+          i += cm.index;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+const DIALECT_HELPERS_SRC = `const LESS_AT_RULE_NAMES = new Set(${JSON.stringify([...LESS_AT_RULE_NAMES])});
+const MDX_VOID_TAGS = new Set(${JSON.stringify([...MDX_VOID_TAGS])});
+${stripCssLineCommentsKeepingOffsets}
+${projectLessAsScss}
+${projectMdxAsAstro}`;
+
 function buildDisciplineChecker(stack) {
   const checkTailwind = stack === "tailwind" || stack === "react";
   return `#!/usr/bin/env node
@@ -74,7 +555,7 @@ const SKIP = new Set([
   ".venv",
 ]);
 const EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs", ".mdx", ".vue", ".svelte", ".html", ".htm", ".astro"]);
-const HEX_RE = /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
+const HEX_RE = /(?<![&\\\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["']/g;
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
@@ -8479,7 +8960,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
 }
 
 const EXCLUDED_REL_RE =
-  /(\\.test\\.|\\.spec\\.|__tests__\\/|(^|\\/)(?:\\.git|node_modules|dist|build|\\.next|\\.nuxt|\\.svelte-kit|\\.turbo|\\.vite|coverage|draft|demos?|demo\\d+|examples?|samples?|docs\\/status|audit-output|dsaf-audit-output|playwright-report|test-results|_site|src-tauri|\\.vercel-static|\\.storybook-public|__pycache__|\\.venv|tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static)\\/|\\.min\\.|\\.bundle\\.|(^|\\/)(?:public\\/assets|static\\/chunks|vendor|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public)\\/)/i;
+  /(\\.test\\.|\\.spec\\.|__tests__\\/|(^|\\/)(?:\\.git|node_modules|dist|build|\\.next|\\.nuxt|\\.svelte-kit|\\.turbo|\\.vite|coverage|draft|demos?|demo\\d+|examples?|samples?|docs\\/status|audit-output|dsaf-audit-output|playwright-report|test-results|_site|src-tauri|\\.vercel-static|\\.storybook-public|__pycache__|\\.venv|tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static)\\/|\\.min\\.(?:css|js)$|\\.bundle\\.(?:css|js|mjs)$|(^|\\/)(?:public\\/assets|static\\/chunks|vendor|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public)\\/)/i;
 
 const hasSkippedDirSegment = (p) =>
   String(p || "")
@@ -8563,29 +9044,12 @@ function walk(dir, root, out = [], seenDirs = new Set(), realRootDir = safeReal(
       }
       if (SKIP.has(basename(realT)) || (isDir && basename(realT).startsWith("."))) continue;
       const realRel = relative(realRootDir, realT).replace(/\\\\/g, "/");
-      if (isRelWithin(realRel)) {
-        if (isDir) {
-          if (realRel && (hasSkippedDirSegment(realRel) || EXCLUDED_REL_RE.test(realRel + "/"))) continue;
-        } else {
-          const dirPart = dirname(realRel);
-          if (EXCLUDED_REL_RE.test(realRel) || (dirPart !== "." && hasSkippedDirSegment(dirPart))) continue;
-        }
+      if (!isRelWithin(realRel)) continue;
+      if (isDir) {
+        if (realRel && (hasSkippedDirSegment(realRel) || EXCLUDED_REL_RE.test(realRel + "/"))) continue;
       } else {
-        const commonSuffix = realRel.replace(/^(?:\\.\\.\\/)+/, "");
-        const extRepo = findNearestRepoRoot(realT);
-        const extRepoRel = extRepo ? relative(extRepo, realT).replace(/\\\\/g, "/") : "";
-        const extCheckRel =
-          extRepo && isRelWithin(extRepoRel) && (extRepoRel === "" || extRepoRel.length < commonSuffix.length)
-            ? extRepoRel
-            : commonSuffix;
-        if (isDir) {
-          if (extCheckRel && (hasSkippedDirSegment(extCheckRel) || EXCLUDED_REL_RE.test(extCheckRel + "/"))) continue;
-        } else {
-          const extDirPart = dirname(extCheckRel);
-          if (EXCLUDED_REL_RE.test(extCheckRel) || (extDirPart !== "." && hasSkippedDirSegment(extDirPart))) {
-            continue;
-          }
-        }
+        const dirPart = dirname(realRel);
+        if (EXCLUDED_REL_RE.test(realRel) || (dirPart !== "." && hasSkippedDirSegment(dirPart))) continue;
       }
       if (isDir) {
         if (seenDirs.has(normKey(realT))) continue;
@@ -8812,9 +9276,17 @@ function stripHtmlSource(rawHtml, isSvelte = false, isVue = false, isAstro = fal
   return out.join("");
 }
 
+${DIALECT_HELPERS_SRC}
+
+const escLog = (v) =>
+  String(v ?? "").replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g, (c) => {
+    const code = c.charCodeAt(0);
+    return code <= 0xff ? "\\\\x" + code.toString(16).padStart(2, "0") : "\\\\u" + code.toString(16).padStart(4, "0");
+  });
+
 const root = resolve(process.argv[2] || ".");
 if (!existsSync(root)) {
-  console.error("Path not found:", root);
+  console.error("Path not found:", escLog(root));
   process.exit(2);
 }
 
@@ -8823,7 +9295,7 @@ function parseNumCap(name, fallback = null) {
   if (raw === undefined || String(raw).trim() === "") return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) {
-    console.error("Invalid numeric cap for " + name + ": " + raw);
+    console.error("Invalid numeric cap for " + name + ": " + escLog(raw));
     process.exit(2);
   }
   return n;
@@ -8896,12 +9368,8 @@ let targets = [];
   }
 }
 
-const maxFileBytes = parseNumCap("DSAF_MAX_FILE_BYTES", 2_000_000) || 2_000_000;
-const escLog = (v) =>
-  String(v ?? "").replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g, (c) => {
-    const code = c.charCodeAt(0);
-    return code <= 0xff ? "\\\\x" + code.toString(16).padStart(2, "0") : "\\\\u" + code.toString(16).padStart(4, "0");
-  });
+const rawMaxFileBytes = parseNumCap("DSAF_MAX_FILE_BYTES", 2_000_000);
+const maxFileBytes = rawMaxFileBytes === 0 ? Infinity : rawMaxFileBytes;
 const mergeSpanIntervals = (spans) => {
   if (!Array.isArray(spans) || spans.length === 0) return [];
   const sorted = spans.filter((sp) => Array.isArray(sp) && sp[1] > sp[0]).slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -8939,10 +9407,32 @@ for (const { rel, full } of targets) {
     continue;
   }
   if (!fileSt.isFile() || fileSt.size > maxFileBytes) continue;
-  const raw = readFileSync(full, "utf8").replace(/\\r\\n?/g, "\\n");
-  if (raw.length > 100_000 && raw.split("\\n").length < 5) continue;
-  const lowerRel = rel.toLowerCase();
-  const fileExt = extname(lowerRel);
+  let rawSrc;
+  try {
+    rawSrc = readFileSync(full, "utf8").replace(/\\r\\n?/g, "\\n");
+  } catch (err) {
+    console.error("ERROR: Failed to read " + escLog(rel) + ": " + escLog(err && err.message ? err.message : String(err)));
+    process.exit(2);
+  }
+  if (rawSrc.length > 100_000 && rawSrc.split("\\n").length < 5) continue;
+  const origLowerRel = rel.toLowerCase();
+  const origExt = extname(origLowerRel);
+  const raw =
+    origExt === ".less"
+      ? projectLessAsScss(rawSrc, { blankVarDefs: true }).text
+      : origExt === ".mdx"
+      ? projectMdxAsAstro(rawSrc)
+      : rawSrc;
+  const dialectAliasExt =
+    origExt === ".less"
+      ? ".scss"
+      : origExt === ".pcss" || origExt === ".postcss"
+      ? ".css"
+      : origExt === ".mdx"
+      ? ".astro"
+      : "";
+  const lowerRel = dialectAliasExt ? origLowerRel + dialectAliasExt : origLowerRel;
+  const fileExt = dialectAliasExt || origExt;
   const isStyle = lowerRel.endsWith(".css") || lowerRel.endsWith(".scss");
 
   let sHits = 0;
@@ -10630,7 +11120,7 @@ if (isStyle) {
       baseLine: lineAtOff(nonVarsNoQ, st.start),
     }));
     let nonTwCss = nonVarsNoQ;
-    if (${checkTailwind} && cssApplies.length > 0) {
+    if (cssApplies.length > 0) {
       const twChars = nonVarsNoQ.split("");
       for (const st of cssApplies) {
         const seg = nonVarsNoQ.slice(st.start, st.bodyEnd);
@@ -10671,29 +11161,8 @@ if (isStyle) {
         for (let k = 1; k <= n; k++) ogLines.push(k);
       } else if (/\\.[cm]?[jt]sx?$/i.test(rel) && cleanRaw.includes("ImageResponse")) {
         const maskChars = cleanRaw.split("");
-        const BT_CH = String.fromCharCode(96);
-        let sq = null;
-        for (let si = 0; si < maskChars.length; si++) {
-          const ch = maskChars[si];
-          if (sq) {
-            if (ch === "\\\\" && si + 1 < maskChars.length) {
-              maskChars[si] = " ";
-              if (maskChars[si + 1] !== "\\n") maskChars[si + 1] = " ";
-              si++;
-              continue;
-            }
-            if (ch === sq) {
-              sq = null;
-              maskChars[si] = " ";
-              continue;
-            }
-            if (ch !== "\\n") maskChars[si] = " ";
-            continue;
-          }
-          if (ch === '"' || ch === "'" || ch === BT_CH) {
-            sq = ch;
-            maskChars[si] = " ";
-          }
+        for (const [spS, spE] of computeJsStringLiteralSpans(cleanRaw, false, fileExt)) {
+          maskRange(maskChars, spS, spE);
         }
         const ogMasked = maskChars.join("");
         const ogRe = /\\bnew\\s+ImageResponse\\s*\\(/g;
@@ -10739,21 +11208,19 @@ if (isStyle) {
         }
       }
     }
-    const nonTwStyleChunks = ${checkTailwind}
-      ? styleChunks.map((ch) => {
-          const aps = extractAtApplyStatements(ch.text);
-          if (aps.length === 0) return ch;
-          const chChars = ch.text.split("");
-          for (const st of aps) {
-            const seg = ch.text.slice(st.start, st.bodyEnd);
-            const cleanSeg = maskTwHashVariants(
-              seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
-            );
-            for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
-          }
-          return { text: chChars.join(""), baseLine: ch.baseLine };
-        })
-      : styleChunks;
+    const nonTwStyleChunks = styleChunks.map((ch) => {
+      const aps = extractAtApplyStatements(ch.text);
+      if (aps.length === 0) return ch;
+      const chChars = ch.text.split("");
+      for (const st of aps) {
+        const seg = ch.text.slice(st.start, st.bodyEnd);
+        const cleanSeg = maskTwHashVariants(
+          seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
+        );
+        for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
+      }
+      return { text: chChars.join(""), baseLine: ch.baseLine };
+    });
     sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule, rel);
     iHits = countChunksUnwaived(
       importantChunks.map((ch) => ({ ...ch, text: maskCssUrls(ch.text, false) })),
@@ -11121,54 +11588,203 @@ function extractRepoCssVars(absRoot, candidateFiles) {
   return out;
 }
 
+const DESIGN_MD_LIGHT_DEFAULTS = {
+  canvas: "#ffffff",
+  surface: "#f8fafc",
+  ink: "#0f172a",
+  "ink-muted": "#475569",
+  "ink-subtle": "#52525b",
+  primary: "#1d4ed8",
+  "primary-hover": "#1e40af",
+  "primary-focus": "#1e3a8a",
+  "primary-pressed": "#172554",
+  "primary-disabled": "#e2e8f0",
+  "on-primary": "#ffffff",
+  "on-primary-disabled": "#475569",
+  border: "#64748b",
+  "focus-ring": "#1d4ed8",
+  error: "#b91c1c",
+  success: "#0f766e",
+};
+
+const DESIGN_MD_DARK_DEFAULTS = {
+  canvas: "#0b1120",
+  surface: "#111827",
+  ink: "#f8fafc",
+  "ink-muted": "#cbd5e1",
+  "ink-subtle": "#a1a1aa",
+  primary: "#60a5fa",
+  "primary-hover": "#93c5fd",
+  "primary-focus": "#3b82f6",
+  "primary-pressed": "#bfdbfe",
+  "primary-disabled": "#1e293b",
+  "on-primary": "#0b1120",
+  "on-primary-disabled": "#94a3b8",
+  border: "#64748b",
+  "focus-ring": "#93c5fd",
+  error: "#f87171",
+  success: "#2dd4bf",
+};
+
+function hexRelLuminance(rawHex) {
+  const rgb = parseHexToRgbForContrast(rawHex);
+  if (!rgb) return null;
+  const lin = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+}
+
+function wcag2DecContrast(fg, bg) {
+  const r = hexContrastRatio(fg, bg);
+  return r === null ? 0 : Math.floor(r * 100 + 1e-9) / 100;
+}
+
+function hasMergedPaletteContrastIssues(pal) {
+  const pairs = [
+    [pal.ink, pal.canvas, 4.5],
+    [pal.ink, pal.surface, 4.5],
+    [pal["ink-muted"], pal.canvas, 4.5],
+    [pal["ink-muted"], pal.surface, 4.5],
+    [pal["ink-subtle"], pal.canvas, 3.0],
+    [pal["ink-subtle"], pal.surface, 3.0],
+    [pal["on-primary"], pal.primary, 4.5],
+    [pal.primary, pal.canvas, 4.5],
+    [pal.error, pal.canvas, 4.5],
+    [pal.success, pal.canvas, 4.5],
+    [pal["focus-ring"], pal.canvas, 3.0],
+  ];
+  for (const [fg, bg, min] of pairs) {
+    if (wcag2DecContrast(fg, bg) < min) return true;
+  }
+  return false;
+}
+
 function selectContrastSafePalette(targetColorsObj, isDark) {
   if (!targetColorsObj || typeof targetColorsObj !== "object") return {};
-  const defaults = isDark
-    ? { canvas: "#0b1120", primary: "#60a5fa" }
-    : { canvas: "#ffffff", primary: "#1d4ed8" };
-  const candidateCanvas = typeof targetColorsObj.canvas === "string" && parseHexToRgbForContrast(targetColorsObj.canvas)
-    ? targetColorsObj.canvas.trim()
-    : defaults.canvas;
-  const candidatePrimary = typeof targetColorsObj.primary === "string" && parseHexToRgbForContrast(targetColorsObj.primary)
-    ? targetColorsObj.primary.trim()
-    : defaults.primary;
-
-  const accepted = {};
-  const pairThreshold = {
-    canvas: null,
-    surface: null,
-    ink: { bg: candidateCanvas, min: 4.5 },
-    "ink-muted": { bg: candidateCanvas, min: 4.5 },
-    "ink-subtle": { bg: candidateCanvas, min: 3.0 },
-    primary: { bg: candidateCanvas, min: 4.5 },
-    "on-primary": { bg: candidatePrimary, min: 4.5 },
-    error: { bg: candidateCanvas, min: 4.5 },
-    success: { bg: candidateCanvas, min: 4.5 },
-    "focus-ring": { bg: candidateCanvas, min: 3.0 },
-  };
+  const slotDefaults = isDark ? DESIGN_MD_DARK_DEFAULTS : DESIGN_MD_LIGHT_DEFAULTS;
+  const provided = {};
   for (const [k, raw] of Object.entries(targetColorsObj)) {
     if (k === "dark" || k === "light" || typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (!parseHexToRgbForContrast(trimmed)) continue;
-    const rule = Object.hasOwn(pairThreshold, k) ? pairThreshold[k] : null;
-    if (rule) {
-      const ratio = hexContrastRatio(trimmed, rule.bg);
-      if (ratio === null || ratio < rule.min) continue;
+    provided[k] = trimmed;
+  }
+  if (Object.keys(provided).length === 0) return {};
+
+  const canvasLum = provided.canvas ? hexRelLuminance(provided.canvas) : null;
+  const polarityBase =
+    canvasLum !== null ? (canvasLum < 0.18 ? DESIGN_MD_DARK_DEFAULTS : DESIGN_MD_LIGHT_DEFAULTS) : slotDefaults;
+
+  const formatOut = (resolved, baseUsed) => {
+    const out = {};
+    for (const [k, v] of Object.entries(resolved)) {
+      if (Object.hasOwn(provided, k) || baseUsed[k] !== slotDefaults[k]) {
+        out[k] = v;
+      }
     }
-    accepted[k] = trimmed;
+    return out;
+  };
+
+  const direct = { ...polarityBase, ...provided };
+  if (!hasMergedPaletteContrastIssues(direct)) {
+    return formatOut(direct, polarityBase);
   }
-  // Ensure primary + canvas + on-primary stay mutually contrast-safe if canvas/primary changed
-  const effCanvas = accepted.canvas || defaults.canvas;
-  const effPrimary = accepted.primary || defaults.primary;
-  if (accepted.primary) {
-    const r = hexContrastRatio(effPrimary, effCanvas);
-    if (r === null || r < 4.5) delete accepted.primary;
+
+  const candidateBases = polarityBase === slotDefaults ? [slotDefaults] : [polarityBase, slotDefaults];
+  for (const base of candidateBases) {
+    const resolved = { ...base };
+    if (provided.canvas) {
+      const checkKeys = [
+        ["ink", 4.5],
+        ["ink-muted", 4.5],
+        ["ink-subtle", 3.0],
+        ["primary", 4.5],
+        ["error", 4.5],
+        ["success", 4.5],
+        ["focus-ring", 3.0],
+      ];
+      let canvasOk = true;
+      for (const [k, min] of checkKeys) {
+        const fgCand = provided[k] && wcag2DecContrast(provided[k], provided.canvas) >= min ? provided[k] : base[k];
+        if (wcag2DecContrast(fgCand, provided.canvas) < min) {
+          canvasOk = false;
+          break;
+        }
+      }
+      if (canvasOk) resolved.canvas = provided.canvas;
+    }
+
+    for (const [k, min] of [
+      ["ink", 4.5],
+      ["ink-muted", 4.5],
+      ["ink-subtle", 3.0],
+      ["error", 4.5],
+      ["success", 4.5],
+      ["focus-ring", 3.0],
+    ]) {
+      if (provided[k] && wcag2DecContrast(provided[k], resolved.canvas) >= min) {
+        resolved[k] = provided[k];
+      }
+    }
+
+    const pCand = provided.primary && wcag2DecContrast(provided.primary, resolved.canvas) >= 4.5 ? provided.primary : base.primary;
+    const opCand = provided["on-primary"] && wcag2DecContrast(provided["on-primary"], pCand) >= 4.5
+      ? provided["on-primary"]
+      : wcag2DecContrast(base["on-primary"], pCand) >= 4.5
+      ? base["on-primary"]
+      : null;
+    if (opCand !== null) {
+      resolved.primary = pCand;
+      resolved["on-primary"] = opCand;
+    } else if (provided["on-primary"] && wcag2DecContrast(provided["on-primary"], base.primary) >= 4.5) {
+      resolved["on-primary"] = provided["on-primary"];
+    }
+
+    if (provided.surface) {
+      const s = provided.surface;
+      if (
+        wcag2DecContrast(resolved.ink, s) >= 4.5 &&
+        wcag2DecContrast(resolved["ink-muted"], s) >= 4.5 &&
+        wcag2DecContrast(resolved["ink-subtle"], s) >= 3.0
+      ) {
+        resolved.surface = s;
+      }
+    }
+    for (const [k, min] of [
+      ["ink", 4.5],
+      ["ink-muted", 4.5],
+      ["ink-subtle", 3.0],
+    ]) {
+      if (wcag2DecContrast(resolved[k], resolved.surface) < min) {
+        resolved[k] = base[k];
+      }
+    }
+
+    for (const [k, val] of Object.entries(provided)) {
+      if (
+        k === "canvas" ||
+        k === "surface" ||
+        k === "ink" ||
+        k === "ink-muted" ||
+        k === "ink-subtle" ||
+        k === "primary" ||
+        k === "on-primary" ||
+        k === "error" ||
+        k === "success" ||
+        k === "focus-ring"
+      ) {
+        continue;
+      }
+      resolved[k] = val;
+    }
+
+    if (!hasMergedPaletteContrastIssues(resolved)) {
+      return formatOut(resolved, base);
+    }
   }
-  if (accepted["on-primary"]) {
-    const r = hexContrastRatio(accepted["on-primary"], accepted.primary || defaults.primary);
-    if (r === null || r < 4.5) delete accepted["on-primary"];
-  }
-  return accepted;
+  return {};
 }
 
 function buildPluginTokensCss({ parsedDesignMd, displayName, extractedCssVars = [] }) {
@@ -11360,11 +11976,12 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
   }
 
   const inferredFrameworks = manifest?.topology?.frameworks || [];
-  const inferredStack = inferredFrameworks.includes("tailwindcss") || manifest?.topology?.hasTailwindTheme
-    ? "tailwind"
-    : inferredFrameworks.some((f) => f === "react" || f === "next")
-    ? "react"
-    : "css";
+  const inferredStack =
+    inferredFrameworks.some((f) => String(f).toLowerCase().includes("tailwind")) || manifest?.topology?.hasTailwindTheme
+      ? "tailwind"
+      : inferredFrameworks.some((f) => f === "react" || f === "next")
+      ? "react"
+      : "css";
   const effStack = assertGuardrailStack(stack ?? inferredStack);
   const effMode = assertGuardrailMode(mode ?? manifest?.topology?.mode ?? "C");
   const effSurface = manifest?.topology?.surfaceMode || "operate";
@@ -11382,7 +11999,7 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
 
   const rawOutDir = outDir || join(absTarget, ".dsaf-plugin");
   const roots = guardRootsFor(absTarget);
-  const absOut = assertWritableOutputDir(rawOutDir, "--out", { rootDirs: roots });
+  const absOut = assertWritableOutputDir(rawOutDir, "--out", { rootDirs: roots, allowEqualRoot: true });
 
   // Prepare contrast-verified DESIGN.md options
   const safeTargetLight = selectContrastSafePalette(targetDesignMd?.colors, false);
@@ -11443,7 +12060,9 @@ function compileDsPlugin({ targetDir = ".", outDir = null, stack = null, mode = 
     assertWritableOutputDir(join(absOut, subDir), subDir, { rootDirs: [absOut, ...roots] });
   }
   for (const f of files) {
-    assertWritableOutputFile(join(absOut, f.name), f.name, { rootDirs: [absOut, ...roots] });
+    const dest = join(absOut, f.name);
+    assertWritableOutputFile(dest, f.name, { rootDirs: [absOut, ...roots] });
+    assertNoHardlinkTarget(dest);
   }
   mkdirSync(join(absOut, `skills/${skillName}/references`), { recursive: true });
   mkdirSync(join(absOut, "scripts"), { recursive: true });
@@ -11600,6 +12219,19 @@ export function compileLlmsFullTxt(opts = {}) {
   return { path: null, content };
 }
 
+function assertNoHardlinkTarget(dest) {
+  let lst;
+  try {
+    lst = lstatSync(dest);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return;
+    throw err;
+  }
+  if (lst.nlink > 1) {
+    throw new Error(`Refusing to overwrite hardlinked file: ${dest}`);
+  }
+}
+
 export function generateGuardrails(arg1 = {}, arg2 = {}) {
   const isStringFirst = typeof arg1 === "string";
   const opts = isStringFirst ? { ...(arg2 && typeof arg2 === "object" ? arg2 : {}), targetDir: arg1 } : (arg1 || {});
@@ -11617,15 +12249,24 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
     llmsFull = false,
   } = opts;
 
+  if (plugin && (llmsTxt || llmsFull)) {
+    throw new Error("--plugin cannot be combined with --llms-txt or --llms-full.");
+  }
+
   if (llmsTxt || llmsFull) {
-    const outFiles = [];
+    const absTarget = resolve(targetDir || ".");
+    const roots = guardRootsFor(absTarget);
+    const plans = [];
     if (llmsTxt) {
       const txtOut = opts.outFile
         ? opts.outFile
         : outDir
         ? join(resolve(outDir), "llms.txt")
         : null;
-      outFiles.push(compileLlmsTxt({ targetDir: targetDir || ".", outFile: txtOut, write: true }).path);
+      const dest = txtOut ? resolve(txtOut) : join(absTarget, "llms.txt");
+      const writeOpts = txtOut ? { label: "--out", rootDirs: roots } : { label: "llms.txt", rootDir: absTarget, rootDirs: roots };
+      const { content } = compileLlmsTxt({ targetDir: targetDir || ".", write: false });
+      plans.push({ dest, content, label: writeOpts.label, writeOpts });
     }
     if (llmsFull) {
       const fullOut =
@@ -11637,7 +12278,21 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
           : outDir
           ? join(resolve(outDir), "llms-full.txt")
           : null);
-      outFiles.push(compileLlmsFullTxt({ targetDir: targetDir || ".", outFile: fullOut, write: true }).path);
+      const dest = fullOut ? resolve(fullOut) : join(absTarget, "llms-full.txt");
+      const writeOpts = fullOut ? { label: "--out", rootDirs: roots } : { label: "llms-full.txt", rootDir: absTarget, rootDirs: roots };
+      const { content } = compileLlmsFullTxt({ targetDir: targetDir || ".", write: false });
+      plans.push({ dest, content, label: writeOpts.label, writeOpts });
+    }
+    if (plans.length === 2 && resolve(plans[0].dest) === resolve(plans[1].dest)) {
+      throw new Error(`Output paths for --llms-txt and --llms-full collide: ${plans[0].dest}`);
+    }
+    for (const p of plans) {
+      assertWritableOutputFile(p.dest, p.label, p.writeOpts);
+      assertNoHardlinkTarget(p.dest);
+    }
+    const outFiles = [];
+    for (const p of plans) {
+      outFiles.push(writeValidatedOutputFile(p.dest, p.content, p.writeOpts));
     }
     return outFiles;
   }
@@ -11657,7 +12312,7 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
   const effMode = assertGuardrailMode(mode ?? "C");
   const absTarget = resolve(targetDir || ".");
   const roots = guardRootsFor(absTarget);
-  const absOut = assertWritableOutputDir(outDir, "--out", { rootDirs: roots });
+  const absOut = assertWritableOutputDir(outDir, "--out", { rootDirs: roots, allowEqualRoot: true });
   const files = [
     { name: "check-design-discipline.mjs", content: buildDisciplineChecker(effStack) },
     { name: "dsaf-regression-gate.yml", content: buildWorkflowYml(effMode) },
@@ -11673,8 +12328,14 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
       }),
     });
   }
+  const writeOpts = { rootDirs: [absOut, ...roots] };
   for (const f of files) {
-    writeValidatedOutputFile(join(absOut, f.name), f.content, { label: f.name, rootDirs: [absOut, ...roots] });
+    const dest = join(absOut, f.name);
+    assertWritableOutputFile(dest, f.name, writeOpts);
+    assertNoHardlinkTarget(dest);
+  }
+  for (const f of files) {
+    writeValidatedOutputFile(join(absOut, f.name), f.content, { label: f.name, ...writeOpts });
   }
   return files.map((f) => join(absOut, f.name));
 }
@@ -11749,7 +12410,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -11772,6 +12433,9 @@ function main() {
   let pluginName = null;
   const anyLlms = Boolean(values["llms-txt"] || values["llms-full"]);
   try {
+    if (values.plugin && anyLlms) {
+      throw new Error("--plugin cannot be combined with --llms-txt or --llms-full.");
+    }
     if (positionals.length > 1) {
       throw new Error(`Unexpected extra positional argument '${positionals[1]}'.`);
     }
@@ -11783,8 +12447,14 @@ function main() {
     } else if (positionals.length === 1) {
       targetDir = assertNonFlagStr(positionals[0], "<target>");
     }
-    if (targetDir && !existsSync(resolve(targetDir))) {
-      throw new Error(`Target not found: ${resolve(targetDir)}`);
+    if (targetDir) {
+      const absTargetArg = resolve(targetDir);
+      if (!existsSync(absTargetArg)) {
+        throw new Error(`Target not found: ${absTargetArg}`);
+      }
+      if (!statSync(absTargetArg).isDirectory()) {
+        throw new Error(`Target is not a directory: ${absTargetArg}`);
+      }
     }
 
     if (values.out !== undefined) {

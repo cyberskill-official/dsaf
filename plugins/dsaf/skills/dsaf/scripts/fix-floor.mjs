@@ -1435,7 +1435,7 @@ function splitSelectorBranchesWithOffsets(selStr) {
   return branches;
 }
 
-function guardHoverInCssBranch(br) {
+function guardHoverInCssBranch(br, escapeDoubleQuotes = false) {
   if (isCssDisabledSelector(br, false) || HOVER_DISABLED_GUARD_RE.test(br)) {
     return { changed: false, text: br, offsets: [] };
   }
@@ -1508,7 +1508,7 @@ function guardHoverInCssBranch(br) {
     if (brack === 0 && ch === ":" && !(i > 0 && br[i - 1] === "\\") && /^:hover(?![a-zA-Z0-9_-])/i.test(br.slice(i))) {
       const insAt = i + 6;
       offsets.push(insAt);
-      out += br.slice(i, insAt) + ':not(:disabled):not([aria-disabled="true"])';
+      out += br.slice(i, insAt) + (escapeDoubleQuotes ? ':not(:disabled):not([aria-disabled=\\"true\\"])' : ':not(:disabled):not([aria-disabled="true"])');
       i = insAt;
       continue;
     }
@@ -1852,7 +1852,7 @@ function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
 }
 
 function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = [], maxFileBytes = 10_000_000, fixOpts = {}) {
-  const fileCap = typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
+  const fileCap = maxFileBytes === 0 ? Infinity : typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
   const fileSt = statSync(absFile);
   if (!fileSt.isFile() || fileSt.size > fileCap) return null;
   const wantedFindings = activeFindings.filter((f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
@@ -2721,6 +2721,18 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           });
           continue;
         }
+        const inDoubleJsString = (absPos) => {
+          if (!slice.isJsxStyle) return false;
+          const relPos = absPos - slice.baseOffset;
+          if (Array.isArray(slice.jsStringSpans)) {
+            for (const [s0, e0] of slice.jsStringSpans) {
+              if (relPos >= s0 && relPos <= e0) {
+                return raw[slice.baseOffset + s0 - 1] === '"';
+              }
+            }
+          }
+          return false;
+        };
         const guardSiblingOutlineInsertEdit = () => {
           const [, blockEndAbs] = mapSliceRangeToRaw(slice, blk.bodyEnd, blk.bodyEnd + 1);
           const siblingInsertEdit = edits.find(
@@ -2735,16 +2747,18 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const braceIdx = siblingInsertEdit.replacement.indexOf("{");
             const selPart = siblingInsertEdit.replacement.slice(0, braceIdx);
             const bodyPart = siblingInsertEdit.replacement.slice(braceIdx);
+            const escDq = inDoubleJsString(siblingInsertEdit.start);
             siblingInsertEdit.replacement =
               splitSelectorBranchesWithOffsets(selPart)
-                .map((b) => guardHoverInCssBranch(b.text).text)
+                .map((b) => guardHoverInCssBranch(b.text, escDq).text)
                 .join("") + bodyPart;
           }
         };
         const existingSelEdit = edits.find((ed) => ed.start === selStartAbs && ed.end === selEndAbs);
         if (existingSelEdit) {
+          const escDq = inDoubleJsString(existingSelEdit.start);
           const rewritten = splitSelectorBranchesWithOffsets(existingSelEdit.replacement)
-            .map((b) => guardHoverInCssBranch(b.text).text)
+            .map((b) => guardHoverInCssBranch(b.text, escDq).text)
             .join("");
           if (rewritten !== existingSelEdit.replacement) {
             existingSelEdit.replacement = rewritten;
@@ -2777,7 +2791,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         let cursor = 0;
         for (const absPos of uniqueIns) {
           const rel = absPos - selStartAbs;
-          rebuilt += rawSelSlice.slice(cursor, rel) + ':not(:disabled):not([aria-disabled="true"])';
+          const guardIns = inDoubleJsString(absPos)
+            ? ':not(:disabled):not([aria-disabled=\\"true\\"])'
+            : ':not(:disabled):not([aria-disabled="true"])';
+          rebuilt += rawSelSlice.slice(cursor, rel) + guardIns;
           cursor = rel;
         }
         rebuilt += rawSelSlice.slice(cursor);
@@ -3315,10 +3332,12 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     summary: 'Fill empty lang attribute on <html> with "en"',
                   });
                 } else if (langAttr.kind === "expr" && langAttr.valStart !== null) {
+                  const outerQuote = raw[langAttr.valStart - 1];
+                  const exprReplacement = outerQuote === '"' ? "'en'" : outerQuote === "'" ? '"en"' : '"en"';
                   edits.push({
                     start: langAttr.valStart,
                     end: langAttr.valEnd,
-                    replacement: '"en"',
+                    replacement: exprReplacement,
                     ruleId: "dsaf/a11y-html-has-lang",
                     line: htmlLine,
                     summary: 'Replace empty lang expression on <html> with "en"',
@@ -3560,7 +3579,13 @@ export function planFloorFixes(target = ".", options = {}) {
 
   const rawEnvMax = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
   const envMax = rawEnvMax !== "" && Number.isFinite(Number(rawEnvMax)) && Number(rawEnvMax) >= 0 ? Number(rawEnvMax) : undefined;
-  const reqMaxFileBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null ? options.maxFileBytes : options.config?.maxFileSize ?? envMax;
+  const maxSizeLockedUnset =
+    Boolean(options.config?.locked?.includes("maxFileSize")) &&
+    (options.config?.maxFileSize === undefined || options.config?.maxFileSize === null);
+  const reqMaxFileBytes =
+    options.maxFileBytes !== undefined && options.maxFileBytes !== null
+      ? options.maxFileBytes
+      : options.config?.maxFileSize ?? (maxSizeLockedUnset ? undefined : envMax);
   const externalCssBlocks = options.dsCss === false ? [] : discoverExternalDsCss(startDir, options.dsCss ?? []);
   const baseline = checkTarget(target, {
     tier: "all",
@@ -3730,12 +3755,13 @@ export function planFloorFixes(target = ".", options = {}) {
         protectedSkipped.push({ file: dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
         break;
       }
-      if (dmLst.size > (typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000)) {
+      const dmMaxCap = reqMaxFileBytes === 0 ? Infinity : typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000;
+      if (dmLst.size > dmMaxCap) {
         manualSkipped.push({
           file: dmRel,
           ruleId: "size",
           line: 0,
-          reason: `exceeded maxFileBytes=${typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000}`,
+          reason: `exceeded maxFileBytes=${dmMaxCap}`,
         });
         continue;
       }
@@ -3830,6 +3856,7 @@ export function applyFloorFixes(target = ".", options = {}) {
   };
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
+  // Preflight all targets for symlinks/hardlinks before creating any backup or mutating earlier files
   for (const fp of plan.files) {
     const fpLst = lstatSync(fp.file);
     if (fpLst.isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
@@ -3838,6 +3865,8 @@ export function applyFloorFixes(target = ".", options = {}) {
     if (fpLst.nlink > 1) {
       throw new Error(`Refusing to overwrite hardlinked file: ${fp.file}`);
     }
+  }
+  for (const fp of plan.files) {
     if (options.backup) {
       let bakPath = `${fp.file}.dsaf.bak`;
       if (pathExistsAnyType(bakPath)) {
@@ -3849,16 +3878,18 @@ export function applyFloorFixes(target = ".", options = {}) {
         } while (pathExistsAnyType(bakPath));
       }
       let origBuf;
+      let origMode = 0o644;
       const bFd = openSync(fp.file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
       try {
         const bSt = fstatSync(bFd);
         if (!bSt.isFile()) throw new Error(`Refusing non-regular file for backup: ${fp.file}`);
         if (bSt.nlink > 1) throw new Error(`Refusing hardlinked file for backup: ${fp.file}`);
+        origMode = bSt.mode & 0o777;
         origBuf = readFileSync(bFd);
       } finally {
         closeSync(bFd);
       }
-      writeFileSync(bakPath, origBuf, { flag: "wx" });
+      writeFileSync(bakPath, origBuf, { flag: "wx", mode: origMode });
       backups.push(bakPath);
     }
     writeValidatedOutputFile(fp.file, fp.newContent, { label: fp.rel, rootDir: rootCheckBase });
@@ -3894,13 +3925,16 @@ export function applyFloorFixes(target = ".", options = {}) {
   });
   let requestedRemaining;
   if (postRules) {
-    requestedRemaining = (post.active || []).filter((f) => {
+    const hookRemList = (post.active || []).filter((f) => {
       if (!postRules.has(f.ruleId) || f.tier === "finish") return false;
       if (f.tier === "floor") return true;
       const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
       const namedDespiteProfile = isGateProfileDemotion(f.demotedBy);
       return (!f.demotedBy || namedDespiteProfile) && !downgradedByConfig;
-    }).length;
+    });
+    const remKey = (f) => `${String(f.file || "").replace(/\\/g, "/")}\0${Number(f.line || 0)}\0${String(f.ruleId || "")}`;
+    const seenRemKeys = new Set(hookRemList.map(remKey));
+    requestedRemaining = hookRemList.length;
     if ([...postRules].some((r) => TOKEN_FIX_RULES.has(r))) {
       const postTokScan = scanTarget(target, {
         dsCss: options.dsCss === false ? [] : options.dsCss,
@@ -3918,7 +3952,12 @@ export function applyFloorFixes(target = ".", options = {}) {
       if (!effectiveGateVendored && post.vendoredFiles?.size > 0 && tokRem.length > 0) {
         tokRem = applyVendoredDemotion(tokRem, post.vendoredFiles, { config: options.config || null }).findings.filter((f) => !f.demotedBy);
       }
-      requestedRemaining += tokRem.length;
+      for (const f of tokRem) {
+        const k = remKey(f);
+        if (seenRemKeys.has(k)) continue;
+        seenRemKeys.add(k);
+        requestedRemaining++;
+      }
     }
   }
   const resObj = {
@@ -4017,7 +4056,7 @@ async function runCli() {
   }
 
   if (positionals.length > 1) {
-    console.error(`ERROR: Unexpected extra positional argument '${positionals[1]}'. Pass a single <target>.`);
+    console.error(`ERROR: Unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <target>.`);
     process.exit(2);
   }
   const target = positionals[0];
@@ -4027,12 +4066,17 @@ async function runCli() {
   }
   const absCliTarget = resolve(target);
   if (!existsSync(absCliTarget)) {
-    console.error(`ERROR: Target not found: ${absCliTarget}`);
+    console.error(`ERROR: Target not found: ${escCtl(absCliTarget)}`);
     process.exit(2);
   }
   for (const val of values["ds-css"] || []) {
     if (typeof val !== "string" || !val.trim() || val.split(",").some((s) => !s.trim())) {
       console.error("ERROR: Option '--ds-css' requires non-empty file path(s).");
+      process.exit(2);
+    }
+    const trimmedVal = val.trim();
+    if (trimmedVal.startsWith("--") || trimmedVal === "-h") {
+      console.error(`ERROR: Invalid value '${escCtl(val)}' for --ds-css (looks like a CLI flag; provide an explicit path instead).`);
       process.exit(2);
     }
   }
@@ -4049,14 +4093,14 @@ async function runCli() {
     const rawR = String(r ?? "").trim().toLowerCase();
     const norm = rawR && !rawR.includes("/") ? `dsaf/${rawR}` : rawR;
     if (!rawR || !ALLOWED_FIXED_RULES.has(norm)) {
-      console.error(`ERROR: Invalid --rule '${r}'. Expected one of: ${[...ALLOWED_FIXED_RULES].join(", ")}`);
+      console.error(`ERROR: Invalid --rule '${escCtl(r)}'. Expected one of: ${[...ALLOWED_FIXED_RULES].join(", ")}`);
       process.exit(2);
     }
   }
   let maxFiles = Infinity;
   if (values["max-files"] !== undefined) {
     if (!/^\d+$/.test(values["max-files"].trim())) {
-      console.error(`ERROR: Invalid --max-files '${values["max-files"]}'. Expected a non-negative integer.`);
+      console.error(`ERROR: Invalid --max-files '${escCtl(values["max-files"])}'. Expected a non-negative integer.`);
       process.exit(2);
     }
     maxFiles = Number.parseInt(values["max-files"].trim(), 10);

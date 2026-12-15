@@ -1335,6 +1335,61 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       const r22UnusedChk = r22DocUnused.checks.find((c) => c.id === "waiver_and_floor_hygiene");
       assert.equal(r22UnusedChk?.status, "ACTION", "R22-ENG-L3: error-promoted dsaf/unused-ignore must trigger ACTION in doctor");
       assert.match(r22UnusedChk?.detail || "", /1 Floor finding\(s\)/, "R22-ENG-L3: error-promoted dsaf/unused-ignore must count as 1 Floor finding");
+
+      // Round 1 regressions (C-04, C-06, C-36, C-37)
+      // C-06 / #23-1: symlinked root (e.g. macOS /var/folders -> /private/var/folders) accepts in-root waiversPath/scoresPath while rejecting escapes
+      const r1RealRoot = join(scratch, "r1-real-doc-root");
+      const r1SymRoot = join(scratch, "r1-sym-doc-root");
+      const r1OutEsc = join(scratch, "r1-doc-esc");
+      mkdirSync(r1RealRoot, { recursive: true });
+      mkdirSync(r1OutEsc, { recursive: true });
+      writeFileSync(join(r1RealRoot, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(join(r1OutEsc, "secret.json"), "{}");
+      symlinkSync(r1RealRoot, r1SymRoot);
+      symlinkSync(join(r1OutEsc, "secret.json"), join(r1RealRoot, "link-esc.json"));
+      assert.doesNotThrow(
+        () => runDoctor(r1SymRoot, { offline: true, waiversPath: "custom-waivers.json", scoresPath: "custom-scores.json" }),
+        "C-06: symlinked target root must allow relative waiversPath/scoresPath"
+      );
+      assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "../outside.json" }), /escapes target root/i);
+      assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "link-esc.json" }), /escapes target root/i);
+
+      // C-04: custom/* rule waivers in .dsaf/waivers.json must not fail with unknown rule id
+      const r1CustomDir = join(scratch, "r1-custom-waiver");
+      mkdirSync(join(r1CustomDir, ".dsaf"), { recursive: true });
+      writeFileSync(join(r1CustomDir, "app.css"), ".x { opacity: 0.9; }\n");
+      writeFileSync(join(r1CustomDir, ".dsaf/rules.json"), JSON.stringify({ rules: [{ id: "custom/no-opacity", pattern: "opacity:", message: "No opacity", tier: "reflex" }] }));
+      writeFileSync(join(r1CustomDir, ".dsaf/waivers.json"), JSON.stringify({ waivers: [{ rule: "custom/no-opacity", files: ["app.css"], owner: "eng", reason: "Allowed alpha test" }] }));
+      assert.doesNotThrow(() => runDoctor(r1CustomDir, { offline: true }), "C-04: doctor must support custom/* rule waivers");
+
+      // C-36 / #23-13: findTokenFiles ignores symlinked targets under tests/ or dist/, and receipt_drift recomputes checked after scope filtering
+      const r1ScopeDoc = join(scratch, "r1-scope-receipt");
+      mkdirSync(join(r1ScopeDoc, "apps/web"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "apps/other/.dsaf"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "tests"), { recursive: true });
+      mkdirSync(join(r1ScopeDoc, "dist"), { recursive: true });
+      writeFileSync(join(r1ScopeDoc, "apps/web/tokens.css"), ":root { --c-bg: #ffffff; }\n");
+      writeFileSync(join(r1ScopeDoc, "tests/bad.tokens.json"), JSON.stringify({ bg: { $type: "color", $value: "#ff00aa" } }));
+      writeFileSync(join(r1ScopeDoc, "dist/bundle.tokens.json"), JSON.stringify({ bg: { $type: "color", $value: "#ff00aa" } }));
+      symlinkSync(join(r1ScopeDoc, "tests/bad.tokens.json"), join(r1ScopeDoc, "apps/web/sym-test.tokens.json"));
+      symlinkSync(join(r1ScopeDoc, "dist"), join(r1ScopeDoc, "apps/web/sym-dist"));
+      const foundToks = findTokenFiles(join(r1ScopeDoc, "apps/web"));
+      assert.deepEqual(foundToks, ["tokens.css"], `C-36: symlink to tests/ or dist/ must be ignored by findTokenFiles: ${foundToks}`);
+
+      const recTarget = join(r1ScopeDoc, "apps/other/doc.md");
+      writeFileSync(recTarget, "verified\n");
+      writeFileSync(join(r1ScopeDoc, "apps/other/scores.json"), JSON.stringify({ evidence: { "apps/other/doc.md": computeFileReceipt(r1ScopeDoc, "apps/other/doc.md") } }));
+      const scopedDocRes = runDoctor(r1ScopeDoc, { offline: true, scope: "apps/web", scoresPath: "apps/other/scores.json" });
+      const recChk = scopedDocRes.checks.find((c) => c.id === "receipt_drift");
+      assert.equal(recChk?.checked, 0, "C-36: out-of-scope receipts must not inflate receipt_drift checked count");
+
+      // C-37 / #23-14: --ds-css flag-like values rejected with exit 2
+      const docCli = fileURLToPath(DOCTOR_MODULE_URL);
+      const dsCssFlagRun = spawnSync(process.execPath, [docCli, r1ScopeDoc, "--ds-css=--json"], { encoding: "utf8" });
+      assert.equal(dsCssFlagRun.status, 2, "C-37: --ds-css=--json must exit 2");
+      assert.match(dsCssFlagRun.stderr, /looks like a CLI flag/i);
+      const dsCssSpaceFlagRun = spawnSync(process.execPath, [docCli, r1ScopeDoc, "--ds-css", "--json"], { encoding: "utf8" });
+      assert.equal(dsCssSpaceFlagRun.status, 2, "C-37: --ds-css --json must exit 2");
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

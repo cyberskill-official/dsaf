@@ -921,6 +921,12 @@ export function runSelfTest({
     }
 
     runWrapperSelfTest(scratch, { renderAdoptionMarkdown, scanAdoption });
+    runHardeningR1SelfTest(scratch, {
+      ADOPTION_MODULE_URL,
+      auditModeSEngineeringDiscipline,
+      renderAdoptionMarkdown,
+      scanAdoption,
+    });
 
     console.log(
       `ADOPTION_SELF_TEST_PASSED (v${ADOPTION_VERSION} React/TSX + Vue/Svelte + overrides/deprecatedProps + Mode S storyCoverage + wrapper-aware indirect adoption)`
@@ -928,5 +934,429 @@ export function runSelfTest({
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Round 1 hardening regression + clean control tests for S-13..S-16, S-64..S-69, S-95, and C-04. */
+function runHardeningR1SelfTest(scratch, {
+  ADOPTION_MODULE_URL,
+  auditModeSEngineeringDiscipline,
+  renderAdoptionMarkdown,
+  scanAdoption,
+}) {
+  const write = (root, rel, text) => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  };
+  const selfScript = fileURLToPath(ADOPTION_MODULE_URL);
+
+  // S-13: O(N^2) ReDoS in wrapperFindDefinitions (`export {`) and extractRuntimeSpecifiers (`import {` / `export {`)
+  {
+    const redosDir = join(scratch, "r1-s13-redos");
+    write(redosDir, "package.json", JSON.stringify({ name: "redos-app", private: true, dependencies: { react: "^19.0.0", "@acme/ds": "^1.0.0" } }));
+    write(redosDir, "src/pages/App.tsx", `import { Button } from "@acme/ds";\n${"export {\n".repeat(30_000)}export const App = () => <Button />;\n`);
+    write(redosDir, "src/components/Wrap.tsx", `import { Button } from "@acme/ds";\nconst MyWrap = (p: any) => <Button {...p} />;\nexport { MyWrap };\n`);
+    write(redosDir, "src/pages/UseWrap.tsx", `import { MyWrap } from "../components/Wrap";\nexport const UseWrap = () => <MyWrap />;\n`);
+    write(redosDir, "src/index.ts", `${"import { ".repeat(30_000)}\n${"export { ".repeat(30_000)}\nexport const ok = 1;\n`);
+    const t0 = performance.now();
+    const res = scanAdoption(redosDir);
+    assert.ok(performance.now() - t0 < 2500, "S-13: 30k unclosed `export {` must scan linearly in <2500ms");
+    assert.equal(res.dsInstances, 2, "S-13: valid component usage after unclosed exports still detected");
+    assert.equal(res.indirect.wrappers.some((w) => w.name === "MyWrap" && w.instances === 1), true, "S-13 control: valid `export { MyWrap }` still resolves");
+    const t1 = performance.now();
+    auditModeSEngineeringDiscipline(redosDir, { mode: "S" });
+    assert.ok(performance.now() - t1 < 2500, "S-13: 30k unclosed `import {` / `export {` must scan linearly in <2500ms");
+  }
+
+  // S-14: dsaf/rsc-barrel-use-client gate bypass via blank lines / indented comments
+  {
+    const rscDir = join(scratch, "r1-s14-rsc");
+    write(rscDir, "package.json", JSON.stringify({ name: "@acme/rsc", exports: "./src/index.ts" }));
+    write(
+      rscDir,
+      "src/index.ts",
+      '// Header\n\n  // Exports\n  "use client";\nexport { Button } from "./Button";\nexport { Card } from "./Card";\n'
+    );
+    const badRsc = auditModeSEngineeringDiscipline(rscDir, { mode: "S" });
+    assert.equal(badRsc.rscBarrelViolations.length, 1, "S-14: blank line + indented comment before 'use client' must trigger dsaf/rsc-barrel-use-client");
+    assert.equal(badRsc.passed, false);
+
+    // Clean control: commented-out directive must NOT trigger
+    write(
+      rscDir,
+      "src/index.ts",
+      '// Header\n\n  // "use client";\nexport { Button } from "./Button";\nexport { Card } from "./Card";\n'
+    );
+    const cleanRsc = auditModeSEngineeringDiscipline(rscDir, { mode: "S" });
+    assert.equal(cleanRsc.rscBarrelViolations.length, 0, "S-14 control: commented 'use client' must not trigger");
+    assert.equal(cleanRsc.passed, true);
+  }
+
+  // S-15: Unhandled TypeError on package.json keywords containing `{ toString: "x" }`
+  {
+    const kwDir = join(scratch, "r1-s15-keywords");
+    write(kwDir, "package.json", JSON.stringify({ name: "kw-app", exports: "./src/index.ts", keywords: [{ toString: "x" }] }));
+    write(kwDir, "src/App.tsx", 'export const App = () => <button type="button">Hi</button>;\n');
+    const kwRes = scanAdoption(kwDir);
+    assert.equal(kwRes.rawHtmlInstances, 1, "S-15: non-string keywords must not crash scanAdoption");
+    assert.equal(kwRes.storyCoverage.applicable, false, "S-15: crafted object keyword must not classify package as DS library");
+
+    // Clean control: mixed bad + valid DS keyword still detects DS library package
+    write(kwDir, "package.json", JSON.stringify({ name: "kw-ds", exports: "./src/index.ts", keywords: [{ toString: "x" }, "design-system"] }));
+    const kwDsRes = scanAdoption(kwDir);
+    assert.equal(kwDsRes.storyCoverage.applicable, true, "S-15 control: string DS keyword alongside bad item still flags storyCoverage.applicable");
+  }
+
+  // S-16: Single-file non-git scanAdoption honors .dsaf/rules.json and inline config.ignores
+  {
+    const sgDir = join(scratch, "r1-s16-single-nongit");
+    write(sgDir, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["legacyProp"] } }));
+    const singleFile = join(sgDir, "App.tsx");
+    write(
+      sgDir,
+      "App.tsx",
+      'import { Button } from "@acme/ui";\nexport const App = () => <Button legacyProp>Go</Button>;\n'
+    );
+    const sgRep = scanAdoption(singleFile, { mode: "C" });
+    assert.equal(sgRep.deprecatedPropHits, 1, "S-16: non-git single-file scanAdoption must load .dsaf/rules.json");
+    assert.deepEqual(sgRep.rulesConfig.filesLoaded, [".dsaf/rules.json"]);
+    const sgIgn = scanAdoption(singleFile, { mode: "C", config: { ignores: ["App.tsx"] } });
+    assert.equal(sgIgn.filesScanned.consumerFiles, 0, "S-16: non-git single-file scanAdoption must honor inline config.ignores");
+    // Clean control: non-matching ignore still scans file
+    const sgCtrl = scanAdoption(singleFile, { mode: "C", config: { ignores: ["Other.tsx"] } });
+    assert.equal(sgCtrl.filesScanned.consumerFiles, 1, "S-16 control: non-matching ignore scans single file");
+    assert.equal(sgCtrl.deprecatedPropHits, 1);
+  }
+
+  // S-64: Symlinked workspace root + extensionless & .js/.jsx -> .ts/.tsx resolution in resolveImportToRelPath
+  {
+    const realRoot = join(scratch, "r1-s64-real");
+    const linkRoot = join(scratch, "r1-s64-link");
+    const outsideDir = join(scratch, "r1-s64-outside");
+    write(outsideDir, "Steal.tsx", 'export const Steal = () => <div />;\n');
+    write(realRoot, "package.json", JSON.stringify({ name: "monorepo-root", private: true }));
+    write(realRoot, "src/design-system/Btn.tsx", 'export function Btn() { return <button />; }\n');
+    write(realRoot, "src/design-system/Input.tsx", 'export function Input() { return <input />; }\n');
+    write(
+      realRoot,
+      "src/pages/Home.tsx",
+      'import { Btn } from "../design-system/Btn";\nimport { Input } from "../design-system/Input.js";\nexport const Home = () => <><Btn /><Input /></>;\n'
+    );
+    write(realRoot, "packages/ui/package.json", JSON.stringify({ name: "@acme/ui-pkg", exports: "./src/index.ts", keywords: ["design-system"] }));
+    write(realRoot, "packages/ui/src/WidgetImpl.tsx", 'export function MyWidget() { return <button />; }\n');
+    write(realRoot, "packages/ui/src/TagImpl.tsx", 'export function MiniTag() { return <span />; }\n');
+    write(realRoot, "packages/ui/src/index.ts", 'export { MyWidget } from "./WidgetImpl";\nexport { MiniTag } from "./TagImpl.jsx";\n');
+    write(
+      realRoot,
+      "packages/ui/src/AllWidgets.stories.tsx",
+      'import { MyWidget, MiniTag } from "./index.js";\nexport default { title: "All" };\n'
+    );
+    let symCreated = true;
+    try {
+      symlinkSync(realRoot, linkRoot);
+    } catch {
+      symCreated = false;
+    }
+    const targetRoot = symCreated ? linkRoot : realRoot;
+    const symRep = scanAdoption(targetRoot);
+    assert.equal(symRep.dsInstances, 2, "S-64: extensionless + .js ESM relative DS imports resolve under symlinked root");
+    assert.equal(symRep.storyCoveragePct, 100, "S-64: Mode S barrel & story .js imports resolve under symlinked root");
+    assert.deepEqual(symRep.missingStories, []);
+    // Clean control: escaping symlink import is rejected
+    if (symCreated) {
+      write(realRoot, "src/pages/Escape.tsx", 'import { Steal } from "../../r1-s64-outside/Steal";\nexport const Escape = () => <Steal />;\n');
+      const escRep = scanAdoption(linkRoot);
+      assert.equal(escRep.dsInstances, 2, "S-64 control: outside relative path must remain uncounted");
+    }
+  }
+
+  // S-65: Leading UTF-8 BOM (\uFEFF) must not drop line-1 imports/exports and preserves 1:1 lines
+  {
+    const bomDir = join(scratch, "r1-s65-bom");
+    write(bomDir, "package.json", `\uFEFF${JSON.stringify({ name: "@acme/bom", exports: "./src/index.ts", dependencies: { "@acme/ui": "^1.0.0" } })}`);
+    write(bomDir, ".dsaf/rules.json", `\uFEFF${JSON.stringify({ deprecatedProps: { Button: ["legacy"] } })}`);
+    write(bomDir, "src/Wrap.tsx", '\uFEFFimport { Button } from "@acme/ui";\nexport const BomWrap = (p: any) => <Button {...p} />;\n');
+    write(
+      bomDir,
+      "src/App.tsx",
+      '\uFEFFimport { Button } from "@acme/ui";\nimport { BomWrap } from "./Wrap";\nexport const App = () => <><Button legacy /><BomWrap /></>;\n'
+    );
+    write(bomDir, "src/index.ts", '\uFEFF"use client";\nexport { A } from "./A";\nexport { B } from "./B";\n');
+    const bomRep = scanAdoption(bomDir, { mode: "S" });
+    assert.equal(bomRep.dsInstances, 2, "S-65: BOM before line-1 import must still count DS usage");
+    assert.equal(bomRep.propCensus.deprecatedPropDetails[0]?.line, 3, "S-65: BOM stripping preserves 1:1 line numbers");
+    assert.equal(bomRep.indirect.wrappers.some((w) => w.name === "BomWrap" && w.instances === 1), true, "S-65: BOM on wrapper file still resolves");
+    assert.equal(bomRep.engineeringDiscipline.rscBarrelViolations.length, 1, "S-65: BOM before 'use client' barrel still fires Floor violation");
+
+    // Clean control: without BOM produces matching adoption/wrapper counts
+    write(bomDir, "src/App.tsx", 'import { Button } from "@acme/ui";\nimport { BomWrap } from "./Wrap";\nexport const App = () => <><Button legacy /><BomWrap /></>;\n');
+    const noBomRep = scanAdoption(bomDir, { mode: "S" });
+    assert.equal(noBomRep.dsInstances, 2);
+    assert.equal(noBomRep.propCensus.deprecatedPropDetails[0]?.line, 3);
+  }
+
+  // S-66: export { type X } from "optional-peer" must not emit false dsaf/optional-peer-leak
+  {
+    const peerDir = join(scratch, "r1-s66-export-type");
+    write(
+      peerDir,
+      "package.json",
+      JSON.stringify({
+        name: "@acme/charts",
+        main: "src/index.ts",
+        peerDependencies: { recharts: "^2.12.0" },
+        peerDependenciesMeta: { recharts: { optional: true } },
+      })
+    );
+    write(
+      peerDir,
+      "src/index.ts",
+      'export { type LineProps } from "recharts";\nexport {\n  type TooltipProps,\n  type LegendProps,\n} from "recharts";\n'
+    );
+    const typeOnlyOut = auditModeSEngineeringDiscipline(peerDir, { mode: "S" });
+    assert.equal(typeOnlyOut.optionalPeerLeaks.length, 0, "S-66: export { type X } from optional peer must not leak");
+
+    // Triggering control: mixed type + value specifier DOES leak
+    write(peerDir, "src/index.ts", 'export { type LineProps, LineChart } from "recharts";\n');
+    const mixedOut = auditModeSEngineeringDiscipline(peerDir, { mode: "S" });
+    assert.equal(mixedOut.optionalPeerLeaks.length, 1, "S-66 control: export { type X, Value } must still flag optional-peer-leak");
+  }
+
+  // S-67: export { Button as default } from "./Impl" + barrel default/namespace imports
+  {
+    const defBarrelDir = join(scratch, "r1-s67-default-barrel");
+    write(defBarrelDir, "package.json", JSON.stringify({ name: "def-root", private: true, dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(defBarrelDir, "packages/ui/package.json", JSON.stringify({ name: "@acme/def-ui", exports: "./src/index.ts", keywords: ["design-system"], devDependencies: { storybook: "^8.0.0" } }));
+    write(defBarrelDir, "packages/ui/src/Impl.tsx", 'export function MyWidget() { return <button />; }\n');
+    write(defBarrelDir, "packages/ui/src/index.ts", 'export { MyWidget as default } from "./Impl";\n');
+    // Uncovered control -> 0%
+    const missingDef = scanAdoption(defBarrelDir);
+    assert.equal(missingDef.storyCoveragePct, 0, "S-67 control: uncovered default barrel re-export starts at 0%");
+    assert.deepEqual(missingDef.missingStories, ["MyWidget"]);
+    // Default import in story (different local name and non-matching story filename)
+    write(defBarrelDir, "packages/ui/src/AllWidgets.stories.tsx", 'import CustomWidget from "./index";\nexport default { title: "All" };\n');
+    const coveredDef = scanAdoption(defBarrelDir);
+    assert.equal(coveredDef.storyCoveragePct, 100, "S-67: default import from barrel resolves export { MyWidget as default }");
+    assert.deepEqual(coveredDef.missingStories, []);
+    // Namespace import in story
+    write(defBarrelDir, "packages/ui/src/AllWidgets.stories.tsx", 'import * as Widgets from "./index";\nexport default { title: "All" };\n');
+    const coveredNs = scanAdoption(defBarrelDir);
+    assert.equal(coveredNs.storyCoveragePct, 100, "S-67: namespace import from barrel resolves barrelExportTargets");
+    // Wrapper default re-export resolution
+    write(defBarrelDir, "src/wrappers/WrapImpl.tsx", 'import { Button } from "@acme/ui";\nexport function MyWrap(p: any) { return <Button {...p} />; }\n');
+    write(defBarrelDir, "src/wrappers/index.ts", 'export { MyWrap as default } from "./WrapImpl";\n');
+    write(defBarrelDir, "src/pages/Home.tsx", 'import W from "../wrappers";\nexport const Home = () => <W />;\n');
+    const wrapDef = scanAdoption(defBarrelDir);
+    assert.deepEqual(
+      wrapDef.indirect.wrappers.map((w) => [w.name, w.component, w.instances]),
+      [["MyWrap", "Button", 1]],
+      "S-67: wrapper collector resolves export { MyWrap as default } from barrel"
+    );
+  }
+
+  // S-68: vendored, trustVendoredMarkers, gateVendored, --gate-vendored + locked gateVendored parity
+  {
+    const vendDir = join(scratch, "r1-s68-vendored");
+    write(vendDir, "package.json", JSON.stringify({ name: "vend-ws", private: true, workspaces: ["packages/*", "apps/*"] }));
+    write(vendDir, "packages/ui/package.json", JSON.stringify({ name: "@acme/ui", exports: "./src/gen/index.ts", keywords: ["design-system"] }));
+    write(vendDir, "tokens.json", JSON.stringify({ color: { brand: { $value: "#1d4ed8", $type: "color" } } }));
+    write(vendDir, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["legacyProp"] } }));
+    write(vendDir, "packages/ui/src/Button.tsx", 'export function Button() { return <button />; }\n');
+    write(vendDir, "packages/ui/src/Button.stories.tsx", 'import { Button } from "./Button";\nexport default { component: Button };\n');
+    write(vendDir, "packages/ui/src/Input.tsx", 'export function Input() { return <input />; }\n');
+    write(vendDir, "packages/ui/src/Input.stories.tsx", 'import { Input } from "./Input";\nexport default { component: Input };\n');
+    write(
+      vendDir,
+      "apps/web/src/gen/Marked.tsx",
+      '// @generated\nimport { Button } from "../../../../packages/ui/src/Button";\nexport const Marked = () => <Button legacyProp />;\n'
+    );
+    write(
+      vendDir,
+      "packages/ui/src/gen/index.ts",
+      '// Code generated by tool. DO NOT EDIT.\n"use client";\nexport { Button } from "../Button";\nexport { Input } from "../Input";\n'
+    );
+    write(
+      vendDir,
+      "apps/web/src/Authored.tsx",
+      'import { Button } from "../../../packages/ui/src/Button";\nexport const Authored = () => <Button legacyProp />;\n'
+    );
+
+    const defPol = scanAdoption(vendDir, { applyGatePolicy: true });
+    assert.equal(defPol.mode, "S");
+    assert.equal(defPol.filesScanned.vendoredCount, 2, "S-68: detects both @generated and code-generated files");
+    assert.equal(defPol.filesScanned.vendoredFindingsCount, 1, "S-68: marker lowers Reflex finding only by default");
+    assert.equal(defPol.passed, false, "S-68: Floor finding in marked file stays at Floor without trustVendoredMarkers");
+    assert.equal(
+      defPol.findings.find((f) => f.file === "apps/web/src/gen/Marked.tsx")?.demotedBy,
+      "vendored:@generated",
+      "S-68: Reflex finding demotes with vendored:@generated"
+    );
+    assert.equal(
+      defPol.findings.find((f) => f.file === "apps/web/src/Authored.tsx")?.tier,
+      "reflex",
+      "S-68 control: non-vendored file keeps Reflex tier"
+    );
+    assert.match(renderAdoptionMarkdown(defPol), /\*\*Vendored files:\*\* 2 file\(s\)/);
+
+    const trusted = scanAdoption(vendDir, { applyGatePolicy: true, config: { trustVendoredMarkers: true } });
+    assert.equal(trusted.passed, true, "S-68: trustVendoredMarkers moves Floor finding in marked file to Finish");
+    assert.equal(trusted.filesScanned.vendoredFindingsCount, 2);
+
+    const globbed = scanAdoption(vendDir, { applyGatePolicy: true, config: { vendored: ["packages/ui/src/gen/**", "apps/web/src/gen/**"] } });
+    assert.equal(globbed.passed, true, "S-68: config.vendored glob moves Floor + Reflex in vendored globs to Finish");
+    assert.equal(globbed.findings.find((f) => f.file === "packages/ui/src/gen/index.ts")?.demotedBy, "vendored:config");
+
+    const gatedApi = scanAdoption(vendDir, { applyGatePolicy: true, gateVendored: true, config: { trustVendoredMarkers: true } });
+    assert.equal(gatedApi.filesScanned.vendoredCount, undefined, "S-68: gateVendored skips vendored demotion");
+    assert.equal(gatedApi.passed, false);
+
+    assert.throws(
+      () => scanAdoption(vendDir, { applyGatePolicy: true, gateVendored: true, config: { gateVendored: false, locked: ["gateVendored"] } }),
+      /gateVendored/,
+      "S-68: locked gateVendored rejects conflicting API option"
+    );
+
+    const lockedProf = scanAdoption(vendDir, {
+      applyGatePolicy: true,
+      config: { trustVendoredMarkers: true, profile: "design-system", locked: ["profile"] },
+    });
+    assert.equal(lockedProf.passed, false, "S-68: locked profile holds Floor finding unless trustVendoredMarkers is also locked");
+    assert.equal(lockedProf.filesScanned.vendored.find((v) => v.path === "packages/ui/src/gen/index.ts")?.heldByLock, 1);
+
+    const lockedBoth = scanAdoption(vendDir, {
+      applyGatePolicy: true,
+      config: { trustVendoredMarkers: true, profile: "design-system", locked: ["profile", "trustVendoredMarkers"] },
+    });
+    assert.equal(lockedBoth.passed, true, "S-68: locking both profile and trustVendoredMarkers allows marker to demote Floor finding");
+
+    // CLI --gate-vendored and lock rejection
+    write(vendDir, "dsaf.config.json", JSON.stringify({ trustVendoredMarkers: true, profile: "design-system" }));
+    const cliDefault = spawnSync(process.execPath, [selfScript, vendDir, "--json"], { encoding: "utf8" });
+    assert.equal(cliDefault.status, 0, `S-68 CLI default should pass with trustVendoredMarkers: ${cliDefault.stderr}`);
+    assert.equal(JSON.parse(cliDefault.stdout).filesScanned.vendoredCount, 2);
+
+    const cliGated = spawnSync(process.execPath, [selfScript, vendDir, "--gate-vendored", "--json"], { encoding: "utf8" });
+    assert.equal(cliGated.status, 1, `S-68 CLI --gate-vendored must gate Floor finding and exit 1: ${cliGated.stdout}`);
+    assert.equal(JSON.parse(cliGated.stdout).filesScanned.vendoredCount, undefined);
+
+    write(vendDir, "dsaf.config.json", JSON.stringify({ gateVendored: false, locked: ["gateVendored"] }));
+    const cliLocked = spawnSync(process.execPath, [selfScript, vendDir, "--gate-vendored", "--json"], { encoding: "utf8" });
+    assert.equal(cliLocked.status, 2, "S-68 CLI --gate-vendored must exit 2 when locked to false");
+    assert.match(cliLocked.stderr, /--gate-vendored conflicts/);
+  }
+
+  // S-69: bg-[rgb(255, 0, 0)] detection, border-[2px] length exclusion, and Vue :style="{}" exclusion
+  {
+    const twVueDir = join(scratch, "r1-s69-tw-vue");
+    write(twVueDir, "package.json", JSON.stringify({ name: "tw-vue-app", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      twVueDir,
+      "src/ReactCases.tsx",
+      [
+        'import { Button } from "@acme/ui";',
+        'export function ReactCases() {',
+        '  return (',
+        '    <div>',
+        '      <Button className="bg-[rgb(255, 0, 0)]">RgbBg</Button>',
+        '      <Button className="border-[rgb(0, 128, 255)]">RgbBorder</Button>',
+        '      <Button className="border-[2px] border-t-[0.5rem] border-[length:var(--bw)]">BorderWidthOnly</Button>',
+        '    </div>',
+        '  );',
+        '}',
+      ].join("\n") + "\n"
+    );
+    write(
+      twVueDir,
+      "src/VueCases.vue",
+      [
+        '<script setup lang="ts">',
+        'import { DsButton } from "@acme/ui";',
+        '</script>',
+        '<template>',
+        '  <DsButton :style="{}">EmptyBind</DsButton>',
+        '  <DsButton v-bind:style="{   }">EmptyVBind</DsButton>',
+        '  <DsButton :style="{ color: \'red\' }">RealOverride</DsButton>',
+        '</template>',
+      ].join("\n") + "\n"
+    );
+    const s69Rep = scanAdoption(twVueDir);
+    assert.equal(s69Rep.classNameColorSpacingOverrides, 2, "S-69: bg-[rgb(...)] and border-[rgb(...)] flagged; border-[2px] / border-t-[0.5rem] / border-[length:...] ignored");
+    assert.equal(s69Rep.inlineStyleOverrides, 1, "S-69: Vue :style='{}' and v-bind:style='{   }' ignored; non-empty :style counted");
+  }
+
+  // S-95: CLI stderr escapes control/ANSI bytes on positional, flag value, and missing target errors
+  {
+    const esc = String.fromCharCode(27);
+    const lf = String.fromCharCode(10);
+    const evilVal = `bad${lf}::error::INJ${esc}[31m`;
+    const rPos = spawnSync(process.execPath, [selfScript, scratch, evilVal], { encoding: "utf8" });
+    assert.equal(rPos.status, 2);
+    assert.ok(!rPos.stderr.includes(esc) && !rPos.stderr.includes("::error::INJ\n"), `S-95: extra positional stderr must escape ctl: ${rPos.stderr}`);
+    assert.ok(rPos.stderr.includes("\\x1b[31m") && rPos.stderr.includes("\\x0a::error::INJ"), "S-95: escaped bytes visible");
+
+    const rFlag = spawnSync(process.execPath, [selfScript, scratch, "--scope", `--${evilVal}`], { encoding: "utf8" });
+    assert.equal(rFlag.status, 2);
+    assert.ok(!rFlag.stderr.includes(esc), "S-95: invalid flag value stderr must escape ctl");
+
+    const rMiss = spawnSync(process.execPath, [selfScript, join(scratch, `missing${esc}[31m`)], { encoding: "utf8" });
+    assert.equal(rMiss.status, 2);
+    assert.ok(!rMiss.stderr.includes(esc), "S-95: missing target stderr must escape ctl");
+  }
+
+  // C-04: syncCustomRules runs before loadWaivers so central waivers for custom/* rules work in CLI
+  {
+    const c04Dir = join(scratch, "r1-c04-custom-waiver");
+    write(
+      c04Dir,
+      "dsaf.config.json",
+      JSON.stringify({
+        customRules: [
+          {
+            id: "custom/no-ml",
+            level: "warn",
+            message: "Do not use margin-left",
+            declaration: { property: "margin-left" },
+          },
+        ],
+      })
+    );
+    write(
+      c04Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/no-ml",
+            files: ["src/**"],
+            owner: "ui-team",
+            reason: "Legacy inline style migration scheduled in Q2",
+          },
+        ],
+      })
+    );
+    write(c04Dir, "package.json", JSON.stringify({ name: "c04-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(c04Dir, "src/App.tsx", 'import { Button } from "@acme/ui";\nexport const App = () => <Button>Hi</Button>;\n');
+    const c04Cli = spawnSync(process.execPath, [selfScript, c04Dir, "--json"], { encoding: "utf8" });
+    assert.equal(c04Cli.status, 0, `C-04: CLI with custom/* central waiver must succeed: ${c04Cli.stderr}`);
+    assert.equal(JSON.parse(c04Cli.stdout).passed, true);
+
+    // Clean negative control: unknown custom/* rule NOT in config still fails with exit 2
+    write(
+      c04Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/undeclared-rule",
+            files: ["src/**"],
+            owner: "ui-team",
+            reason: "Should fail because custom rule is not configured",
+          },
+        ],
+      })
+    );
+    const c04Bad = spawnSync(process.execPath, [selfScript, c04Dir, "--json"], { encoding: "utf8" });
+    assert.equal(c04Bad.status, 2, "C-04 control: undeclared custom/* rule in waivers.json must still exit 2");
+    assert.match(c04Bad.stderr, /unknown rule id/);
   }
 }

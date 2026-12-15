@@ -5,9 +5,75 @@
  * Usage: node <action_path>/scripts/action-validate-paths.mjs [audit|doctor]
  */
 
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+if (process.argv[2] === "--self-test") {
+  const selfPath = fileURLToPath(import.meta.url);
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "dsaf-action-paths-")));
+  const runCase = (modeArg, env) =>
+    spawnSync(process.execPath, [selfPath, modeArg], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...process.env, ...env },
+    });
+  try {
+    fs.mkdirSync(path.join(tmp, "apps/web"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "out"), { recursive: true });
+
+    const newScopeAudit = runCase("audit", { DSAF_TARGET: ".", DSAF_SCOPE: "new", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(newScopeAudit.status, 0, newScopeAudit.stderr);
+    assert.equal(JSON.parse(newScopeAudit.stdout)[1], "new");
+
+    const upperNewSubdir = runCase("audit", { DSAF_TARGET: "apps/web", DSAF_SCOPE: "NEW", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(upperNewSubdir.status, 0, upperNewSubdir.stderr);
+    assert.equal(JSON.parse(upperNewSubdir.stdout)[1], "apps/web");
+
+    const newScopeDoctor = runCase("doctor", { DSAF_TARGET: ".", DSAF_SCOPE: "new", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(newScopeDoctor.status, 0, newScopeDoctor.stderr);
+    assert.equal(JSON.parse(newScopeDoctor.stdout)[1], "");
+
+    const newSubdirDoctor = runCase("doctor", { DSAF_TARGET: "apps/web", DSAF_SCOPE: "new", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(newSubdirDoctor.status, 0, newSubdirDoctor.stderr);
+    assert.equal(JSON.parse(newSubdirDoctor.stdout)[1], "apps/web");
+
+    fs.mkdirSync(path.join(tmp, "new"), { recursive: true });
+    const targetNamedNew = runCase("audit", { DSAF_TARGET: "new", DSAF_SCOPE: "", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(targetNamedNew.status, 0, targetNamedNew.stderr);
+    assert.equal(JSON.parse(targetNamedNew.stdout)[1], "./new");
+
+    const explicitDotNew = runCase("audit", { DSAF_TARGET: ".", DSAF_SCOPE: "./new", DSAF_OUT_DIR: "out", DSAF_SARIF_FILE: "dsaf.sarif" });
+    assert.equal(explicitDotNew.status, 0, explicitDotNew.stderr);
+    assert.equal(JSON.parse(explicitDotNew.stdout)[1], "./new");
+
+    const mixedDoctorCollision = runCase("audit", {
+      DSAF_TARGET: ".",
+      DSAF_OUT_DIR: "out",
+      DSAF_SARIF_FILE: "out/doctor.json",
+      DSAF_RUN_DOCTOR: " True ",
+    });
+    assert.equal(mixedDoctorCollision.status, 2);
+
+    const upperExtraCollision = runCase("audit", {
+      DSAF_TARGET: ".",
+      DSAF_OUT_DIR: "out",
+      DSAF_SARIF_FILE: "out/junit.xml",
+      DSAF_EXTRA_REPORTS: "TRUE",
+    });
+    assert.equal(upperExtraCollision.status, 2);
+
+    console.log("ACTION_VALIDATE_PATHS_SELFTEST_PASSED");
+    process.exit(0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const isTrueInput = (val) => String(val ?? "").trim().toLowerCase() === "true";
 const mode = process.argv[2] === "doctor" ? "doctor" : "audit";
 const repoRoot = fs.realpathSync(process.cwd());
 const cwdAbs = path.resolve(process.cwd());
@@ -210,20 +276,35 @@ if (!fs.statSync(realTarget).isDirectory()) {
   fail(`ERROR: Input 'target' must be a directory; got file '${rawTarget}'.`);
 }
 const relTarget = path.relative(repoRoot, realTarget).replace(/\\/g, "/");
-let cliScope = rawScope;
+const scopeIsNewKeyword = mode === "audit" && rawScope.toLowerCase() === "new";
+let cliScope = "";
 if (rawScope) {
-  const effScope = resolveNoCollapse(realTarget, rawScope, "scope");
-  if (!isWithin(realTarget, effScope)) {
-    fail(`ERROR: Input 'scope' (${rawScope}) escapes target '${rawTarget}'.`);
+  if (rawScope.toLowerCase() === "new") {
+    // 'scope: new' selects unbaselined-only gating in audit-pipeline (--scope new / --scope-new), not a subdirectory;
+    // doctor has no such keyword, so omit it in doctor mode while preserving any subdirectory target scope.
+    if (mode === "audit") {
+      if (relTarget !== "" && !relTarget.startsWith("..")) {
+        cliScope = relTarget.toLowerCase() === "new" ? `./${relTarget}` : relTarget;
+      } else {
+        cliScope = "new";
+      }
+    } else if (relTarget !== "" && !relTarget.startsWith("..")) {
+      cliScope = relTarget.toLowerCase() === "new" ? `./${relTarget}` : relTarget;
+    }
+  } else {
+    const effScope = resolveNoCollapse(realTarget, rawScope, "scope");
+    if (!isWithin(realTarget, effScope)) {
+      fail(`ERROR: Input 'scope' (${rawScope}) escapes target '${rawTarget}'.`);
+    }
+    if (!fs.existsSync(effScope) || !fs.statSync(effScope).isDirectory()) {
+      fail(`ERROR: Input 'scope' directory not found: ${rawScope}`);
+    }
+    cliScope = path.relative(repoRoot, effScope).replace(/\\/g, "/") || relTarget;
   }
-  if (!fs.existsSync(effScope) || !fs.statSync(effScope).isDirectory()) {
-    fail(`ERROR: Input 'scope' directory not found: ${rawScope}`);
-  }
-  cliScope = path.relative(repoRoot, effScope).replace(/\\/g, "/") || relTarget;
 } else if (relTarget !== "" && !relTarget.startsWith("..")) {
   cliScope = relTarget;
 }
-if (cliScope && cliScope.toLowerCase() === "new") {
+if (!scopeIsNewKeyword && cliScope && cliScope.toLowerCase() === "new") {
   cliScope = `./${cliScope}`;
 }
 
@@ -259,8 +340,8 @@ const OUT_RESERVED = [
   "figma-diff.json",
   "figma-diff.md",
   "audit-diff.md",
-  ...(process.env.DSAF_RUN_DOCTOR === "true" ? ["doctor.json"] : []),
-  ...(process.env.DSAF_EXTRA_REPORTS === "true"
+  ...(isTrueInput(process.env.DSAF_RUN_DOCTOR) ? ["doctor.json"] : []),
+  ...(isTrueInput(process.env.DSAF_EXTRA_REPORTS)
     ? ["junit.xml", "gl-code-quality-report.json", "metrics.json", "wcag-summary.md"]
     : []),
 ];

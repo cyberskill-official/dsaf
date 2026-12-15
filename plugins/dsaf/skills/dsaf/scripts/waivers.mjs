@@ -14,15 +14,27 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isDirectCliEntry, loadWaivers, waiverToday } from "./ci-report.mjs";
+import { loadEffectiveConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+
+export const MAX_WAIVER_LIST_DAYS = 365_000;
 
 /** One text line of `waivers list`. Every value comes from the repository's waiver file, so control characters are made visible. */
 export const waiverLine = (e) =>
   `${e.state.padEnd(8)} ${escCtl(e.rule)}  ${escCtl(e.files ? e.files.join(", ") : e.file)}  owner=${escCtl(e.owner)}  expires=${e.expires || "never"}${e.ticket ? `  ticket=${escCtl(e.ticket)}` : ""}`;
 
-export function listWaivers(target = ".", { days = 30, today = waiverToday(), expiringOnly = false } = {}) {
-  const loaded = loadWaivers(target);
-  const soon = new Date(Date.parse(`${today}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+export function listWaivers(target = ".", { days = 30, today = waiverToday(), expiringOnly = false, config = undefined } = {}) {
+  if (!Number.isInteger(days) || days < 0 || days > MAX_WAIVER_LIST_DAYS) {
+    throw new Error(`Invalid --days '${escCtl(days)}'. Expected a whole number between 0 and ${MAX_WAIVER_LIST_DAYS}.`);
+  }
+  const cfg = config !== undefined ? config : loadEffectiveConfig(target);
+  syncCustomRules(cfg ?? null);
+  const loaded = loadWaivers(target, cfg?.customRules ? { customRules: cfg.customRules } : {});
+  const baseMs = Date.parse(`${today}T00:00:00Z`);
+  if (!Number.isFinite(baseMs)) throw new Error(`Invalid today date '${escCtl(today)}'. Expected YYYY-MM-DD.`);
+  const soonDate = new Date(baseMs + days * 86_400_000);
+  const soon = Number.isNaN(soonDate.getTime()) || soonDate.getUTCFullYear() > 9999 ? "9999-12-31" : soonDate.toISOString().slice(0, 10);
   const waivers = (loaded?.entries || [])
     .map(({ index, ...e }) => ({ ...e, state: !e.expires ? "active" : e.expires < today ? "expired" : e.expires <= soon ? "expiring" : "active" }))
     .filter((e) => !expiringOnly || e.state !== "active");
@@ -53,10 +65,17 @@ function runSelfTest() {
     const evil = waiverLine({ state: "active", rule: "axe/x" + nl + "::notice::R", files: ["a" + nl + "b"], owner: "o" + String.fromCharCode(27) + "[2J", ticket: "T" + nl + "::error::T" });
     assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(evil) && evil.includes("axe/x\\x0a::notice::R"), "waiver strings cannot start a log line or carry a terminal sequence");
     const selfPath = fileURLToPath(import.meta.url);
-    for (const badDays of ["", "   "]) {
+    for (const badDays of ["", "   ", "999999999", "-1"]) {
       const badRes = spawnSync(process.execPath, [selfPath, "list", root, "--days", badDays], { encoding: "utf8" });
-      assert.equal(badRes.status, 2, `R18-ENG-L2: --days ${JSON.stringify(badDays)} must exit 2`);
+      assert.equal(badRes.status, 2, `R18-ENG-L2/C-28: --days ${JSON.stringify(badDays)} must exit 2`);
     }
+    assert.throws(() => listWaivers(root, { days: 999999999 }), /Invalid --days/, "C-28: huge days must throw usage error instead of RangeError");
+    // C-04: custom/* rule waivers work when dsaf.config.json defines customRules.
+    writeFileSync(join(root, "dsaf.config.json"), JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "m", level: "warn", declaration: { property: "margin-left" } }] }));
+    writeFileSync(join(root, ".dsaf", "waivers.json"), JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: "**", reason: "migrating spacing utilities next quarter", owner: "ui-team" }] }));
+    const customList = listWaivers(root, { today: "2026-06-15" });
+    assert.equal(customList.counts.total, 1, "C-04: waivers list must support custom/* rules from dsaf.config.json");
+    assert.equal(customList.waivers[0].rule, "custom/no-ml");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -80,7 +99,9 @@ if (isDirectCliEntry(import.meta.url)) {
       process.exit(2);
     }
     const days = values.days === undefined ? 30 : String(values.days).trim() === "" ? Number.NaN : Number(values.days);
-    if (!Number.isInteger(days) || days < 0) throw new Error(`Invalid --days '${values.days}'. Expected a whole number of days.`);
+    if (!Number.isInteger(days) || days < 0 || days > MAX_WAIVER_LIST_DAYS) {
+      throw new Error(`Invalid --days '${escCtl(values.days)}'. Expected a whole number between 0 and ${MAX_WAIVER_LIST_DAYS}.`);
+    }
     const res = listWaivers(positionals[1] || ".", { days, expiringOnly: values.expiring });
     if (values.json) console.log(JSON.stringify(res, null, 2));
     else if (!res.file) console.log("No .dsaf/waivers.json found.");

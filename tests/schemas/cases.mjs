@@ -41,6 +41,7 @@ export const CASES = [
   { name: "craft-slop", schema: "dsaf-craft-slop-1", args: ["craft-slop", "@/inputs/snapshot.json", "--json"], exit: [0, 1], golden: true },
   { name: "adoption", schema: "dsaf-adoption-1", args: ["adoption", "@/repo", "--json"], exit: [0, 1] },
   { name: "recon", schema: "dsaf-recon-1", args: ["recon", "@/repo", "--json"], exit: [0] },
+  { name: "recon-url", schema: "dsaf-recon-1", args: ["recon", "https://example.com/dashboard", "--json"], exit: [0], expect: (doc) => doc.kind === "url" && doc.hostname === "example.com" && typeof doc.note === "string" },
   { name: "scorecard", schema: "dsaf-scores-2", args: ["scorecard", "--input", "@/inputs/scorecard-input.json", "--json"], exit: [0], golden: true },
   { name: "command-manifest", schema: "dsaf-command-manifest-1", args: ["manifest", "--json"], exit: [0] },
   { name: "ds-manifest", schema: "dsaf-ds-manifest-1", args: ["ds-manifest", "@/repo", "--json"], exit: [0] },
@@ -126,7 +127,24 @@ const HELPERS = {
 /** Minimal non-happy-path workspace: no DTCG tokens, no DESIGN.md (plus a Schema-B repo), adoption-low trigger, all-NA scorecard. */
 export function makeMinimalWorkspace() {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "dsaf-schemas-min-")));
-  for (const d of ["repo/src", "repo-schema-b", "repo-schema-a-nested", "inputs", "out", "home/.dsaf"]) mkdirSync(join(tmp, d), { recursive: true });
+  for (const d of ["repo/src", "repo-dtcg-invalid", "repo-schema-b", "repo-schema-a-nested", "inputs", "out", "home/.dsaf"]) mkdirSync(join(tmp, d), { recursive: true });
+  writeFileSync(
+    join(tmp, "repo-dtcg-invalid/tokens.tokens.json"),
+    JSON.stringify({
+      font: {
+        weight: {
+          $type: "fontWeight",
+          heavy: { $value: 1200 },
+        },
+      },
+      shadow: {
+        card: {
+          $type: "shadow",
+          $value: { color: "#00000033", offsetX: "0px", offsetY: "1px", blur: "2px" },
+        },
+      },
+    })
+  );
   writeFileSync(join(tmp, "repo/package.json"), JSON.stringify({ name: "plain-consumer-app", private: true, dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
   writeFileSync(join(tmp, "repo/src/styles.css"), ".card { display: flex; }\n");
   const rawButtons = Array.from({ length: 10 }, (_, i) => `<button type="button">Raw ${i}</button>`).join("");

@@ -574,7 +574,7 @@ export const MCP_TOOL_DEFINITIONS = [
         sample: { type: "object", description: "Optional pre-captured element sample object (pure offline inspection)." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
-      anyOf: [{ required: ["target"] }, { required: ["cdp"] }, { required: ["sample"] }],
+      anyOf: [{ required: ["target"] }, { required: ["cdp", "target"] }, { required: ["sample"] }],
     },
   },
 ];
@@ -694,6 +694,8 @@ function runSelfTest() {
   assert.equal(manifest.schema, "dsaf-command-manifest/1");
   assert.equal(manifest.version, MANIFEST_VERSION);
   assert.equal(manifest.mcp.toolCount, 16);
+  const inspectTool = manifest.mcp.tools.find((t) => t.name === "dsaf_inspect");
+  assert.ok(inspectTool?.inputSchema?.anyOf?.some((r) => Array.isArray(r.required) && r.required.includes("cdp") && r.required.includes("target")), "R-18: dsaf_inspect schema must require target alongside cdp");
   assert.ok(manifest.cli.commands.length >= 29);
   assert.ok(manifest.cli.checkValueFlags.includes("--finding-baseline"));
   assert.ok(manifest.cli.checkValueFlags.includes("--ratchet-tolerance"));

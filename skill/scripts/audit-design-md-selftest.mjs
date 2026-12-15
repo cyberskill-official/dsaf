@@ -760,6 +760,345 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.ok(crFixed.includes("\r\n") && !/[^\r]\n/.test(crFixed), "fixSectionOrder preserves CRLF");
     }
 
+    // Round 1 audit fixes (S-17, S-18, S-70, S-71, S-72, S-73, S-74, S-75, S-76): failing + clean control coverage
+    {
+      // S-17: { toString: "x" } in version, omitted, color arrays, invalid DTCG objects, exports, generator & diff must not crash
+      const s17BadPath = join(scratch, "s17-bad-DESIGN.md");
+      writeFileSync(
+        s17BadPath,
+        [
+          "---",
+          "version:",
+          '  toString: "1.0"',
+          "omitted:",
+          '  - toString: "x"',
+          "  - photography-geometry",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "  arr:",
+          '    - toString: "x"',
+          "  badObj:",
+          '    colorSpace: "bogus-space"',
+          '    toString: "x"',
+          "spacing:",
+          "  s:",
+          '    - toString: "x"',
+          "---",
+          "# S17",
+          "",
+        ].join("\n")
+      );
+      const s17Parsed = parseDesignMd(readFileSync(s17BadPath, "utf8"));
+      assert.equal(s17Parsed.version, null, "S-17: non-scalar version must yield null");
+      assert.deepEqual(s17Parsed.omitted, ["photography-geometry"], "S-17: non-scalar omitted items must be skipped");
+      const s17Audit = auditDesignMd(s17BadPath);
+      assert.ok(s17Audit.completeness.omitted.some((o) => o.id === "photography-geometry"));
+      assert.ok(s17Audit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color" && f.path === "colors.badObj"));
+      assert.doesNotThrow(() => exportDesignMd(s17BadPath, "dtcg"));
+      assert.doesNotThrow(() => exportDesignMd(s17BadPath, "css"));
+      assert.doesNotThrow(() => exportDesignMd(s17BadPath, "tailwind-v4"));
+      const s17HeadPath = join(scratch, "s17-head-DESIGN.md");
+      writeFileSync(
+        s17HeadPath,
+        '---\nversion: "2.0.0"\nomitted:\n  - known-gaps\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n  arr:\n    - toString: "y"\n---\n# S17 Head\n'
+      );
+      const s17Diff = diffDesignMd(s17BadPath, s17HeadPath);
+      assert.ok(s17Diff.tokens.modified.some((m) => m.token === "colors.arr"), "S-17: diffDesignMd must compare {toString:'x'} arrays safely");
+      assert.equal(auditDesignMd(s17HeadPath).metadata.version, "2.0.0", "S-17 clean control: scalar version preserved");
+      assert.doesNotThrow(() => generateContrastVerifiedDesignMd({ name: { toString: "x" }, colors: { canvas: "#ffffff" } }));
+
+      // S-18: validateExternalRefs canonicalizes visitedFiles, computes curRel against rootReal, and follows .markdown
+      const s18Real = join(scratch, "s18-real");
+      const s18Sym = join(scratch, "s18-sym");
+      mkdirSync(s18Real, { recursive: true });
+      writeFileSync(join(s18Real, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Root\n\nSee [Guide](guide.md), [Extra](extra.markdown), and [SelfMiss](self-missing.md).\n");
+      writeFileSync(join(s18Real, "guide.md"), "# Guide\n\nBack to [Design](DESIGN.md#root) and [GuideMiss](guide-missing.md).\n");
+      writeFileSync(join(s18Real, "extra.markdown"), "# Extra\n\nAlso [ExtraMiss](extra-missing.md).\n");
+      let s18TargetDir = s18Real;
+      if (linkMade) {
+        symlinkSync(s18Real, s18Sym);
+        s18TargetDir = s18Sym;
+      }
+      const s18Audit = auditDesignMd(s18TargetDir, { rootDir: s18TargetDir });
+      const s18Broken = s18Audit.findings.filter((f) => f.ruleId === "dsaf/design-md-broken-ref");
+      assert.equal(
+        s18Broken.filter((f) => f.href === "self-missing.md").length,
+        1,
+        `S-18: DESIGN.md must not be double-scanned via backlink: ${JSON.stringify(s18Broken)}`
+      );
+      assert.ok(s18Broken.some((f) => f.file === "guide.md" && f.href === "guide-missing.md"), `S-18: guide.md curRel must stay root-relative: ${JSON.stringify(s18Broken)}`);
+      assert.ok(s18Broken.some((f) => f.file === "extra.markdown" && f.href === "extra-missing.md"), `S-18: .markdown files must be traversed: ${JSON.stringify(s18Broken)}`);
+      assert.equal(s18Broken.some((f) => f.file.includes("..")), false, "S-18: must never leak host realpath traversal in file field");
+
+      const s18CleanDir = join(scratch, "s18-clean");
+      mkdirSync(s18CleanDir, { recursive: true });
+      writeFileSync(join(s18CleanDir, "DESIGN.md"), "---\ncolors:\n  canvas: \"#ffffff\"\n  ink: \"#0f172a\"\n  primary: \"#1d4ed8\"\n---\n# Clean\n\nSee [Extra](extra.markdown#details).\n");
+      writeFileSync(join(s18CleanDir, "extra.markdown"), "# Extra\n\n## Details\n\nBack to [Design](DESIGN.md#clean).\n");
+      assert.equal(auditDesignMd(s18CleanDir, { rootDir: s18CleanDir }).externalRefs.brokenCount, 0, "S-18 clean control: cyclic valid .markdown links pass");
+
+      // S-70: interleaved YAML unquoted hex colors keep targetCat in pathParts
+      const s70BadPath = join(scratch, "s70-bad-DESIGN.md");
+      writeFileSync(
+        s70BadPath,
+        "# Interleaved Unquoted\n\n## Colors\n```yaml\ncanvas: #ffffff\nink: #e2e8f0\nprimary: #1d4ed8\n```\n"
+      );
+      const s70Audit = auditDesignMd(s70BadPath);
+      assert.equal(s70Audit.tokens.colors.ink, "#e2e8f0", "S-70: interleaved unquoted hex must populate colors.ink");
+      assert.ok(s70Audit.findings.some((f) => f.ruleId === "dsaf/design-md-contrast-fail"), "S-70: low-contrast interleaved unquoted hex must fail contrast");
+      assert.equal(s70Audit.findings.filter((f) => f.ruleId === "dsaf/design-md-unquoted-hex").length, 3);
+      assert.match(exportDesignMd(s70BadPath, "css"), /--color-canvas:\s*#ffffff;/);
+
+      const s70CleanPath = join(scratch, "s70-clean-DESIGN.md");
+      writeFileSync(
+        s70CleanPath,
+        '# Interleaved Quoted\n\n## Colors\n```yaml\ncanvas: "#ffffff"\nink: "#0f172a"\nprimary: "#1d4ed8"\n```\n'
+      );
+      const s70CleanAudit = auditDesignMd(s70CleanPath);
+      assert.equal(s70CleanAudit.findings.some((f) => f.ruleId === "dsaf/design-md-unquoted-hex" || f.ruleId === "dsaf/design-md-contrast-fail"), false, "S-70 clean control");
+
+      // S-71: resolveValue separates YAML nesting depth from alias hop refStack
+      const s71NestedPath = join(scratch, "s71-nested-DESIGN.md");
+      writeFileSync(
+        s71NestedPath,
+        [
+          "---",
+          "colors:",
+          '  primary: "#1d4ed8"',
+          '  ref: "{colors.primary}"',
+          "  a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: \"{colors.ref}\" } } } } } } } } } }",
+          "---",
+          "# Deep Nesting",
+          "",
+        ].join("\n")
+      );
+      const s71NestedAudit = auditDesignMd(s71NestedPath);
+      assert.equal(s71NestedAudit.aliases.circularCount, 0, "S-71 clean control: deep YAML nesting must not trigger false circular-ref");
+      assert.equal(s71NestedAudit.tokens.colors.a.b.c.d.e.f.g.h.i.j.k, "#1d4ed8");
+
+      const s71Chain9Lines = ["---", "colors:"];
+      for (let hi = 9; hi >= 1; hi--) s71Chain9Lines.push(`  c${hi}: "{colors.c${hi - 1}}"`);
+      s71Chain9Lines.push('  c0: "#1d4ed8"', "---", "# Nine Hops", "");
+      const s71Chain9Path = join(scratch, "s71-chain9-DESIGN.md");
+      writeFileSync(s71Chain9Path, s71Chain9Lines.join("\n"));
+      const s71Chain9Audit = auditDesignMd(s71Chain9Path);
+      assert.equal(s71Chain9Audit.aliases.circularCount, 0, "S-71 clean control: 9-hop descending chain must resolve cleanly");
+      assert.equal(s71Chain9Audit.tokens.colors.c9, "#1d4ed8");
+
+      const s71ChainLines = ["---", "colors:"];
+      for (let hi = 11; hi >= 1; hi--) s71ChainLines.push(`  h${hi}: "{colors.h${hi - 1}}"`);
+      s71ChainLines.push('  h0: "#1d4ed8"', "---", "# Too Many Hops", "");
+      const s71ChainPath = join(scratch, "s71-chain-DESIGN.md");
+      writeFileSync(s71ChainPath, s71ChainLines.join("\n"));
+      const s71ChainAudit = auditDesignMd(s71ChainPath);
+      assert.ok(s71ChainAudit.aliases.circularCount >= 1, "S-71 failing control: > MAX_REFERENCE_DEPTH alias hops must still trigger dsaf/dtcg-circular-ref");
+
+      const s71CyclePath = join(scratch, "s71-cycle-DESIGN.md");
+      writeFileSync(s71CyclePath, '---\ncolors:\n  x: "{colors.y}"\n  y: "{colors.x}"\n---\n# Cycle\n');
+      assert.ok(auditDesignMd(s71CyclePath).aliases.circularCount >= 1, "S-71 failing control: direct cycle must trigger dsaf/dtcg-circular-ref");
+
+      // S-72: walkColors stops on DTCG { colorSpace, components } objects
+      const s72Path = join(scratch, "s72-dtcg-DESIGN.md");
+      writeFileSync(
+        s72Path,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          "  primary:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "oklch"',
+          "      components: [0.55, 0.2, 260]",
+          "  badDtcg:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "not-a-space"',
+          "      components: [0.55, 0.2, 260]",
+          "---",
+          "# DTCG Color Object",
+          "",
+        ].join("\n")
+      );
+      const s72Invalid = auditDesignMd(s72Path).findings.filter((f) => f.ruleId === "dsaf/design-md-invalid-color");
+      assert.deepEqual(s72Invalid.map((f) => f.path), ["colors.badDtcg.$value"], `S-72: valid oklch object passes, invalid colorSpace fails on $value not .colorSpace: ${JSON.stringify(s72Invalid)}`);
+
+      // S-73: diffDesignMd regression parity with auditDesignMd.passed (blocking floor vs experimental floor)
+      const s73ExpPath = join(scratch, "s73-exp-DESIGN.md");
+      const s73BlkPath = join(scratch, "s73-blk-DESIGN.md");
+      const s73CleanPath = join(scratch, "s73-clean-DESIGN.md");
+      writeFileSync(s73CleanPath, '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n---\n# Clean\n');
+      writeFileSync(s73ExpPath, '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n  bad: "notacolor"\n---\n# Exp\n');
+      writeFileSync(s73BlkPath, '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n---\n# Blk\n\n[Broken](nope.md)\n');
+      const s73RegDiff = diffDesignMd(s73ExpPath, s73BlkPath);
+      assert.equal(s73RegDiff.findingsDelta.floorDelta, 0);
+      assert.equal(s73RegDiff.regression, true, "S-73: replacing experimental floor with blocking floor must set regression=true");
+      assert.equal(s73RegDiff.passed, false);
+      const s73NonRegDiff = diffDesignMd(s73CleanPath, s73ExpPath);
+      assert.equal(s73NonRegDiff.regression, false, "S-73 clean control: adding experimental invalid-color must not set regression=true");
+      assert.equal(s73NonRegDiff.passed, true);
+
+      // S-74: Schema B Primary Container & dark_canvas snake_case handling
+      const s74CleanPath = join(scratch, "s74-clean-DESIGN.md");
+      writeFileSync(
+        s74CleanPath,
+        [
+          "# Schema B Roles",
+          "",
+          "## 1. Color Palette",
+          "| Role | Hex |",
+          "|---|---|",
+          "| Primary Container | #DBEAFE |",
+          "| Primary Border | #93C5FD |",
+          "| Primary Bg | #EFF6FF |",
+          "| Primary Surface | #EFF6FF |",
+          "| Primary | #1D4ED8 |",
+          "| On Primary | #FFFFFF |",
+          "| Canvas | #FFFFFF |",
+          "| Surface | #F8FAFC |",
+          "| Ink | #0F172A |",
+          "| dark_primary_container | #1E3A8A |",
+          "| dark_canvas | #0B1120 |",
+          "| dark_ink | #F8FAFC |",
+          "| dark_primary | #60A5FA |",
+          "| dark_on_primary | #0B1120 |",
+          "",
+        ].join("\n")
+      );
+      const s74Parsed = parseDesignMd(readFileSync(s74CleanPath, "utf8"));
+      assert.equal(s74Parsed.colors.primary, "#1D4ED8", "S-74: Primary Container must not steal primary");
+      assert.equal(s74Parsed.colors.canvas, "#FFFFFF", "S-74: Primary Bg must not steal canvas");
+      assert.equal(s74Parsed.colors.surface, "#F8FAFC", "S-74: Primary Surface must not steal surface");
+      assert.equal(s74Parsed.colors.dark.canvas, "#0B1120", "S-74: dark_canvas must map to colors.dark.canvas");
+      assert.equal(s74Parsed.colors.dark["on-primary"], "#0B1120", "S-74: dark_on_primary must map to colors.dark.on-primary");
+      const s74Audit = auditDesignMd(s74CleanPath);
+      assert.equal(s74Audit.passed, true, `S-74 clean control: ${JSON.stringify(s74Audit.findings)}`);
+      assert.ok(s74Audit.contrast.checks.some((c) => c.mode === "dark" && c.fgKey === "dark.ink" && c.bgKey === "dark.canvas"));
+
+      const s74FailPath = join(scratch, "s74-fail-DESIGN.md");
+      writeFileSync(
+        s74FailPath,
+        "# Schema B Fail\n\n## 1. Color Palette\n| Role | Hex |\n|---|---|\n| dark_canvas | #0B1120 |\n| dark_ink | #334155 |\n| Primary | #DBEAFE |\n| On Primary | #FFFFFF |\n"
+      );
+      const s74FailAudit = auditDesignMd(s74FailPath);
+      assert.equal(s74FailAudit.passed, false, "S-74 failing control: low-contrast dark_ink & Primary must still fail");
+      assert.ok(s74FailAudit.contrast.failingPairs.some((p) => p.mode === "dark"));
+
+      // S-75: YAML 0-indent sequences, sequence sibling keys, and block scalars inside sequence items
+      const s75Yaml = [
+        "---",
+        "name: S75",
+        "omitted:",
+        "- motion",
+        "- rtl",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "description: |",
+        "    line1",
+        "  notChild",
+        "components:",
+        "  items:",
+        "    - a:",
+        "      b: 2",
+        "    - a:",
+        "        nested: 1",
+        "      b: 3",
+        "    - desc: |",
+        "        hello",
+        "      other: world",
+        "    - tags:",
+        "      - x",
+        "      - y",
+        "      other: done",
+        "---",
+        "# S75",
+        "",
+      ].join("\n");
+      const s75Parsed = parseDesignMd(s75Yaml);
+      assert.deepEqual(s75Parsed.rawFrontmatter.omitted, ["motion", "rtl"], "S-75: 0-indent sequence must parse");
+      assert.equal(s75Parsed.rawFrontmatter.description, "line1", "S-75: block scalar must stop when lIndent < blockIndent");
+      assert.deepEqual(
+        s75Parsed.rawFrontmatter.components.items,
+        [
+          { a: {}, b: 2 },
+          { a: { nested: 1 }, b: 3 },
+          { desc: "hello", other: "world" },
+          { tags: ["x", "y"], other: "done" },
+        ],
+        "S-75: sequence sibling keys and block scalars must parse accurately"
+      );
+
+      // S-76: multi-backtick code spans, balanced parens, dark-only DTCG export, light-dark/Array dark parity, exact omitted matching
+      const s76Dir = join(scratch, "s76-dir");
+      mkdirSync(s76Dir, { recursive: true });
+      writeFileSync(join(s76Dir, "doc_(v1).md"), "# Doc v1\n");
+      writeFileSync(
+        join(s76Dir, "DESIGN.md"),
+        [
+          "---",
+          "omitted:",
+          '  - "a"',
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          '  ld: "light-dark(#ffffff, #0b1120)"',
+          "  dark:",
+          '    canvas: "#0b1120"',
+          '    ink: "#f8fafc"',
+          '    primary: "#60a5fa"',
+          "---",
+          "# S76",
+          "",
+          "Ignore ``[fake](nope.md)`` and ```[fake2 `x`](nope2.md)```, check [Valid](doc_(v1).md) and [Titled](doc_(v1).md \"Doc (v1)\").",
+          "",
+        ].join("\n")
+      );
+      const s76Audit = auditDesignMd(s76Dir, { rootDir: s76Dir });
+      assert.equal(s76Audit.externalRefs.brokenCount, 0, `S-76(1): multi-backtick & balanced parens must not fail: ${JSON.stringify(s76Audit.externalRefs.errors)}`);
+      assert.equal(s76Audit.completeness.checks.lightDarkParity.passed, true, `S-76(3): light-dark() token must not fail dark parity: ${s76Audit.completeness.checks.lightDarkParity.detail}`);
+      assert.equal(s76Audit.completeness.omittedCount, 0, 'S-76(4): omitted: ["a"] must not match unrelated checks by substring');
+
+      const s76BrokenDir = join(scratch, "s76-broken");
+      mkdirSync(s76BrokenDir, { recursive: true });
+      writeFileSync(
+        join(s76BrokenDir, "DESIGN.md"),
+        '---\nomitted:\n  - motion\n  - photography-geometry\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#1d4ed8"\n  dark:\n    - "#0b1120"\n---\n# Broken\n\nReal [Missing](missing_(v1).md) and `unclosed [AlsoMissing](nope2.md)\n'
+      );
+      const s76BrokenAudit = auditDesignMd(s76BrokenDir, { rootDir: s76BrokenDir });
+      assert.equal(s76BrokenAudit.externalRefs.brokenCount, 2, "S-76(1) failing control: real broken paren link & unclosed backtick link must still be flagged");
+      assert.equal(s76BrokenAudit.completeness.omittedCount, 2, "S-76(4) clean control: motion & photography-geometry match exact ids/aliases");
+      assert.equal(s76BrokenAudit.completeness.checks.lightDarkParity.passed, true, "S-76(3): array colors.dark must be guarded");
+
+      const s76ParityFail = parseDesignMd('---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  dark:\n    canvas: "#0b1120"\n---\n# Parity Fail\n');
+      const s76ParityAudit = auditDesignMd(
+        (() => {
+          const p = join(scratch, "s76-parity-fail.md");
+          writeFileSync(p, '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  dark:\n    canvas: "#0b1120"\n---\n# Parity Fail\n');
+          return p;
+        })()
+      );
+      assert.ok(s76ParityFail && s76ParityAudit.completeness.checks.lightDarkParity.passed === false, "S-76(3) failing control: missing dark.ink must fail lightDarkParity");
+      assert.match(s76ParityAudit.completeness.checks.lightDarkParity.detail, /\bink\b/);
+
+      const s76DarkOnlyDtcg = JSON.parse(
+        exportDesignMd('---\ncolors:\n  dark:\n    canvas: "#0b1120"\n    primary: "#60a5fa"\n---\n# Dark Only\n', "dtcg", { markdown: true })
+      );
+      assert.equal(s76DarkOnlyDtcg.color.canvas.$value, "#0b1120", "S-76(2): dark-only DTCG export must not return {}");
+      assert.equal(s76DarkOnlyDtcg.color.canvas.$extensions.mode.dark, "#0b1120");
+      const s76MixedDtcg = JSON.parse(
+        exportDesignMd('---\ncolors:\n  canvas: "#ffffff"\n  dark:\n    canvas: "#0b1120"\n    scrim: "#000000cc"\n---\n# Mixed\n', "dtcg", { markdown: true })
+      );
+      assert.equal(s76MixedDtcg.color.canvas.$value, "#ffffff");
+      assert.equal(s76MixedDtcg.color.canvas.$extensions.mode.dark, "#0b1120");
+      assert.equal(s76MixedDtcg.color.scrim.$value, "#000000cc", "S-76(2): dark-only extra token must be exported in DTCG");
+      assert.equal(s76MixedDtcg.color.scrim.$extensions.mode.dark, "#000000cc");
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {

@@ -57,7 +57,7 @@ export default defineRule({
     fixable: false,
     maturity: "experimental",
     since: "2026.12.6",
-    domains: ["css", "html"],
+    domains: ["css", "jsx", "html"],
   },
   properties: ["font-size", "font"],
   sources: ["stylesheet", "style-block", "css-template"],
@@ -69,13 +69,20 @@ export default defineRule({
         const size = absoluteFontSize(decl.property, decl.value);
         if (!size || size.px === 0) return;
         if (scale.some((t) => Math.abs(t.px - size.px) <= 0.01)) return; // on the scale: a duplicate, not drift
-        let nearest = null;
-        for (const t of scale) if (!nearest || Math.abs(t.px - size.px) < Math.abs(nearest.px - size.px)) nearest = t;
+        const below = [...scale].reverse().find((t) => t.px < size.px);
+        const above = scale.find((t) => t.px > size.px);
+        const nearest = [below, above].filter(Boolean).sort((a, b) => Math.abs(a.px - size.px) - Math.abs(b.px - size.px))[0];
         const px = Number(size.px.toFixed(2));
+        const distance = Number(Math.abs(nearest.px - size.px).toFixed(2));
         context.report({
           decl,
           message: `Font size \`${size.text}\`${size.text.toLowerCase().endsWith("px") ? "" : ` (${px}px)`} is not on the type scale (nearest ${nearest.name}: ${nearest.px}px); use a font-size token.`,
-          scale: context.matchScale("fontSize", size.px),
+          scale: {
+            scaleClass: distance <= 2 ? "near" : "novel",
+            nearestToken: nearest.name,
+            scaleCandidates: [below, above].filter(Boolean).map((t) => t.name),
+            scaleDistancePx: distance,
+          },
         });
       },
     };

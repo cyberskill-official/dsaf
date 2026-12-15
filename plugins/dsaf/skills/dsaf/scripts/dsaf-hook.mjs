@@ -308,27 +308,27 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
     return -1;
   };
   const handleStmt = (s, e, term) => {
-    if (maskedDepth > 0) return false;
+    if (maskedDepth > 0) return { masked: false, isMixinDef: false, hasCss: false };
     const f = skipSpace(s, e);
-    if (f >= e) return false;
+    if (f >= e) return { masked: false, isMixinDef: false, hasCss: false };
     const txt = c.slice(f, e);
     const withTerm = term === ";" ? e + 1 : e;
     if (txt[0] === "@" && txt[1] !== "{" && txt[1] !== "@") {
       const m = /^@([A-Za-z_-][\w-]*)/.exec(txt);
-      if (!m) return false;
+      if (!m) return { masked: false, isMixinDef: false, hasCss: false };
       const name = m[1].toLowerCase();
       const after = txt.slice(m[0].length);
       if (!LESS_AT_RULE_NAMES.has(name) && /^\s*:/.test(after)) {
-        if (term === "{") return true; // map or detached ruleset: blanked whole when its block closes
+        if (term === "{") return { masked: true, isMixinDef: false, hasCss: false }; // map or detached ruleset: blanked whole when its block closes
         varNames.add(m[1]);
         atKeyword.add(f);
         out[f] = "$";
         if (blankVarDefs) blank(f, withTerm);
-        return false;
+        return { masked: false, isMixinDef: false, hasCss: false };
       }
       if (!LESS_AT_RULE_NAMES.has(name) && /^\s*\(/.test(after) && term !== "{") {
         blank(f, withTerm); // detached ruleset call `@r();`
-        return false;
+        return { masked: false, isMixinDef: false, hasCss: false };
       }
       atKeyword.add(f);
       if (name === "import") {
@@ -338,13 +338,16 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
           if (pe !== -1) blank(p, pe + 1); // `@import (reference) "x";` options
         }
       }
-      return false;
+      return { masked: false, isMixinDef: false, hasCss: term === "{" || term === ";" };
     }
     if (term !== "{") {
       // Mixin and namespace calls (`.m();`, `#ns > .m() !important;`), `&:extend(...)`, and statement-level calls
       // (`each(@list, { ... });`) are not declarations.
-      if (/^[.#&]/.test(txt) || /^[A-Za-z_-][\w-]*\s*\(/.test(txt)) blank(f, withTerm);
-      return false;
+      if (/^[.#&]/.test(txt) || /^[A-Za-z_-][\w-]*\s*\(/.test(txt)) {
+        blank(f, withTerm);
+        return { masked: false, isMixinDef: false, hasCss: false };
+      }
+      return { masked: false, isMixinDef: false, hasCss: true };
     }
     // Ruleset header: blank `when` guards and mixin parameter lists.
     let depth = 0;
@@ -365,15 +368,17 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
         break;
       }
     }
+    let isMixinDef = false;
     for (const pm of c.slice(f, e).matchAll(/(?<!:)[.#][A-Za-z_-][\w-]*\s*\(/g)) {
       const open = f + pm.index + pm[0].length - 1;
       const close = closeParen(open, e);
       if (close !== -1) {
         blank(open, close + 1);
+        isMixinDef = true;
         if (blocks.length > 0) blocks[blocks.length - 1].hasMixinDef = true;
       }
     }
-    return false;
+    return { masked: false, isMixinDef, hasCss: !isMixinDef };
   };
   let stmtStart = 0;
   let paren = 0;
@@ -404,20 +409,26 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
     else if (ch === ")") paren = Math.max(0, paren - 1);
     else if (paren === 0 && (ch === ";" || ch === "{" || ch === "}")) {
       if (ch === "}") {
-        handleStmt(stmtStart, i, "}");
+        const tailStmt = handleStmt(stmtStart, i, "}");
+        if (tailStmt.hasCss && blocks.length > 0) blocks[blocks.length - 1].hasRealCss = true;
         const blk = blocks.pop();
         if (blk && blk.masked) {
           maskedDepth--;
           if (maskedDepth === 0) blank(blk.start, i + 1);
-        } else if (blk && blk.hasMixinDef && /^#[A-Za-z_-][\w-]*\s*$/.test(c.slice(blk.start, blk.headerEnd))) {
-          out[blk.start] = "%"; // a `#namespace { .mixin() { ... } }` emits no CSS: read it as a Sass placeholder, not an id
+        } else if (blk) {
+          if (!blk.isMixinDef && blk.hasRealCss && blocks.length > 0) blocks[blocks.length - 1].hasRealCss = true;
+          if (blk.hasMixinDef && !blk.hasRealCss && /^#[A-Za-z_-][\w-]*\s*$/.test(c.slice(blk.start, blk.headerEnd))) {
+            out[blk.start] = "%"; // a `#namespace { .mixin() { ... } }` emits no CSS: read it as a Sass placeholder, not an id
+          }
         }
       } else if (ch === "{") {
-        const masked = handleStmt(stmtStart, i, "{");
-        blocks.push({ masked: masked || maskedDepth > 0, start: skipSpace(stmtStart, i), headerEnd: i, hasMixinDef: false });
+        const { masked, isMixinDef, hasCss } = handleStmt(stmtStart, i, "{");
+        if (hasCss && blocks.length > 0) blocks[blocks.length - 1].hasRealCss = true;
+        blocks.push({ masked: masked || maskedDepth > 0, start: skipSpace(stmtStart, i), headerEnd: i, hasMixinDef: false, hasRealCss: false, isMixinDef });
         if (masked || maskedDepth > 0) maskedDepth++;
       } else {
-        handleStmt(stmtStart, i, ";");
+        const semiStmt = handleStmt(stmtStart, i, ";");
+        if (semiStmt.hasCss && blocks.length > 0) blocks[blocks.length - 1].hasRealCss = true;
       }
       stmtStart = i + 1;
     }
@@ -470,7 +481,9 @@ export function projectMdxAsAstro(raw) {
   const exprEnd = (open) => {
     let d = 0;
     const stack = [];
+    const parenStack = [];
     let q = null;
+    let lastSig = "";
     for (let k = open; k < n; k++) {
       if (--exprBudget < 0) return -1;
       const ch = s[k];
@@ -480,8 +493,12 @@ export function projectMdxAsAstro(raw) {
           stack.push(d);
           d++;
           q = null;
+          lastSig = "{";
           k++;
-        } else if (ch === q) q = null;
+        } else if (ch === q) {
+          q = null;
+          lastSig = ch;
+        }
         continue;
       }
       if (ch === "/" && s[k + 1] === "*") {
@@ -494,14 +511,34 @@ export function projectMdxAsAstro(raw) {
         k = lineEnd(k) - 1;
         continue;
       }
+      const reEnd = skipJsRegexInExpr(s, k, lastSig, open, true, true);
+      if (reEnd !== -1 && reEnd <= n) {
+        exprBudget -= Math.max(0, reEnd - k - 1);
+        lastSig = "/";
+        k = reEnd - 1;
+        continue;
+      }
       if (ch === '"' || ch === "'" || ch === "`") q = ch;
-      else if (ch === "{") d++;
-      else if (ch === "}") {
+      else if (ch === "{") {
+        d++;
+        lastSig = "{";
+      } else if (ch === "}") {
         d--;
         if (stack.length > 0 && d === stack[stack.length - 1]) {
           stack.pop();
           q = "`";
         } else if (d === 0) return k + 1;
+        lastSig = "}";
+      } else if (ch === "(") {
+        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(open, k - 16), k)));
+        lastSig = "(";
+      } else if (ch === ")") {
+        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      } else if (ch === "=" && s[k + 1] === ">") {
+        lastSig = "=>";
+        k++;
+      } else if (!/\s/.test(ch)) {
+        lastSig = ch;
       }
     }
     return -1;
@@ -589,7 +626,10 @@ export function projectMdxAsAstro(raw) {
         let brace = 0;
         let paren = 0;
         let brack = 0;
+        const tplStack = [];
+        const parenStack = [];
         let q = null;
+        let lastSig = "";
         let end = n;
         let p = i;
         while (p < n) {
@@ -599,7 +639,18 @@ export function projectMdxAsAstro(raw) {
               p += 2;
               continue;
             }
-            if (c === q || (q !== "`" && c === "\n")) q = null;
+            if (q === "`" && c === "$" && s[p + 1] === "{") {
+              tplStack.push(brace);
+              brace++;
+              q = null;
+              lastSig = "{";
+              p += 2;
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) {
+              q = null;
+              lastSig = c;
+            }
             p++;
             continue;
           }
@@ -612,18 +663,44 @@ export function projectMdxAsAstro(raw) {
             p = ce === -1 ? n : ce + 2;
             continue;
           }
+          const reEnd = skipJsRegexInExpr(s, p, lastSig, i, true, true);
+          if (reEnd !== -1 && reEnd <= n) {
+            lastSig = "/";
+            p = reEnd;
+            continue;
+          }
           if (c === '"' || c === "'" || c === "`") {
             q = c;
             p++;
             continue;
           }
-          if (c === "{") brace++;
-          else if (c === "}" && brace > 0) brace--;
-          else if (c === "(") paren++;
-          else if (c === ")" && paren > 0) paren--;
-          else if (c === "[") brack++;
-          else if (c === "]" && brack > 0) brack--;
-          else if (brace === 0 && paren === 0 && brack === 0) {
+          if (c === "{") {
+            brace++;
+            lastSig = "{";
+          } else if (c === "}") {
+            if (tplStack.length > 0 && brace - 1 === tplStack[tplStack.length - 1]) {
+              brace--;
+              tplStack.pop();
+              q = "`";
+              p++;
+              continue;
+            }
+            if (brace > 0) brace--;
+            lastSig = "}";
+          } else if (c === "(") {
+            parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(i, p - 16), p)));
+            paren++;
+            lastSig = "(";
+          } else if (c === ")") {
+            if (paren > 0) paren--;
+            lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+          } else if (c === "[") {
+            brack++;
+            lastSig = "[";
+          } else if (c === "]") {
+            if (brack > 0) brack--;
+            lastSig = "]";
+          } else if (brace === 0 && paren === 0 && brack === 0 && tplStack.length === 0) {
             if (c === ";") {
               end = lineEnd(p);
               break;
@@ -643,6 +720,17 @@ export function projectMdxAsAstro(raw) {
                 break;
               }
             }
+            if (c === "=" && s[p + 1] === ">") {
+              lastSig = "=>";
+              p++;
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          } else if (c === "=" && s[p + 1] === ">") {
+            lastSig = "=>";
+            p++;
+          } else if (!/\s/.test(c)) {
+            lastSig = c;
           }
           p++;
         }
@@ -934,7 +1022,16 @@ export function extractCssRuleBlocks(cleanedCss) {
   let interpDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let exprBraceDepth = 0;
   const stack = [];
+  const hasUnescapedInterpSigil = () => {
+    if (idx === 0) return false;
+    const sig = cleanedCss[idx - 1];
+    if (sig !== "#" && sig !== "@") return false;
+    let bs = 0;
+    for (let k = idx - 2; k >= 0 && cleanedCss[k] === "\\"; k--) bs++;
+    return bs % 2 === 0;
+  };
   const layerTree = { orderIndex: 0, children: new Map() };
   let anonLayerSeq = 0;
   const registerLayerPath = (segs) => {
@@ -1017,12 +1114,13 @@ export function extractCssRuleBlocks(cleanedCss) {
     } else if (ch === "]" && interpDepth === 0) {
       bracketDepth = Math.max(0, bracketDepth - 1);
     } else if (ch === "{") {
-      if (interpDepth > 0 || (idx > 0 && (cleanedCss[idx - 1] === "#" || cleanedCss[idx - 1] === "@"))) {
+      if (interpDepth > 0 || hasUnescapedInterpSigil()) {
         interpDepth++;
         idx++;
         continue;
       }
       if (parenDepth > 0 || bracketDepth > 0) {
+        exprBraceDepth++;
         idx++;
         continue;
       }
@@ -1033,6 +1131,7 @@ export function extractCssRuleBlocks(cleanedCss) {
       }
       parenDepth = 0;
       bracketDepth = 0;
+      exprBraceDepth = 0;
       const header = cleanedCss.slice(headerStart, idx);
       const selector = header.trim();
       const parent = stack.length > 0 ? stack[stack.length - 1] : null;
@@ -1079,13 +1178,16 @@ export function extractCssRuleBlocks(cleanedCss) {
         idx++;
         continue;
       }
-      if (parenDepth > 0 || bracketDepth > 0) {
+      if (exprBraceDepth > 0) {
+        exprBraceDepth--;
         idx++;
         continue;
       }
       if (overflowDepth > 0) {
         overflowDepth--;
         headerStart = idx + 1;
+        parenDepth = 0;
+        bracketDepth = 0;
         idx++;
         continue;
       }
@@ -1124,23 +1226,28 @@ export function extractCssRuleBlocks(cleanedCss) {
       headerStart = idx + 1;
       parenDepth = 0;
       bracketDepth = 0;
+      exprBraceDepth = 0;
     } else if (ch === ";") {
-      if (interpDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        const stmt = cleanedCss.slice(headerStart, idx).trim();
-        if (/^@layer\s+[\s\S]+$/i.test(stmt)) {
-          const pref = currentLayerPath();
-          for (const rawItem of stmt.replace(/^@layer\s+/i, "").split(",")) {
-            const segs = rawItem
-              .replace(/\s+/g, "")
-              .trim()
-              .split(".")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            if (segs.length === 0) continue;
-            registerLayerPath([...pref, ...segs]);
+      if (interpDepth === 0 && exprBraceDepth === 0) {
+        if (parenDepth === 0 && bracketDepth === 0) {
+          const stmt = cleanedCss.slice(headerStart, idx).trim();
+          if (/^@layer\s+[\s\S]+$/i.test(stmt)) {
+            const pref = currentLayerPath();
+            for (const rawItem of stmt.replace(/^@layer\s+/i, "").split(",")) {
+              const segs = rawItem
+                .replace(/\s+/g, "")
+                .trim()
+                .split(".")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              if (segs.length === 0) continue;
+              registerLayerPath([...pref, ...segs]);
+            }
           }
         }
         headerStart = idx + 1;
+        parenDepth = 0;
+        bracketDepth = 0;
       }
     }
     idx++;
@@ -1186,7 +1293,7 @@ export function stripQuotedAttrValues(attrs) {
           const prefix = s.slice(Math.max(0, attrStart - 32), attrStart);
           const inner = s.slice(attrStart + 1, i).trim();
           if (
-            /(?:^|\s)(?:v-bind|bind)?:(?:muted|autoplay)\s*=\s*$/i.test(prefix) &&
+            /(?:^|\s)(?:v-bind|bind)?:(?:muted|autoplay|controls)\s*=\s*$/i.test(prefix) &&
             /^(?:true|false|0|null|undefined|''|""|``)$/i.test(inner)
           ) {
             for (let k = attrStart + 1; k < i; k++) chars[k] = s[k];
@@ -1298,15 +1405,102 @@ export function isUnmutedAutoplayVideo(attrs) {
 // or when every source is capped at 3 s by a media fragment (`video.mp4#t=8,10`).
 // Not decidable here, so still reported: custom script-driven controls, and files with no audio track.
 function isAutoplayControlledOrShort(source, vt) {
-  if (/(?:^|\s)controls(?!\s*=\s*\{\s*(?:false|0|null|undefined)\s*\})(?=\s|=|\/|$)/i.test(stripQuotedAttrValues(vt.attrs))) return true;
-  const close = source[vt.end - 2] === "/" ? -1 : source.toLowerCase().indexOf("</video", vt.end);
+  const cleanAttrs = stripQuotedAttrValues(vt.attrs);
+  const ctrlFalsyRe = new RegExp(
+    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?controls\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:controls\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
+    "i"
+  );
+  const hasCtrl =
+    /(?:^|\s)(?:(?:v-bind|bind)?:)?controls(?=\s|=|\/|$)|\{\s*controls\s*\}/i.test(cleanAttrs) &&
+    !ctrlFalsyRe.test(cleanAttrs);
+  if (hasCtrl) return true;
+  let close = -1;
+  if (source[vt.end - 2] !== "/") {
+    const closeRe = /<\/video(?=[\s/>]|$)/gi;
+    closeRe.lastIndex = vt.end;
+    const cm = closeRe.exec(source);
+    if (cm) close = cm.index;
+  }
   const body = source.slice(vt.start, close === -1 ? vt.end : close);
-  const srcs = [...body.matchAll(/\ssrc\s*=\s*["']([^"']*)["']/gi)].map((m) => m[1]);
+  const collectMediaSrcsFromAttrs = (attrsStr) => {
+    const out = [];
+    let p = 0;
+    while (p < attrsStr.length) {
+      while (p < attrsStr.length && /\s/.test(attrsStr[p])) p++;
+      if (p >= attrsStr.length || attrsStr[p] === "/" || attrsStr[p] === ">") break;
+      if (attrsStr[p] === "{") {
+        const cb = findBalancedDelimEndSimple(attrsStr, p, "{", "}", true);
+        p = cb === -1 ? attrsStr.length : cb + 1;
+        continue;
+      }
+      const nStart = p;
+      while (p < attrsStr.length && !/[\s=/>]/.test(attrsStr[p])) p++;
+      const name = attrsStr.slice(nStart, p).toLowerCase();
+      while (p < attrsStr.length && /\s/.test(attrsStr[p])) p++;
+      if (p < attrsStr.length && attrsStr[p] === "=") {
+        p++;
+        while (p < attrsStr.length && /\s/.test(attrsStr[p])) p++;
+        if (attrsStr[p] === '"' || attrsStr[p] === "'") {
+          const q = attrsStr[p++];
+          const vStart = p;
+          while (p < attrsStr.length && attrsStr[p] !== q) {
+            if (attrsStr[p] === "\\" && p + 1 < attrsStr.length) {
+              p += 2;
+              continue;
+            }
+            p++;
+          }
+          if (name === "src") out.push(attrsStr.slice(vStart, p));
+          if (p < attrsStr.length && attrsStr[p] === q) p++;
+        } else if (attrsStr[p] === "{") {
+          const cb = findBalancedDelimEndSimple(attrsStr, p, "{", "}", true);
+          p = cb === -1 ? attrsStr.length : cb + 1;
+        } else {
+          while (p < attrsStr.length && !/[\s/>]/.test(attrsStr[p])) p++;
+        }
+      }
+    }
+    return out;
+  };
+  const srcs = collectMediaSrcsFromAttrs(vt.attrs);
+  const inner = body.slice(Math.max(0, vt.end - vt.start));
+  for (const sm of inner.matchAll(/<source(?=[\s/>])/gi)) {
+    let k = sm.index + sm[0].length;
+    let q = null;
+    let bd = 0;
+    while (k < inner.length) {
+      const ch = inner[k];
+      if (q) {
+        if (ch === "\\" && k + 1 < inner.length) {
+          k += 2;
+          continue;
+        }
+        if (ch === q) q = null;
+      } else if (bd > 0) {
+        if (ch === '"' || ch === "'" || ch === "`") {
+          const q2 = ch;
+          k++;
+          while (k < inner.length && inner[k] !== q2) {
+            if (inner[k] === "\\" && k + 1 < inner.length) k++;
+            k++;
+          }
+        } else if (ch === "{") bd++;
+        else if (ch === "}") bd--;
+      } else if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "{") bd++;
+      else if (ch === ">") break;
+      k++;
+    }
+    srcs.push(...collectMediaSrcsFromAttrs(inner.slice(sm.index + sm[0].length, k)));
+  }
   return (
     srcs.length > 0 &&
     srcs.every((u) => {
       const m = /#t=(?:npt:)?(\d*\.?\d*),(\d+\.?\d*)$/.exec(u.trim());
-      return m !== null && Number(m[2]) - Number(m[1] || 0) <= 3;
+      if (!m) return false;
+      const startSec = Number(m[1] || 0);
+      const endSec = Number(m[2]);
+      return endSec > startSec && endSec - startSec <= 3;
     })
   );
 }
@@ -1501,8 +1695,10 @@ function vwCalcSubtractsGutter(inner) {
     if ((mult && parseFloat(mult[1] || mult[4]) >= 2) || VW_CAP_LAYOUT_VAR_RE.test(t.text)) layoutVar = true;
     const nested = /^calc\(([^]*)\)$/i.exec(t.text);
     if (nested) {
-      const lits = [...nested[1].matchAll(/(?<![\w.-])(\d+\.?\d*)(px|rem|em)\b/gi)];
-      if (/^[^-+]*$/.test(nested[1].replace(/\s[-+]\s/g, "")) && lits.length === 1) gutter += parseFloat(lits[0][1]) * (lits[0][2].toLowerCase() === "px" ? 1 : 16);
+      const evald = evalConstCssLengthExpr(nested[1]);
+      if (evald && (evald.u === "px" || evald.u === "rem" || evald.u === "em")) {
+        gutter += evald.v * (evald.u === "px" ? 1 : 16);
+      }
     }
   }
   return gutter >= 24 || layoutVar;
@@ -1633,8 +1829,12 @@ function hasBaseZeroAlphaColor(raw) {
       }
       i++;
     }
-    if (depth !== 0) continue;
+    if (depth !== 0) {
+      if (!s.includes(")", openIdx)) break;
+      continue;
+    }
     const closeIdx = i - 1;
+    fnRe.lastIndex = i;
     if (slashPositions.length > 0) {
       const lastSlash = slashPositions[slashPositions.length - 1];
       const alphaStr = s.slice(lastSlash + 1, closeIdx).trim();
@@ -2884,6 +3084,7 @@ export function splitTailwindVariants(token) {
   let targetDepth = 0;
   let embeddedTargetFocus = false;
   let hasRawPrefix = null;
+  let relFocusTargetDepth = 0;
   const isTargetInvariantCond = (condKey) => {
     const raw = String(condKey || "").toLowerCase();
     const base = raw.startsWith("not-") && raw.length > 4 ? raw.slice(4) : raw;
@@ -2903,6 +3104,19 @@ export function splitTailwindVariants(token) {
       hasFocusIdx = -1;
       hasFocusTargetDepth = 0;
       focusKind = null;
+    }
+  };
+  const demoteRelFocusToCond = () => {
+    if (relScope !== null && relFocusPrefix) {
+      addCond(normalizeTwCondVariantKey(relFocusPrefix), relFocusTargetDepth);
+      hasInner = null;
+      hasRawPrefix = null;
+      hasFocusIdx = -1;
+      hasFocusTargetDepth = 0;
+      focusKind = null;
+      relScope = null;
+      relFocusPrefix = null;
+      relFocusTargetDepth = 0;
     }
   };
   const normalizeTwCondVariantKey = (raw) => {
@@ -3008,6 +3222,7 @@ export function splitTailwindVariants(token) {
         }
       } else if (relHasNamedM) {
         demoteHasFocusToCond();
+        demoteRelFocusToCond();
         if (selfFocusKind) {
           addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
@@ -3019,11 +3234,13 @@ export function splitTailwindVariants(token) {
         hasInner = `:${fv}`;
         relScope = nm ? `${gp}/${nm}` : gp;
         relFocusPrefix = v;
+        relFocusTargetDepth = targetDepth;
       } else if (
         relHasArbM &&
         /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(stripCssQuotes(relHasArbM[2] ?? relHasArbM[3] ?? "").toLowerCase()))
       ) {
         demoteHasFocusToCond();
+        demoteRelFocusToCond();
         if (selfFocusKind) {
           addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
@@ -3034,8 +3251,10 @@ export function splitTailwindVariants(token) {
         hasInner = relHasArbM[2] ?? relHasArbM[3];
         relScope = nm ? `${gp}/${nm}` : gp;
         relFocusPrefix = v;
+        relFocusTargetDepth = targetDepth;
       } else if (relNamedM) {
         demoteHasFocusToCond();
+        demoteRelFocusToCond();
         if (selfFocusKind) {
           addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
@@ -3052,12 +3271,14 @@ export function splitTailwindVariants(token) {
         }
         relScope = nm ? `${gp}/${nm}` : gp;
         relFocusPrefix = v;
+        relFocusTargetDepth = targetDepth;
       } else if (
         relArbM &&
         !/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(stripNotPseudo(stripCssQuotes(relArbM[2].toLowerCase()))) &&
         /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(stripCssQuotes(relArbM[2].toLowerCase())))
       ) {
         demoteHasFocusToCond();
+        demoteRelFocusToCond();
         if (selfFocusKind) {
           addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
@@ -3076,6 +3297,7 @@ export function splitTailwindVariants(token) {
         }
         relScope = nm ? `${gp}/${nm}` : gp;
         relFocusPrefix = v;
+        relFocusTargetDepth = targetDepth;
         const strippedArb = stripFocusFromArbitrarySelectorDetailed(arbRaw, "focus");
         const extraPred = strippedArb.hasPureFocusBranch
           ? ""
@@ -3087,6 +3309,7 @@ export function splitTailwindVariants(token) {
         if (targetIdx === -1) targetIdx = partIdx;
         targetDepth++;
         const targNotFv = isTargetNotFvGuarded(v);
+        // Reset parent-side `not-focus-visible:` because shifting subject to a target leaves the descendant unguarded (e.g. `not-focus-visible:[&_button]:outline-none`).
         isSafeNotFocusVisible = targNotFv;
         if (!targNotFv && v.startsWith("[") && v.endsWith("]") && !v.slice(1, -1).trimStart().startsWith("@")) {
           const { prefix, suffix } = splitTargetInnerSuffix(v.slice(1, -1));
@@ -3271,7 +3494,7 @@ const ALL_EVALUATED_RULES_MOTION = [...FLOOR_EVALUATED_RULES, ...REFLEX_EVALUATE
 // Project custom rules (dsaf.config.json `customRules`, custom-rules.mjs) join these lists while they are active, so a
 // `dsaf-ignore` of one that waives nothing is reported as unused like any built-in rule of the file scan.
 {
-  const lists = [[FLOOR_EVALUATED_RULES, ["floor"]], [REFLEX_EVALUATED_RULES_BASE, ["reflex"]], [REFLEX_EVALUATED_RULES_MOTION, ["reflex"]], [ALL_EVALUATED_RULES_BASE, ["floor", "reflex"]], [ALL_EVALUATED_RULES_MOTION, ["floor", "reflex"]]].map(([list, tiers]) => ({ list, tiers, base: list.length }));
+  const lists = [[FLOOR_EVALUATED_RULES, ["floor"]], [REFLEX_EVALUATED_RULES_BASE, ["reflex"]], [REFLEX_EVALUATED_RULES_MOTION, ["reflex"]], [ALL_EVALUATED_RULES_BASE, ["floor", "reflex", "finish"]], [ALL_EVALUATED_RULES_MOTION, ["floor", "reflex", "finish"]]].map(([list, tiers]) => ({ list, tiers, base: list.length }));
   onCustomRulesChange((rules) => {
     for (const { list, tiers, base } of lists) {
       list.length = base;
@@ -4349,7 +4572,7 @@ function classifyTwRingOrBorder(tok) {
       return null;
     }
     const { bare: noAlphaMod, alphaMod } = stripTrailingTwAlphaModifier(util);
-    const hasZeroMod = Boolean(alphaMod) && /^(?:0(?:\.0+)?|\.0+|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(alphaMod);
+    const hasZeroMod = Boolean(alphaMod) && /^(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(alphaMod);
     const isTransparentKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-transparent$/i.test(noAlphaMod);
     const isNoneStyleKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:none|hidden)$/i.test(noAlphaMod);
     const isZeroWidthKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:0|none|hidden)$/i.test(noAlphaMod);
@@ -4526,8 +4749,16 @@ function isTwAltFocusIndicatorCore(core) {
   const c = String(core || "").replace(/^!+|!+$/g, "");
   if (/^underline$/i.test(c) || TW_ALT_FOCUS_SHADOW_CORE_RE.test(c)) return true;
   // Border colours stay with the ring/border analysis above, which checks that a border width is live.
-  if (/^bg-(?:transparent|inherit|none|current)(?:\/|$)/i.test(c)) return false;
-  if (/^bg-[^\s/]+\/(?:0|\[0(?:\.0+)?%?\])$/i.test(c)) return false;
+  const { bare, alphaMod } = stripTrailingTwAlphaModifier(c);
+  if (/^bg-(?:transparent|inherit|none|current)$/i.test(bare)) return false;
+  if (alphaMod && /^(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(alphaMod)) return false;
+  if (bare.startsWith("bg-[")) {
+    const br = sharedExtractTwArbitraryBracket(bare);
+    if (br) {
+      const inner = br.replace(/_/g, " ").trim().replace(/^[a-z-]+:\s*/i, "");
+      if (/^(?:transparent|inherit|none|current)$/i.test(inner) || hasZeroAlphaColor(inner)) return false;
+    }
+  }
   return isTwColorUtilityCore(c, new Set(["bg"]));
 }
 
@@ -4831,14 +5062,13 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     const evs = rbEvents.filter(sameMeta);
     if (rb.family === "border") {
       const reqSides = BORDER_SIDE_MAP[rb.side] || BORDER_SIDE_MAP[""];
-      const okAllSides = reqSides.every(
-        (sideKey) =>
-          hasLiveSetter(evs, "setsWidth", "killsWidth", sideKey) &&
-          !isKillUnrestored(evs, "killsWidth", "setsWidth", sideKey) &&
-          !isKillUnrestored(evs, "killsStyle", "setsStyle", sideKey) &&
-          !isKillUnrestored(evs, "killsColor", "setsColor", sideKey)
-      );
-      return !okAllSides;
+      const sideVisible = (sideKey) =>
+        hasLiveSetter(evs, "setsWidth", "killsWidth", sideKey) &&
+        !isKillUnrestored(evs, "killsWidth", "setsWidth", sideKey) &&
+        !isKillUnrestored(evs, "killsStyle", "setsStyle", sideKey) &&
+        !isKillUnrestored(evs, "killsColor", "setsColor", sideKey);
+      const ok = rb.side === "" ? reqSides.some(sideVisible) : reqSides.every(sideVisible);
+      return !ok;
     }
     if (isShadowKillUnrestored(evs)) return true;
     if (isKillUnrestored(evs, "killsWidth", "setsWidth")) return true;
@@ -5119,6 +5349,8 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
   let gBrack = 0;
   let gBrace = 0;
   const tplStack = [];
+  const condQStack = [0];
+  const condCStack = [0];
   while (gp < limit && angle > 0) {
     const gc = str[gp];
     if (gq) {
@@ -5183,13 +5415,44 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
       dropClosedNestedLts();
     } else if (gc === "<") {
       nestedLts.push({ pos: gp, p: gParen, b: gBrack, br: gBrace });
-      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle++;
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+        angle++;
+        condQStack.push(0);
+        condCStack.push(0);
+      }
     } else if (gc === ">" && str[gp - 1] !== "=") {
       const top = nestedLts[nestedLts.length - 1];
       if (top && top.p === gParen && top.b === gBrack && top.br === gBrace) nestedLts.pop();
-      if (gParen === 0 && gBrack === 0 && gBrace === 0) angle--;
+      if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+        angle--;
+        if (condQStack.length > 0) condQStack.pop();
+        if (condCStack.length > 0) condCStack.pop();
+      }
     } else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
       if (
+        gc === "e" &&
+        !(/[A-Za-z0-9_$.]/.test(str[gp - 1] || "")) &&
+        str.startsWith("extends", gp) &&
+        !(/[A-Za-z0-9_$]/.test(str[gp + 7] || ""))
+      ) {
+        if (condQStack.length > 0) condQStack[condQStack.length - 1]++;
+        gp += 7;
+        continue;
+      }
+      if (gc === ",") {
+        if (condQStack.length > 0) condQStack[condQStack.length - 1] = 0;
+        if (condCStack.length > 0) condCStack[condCStack.length - 1] = 0;
+      } else if (gc === "?") {
+        if (str[gp + 1] === "?") return failAll();
+        const topQ = condQStack.length > 0 ? condQStack[condQStack.length - 1] : 0;
+        if (topQ <= 0) return failAll();
+        condQStack[condQStack.length - 1] = topQ - 1;
+        condCStack[condCStack.length - 1]++;
+      } else if (gc === ":") {
+        const topC = condCStack.length > 0 ? condCStack[condCStack.length - 1] : 0;
+        if (topC <= 0) return failAll();
+        condCStack[condCStack.length - 1] = topC - 1;
+      } else if (
         gc === ";" ||
         gc === "+" ||
         gc === "*" ||
@@ -5199,7 +5462,6 @@ function trySkipTsGenericCallArgsAt(str, idx, limit, prevSig = "") {
         (gc === "=" && str[gp + 1] !== ">" && str[gp + 1] !== "=") ||
         (gc === "&" && str[gp + 1] === "&") ||
         (gc === "|" && str[gp + 1] === "|") ||
-        (gc === "?" && str[gp + 1] === "?") ||
         ((gc === "=" || gc === "!") && str[gp + 1] === "=")
       ) {
         return failAll();
@@ -6780,6 +7042,8 @@ function createClassAttrEmitters(attrScan) {
     (!options.filePath && Boolean(options.isMarkupSfc && options.braceExprs));
   const classAttrRe = isHtmlOnly
     ? /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/gi
+    : isSvelteQuotedBraceAttr
+    ? /(?<![a-zA-Z0-9_-])class(?:Name)?\s*=\s*/g
     : /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/g;
   return { svelteSiblingsByTag, entriesByTag, attrTopAltGroupsByTag, dedupeAltGroups, recordTagAttrAltGroups, emitEntryToOut, joinSibs, buildOtherStringsForLarge, emitExprLits, pushExprRange, findInnermostOpenTag, getSortedTagAttrSpans, getSortedTagExprSpans, isHelperBlockedPos, isSvelteQuotedBraceAttr, classAttrRe };
 }
@@ -7069,24 +7333,96 @@ function scanClassHelperCalls(attrScan) {
       });
     // The argument spans of the class helper call (`cn(...)`, `clsx(...)` ...) whose direct argument is the call at
     // [callIdx, callEnd], or null when the call is not a direct helper argument.
-    const enclosingHelperArgs = (callIdx, callEnd) => {
+    let helperCallSpansCache = null;
+    const getHelperCallSpans = () => {
+      if (helperCallSpansCache) return helperCallSpansCache;
+      helperCallSpansCache = [];
       const src = attrScan.s;
-      let depth = 0;
-      let i = callIdx - 1;
-      const lo = Math.max(0, callIdx - 4000);
-      for (; i >= lo; i--) {
-        const ch = src[i];
-        if (ch === ")") depth++;
+      const helperRe = /(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*(?=[<(])/g;
+      for (const hm of src.matchAll(helperRe)) {
+        if (attrScan.isHelperBlockedPos(hm.index)) continue;
+        let openP = hm.index + hm[0].length;
+        if (src[openP] === "<") {
+          openP = skipOptionalTsGenericAt(openP);
+          if (openP === -1 || src[openP] !== "(") continue;
+        }
+        if (src[openP] !== "(") continue;
+        const closeP = findBalancedDelimEnd(openP, "(", ")");
+        if (closeP !== -1) helperCallSpansCache.push([openP, closeP]);
+      }
+      return helperCallSpansCache;
+    };
+    const isDirectHelperArg = (openP, callIdx) => {
+      const src = attrScan.s;
+      let p = 0;
+      let b = 0;
+      let c = 0;
+      let q = null;
+      let ls = "(";
+      const pSt = [];
+      for (let k = openP + 1; k < callIdx; k++) {
+        const ch = src[k];
+        if (q) {
+          if (q === "`" && ch === "$" && k + 1 < callIdx && src[k + 1] === "{") {
+            const se = findBalancedDelimEnd(k + 1, "{", "}");
+            if (se === -1 || se >= callIdx) return false;
+            ls = "}";
+            k = se;
+            continue;
+          }
+          if (ch === "\\" && k + 1 < callIdx) {
+            k += quotedEscLen(src, k, callIdx) - 1;
+            continue;
+          }
+          if (ch === q || (q !== "`" && ch === "\n")) {
+            q = null;
+            ls = ch;
+          }
+          continue;
+        }
+        const reEnd = skipJsRegexInExpr(src, k, ls, openP + 1, true, Boolean(attrScan.options?.allowJsx));
+        if (reEnd !== -1 && reEnd <= callIdx) {
+          ls = "/";
+          k = reEnd - 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") q = ch;
         else if (ch === "(") {
-          if (depth === 0) break;
-          depth--;
+          pSt.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(openP + 1, k - 16), k)));
+          p++;
+          ls = "(";
+        } else if (ch === ")") {
+          if (p > 0) p--;
+          ls = pSt.length > 0 && pSt.pop() ? "control)" : ")";
+        } else if (ch === "[") {
+          b++;
+          ls = "[";
+        } else if (ch === "]") {
+          if (b > 0) b--;
+          ls = "]";
+        } else if (ch === "{") {
+          c++;
+          ls = "{";
+        } else if (ch === "}") {
+          if (c > 0) c--;
+          ls = "}";
+        } else if (ch === "=" && src[k + 1] === ">") {
+          ls = "=>";
+          k++;
+        } else if (!/\s/.test(ch)) {
+          ls = ch;
         }
       }
-      if (i < lo) return null;
-      if (!/(?<![\w$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*$/.test(src.slice(Math.max(0, i - 24), i))) return null;
-      const close = findBalancedDelimEnd(i, "(", ")");
-      if (close === -1 || close < callEnd) return null;
-      return splitTopLevelSpan(i + 1, close, ",").filter(([al, ar]) => !(al <= callIdx && callEnd < ar));
+      return q === null && p === 0 && b === 0 && c === 0;
+    };
+    const enclosingHelperArgs = (callIdx, callEnd) => {
+      let best = null;
+      for (const sp of getHelperCallSpans()) {
+        if (sp[0] >= callIdx) break;
+        if (callEnd <= sp[1]) best = sp;
+      }
+      if (!best || !isDirectHelperArg(best[0], callIdx)) return null;
+      return splitTopLevelSpan(best[0] + 1, best[1], ",").filter(([al, ar]) => !(al <= callIdx && callEnd <= ar));
     };
     const nullCallSiteDrawsFocus = (callIdx, callEnd) => {
       for (const [al, ar] of enclosingHelperArgs(callIdx, callEnd) || []) {
@@ -8214,16 +8550,26 @@ export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "j", opt
 
 export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = [], extraOpts = null) {
   const s = String(surface || "");
-  const extractApplyOnlyPreservingLines = (cssStr) => {
-    if (!cssStr.includes("@apply")) return cssStr.replace(/[^\n]/g, " ");
+  let twGroupIds = null;
+  let groupSeq = 0;
+  const ensureTwGroups = () => (twGroupIds ||= new Int32Array(s.length));
+  const extractApplyOnlyPreservingLines = (cssStr, withGroups = false) => {
+    if (!cssStr.includes("@apply")) {
+      const blankTxt = cssStr.replace(/[^\n]/g, " ");
+      return withGroups ? { text: blankTxt, groups: null } : blankTxt;
+    }
     const masked = maskAtApplyQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr), "j");
     const applyOut = masked.split("").map((c) => (c === "\n" ? "\n" : " "));
+    const groups = withGroups ? new Int32Array(masked.length) : null;
     for (const st of extractAtApplyStatements(masked)) {
+      const gid = withGroups ? ++groupSeq : 0;
       for (let k = st.start; k < st.bodyEnd && k < applyOut.length; k++) {
         if (applyOut[k] !== "\n") applyOut[k] = masked[k];
+        if (groups && masked[k] !== "\n") groups[k] = gid;
       }
     }
-    return applyOut.join("");
+    const text = applyOut.join("");
+    return withGroups ? { text, groups } : text;
   };
   const maskTemplateInterpPreservingLines = (tplStr) => {
     const ts = String(tplStr || "");
@@ -8258,7 +8604,7 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
           for (let k = i; k <= endE; k++) {
             if (chars[k] !== "\n") chars[k] = fill;
           }
-          if (ch === "\n") brDepth = 0;
+          if (ts.slice(i, endE + 1).includes("\n")) brDepth = 0;
           i = endE;
           continue;
         }
@@ -8287,7 +8633,9 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
     }
   };
   if (isStyle) {
-    twSurface = extractApplyOnlyPreservingLines(s);
+    const applyRes = extractApplyOnlyPreservingLines(s, true);
+    twSurface = applyRes.text;
+    twGroupIds = applyRes.groups;
   } else {
     const opts = markupOpts || {};
     const ctx = extraOpts?.markupCtx || scanMarkupContexts(s, opts);
@@ -8297,16 +8645,21 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
         : extractTailwindClassSpans(s, { ...opts, markupCtx: ctx, includeAllCvaArgs: true });
     const svelteDirs = opts.isMarkupSfc && opts.braceExprs ? extractSvelteClassDirectives(s, ctx) : [];
     if ((!styleTagRanges || styleTagRanges.length === 0) && twSpans.length === 0 && svelteDirs.length === 0) {
-      return { text: "", rawStarts: null, rawEnds: null };
+      return { text: "", rawStarts: null, rawEnds: null, groupIds: null };
     }
     const chars = s.split("").map((c) => (c === "\n" ? "\n" : " "));
-    const copySlice = (start, end, overrideText = null, allowNlMove = false, segRawStarts = null, segRawEnds = null) => {
+    const copySlice = (start, end, overrideText = null, allowNlMove = false, segRawStarts = null, segRawEnds = null, spanGid = 0, segGroups = null) => {
       const txt = overrideText !== null ? overrideText : s.slice(start, end);
       const recordMap = (k) => {
         if (segRawStarts && segRawEnds && segRawStarts[k] != null) {
           ensureTwMap();
           twRawStarts[start + k] = start + segRawStarts[k];
           twRawEnds[start + k] = start + segRawEnds[k];
+        }
+        const gid = segGroups ? segGroups[k] : spanGid;
+        if (gid > 0) {
+          ensureTwGroups();
+          twGroupIds[start + k] = gid;
         }
       };
       if (allowNlMove && txt.length === end - start) {
@@ -8354,10 +8707,12 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
         segRawStarts = res.rawStarts;
         segRawEnds = res.rawEnds;
       }
-      copySlice(s0, e0, extractApplyOnlyPreservingLines(rawSeg), false, segRawStarts, segRawEnds);
+      const applyRes = extractApplyOnlyPreservingLines(rawSeg, true);
+      copySlice(s0, e0, applyRes.text, false, segRawStarts, segRawEnds, 0, applyRes.groups);
     }
     for (const sp of twSpans) {
       if (sp.contentStart >= 0 && sp.contentEnd > sp.contentStart) {
+        const gid = ++groupSeq;
         const baseTxt =
           typeof sp.content === "string" && sp.content.length === sp.contentEnd - sp.contentStart
             ? sp.content
@@ -8365,16 +8720,16 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
         const maskedRaw = maskTailwindQuotedContentPreservingLines(baseTxt, "j", Boolean(sp.isJsString));
         if (sp.isJsString) {
           const decRes = decodeJsTwEscapesWithMap(maskedRaw);
-          copySlice(sp.contentStart, sp.contentEnd, decRes.text, true, decRes.rawStarts, decRes.rawEnds);
+          copySlice(sp.contentStart, sp.contentEnd, decRes.text, true, decRes.rawStarts, decRes.rawEnds, gid);
         } else {
-          copySlice(sp.contentStart, sp.contentEnd, maskedRaw, false);
+          copySlice(sp.contentStart, sp.contentEnd, maskedRaw, false, null, null, gid);
         }
       }
     }
     for (const dir of svelteDirs) {
       if (isStaticallyFalsySvelteExpr(dir.rhs)) continue;
       if (dir.clsStart >= 0 && dir.cls) {
-        copySlice(dir.clsStart, dir.clsStart + dir.cls.length);
+        copySlice(dir.clsStart, dir.clsStart + dir.cls.length, null, false, null, null, ++groupSeq);
       }
     }
     twSurface = chars.join("");
@@ -8383,6 +8738,7 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
     text: maskTailwindQuotedContentPreservingLines(twSurface, "j", false),
     rawStarts: twRawStarts,
     rawEnds: twRawEnds,
+    groupIds: twGroupIds,
   };
 }
 
@@ -9772,15 +10128,29 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
       } else if (chosenLst.size > 5_000_000) {
         throw new Error(`External DS CSS file exceeds 5 MB limit: ${chosen}`);
       }
-      if (!seen.has(chosen)) {
-        seen.add(chosen);
+      const realKey = (() => {
+        try {
+          return realpathSync(chosen);
+        } catch {
+          return chosen;
+        }
+      })();
+      if (!seen.has(realKey)) {
+        seen.add(realKey);
         paths.push(chosen);
       }
     }
   }
   for (const autoP of findAncestorDsCssFiles(startDir)) {
-    if (!seen.has(autoP)) {
-      seen.add(autoP);
+    const realAuto = (() => {
+      try {
+        return realpathSync(autoP);
+      } catch {
+        return autoP;
+      }
+    })();
+    if (!seen.has(realAuto)) {
+      seen.add(realAuto);
       paths.push(autoP);
     }
   }
@@ -9792,7 +10162,9 @@ export function discoverExternalDsCss(startDir = ".", explicitPaths = [], extraB
     try {
       const st = statSync(p);
       if (st.size > 5_000_000) continue;
-      raw = readFileSync(p, "utf8");
+      const decoded = decodeSourceBytes(readFileSync(p));
+      if (decoded === null) continue;
+      raw = decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
     } catch {
       continue;
     }
@@ -10326,12 +10698,12 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
     const parts = req.match(/^[a-z][\w-]*|[.#][\w-]+|\[[^\]]*\]/gi) || [];
     return parts.length > 0 && parts.every((part) => (/^[a-z]/i.test(part) ? new RegExp(`^${part}(?![\\w-])`, "i").test(subject) : subject.includes(part)));
   };
-  const descendantKeys = new Set(); // elements whose focus state paints a descendant or pseudo-element
-  const focusBranches = []; // [stripped base, block] of subject focus rules drawing an outline or ring
-  const focusPropSets = new Map(); // base key -> custom properties set in a focus state
-  const consumers = new Map(); // base key -> bodies of the element's own rules
-  const pseudoContent = new Set();
-  const pseudoRestBg = new Map(); // pseudo-element key without focus -> its background at rest
+  const descendantKeys = new Map(); // elements whose focus state paints a descendant or pseudo-element -> candidate blocks
+  const focusBranches = []; // { base, blk } of subject focus rules drawing an outline or ring
+  const focusPropSets = new Map(); // base key -> { prop, blk } custom properties set in a focus state
+  const consumers = new Map(); // base key -> { body, blk } bodies of the element's own rules
+  const pseudoContent = new Map();
+  const pseudoRestBg = new Map(); // pseudo-element key without focus -> [{ val, blk }] its background at rest
   const keyOf = (sel) => splitSelectorCompounds(normalizeCssSelectorCase(sel)).join(" ");
   // Attribute qualifiers written in `:where([...])` (zero specificity, a variant of the same element) and `:not(...)`
   // exclusions do not change which element a rule styles: keys are also recorded without them.
@@ -10340,17 +10712,25 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
     if (!map.has(k)) map.set(k, []);
     map.get(k).push(...vs);
   };
+  const condCover = (candBlk, targetBlk) => {
+    if (candBlk?.inKeyframes) return false;
+    if (candBlk?.inStartingStyle && !targetBlk?.inStartingStyle) return false;
+    const reqConds = Array.isArray(candBlk?.conditions) ? candBlk.conditions : [];
+    if (reqConds.length === 0) return true;
+    const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
+    return reqConds.every((c) => targetConds.has(c));
+  };
   const usable = (cssBlocks || []).filter((b) => b && !b.inKeyframes && !b.inStartingStyle);
   for (const b of usable) {
     const sel = String(b.resolvedSelector || b.selector || "");
     if (/::?(?:before|after)/i.test(sel) && /(?<![a-zA-Z0-9_$@-])content\s*:/i.test(b.body || "")) {
-      for (const raw of splitTopLevelCommas(sel)) pseudoContent.add(keyOf(stripFocusFromSelector(raw.replace(/::?(?:before|after)\s*$/i, ""))));
+      for (const raw of splitTopLevelCommas(sel)) addTo(pseudoContent, keyOf(stripFocusFromSelector(raw.replace(/::?(?:before|after)\s*$/i, ""))), b);
     }
     if (/::?(?:before|after)/i.test(sel) && !/(?<!\\):focus/i.test(sel)) {
       const bg = lastTopLevelBackgroundDecl(b.body);
       for (const raw of splitTopLevelCommas(sel)) {
         const pm = /::?(?:before|after)\s*$/i.exec(raw.trim());
-        if (pm && bg) pseudoRestBg.set(`${keyOf(raw.trim().slice(0, pm.index))}::${pm[0].replace(/^:+/, "").toLowerCase()}`, bg.val);
+        if (pm && bg) addTo(pseudoRestBg, `${keyOf(raw.trim().slice(0, pm.index))}::${pm[0].replace(/^:+/, "").toLowerCase()}`, { val: bg.val, blk: b });
       }
     }
   }
@@ -10366,11 +10746,11 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
       const subject = comps[comps.length - 1] || "";
       const subjectNoNot = stripNotPseudo(subject);
       const base = keyOf(stripFocusFromSelector(branch));
-      addTo(consumers, base, body);
+      addTo(consumers, base, { body, blk: b });
       const focusHere = isVariantFocus || /(?<!\\):focus/i.test(stripNotPseudo(branch));
       if (!focusHere) continue;
       if (props.length > 0 && (isVariantFocus || SUBJECT_FOCUS_RE.test(subjectNoNot) || /:focus-within/i.test(subjectNoNot))) {
-        for (const p of props) addTo(focusPropSets, base, p);
+        for (const prop of props) addTo(focusPropSets, base, { prop, blk: b });
       }
       if (!body.trim() || isVariantFocus) continue;
       // Mantine's PostCSS `rem(2px)` / `em(2px)` stand for the length they convert.
@@ -10381,10 +10761,10 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
         // A variant utility in `@apply` (`focus-visible:ring-2`) needs its own state on the host, not on a descendant.
         const hostBody = body.replace(/@apply\b([^;{}]*)/gi, (m, list) => `@apply ${list.split(/\s+/).filter((t) => t && !/^[^[]*:/.test(t)).join(" ")}`);
         if (hasVisibleFocusIndicator(hostBody.replace(/(?<![\w-])r?em\(\s*(-?[\d.]+px)\s*\)/gi, "$1"), branch, { treatAsFocusSelector: true })) {
-          const reqs = hostReqs(subjectNoNot);
+          const reqEntries = hostReqs(subjectNoNot).map((req) => ({ req, blk: b }));
           for (const k of new Set([base, looseKeyOf(base)])) {
-            addTo(hostKeys, k, ...reqs);
-            addTo(hostSingle, splitSelectorCompounds(k).pop() || "", ...reqs);
+            addTo(hostKeys, k, ...reqEntries);
+            addTo(hostSingle, splitSelectorCompounds(k).pop() || "", ...reqEntries);
           }
         }
         continue;
@@ -10393,24 +10773,32 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
         const owner = branch.replace(/::?(?:before|after)\s*$/i, "");
         if (!SUBJECT_FOCUS_RE.test(stripNotPseudo(splitSelectorCompounds(owner).pop() || ""))) continue;
         const ownerKey = keyOf(stripFocusFromSelector(owner));
-        if (!pseudoContent.has(ownerKey) || /(?<![\w$@-])display\s*:\s*none\b/i.test(body)) continue;
+        const hasCoveringContent = (pseudoContent.get(ownerKey) || []).some((pb) => condCover(pb, b));
+        if (!hasCoveringContent || /(?<![\w$@-])display\s*:\s*none\b/i.test(body)) continue;
         const bg = lastTopLevelBackgroundDecl(body);
-        const restBg = pseudoRestBg.get(`${ownerKey}::${pseudoM[0].replace(/^:+/, "").toLowerCase()}`);
+        const restBgs = pseudoRestBg.get(`${ownerKey}::${pseudoM[0].replace(/^:+/, "").toLowerCase()}`) || [];
+        let restBgEntry = null;
+        for (let ri = restBgs.length - 1; ri >= 0; ri--) {
+          if (condCover(restBgs[ri].blk, b)) {
+            restBgEntry = restBgs[ri];
+            break;
+          }
+        }
         // A background counts only when it changes the pseudo-element the element already renders at rest.
-        const bgChanges = bg && backgroundDeclDrawsColor(bg) && restBg !== undefined && focusBackgroundColorKey(restBg) !== focusBackgroundColorKey(bg.val);
-        if (draws() || bgChanges) descendantKeys.add(ownerKey);
+        const bgChanges = bg && backgroundDeclDrawsColor(bg) && restBgEntry !== null && focusBackgroundColorKey(restBgEntry.val) !== focusBackgroundColorKey(bg.val);
+        if (draws() || bgChanges) addTo(descendantKeys, ownerKey, b);
         continue;
       }
       if (SUBJECT_FOCUS_RE.test(subjectNoNot)) {
-        if (draws()) focusBranches.push(base);
+        if (draws()) focusBranches.push({ base, blk: b });
         continue;
       }
       // Focus on an earlier compound: the indicator is painted on a descendant of the focused element.
       const fi = comps.findIndex((c) => SUBJECT_FOCUS_RE.test(stripNotPseudo(c)));
       if (fi >= 0 && fi < comps.length - 1 && draws()) {
         const k = keyOf(stripFocusFromSelector(comps.slice(0, fi + 1).join(" ")));
-        descendantKeys.add(k);
-        descendantKeys.add(looseKeyOf(k));
+        addTo(descendantKeys, k, b);
+        if (looseKeyOf(k) !== k) addTo(descendantKeys, looseKeyOf(k), b);
       }
     }
   }
@@ -10439,9 +10827,9 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
   };
   // `selfToo` false: a `:focus` rule on the element itself is left to the cascade check of the caller, which weighs
   // order and `!important` against the element's own `:focus-within` declarations.
-  const withinHost = (comps, from = 0, selfToo = true) => {
+  const withinHost = (comps, from = 0, selfToo = true, targetBlk = null) => {
     const subject = comps[comps.length - 1] || "";
-    const ok = (reqs) => (reqs || []).some((req) => reqMatches(req, subject));
+    const ok = (entries) => (entries || []).some((e) => condCover(e.blk, targetBlk) && reqMatches(e.req, subject));
     for (let i = from; i < comps.length - (selfToo ? 0 : 1); i++) {
       if (ok(hostKeys.get(comps.slice(0, i + 1).join(" "))) || ok(hostSingle.get(comps[i]))) return true;
     }
@@ -10453,23 +10841,24 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
     }
     return isModule && ok(hostSingle.get(".root"));
   };
-  const customPropRing = (base) => {
-    const set = focusPropSets.get(base);
-    if (!set || set.length === 0) return false;
-    return (consumers.get(base) || []).some((body) =>
-      [...String(body).matchAll(/(?<![a-zA-Z0-9_$@-])(?:border(?:-[a-z]+)*|box-shadow|outline(?:-color)?)\s*:\s*([^;{}]*)/gi)].some((m) =>
-        set.some((p) => m[1].includes(`var(${p}`))
-      )
-    );
+  const customPropRing = (base, targetBlk = null) => {
+    const set = (focusPropSets.get(base) || []).filter((p) => condCover(p.blk, targetBlk));
+    if (set.length === 0) return false;
+    return (consumers.get(base) || []).some((ent) => {
+      if (!condCover(ent.blk, targetBlk)) return false;
+      return [...String(ent.body).matchAll(/(?<![a-zA-Z0-9_$@-])(?:border(?:-[a-z]+)*|box-shadow|outline(?:-color)?)\s*:\s*([^;{}]*)/gi)].some((m) =>
+        set.some((p) => m[1].includes(`var(${p.prop}`))
+      );
+    });
   };
-  const resetOverridden = (branch) => {
+  const resetOverridden = (branch, targetBlk = null) => {
     const comps = splitSelectorCompounds(branch);
     const subject = comps[comps.length - 1] || "";
     if (!/^:where\([^]*\)$/i.test(subject)) return false;
     const prefix = comps.slice(0, -1).join(" ");
-    return focusBranches.some((fb) => (prefix ? fb.startsWith(`${prefix} `) : true));
+    return focusBranches.some((fb) => condCover(fb.blk, targetBlk) && (prefix ? fb.base.startsWith(`${prefix} `) : true));
   };
-  return (selector) => {
+  return (selector, targetBlk = null) => {
     const branches = splitTopLevelCommas(String(selector || "")).map((s) => normalizeCssSelectorCase(s.trim())).filter(Boolean);
     if (branches.length === 0) return false;
     return branches.every((branch) => {
@@ -10478,7 +10867,12 @@ export function createRelatedFocusIndicatorIndex(cssBlocks, { filePath = "" } = 
       if (comps.length === 0) return false;
       const fromIdx = firstAncestorIndex(normalizeCssSelectorCase(stripFocusFromSelector(branch)));
       const branchSubject = stripNotPseudo(splitSelectorCompounds(branch).pop() || "");
-      return withinHost(comps, fromIdx, !/(?<!\\):focus/i.test(branchSubject)) || descendantKeys.has(base) || customPropRing(base) || resetOverridden(branch);
+      return (
+        withinHost(comps, fromIdx, !/(?<!\\):focus/i.test(branchSubject), targetBlk) ||
+        (descendantKeys.get(base) || []).some((candBlk) => condCover(candBlk, targetBlk)) ||
+        customPropRing(base, targetBlk) ||
+        resetOverridden(branch, targetBlk)
+      );
     });
   };
 }
@@ -10785,7 +11179,11 @@ export function buildProjectCompanionIndex(files, { readText = null, maxFileByte
     if (total + size > COMPANION_INDEX_MAX_TOTAL_BYTES) break;
     let raw;
     try {
-      raw = typeof readText === "function" ? readText(f.full, perFile) : readFileSync(f.full, "utf8");
+      raw = typeof readText === "function" ? readText(f.full, perFile) : decodeSourceBytes(readFileSync(f.full));
+      if (typeof raw === "string" && (raw.includes("\u0000") || raw.charCodeAt(0) === 0xfffd)) {
+        raw = decodeSourceBytes(readFileSync(f.full));
+      }
+      if (typeof raw === "string" && raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
     } catch {
       continue;
     }
@@ -12675,11 +13073,11 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
 
 const NON_UI_INTERACTIVE_TAGS = new Set(["div", "span", "p", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"]);
 const DISABLED_CSS_SELECTOR_RE =
-  /(?<!\\):disabled(?![a-zA-Z0-9_-])|\[\s*(?:aria-disabled(?:\s*=\s*(?:["']?true["']?))?|disabled(?:\s*=\s*(?:["']?(?:true|disabled|)?["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-])/i;
+  /(?<!\\):disabled(?![a-zA-Z0-9_-])|\[\s*(?:aria-disabled(?:\s*=\s*(?:["']?true["']?))?|disabled(?:\s*=\s*(?:["']?(?:true|disabled|)?["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:(?<=\s)[is]\s*)?\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-])/i;
 const CONTROL_CSS_SELECTOR_RE =
   /(?:^|[\s>+~,.#[:])(?:button|input|select|textarea|summary)(?=$|[\s>+~,.#:[\]])|\.(?:[a-z0-9_-]*[-_])?(?:btn|button|cta|control|toggle|switch|checkbox|radio|input|select|textarea|tab|trigger)(?:[-_][a-z0-9_-]+)?(?=$|[\s>+~,.#:[\]])|\[\s*role\s*=\s*["']?(?:button|switch|checkbox|radio|menuitem|tab)["']?\s*\]/i;
 const HOVER_DISABLED_GUARD_RE =
-  /(?<!\\)(?::not\([^)]*(?::disabled\b|\[\s*(?:disabled|aria-disabled(?:\s*=\s*(?:["']?true["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:\s+[is])?\s*\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-]))[^)]*\)|:enabled(?![a-zA-Z0-9_-]))/i;
+  /(?<!\\)(?::not\([^)]*(?::disabled\b|\[\s*(?:disabled|aria-disabled(?:\s*=\s*(?:["']?true["']?)?)?|data-disabled(?:\s*=\s*(?:["']?true["']?)?)?)\s*(?:(?<=\s)[is]\s*)?\]|\.(?:is-)?disabled(?![a-zA-Z0-9_-]))[^)]*\)|:enabled(?![a-zA-Z0-9_-]))/i;
 const TW_SPECTRAL_COLOR_RE =
   /^(?:bg|text|border(?:-[trblxyse])?|divide(?:-[xy])?|ring(?:-offset)?|inset-ring|outline|decoration|accent|caret|fill|stroke|from|via|to|shadow|placeholder)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|mauve|olive|mist|taupe)-(?:50|100|200|300|400|500|600|700|800|900|950)(?:\/(?:[0-9]{1,3}|\[[^\]]+\]))?$/i;
 const TW_NON_COLOR_BG_RE =
@@ -13363,11 +13761,19 @@ function classifyTwTokenRoleMismatch(family, core, varSegs, groupToks) {
     return p.valid ? p.core.replace(/^!+|!+$/g, "").toLowerCase() : "";
   });
   if (family === "bg" || family === "text") {
-    const pair =
+    const pairs =
       family === "bg"
-        ? `text-${name === "foreground" ? "background" : name.replace(/-(?:foreground|fg)$/, "")}`
-        : `bg-${/background$/.test(name) ? name.replace(/background$/, "foreground") : `${name}-foreground`}`;
-    if (groupCores.some((g) => g.replace(/\/.*$/, "") === pair)) return null;
+        ? [
+            name === "foreground"
+              ? "text-background"
+              : /^on-/.test(name)
+              ? `text-${name.slice(3)}`
+              : `text-${name.replace(/-(?:foreground|fg)$/, "")}`,
+          ]
+        : /background$/.test(name)
+        ? [`bg-${name.replace(/background$/, "foreground")}`]
+        : [`bg-${name}-foreground`, `bg-on-${name}`];
+    if (groupCores.some((g) => pairs.includes(g.replace(/\/.*$/, "")))) return null;
   }
   if (family === "bg") {
     // Sizes count only for the same box: `after:h-0.5` sizes the pseudo-element, not the element itself.
@@ -14196,11 +14602,10 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
       const openB = absStyle + sm[0].length - 1;
       const closeB = findBal(nonStyleClean, openB, "{", "}");
       if (closeB === -1 || closeB >= tag.end) continue;
-      const styleInner = nonStyleClean.slice(openB + 1, closeB);
-      for (const km of styleInner.matchAll(/(?:(['"])([a-zA-Z-]+)\1|(?<![a-zA-Z0-9_$-])([a-zA-Z][a-zA-Z0-9_-]*))\s*:/g)) {
-        const keyName = (km[2] || km[3] || "").toLowerCase();
+      for (const ent of extractJsStyleObjKeyEntries(nonStyleClean, openB + 1, closeB, { allowJsx: allowJsxForFile, isExpr: true })) {
+        const keyName = ent.rawKey.toLowerCase();
         if (!DS_OVERRIDE_STYLE_COLOR_KEYS.has(keyName)) continue;
-        const absOff = openB + 1 + km.index;
+        const absOff = ent.keyOff;
         if (seenOffsets.has(absOff)) continue;
         seenOffsets.add(absOff);
         findings.push({
@@ -14209,11 +14614,175 @@ function scanComponentColorOverrideFindings(nonStyleClean, cleanComments, markup
           ruleId: "dsaf/no-component-color-override",
           tier: "reflex",
           severity: "warning",
-          message: `Inline \`style={{ ${km[2] || km[3]} }}\` color override on imported DS component \`<${tag.rawTag}>\`.`,
+          message: `Inline \`style={{ ${ent.rawKey} }}\` color override on imported DS component \`<${tag.rawTag}>\`.`,
         });
       }
     }
   }
+}
+
+function extractJsStyleObjKeyEntries(src, start, end, { allowJsx = false, isExpr = false } = {}) {
+  const entries = [];
+  const findBal = (idx, oCh, cCh) => findBalancedDelimEndSimple(src, idx, oCh, cCh, allowJsx, false, false);
+  const scanExprForObjects = (eStart, eEnd, depth = 0) => {
+    if (depth > 24 || eStart >= eEnd) return;
+    let q = null;
+    let lastSig = "";
+    const parenStack = [];
+    for (let k = eStart; k < eEnd; k++) {
+      const c = src[k];
+      if (q) {
+        if (c === "\\" && k + 1 < eEnd) { k += quotedEscLen(src, k, eEnd) - 1; continue; }
+        if (q === "`" && c === "$" && k + 1 < eEnd && src[k + 1] === "{") {
+          const se = findBal(k + 1, "{", "}");
+          if (se !== -1 && se < eEnd) {
+            scanExprForObjects(k + 2, se, depth + 1);
+            lastSig = "}";
+            k = se;
+            continue;
+          }
+        }
+        if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(src, k, lastSig, eStart, true, allowJsx);
+      if (reEnd !== -1 && reEnd <= eEnd) { lastSig = "/"; k = reEnd - 1; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(src, k, eEnd, lastSig, eStart);
+        if (je !== -1 && je <= eEnd) { lastSig = ">"; k = je - 1; continue; }
+      }
+      if (c === '"' || c === "'" || c === "`") { q = c; continue; }
+      if (c === "{") {
+        const bEnd = findBal(k, "{", "}");
+        if (bEnd !== -1 && bEnd < eEnd) {
+          const isBlock =
+            lastSig === "=>" ||
+            lastSig === ")" ||
+            lastSig === "control)" ||
+            /(?:^|[^\w$.])(?:else|try|finally|do|catch|function\s*[\w$]*)\s*$/.test(src.slice(Math.max(eStart, k - 24), k));
+          if (!isBlock) scanObjBody(k + 1, bEnd, depth + 1);
+          else scanExprForObjects(k + 1, bEnd, depth + 1);
+          lastSig = "}";
+          k = bEnd;
+          continue;
+        }
+      } else if (c === "(") {
+        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(eStart, k - 16), k)));
+        lastSig = "(";
+      } else if (c === ")") {
+        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      } else if (c === "=" && src[k + 1] === ">") {
+        lastSig = "=>";
+        k++;
+      } else if (!/\s/.test(c)) {
+        lastSig = c;
+      }
+    }
+  };
+  const scanValueUntilComma = (from, limit, stopAtSemi = false) => {
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const pSt = [];
+    let k = from;
+    while (k < limit) {
+      const c = src[k];
+      if (q) {
+        if (c === "\\" && k + 1 < limit) { k += quotedEscLen(src, k, limit); continue; }
+        if (q === "`" && c === "$" && k + 1 < limit && src[k + 1] === "{") {
+          const se = findBal(k + 1, "{", "}");
+          if (se !== -1 && se < limit) { ls = "}"; k = se + 1; continue; }
+        }
+        if (c === q || (q !== "`" && c === "\n")) { q = null; ls = c; }
+        k++;
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(src, k, ls, from, true, allowJsx);
+      if (reEnd !== -1 && reEnd <= limit) { ls = "/"; k = reEnd; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(src, k, limit, ls, from);
+        if (je !== -1 && je <= limit) { ls = ">"; k = je; continue; }
+      }
+      if (c === '"' || c === "'" || c === "`") { q = c; k++; continue; }
+      if (c === "(") {
+        pSt.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(from, k - 16), k)));
+        p++; ls = "(";
+      } else if (c === ")") {
+        ls = pSt.length > 0 && pSt.pop() ? "control)" : ")";
+        if (p > 0) p--;
+      } else if (c === "[") { b++; ls = "["; }
+      else if (c === "]") { if (b > 0) b--; ls = "]"; }
+      else if (c === "{") { br++; ls = "{"; }
+      else if (c === "}") { if (br > 0) br--; ls = "}"; }
+      else if (p === 0 && b === 0 && br === 0 && (c === "," || (stopAtSemi && c === ";"))) {
+        return k;
+      } else if (c === "=" && src[k + 1] === ">") { ls = "=>"; k += 2; continue; }
+      else if (!/\s/.test(c)) { ls = c; }
+      k++;
+    }
+    return k;
+  };
+  const scanObjBody = (bStart, bEnd, depth = 0) => {
+    if (depth > 24 || bStart >= bEnd) return;
+    let cur = bStart;
+    while (cur < bEnd) {
+      while (cur < bEnd && /[\s,]/.test(src[cur])) cur++;
+      if (cur >= bEnd) break;
+      if (src.startsWith("...", cur)) {
+        const valEnd = scanValueUntilComma(cur + 3, bEnd);
+        scanExprForObjects(cur + 3, valEnd, depth + 1);
+        cur = valEnd + 1;
+        continue;
+      }
+      const keyOff = cur;
+      let rawKey = null;
+      if (src[cur] === '"' || src[cur] === "'") {
+        const q = src[cur];
+        const ks = cur + 1;
+        cur++;
+        while (cur < bEnd) {
+          if (src[cur] === "\\" && cur + 1 < bEnd) { cur += 2; continue; }
+          if (src[cur] === q || src[cur] === "\n") break;
+          cur++;
+        }
+        if (cur < bEnd && src[cur] === q) {
+          rawKey = src.slice(ks, cur);
+          cur++;
+        } else {
+          cur = scanValueUntilComma(keyOff, bEnd) + 1;
+          continue;
+        }
+      } else if (/[a-zA-Z]/.test(src[cur])) {
+        const ks = cur;
+        while (cur < bEnd && /[a-zA-Z0-9_-]/.test(src[cur])) cur++;
+        rawKey = src.slice(ks, cur);
+      } else {
+        const skipEnd = scanValueUntilComma(cur, bEnd);
+        scanExprForObjects(cur, skipEnd, depth + 1);
+        cur = skipEnd + 1;
+        continue;
+      }
+      while (cur < bEnd && /\s/.test(src[cur])) cur++;
+      if (cur >= bEnd || src[cur] !== ":") {
+        const skipEnd = scanValueUntilComma(cur, bEnd);
+        scanExprForObjects(cur, skipEnd, depth + 1);
+        cur = skipEnd + 1;
+        continue;
+      }
+      cur++;
+      while (cur < bEnd && /\s/.test(src[cur])) cur++;
+      const valStart = cur;
+      const valEnd = scanValueUntilComma(valStart, bEnd);
+      entries.push({ rawKey, keyOff, valText: src.slice(valStart, valEnd), valOff: valStart });
+      scanExprForObjects(valStart, valEnd, depth + 1);
+      cur = valEnd + 1;
+    }
+  };
+  if (isExpr) scanExprForObjects(start, end, 0);
+  else scanObjBody(start, end, 0);
+  return entries;
 }
 
 const loosenFocusKey = (key) => String(key || "").replace(/:(?:where|is)\(\s*\[[^\]]*focus[^\]]*\]\s*\)|\[[^\]]*focus[^\]]*\]/gi, "").replace(/\s+/g, " ").trim();
@@ -14409,9 +14978,9 @@ function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, fil
   }
 
   // JSX style={{ ... }} object literal scan
-  for (const km of srcSlice.matchAll(/(?:(['"])([a-zA-Z-]+)\1|(?<![a-zA-Z0-9_$-])([a-zA-Z][a-zA-Z0-9_-]*))\s*:\s*([^,}\n]+)?/g)) {
-    const rawKey = km[2] || km[3] || "";
-    const absOff = baseOff + km.index;
+  for (const ent of extractJsStyleObjKeyEntries(srcSlice, 0, srcSlice.length, { allowJsx: Boolean(cssCtx?.allowJsx), isExpr: Boolean(cssCtx?.isExpr) })) {
+    const rawKey = ent.rawKey || "";
+    const absOff = baseOff + ent.keyOff;
     if (seenOffsets.has(absOff)) continue;
     const cssLogical = CSS_PHYSICAL_LOGICAL_MAP[rawKey.toLowerCase()];
     const jsLogical = JS_PHYSICAL_LOGICAL_MAP[rawKey];
@@ -14428,7 +14997,7 @@ function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, fil
       continue;
     }
     if (rawKey === "textAlign" || rawKey.toLowerCase() === "text-align") {
-      const valM = /^['"`]\s*(left|right)\s*['"`]/i.exec(String(km[4] || "").trim());
+      const valM = /^['"`]\s*(left|right)\s*['"`]/i.exec(String(ent.valText || "").trim());
       if (valM) {
         const side = valM[1].toLowerCase();
         seenOffsets.add(absOff);
@@ -14835,6 +15404,7 @@ function scanMarkupTwAttrWave1({
 function scanTwSurfaceWave1({
   twSurface,
   twRawStarts,
+  twGroupIds = null,
   filePath,
   findings,
   rtlEnabled,
@@ -14846,17 +15416,25 @@ function scanTwSurfaceWave1({
   const seenOffsets = new Set();
   const mapOff = (idx) => (twRawStarts && idx >= 0 && idx < twRawStarts.length && twRawStarts[idx] != null ? twRawStarts[idx] : idx);
   const twToks = scanTwTokensWithOffsets(twSurface);
-  // Class-list groups for dsaf/token-role-mismatch: tokens of one class attribute or @apply are separated by single
-  // spaces; masked markup, quotes, `;` and line breaks between lists leave a wider gap (a list split in two only loses
-  // the exemptions, it never gains one).
+  // Class-list groups for dsaf/token-role-mismatch: tokens belong to one group when extracted from the same class
+  // span / `@apply` statement (fallback: single-space separation on raw twSurface).
   let twGroupOf = null;
   const groupToksAt = (i) => {
     if (!twGroupOf) {
       twGroupOf = [];
       let g = 0;
       for (let k = 0; k < twToks.length; k++) {
-        const prevEnd = k > 0 ? twToks[k - 1].index + twToks[k - 1].tok.length : 0;
-        if (k > 0 && (/\s\s|\n/.test(twSurface.slice(prevEnd, twToks[k].index)) || twToks[k - 1].tok === "@apply")) g++;
+        if (k > 0) {
+          const prev = twToks[k - 1];
+          const cur = twToks[k];
+          const prevEnd = prev.index + prev.tok.length;
+          const sameSpanGroup =
+            twGroupIds &&
+            twGroupIds[prev.index] > 0 &&
+            twGroupIds[cur.index] > 0 &&
+            twGroupIds[prev.index] === twGroupIds[cur.index];
+          if (prev.tok === "@apply" || (twGroupIds ? !sameSpanGroup : /\s\s|\n/.test(twSurface.slice(prevEnd, cur.index)))) g++;
+        }
         twGroupOf.push(g);
       }
     }
@@ -15658,7 +16236,9 @@ function parseA11yTagAttributes(src, tagObj, allowJsx) {
     }
 
     attrs.push(entry);
-    byBase.set(entry.baseName, entry);
+    if (allowJsx || !byBase.has(entry.baseName) || (entry.lowerName !== entry.baseName && byBase.get(entry.baseName)?.lowerName === entry.baseName)) {
+      byBase.set(entry.baseName, entry);
+    }
   }
 
   return { attrs, byBase, hasSpread };
@@ -16947,12 +17527,12 @@ function checkA11yNodes(a11yScan) {
 
     // Track landmarks for #25
     if (tag === "main" || primaryRole === "main") a11yScan.hasMainLandmark = true;
-    if ((tag === "nav" || primaryRole === "navigation") && !isAriaHidden && !hasSpread) {
+    if ((tag === "nav" || primaryRole === "navigation") && !isAriaHidden && !nd.hasHiddenAncestor && !notRendered && !hasSpread) {
       navNodes.push(nd);
     }
 
     // 26. dsaf/a11y-heading-order
-    if (!nd.inSvg && !isAriaHidden) {
+    if (!nd.inSvg && !isAriaHidden && !nd.hasHiddenAncestor && !notRendered) {
       let headingLevel = null;
       if (/^h([1-6])$/.test(tag)) {
         headingLevel = Number(tag[1]);
@@ -16986,7 +17566,7 @@ function checkA11yNodes(a11yScan) {
 // Component names that render an icon, not text: `Icon`, `IconX`, `XIcon`, `x-icon`, `Svg*`.
 const A11Y_ICON_COMPONENT_RE = /^(?:[Ii]con(?:[A-Z_-].*)?|.*(?:[a-z0-9]Icon|[-_]icon)|Svg[A-Z].*)$/;
 const NEXT_GENERATE_METADATA_RE = /\bexport\s+(?:(?:async\s+)?function\s+generateMetadata\b|(?:const|let|var)\s+generateMetadata\b)/;
-const NEXT_METADATA_EXPORT_RE = /\bexport\s+(?:const|let|var)\s+metadata\b(?:\s*:\s*[A-Za-z_$][\w$.<>\s]*)?\s*=\s*\{/;
+const NEXT_METADATA_EXPORT_RE = /\bexport\s+(?:const|let|var)\s+metadata\b(?:\s*:\s*[A-Za-z_$][\w$.<>]*(?:[ \t]+[\w$.<>]+)*)?\s*=\s*\{/;
 const HTML_HEAD_PLACEHOLDER_RE = /%sveltekit\.head%|\{\{\s*HEAD\s*\}\}/;
 
 function hasTopLevelTitleKey(src, openIdx) {
@@ -17328,7 +17908,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         const ch = node.children[i];
         maskLocal(ch.start, ch.end);
         if (!ch.isVoid && ch.closeEnd > ch.closeStart) maskLocal(ch.closeStart, ch.closeEnd);
-        if (ch.isNative && isAttrAriaTrue(ch.byBase.get("aria-hidden"))) {
+        if ((ch.isNative && isAttrAriaTrue(ch.byBase.get("aria-hidden"))) || ch.notRendered) {
           maskLocal(ch.start, ch.closeEnd);
           continue;
         }
@@ -17343,7 +17923,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
     while (stack.length > 0) {
       const ch = stack.pop();
-      if (isAttrAriaTrue(ch.byBase.get("aria-hidden"))) continue;
+      if (isAttrAriaTrue(ch.byBase.get("aria-hidden")) || ch.notRendered) continue;
       if (ch.hasSpread) return true;
       // A component (`<FormattedMessage id="..." />`, `<Trans>`, a Vue or Svelte component) or a slot can render the
       // text, so the name cannot be judged from this file; an icon component (`<GithubIcon />`, `<Icon name="x" />`)
@@ -18652,7 +19232,9 @@ export function scanUiContent(raw, filePath, options = {}) {
   const effectiveProfile = options.profile || options.config?.profile || options.defaultProfile || "strict";
   const reqRuleSet = options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : null;
   const effectiveRuleSet = reqRuleSet || parseRuleSet(options.config?.ruleSet) || null;
-  const hasRuleOverrides = Boolean(options.config?.rules && Object.keys(options.config.rules).length > 0);
+  const hasRuleOverrides = Boolean(
+    (options.config?.rules && Object.keys(options.config.rules).length > 0) || options.config?.customRules?.length > 0
+  );
   const hasPolicyTransform = hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet);
   const scanAllForUnused =
     Boolean(options.reportUnusedIgnores) && !options.litProjection && tier !== "all" && String(raw || "").includes("dsaf-ignore");
@@ -19249,13 +19831,13 @@ function scanTailwindFloor(ctx) {
       });
     }
   }
-  return { isRealOpenTagAttrPos, scanTwFloorSpan, extractedAttrs };
+  return { isRealOpenTagAttrPos, scanTwFloorSpan, extractedAttrs, hasFocusConditionalRingSibling, hasCompanionFocusIndicator };
 }
 
 // Floor phase (Svelte files only): class:* directives combined with the static class list of the same tag
 // (outline removal without a focus replacement and related Tailwind floor checks).
 function scanSvelteClassFloor(ctx) {
-  const { extractedAttrs, filePath, findings, markupCtx, nonStyleClean, scanTwFloorSpan } = ctx;
+  const { extractedAttrs, filePath, findings, hasCompanionFocusIndicator, hasFocusConditionalRingSibling, markupCtx, nonStyleClean, scanTwFloorSpan } = ctx;
   const svelteClassDirsByTag = new Map();
   for (const dir of extractSvelteClassDirectives(nonStyleClean, markupCtx)) {
     if (isStaticallyFalsySvelteExpr(dir.rhs)) continue;
@@ -19298,7 +19880,13 @@ function scanSvelteClassFloor(ctx) {
         const twOut = analyzeTailwindOutline(dir.cls, sibClasses, "", {
           siblingAltGroups: rawAltGrps.length > 0 ? rawAltGrps : undefined,
         });
-        if (twOut.hasRemoval && twOut.naked) {
+        const dirAttr = { contentStart: dir.index, tag: enc };
+        if (
+          twOut.hasRemoval &&
+          twOut.naked &&
+          !hasFocusConditionalRingSibling(dirAttr, twOut.uncovered) &&
+          !hasCompanionFocusIndicator(dirAttr, dir.cls, sibClasses, twOut.uncovered)
+        ) {
           findings.push({
             file: filePath,
             line: offsetToLine(nonStyleClean, dir.index),
@@ -23490,9 +24078,9 @@ function scanReflexChecks(ctx) {
     }
     twInput = twChars.join("");
   }
-  const { text: twSurface, rawStarts: twRawStarts, rawEnds: twRawEnds } =
+  const { text: twSurface, rawStarts: twRawStarts, rawEnds: twRawEnds, groupIds: twGroupIds } =
     isStyle && !twInput.includes("@apply")
-      ? { text: "", rawStarts: null, rawEnds: null }
+      ? { text: "", rawStarts: null, rawEnds: null, groupIds: null }
       : buildTailwindScanSurfaceWithMapPreservingLines(
           twInput,
           isStyle,
@@ -23599,7 +24187,11 @@ function scanReflexChecks(ctx) {
             const hdrTrim = hdr.trimStart();
             if (/^@supports\b/i.test(hdrTrim)) {
               maskRangePreservingLines(chars, hStart, i);
-            } else if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for|container)\b/i.test(hdrTrim) && hdr.includes("#")) {
+            } else if (/^@container\b/i.test(hdrTrim)) {
+              if (hdr.includes("#") && !/\bstyle\s*\(/i.test(hdrTrim)) {
+                maskRangePreservingLines(chars, hStart, i);
+              }
+            } else if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for)\b/i.test(hdrTrim) && hdr.includes("#")) {
               maskRangePreservingLines(chars, hStart, i);
             }
             hStart = i + 1;
@@ -23846,6 +24438,7 @@ function scanReflexChecks(ctx) {
     scanTwSurfaceWave1({
       twSurface,
       twRawStarts,
+      twGroupIds,
       filePath,
       findings,
       rtlEnabled,
@@ -23893,9 +24486,21 @@ function scanReflexChecks(ctx) {
               nonStyleClean,
               filePath,
               findings,
-              seenPhysOffsets
+              seenPhysOffsets,
+              { allowJsx: allowJsxForFile, isExpr: false }
             );
           }
+        } else if (objStart < closeBrace) {
+          scanPhysicalStylePropsForRtl(
+            nonStyleClean.slice(objStart, closeBrace),
+            objStart,
+            false,
+            nonStyleClean,
+            filePath,
+            findings,
+            seenPhysOffsets,
+            { allowJsx: allowJsxForFile, isExpr: true }
+          );
         }
       }
     }
@@ -23915,9 +24520,9 @@ function scanCssMotionAndPartReflex(ctx) {
         const declSurf = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(blk.body)));
         for (const m of declSurf.matchAll(/(?<![a-zA-Z0-9_$@-])(transition(?:-duration|-timing-function)?|animation(?:-duration|-timing-function)?)\s*:\s*([^;{}]+)/gi)) {
           const valWithoutVars = m[2].replace(/var\([^)]*\)/gi, " ").trim();
-          const durMatch = /(?<![a-zA-Z0-9_$-])(\d+(?:\.\d+)?|\.\d+)(m?s)\b/i.exec(valWithoutVars);
-          const durMs = durMatch ? Number(durMatch[1]) * (durMatch[2].toLowerCase() === "s" ? 1000 : 1) : 0;
-          const hasNonZeroDur = durMs > 1;
+          const hasNonZeroDur = [...valWithoutVars.matchAll(/(?<![a-zA-Z0-9_$-])(\d+(?:\.\d+)?|\.\d+)(m?s)\b/gi)].some(
+            (dm) => Number(dm[1]) * (dm[2].toLowerCase() === "s" ? 1000 : 1) > 1
+          );
           const hasRawCubic = /cubic-bezier\s*\([^)]+\)/i.test(valWithoutVars);
           if (!hasNonZeroDur && !hasRawCubic) continue;
           const line = offsetToLine(cleanComments, slice.baseOffset + blk.bodyStart + m.index);
@@ -24017,12 +24622,12 @@ function scanMarkupWave1AndA11y(ctx) {
 
 // Reflex phase: rule-api declaration visitors over plain JS/TS style objects (see the comment inside).
 function scanJsObjectDeclarationsReflex(ctx) {
-  const { cleanComments, filePath, findings, fullMarkupCtx, includeReflex, isStyle, options, sfcCommentOpts } = ctx;
+  const { cleanComments, filePath, findings, fullMarkupCtx, includeFloor, includeReflex, isStyle, options, sfcCommentOpts } = ctx;
   // rule-api `declaration` surface, file-scan side: plain JS/TS style objects (rules that read "js-object" declarations).
   // Token and theme modules define the values; a line that already has a dsaf/hardcoded-color finding (style={{}}, sx,
   // styled, css) is not reported twice.
   if (
-    includeReflex &&
+    (includeFloor || includeReflex) &&
     !isStyle &&
     !sfcCommentOpts.isMarkupSfc &&
     !options.litProjection &&
@@ -24030,7 +24635,13 @@ function scanJsObjectDeclarationsReflex(ctx) {
     !JS_STYLE_DEFINITION_FILE_RE.test(String(filePath).replace(/\\/g, "/"))
   ) {
     const jsDeclFindings = [];
-    const visitJsDecl = declarationVisitor({ filePath, findings: jsDeclFindings, lineOf: (o) => offsetToLine(cleanComments, o), sources: ["js-object"] });
+    const visitJsDecl = declarationVisitor({
+      filePath,
+      findings: jsDeclFindings,
+      lineOf: (o) => offsetToLine(cleanComments, o),
+      sources: ["js-object"],
+      ruleFilter: includeReflex ? undefined : (r) => r.meta.tier === "floor",
+    });
     if (visitJsDecl.ruleIds.length > 0 && cleanComments.includes(":")) {
       let objSurface = cleanComments;
       const prose = fullMarkupCtx?.proseSpans || [];
@@ -24044,7 +24655,10 @@ function scanJsObjectDeclarationsReflex(ctx) {
       }
       if (jsDeclFindings.length > 0) {
         const colorLines = new Set(findings.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line));
-        for (const f of jsDeclFindings) if (!colorLines.has(f.line)) findings.push(f);
+        for (const f of jsDeclFindings) {
+          if (f.ruleId === "dsaf/style-object-color" && colorLines.has(f.line)) continue;
+          findings.push(f);
+        }
       }
     }
   }
@@ -24234,12 +24848,14 @@ export function checkFile(filePath, options = {}) {
 function appendCustomStylesheetFindings(res, raw, rel, options) {
   const ext = extname(rel).toLowerCase();
   const isSheet = [".css", ".scss", ".less", ".pcss", ".postcss"].includes(ext);
-  const hasBlocks = [".html", ".htm", ".vue", ".svelte", ".astro"].includes(ext) && /<style\b/i.test(raw);
+  const isMdx = ext === ".mdx";
+  const hasBlocks = ([".html", ".htm", ".vue", ".svelte", ".astro"].includes(ext) || isMdx) && /<style\b/i.test(raw);
   if (!isSheet && !hasBlocks) return res;
   const found = [];
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
-  for (const d of extractStylesheetDeclarations(raw, { styleBlocks: !isSheet })) visit(d);
+  const declSrc = isMdx ? projectMdxAsAstro(raw) : raw;
+  for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: !isSheet })) visit(d);
   if (found.length === 0) return res;
   const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config });
   const own = new Set(visit.ruleIds);
@@ -24791,6 +25407,11 @@ export function runHookStdin(rawStdin, options = {}) {
     return isPreEdit ? emitHookAnalysisError(new Error("Missing file_path in pre-edit hook payload"), "stdin") : {};
   }
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
+  try {
+    syncCustomRules(cfg);
+  } catch (err) {
+    return emitHookAnalysisError(err);
+  }
   if (options.waivers === undefined) {
     try {
       waivers =
@@ -24816,7 +25437,7 @@ export function runHookStdin(rawStdin, options = {}) {
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
-  const stdinHasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  const stdinHasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
   // Story and example files (applyFileKindDemotion) are classified by the file's path in its repository.
   const stdinKindPath = (() => {
     if (!filePath) return "";
@@ -24872,7 +25493,16 @@ export function runHookStdin(rawStdin, options = {}) {
         if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && fst.size > maxFileBytes) {
           return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxFileBytes} bytes)`));
         }
-        diskText = readFileSync(fd, "utf8");
+        const maxBytes = Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 50_000_000;
+        const rawBuf = readFileSync(fd);
+        if (rawBuf.length > maxBytes) {
+          return emitHookAnalysisError(new Error(`File exceeds maxFileBytes (${maxBytes} bytes)`));
+        }
+        const decoded = decodeSourceBytes(rawBuf);
+        if (decoded === null) {
+          return emitHookAnalysisError(Object.assign(new Error(`Binary content: ${filePath}`), { code: "DSAF_BINARY" }));
+        }
+        diskText = decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
       } catch (readErr) {
         return emitHookAnalysisError(readErr);
       } finally {
@@ -25027,6 +25657,18 @@ export function runHookStdin(rawStdin, options = {}) {
       gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
     }
     if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+    const stdinVendoredKey = stdinKindPath || basename(filePath);
+    const vendored =
+      options.gateVendored === true || (options.gateVendored === undefined && cfg?.gateVendored === true)
+        ? new Map()
+        : detectVendoredFiles([{ rel: stdinVendoredKey, full: filePath }], {
+            config: cfg,
+            configBaseDir: options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir),
+            ...(proposedContent !== null ? { readHead: () => proposedContent.slice(0, 8192) } : {}),
+          });
+    if (vendored.size > 0) {
+      gatedActive = applyVendoredDemotion(gatedActive, vendored, { fileOf: () => stdinVendoredKey, config: cfg }).findings;
+    }
     if (stdinFileKind) gatedActive = applyFileKindDemotion(gatedActive, { fileOf: () => stdinKindPath, config: cfg || null }).findings;
     if (waivers) {
       gatedActive = applyCentralWaivers(gatedActive, waivers, {
@@ -25513,7 +26155,7 @@ function scanOneTargetFile(f, ctx, state) {
         dirKey = sha256Hex(JSON.stringify([ctx.cacheBase, repoContext, extSem]));
         (state.cacheKeyByDir ||= new Map()).set(fDir, dirKey);
       }
-      const key = sha256Hex(`${dirKey}\0${f.rel}\0${sha256Hex(bytes)}`);
+      const key = sha256Hex(`${dirKey}\0${f.full}\0${f.rel}\0${f.kindPath || ""}\0${sha256Hex(bytes)}`);
       cacheFile = join(ctx.cacheDir, key.slice(0, 2), key);
       if (isSymlink(dirname(cacheFile)) || isSymlink(cacheFile)) {
         cacheFile = null; // a linked entry or bucket is never read or written through
@@ -25662,7 +26304,7 @@ function assertCacheDirNotLinked(cacheDir, roots) {
 function toolBuildStamp() {
   const dir = dirname(fileURLToPath(import.meta.url));
   const parts = [CI_REPORT_VERSION];
-  for (const sub of ["", "rules"]) {
+  for (const sub of ["", "lib", "rules"]) {
     let names = [];
     try {
       names = readdirSync(join(dir, sub)).sort();
@@ -25815,7 +26457,7 @@ export function startCheckTarget(target, options = {}) {
     const secret = cacheSecret();
     if (secret) ctx.cacheDir = cacheDir;
     ctx.cacheBase = createHmac("sha256", secret || "").update(
-      JSON.stringify([toolBuildStamp(), tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, companionIndex, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
+      JSON.stringify([toolBuildStamp(), ctx.tier, reportUnusedIgnores, ctx.rtl, options.dsCss ?? null, effectiveProfile, effectiveRuleSet, cfg?.hash || null, externalCssBlocks, companionIndex, ...(ctx.stylesheetCustomRules ? ["stylesheet-custom-rules"] : [])])
     ).digest("hex");
   }
   const jobs = workerCount(options.jobs, files.length); // `auto` is sized by the file count (worker-pool.mjs autoJobs)
@@ -26373,6 +27015,7 @@ function main() {
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
     flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
+    syncCustomRules(cfg);
     loadedWaivers = loadWaivers(absTarget);
     // --changed-lines: computed before the scan, so a bad ref or a non-git target exits 2 without scanning.
     if (flags.changedLines !== undefined) {

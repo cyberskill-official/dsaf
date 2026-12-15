@@ -98,7 +98,7 @@ export default defineRule({
     fixable: true,
     maturity: "experimental",
     since: "2026.12.6",
-    domains: ["css", "html"],
+    domains: ["css", "jsx", "html"],
     personaGroup: "color-token",
   },
   properties: COLOR_PROPERTIES,

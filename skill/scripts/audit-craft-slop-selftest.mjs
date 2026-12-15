@@ -397,6 +397,156 @@ rounded:
         assert.equal(r22BrokenCli.status, 2, "R22-SEC-L2: broken symlink snapshot JSON must exit 2");
         assert.match(r22BrokenCli.stderr, /broken symlink/i);
       }
+
+      // S-19: evaluateMultiPageConsistency guards object-shaped route fields without throwing TypeError
+      const objRouteRes = evaluateMultiPageConsistency([
+        {
+          route: "/obj-a",
+          colors: { primary: "#ffffff" },
+          palette: { bg: "#000000" },
+          fontFamilies: { sans: "Inter" },
+          fontSizes: { base: 16 },
+          borderRadii: { md: 8 },
+          radii: { sm: 4 },
+          spacing: { md: 16 },
+          spacings: { sm: 8 },
+          typographyScale: { fontFamilies: { sans: "Inter" }, fontSizes: { body: 16 } },
+        },
+        {
+          route: "/obj-b",
+          colors: ["#ffffff"],
+          fontFamilies: ["Inter"],
+          fontSizes: [16],
+          borderRadii: [8],
+          spacing: [16],
+        },
+      ]);
+      assert.equal(objRouteRes.passed, true, "S-19: object-shaped route fields must not crash evaluateMultiPageConsistency");
+      const objRouteSnap = join(scratch, "s19-obj-routes.json");
+      writeFileSync(
+        objRouteSnap,
+        JSON.stringify({
+          routeSnapshots: [
+            { route: "/a", colors: { primary: "#ffffff" }, fontFamilies: { body: "Inter" } },
+            { route: "/b", colors: ["#ffffff"], fontFamilies: ["Inter"] },
+          ],
+        })
+      );
+      const s19Cli = spawnSync(process.execPath, [selfScript, objRouteSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s19Cli.status, 0, `S-19: CLI with object-shaped routeSnapshots must not crash: ${s19Cli.stderr}`);
+      assert.equal(JSON.parse(s19Cli.stdout).multiPageConsistency?.passed, true);
+
+      // S-20: CLI --brand resolves non-.md paths unconditionally via resolveSafeBrandDesignMd while keeping API inline support
+      const cleanSnapForBrand = join(scratch, "s20-clean-snap.json");
+      writeFileSync(cleanSnapForBrand, JSON.stringify({ colors: ["#ffffff"], renderedColors: ["#ffffff"] }));
+      const missingTxtBrand = join(scratch, "nonexistent-brand.txt");
+      const s20MissingCli = spawnSync(
+        process.execPath,
+        [selfScript, cleanSnapForBrand, "--brand", missingTxtBrand, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s20MissingCli.status, 2, `S-20: missing non-.md --brand must exit 2, got ${s20MissingCli.status}: ${s20MissingCli.stdout}`);
+      assert.equal(JSON.parse(s20MissingCli.stdout).error?.code, "usage_or_input_error");
+      assert.throws(
+        () => evaluateBrandAgainstDesignMd({ colors: ["#ffffff"] }, missingTxtBrand),
+        /DESIGN\.md file not found/i,
+        "S-20: API call with missing non-.md file path must throw"
+      );
+      const validTxtBrand = join(scratch, "valid-brand.txt");
+      writeFileSync(validTxtBrand, "---\ncolors:\n  canvas: '#ffffff'\n  ink: '#0f172a'\n---\n# Valid Txt Brand\n");
+      const s20ValidCli = spawnSync(
+        process.execPath,
+        [selfScript, cleanSnapForBrand, "--brand", validTxtBrand, "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s20ValidCli.status, 0, `S-20: existing valid .txt --brand must pass: ${s20ValidCli.stderr}`);
+      assert.equal(JSON.parse(s20ValidCli.stdout).brandDrift?.passed, true);
+      const s20InlineSingleLine = evaluateBrandAgainstDesignMd({ colors: ["#ffffff"] }, "# Inline Single Line Brand");
+      assert.equal(s20InlineSingleLine.passed, true, "S-20: API single-line inline markdown must stay supported");
+
+      // S-77: mode: "dark" filters out light defaults whose baseRole is overridden in dark.*
+      const darkOverrideMd = `---
+version: "1.0.0"
+name: "Dark Override Brand"
+colors:
+  canvas: "#ffffff"
+  ink: "#0f172a"
+  primary: "#1d4ed8"
+  accent: "#f43f5e"
+  dark:
+    canvas: "#0b1120"
+    ink: "#e2e8f0"
+    primary: "#60a5fa"
+---
+# Dark Override Brand
+`;
+      const s77Fail = evaluateBrandAgainstDesignMd({ mode: "dark", colors: ["#ffffff", "#1d4ed8"] }, darkOverrideMd);
+      assert.equal(s77Fail.passed, false, "S-77: light colors overridden by dark.* must fail in dark mode");
+      assert.ok(s77Fail.brandScore < 100 && s77Fail.drifts.length === 2, "S-77: dark mode must report drift on overridden light canvas and primary");
+      const s77Pass = evaluateBrandAgainstDesignMd(
+        { mode: "dark", colors: ["#0b1120", "#e2e8f0", "#60a5fa", "#f43f5e"] },
+        darkOverrideMd
+      );
+      assert.equal(s77Pass.passed, true, `S-77: matching dark.* palette + non-overridden accent must pass: ${JSON.stringify(s77Pass.drifts)}`);
+      assert.equal(s77Pass.brandScore, 100);
+
+      // S-78: CLI gray-on-color must not skip snap.colors when empty or non-color textSamples is present
+      const s78FailSnap = join(scratch, "s78-empty-textsamples.json");
+      writeFileSync(
+        s78FailSnap,
+        JSON.stringify({
+          textSamples: [],
+          colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }],
+        })
+      );
+      const s78FailCli = spawnSync(process.execPath, [selfScript, s78FailSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s78FailCli.status, 0);
+      const s78FailReport = JSON.parse(s78FailCli.stdout);
+      assert.equal(s78FailReport.grayOnColor.checkedCount, 1, "S-78: empty textSamples must not skip snap.colors");
+      assert.equal(s78FailReport.grayOnColor.violations.length, 1);
+
+      const s78MixedSnap = join(scratch, "s78-mixed-textsamples.json");
+      writeFileSync(
+        s78MixedSnap,
+        JSON.stringify({
+          textSamples: [{ tag: "span", fontSize: 16, text: "Normal text" }],
+          colors: [{ label: "ok-btn", fg: "#ffffff", bg: "#2563eb" }],
+        })
+      );
+      const s78CleanCli = spawnSync(process.execPath, [selfScript, s78MixedSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s78CleanCli.status, 0);
+      const s78CleanReport = JSON.parse(s78CleanCli.stdout);
+      assert.equal(s78CleanReport.grayOnColor.checkedCount, 1, "S-78: typography textSamples must not skip snap.colors");
+      assert.equal(s78CleanReport.grayOnColor.violations.length, 0);
+
+      // S-96: CLI stderr escapes ANSI/control sequences and flushes stdout cleanly via exitAfterStdoutFlush
+      const s96BadFlag = spawnSync(process.execPath, [selfScript, "--bad\x1b[31mflag"], { encoding: "utf8" });
+      assert.equal(s96BadFlag.status, 2);
+      assert.equal(s96BadFlag.stderr.includes("\x1b"), false, "S-96: CLI stderr must escape ANSI ESC from unknown flags");
+      assert.match(s96BadFlag.stderr, /\\x1b\[31m/);
+
+      const s96BadPos = spawnSync(process.execPath, [selfScript, cleanSnapForBrand, "extra\x1b[31mpos"], { encoding: "utf8" });
+      assert.equal(s96BadPos.status, 2);
+      assert.equal(s96BadPos.stderr.includes("\x1b"), false, "S-96: CLI stderr must escape ANSI ESC from positional args");
+
+      const s96LargeSnap = join(scratch, "s96-large-snap.json");
+      writeFileSync(
+        s96LargeSnap,
+        JSON.stringify({
+          proseBlocks: Array.from({ length: 450 }, (_, idx) => ({
+            tag: "p",
+            fontSize: 16,
+            lineHeight: 19,
+            lineCount: 3,
+            charsPerLine: 60,
+            label: `para-${idx}`,
+          })),
+        })
+      );
+      const s96LargeCli = spawnSync(process.execPath, [selfScript, s96LargeSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s96LargeCli.status, 0);
+      assert.ok(s96LargeCli.stdout.length > 65536, "S-96: large JSON output fixture must exceed pipe buffer");
+      assert.equal(JSON.parse(s96LargeCli.stdout).typographyCraft?.counts?.tightLeading, 450, "S-96: stdout must flush completely");
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

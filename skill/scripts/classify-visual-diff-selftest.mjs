@@ -435,6 +435,99 @@ export function runSelfTest({
       "CLI must reject symlinked --out"
     );
 
+    // R-09: Multi-line JSX opening tag with `<button` alone on its line
+    const r09Diff = [
+      "diff --git a/src/Btn.tsx b/src/Btn.tsx",
+      "+++ b/src/Btn.tsx",
+      "@@ -1,4 +1,7 @@",
+      " export const Btn = () => (",
+      "   <button",
+      "+    disabled",
+      '+    aria-hidden="true"',
+      "+    tabIndex={-1}",
+      "   >",
+      "     Save",
+    ].join("\n");
+    const r09Res = classifyVisualDiff(r09Diff);
+    assert.equal(r09Res.bucket, "interaction-affecting", "R-09: multi-line <button tag attrs must classify as interaction-affecting");
+    assert.equal(r09Res.evidence.interactionProperties.filter((p) => p.kind === "markup-attribute").length, 3, "R-09: must detect disabled, aria-hidden, and tabIndex");
+
+    // R-23: Arrow callback (`=>`) inside multi-line JSX opening tag must not clear inJsxOpenTag
+    const r23Diff = [
+      "diff --git a/src/SaveBtn.tsx b/src/SaveBtn.tsx",
+      "+++ b/src/SaveBtn.tsx",
+      "@@ -1,5 +1,6 @@",
+      " export const SaveBtn = ({ save }: { save: () => void }) => (",
+      '   <button type="button"',
+      "     onClick={() => save()}",
+      "+    disabled",
+      "   >",
+      "     Save",
+    ].join("\n");
+    const r23Res = classifyVisualDiff(r23Diff);
+    assert.equal(r23Res.bucket, "interaction-affecting", "R-23: => inside {() => save()} must not terminate JSX open tag");
+
+    // R-24: Nested CSS-in-JS factory object on a single line (stylex.create / makeStyles / styleVariants)
+    const r24Diff = [
+      "diff --git a/src/styles.ts b/src/styles.ts",
+      "+++ b/src/styles.ts",
+      "@@ -1 +1,2 @@",
+      '+const styles = stylex.create({ root: { pointerEvents: "none", cursor: "not-allowed" } });',
+    ].join("\n");
+    const r24Res = classifyVisualDiff(r24Diff);
+    assert.equal(r24Res.bucket, "interaction-affecting", "R-24: nested stylex.create object must extract pointer-events & cursor");
+
+    // R-25: Nested template literal `${`a`}` inside styled.* must not leak inStyledTemplate
+    const r25Diff = [
+      "diff --git a/src/Mail.tsx b/src/Mail.tsx",
+      "+++ b/src/Mail.tsx",
+      "@@ -1 +1,6 @@",
+      "+const Box = styled.div`content: ${`a`};`;",
+      "+const emailBody = `",
+      "+  .note { position: fixed; }",
+      "+  // display: none;",
+      "+`;",
+    ].join("\n");
+    const r25Res = classifyVisualDiff(r25Diff);
+    assert.equal(r25Res.bucket, "logic-only", "R-25: nested template backticks inside styled.div must not leak CSS mode to emailBody");
+
+    // R-26: Mixed quoted/unquoted diff --git paths and quoted +++ header with tab timestamp
+    const r26Diff = [
+      'diff --git a/src/plain.css "b/src/with space.css"',
+      "--- a/src/plain.css\t2026-01-01 00:00:00",
+      '+++ "b/src/with space.css"\t2026-01-01 00:00:00',
+      "@@ -1 +1 @@",
+      "+.x { color: red; }",
+    ].join("\n");
+    const r26Res = classifyVisualDiff(r26Diff);
+    assert.equal(r26Res.bucket, "appearance-only", "R-26: mixed quoted diff header with tab timestamp must parse cleanly");
+    assert.equal(r26Res.evidence.scannedFiles[0], "src/with space.css", "R-26: quoted path must exclude trailing timestamp");
+
+    // R-40: Single-dash vendor-prefixed CSS properties in stylesheets
+    const r40Diff = [
+      "diff --git a/src/app.css b/src/app.css",
+      "+++ b/src/app.css",
+      "@@ -1 +1 @@",
+      "+.box { -webkit-user-select: none; }",
+    ].join("\n");
+    const r40Res = classifyVisualDiff(r40Diff);
+    assert.equal(r40Res.bucket, "appearance-only", "R-40: -webkit-user-select must be parsed in stylesheets");
+    assert.ok(r40Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-webkit-user-select")), "R-40: cssPropertyHits must retain -webkit-*");
+
+    // R-41: Deeply nested cn(...) calls must stay strictly linear O(N)
+    const r41Depth = 4000;
+    const r41Nested = `${"cn(".repeat(r41Depth)}"flex"${")".repeat(r41Depth)}`;
+    const r41Diff = [
+      "diff --git a/src/NestedCn.tsx b/src/NestedCn.tsx",
+      "+++ b/src/NestedCn.tsx",
+      "@@ -1 +1 @@",
+      `+export const el = <div className={${r41Nested}} />;`,
+    ].join("\n");
+    const tR41 = performance.now();
+    const r41Res = classifyVisualDiff(r41Diff);
+    assert.ok(performance.now() - tR41 < 500, "R-41: deeply nested cn(...) calls must scan linearly");
+    assert.equal(r41Res.bucket, "interaction-affecting", "R-41: outer cn(...) must still extract inner 'flex' token");
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

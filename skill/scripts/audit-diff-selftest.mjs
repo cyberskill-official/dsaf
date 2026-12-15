@@ -1012,6 +1012,8 @@ export function runSelfTest({
     const r4ExtBase = join(r4SecOut, "secret-base.json");
     writeFileSync(r4ExtBase, JSON.stringify({ schema: BASELINE_SCHEMA_V2, version: 2, entries: [{ ruleId: "dsaf/secret-leak", file: "secret.css", tier: "floor", snippetHash: "abcd", occurrence: 1 }] }));
     writeFileSync(join(r4SecRepo, "arr-findings.json"), JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
+    const r15ExtFindings = join(d6Tmp, "r15-ext-findings.json");
+    writeFileSync(r15ExtFindings, JSON.stringify([{ ruleId: "dsaf/hardcoded-color", file: "a.css", line: 1, tier: "reflex", prop: "color", value: "#ff0000" }]));
     let r4SymMade = true;
     try {
       symlinkSync(r4SecOut, join(r4SecRepo, "sym"));
@@ -1030,6 +1032,22 @@ export function runSelfTest({
       );
       assert.equal(r4CliRej.status, 2, "--write-baseline via symlink on array findings without --repo-root must exit 2");
       assert.equal(existsSync(join(r4SecOut, "pwn.json")), false);
+      // C-05: outside-repo --findings still enforces symlink containment on output git repo
+      mkdirSync(join(r4SecRepo, ".git"), { recursive: true });
+      const c05ExtWrite = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--write-baseline", join(r4SecRepo, "sym/pwn.json"), "--findings", r15ExtFindings],
+        { encoding: "utf8" }
+      );
+      assert.equal(c05ExtWrite.status, 2, "C-05: --write-baseline via repo symlink must fail even when --findings is outside repo");
+      assert.equal(existsSync(join(r4SecOut, "pwn.json")), false);
+      const c05ExtDiffOut = spawnSync(
+        process.execPath,
+        [r1DiffSelf, "--finding-baseline", r1BaseOut, "--findings", r15ExtFindings, "--out", join(r4SecRepo, "sym/pwn-diff.md")],
+        { encoding: "utf8" }
+      );
+      assert.equal(c05ExtDiffOut.status, 2, "C-05: --finding-baseline --out via repo symlink must fail even when --findings is outside repo");
+      assert.equal(existsSync(join(r4SecOut, "pwn-diff.md")), false);
     }
 
     // R8-SEC-M1: loadSource must NEVER read host files when repoRoot is omitted (line-hash oracle defense)
@@ -1096,11 +1114,11 @@ export function runSelfTest({
       });
       assert.doesNotMatch(injBaseDiffMd, /<svg|<img|\[lnk\]|\[e\]|@admin|@sec|`code`|`hex`/, "R8-SEC-M2: renderBaselineDiffMarkdown must prose-escape notice and message");
 
-      // R18-ENG-L2: empty/whitespace --ratchet-tolerance must exit 2 instead of coercing to 0
+      // R18-ENG-L2: empty/whitespace --ratchet-tolerance must exit 2 instead of coercing to 0 (with valid dsaf-scores/2 fixtures)
       const emptyTolBase = join(d6Tmp, "empty-tol-base.json");
       const emptyTolCurr = join(d6Tmp, "empty-tol-curr.json");
-      writeFileSync(emptyTolBase, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
-      writeFileSync(emptyTolCurr, JSON.stringify({ phase: "before", profile: "strict", totalScore: 90, pillars: [] }));
+      writeFileSync(emptyTolBase, JSON.stringify(makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } })));
+      writeFileSync(emptyTolCurr, JSON.stringify(makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } })));
       for (const badTol of ["", "   "]) {
         const emptyTolRes = spawnSync(
           process.execPath,
@@ -1108,6 +1126,31 @@ export function runSelfTest({
           { encoding: "utf8" }
         );
         assert.equal(emptyTolRes.status, 2, `R18-ENG-L2: --ratchet-tolerance ${JSON.stringify(badTol)} must exit 2`);
+      }
+
+      // C-15 & C-30: explicit ratchetTolerance overrides crossOsRatchet, null total disables score tolerance, --baseline=--help rejects cleanly
+      {
+        const c15Base = makeDoc({ DS01: { score: 2, volatility: "DYNAMIC" } });
+        const c15Cur = makeDoc({ DS01: { score: 1, volatility: "DYNAMIC" } });
+        c15Base.phases.before.total = 90;
+        c15Cur.phases.before.total = 89.6;
+        const c15Explicit = diffScorecards(c15Base, c15Cur, "before", { crossOsRatchet: true, ratchetTolerance: 0.1 });
+        assert.equal(c15Explicit.ratchet.scoreTolerance, 0.1, "C-15: explicit ratchetTolerance must not be overridden by crossOsRatchet");
+        assert.equal(c15Explicit.regressions.length, 1, "C-15: 0.4 drop exceeds explicit 0.1 tolerance");
+
+        const c15NullCur = makeDoc({ DS01: { score: 1, volatility: "DYNAMIC" } });
+        c15NullCur.phases.before.total = null;
+        const c15NullRes = diffScorecards(c15Base, c15NullCur, "before", { crossOsRatchet: true });
+        assert.equal(c15NullRes.regressions.length, 1, "C-15: null total must not allow scoreTolerance on DYNAMIC regressions");
+        assert.equal(c15NullRes.ratchet.toleratedCount, 0);
+
+        const c30Res = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "--baseline=--help", "--current", emptyTolCurr],
+          { encoding: "utf8" }
+        );
+        assert.equal(c30Res.status, 2, "C-30: --baseline=--help must exit 2");
+        assert.match(c30Res.stderr, /^ERROR: Invalid --baseline path/, "C-30: --baseline flag-like path must use consistent ERROR prefix");
       }
 
       // R19-ENG-L3 + R19-SEC-L2: invalid/empty/nonexistent --repo-root exits 2 and >20 MB JSON files are rejected cleanly

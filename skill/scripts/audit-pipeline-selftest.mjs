@@ -2182,6 +2182,39 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         "R18-ENG-L1: truncated runtime JSON with status 3 must preserve exitCode 3"
       );
 
+      // C-16: --html --inline-screenshots without --out inlines annotated-failures*.png written to process.cwd()
+      {
+        const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000002010186259e2e0000000049454e44ae426082", "hex");
+        const c16PngName = `annotated-failures-c16-${process.pid}.png`;
+        const c16PngPath = join(process.cwd(), c16PngName);
+        const c16HtmlOut = join(scratch, "c16-cwd-report.html");
+        writeFileSync(c16PngPath, pngBytes);
+        try {
+          runAuditPipeline({
+            target: r17TypoDir,
+            url: "http://127.0.0.1:9",
+            annotateFailures: true,
+            inlineScreenshots: true,
+            htmlPath: c16HtmlOut,
+            _runSubScriptForTest: () => ({
+              status: 0,
+              stdout: JSON.stringify({
+                schema: "dsaf-runtime/2",
+                allPassed: true,
+                findings: [],
+                annotatedScreenshots: [{ file: "index.html", path: c16PngName, count: 1 }],
+              }),
+              stderr: "",
+              error: null,
+            }),
+          });
+          const c16Html = readFileSync(c16HtmlOut, "utf8");
+          assert.match(c16Html, /src="data:image\/png;base64,iVBORw0KGgo/, "C-16: HTML report without --out must inline cwd annotated screenshot");
+        } finally {
+          rmSync(c16PngPath, { force: true });
+        }
+      }
+
       // R18-ENG-M2: malformed waiver reported by both hook & adoption on the same file/line is deduplicated once
       const r18AdpDedupDir = join(scratch, "r18-adoption-malformed-dedup");
       mkdirSync(join(r18AdpDedupDir, ".dsaf"), { recursive: true });
@@ -2264,6 +2297,34 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         false,
         "R21-ENG-M1: pipeline config rules 'off' must suppress central waiver meta-findings"
       );
+      // C-02: when allowFloorWaivers is locked, rules['dsaf/floor-waiver-rejected']: 'off' cannot silence rejection
+      writeFileSync(
+        join(r21PipeDir, "dsaf.config.json"),
+        JSON.stringify({ allowFloorWaivers: false, locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } })
+      );
+      const c02PipeLocked = runAuditPipeline({ target: r21PipeDir, waivers: r21LoadedWaivers, config: loadEffectiveConfig(r21PipeDir) });
+      assert.equal(
+        c02PipeLocked.ciFindings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        true,
+        "C-02: locked allowFloorWaivers must keep dsaf/floor-waiver-rejected active even when config sets it off"
+      );
+
+      // C-04: CLI supports central waivers on custom/* rules defined in dsaf.config.json
+      const c04Dir = join(scratch, "c04-custom-waiver-cli");
+      mkdirSync(join(c04Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(c04Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+      );
+      writeFileSync(
+        join(c04Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], reason: "migrating directional margin properties next sprint", owner: "ui" }] })
+      );
+      writeFileSync(join(c04Dir, "app.css"), ".a { margin-left: 4px; }\n");
+      const c04Cli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c04Dir, "--json"], { encoding: "utf8" });
+      assert.equal(c04Cli.status, 0, `C-04: CLI must exit 0 on waived custom/* rule, got ${c04Cli.status}: ${c04Cli.stderr}`);
+      const c04Doc = JSON.parse(c04Cli.stdout);
+      assert.equal(c04Doc.ciGate.waived, 1, "C-04: custom/* central waiver must waive the finding");
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });

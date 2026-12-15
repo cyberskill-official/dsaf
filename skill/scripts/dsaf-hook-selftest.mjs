@@ -14,6 +14,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { loadConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
+import { scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { registeredRules } from "./rule-api.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export function runSelfTest({
@@ -10106,6 +10109,498 @@ export function runSelfTest({
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 100, "wide-deep.css: every rule's removal is reported");
         rmSync(fp);
       }
+    }
+
+    // Round 1 audit hardening regressions (S-01..S-92 + C-04):
+    {
+      // S-01 & C-04: custom Floor js-object rules run under tier:"floor", coexist with hardcoded-color on same line,
+      // and central waivers for custom/* rules load without throwing in runHookStdin and checkTarget.
+      const r1Dir = mkdtempSync(join(scratch, "r1-s01-"));
+      mkdirSync(join(r1Dir, "src"), { recursive: true });
+      mkdirSync(join(r1Dir, ".dsaf"), { recursive: true });
+      const s01Cfg = {
+        profile: "strict",
+        allowFloorWaivers: true,
+        customRules: [
+          {
+            id: "custom/no-ml",
+            message: "Use margin-inline-start instead of margin-left.",
+            level: "error",
+            declaration: { property: "margin-left", sources: ["js-object", "stylesheet", "style-block"] },
+          },
+          {
+            id: "custom/note-border",
+            message: "Prefer token borders.",
+            level: "note",
+            declaration: { property: "border-color", sources: ["stylesheet", "js-object"] },
+          },
+        ],
+      };
+      writeFileSync(join(r1Dir, "dsaf.config.json"), JSON.stringify(s01Cfg, null, 2));
+      const s01File = join(r1Dir, "src", "Box.tsx");
+      const s01Code = 'export const s = { color: "#123456", marginLeft: "8px" };\nexport const C = () => <div style={{ color: "#123456" }} />;\n';
+      writeFileSync(s01File, s01Code);
+      const s01LoadedCfg = loadConfig(r1Dir);
+      const s01FloorRes = checkFile(s01File, { tier: "floor", config: s01LoadedCfg });
+      assert.ok(s01FloorRes.active.some((f) => f.ruleId === "custom/no-ml"), "S-01: checkFile tier:floor emits custom Floor js-object finding");
+      const s01AllRes = checkFile(s01File, { tier: "all", config: s01LoadedCfg });
+      assert.ok(
+        s01AllRes.active.some((f) => f.ruleId === "custom/no-ml" && f.line === 1) &&
+          s01AllRes.active.some((f) => f.ruleId === "dsaf/style-object-color" && f.line === 1),
+        "S-01: non-color js-object rules stay emitted even on hardcoded-color lines"
+      );
+      const s01SameLineStyled = scanUiContent(
+        'import styled from "styled-components";\nexport const C = styled.div`color: #123456;`, s = { color: "#123456", marginLeft: "8px" };\n',
+        "SameLine.tsx",
+        { tier: "all", config: s01LoadedCfg }
+      );
+      assert.ok(
+        s01SameLineStyled.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.line === 2) &&
+          s01SameLineStyled.active.some((f) => f.ruleId === "custom/no-ml" && f.line === 2),
+        "S-01: dsaf/hardcoded-color on same line must not silence non-color js-object rules"
+      );
+      const s01Pre = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code } }),
+        { tier: "floor" }
+      );
+      assert.match(String(s01Pre.hookSpecificOutput?.additionalContext || ""), /custom\/no-ml/, "S-01: runHookStdin blocks Floor js-object custom rule");
+
+      // S-52: unused-ignore on level:"note" custom rule (ALL_EVALUATED_RULES includes finish tier)
+      const s52Css = join(r1Dir, "src", "note.css");
+      writeFileSync(s52Css, "/* dsaf-ignore custom/note-border -- reason kept long enough */\n.ok { color: red; }\n");
+      const s52Unused = checkFile(s52Css, { tier: "all", config: s01LoadedCfg, stylesheetCustomRules: true, reportUnusedIgnores: true });
+      assert.ok(
+        s52Unused.unusedIgnores.some((u) => u.targetRuleId === "custom/note-border"),
+        "S-52: unused ignore on level:note custom rule is reported"
+      );
+
+      // C-04: central .dsaf/waivers.json referencing custom/* rule works in runHookStdin without unknown rule crash
+      writeFileSync(
+        join(r1Dir, ".dsaf", "waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/no-ml",
+              files: ["src/**"],
+              reason: "Legacy spacing migrated in next release",
+              owner: "web-platform",
+              approvedBy: "design-lead",
+              expires: "2028-12-31",
+            },
+          ],
+        })
+      );
+      const c04Pre = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: r1Dir, tool_input: { file_path: s01File, content: s01Code } }),
+        { tier: "floor" }
+      );
+      assert.equal(c04Pre.hookSpecificOutput?.permissionDecision, undefined, `C-04: waived custom/* rule does not crash or block runHookStdin: ${JSON.stringify(c04Pre)}`);
+
+      // S-51: MDX <style> block custom declaration rules + fenced code blocks ignored
+      const s51Doc = join(r1Dir, "src", "Guide.mdx");
+      writeFileSync(s51Doc, "<style>\n.card { margin-left: 8px; }\n</style>\n\n```html\n<style>.ex { margin-left: 4px; }</style>\n```\n");
+      const s51Res = checkFile(s51Doc, { tier: "all", config: s01LoadedCfg, stylesheetCustomRules: true });
+      assert.deepEqual(
+        s51Res.active.filter((f) => f.ruleId === "custom/no-ml").map((f) => f.line),
+        [2],
+        "S-51: appendCustomStylesheetFindings scans real MDX <style> blocks and ignores fenced examples"
+      );
+      checkFile(s01File, { tier: "all", config: null });
+      syncCustomRules(null);
+
+      // S-02: cache key includes scanTier, f.full/f.kindPath, and toolBuildStamp includes lib/
+      const s02Dir = mkdtempSync(join(scratch, "r1-s02-"));
+      mkdirSync(join(s02Dir, "src", "stories"), { recursive: true });
+      mkdirSync(join(s02Dir, "src", "components"), { recursive: true });
+      const s02Cache = join(scratch, "r1-s02-cache");
+      writeFileSync(join(s02Dir, "src", "stories", "Btn.tsx"), 'export const Story = () => <button className="bg-red-500">Hi</button>;\n');
+      writeFileSync(join(s02Dir, "src", "components", "Btn.tsx"), 'export const Btn = () => <button className="bg-red-500">Hi</button>;\n');
+      const s02StoryRes = checkTarget(join(s02Dir, "src", "stories", "Btn.tsx"), { tier: "floor", cacheDir: s02Cache });
+      assert.equal(s02StoryRes.active.length, 0, "S-02: story file demotes reflex finding under floor");
+      const s02CompRes = checkTarget(join(s02Dir, "src", "components", "Btn.tsx"), { tier: "floor", cacheDir: s02Cache });
+      assert.equal(s02CompRes.active.length, 0, "S-02: component file cache must not reuse story scanTier:all reflex findings");
+
+      // S-03 & S-04: extractCssRuleBlocks unclosed (/[, escaped \# / \@
+      assert.equal(
+        scanUiContent(".a { width: calc(100% - 10px; }\n.b:focus { outline: none; }\n", "s03.css", { tier: "floor" }).active.length,
+        1,
+        "S-03: unclosed paren with ; recovers for subsequent rule blocks"
+      );
+      assert.equal(
+        scanUiContent(".a { width: calc(100% - 10px }\n.b:focus { outline: none; }\n", "s03-nosemi.css", { tier: "floor" }).active.length,
+        1,
+        "S-03: unclosed paren without ; still closes block cleanly"
+      );
+      const s04Blocks = extractCssRuleBlocks(".foo\\#{ outline: none; }\n.bar\\@{ color: red; }\n.baz:focus { outline: none; }");
+      assert.equal(s04Blocks.length, 3, "S-04: escaped \\# and \\@ before { do not enter interpDepth");
+
+      // S-05: projectMdxAsAstro regex with quotes/braces in JSX expr and import/export
+      const s05Mdx = projectMdxAsAstro('export const r = /[{"}]/;\n\n<Button data-re={/"/} className="focus:outline-none">hi</Button>\n');
+      assert.match(s05Mdx, /<Button[^>]*className="focus:outline-none"/, "S-05: MDX regex literals do not scramble tags or export scanning");
+      assert.equal(
+        scanUiContent('export const r = /[{"}]/;\n\n<Button data-re={/"/} className="focus:outline-none">hi</Button>\n', "s05.mdx", { tier: "floor" }).active.length,
+        1,
+        "S-05: scanUiContent detects Floor violation after MDX regex literals"
+      );
+
+      // S-06: createRelatedFocusIndicatorIndex enforces @media/@supports condition coverage
+      assert.equal(
+        scanUiContent(
+          ".card .btn:focus-visible { outline: none; }\n@media (min-width: 1200px) { .card:focus-within { outline: 2px solid blue; } }\n",
+          "s06-media.css",
+          { tier: "floor" }
+        ).active.length,
+        1,
+        "S-06: gated @media :focus-within does not cover unconditional outline:none"
+      );
+      assert.equal(
+        scanUiContent(
+          "@media (min-width: 1200px) { .card .btn:focus-visible { outline: none; } .card:focus-within { outline: 2px solid blue; } }\n",
+          "s06-same-media.css",
+          { tier: "floor" }
+        ).active.length,
+        0,
+        "S-06: matching @media condition covers related :focus-within"
+      );
+      assert.equal(
+        scanUiContent(
+          ".btn { outline: 2px solid var(--bd); }\n.btn:focus-visible { outline: none; }\n@media (prefers-color-scheme: dark) { .btn:focus-visible { --bd: white; } }\n",
+          "s06-var-media.css",
+          { tier: "floor" }
+        ).active.length,
+        1,
+        "S-06: @media custom prop setter does not cover unconditional outline:none"
+      );
+
+      // S-07: linear scanTwHashVariantSpans on hostile bracket-quote patterns & nested hashes
+      const s07t0 = Date.now();
+      assert.deepEqual(scanTwHashVariantSpans("# " + "![[]".repeat(16000)), []);
+      assert.deepEqual(scanTwHashVariantSpans('[[:x "y"'.repeat(2000)), []);
+      assert.ok(Date.now() - s07t0 < 500, "S-07: scanTwHashVariantSpans stays linear");
+      assert.deepEqual(scanTwHashVariantSpans("foo[:[#x]:"), [[5, 10]]);
+      assert.deepEqual(scanTwHashVariantSpans("group-[:has(#x)]/card:text-red-500"), [[0, 22]]);
+
+      // S-23: runHookStdin vendored globs & trustVendoredMarkers pre-edit/post-edit
+      const s23Dir = mkdtempSync(join(scratch, "r1-s23-"));
+      mkdirSync(join(s23Dir, "src", "vendor"), { recursive: true });
+      writeFileSync(join(s23Dir, "dsaf.config.json"), JSON.stringify({ profile: "strict", vendored: ["src/vendor/**"], trustVendoredMarkers: true }));
+      const s23VendFile = join(s23Dir, "src", "vendor", "Widget.tsx");
+      const s23BadContent = 'export const W = () => <button className="outline-none">x</button>;\n';
+      writeFileSync(s23VendFile, s23BadContent);
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
+        undefined,
+        "S-23: runHookStdin pre-edit demotes vendored config match"
+      );
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent } }), { tier: "floor" }).hookSpecificOutput,
+        undefined,
+        "S-23: runHookStdin post-edit demotes vendored config match"
+      );
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23VendFile, content: s23BadContent } }), { tier: "floor", gateVendored: true }).hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S-23: gateVendored:true still blocks vendored file"
+      );
+      const s23MarkerFile = join(s23Dir, "src", "Gen.tsx");
+      const s23GenContent = "/* @generated */\n" + s23BadContent;
+      writeFileSync(s23MarkerFile, s23BadContent);
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s23Dir, tool_input: { file_path: s23MarkerFile, content: s23GenContent } }), { tier: "floor" }).hookSpecificOutput?.permissionDecision,
+        undefined,
+        "S-23: pre-edit uses proposed content marker under trustVendoredMarkers:true"
+      );
+
+      // S-24: linear runtime on ReDoS inputs (disabled attr spaces & TS metadata spaces)
+      const s24t0 = Date.now();
+      scanUiContent(`.btn:not([aria-disabled=true${" ".repeat(35000)}:hover { color: red; }\n`, "s24-css.css", { tier: "all" });
+      scanUiContent(`export const metadata: Metadata${" ".repeat(30000)}\n<html><head></head></html>\n`, "s24-meta.tsx", { tier: "floor" });
+      assert.ok(Date.now() - s24t0 < 1500, "S-24: adversarial whitespace does not trigger O(N^2) backtracking");
+
+      // S-25: no false positives on ternaries or quoted strings in JSX style={{}}
+      const s25Code = [
+        'import { Button } from "@acme/ui";',
+        'export const A = ({ active, color, rtl, marginLeft }: any) => (',
+        '  <Button style={active ? color : "0px"} />',
+        ');',
+        'export const B = ({ rtl, marginLeft }: any) => (',
+        '  <div dir="rtl" style={{ marginLeft: rtl\n ? marginLeft\n : "0px", content: \'"background: red"\' }} />',
+        ');',
+        'export const C = () => <Button style={{ content: \'"color: red"\' }} />;',
+      ].join("\n");
+      const s25Res = scanUiContent(s25Code, "s25.tsx", { tier: "all", rtl: true });
+      assert.equal(
+        s25Res.active.filter((f) => f.ruleId === "dsaf/no-component-color-override").length,
+        0,
+        "S-25: ternary expr and quoted string inside style={} must not trigger no-component-color-override"
+      );
+      assert.equal(
+        s25Res.active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+        1,
+        "S-25: multiline ternary inside style={{ marginLeft: ... }} reports only the property key once"
+      );
+
+      // S-26: scanCssMotionAndPartReflex inspects all durations in comma-separated list
+      const s26Bad = scanUiContent(":root { --motion-fast: 120ms; }\n.a { transition: opacity 0s, transform 300ms; }\n", "s26.css", { tier: "reflex" });
+      assert.ok(s26Bad.active.some((f) => f.ruleId === "dsaf/motion-raw-timing"), "S-26: second non-zero transition duration triggers motion-raw-timing");
+      const s26Ok = scanUiContent(":root { --motion-fast: 120ms; }\n.a { transition: opacity 0s, transform 1ms; }\n", "s26-ok.css", { tier: "reflex" });
+      assert.ok(!s26Ok.active.some((f) => f.ruleId === "dsaf/motion-raw-timing"), "S-26: <=1ms transitions remain exempt");
+
+      // S-27: hidden / notRendered landmarks & headings skipped
+      const s27Html = '<!doctype html><html lang="en"><head><title>T</title></head><body><main><h1>Top</h1><h3 hidden>H</h3><div aria-hidden="true"><h3>H</h3><nav><ul></ul></nav><nav><ul></ul></nav></div><h3 style="display:none">H</h3></main></body></html>\n';
+      const s27Res = scanUiContent(s27Html, "s27.html", { tier: "all" });
+      assert.equal(
+        s27Res.active.filter((f) => f.ruleId === "dsaf/a11y-heading-order" || f.ruleId === "dsaf/a11y-landmark-main").length,
+        0,
+        "S-27: hidden and aria-hidden headings/navs are skipped"
+      );
+
+      // S-28: Svelte class:outline-none respects companion classes and peer siblings
+      assert.equal(
+        scanUiContent(
+          '<button class="my-ring" class:outline-none={active}>Go</button>\n<style>.my-ring:focus-visible { outline: 2px solid blue; }</style>\n',
+          "s28-companion.svelte",
+          { tier: "floor" }
+        ).counts.floor,
+        0,
+        "S-28: Svelte class:outline-none sees companion class indicator"
+      );
+      assert.equal(
+        scanUiContent(
+          '<div><input class="peer" class:outline-none={active} aria-label="X" /><span class="peer-focus:ring-2" /></div>\n',
+          "s28-peer.svelte",
+          { tier: "floor" }
+        ).counts.floor,
+        0,
+        "S-28: Svelte class:outline-none sees peer sibling indicator"
+      );
+      assert.equal(
+        scanUiContent('<button class:outline-none={active}>Go</button>\n', "s28-bad.svelte", { tier: "floor" }).counts.floor,
+        1,
+        "S-28: naked Svelte class:outline-none still fails Floor"
+      );
+
+      // S-30: stacked relational focus variants push earlier relScope to condPrefixes
+      assert.deepEqual(
+        [...splitTailwindVariants("group-focus:peer-focus:ring-2").condPrefixes],
+        ["group-focus"],
+        "S-30: earlier relational variant preserved in condPrefixes"
+      );
+      assert.equal(
+        scanUiContent('<input aria-label="X" className="peer-focus:outline-none group-focus:peer-focus:ring-2" />\n', "s30-bad.tsx", { tier: "floor" }).counts.floor,
+        1,
+        "S-30: peer-focus removal is NOT covered by group-focus:peer-focus replacement"
+      );
+      assert.equal(
+        scanUiContent('<input aria-label="X" className="group-focus:peer-focus:outline-none group-focus:peer-focus:ring-2" />\n', "s30-ok.tsx", { tier: "floor" }).counts.floor,
+        0,
+        "S-30: identical stacked relational variants match and cover"
+      );
+
+      // S-31: zero-alpha bg-* indicators do not pass outline-none
+      assert.equal(
+        scanUiContent(
+          [
+            '<button className="outline-none focus:bg-red-500/0%">1</button>',
+            '<button className="outline-none focus:bg-red-500/0.0">2</button>',
+            '<button className="outline-none focus:bg-red-500/[.0]">3</button>',
+            '<button className="outline-none focus:bg-[#0000]">4</button>',
+            '<button className="outline-none focus:bg-[rgba(0,0,0,0)]">5</button>',
+            '<button className="outline-none focus:bg-[transparent]">6</button>',
+          ].join("\n"),
+          "s31-bad.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        6,
+        "S-31: transparent and zero-alpha bg-* focus utilities fail Floor"
+      );
+      assert.equal(
+        scanUiContent('<button className="outline-none focus:bg-blue-600/20">Ok</button>\n', "s31-ok.tsx", { tier: "floor" }).counts.floor,
+        0,
+        "S-31: non-zero bg-*/20 passes Floor"
+      );
+
+      // S-32: bare border-* focus color over border-0 border-b
+      assert.equal(
+        analyzeTailwindOutline("outline-none border-0 border-b focus:border-blue-500").naked,
+        false,
+        "S-32: bare focus:border-blue-500 is visible on underlined border-0 border-b"
+      );
+      assert.equal(
+        analyzeTailwindOutline("outline-none border-0 focus:border-blue-500").naked,
+        true,
+        "S-32: bare focus:border-blue-500 with no border width fails Floor"
+      );
+
+      // S-33: video autoplay controls edge cases
+      assert.equal(
+        scanUiContent('<video autoPlay controls={""} src="v.mp4"><track kind="captions" /></video>\n', "s33-empty.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        1,
+        "S-33: controls={\"\"} does not exempt autoplay"
+      );
+      assert.equal(
+        scanUiContent('<template><video autoplay :controls="true" src="/v.mp4"><track kind="captions" /></video></template>\n', "s33-vue.vue", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        0,
+        "S-33: Vue :controls=\"true\" exempts autoplay"
+      );
+      assert.equal(
+        scanUiContent('<video title="İİ" autoplay src="v.mp4#t=0,2"><track src="cap.vtt" kind="captions" /></video>\n', "s33-track.html", { tier: "floor" }).counts.floor,
+        0,
+        "S-33: UTF-16 case expansion and <track src> do not cause false positive"
+      );
+
+      // S-34: Svelte class:list={expr} is not parsed as Astro class:list
+      assert.equal(
+        scanUiContent('<div class:list={items.includes("outline-none")} />\n', "s34.svelte", { tier: "floor" }).counts.floor,
+        0,
+        "S-34: Svelte class:list directive expression ignored"
+      );
+
+      // S-35: unguarded ternary comparison `< ... ? ... : ... > (` is not skipped as TS generic call args
+      assert.equal(
+        scanUiContent('<div className={a < b ? "focus:outline-none" : c > ("focus:ring-2")} />\n', "s35.tsx", { tier: "floor" }).counts.floor,
+        1,
+        "S-35: comparison ternary outside TS generic still reports focus:outline-none"
+      );
+
+      // S-36: enclosingHelperArgs handles parens inside quoted sibling args
+      assert.equal(
+        scanUiContent(
+          'const btn = cva("outline-none", { variants: { v: { a: "focus-visible:ring-2" } }, defaultVariants: { v: "a" } });\nconst x = cn(":)", btn({ v: null }), "focus-visible:ring-4");\n',
+          "s36.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        0,
+        "S-36: cn(\":)\", ...) finds focus-visible:ring-4 sibling despite paren inside string"
+      );
+
+      // S-37: CSS relative color syntax outer alpha=1 masks inner origin alpha=0
+      assert.equal(hasZeroAlphaColor("rgb(from rgb(255 0 0 / 0) r g b / 1)"), false, "S-37: outer alpha 1 is visible");
+      assert.equal(hasZeroAlphaColor("rgb(from rgb(255 0 0 / 1) r g b / 0)"), true, "S-37: outer alpha 0 is invisible");
+
+      // S-38: vwCalcSubtractsGutter evaluates nested calc() math
+      assert.equal(
+        scanUiContent(".a { max-width: calc(100vw - calc(0 * 100px)); }\n.b { max-width: calc(100vw - calc(2rem / 100)); }\n", "s38-bad.css", { tier: "floor" }).counts.floor,
+        2,
+        "S-38: nested calc zero/fractional gutters do not exempt 100vw"
+      );
+      assert.equal(
+        scanUiContent(".c { max-width: calc(100vw - calc(2 * 16px)); }\n", "s38-ok.css", { tier: "floor" }).counts.floor,
+        0,
+        "S-38: >=24px nested product gutter exempts 100vw"
+      );
+
+      // S-39: token-role-mismatch handles double-spaces, newlines, and on-* inverted pairs
+      assert.equal(
+        scanUiContent('<div className="bg-foreground  text-background" />\n<div className="bg-foreground\n  text-background" />\n<button className="bg-on-primary text-primary">Go</button>\n', "s39-ok.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/token-role-mismatch").length,
+        0,
+        "S-39: double-space, newline, and on-* inverted pairs exempt token-role-mismatch"
+      );
+      assert.equal(
+        scanUiContent('<button className="bg-on-primary">Bad</button>\n', "s39-bad.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/token-role-mismatch").length,
+        1,
+        "S-39: unpaired bg-on-primary still fails token-role-mismatch"
+      );
+
+      // S-46: @container headers without style(...) masked against hardcoded-color
+      assert.equal(
+        scanUiContent("@container #fff (min-width: 1px) { .a { color: var(--fg); } }\n", "s46-ok.css", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "S-46: @container name/query without style() does not emit hardcoded-color"
+      );
+      assert.equal(
+        scanUiContent("@container style(color: #ff0000) { .a { color: var(--fg); } }\n", "s46-bad.css", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "S-46: @container style(...) still flags hardcoded hex"
+      );
+
+      // S-81 & S-83: UTF-16 LE BOM decoding in runHookStdin, discoverExternalDsCss, buildProjectCompanionIndex + realpath dedupe
+      const u16Dir = mkdtempSync(join(scratch, "r1-u16-"));
+      const utf16Le = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      const ds1 = join(u16Dir, "ds.css");
+      const ds1Link = join(u16Dir, "ds-link.css");
+      writeFileSync(ds1, utf16Le(".focus-ring:focus-visible { outline: 2px solid #005fcc; }\n"));
+      symlinkSync(ds1, ds1Link);
+      const extBlocks = discoverExternalDsCss(u16Dir, [ds1, ds1Link]);
+      assert.equal(extBlocks.length, 1, "S-83: realpath deduping prevents duplicate external DS blocks and decodes UTF-16 BOM");
+      const compRes = buildProjectCompanionIndex([{ rel: "ds.css", full: ds1 }]);
+      assert.equal(compRes.files, 1);
+      assert.ok(compRes.rows.some(([n]) => n === "focus-ring"), "S-83: companion index decodes UTF-16 LE BOM stylesheet");
+      const u16EditTarget = join(u16Dir, "edit.css");
+      writeFileSync(u16EditTarget, utf16Le(".a:focus { outline: none; }\n"));
+      const u16EditHook = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: u16Dir, tool_input: { file_path: u16EditTarget, old_string: ".a:focus { outline: none; }", new_string: ".b:focus { outline: none; }" } }),
+        { tier: "floor" }
+      );
+      assert.equal(u16EditHook.hookSpecificOutput?.permissionDecision, "deny", "S-81: UTF-16 LE BOM disk file edited cleanly in pre-edit hook");
+      const u16OkHook = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: u16Dir, tool_input: { file_path: u16EditTarget, old_string: ".a:focus { outline: none; }", new_string: ".a:focus-visible { outline: 2px solid #005fcc; }" } }),
+        { tier: "floor" }
+      );
+      assert.equal(u16OkHook.hookSpecificOutput?.permissionDecision, undefined, "S-81: UTF-16 LE BOM disk file edit to compliant CSS succeeds cleanly");
+      const binFile = join(u16Dir, "bad.css");
+      writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      const binHook = runHookStdin(
+        JSON.stringify({ hook_event_name: "PreToolUse", cwd: u16Dir, tool_input: { file_path: binFile, old_string: "a", new_string: "b" } }),
+        { tier: "floor" }
+      );
+      assert.equal(binHook.hookSpecificOutput?.permissionDecision, "deny", "S-81: binary file fails closed in pre-edit hook");
+
+      // S-82: Less #namespace with mixin AND real rule preserves #namespace selector
+      assert.equal(
+        scanUiContent("#ns {\n  .m(@a: 1) { color: @a; }\n  .btn:focus { outline: none; }\n}\n#ns .btn:focus-visible { outline: 2px solid blue; }\n", "s82.less", { tier: "floor" }).counts.floor,
+        0,
+        "S-82: Less #namespace containing real CSS preserves #ns for focus matching"
+      );
+
+      // S-84: multiline template interpolation inside Tailwind/CSS brackets resets bracket depth
+      assert.equal(
+        scanUiContent('const C = styled.div`background: [${x}\ncolor]; color: #123456;`;\n', "s84.tsx", { tier: "reflex" }).active.some((f) => f.ruleId === "dsaf/hardcoded-color"),
+        true,
+        "S-84: multiline ${...} in template handles bracket state without crashing or hiding colors"
+      );
+
+      // S-91: document-order td headers + HTML first-seen attribute precedence
+      const s91Order = scanUiContent(
+        '<!doctype html><html lang="en"><head><title>T</title></head><body><main><table><tr><th id="a">A</th></tr><tr><td headers="m1">1</td></tr><tr><td headers="m2">2</td></tr></table></main></body></html>\n',
+        "s91.html",
+        { tier: "all" }
+      ).active.filter((f) => f.ruleId === "dsaf/a11y-td-headers-attr");
+      assert.deepEqual(
+        s91Order.map((f) => f.message),
+        [s91Order[0]?.message, s91Order[1]?.message].sort(() => 0),
+        "S-91: td headers reports in document order"
+      );
+      assert.ok(String(s91Order[0]?.message || "").includes("m1") && String(s91Order[1]?.message || "").includes("m2"), "S-91: earlier missing header m1 emitted before m2");
+      assert.equal(
+        scanUiContent('<div aria-hidden="true" aria-hidden="false"><h1></h1></div>\n', "s91-html.html", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/a11y-heading-has-content").length,
+        0,
+        "S-91: duplicate HTML attributes follow first-wins semantics"
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <div aria-hidden="true" aria-hidden="false"><h1></h1></div>;\n', "s91-jsx.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/a11y-heading-has-content").length,
+        1,
+        "S-91: duplicate JSX props follow last-wins semantics"
+      );
+
+      // S-92: off-scale-font-size.mjs uses filtered scale for scaleClass (not component var exact match)
+      const fsRule = registeredRules().find((r) => r.meta.id === "dsaf/off-scale-font-size");
+      const fsReports = [];
+      const fsVis = fsRule.create({
+        filePath: "Card.css",
+        scales: {
+          fontSizes: [
+            { name: "--text-sm", value: "12px", px: 12 },
+            { name: "--text-md", value: "16px", px: 16 },
+            { name: "--text-lg", value: "20px", px: 20 },
+            { name: "--card-font-size", value: "13px", px: 13 },
+          ],
+        },
+        report: (rep) => fsReports.push(rep),
+      });
+      fsVis.declaration({ property: "font-size", value: "13px", line: 3 });
+      assert.equal(fsReports.length, 1);
+      assert.equal(fsReports[0].scale?.scaleClass, "near", "S-92: component font-size var excluded from reported scaleClass");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

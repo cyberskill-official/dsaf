@@ -23,6 +23,14 @@ const MAX_TOKEN_DEPTH = 64;
 const MAX_MODE_SYNTH = 100_000;
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
+function stripBom(str) {
+  return String(str || "").replace(/^\uFEFF/, "");
+}
+
+function parseJsonText(rawText) {
+  return JSON.parse(stripBom(rawText));
+}
+
 function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSymlink = false } = {}) {
   const abs = resolve(filePath);
   let lst;
@@ -37,7 +45,7 @@ function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSyml
   if (lst.size > maxBytes) {
     throw new Error(`${label} file exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${lst.size} bytes): ${abs}`);
   }
-  return JSON.parse(readFileSync(abs, "utf8"));
+  return parseJsonText(readFileSync(abs, "utf8"));
 }
 
 function normalizeKey(rawKey) {
@@ -89,10 +97,56 @@ function formatRgbaHexOrStr(rgba) {
 
 const CSS_COLOR_FN_SPACES = new Set(["display-p3", "display-p3-linear", "srgb-linear", "a98-rgb", "prophoto-rgb", "rec2020", "xyz", "xyz-d50", "xyz-d65"]);
 
-function cssColorFnToNormalized(s) {
+function formatSpaceColorNormalized(sp) {
+  if (!sp) return null;
+  const alpha = Number.isNaN(sp.alpha) ? 0 : Math.max(0, Math.min(1, sp.alpha));
+  const c0 = Number.isNaN(sp.comps[0]) ? 0 : sp.comps[0];
+  const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
+  const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
+  const rawCs = String(sp.cs || "").toLowerCase();
+  const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
+  const fmtFull = (n) => {
+    const v = Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : 0;
+    return String(v);
+  };
+  const fmtNum = (n) => {
+    const v = Number(n.toFixed(4));
+    return String(Object.is(v, -0) ? 0 : v);
+  };
+  const roundedA = Number(alpha.toFixed(4));
+  const aSuf = Math.abs(roundedA - 1) <= 1e-6 ? "" : ` / ${roundedA}`;
+  if (cs === "oklch" || cs === "oklab") {
+    const normOk = okColorFuncToHex(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+    if (normOk) return normOk;
+  } else if (cs === "lab" || cs === "lch" || cs === "hwb") {
+    const normLab = labLchHwbFuncToNormalized(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+    if (normLab) return normLab;
+  } else if (CSS_COLOR_FN_SPACES.has(cs)) {
+    const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
+    if (inGamut) return formatRgbaHexOrStr(inGamut);
+    return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+  } else if (cs === "srgb") {
+    if ([c0, c1, c2].every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
+      return formatRgbaHexOrStr([
+        Math.round(Math.max(0, Math.min(1, c0)) * 255),
+        Math.round(Math.max(0, Math.min(1, c1)) * 255),
+        Math.round(Math.max(0, Math.min(1, c2)) * 255),
+        alpha,
+      ]);
+    }
+    return normalizeCssNumberString(`color(srgb ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+  }
+  return null;
+}
+
+function cssColorFnToNormalized(s, mode = null) {
   const raw = String(s || "").trim();
   const outer = /^color\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (outer?.fn === "color") {
+    if (/^from\s+/i.test(outer.body)) {
+      const sp = parseCssColorToSpaceColor(raw, mode);
+      return sp ? formatSpaceColorNormalized(sp) : null;
+    }
     const slashParts = splitCssTopLevel(outer.body, "/");
     if (slashParts.length <= 2) {
       const mainToks = splitCssTopLevelSpaces(slashParts[0]);
@@ -149,15 +203,20 @@ function cssColorFnToNormalized(s) {
       }
     }
   }
-  if (/^(?:hwb|lab|lch)\(/i.test(raw)) {
-    return labLchHwbFuncToNormalized(raw);
+  if (/^(?:hwb|lab|lch)\s*\(/i.test(raw)) {
+    return labLchHwbFuncToNormalized(raw, mode);
   }
   return null;
 }
 
-function labLchHwbFuncToNormalized(s) {
-  const outer = /^(?:hwb|lab|lch)\s*\(/i.test(String(s || "").trim()) ? parseOuterCssFunction(s) : null;
+function labLchHwbFuncToNormalized(s, mode = null) {
+  const raw = String(s || "").trim();
+  const outer = /^(?:hwb|lab|lch)\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (!outer || !/^(?:hwb|lab|lch)$/.test(outer.fn)) return null;
+  if (/^from\s+/i.test(outer.body)) {
+    const sp = parseCssColorToSpaceColor(raw, mode);
+    return sp ? formatSpaceColorNormalized(sp) : null;
+  }
   const kind = outer.fn;
   const slashParts = splitCssTopLevel(outer.body, "/");
   if (slashParts.length > 2) return null;
@@ -222,19 +281,24 @@ function labLchHwbFuncToNormalized(s) {
   return `hwb(${fmtNum(normH)} ${fmtNum(w)} ${fmtNum(b)}${alphaSuffix})`;
 }
 
-function rgbFuncToHex(s) {
+function rgbFuncToHex(s, mode = null) {
   if (!/^rgba?\(/i.test(String(s || "").trim())) return null;
-  return formatRgbaHexOrStr(parseCssColorToRgba(s));
+  return formatRgbaHexOrStr(parseCssColorToRgba(s, mode));
 }
 
-function hslFuncToHex(s) {
+function hslFuncToHex(s, mode = null) {
   if (!/^hsla?\(/i.test(String(s || "").trim())) return null;
-  return formatRgbaHexOrStr(parseCssColorToRgba(s));
+  return formatRgbaHexOrStr(parseCssColorToRgba(s, mode));
 }
 
-function okColorFuncToHex(s) {
-  const outer = /^(?:oklab|oklch)\s*\(/i.test(String(s || "").trim()) ? parseOuterCssFunction(s) : null;
+function okColorFuncToHex(s, mode = null) {
+  const raw = String(s || "").trim();
+  const outer = /^(?:oklab|oklch)\s*\(/i.test(raw) ? parseOuterCssFunction(raw) : null;
   if (!outer || (outer.fn !== "oklab" && outer.fn !== "oklch")) return null;
+  if (/^from\s+/i.test(outer.body)) {
+    const sp = parseCssColorToSpaceColor(raw, mode);
+    return sp ? formatSpaceColorNormalized(sp) : null;
+  }
   const kind = outer.fn;
   const slashParts = splitCssTopLevel(outer.body, "/");
   if (slashParts.length > 2) return null;
@@ -507,8 +571,19 @@ function normalizeValue(val, mode = null, recDepth = 0) {
     if (val.length === 4 && val.every((n) => typeof n === "number" && Number.isFinite(n))) {
       return `cubic-bezier(${val.map((n) => String(Number(n.toFixed(4)))).join(", ")})`;
     }
-    if (val.length > 0 && val.every(isShadowTokenObj)) {
-      return val.map((item) => normalizeValue(item, mode, recDepth + 1)).join(", ");
+    const isShadowArrayItem = (item) =>
+      isShadowTokenObj(item) || (typeof item === "string" && looksLikeShadow(item));
+    if (val.length > 0 && val.every(isShadowArrayItem)) {
+      return val
+        .map((item) => {
+          if (typeof item === "string") {
+            const norm = normalizeValue(item, mode, recDepth + 1) ?? item;
+            return normalizeShadowString(norm, mode);
+          }
+          return normalizeValue(item, mode, recDepth + 1);
+        })
+        .filter(Boolean)
+        .join(", ");
     }
     if (val.length > 0 && val.every((x) => typeof x === "string" && x.trim().length > 0)) {
       return normalizeCssNumberString(
@@ -707,49 +782,12 @@ function normalizeValue(val, mode = null, recDepth = 0) {
       if (normL) return normL;
     }
     const sp = parseCssColorToSpaceColor(s, mode);
-    if (sp) {
-      const alpha = Number.isNaN(sp.alpha) ? 0 : Math.max(0, Math.min(1, sp.alpha));
-      const c0 = Number.isNaN(sp.comps[0]) ? 0 : sp.comps[0];
-      const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
-      const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
-      const rawCs = String(sp.cs || "").toLowerCase();
-      const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
-      const fmtFull = (n) => {
-        const v = Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : 0;
-        return String(v);
-      };
-      const fmtNum = (n) => {
-        const v = Number(n.toFixed(4));
-        return String(Object.is(v, -0) ? 0 : v);
-      };
-      const roundedA = Number(alpha.toFixed(4));
-      const aSuf = Math.abs(roundedA - 1) <= 1e-6 ? "" : ` / ${roundedA}`;
-      if (cs === "oklch" || cs === "oklab") {
-        const normOk = okColorFuncToHex(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
-        if (normOk) return normOk;
-      } else if (cs === "lab" || cs === "lch" || cs === "hwb") {
-        const normLab = labLchHwbFuncToNormalized(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
-        if (normLab) return normLab;
-      } else if (CSS_COLOR_FN_SPACES.has(cs)) {
-        const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
-        if (inGamut) return formatRgbaHexOrStr(inGamut);
-        return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
-      } else if (cs === "srgb") {
-        if ([c0, c1, c2].every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
-          return formatRgbaHexOrStr([
-            Math.round(Math.max(0, Math.min(1, c0)) * 255),
-            Math.round(Math.max(0, Math.min(1, c1)) * 255),
-            Math.round(Math.max(0, Math.min(1, c2)) * 255),
-            alpha,
-          ]);
-        }
-        return normalizeCssNumberString(`color(srgb ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
-      }
-    }
+    const normSp = formatSpaceColorNormalized(sp);
+    if (normSp) return normSp;
     const mixRgba = parseCssColorToRgba(s, mode);
     if (mixRgba) return formatRgbaHexOrStr(mixRgba);
   }
-  const rgbHex = rgbFuncToHex(s) || hslFuncToHex(s) || okColorFuncToHex(s) || cssColorFnToNormalized(s);
+  const rgbHex = rgbFuncToHex(s, mode) || hslFuncToHex(s, mode) || okColorFuncToHex(s, mode) || cssColorFnToNormalized(s, mode);
   if (rgbHex) return rgbHex;
   if (/^#[0-9a-f]{3}$/i.test(s)) {
     return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
@@ -1688,6 +1726,31 @@ function propagateModeAffectedTokens(out, aliases, composites) {
   }
   const modeDetector = buildStructuralModeDetector(rawPathSegs, explicitKeyModes, allModePrefixes, allCanonKeys);
   const hasExplicitModeKey = (k) => Boolean(modeDetector.findKeyModeHit(k, true));
+  const isModePinnedPointer = (refStr) => {
+    if (typeof refStr !== "string") return false;
+    const s = refStr.trim();
+    if (!s.startsWith("#/")) return false;
+    const rawSegs = s
+      .slice(2)
+      .split("/")
+      .filter(Boolean)
+      .map((seg) => seg.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const extIdx = rawSegs.findIndex((seg) => seg === "$extensions" || seg === "extensions");
+    if (
+      extIdx > 0 &&
+      rawSegs[extIdx + 1] &&
+      /^(?:mode|modes|com\.figma\.modes?|org\.designtokens\.mode)$/i.test(rawSegs[extIdx + 1]) &&
+      Boolean(rawSegs[extIdx + 2])
+    ) {
+      return true;
+    }
+    const cutIdx = rawSegs.findIndex(
+      (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
+    );
+    const baseSegs = (cutIdx > 0 ? rawSegs.slice(0, cutIdx) : rawSegs).filter((seg) => seg !== "$root");
+    const splitBase = splitRawPathSegs(baseSegs);
+    return splitBase.length > 0 && Boolean(modeDetector.findInRawSegs(splitBase, true));
+  };
   for (const [k, target] of [...aliases.entries()]) {
     const m = /^(light|dark)\.(.+)$/i.exec(k);
     if (!m) continue;
@@ -1715,8 +1778,10 @@ function propagateModeAffectedTokens(out, aliases, composites) {
         if (seen.has(item)) return;
         seen.add(item);
         if (typeof item.$ref === "string") {
-          const ptr = resolvePointerBaseKey(item.$ref);
-          if (ptr) refs.push(ptr);
+          if (!isModePinnedPointer(item.$ref)) {
+            const ptr = resolvePointerBaseKey(item.$ref);
+            if (ptr) refs.push(ptr);
+          }
         }
         for (const [ck2, cv2] of Object.entries(item)) {
           if (ck2 !== "$ref" && !DANGEROUS_OBJ_KEYS.has(ck2)) walk(cv2, depth + 1);
@@ -1799,11 +1864,12 @@ function propagateModeAffectedTokens(out, aliases, composites) {
   };
   for (const [k, target] of aliases.entries()) {
     if (hasExplicitModeKey(k)) continue;
+    if (pointerRefs?.has(k) && isModePinnedPointer(pointerRefs.get(k))) continue;
     addRevDep(canonKey(target), { kind: "alias", k, ck: canonKey(k), target });
   }
   if (pointerRefs) {
     for (const [k, rawPtr] of pointerRefs.entries()) {
-      if (hasExplicitModeKey(k)) continue;
+      if (hasExplicitModeKey(k) || isModePinnedPointer(rawPtr)) continue;
       const basePtr = resolvePointerBaseKey(rawPtr);
       if (basePtr) addRevDep(canonKey(basePtr), { kind: "ptr", k, ck: canonKey(k), rawPtr });
     }
@@ -2126,7 +2192,12 @@ function flattenGenericTokens(
       v.length > 0 &&
       (v.every((x) => typeof x === "string" && x.trim().length > 0) ||
         v.every((x) => typeof x === "number" && Number.isFinite(x)) ||
-        v.every((x) => isShadowTokenObj(x) || (x && typeof x === "object" && !Array.isArray(x) && containsTokenRef(x))))
+        v.every(
+          (x) =>
+            isShadowTokenObj(x) ||
+            (typeof x === "string" && (looksLikeShadow(x) || /\{[^}]+\}/.test(x))) ||
+            (x && typeof x === "object" && !Array.isArray(x) && containsTokenRef(x))
+        ))
     ) {
       const key = normalizeKey([...prefix, k].join("."));
       if (key) {
@@ -2391,6 +2462,17 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return found;
   };
 
+  const makeSafeLdSentinel = (text, base = "\u0001LD") => {
+    let tag = base;
+    let n = 0;
+    const s = String(text || "");
+    while (s.includes(`${tag}:`)) {
+      tag = `${base}_${++n}`;
+    }
+    const re = new RegExp(`${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)\u0001`, "g");
+    return { format: (idx) => `${tag}:${idx}\u0001`, re };
+  };
+
   const substituteRefs = (rawVal, nextStack, modeHintKey, reqMode = null) => {
     if (++expansionSteps > MAX_EXPANSION_STEPS) return rawVal;
     if (typeof rawVal === "string") {
@@ -2430,6 +2512,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
         const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
         const strippedHint = modeHintKey ? String(modeHintKey).replace(/^(?:light|dark)\./i, "") : "";
+        const ldSentinel = makeSafeLdSentinel(effRawVal);
         const ldReplacements = [];
         const skeleton = mapEmbeddedLightDark(effRawVal, (branchExpr, bMode) => {
           const effMode = existingMode === "light" || existingMode === "dark" ? existingMode : bMode;
@@ -2441,14 +2524,16 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           const res = substituteRefs(branchExpr, branchStack, effHint, effMode);
           const idx = ldReplacements.length;
           ldReplacements.push(String(res ?? branchExpr));
-          return `\u0001LD:${idx}\u0001`;
+          return ldSentinel.format(idx);
         });
         const outerResolved = boundedReplaceRefs(skeleton, modeHintKey, reqLdMode);
         if (outerResolved === null) return effRawVal;
         let finalLen = outerResolved.length;
         let ldAborted = false;
-        const joined = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (full, idx) => {
-          const seg = ldReplacements[Number(idx)];
+        const joined = outerResolved.replace(ldSentinel.re, (full, idx) => {
+          const idxNum = Number(idx);
+          if (!hasOwn(ldReplacements, idxNum)) return full;
+          const seg = ldReplacements[idxNum];
           finalLen += seg.length - full.length;
           if (finalLen > MAX_EXPANDED_LEN) {
             ldAborted = true;
@@ -2565,6 +2650,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
       const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
       const strippedHint = modeHintKey ? String(modeHintKey).replace(/^(?:light|dark)\./i, "") : "";
+      const ldSentinel = makeSafeLdSentinel(effStr);
       const ldReplacements = [];
       const skeleton = mapEmbeddedLightDark(effStr, (branchExpr, bMode) => {
         const effMode = existingMode === "light" || existingMode === "dark" ? existingMode : bMode;
@@ -2576,14 +2662,16 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const res = resolveCssVarsInComposite(branchExpr, branchStack, effHint, effMode);
         const idx = ldReplacements.length;
         ldReplacements.push(String(res ?? branchExpr));
-        return `\u0001LD:${idx}\u0001`;
+        return ldSentinel.format(idx);
       });
       const MAX_COMP_LEN = 32_768;
       const outerResolved = resolveLinearCssVars(skeleton, nextStack, modeHintKey, reqLdMode);
       let totalLen = 0;
       let capped = false;
-      const expanded = outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => {
-        const rep = ldReplacements[Number(idx)] ?? "";
+      const expanded = outerResolved.replace(ldSentinel.re, (full, idx) => {
+        const idxNum = Number(idx);
+        if (!hasOwn(ldReplacements, idxNum)) return full;
+        const rep = ldReplacements[idxNum];
         if (capped) return "";
         if (totalLen + rep.length > MAX_COMP_LEN) {
           capped = true;
@@ -3676,6 +3764,20 @@ function canonFsPath(p) {
   }
 }
 
+function findSymlinkRoot(dirPath) {
+  let cur = resolve(dirPath);
+  let root = null;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    try {
+      if (dirname(parent) !== parent && lstatSync(cur).isSymbolicLink()) root = parent;
+    } catch {}
+    cur = parent;
+  }
+  return root;
+}
+
 export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options = {}) {
   const abs = resolve(tokensArg);
   if (!existsSync(abs)) throw new Error(`Tokens target not found: ${abs}`);
@@ -3698,15 +3800,22 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     if (lst.isSymbolicLink()) throw new Error(`Refusing symlink tokens target: ${abs}`);
     throw new Error(`Tokens target not found: ${abs}`);
   }
-  if (lst.isSymbolicLink()) {
-    const allowedRoot = findGitRoot(dirname(abs)) || dirname(abs);
+  if (lst.isSymbolicLink() && !st.isDirectory()) {
+    throw new Error(`Refusing symlink tokens target: ${abs}`);
+  }
+  const absDir = st.isDirectory() ? abs : dirname(abs);
+  const symRoot = findSymlinkRoot(absDir);
+  if (lst.isSymbolicLink() || symRoot) {
+    const allowedRoot = findGitRoot(symRoot || dirname(abs)) || (symRoot || dirname(abs));
     let realAbs = null;
+    let realAllowed = null;
     try {
-      realAbs = realpathSync(abs);
+      realAbs = (realpathSync.native || realpathSync)(abs);
+      realAllowed = (realpathSync.native || realpathSync)(allowedRoot);
     } catch {
       realAbs = null;
     }
-    if (!st.isDirectory() || !realAbs || !isWithinRoot(realAbs, realpathSync(allowedRoot))) {
+    if (!realAbs || !realAllowed || !isWithinRoot(realAbs, realAllowed)) {
       throw new Error(`Refusing symlink tokens target: ${abs}`);
     }
   }
@@ -3946,7 +4055,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           ) {
             try {
               if (statSync(full).size > 10_000_000) continue;
-              const rawTokJson = readFileSync(full, "utf8");
+              const rawTokJson = stripBom(readFileSync(full, "utf8"));
               const ev = hasDesignTokenEvidence(rawTokJson);
               if (!(isSoftAuth ? ev.dtcg : ev.valid)) continue;
               const parsed = JSON.parse(rawTokJson);
@@ -3955,7 +4064,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
             } catch {}
           } else if (!jsonOnly && (low.endsWith(".css") || low.endsWith(".scss"))) {
             try {
-              if (statSync(full).size <= 10_000_000) cssTexts.push(readFileSync(full, "utf8"));
+              if (statSync(full).size <= 10_000_000) cssTexts.push(stripBom(readFileSync(full, "utf8")));
             } catch {}
           }
         }
@@ -3981,7 +4090,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   } else if (abs.toLowerCase().endsWith(".json")) {
     const absSt = statSync(abs);
     if (absSt.size > 10_000_000) throw new Error(`Tokens JSON exceeds 10 MB limit (${absSt.size} bytes): ${abs}`);
-    const json = JSON.parse(readFileSync(abs, "utf8"));
+    const json = parseJsonText(readFileSync(abs, "utf8"));
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
@@ -4035,7 +4144,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
         if (tLow.endsWith(".json")) {
           try {
             if (targetStat.size <= 10_000_000) {
-              const parsedTarget = JSON.parse(readFileSync(resolvedTarget, "utf8"));
+              const parsedTarget = parseJsonText(readFileSync(resolvedTarget, "utf8"));
               if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
                 queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
               }
@@ -4043,7 +4152,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           } catch {}
         } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
           try {
-            if (targetStat.size <= 10_000_000) cssTexts.push(readFileSync(resolvedTarget, "utf8"));
+            if (targetStat.size <= 10_000_000) cssTexts.push(stripBom(readFileSync(resolvedTarget, "utf8")));
           } catch {}
         }
       }
@@ -4074,7 +4183,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           const pSt = statSync(p);
           if (pSt.isFile() && pSt.size <= 10_000_000 && !canonExcludes.has(canonFsPath(p))) {
             try {
-              queueTokenJson(JSON.parse(readFileSync(p, "utf8")), df.file, p);
+              queueTokenJson(parseJsonText(readFileSync(p, "utf8")), df.file, p);
             } catch {}
           }
         }
@@ -4084,7 +4193,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     }
   } else if (!canonExcludes.has(canonFsPath(abs))) {
     if (st.size > 10_000_000) throw new Error(`CSS/SCSS file exceeds 10 MB limit (${st.size} bytes): ${abs}`);
-    cssTexts.push(readFileSync(abs, "utf8"));
+    cssTexts.push(stripBom(readFileSync(abs, "utf8")));
   }
 
   // Pass 1: collect mode-local paths before cross-file $extends so mode-local refs stay bound to source mode
@@ -4554,7 +4663,7 @@ export function scanCodeConnect(codeConnectDir) {
     let txt;
     try {
       if (statSync(full).size > 5_000_000) return;
-      txt = readFileSync(full, "utf8");
+      txt = stripBom(readFileSync(full, "utf8"));
     } catch {
       return;
     }
@@ -4754,8 +4863,8 @@ export function scanCodeConnect(codeConnectDir) {
       }
     }
 
-    if (/\.figma\.batch\.(ts|tsx|js|jsx)$/i.test(full)) {
-      const jsonPath = full.replace(/\.(ts|tsx|js|jsx)$/i, ".json");
+    if (/\.figma\.batch\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(full)) {
+      const jsonPath = full.replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, ".json");
       let jsonLst = null;
       try {
         jsonLst = lstatSync(jsonPath);
@@ -4771,7 +4880,7 @@ export function scanCodeConnect(codeConnectDir) {
         }
         if (realBatchJson && isWithinRoot(realBatchJson, rootBoundary)) {
           try {
-            const batchData = JSON.parse(readFileSync(realBatchJson, "utf8"));
+            const batchData = parseJsonText(readFileSync(realBatchJson, "utf8"));
             const items = Array.isArray(batchData) ? batchData : Array.isArray(batchData?.components) ? batchData.components : [];
             for (const item of items) {
               const name = typeof item === "string" ? item : item?.component || item?.name || item?.id;
@@ -5119,19 +5228,6 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
     if (!existsSync(abs)) throw new Error(`DESIGN.md target not found: ${abs}`);
     const st = statSync(abs);
     let resolvedFile = abs;
-    const findSymlinkRoot = (dirPath) => {
-      let cur = resolve(dirPath);
-      let root = null;
-      while (true) {
-        const parent = dirname(cur);
-        if (parent === cur) break;
-        try {
-          if (dirname(parent) !== parent && lstatSync(cur).isSymbolicLink()) root = parent;
-        } catch {}
-        cur = parent;
-      }
-      return root;
-    };
     const absDir = st.isDirectory() ? abs : dirname(abs);
     const symRoot = findSymlinkRoot(absDir);
     let symDirRoot = symRoot ? findGitRoot(symRoot) || symRoot : findGitRoot(absDir) || absDir;
@@ -5189,13 +5285,43 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
   return null;
 }
 
+const COLOR_META_KEY_RE = /^\$?(?:description|desc|notes?|comment|usage|label|name|title|type|role|deprecated|extensions|aliases?)$/i;
+
 function flattenDesignMdSection(obj, prefix = "", out = []) {
-  if (!obj || typeof obj !== "object") return out;
-  if (Array.isArray(obj)) return out;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
   for (const [k, v] of Object.entries(obj)) {
-    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    if (DANGEROUS_OBJ_KEYS.has(k) || COLOR_META_KEY_RE.test(k)) continue;
     const nextPath = prefix ? `${prefix}.${k}` : k;
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      if (isW3cStructuredValueObj(v)) {
+        out.push({ rawKey: nextPath, value: v });
+        continue;
+      }
+      if (hasOwn(v, "$value") || hasOwn(v, "value")) {
+        const unwrapped = hasOwn(v, "$value") ? v.$value : v.value;
+        if (unwrapped !== null && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
+          if (isW3cStructuredValueObj(unwrapped)) {
+            out.push({ rawKey: nextPath, value: unwrapped });
+          } else {
+            flattenDesignMdSection(unwrapped, nextPath, out);
+          }
+        } else if (unwrapped !== undefined && unwrapped !== null && String(unwrapped).trim() !== "") {
+          out.push({ rawKey: nextPath, value: String(unwrapped) });
+        }
+        for (const [sk, sv] of Object.entries(v)) {
+          if (
+            DANGEROUS_OBJ_KEYS.has(sk) ||
+            COLOR_META_KEY_RE.test(sk) ||
+            sk === "$value" ||
+            sk === "value" ||
+            sk.startsWith("$")
+          ) {
+            continue;
+          }
+          flattenDesignMdSection({ [sk]: sv }, nextPath, out);
+        }
+        continue;
+      }
       flattenDesignMdSection(v, nextPath, out);
     } else if (v !== undefined && v !== null && String(v).trim() !== "") {
       out.push({ rawKey: nextPath, value: String(v) });
@@ -5342,6 +5468,22 @@ function computeDesignMdDrift({
   const matchedShippedKeys = new Set();
   const missingInCode = [];
   const valueMismatches = [];
+  const seenMissingCanons = new Set();
+  const toMissingCanon = (rawKey, pref) => {
+    const ck = canonKey(normalizeKey(rawKey));
+    if (!ck) return "";
+    const { mode, rest } = splitLeadingModeKey(ck);
+    let bare = ck;
+    if (pref && ck.startsWith(`${pref}.`)) bare = ck.slice(pref.length + 1);
+    else if (pref && mode && rest.startsWith(`${pref}.`)) bare = `${mode}.${rest.slice(pref.length + 1)}`;
+    return bare.replace(/^light\./, "");
+  };
+  const seedMatchedCanon = (hitKey, pref) => {
+    const c1 = toMissingCanon(hitKey, pref);
+    if (c1) seenMissingCanons.add(c1);
+    const c2 = toMissingCanon(hitKey, null);
+    if (c2) seenMissingCanons.add(c2);
+  };
   let matchedCount = 0;
 
   for (const dm of dmEntries) {
@@ -5356,9 +5498,18 @@ function computeDesignMdDrift({
     const shipHit = findHit(shippedLookup);
     const figHit = findHit(figmaLookup);
 
-    if (defHit) matchedDefinedKeys.add(defHit.key);
-    if (shipHit) matchedShippedKeys.add(shipHit.key);
-    if (figHit) matchedFigmaKeys.add(figHit.key);
+    if (defHit) {
+      matchedDefinedKeys.add(defHit.key);
+      seedMatchedCanon(defHit.key, definedPrefix);
+    }
+    if (shipHit) {
+      matchedShippedKeys.add(shipHit.key);
+      seedMatchedCanon(shipHit.key, shippedPrefix || definedPrefix);
+    }
+    if (figHit) {
+      matchedFigmaKeys.add(figHit.key);
+      seedMatchedCanon(figHit.key, figmaPrefix);
+    }
 
     if (!defHit && !shipHit) {
       missingInCode.push({
@@ -5397,17 +5548,12 @@ function computeDesignMdDrift({
   }
 
   const missingInDesignMd = [];
-  const seenMissingCanons = new Set();
   const recordMissingFromDm = (rawKey, val, source, pref) => {
     const ck = canonKey(normalizeKey(rawKey));
     if (!ck || /(?:^|\.)(?:primitives?|palettes?)(?:\.|$)/i.test(ck)) return;
     if (!isComparableColorRadiusSpacingKey(ck, val)) return;
-    const { mode, rest } = splitLeadingModeKey(ck);
-    let bare = ck;
-    if (pref && ck.startsWith(`${pref}.`)) bare = ck.slice(pref.length + 1);
-    else if (pref && mode && rest.startsWith(`${pref}.`)) bare = `${mode}.${rest.slice(pref.length + 1)}`;
-    const dedup = bare.replace(/^light\./, "");
-    if (seenMissingCanons.has(dedup)) return;
+    const dedup = toMissingCanon(ck, pref);
+    if (!dedup || seenMissingCanons.has(dedup)) return;
     seenMissingCanons.add(dedup);
     missingInDesignMd.push({ key: ck, value: val, source });
   };
@@ -5508,31 +5654,37 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     : null;
   const noModeDtcg = dtcgOnlyDefined ? stripLeadingModeMap(dtcgOnlyDefined) : null;
   const noModeCss = cssOnlyDefined ? stripLeadingModeMap(cssOnlyDefined) : null;
-  const mixedDefinedPrefix = hasDtcgMix
-    ? verifyPrefixOverlap(
-        detectDominantPrefix(cssOnlyDefined, figma.variables) ||
-          detectDominantPrefix(noModeCss, noModeFigma) ||
-          detectDominantPrefix(noModeCss, figma.variables) ||
-          detectDominantPrefix(cssOnlyDefined, dtcgOnlyDefined) ||
-          detectDominantPrefix(noModeCss, noModeDtcg),
-        cssOnlyDefined,
-        [figma.variables, noModeFigma, dtcgOnlyDefined, noModeDtcg]
-      ) ||
-      verifyPrefixOverlap(
-        detectDominantPrefix(dtcgOnlyDefined, figma.variables) ||
-          detectDominantPrefix(noModeDtcg, noModeFigma) ||
-          detectDominantPrefix(noModeDtcg, figma.variables),
-        dtcgOnlyDefined,
-        [figma.variables, noModeFigma, cssOnlyDefined, noModeCss]
-      )
-    : null;
+  const detectDefinedPrefixForOpts = (dpOpts) => {
+    const mixed = hasDtcgMix
+      ? verifyPrefixOverlap(
+          detectDominantPrefix(cssOnlyDefined, figma.variables, dpOpts) ||
+            detectDominantPrefix(noModeCss, noModeFigma, dpOpts) ||
+            detectDominantPrefix(noModeCss, figma.variables, dpOpts) ||
+            detectDominantPrefix(cssOnlyDefined, dtcgOnlyDefined, dpOpts) ||
+            detectDominantPrefix(noModeCss, noModeDtcg, dpOpts),
+          cssOnlyDefined,
+          [figma.variables, noModeFigma, dtcgOnlyDefined, noModeDtcg]
+        ) ||
+        verifyPrefixOverlap(
+          detectDominantPrefix(dtcgOnlyDefined, figma.variables, dpOpts) ||
+            detectDominantPrefix(noModeDtcg, noModeFigma, dpOpts) ||
+            detectDominantPrefix(noModeDtcg, figma.variables, dpOpts),
+          dtcgOnlyDefined,
+          [figma.variables, noModeFigma, cssOnlyDefined, noModeCss]
+        )
+      : null;
+    return (
+      verifyPrefixOverlap(detectDominantPrefix(defined, figma.variables, dpOpts), defined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(defined, noModeFigma, dpOpts), defined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeFigma, dpOpts), noModeDefined, [figma.variables, noModeFigma]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, figma.variables, dpOpts), noModeDefined, [figma.variables, noModeFigma]) ||
+      mixed
+    );
+  };
   let definedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, figma.variables), defined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, noModeFigma), defined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeFigma), noModeDefined, [figma.variables, noModeFigma]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, figma.variables), noModeDefined, [figma.variables, noModeFigma]) ||
-    mixedDefinedPrefix;
+    detectDefinedPrefixForOpts(undefined) ||
+    detectDefinedPrefixForOpts({ allowWrapperPrefixes: true });
   if (!definedPrefix && !explicitPrefix) {
     for (const dpOpts of [undefined, { allowWrapperPrefixes: true }]) {
       const candDef =
@@ -5840,12 +5992,15 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       detectShippedPrefixForOpts({ allowWrapperPrefixes: true }) ||
       definedPrefix;
     detectedShippedPrefix = shippedPrefix || null;
+    const detectDefinedVsShippedForOpts = (dpOpts) =>
+      verifyPrefixOverlap(detectDominantPrefix(defined, shippedCanonMap, dpOpts), defined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(defined, noModeShipped, dpOpts), defined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedCanonMap, dpOpts), noModeDefined, [shippedCanonMap, noModeShipped]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShipped, dpOpts), noModeDefined, [shippedCanonMap, noModeShipped]);
     const definedVsShippedPrefix =
       definedPrefix ||
-      verifyPrefixOverlap(detectDominantPrefix(defined, shippedCanonMap), defined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(defined, noModeShipped), defined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedCanonMap), noModeDefined, [shippedCanonMap, noModeShipped]) ||
-      verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShipped), noModeDefined, [shippedCanonMap, noModeShipped]);
+      detectDefinedVsShippedForOpts(undefined) ||
+      detectDefinedVsShippedForOpts({ allowWrapperPrefixes: true });
     const stripPrefAfterMode = (k, pref) => {
       if (!pref || !k) return null;
       const prefDot = `${pref}.`;
@@ -5883,7 +6038,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     const noLightDefinedMap = new Map([...defined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv]));
     const noLightDefinedPrefix =
       definedVsShippedPrefix ||
-      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap), noLightDefinedMap, [shippedCanonMap]);
+      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap), noLightDefinedMap, [shippedCanonMap]) ||
+      verifyPrefixOverlap(detectDominantPrefix(noLightDefinedMap, shippedCanonMap, { allowWrapperPrefixes: true }), noLightDefinedMap, [shippedCanonMap]);
     const seenDefined = new Set();
     const shippedPairs = [...allResolvedPairs].sort(
       (a, b) => Number(isNonDefaultModeKey(a.figmaKey)) - Number(isNonDefaultModeKey(b.figmaKey))
@@ -6201,33 +6357,39 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     if (mode && rest.startsWith(prefDot)) return `${mode}.${rest.slice(prefDot.length)}`;
     return null;
   };
+  const detectShippedDirectForOpts = (dpOpts) =>
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, defined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDefined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDefined, dpOpts), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDefined, dpOpts), noModeShippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    (dtcgOnlyDefined
+      ? verifyPrefixOverlap(detectDominantPrefix(shippedUnique, dtcgOnlyDefined, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDtcg, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDtcg, dpOpts), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDtcg, dpOpts), noModeShippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg])
+      : null);
   let shippedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, defined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDefined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDefined), shippedUnique, [defined, noLightDefined, noModeDefined]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDefined), noModeShippedUnique, [defined, noLightDefined, noModeDefined]) ||
+    detectShippedDirectForOpts(undefined) ||
+    detectShippedDirectForOpts({ allowWrapperPrefixes: true });
+  const detectDefinedDirectForOpts = (dpOpts) =>
+    verifyPrefixOverlap(detectDominantPrefix(defined, shippedUnique, dpOpts), defined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noLightDefined, shippedUnique, dpOpts), noLightDefined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedUnique, dpOpts), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
+    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShippedUnique, dpOpts), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
     (dtcgOnlyDefined
-      ? verifyPrefixOverlap(detectDominantPrefix(shippedUnique, dtcgOnlyDefined), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noLightDtcg), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(shippedUnique, noModeDtcg), shippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeShippedUnique, noModeDtcg), noModeShippedUnique, [dtcgOnlyDefined, noLightDtcg, noModeDtcg])
+      ? verifyPrefixOverlap(detectDominantPrefix(dtcgOnlyDefined, shippedUnique, dpOpts), dtcgOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noLightDtcg, shippedUnique, dpOpts), noLightDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, shippedUnique, dpOpts), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, noModeShippedUnique, dpOpts), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(cssOnlyDefined, shippedUnique, dpOpts), cssOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noLightCss, shippedUnique, dpOpts), noLightCss, [shippedUnique, noModeShippedUnique]) ||
+        verifyPrefixOverlap(detectDominantPrefix(noModeCss, shippedUnique, dpOpts), noModeCss, [shippedUnique, noModeShippedUnique])
       : null);
   let definedPrefix =
     explicitPrefix ||
-    verifyPrefixOverlap(detectDominantPrefix(defined, shippedUnique), defined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noLightDefined, shippedUnique), noLightDefined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, shippedUnique), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
-    verifyPrefixOverlap(detectDominantPrefix(noModeDefined, noModeShippedUnique), noModeDefined, [shippedUnique, noModeShippedUnique]) ||
-    (dtcgOnlyDefined
-      ? verifyPrefixOverlap(detectDominantPrefix(dtcgOnlyDefined, shippedUnique), dtcgOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noLightDtcg, shippedUnique), noLightDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, shippedUnique), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeDtcg, noModeShippedUnique), noModeDtcg, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(cssOnlyDefined, shippedUnique), cssOnlyDefined, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noLightCss, shippedUnique), noLightCss, [shippedUnique, noModeShippedUnique]) ||
-        verifyPrefixOverlap(detectDominantPrefix(noModeCss, shippedUnique), noModeCss, [shippedUnique, noModeShippedUnique])
-      : null);
+    detectDefinedDirectForOpts(undefined) ||
+    detectDefinedDirectForOpts({ allowWrapperPrefixes: true });
   if (!explicitPrefix && definedPrefix && !shippedPrefix) {
     const stripPrefMap = (m) => {
       const outM = new Map();
@@ -6670,7 +6832,7 @@ function main() {
       options: FIGMA_DIFF_CLI_OPTIONS,
     }));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -6687,18 +6849,18 @@ function main() {
   }
 
   if (values.format !== undefined && values.json) {
-    console.error(`Error: conflicting output format flags (--format=${values.format}, --json). Choose only one output format.`);
+    console.error(`Error: conflicting output format flags (--format=${escCtl(values.format)}, --json). Choose only one output format.`);
     process.exit(2);
   }
   const cleanFmt = String(values.format ?? "json").toLowerCase();
   if (cleanFmt !== "json" && cleanFmt !== "markdown") {
-    console.error(`Error: invalid --format '${values.format}'. Expected json|markdown.`);
+    console.error(`Error: invalid --format '${escCtl(values.format)}'. Expected json|markdown.`);
     process.exit(2);
   }
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   };
@@ -6741,7 +6903,7 @@ function main() {
     }
     const flagHead = trimmedPrefix.split("=")[0];
     if (FIGMA_DIFF_CLI_FLAGS.has(flagHead) || trimmedPrefix === "--" || trimmedPrefix === "-h") {
-      console.error(`Error: invalid value '${values.prefix}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
+      console.error(`Error: invalid value '${escCtl(values.prefix)}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
       process.exit(2);
     }
   }
@@ -6750,7 +6912,7 @@ function main() {
     process.exit(2);
   }
   if (!existsSync(resolve(values.tokens))) {
-    console.error(`Error: Tokens target not found: ${resolve(values.tokens)}`);
+    console.error(`Error: Tokens target not found: ${escCtl(resolve(values.tokens))}`);
     process.exit(2);
   }
   if (values.figma) {
@@ -6758,15 +6920,15 @@ function main() {
     try {
       fLst = lstatSync(resolve(values.figma));
     } catch {
-      console.error(`Error: Figma variables file not found: ${resolve(values.figma)}`);
+      console.error(`Error: Figma variables file not found: ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
     if (fLst.isSymbolicLink() || !fLst.isFile()) {
-      console.error(`Error: Refusing symlink or non-regular Figma variables file: ${resolve(values.figma)}`);
+      console.error(`Error: Refusing symlink or non-regular Figma variables file: ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
     if (fLst.size > 10_000_000) {
-      console.error(`Error: Figma variables file exceeds 10 MB limit (${fLst.size} bytes): ${resolve(values.figma)}`);
+      console.error(`Error: Figma variables file exceeds 10 MB limit (${fLst.size} bytes): ${escCtl(resolve(values.figma))}`);
       process.exit(2);
     }
   }
@@ -6775,15 +6937,15 @@ function main() {
     try {
       rLst = lstatSync(resolve(values.runtime));
     } catch {
-      console.error(`Error: Runtime audit file not found: ${resolve(values.runtime)}`);
+      console.error(`Error: Runtime audit file not found: ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
     if (rLst.isSymbolicLink() || !rLst.isFile()) {
-      console.error(`Error: Refusing symlink or non-regular Runtime audit file: ${resolve(values.runtime)}`);
+      console.error(`Error: Refusing symlink or non-regular Runtime audit file: ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
     if (rLst.size > 10_000_000) {
-      console.error(`Error: Runtime audit file exceeds 10 MB limit (${rLst.size} bytes): ${resolve(values.runtime)}`);
+      console.error(`Error: Runtime audit file exceeds 10 MB limit (${rLst.size} bytes): ${escCtl(resolve(values.runtime))}`);
       process.exit(2);
     }
   }
@@ -6796,7 +6958,7 @@ function main() {
     }
   }
   if (values["code-connect"] && (!existsSync(resolve(values["code-connect"])) || !statSync(resolve(values["code-connect"])).isDirectory())) {
-    console.error(`Error: Code Connect directory not found: ${resolve(values["code-connect"])}`);
+    console.error(`Error: Code Connect directory not found: ${escCtl(resolve(values["code-connect"]))}`);
     process.exit(2);
   }
   let outRootDirs = null;

@@ -9,19 +9,12 @@
     "generated",
     "target",
     "kind",
-    "filesScanned",
     "recommendedMode",
     "topologyLabel",
     "surfaceMode",
     "surfaceModeRationale",
-    "estimatedMaturity",
     "recommendedDataTier",
-    "t2MockRequired",
-    "cloudEnvKeysDetected",
-    "cloudSdkDeps",
-    "stack",
-    "counts",
-    "samples"
+    "t2MockRequired"
   ],
   "properties": {
     "schema": {
@@ -39,10 +32,6 @@
         "directory",
         "url"
       ]
-    },
-    "filesScanned": {
-      "type": "integer",
-      "minimum": 0
     },
     "recommendedMode": {
       "type": "string",
@@ -67,149 +56,194 @@
     "surfaceModeRationale": {
       "type": "string"
     },
-    "estimatedMaturity": {
-      "type": "string"
-    },
     "recommendedDataTier": {
       "type": "string"
     },
     "t2MockRequired": {
       "type": "boolean"
-    },
-    "cloudEnvKeysDetected": {
-      "type": "array"
-    },
-    "cloudSdkDeps": {
-      "type": "array"
-    },
-    "stack": {
-      "type": "object",
-      "required": [
-        "frameworks",
-        "designSystemPackages",
-        "hasShadcnMarkers",
-        "hasTailwindTheme",
-        "hasDtcgTokens"
-      ],
-      "properties": {
-        "frameworks": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "designSystemPackages": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "hasShadcnMarkers": {
-          "type": "boolean"
-        },
-        "hasTailwindTheme": {
-          "type": "boolean"
-        },
-        "hasDtcgTokens": {
-          "type": "boolean"
-        }
-      }
-    },
-    "counts": {
-      "type": "object",
-      "required": [
-        "packages",
-        "components",
-        "appRoutes",
-        "stories",
-        "tokenJsonFiles",
-        "cssTokenFiles",
-        "cssCustomPropDefsSampled",
-        "figmaCodeConnect",
-        "styleFiles",
-        "testFiles",
-        "aiRuleFiles",
-        "governanceFiles"
-      ],
-      "properties": {
-        "packages": {
-          "type": "number"
-        },
-        "components": {
-          "type": "number"
-        },
-        "appRoutes": {
-          "type": "number"
-        },
-        "stories": {
-          "type": "number"
-        },
-        "tokenJsonFiles": {
-          "type": "number"
-        },
-        "cssTokenFiles": {
-          "type": "number"
-        },
-        "cssCustomPropDefsSampled": {
-          "type": "number"
-        },
-        "figmaCodeConnect": {
-          "type": "number"
-        },
-        "styleFiles": {
-          "type": "number"
-        },
-        "testFiles": {
-          "type": "number"
-        },
-        "aiRuleFiles": {
-          "type": "number"
-        },
-        "governanceFiles": {
-          "type": "number"
-        }
-      }
-    },
-    "samples": {
-      "type": "object",
-      "required": [
-        "appRoutes",
-        "stories",
-        "tokenFiles",
-        "figmaCodeConnect",
-        "aiRuleFiles",
-        "envFiles"
-      ],
-      "properties": {
-        "appRoutes": {
-          "type": "array"
-        },
-        "stories": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "tokenFiles": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "figmaCodeConnect": {
-          "type": "array"
-        },
-        "aiRuleFiles": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "envFiles": {
-          "type": "array"
-        }
-      }
     }
   },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "kind",
+        "filesScanned",
+        "estimatedMaturity",
+        "cloudEnvKeysDetected",
+        "cloudSdkDeps",
+        "stack",
+        "counts",
+        "samples"
+      ],
+      "properties": {
+        "kind": {
+          "const": "directory"
+        },
+        "filesScanned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimatedMaturity": {
+          "type": "string"
+        },
+        "cloudEnvKeysDetected": {
+          "type": "array"
+        },
+        "cloudSdkDeps": {
+          "type": "array"
+        },
+        "stack": {
+          "type": "object",
+          "required": [
+            "frameworks",
+            "designSystemPackages",
+            "hasShadcnMarkers",
+            "hasTailwindTheme",
+            "hasDtcgTokens"
+          ],
+          "properties": {
+            "frameworks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "designSystemPackages": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "hasShadcnMarkers": {
+              "type": "boolean"
+            },
+            "hasTailwindTheme": {
+              "type": "boolean"
+            },
+            "hasDtcgTokens": {
+              "type": "boolean"
+            }
+          }
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "packages",
+            "components",
+            "appRoutes",
+            "stories",
+            "tokenJsonFiles",
+            "cssTokenFiles",
+            "cssCustomPropDefsSampled",
+            "figmaCodeConnect",
+            "styleFiles",
+            "testFiles",
+            "aiRuleFiles",
+            "governanceFiles"
+          ],
+          "properties": {
+            "packages": {
+              "type": "number"
+            },
+            "components": {
+              "type": "number"
+            },
+            "appRoutes": {
+              "type": "number"
+            },
+            "stories": {
+              "type": "number"
+            },
+            "tokenJsonFiles": {
+              "type": "number"
+            },
+            "cssTokenFiles": {
+              "type": "number"
+            },
+            "cssCustomPropDefsSampled": {
+              "type": "number"
+            },
+            "figmaCodeConnect": {
+              "type": "number"
+            },
+            "styleFiles": {
+              "type": "number"
+            },
+            "testFiles": {
+              "type": "number"
+            },
+            "aiRuleFiles": {
+              "type": "number"
+            },
+            "governanceFiles": {
+              "type": "number"
+            }
+          }
+        },
+        "samples": {
+          "type": "object",
+          "required": [
+            "appRoutes",
+            "stories",
+            "tokenFiles",
+            "figmaCodeConnect",
+            "aiRuleFiles",
+            "envFiles"
+          ],
+          "properties": {
+            "appRoutes": {
+              "type": "array"
+            },
+            "stories": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "tokenFiles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "figmaCodeConnect": {
+              "type": "array"
+            },
+            "aiRuleFiles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "envFiles": {
+              "type": "array"
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "kind",
+        "hostname",
+        "note"
+      ],
+      "properties": {
+        "kind": {
+          "const": "url"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    }
+  ],
   "additionalProperties": true
 }

@@ -224,18 +224,16 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
     });
   }
 
-  const scoreTolerance = opts?.crossOsRatchet
-    ? 0.5
-    : Number.isFinite(opts?.ratchetTolerance) && opts.ratchetTolerance > 0
-    ? Number(opts.ratchetTolerance)
-    : 0;
-  const rawScoreDrop =
-    baseTotal != null && curTotal != null ? normZero(Number(Math.max(0, baseTotal - curTotal).toFixed(2))) : 0;
+  const hasExplicitTol = opts?.ratchetTolerance !== undefined && opts?.ratchetTolerance !== null;
+  const explicitTol = hasExplicitTol && Number.isFinite(opts.ratchetTolerance) && opts.ratchetTolerance > 0 ? Number(opts.ratchetTolerance) : 0;
+  const scoreTolerance = hasExplicitTol ? explicitTol : opts?.crossOsRatchet ? 0.5 : 0;
+  const hasTotals = baseTotal != null && curTotal != null;
+  const rawScoreDrop = hasTotals ? normZero(Number(Math.max(0, baseTotal - curTotal).toFixed(2))) : null;
   const hasAnyBlockerOrCap =
     newBlockers.length > 0 || (!baseProseOnly && curCapped);
   const toleratedRegressions = [];
   let effectiveRegressions = regressions;
-  if (scoreTolerance > 0 && !hasAnyBlockerOrCap && rawScoreDrop <= scoreTolerance && regressions.length > 0) {
+  if (scoreTolerance > 0 && hasTotals && !hasAnyBlockerOrCap && rawScoreDrop <= scoreTolerance && regressions.length > 0) {
     const canTolerateAll = regressions.every(
       (r) =>
         String(r.volatility || "").toUpperCase() === "DYNAMIC" &&
@@ -263,7 +261,7 @@ export function diffScorecards(baseline, current, currentPhase = "before", opts 
     regressions: effectiveRegressions,
     toleratedRegressions,
     ratchet: {
-      enabled: scoreTolerance > 0,
+      enabled: scoreTolerance > 0 && hasTotals,
       scoreTolerance,
       scoreDrop: rawScoreDrop,
       toleratedCount: toleratedRegressions.length,
@@ -787,11 +785,17 @@ export function baselineMismatchOf(baselineDoc, currentProfile, currentRuleSetPi
  * Ratchet: overwriting an existing baseline with findings it does not already cover throws unless `opts.allowIncrease`.
  */
 export function writeFindingBaseline(findings, outPath, opts = {}) {
-  const guardRoot = opts.rootDir || opts.repoRoot || null;
+  const baseGuardRoot = opts.rootDir || opts.repoRoot || null;
+  const outGitRoot = findGitRoot(dirname(resolve(String(outPath || ""))));
+  const guardRoots = [
+    ...(Array.isArray(opts.rootDirs) ? opts.rootDirs : []),
+    ...(baseGuardRoot ? [baseGuardRoot] : []),
+    ...(outGitRoot ? [outGitRoot] : []),
+  ];
   const absOut = assertWritableOutputFile(
     outPath,
     opts.outLabel || "--write-baseline",
-    guardRoot ? { rootDir: guardRoot } : {}
+    guardRoots.length > 0 ? { rootDirs: guardRoots } : {}
   );
   const list = extractFindingsList(findings);
   if (!opts.allowIncrease && existsSync(absOut)) {
@@ -1243,11 +1247,11 @@ async function runSelfTest() {
 function assertReadableRegularFile(rawPath, flagName) {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-    throw new Error(`Invalid ${flagName} path: ${JSON.stringify(rawPath)}`);
+    throw Object.assign(new Error(`Invalid ${flagName} path: ${escCtl(JSON.stringify(rawPath))}`), { exitCode: 2 });
   }
   const abs = resolve(trimmed);
   if (!existsSync(abs) || !statSync(abs).isFile()) {
-    throw new Error(`${flagName} file not found: ${abs}`);
+    throw Object.assign(new Error(`${flagName} file not found: ${escCtl(abs)}`), { exitCode: 2 });
   }
   return abs;
 }
@@ -1514,10 +1518,11 @@ async function main() {
       const absFindings = assertReadableRegularFile(values.findings, "--findings");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
-      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
+      const outGitRoot = findGitRoot(dirname(resolve(values["write-baseline"])));
+      const outGuardRoots = [repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings), ...(outGitRoot ? [outGitRoot] : [])];
       const baselineDoc = writeFindingBaseline(parsedFindings, values["write-baseline"], {
         repoRoot,
-        rootDir: outGuardRoot,
+        rootDirs: outGuardRoots,
         outLabel: "--write-baseline",
         allowIncrease: Boolean(values["allow-increase"]),
         profile: values.profile !== undefined ? values.profile : parsedFindings?.profile,
@@ -1551,9 +1556,10 @@ async function main() {
       const parsedBaseline = readJsonFileStrict(absBaseline, "--finding-baseline");
       const parsedFindings = readJsonFileStrict(absFindings, "--findings");
       const repoRoot = resolveOptionalRepoRoot(values["repo-root"] ?? values.target);
-      const outGuardRoot = repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings);
+      const outGitRoot = values.out !== undefined ? findGitRoot(dirname(resolve(values.out))) : null;
+      const outGuardRoots = [repoRoot || findGitRoot(dirname(absFindings)) || dirname(absFindings), ...(outGitRoot ? [outGitRoot] : [])];
       if (values.out !== undefined) {
-        assertWritableOutputFile(values.out, "--out", { rootDir: outGuardRoot });
+        assertWritableOutputFile(values.out, "--out", { rootDirs: outGuardRoots });
       }
       const bDiff = diffFindingsAgainstBaseline(parsedFindings, parsedBaseline, {
         repoRoot,
@@ -1563,7 +1569,7 @@ async function main() {
       });
       const rendered = values.json ? JSON.stringify(bDiff, null, 2) + "\n" : renderBaselineDiffMarkdown(bDiff);
       if (values.out) {
-        writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDir: outGuardRoot });
+        writeValidatedOutputFile(values.out, rendered, { label: "--out", rootDirs: outGuardRoots });
       }
       process.stdout.write(rendered);
       if (values["fail-on-new"] && !bDiff.passed) {
@@ -1600,20 +1606,13 @@ async function main() {
       console.error("Error: non-empty --baseline and --current are required.");
       process.exit(2);
     }
-    const assertReadableScoreFile = (rawPath, flagName) => {
-      const abs = resolve(rawPath);
-      if (!existsSync(abs) || !statSync(abs).isFile()) {
-        console.error(`Error: ${flagName} file not found: ${abs}`);
-        process.exit(2);
-      }
-      return abs;
-    };
-    const absBaseline = assertReadableScoreFile(values.baseline, "--baseline");
-    const absCurrent = assertReadableScoreFile(values.current, "--current");
-    const scGuardRoot = findGitRoot(dirname(absCurrent)) || findGitRoot(dirname(absBaseline)) || dirname(absCurrent);
+    const absBaseline = assertReadableRegularFile(values.baseline, "--baseline");
+    const absCurrent = assertReadableRegularFile(values.current, "--current");
+    const outGitRoot = values.out !== undefined ? findGitRoot(dirname(resolve(values.out))) : null;
+    const scGuardRoots = [findGitRoot(dirname(absCurrent)) || findGitRoot(dirname(absBaseline)) || dirname(absCurrent), ...(outGitRoot ? [outGitRoot] : [])];
     if (values.out !== undefined) {
       try {
-        assertWritableOutputFile(values.out, "--out", { rootDir: scGuardRoot });
+        assertWritableOutputFile(values.out, "--out", { rootDirs: scGuardRoots });
       } catch (err) {
         console.error(`Error: ${safeErr(err)}`);
         process.exit(2);
@@ -1625,7 +1624,7 @@ async function main() {
       const rawTol = String(values["ratchet-tolerance"]).trim();
       ratchetToleranceVal = rawTol === "" ? Number.NaN : Number(rawTol);
       if (!Number.isFinite(ratchetToleranceVal) || ratchetToleranceVal < 0) {
-        console.error(`Error: invalid --ratchet-tolerance '${values["ratchet-tolerance"]}'. Expected non-negative number.`);
+        console.error(`Error: invalid --ratchet-tolerance '${escCtl(values["ratchet-tolerance"])}'. Expected non-negative number.`);
         process.exit(2);
       }
     }
@@ -1635,7 +1634,7 @@ async function main() {
     });
     const output = values.json ? JSON.stringify(diff, null, 2) + "\n" : renderDiffMarkdown(diff);
     if (values.out) {
-      writeValidatedOutputFile(values.out, output, { label: "--out", rootDir: scGuardRoot });
+      writeValidatedOutputFile(values.out, output, { label: "--out", rootDirs: scGuardRoots });
     }
     process.stdout.write(output);
 

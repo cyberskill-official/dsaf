@@ -20,6 +20,7 @@ export function runSelfTest({
   auditComponentParity,
   buildDsManifest,
   checkLlmsTxt,
+  classifyFilePath,
   collectSafeRepoFiles,
   DS_MANIFEST_VERSION,
   formatOutputPayload,
@@ -415,6 +416,168 @@ export function runSelfTest({
       );
       assert.equal(rulesDenseCli.status, 0, `R15-ENG-M3: ds-manifest --for --format dense failed: ${rulesDenseCli.stderr}`);
       assert.equal(rulesDenseCli.stdout.includes(pRepo), false, "R15-ENG-M3: rules-for CLI dense output must not leak machine path");
+    }
+
+    // 7. S-21: checkLlmsTxt, findLlmsRoute & manifest check reject directories and escaping symlinks
+    {
+      const outsideLlms = join(scratch, "s21-outside-llms.txt");
+      const outsideJson = join(scratch, "s21-outside-manifest.json");
+      const outsideRoute = join(scratch, "s21-outside-route.ts");
+      writeFileSync(outsideLlms, "# Outside\n");
+      writeFileSync(outsideJson, "{}\n");
+      writeFileSync(outsideRoute, "export function GET() { return new Response('ok'); }\n");
+
+      const dirTrapRepo = join(scratch, "s21-dir-trap");
+      mkdirSync(join(dirTrapRepo, "llms.txt"), { recursive: true });
+      mkdirSync(join(dirTrapRepo, ".dsaf/ds-manifest.json"), { recursive: true });
+      mkdirSync(join(dirTrapRepo, "src/components"), { recursive: true });
+      writeFileSync(join(dirTrapRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+
+      const dirLlms = checkLlmsTxt(dirTrapRepo, { mode: "S" });
+      assert.equal(dirLlms.present, false, "S-21: directory named llms.txt must NOT satisfy checkLlmsTxt");
+      assert.equal(dirLlms.allPassed, false);
+      assert.equal(dirLlms.findings[0]?.ruleId, "dsaf/llms-txt-missing");
+
+      const dirManifestParity = auditComponentParity(dirTrapRepo, { mode: "S" });
+      assert.equal(
+        dirManifestParity.components[0]?.parity?.aiManifest,
+        false,
+        "S-21: directory named .dsaf/ds-manifest.json must NOT satisfy aiManifest"
+      );
+
+      const symTrapRepo = join(scratch, "s21-sym-trap");
+      mkdirSync(join(symTrapRepo, "app/llms.txt"), { recursive: true });
+      mkdirSync(join(symTrapRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(symTrapRepo, "src/components"), { recursive: true });
+      writeFileSync(join(symTrapRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+      let symMade = false;
+      try {
+        symlinkSync(outsideLlms, join(symTrapRepo, "llms.txt"));
+        symlinkSync(outsideRoute, join(symTrapRepo, "app/llms.txt/route.ts"));
+        symlinkSync(outsideJson, join(symTrapRepo, ".dsaf/ds-manifest.json"));
+        symMade = true;
+      } catch {}
+      if (symMade) {
+        const symLlms = checkLlmsTxt(symTrapRepo, { mode: "S" });
+        assert.equal(symLlms.present, false, "S-21: escaping symlink llms.txt and route.ts must be rejected");
+        assert.equal(symLlms.allPassed, false);
+        const symManifestParity = auditComponentParity(symTrapRepo, { mode: "S" });
+        assert.equal(
+          symManifestParity.components[0]?.parity?.aiManifest,
+          false,
+          "S-21: escaping symlink .dsaf/ds-manifest.json must be rejected"
+        );
+      }
+
+      // Clean control: valid app/(llms)/llms.txt/route.ts and regular .dsaf/ds-manifest.json succeed
+      const validRouteRepo = join(scratch, "s21-valid-route");
+      mkdirSync(join(validRouteRepo, "app/(llms)/llms.txt"), { recursive: true });
+      mkdirSync(join(validRouteRepo, ".dsaf"), { recursive: true });
+      mkdirSync(join(validRouteRepo, "src/components"), { recursive: true });
+      writeFileSync(join(validRouteRepo, "app/(llms)/llms.txt/route.ts"), "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(validRouteRepo, ".dsaf/ds-manifest.json"), "{}\n");
+      writeFileSync(join(validRouteRepo, "src/components/Widget.tsx"), "export const Widget = () => <div />;\n");
+      const validLlms = checkLlmsTxt(validRouteRepo, { mode: "S" });
+      assert.equal(validLlms.present, true);
+      assert.equal(validLlms.allPassed, true);
+      assert.equal(auditComponentParity(validRouteRepo, { mode: "S" }).components[0]?.parity?.aiManifest, true);
+    }
+
+    // 8. S-79: auditComponentParity must not double-count compound component families across subfolders
+    {
+      const compRepo = join(scratch, "s79-compound");
+      mkdirSync(join(compRepo, "src/components/ActionList"), { recursive: true });
+      mkdirSync(join(compRepo, "src/components/KeybindingHint/components"), { recursive: true });
+      writeFileSync(join(compRepo, "package.json"), JSON.stringify({ name: "@acme/compound-ds" }));
+      writeFileSync(join(compRepo, "src/components/ActionList.tsx"), "export function ActionList() { return <ul />; }\n");
+      writeFileSync(join(compRepo, "src/components/ActionList/Divider.tsx"), "export function Divider() { return <li />; }\n");
+      writeFileSync(join(compRepo, "src/components/ActionList/Header.tsx"), "export function Header() { return <li />; }\n");
+      writeFileSync(join(compRepo, "src/components/KeybindingHint/KeybindingHint.tsx"), "export function KeybindingHint() { return <kbd />; }\n");
+      writeFileSync(join(compRepo, "src/components/KeybindingHint/components/Key.tsx"), "export function Key() { return <span />; }\n");
+
+      const res = auditComponentParity(compRepo, { mode: "S" });
+      assert.equal(res.totalComponents, 2, `S-79: expected 2 component families, got ${JSON.stringify(res.components)}`);
+      assert.equal(res.findings.length, 2);
+      const al = res.components.find((c) => c.name === "ActionList");
+      const kh = res.components.find((c) => c.name === "KeybindingHint");
+      assert.equal(al?.file, "src/components/ActionList.tsx");
+      assert.equal(kh?.file, "src/components/KeybindingHint/KeybindingHint.tsx");
+
+      // Clean control: same component name in two distinct packages remains 2 distinct components
+      const multiPkgRepo = join(scratch, "s79-multipkg");
+      mkdirSync(join(multiPkgRepo, "packages/web/src/components"), { recursive: true });
+      mkdirSync(join(multiPkgRepo, "packages/mobile/src/components"), { recursive: true });
+      writeFileSync(join(multiPkgRepo, "packages/web/src/components/Badge.tsx"), "export const Badge = () => <span />;\n");
+      writeFileSync(join(multiPkgRepo, "packages/mobile/src/components/Badge.tsx"), "export const Badge = () => <span />;\n");
+      assert.equal(auditComponentParity(multiPkgRepo, { mode: "S" }).totalComponents, 2);
+    }
+
+    // 9. S-80: customRules from repoA must not leak into buildDsManifest(repoB) or mutate shared RULE_CATALOG
+    {
+      const repoA = join(scratch, "s80-repo-a");
+      const repoB = join(scratch, "s80-repo-b");
+      mkdirSync(join(repoA, "src"), { recursive: true });
+      mkdirSync(join(repoB, "src"), { recursive: true });
+      writeFileSync(
+        join(repoA, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            {
+              id: "custom/no-blink",
+              message: "Disallow blink animation.",
+              level: "error",
+              declaration: { property: "animation-name", value: "blink" },
+            },
+          ],
+        })
+      );
+      writeFileSync(join(repoA, "src/a.css"), ".a { animation-name: blink; }\n");
+      writeFileSync(join(repoB, "src/b.css"), ".b { color: #111111; }\n");
+
+      const rulesA = getRulesForPaths(repoA, { paths: ["src/a.css"] });
+      assert.ok(
+        rulesA.applicableRules.some((r) => r.id === "custom/no-blink"),
+        "S-80: getRulesForPaths(repoA) must include repoA custom rule"
+      );
+      const manB = buildDsManifest(repoB);
+      assert.equal(
+        manB.activeRulesSummary.floorRuleIds.includes("custom/no-blink"),
+        false,
+        "S-80: repoA custom rule must NOT leak into buildDsManifest(repoB)"
+      );
+      const rulesB = getRulesForPaths(repoB, { paths: ["src/b.css"] });
+      assert.equal(
+        rulesB.applicableRules.some((r) => r.id === "custom/no-blink"),
+        false,
+        "S-80: repoA custom rule must NOT leak into getRulesForPaths(repoB)"
+      );
+      assert.equal(Object.hasOwn(RULE_CATALOG, "custom/no-blink"), false, "S-80: shared RULE_CATALOG must remain unpolluted");
+      assert.equal(Object.hasOwn(RULE_DOMAIN_META, "custom/no-blink"), false, "S-80: shared RULE_DOMAIN_META must remain unpolluted");
+
+      // Clean control: buildDsManifest(repoA) reflects repoA custom rule without leaking into subsequent repoB call
+      const manA = buildDsManifest(repoA);
+      assert.ok(manA.activeRulesSummary.floorRuleIds.includes("custom/no-blink"));
+      assert.equal(buildDsManifest(repoB).activeRulesSummary.floorRuleIds.includes("custom/no-blink"), false);
+    }
+
+    // 10. S-97: isDedicatedTokenSheet / cssTokenFiles accept .pcss and .postcss stylesheets
+    {
+      const pcssRepo = join(scratch, "s97-pcss");
+      mkdirSync(join(pcssRepo, "src/styles"), { recursive: true });
+      mkdirSync(join(pcssRepo, "themes"), { recursive: true });
+      writeFileSync(join(pcssRepo, "src/styles/tokens.pcss"), ":root { --ds-accent: #1d4ed8; }\n");
+      writeFileSync(join(pcssRepo, "themes/dark.postcss"), ":root { --ds-dark-bg: #0b1120; }\n");
+      writeFileSync(join(pcssRepo, "src/styles/button.pcss"), ".btn { color: var(--ds-accent); }\n");
+
+      const pcssManifest = buildDsManifest(pcssRepo);
+      assert.ok(pcssManifest.tokens.cssTokenFiles.includes("src/styles/tokens.pcss"), "S-97: must include tokens.pcss");
+      assert.ok(pcssManifest.tokens.cssTokenFiles.includes("themes/dark.postcss"), "S-97: must include themes/dark.postcss");
+      assert.equal(pcssManifest.tokens.cssTokenFiles.includes("src/styles/button.pcss"), false, "S-97: component pcss stays non-token");
+      assert.ok(pcssManifest.tokens.cssVarCount >= 2);
+
+      assert.deepEqual(classifyFilePath("src/styles/tokens.pcss"), { path: "src/styles/tokens.pcss", domain: "tokens", subKind: "css-tokens" });
+      assert.deepEqual(classifyFilePath("themes/dark.postcss"), { path: "themes/dark.postcss", domain: "tokens", subKind: "css-tokens" });
+      assert.deepEqual(classifyFilePath("src/styles/button.pcss"), { path: "src/styles/button.pcss", domain: "css", subKind: "pcss" });
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

@@ -33,6 +33,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, shouldSuppressUpdateCheck } from "./command-manifest.mjs";
+import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export { shouldSuppressUpdateCheck };
@@ -86,17 +87,21 @@ export function compareSemver(a, b) {
   return 0;
 }
 
+/** Safely resolve the current user's home directory, returning `""` when unset or unavailable (e.g. empty USERPROFILE on Windows). */
+export function safeHomedir() {
+  try {
+    return String(homedir() || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 export function getDefaultCachePath() {
   const explicitFile = String(process.env.DSAF_UPDATE_CACHE || "").trim();
   if (explicitFile) return resolve(explicitFile);
   const explicitDir = String(process.env.DSAF_UPDATE_CACHE_DIR || "").trim();
   if (explicitDir) return join(resolve(explicitDir), "update-check.json");
-  let homeDir = "";
-  try {
-    homeDir = String(homedir() || "").trim();
-  } catch {
-    // Windows throws when USERPROFILE is empty; treat it as "no home", same as an empty HOME on POSIX.
-  }
+  const homeDir = safeHomedir();
   if (!homeDir) return null;
   return join(resolve(homeDir), ".dsaf", "update-check.json");
 }
@@ -169,9 +174,14 @@ export function readCachedUpdate(
       };
     }
     const raw = JSON.parse(readFileSync(cachePath, "utf8"));
-    const latestVersion = typeof raw?.latestVersion === "string" && parseSemver(raw.latestVersion) ? raw.latestVersion : null;
-    const checkedMs = raw?.checkedAt ? Date.parse(raw.checkedAt) : 0;
-    if (!latestVersion || !Number.isFinite(checkedMs) || checkedMs <= 0) {
+    const rawLatest = typeof raw?.latestVersion === "string" ? raw.latestVersion : null;
+    const latestVersion =
+      rawLatest && rawLatest === rawLatest.trim() && !/[\r\n\t\u0000-\u001f\u007f-\u009f]/.test(rawLatest) && parseSemver(rawLatest)
+        ? rawLatest
+        : null;
+    const checkedAt = typeof raw?.checkedAt === "string" ? raw.checkedAt : null;
+    const checkedMs = checkedAt ? Date.parse(checkedAt) : 0;
+    if (!latestVersion || !checkedAt || !Number.isFinite(checkedMs) || checkedMs <= 0) {
       return {
         ok: false,
         currentVersion,
@@ -193,7 +203,7 @@ export function readCachedUpdate(
       outdated,
       fromCache: true,
       stale,
-      checkedAt: raw.checkedAt,
+      checkedAt,
     };
   } catch (err) {
     return {
@@ -290,10 +300,12 @@ export async function checkLatestVersion(opts = {}) {
       signal: controller.signal,
     });
     if (!res || !res.ok) {
+      await res?.body?.cancel?.().catch(() => {});
       throw new Error(`HTTP ${res?.status ?? "error"}`);
     }
     const clHeader = typeof res.headers?.get === "function" ? res.headers.get("content-length") : null;
     if (clHeader !== null && Number.isFinite(Number(clHeader)) && Number(clHeader) > MAX_REGISTRY_BYTES) {
+      await res?.body?.cancel?.().catch(() => {});
       throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
     }
     let payload;
@@ -409,7 +421,7 @@ export async function maybeNotifyUpdate(opts = {}) {
     if (res.outdated && res.latestVersion) {
       const stderr = opts.stderr || process.stderr;
       stderr.write(
-        `[dsaf] Update available: v${res.currentVersion} -> v${res.latestVersion} — run \`npx @cyberskill/dsaf@latest update\` (silence: DSAF_NO_UPDATE_CHECK=1)\n`
+        `[dsaf] Update available: v${escCtl(res.currentVersion)} -> v${escCtl(res.latestVersion)} — run \`npx @cyberskill/dsaf@latest update\` (silence: DSAF_NO_UPDATE_CHECK=1)\n`
       );
     }
     return res;
@@ -592,6 +604,102 @@ async function runSelfTest() {
     });
     assert.equal(hugeCacheRes.reason, "offline_cache_miss", "R21-SEC-L1: >1 MB update cache file must fail open without reading");
 
+    // R-38: reject untrimmed latestVersion and non-string checkedAt; cancel res.body on !res.ok / oversized content-length
+    const badTrimCache = join(scratch, "bad-trim-cache.json");
+    writeFileSync(badTrimCache, JSON.stringify({ latestVersion: "\n9999.9.9\r\n", checkedAt: new Date().toISOString() }));
+    assert.equal(readCachedUpdate(UPDATE_CHECK_VERSION, badTrimCache).reason, "cache_invalid", "R-38: untrimmed latestVersion must be rejected");
+    const badArrCache = join(scratch, "bad-arr-cache.json");
+    writeFileSync(badArrCache, JSON.stringify({ latestVersion: "9999.9.9", checkedAt: [new Date().toISOString()] }));
+    assert.equal(readCachedUpdate(UPDATE_CHECK_VERSION, badArrCache).reason, "cache_invalid", "R-38: array checkedAt must be rejected");
+
+    let cancelled429 = false;
+    const res429 = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        body: { cancel: async () => { cancelled429 = true; } },
+      }),
+    });
+    assert.equal(res429.ok, false);
+    assert.equal(res429.reason, "HTTP 429");
+    assert.equal(cancelled429, true, "R-38: !res.ok must cancel res.body");
+
+    // R-39: streaming body reader, MAX_REGISTRY_BYTES truncation, oversized content-length, and AbortController timeout
+    const streamRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => {
+        const parts = [Buffer.from('{"version":'), Buffer.from('"9999.9.9"}')];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              read: async () => (idx < parts.length ? { done: false, value: parts[idx++] } : { done: true, value: undefined }),
+              cancel: async () => {},
+              releaseLock: () => {},
+            }),
+          },
+        };
+      },
+    });
+    assert.equal(streamRes.ok, true, "R-39: streaming body reader must parse multi-chunk JSON");
+    assert.equal(streamRes.latestVersion, "9999.9.9");
+
+    let streamReaderCancelled = false;
+    const hugeStreamRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => ({ done: false, value: Buffer.alloc(300_000, 120) }),
+            cancel: async () => { streamReaderCancelled = true; },
+            releaseLock: () => {},
+          }),
+        },
+      }),
+    });
+    assert.equal(hugeStreamRes.ok, false);
+    assert.match(hugeStreamRes.reason, /exceeded/i);
+    assert.equal(streamReaderCancelled, true, "R-39: oversized stream must cancel reader");
+
+    let clCancelled = false;
+    const clHugeRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map([["content-length", "300000"]]),
+        body: { cancel: async () => { clCancelled = true; } },
+      }),
+    });
+    assert.equal(clHugeRes.ok, false);
+    assert.match(clHugeRes.reason, /exceeded/i);
+    assert.equal(clCancelled, true, "R-38: oversized content-length must cancel res.body");
+
+    const timeoutRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      timeoutMs: 15,
+      fetchImpl: (_url, init) =>
+        new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        }),
+    });
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.reason, "timeout", "R-39: AbortController timeout must yield reason='timeout'");
+
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;
   } finally {
@@ -633,11 +741,11 @@ if (isEntry) {
     if (values.json) {
       process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     } else if (res.outdated) {
-      console.log(`Update available: v${res.currentVersion} -> v${res.latestVersion} (cached=${res.fromCache})`);
+      console.log(`Update available: v${escCtl(res.currentVersion)} -> v${escCtl(res.latestVersion)} (cached=${res.fromCache})`);
     } else if (res.ok) {
-      console.log(`Up to date: v${res.currentVersion} (latest=v${res.latestVersion}, cached=${res.fromCache})`);
+      console.log(`Up to date: v${escCtl(res.currentVersion)} (latest=v${escCtl(res.latestVersion)}, cached=${res.fromCache})`);
     } else {
-      console.log(`Update check skipped/unavailable: ${res.reason || "offline"} (installed=v${res.currentVersion})`);
+      console.log(`Update check skipped/unavailable: ${escCtl(res.reason || "offline")} (installed=v${escCtl(res.currentVersion)})`);
     }
   } catch (err) {
     const code =

@@ -61,8 +61,9 @@ const GIT_SAFE_CONFIG = [
   "protocol.ext.allow=never",
   "protocol.file.allow=user",
 ];
-// Subcommands that read work-tree files, which runs the clean filter of a `filter=<driver>` attribute.
-const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status"]);
+// Subcommands that read work-tree files (or may invoke filters/textconv), which runs `filter=<driver>` or `diff.<driver>`.
+const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status", "show"]);
+const GIT_DIFF_READERS = new Set(["diff", "diff-tree", "show", "log", "whatchanged"]);
 
 const gitSafeDirCache = new Map();
 /**
@@ -101,8 +102,15 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
   let subIdx = 0;
   while (args[subIdx] === "-c" && subIdx + 1 < args.length) subIdx += 2;
   const subCmd = String(args[subIdx] || "");
+  if (GIT_DIFF_READERS.has(subCmd)) {
+    const dashDash = args.indexOf("--", subIdx + 1);
+    const flagEnd = dashDash === -1 ? args.length : dashDash;
+    for (let k = flagEnd - 1; k > subIdx; k--) {
+      if (args[k] === "--textconv" || args[k] === "--ext-diff") args.splice(k, 1);
+    }
+  }
   const inject = [];
-  if (subCmd === "diff" || subCmd === "diff-tree") {
+  if (GIT_DIFF_READERS.has(subCmd)) {
     if (!args.includes("--no-ext-diff")) inject.push("--no-ext-diff");
     if (!args.includes("--no-textconv")) inject.push("--no-textconv");
   }
@@ -155,6 +163,31 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
         return { status: 128, signal: null, stdout: "", stderr: `fatal: refusing to run git: the repository configures a filter driver whose name git cannot override (${escCtl(name)})`, error: undefined };
       }
       base.push("-c", `filter.${name}.clean=`, "-c", `filter.${name}.smudge=`, "-c", `filter.${name}.process=`, "-c", `filter.${name}.required=false`);
+    }
+  }
+  if (GIT_DIFF_READERS.has(subCmd)) {
+    const dcfg = spawnSync("git", [...base, "config", "-z", "--get-regexp", "^diff\\."], spawnOpts);
+    if (dcfg.error) return dcfg;
+    if (dcfg.signal || (dcfg.status !== 0 && dcfg.status !== 1)) {
+      return {
+        status: dcfg.status ?? 128,
+        signal: dcfg.signal ?? null,
+        stdout: "",
+        stderr: String(dcfg.stderr || "").trim() || `fatal: refusing to run git: failed to read diff configuration (status ${dcfg.status ?? "signal"})`,
+        error: undefined,
+      };
+    }
+    const diffDrivers = new Set();
+    for (const entry of String(dcfg.stdout || "").split("\0")) {
+      const nl = entry.indexOf("\n");
+      const m = /^diff\.(.+)\.(?:textconv|command|external)$/s.exec(nl === -1 ? entry : entry.slice(0, nl));
+      if (m) diffDrivers.add(m[1]);
+    }
+    for (const name of diffDrivers) {
+      if (/[=\n\r\0]/.test(name)) {
+        return { status: 128, signal: null, stdout: "", stderr: `fatal: refusing to run git: the repository configures a diff driver whose name git cannot override (${escCtl(name)})`, error: undefined };
+      }
+      base.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`, "-c", `diff.${name}.external=`);
     }
   }
   return spawnSync("git", [...base, ...args], spawnOpts);
@@ -1472,12 +1505,13 @@ export function assertGateProfile(profile) {
 
 export function ruleGatesInProfile(ruleId, profile, finding = null) {
   if (profile === "strict") return true;
-  if (String(ruleId).startsWith("axe/")) {
+  const normId = normalizeRuleId(typeof ruleId === "string" ? ruleId : "");
+  if (normId.startsWith("axe/")) {
     const tags = finding?.tags || [];
     if (tags.includes("best-practice")) return false;
     return profile === "wcag21-aa" ? tags.some((t) => /^wcag2a{1,2}$|^wcag21a{1,2}$/.test(t)) || tags.length === 0 : true;
   }
-  const rule = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
+  const rule = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId] : null;
   if (!rule || !rule.basis) return true; // unknown rule: never silently demote
   if (rule.basis === "meta") return true;
   if (rule.maturity === "experimental") return false; // D3: a new rule cannot block for its first minor, except under strict
@@ -1506,7 +1540,8 @@ export function parseRuleSet(value) {
 }
 
 export function ruleIsNewerThan(ruleId, ruleSet) {
-  const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId].since : null;
+  const normId = normalizeRuleId(typeof ruleId === "string" ? ruleId : "");
+  const since = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normId) ? RULE_CATALOG[normId].since : null;
   const m = since ? /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(since) : null;
   if (!m) return false;
   // Numeric, part by part; a part the pin leaves out matches any value (pin 2026.12 includes since 2026.12.5).
@@ -1525,10 +1560,11 @@ export function ruleIsNewerThan(ruleId, ruleSet) {
 export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
   if (!Array.isArray(findings)) return findings;
   const parsedRuleSet = parseRuleSet(ruleSet);
+  const tierLow = (f) => String(f?.tier || "").trim().toLowerCase();
   // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && !f.fileKind && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+      f && !f.fileKind && tierLow(f) !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
@@ -1536,11 +1572,11 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   if (profile === "strict") {
     // strict: axe best-practice rules block the gate too.
     return findings.map((f) =>
-      f && !f.fileKind && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
+      f && !f.fileKind && f.engine === "axe" && tierLow(f) === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
     );
   }
   return findings.map((f) =>
-    f && !f.fileKind && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+    f && !f.fileKind && tierLow(f) === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
   );
 }
 
@@ -1763,10 +1799,25 @@ export function markVendoredInDiff(vendored, changedLines, { readBaseHead = chan
  * decision too. A config that extends a locked one and adds `gateVendored` to its own `locked` therefore releases
  * nothing, and neither does re-locking the covering setting itself. Unknown sources hold the finding.
  */
+function lockCoveringNames(finding, locked) {
+  const rawIds = Array.isArray(finding?.lockedRuleIds) ? finding.lockedRuleIds : [finding?.ruleId];
+  const candidateRuleIds = [];
+  let hasCustom = false;
+  for (const id of rawIds) {
+    if (typeof id !== "string" || !id.trim()) continue;
+    const norm = normalizeRuleId(id);
+    candidateRuleIds.push(id, norm);
+    if (norm.startsWith("custom/")) hasCustom = true;
+  }
+  return [...new Set(["profile", "allowFloorWaivers", ...candidateRuleIds, ...(hasCustom ? ["customRules"] : [])])].filter(
+    (n) => typeof n === "string" && locked.includes(n)
+  );
+}
+
 export function vendoredHeldByLock(finding, entry, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
   const decision = entry?.marker === "config" ? "vendored" : finding?.tier === "floor" ? "trustVendoredMarkers" : "gateVendored";
   if (!locked.includes(decision)) return true;
@@ -1795,7 +1846,7 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
     const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
     if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, f.ruleId] } : f;
     if (lockProbe.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
       v.floorKept = (v.floorKept || 0) + 1;
       return f;
@@ -1870,7 +1921,7 @@ export function lowerFindingLevel(tier, severity) {
 export function fileKindHeldByLock(finding, config) {
   const locked = Array.isArray(config?.locked) ? config.locked : [];
   if (locked.length === 0) return false;
-  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
   if (finding?.tier !== "floor" || !locked.includes("lowerStoryFloor")) return true;
   const sources = lockSourcesOf(config);
@@ -1907,7 +1958,7 @@ export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, confi
       floorKept++;
       return { ...f, fileKind: kind };
     }
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor" } : f;
+    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, f.ruleId] } : f;
     if (fileKindHeldByLock(lockProbe, config)) {
       heldByLock++;
       return { ...f, fileKind: kind };
@@ -11937,7 +11988,7 @@ export function assertPathWithinRoot(rootDir, targetPath, label = String(targetP
  */
 /** Exit code for a caught fatal error: programming errors are "tool broke" (3); everything else is bad input or usage (2). */
 export function errorExitCode(err) {
-  if (typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS_")) return 2;
+  if (typeof err?.code === "string" && (err.code.startsWith("ERR_PARSE_ARGS_") || err.code === "ERR_INVALID_ARG_VALUE")) return 2;
   return err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError ? 3 : 2;
 }
 
@@ -13902,6 +13953,7 @@ export function escMdProseInline(v) {
 
 export function formatMdCodeSpan(raw, inTableCell = false) {
   let s = escMdInline(raw);
+  if (s === "") return "—";
   if (inTableCell) {
     s = s.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
   }
@@ -15153,7 +15205,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
 
   for (const f of findings) {
     const ruleId = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
-    if (cfgRuleLevel(ruleId) === "off") continue;
+    if (cfgRuleLevel(ruleId) === "off" && !(ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked)) continue;
     const meta = Object.prototype.hasOwnProperty.call(RULE_CATALOG, ruleId) ? RULE_CATALOG[ruleId] : null;
     const tier = resolveFindingTier(f, meta);
     const rawSev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
@@ -15354,9 +15406,20 @@ const isIsoDay = (v) => {
 };
 
 /** Validate the `waivers` array of .dsaf/waivers.json. Throws an Error naming the entry on any problem (CLI: exit 2). */
-export function parseWaivers(json, label = WAIVERS_FILE) {
+export function parseWaivers(json, label = WAIVERS_FILE, opts = {}) {
   const list = Array.isArray(json) ? json : json && typeof json === "object" ? (json.waivers === undefined ? [] : json.waivers) : null;
   if (!Array.isArray(list)) throw new Error(`${label}: must be { "waivers": [ ... ] }`);
+  const customList = Array.isArray(opts?.customRules)
+    ? opts.customRules
+    : Array.isArray(opts?.config?.customRules)
+    ? opts.config.customRules
+    : [];
+  const customIds = new Set(
+    customList
+      .map((c) => (typeof c === "string" ? c : typeof c?.id === "string" ? c.id : ""))
+      .filter(Boolean)
+      .map((id) => normalizeRuleId(id))
+  );
   const entries = [];
   list.forEach((e, index) => {
     const name = `${label}: waivers[${index}]${e && typeof e.rule === "string" ? ` (${e.rule})` : ""}`;
@@ -15372,7 +15435,8 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
     if (!str("rule")) fail(`"rule" is required (a rule id such as "dsaf/hardcoded-color")`);
     const rule = normalizeRuleId(e.rule);
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, rule) ? RULE_CATALOG[rule] : null;
-    if (!cat && !rule.startsWith("axe/")) fail(`unknown rule id "${e.rule}"`);
+    const isDeclaredCustom = !cat && rule.startsWith("custom/") && customIds.has(rule);
+    if (!cat && !isDeclaredCustom && !rule.startsWith("axe/")) fail(`unknown rule id "${e.rule}"`);
     if (cat?.basis === "meta") fail(`rule "${rule}" reports on the tool or on waivers themselves and cannot be waived`);
     const files = typeof e.files === "string" ? [e.files] : e.files;
     if (e.files !== undefined && !(Array.isArray(files) && files.length > 0 && files.every((g) => typeof g === "string" && g.trim() !== ""))) {
@@ -15390,7 +15454,7 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
     entries.push({
       index,
       rule,
-      ...(e.files !== undefined ? { files } : { file: e.file.replace(/\\/g, "/").replace(/^\.\//, ""), snippetHash: hash }),
+      ...(e.files !== undefined ? { files } : { file: e.file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, ""), snippetHash: hash }),
       reason: e.reason.trim(),
       owner: e.owner.trim(),
       ...(e.expires !== undefined ? { expires: e.expires } : {}),
@@ -15402,7 +15466,7 @@ export function parseWaivers(json, label = WAIVERS_FILE) {
 }
 
 /** Nearest .dsaf/waivers.json from the target up to the repository root (same walk as dsaf.config.json), or null. */
-export function loadWaivers(startDir) {
+export function loadWaivers(startDir, opts = {}) {
   let dir = resolve(startDir);
   if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
   const chain = [];
@@ -15451,7 +15515,7 @@ export function loadWaivers(startDir) {
         throw failWaiver(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }
       try {
-        return { path: file, dir: cur, entries: parseWaivers(json, file) };
+        return { path: file, dir: cur, entries: parseWaivers(json, file, opts) };
       } catch (err) {
         if (err && typeof err === "object") err.waiverFile = file;
         throw err;
@@ -15540,17 +15604,27 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   };
   // A snippet waiver written while the token rules reported line 1 (TOKEN_LINE_ONE_LEGACY_RULES) hashes line 1 of the file.
   const snippetCovers = (e, f, abs) => lineHash(abs, f.line) === e.snippetHash || (hasLegacyLineOneKey(f) && lineHash(abs, 1) === e.snippetHash);
-  const covers = ({ e, match }, f, abs, rel) => e.rule === f.ruleId && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const baseDirCmp = ciFs ? waiversDirReal.toLowerCase() : waiversDirReal;
+  const covers = ({ e, match }, f, abs, rel, normRule, insideWaiverDir) =>
+    insideWaiverDir && e.rule === normRule && (match ? match(rel) : rel === e.file && snippetCovers(e, f, abs));
   const located = findings.map((f) => {
     const abs = absPath(f);
-    return { f, abs, rel: relative(waiversDirReal, canonPathLossless(abs)).replace(/\\/g, "/") };
+    const absReal = canonPathLossless(abs);
+    const rel = relative(waiversDirReal, absReal).replace(/\\/g, "/");
+    const relCmp = ciFs ? relative(baseDirCmp, absReal.toLowerCase()).replace(/\\/g, "/") : rel;
+    const insideWaiverDir = relCmp === "" || (relCmp !== ".." && !relCmp.startsWith("../") && !isAbsolute(relCmp));
+    const normRule = normalizeRuleId(typeof f?.ruleId === "string" ? f.ruleId : "");
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const normTier = resolveFindingTier(f, cat);
+    return { f, abs, rel, insideWaiverDir, normRule, normTier };
   });
   const locatedByRule = new Map();
   for (const item of located) {
-    let lst = locatedByRule.get(item.f.ruleId);
+    let lst = locatedByRule.get(item.normRule);
     if (!lst) {
       lst = [];
-      locatedByRule.set(item.f.ruleId, lst);
+      locatedByRule.set(item.normRule, lst);
     }
     lst.push(item);
   }
@@ -15567,7 +15641,7 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   // their own tier, and an entry that matches nothing is only stale configuration.
   for (const x of expired) {
     const sameRuleLocs = locatedByRule.get(x.e.rule) || [];
-    const back = sameRuleLocs.filter(({ f, abs, rel }) => covers(x, f, abs, rel)).length;
+    const back = sameRuleLocs.filter(({ f, abs, rel, normRule, insideWaiverDir }) => covers(x, f, abs, rel, normRule, insideWaiverDir)).length;
     report(
       x.e,
       "dsaf/waiver-expired",
@@ -15578,15 +15652,15 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   const active = [];
   const waived = [];
   const rejected = new Set();
-  for (const { f, abs, rel } of located) {
-    const sameRuleLive = liveByRule.get(f.ruleId);
-    const hit = sameRuleLive ? sameRuleLive.find((x) => covers(x, f, abs, rel)) : null;
+  for (const { f, abs, rel, normRule, normTier, insideWaiverDir } of located) {
+    const sameRuleLive = liveByRule.get(normRule);
+    const hit = sameRuleLive ? sameRuleLive.find((x) => covers(x, f, abs, rel, normRule, insideWaiverDir)) : null;
     if (!hit) {
       active.push(f);
       continue;
     }
     const e = hit.e;
-    if (f.tier === "floor") {
+    if (normTier === "floor") {
       const why = !opts.allowFloorWaivers
         ? `the policy file does not set "allowFloorWaivers": true (dsaf.config.json)`
         : !e.approvedBy
@@ -15675,7 +15749,17 @@ function toPosixUri(filePath, repoRoot) {
   if (/^https?:\/\//i.test(raw)) {
     try { return new URL(raw).href; } catch { return raw; }
   }
-  if (/^(?:data:|cdp:\/\/)/i.test(raw)) return raw;
+  if (/^data:/i.test(raw)) {
+    return raw.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]/g, (m) => {
+      if (m.length === 3 && m[0] === "%") return m;
+      try {
+        return encodeURIComponent(m);
+      } catch {
+        return [...Buffer.from(m, "utf8")].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+      }
+    });
+  }
+  if (/^cdp:\/\//i.test(raw)) return raw;
   if (/^file:/i.test(raw)) {
     try {
       const u = new URL(raw);
@@ -16076,7 +16160,8 @@ export function formatGithubAnnotations(findings, { repoRoot = null } = {}) {
       const tierStr = (effSev ? effTier.toUpperCase() : "REFLEX") + (preExisting ? ", pre-existing" : "");
       const msgText = String(f.message ?? "").trim() || cat?.shortDescription || ruleId;
       const msg = escapeGithubData(`[${tierStr}] ${msgText}`);
-      const col = Number.isInteger(f.column) && f.column >= 1 ? `,col=${f.column}` : "";
+      const rawCol = Number(f.column ?? f.col);
+      const col = Number.isInteger(rawCol) && rawCol >= 1 ? `,col=${rawCol}` : "";
       return `::${cmd} file=${file},line=${line}${col},title=${title}::${msg}`;
     })
     .join("\n");

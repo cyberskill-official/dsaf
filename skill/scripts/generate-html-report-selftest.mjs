@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -302,14 +302,28 @@ export function runSelfTest({
   assert.match(w6Html, /&lt;bad&gt;\.html/);
   assert.match(w6Html, /3 boxes/);
 
-  // Wave 8: --inline-screenshots embeds local PNG as base64 data URI while rejecting missing/escaped paths
+  // Wave 8: --inline-screenshots embeds local PNG as base64 data URI while rejecting missing/escaped/symlink/oversized paths
   const w8Scratch = mkdtempSync(join(tmpdir(), "dsaf-html-inline-test-"));
   try {
-    const tinyPngPath = join(w8Scratch, "tiny-fail.png");
-    writeFileSync(
-      tinyPngPath,
-      Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000002010186259e2e0000000049454e44ae426082", "hex")
-    );
+    const baseSub = join(w8Scratch, "base");
+    const cwdSub = join(w8Scratch, "cwd");
+    const outsideSub = join(w8Scratch, "outside");
+    mkdirSync(baseSub, { recursive: true });
+    mkdirSync(cwdSub, { recursive: true });
+    mkdirSync(outsideSub, { recursive: true });
+    const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000002010186259e2e0000000049454e44ae426082", "hex");
+    const tinyPngPath = join(baseSub, "tiny-fail.png");
+    writeFileSync(tinyPngPath, pngBytes);
+    writeFileSync(join(cwdSub, "cwd-fail.png"), pngBytes);
+    writeFileSync(join(outsideSub, "outside-fail.png"), pngBytes);
+    const bigPngPath = join(baseSub, "oversized.png");
+    writeFileSync(bigPngPath, Buffer.concat([pngBytes, Buffer.alloc(512 * 1024 + 16, 0)]));
+    let symShotOk = true;
+    try {
+      symlinkSync(join(outsideSub, "outside-fail.png"), join(baseSub, "sym-escape.png"));
+    } catch {
+      symShotOk = false;
+    }
     const inlineHtml = renderHtmlReport(
       {
         ...baseSummary,
@@ -317,13 +331,55 @@ export function runSelfTest({
           annotatedScreenshots: [
             { file: "app.html", path: "tiny-fail.png", count: 2 },
             { file: "missing.html", path: "does-not-exist.png", count: 1 },
+            { file: "trav.html", path: "../outside/outside-fail.png", count: 1 },
+            { file: "big.html", path: "oversized.png", count: 1 },
+            ...(symShotOk ? [{ file: "sym.html", path: "sym-escape.png", count: 1 }] : []),
           ],
         },
       },
-      { inlineScreenshots: true, baseDir: w8Scratch }
+      { inlineScreenshots: true, baseDir: baseSub }
     );
     assert.match(inlineHtml, /src="data:image\/png;base64,iVBORw0KGgo/);
-    assert.equal((inlineHtml.match(/class="gallery-img"/g) || []).length, 1);
+    assert.equal((inlineHtml.match(/class="gallery-img"/g) || []).length, 1, "C-39: traversal, symlink outside baseDir, and >512KB images must not inline");
+
+    // C-16: baseDirs allows inlining annotated-failures*.png from cwd while still blocking escapes
+    const multiBaseHtml = renderHtmlReport(
+      {
+        ...baseSummary,
+        runtime: {
+          annotatedScreenshots: [
+            { file: "cwd.html", path: "cwd-fail.png", count: 1 },
+            { file: "trav.html", path: "../outside/outside-fail.png", count: 1 },
+          ],
+        },
+      },
+      { inlineScreenshots: true, baseDirs: [baseSub, cwdSub] }
+    );
+    assert.equal((multiBaseHtml.match(/class="gallery-img"/g) || []).length, 1, "C-16: baseDirs inlines cwd screenshot while blocking traversal");
+
+    // C-05: CLI --out symlink escape inside target git repo rejected even when --input is outside that repo
+    const c05Repo = join(w8Scratch, "c05-repo");
+    const c05Out = join(w8Scratch, "c05-outside");
+    mkdirSync(join(c05Repo, ".git"), { recursive: true });
+    mkdirSync(c05Out, { recursive: true });
+    const c05ExtInput = join(outsideSub, "ext-summary.json");
+    writeFileSync(c05ExtInput, JSON.stringify(baseSummary));
+    let c05SymOk = true;
+    try {
+      symlinkSync(c05Out, join(c05Repo, "sym"));
+    } catch {
+      c05SymOk = false;
+    }
+    if (c05SymOk) {
+      const c05Cli = spawnSync(
+        process.execPath,
+        [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", c05ExtInput, "--out", join(c05Repo, "sym", "pwn.html")],
+        { encoding: "utf8" }
+      );
+      assert.equal(c05Cli.status, 2, "C-05: CLI --out via repo symlink must fail even when --input is outside repo");
+      assert.equal(existsSync(join(c05Out, "pwn.html")), false);
+    }
+
     const badJsonIn = join(w8Scratch, "bad-summary.json");
     writeFileSync(badJsonIn, "{broken");
     const badJsonCli = spawnSync(

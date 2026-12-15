@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, findGitRoot, runSafeGit } from "./ci-report.mjs";
+import { AGENT_CONFIG_DIRS, agentConfigDirIn, errorExitCode, findGitRoot, formatMdCodeSpan, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1324,6 +1324,36 @@ export function runSelfTest({
       assert.equal(r.waived.length, 0);
       assert.deepEqual(r.active.map((f) => f.ruleId), ["dsaf/no-transition-all", "dsaf/floor-waiver-rejected"]);
       assert.match(r.active[1].message, why);
+    }
+
+    // C-02 / C-03 / C-04 / C-29: normalized tiers & ruleIds, waivers.dir containment, locked floor-waiver-rejected, custom/* waivers, ././ normalization
+    {
+      const upperFloor = { file: "src/legacy/a.css", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "floor" };
+      const c03UpperFloorRej = d5Run([d5FloorEntry], [upperFloor], { allowFloorWaivers: false });
+      assert.equal(c03UpperFloorRej.waived.length, 0, "C-03: uppercase tier FLOOR must still trigger Floor gate");
+      assert.deepEqual(c03UpperFloorRej.active.map((f) => f.ruleId), ["DSAF/NO-TRANSITION-ALL", "dsaf/floor-waiver-rejected"]);
+
+      const upperReflex = { file: "src/legacy/a.css", line: 2, ruleId: "DSAF/HARDCODED-COLOR", tier: "REFLEX", severity: "warning", message: "hex" };
+      const c03UpperMatch = d5Run([{ ...d5Ok, expires: "2026-07-01" }], [upperReflex]);
+      assert.equal(c03UpperMatch.waived.length, 1, "C-03: uppercase ruleId must normalize and match waiver");
+
+      const outsideFinding = { file: "../outside.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "hex" };
+      const c03Outside = d5Run([{ ...d5Ok, files: ["**"] }], [outsideFinding]);
+      assert.equal(c03Outside.waived.length, 0, "C-03: findings escaping waivers.dir must never be waived");
+
+      const c02Locked = d5Run([d5FloorEntry], [d5Floor], {
+        allowFloorWaivers: false,
+        config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } },
+      });
+      assert.ok(c02Locked.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"), "C-02: locked allowFloorWaivers blocks rules['dsaf/floor-waiver-rejected']: 'off'");
+
+      const c04CustomEntry = { rule: "custom/no-ml", files: ["src/**"], reason: "migrating spacing utilities cleanly", owner: "ui-team" };
+      assert.equal(parseWaivers({ waivers: [c04CustomEntry] }, ".dsaf/waivers.json", { customRules: [{ id: "custom/no-ml", level: "warn" }] }).length, 1, "C-04: parseWaivers accepts custom/* via opts.customRules");
+      d5Write([c04CustomEntry]);
+      assert.equal(loadWaivers(join(d5Root, "src"), { customRules: [{ id: "custom/no-ml", level: "warn" }] }).entries.length, 1, "C-04: loadWaivers accepts custom/* via opts.customRules");
+
+      const c29MultiDot = parseWaivers({ waivers: [{ rule: "dsaf/hardcoded-color", file: "././src/legacy/a.css", snippetHash: waiverSnippetHash("  color: #ff00aa;"), reason: d5Ok.reason, owner: d5Ok.owner }] });
+      assert.equal(c29MultiDot[0].file, "src/legacy/a.css", "C-29: strip all leading ./ prefixes");
     }
 
     const d5Hash = waiverSnippetHash("  color: #ff00aa;");
@@ -8024,6 +8054,16 @@ export function runSelfTest({
         ["dsaf/no-transition-all", "dsaf/hardcoded-color"],
         "R20-ENG-L1: off config rules for waiver-reason-weak and floor-waiver-rejected must suppress meta-findings"
       );
+      const c02InlineLocked = applyIgnores(
+        [{ file: "c.css", line: 2, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }],
+        "/* dsaf-ignore dsaf/no-transition-all -- ok */\n.c1 { transition: all 0.2s; }\n",
+        "c.css",
+        { profile: "strict", config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } } }
+      );
+      assert.ok(
+        c02InlineLocked.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        "C-02: inline applyIgnores with locked allowFloorWaivers must retain dsaf/floor-waiver-rejected"
+      );
 
       // R21-SEC-M1 / M2: parseInlineIgnores linear scaling on 2.5k JSX comment expressions + bounded nested template style recursion
       const jsx2500 = `${"{/* ok */}\n<div />\n".repeat(2500)}/* dsaf-ignore dsaf/off-grid-spacing -- spacing token pending */\n`;
@@ -8156,8 +8196,11 @@ export function runSelfTest({
         assert.match(ok(runSafeGit(fx.normal, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]), "ls-files"), /src\/new\.html/);
         ok(runSafeGit(fx.normal, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD", "--", "."]), "diff-tree");
         ok(runSafeGit(fx.normal, ["merge-base", "main", "HEAD"]), "merge-base");
-        assert.equal(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "show", "--no-textconv", "main:./src/a.css"]), "show"), ".a { color: red; }\n");
-        ok(runSafeGit(fx.normal, ["show", "--stat", "HEAD"]), "show commit");
+        assert.equal(ok(runSafeGit(fx.normal, ["-c", "core.quotePath=false", "show", "main:./src/a.css"]), "show"), ".a { color: red; }\n");
+        ok(runSafeGit(fx.normal, ["show", "HEAD"]), "show commit");
+        ok(runSafeGit(fx.normal, ["show", "--textconv", "HEAD:src/a.css"]), "show --textconv ignored");
+        ok(runSafeGit(fx.normal, ["show", "--ext-diff", "HEAD"]), "show --ext-diff ignored");
+        ok(runSafeGit(fx.unborn, ["status", "--porcelain", "-uall", "--", "."]), "status (unborn)");
         ok(runSafeGit(fx.unborn, ["status", "--porcelain", "-uall", "--", "."]), "status (unborn)");
         ok(runSafeGit(fx.superproject, ["diff", "--name-only", "HEAD"]), "diff (superproject)");
         assert.equal(ok(runSafeGit(fx.superproject, ["status", "--porcelain"]), "status (superproject)"), "", "a submodule is not looked into");
@@ -8231,6 +8274,57 @@ export function runSelfTest({
       mkdirSync(join(ad, "repo/.github/.git"), { recursive: true });
       assert.equal(agentConfigDirIn(join(ad, "repo/.github/reports")), ".github", "a .github inside another repository stays configuration");
       if (process.platform === "win32") assert.equal(agentConfigDirIn(join(ad, "repo/.claude. /rules")), ".claude. ", "Windows drops trailing dots and spaces");
+    }
+
+    // C-12 / C-13 / C-14 / C-29: lock propagation, uppercase ruleIds, data: URI encoding, col/empty-code/ERR_INVALID_ARG_VALUE
+    {
+      // C-12: locked customRules holds custom/* findings in vendored and story/example files
+      assert.equal(
+        vendoredHeldByLock({ ruleId: "custom/no-ml", tier: "reflex" }, { marker: "marker" }, { locked: ["customRules"] }),
+        true,
+        "C-12: vendoredHeldByLock must enforce locked: ['customRules']"
+      );
+      const fkCustomRes = applyFileKindDemotion(
+        [{ ruleId: "custom/no-ml", tier: "reflex", severity: "warning", file: "Button.stories.tsx", line: 1 }],
+        { config: { locked: ["customRules"] } }
+      );
+      assert.equal(fkCustomRes.heldByLock, 1, "C-12: fileKindHeldByLock must enforce locked: ['customRules']");
+      assert.equal(fkCustomRes.findings[0].tier, "reflex");
+      const fkEslintRej = applyFileKindDemotion(
+        [
+          {
+            ruleId: "dsaf/floor-waiver-rejected",
+            tier: "floor",
+            severity: "error",
+            waiverSource: "eslint-disable",
+            targetRuleId: "dsaf/a11y-click-events-have-key-events",
+            file: "Card.stories.tsx",
+            line: 2,
+          },
+        ],
+        { config: { lowerStoryFloor: true, locked: ["dsaf/floor-waiver-rejected"] } }
+      );
+      assert.equal(fkEslintRej.heldByLock, 1, "C-12: eslint-disable rejection must remain held when dsaf/floor-waiver-rejected is locked");
+      assert.equal(fkEslintRej.findings[0].tier, "floor");
+
+      // C-13: ruleGatesInProfile, ruleIsNewerThan, applyGateProfile normalize uppercase ruleIds
+      assert.equal(ruleGatesInProfile("DSAF/NO-TRANSITION-ALL", "wcag22-aa"), false, "C-13: uppercase engineering rule must not gate under wcag22-aa");
+      assert.equal(ruleIsNewerThan("DSAF/HARDCODED-COLOR", [2020, 1]), true, "C-13: ruleIsNewerThan normalizes uppercase ruleId");
+      const profUpper = applyGateProfile([{ ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error" }], "wcag22-aa");
+      assert.equal(profUpper[0].tier, "reflex", "C-13: applyGateProfile demotes uppercase Floor ruleId/tier");
+
+      // C-14: formatSarif percent-encodes disallowed RFC 3986 chars on data: URIs while keeping valid %XX
+      const dataSarif = formatSarif([{ ruleId: "dsaf/a11y-image-alt", file: "data:text/html,<button>Click %20</button>", line: 1 }]);
+      const dataUri = dataSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri;
+      assert.equal(dataUri, "data:text/html,%3Cbutton%3EClick%20%20%3C/button%3E", "C-14: data: URI encodes <, >, space and preserves %20");
+
+      // C-29: formatMdCodeSpan empty fallback, f.col annotation fallback, ERR_INVALID_ARG_VALUE -> exit 2
+      assert.notEqual(formatMdCodeSpan("", true), "``", "C-29: empty formatMdCodeSpan must not emit bare ``");
+      assert.equal(formatMdCodeSpan("", true), "—");
+      const ghCol = formatGithubAnnotations([{ ruleId: "dsaf/no-transition-all", tier: "floor", file: "a.css", line: 2, col: 7, message: "m" }]);
+      assert.match(ghCol, /,line=2,col=7,title=/, "C-29: formatGithubAnnotations reads f.col when f.column is absent");
+      const nulErr = Object.assign(new TypeError("The argument 'path' must be a string or Uint8Array without null bytes"), { code: "ERR_INVALID_ARG_VALUE" });
+      assert.equal(errorExitCode(nulErr), 2, "C-29: ERR_INVALID_ARG_VALUE maps to exit 2");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

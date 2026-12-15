@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,7 +103,8 @@ export function runSelfTest({
     // F5: generated CI gate pins the exact version; only the auto-update workflow follows the registry; --track-latest restores the floating forms
     assert.ok(readFileSync(join(repoDir, ".github/workflows/dsaf-gate.yml"), "utf8").includes(`uses: cyberskill-official/dsaf@v${SETUP_VERSION}\n`));
     assert.match(readFileSync(join(repoDir, ".github/workflows/dsaf-auto-update.yml"), "utf8"), /npx -y @cyberskill\/dsaf@latest update \. --all-agents --json/);
-    assert.match(buildCiWorkflowYml(true), /uses: cyberskill-official\/dsaf@v2026\n/);
+    const setupMajor = String(SETUP_VERSION).split(".")[0];
+    assert.match(buildCiWorkflowYml(true), new RegExp(`uses: cyberskill-official\\/dsaf@v${setupMajor}\\n`));
     const trackRepo = join(scratch, "f5-track-latest");
     mkdirSync(trackRepo, { recursive: true });
     runSetup({ targetDir: trackRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, withHook: true, trackLatest: true });
@@ -468,6 +469,110 @@ export function runSelfTest({
       );
       assert.equal(cliRun.status, 0, cliRun.stderr);
       assert.ok(cliRun.stdout.includes(`stale entry in ${join(cxHome, ".codex/mcp.json")}`), cliRun.stdout);
+    }
+
+    // R-20: Cursor pre-edit / both hook preservation & outdated preToolUse detection
+    {
+      const curPreRepo = join(scratch, "r20-cursor-pre");
+      mkdirSync(join(curPreRepo, ".cursor"), { recursive: true });
+      writeFileSync(join(curPreRepo, "package.json"), '{"name":"r20"}\n');
+      installAgentHook({ agent: "cursor", dir: curPreRepo, gate: "both" });
+      assert.equal(hasDsafHookConfigured(join(curPreRepo, ".cursor/hooks.json"), "cursor"), true);
+      const curDry = runSetup({ targetDir: curPreRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true });
+      assert.deepEqual(curDry.ci.skipped, [".cursor/hooks.json"]);
+
+      // Outdated preToolUse only (pre-edit): setup must update preToolUse without deleting it
+      writeFileSync(
+        join(curPreRepo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            preToolUse: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor --gate pre-edit", matcher: "Write", timeout: 5 }],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(curPreRepo, ".cursor/hooks.json"), "cursor"), false);
+      const curUp = runSetup({ targetDir: curPreRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(curUp.ci.updated, [".cursor/hooks.json"]);
+      const afterPre = JSON.parse(readFileSync(join(curPreRepo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(afterPre.hooks.preToolUse.length, 1);
+      assert.match(afterPre.hooks.preToolUse[0].command, new RegExp(`@cyberskill/dsaf@${SETUP_VERSION.replaceAll(".", "\\.")} hook stdin --format cursor --gate pre-edit`));
+      assert.equal(afterPre.hooks.postToolUse, undefined, "R-20: pre-edit-only Cursor config must stay pre-edit-only");
+
+      // Valid postToolUse + outdated preToolUse: must detect as not configured and update preToolUse preserving both
+      writeFileSync(
+        join(curPreRepo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            postToolUse: [{ type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin --format cursor`, matcher: "Write", timeout: 5 }],
+            preToolUse: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin --format cursor --gate pre-edit", matcher: "Write", timeout: 5 }],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(curPreRepo, ".cursor/hooks.json"), "cursor"), false, "R-20: outdated preToolUse with current postToolUse must not report configured");
+      runSetup({ targetDir: curPreRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      const afterBoth = JSON.parse(readFileSync(join(curPreRepo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(afterBoth.hooks.postToolUse.length, 1);
+      assert.equal(afterBoth.hooks.preToolUse.length, 1);
+      assert.match(afterBoth.hooks.preToolUse[0].command, new RegExp(`@cyberskill/dsaf@${SETUP_VERSION.replaceAll(".", "\\.")}`));
+    }
+
+    // R-34: Quoted "@cyberskill/dsaf@<ver>" hook detection & duplicate stale slot rejection
+    {
+      const qRepo = join(scratch, "r34-quoted-dup");
+      mkdirSync(join(qRepo, ".claude"), { recursive: true });
+      writeFileSync(
+        join(qRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: `npx -y "@cyberskill/dsaf@${SETUP_VERSION}" hook stdin`, timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin", timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+            ],
+          },
+        })
+      );
+      assert.equal(hasDsafHookConfigured(join(qRepo, ".claude/settings.json"), "claude"), false, "R-34: duplicate DSAF entries in same slot must not report configured");
+      writeFileSync(
+        join(qRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin', timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+            ],
+          },
+        })
+      );
+      const qHookState = hasDsafHookConfigured(join(qRepo, ".claude/settings.json"), "claude");
+      assert.equal(qHookState, false);
+    }
+
+    // R-22: Hardlink pre-flight rejection in --dry-run and apply before mutating earlier targets
+    {
+      const hlRepo = join(scratch, "r22-hardlink");
+      mkdirSync(join(hlRepo, ".cursor"), { recursive: true });
+      writeFileSync(join(hlRepo, "package.json"), '{"name":"r22"}\n');
+      const hlSrc = join(scratch, "r22-hl-src.json");
+      writeFileSync(hlSrc, '{"version":1,"hooks":{}}\n');
+      linkSync(hlSrc, join(hlRepo, ".cursor/hooks.json"));
+      for (const dr of [true, false]) {
+        assert.throws(
+          () => runSetup({ targetDir: hlRepo, home: fakeHome, agent: "cursor", scope: "project", withHook: true, dryRun: dr }),
+          /hardlink/i,
+          `R-22: hardlinked hook config must fail pre-flight in dryRun=${dr}`
+        );
+      }
+      assert.equal(existsSync(join(hlRepo, ".cursor/skills/dsaf/SKILL.md")), false, "R-22: skill must not be written when hook pre-flight fails");
     }
 
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");

@@ -240,11 +240,14 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
     }
     if (name === "customRules") {
       for (const r of baseCustom) {
-        if (!Object.prototype.hasOwnProperty.call(candRules, r.id)) continue;
-        const candLvl = candRules[r.id];
+        const c = candCustom.find((x) => x.id === r.id);
+        const hasCandRule = Object.prototype.hasOwnProperty.call(candRules, r.id) && candRules[r.id] !== undefined;
+        const candLvl = hasCandRule ? candRules[r.id] : undefined;
         const baseLvl = Object.prototype.hasOwnProperty.call(baseRules, r.id) ? baseRules[r.id] : r.level === "note" ? "note" : r.level;
-        if (candLvl === undefined || RANK[candLvl] < customRuleBaseRank(r, baseRules[r.id])) {
-          fail(label, `custom rule "${r.id}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
+        const minRank = customRuleBaseRank(r, baseRules[r.id]);
+        const candRank = customRuleBaseRank(c || r, candLvl);
+        if (candRank === undefined || candRank < minRank) {
+          fail(label, `custom rule "${r.id}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? (c?.level || r.level)}"`);
         }
       }
       continue;
@@ -643,6 +646,7 @@ export const DSAF_DOCUMENT_REQUIRED_KEYS = Object.freeze({
   "dsaf-personas/1": ["version","generated","target","repository","depth","uncapped","maxCap","signalsMatched","customPersonaCount","recommendedMode","surfaceMode","t2MockRequired","personaCount","personas","seededJourneys","cognitiveWalkthroughQuestions","syntheticEdgeDatasets","epistemicRules"],
   "dsaf-scores/2": ["engine_version","generated","type","profile","weights","review_provenance","waivers","na_justifications","naWarnings","phases","deltas","criterion_deltas","criteria"],
 });
+const DSAF_RECON_URL_REQUIRED_KEYS = Object.freeze(["generated","target","kind","recommendedMode","topologyLabel","surfaceMode","surfaceModeRationale","recommendedDataTier","t2MockRequired","hostname","note"]);
 // Run artifact names of `--out` and the schema each holds.
 const DSAF_RUN_ARTIFACT_SCHEMAS = Object.freeze({
   "audit-summary.json": "dsaf-audit/1",
@@ -707,7 +711,12 @@ export function dsafDocumentSchema(text) {
     return null;
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc) || typeof doc.schema !== "string") return null;
-  const req = Object.prototype.hasOwnProperty.call(DSAF_DOCUMENT_REQUIRED_KEYS, doc.schema) ? DSAF_DOCUMENT_REQUIRED_KEYS[doc.schema] : null;
+  const req =
+    doc.schema === "dsaf-recon/1" && doc.kind === "url"
+      ? DSAF_RECON_URL_REQUIRED_KEYS
+      : Object.prototype.hasOwnProperty.call(DSAF_DOCUMENT_REQUIRED_KEYS, doc.schema)
+      ? DSAF_DOCUMENT_REQUIRED_KEYS[doc.schema]
+      : null;
   if (!req) return null;
   return req.every((k) => Object.prototype.hasOwnProperty.call(doc, k)) ? doc.schema : null;
 }
@@ -777,12 +786,20 @@ export function isDsafGeneratedFile(absPath, options = {}) {
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
 export function applyConfigRules(findings, config) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
+  const lockedList = Array.isArray(config.locked) ? config.locked : [];
+  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
   const out = [];
   for (const f of findings) {
     const lvl =
       f && typeof f.ruleId === "string" && Object.prototype.hasOwnProperty.call(config.rules, f.ruleId)
         ? config.rules[f.ruleId]
         : undefined;
+    if (floorRejectedLocked && typeof f?.ruleId === "string" && f.ruleId.trim().toLowerCase() === "dsaf/floor-waiver-rejected") {
+      if (lvl === "off" || (lvl === "warn" && String(f.tier || "").trim().toLowerCase() === "floor")) {
+        out.push(f);
+        continue;
+      }
+    }
     if (lvl === "off") continue;
     // A finding lowered for its story or example file (ci-report.mjs applyFileKindDemotion) had its config level applied
     // before it was lowered: applying it again would undo the lowering.
@@ -1121,6 +1138,29 @@ function runSelfTest() {
     const crWarnOrg = loadConfig(join(root, "repo/cr-warn-org"));
     assert.doesNotThrow(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "warn" } }, crWarnOrg, "explicit-warn.json"));
     assert.throws(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "off" } }, crWarnOrg, "explicit-off.json"), /cannot be lowered/);
+    // S-11: locked: ["customRules"] must reject omitting a custom rule from candidate rules when base raised its level.
+    w("repo/cr-raised-org/dsaf.config.json", { customRules: [{ id: "custom/foo", message: "m", level: "warn", declaration: { property: "color" } }], rules: { "custom/foo": "error" }, locked: ["customRules"] });
+    const crRaisedOrg = loadConfig(join(root, "repo/cr-raised-org"));
+    assert.throws(
+      () => assertConfigRespectsLocks({ customRules: crRaisedOrg.customRules, rules: {} }, crRaisedOrg, "omitted-custom-rule.json"),
+      /cannot be lowered/,
+      "S-11: omitting a raised custom rule when customRules is locked must not silently lower it"
+    );
+    assert.doesNotThrow(
+      () => assertConfigRespectsLocks({ customRules: crRaisedOrg.customRules, rules: { "custom/foo": "error" } }, crRaisedOrg, "kept-custom-rule.json")
+    );
+    // C-02: locked allowFloorWaivers / dsaf/floor-waiver-rejected must block rules["dsaf/floor-waiver-rejected"]: "off" / "warn".
+    const lockedRejFinding = { ruleId: "dsaf/floor-waiver-rejected", tier: "floor", severity: "error", file: ".dsaf/waivers.json", line: 1 };
+    assert.equal(
+      applyConfigRules([lockedRejFinding], { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } }).length,
+      1,
+      "C-02: locked allowFloorWaivers must prevent silencing dsaf/floor-waiver-rejected"
+    );
+    assert.equal(
+      applyConfigRules([lockedRejFinding], { locked: ["dsaf/floor-waiver-rejected"], rules: { "dsaf/floor-waiver-rejected": "warn" } })[0].tier,
+      "floor",
+      "C-02: locked dsaf/floor-waiver-rejected must prevent downgrading floor-waiver-rejected to warn"
+    );
     w("repo/vend-p1/dsaf.config.json", { vendored: ["legacy/**"], locked: ["vendored"] });
     w("repo/vend-p2/dsaf.config.json", { vendored: ["extra/**"] });
     w("repo/vend-child/dsaf.config.json", { extends: ["../vend-p1", "../vend-p2"] });
@@ -1200,7 +1240,19 @@ function runSelfTest() {
       for (const [schema, keys] of Object.entries(DSAF_DOCUMENT_REQUIRED_KEYS)) {
         const m = /^dsaf-(.+)\/(\d+)$/.exec(schema);
         const file = join(schemaDir, `dsaf-${m[1]}-${m[2]}.schema.json`);
-        const published = JSON.parse(readFileSync(file, "utf8")).required.filter((k) => k !== "schema");
+        const schemaDoc = JSON.parse(readFileSync(file, "utf8"));
+        let published = schemaDoc.required.filter((k) => k !== "schema");
+        if (Array.isArray(schemaDoc.oneOf)) {
+          const dirBranch = schemaDoc.oneOf.find((b) => b?.properties?.kind?.const === "directory");
+          if (dirBranch && Array.isArray(dirBranch.required)) {
+            published = [...new Set([...published, ...dirBranch.required])];
+          }
+          const urlBranch = schemaDoc.oneOf.find((b) => b?.properties?.kind?.const === "url");
+          if (urlBranch && Array.isArray(urlBranch.required)) {
+            const urlPublished = [...new Set([...schemaDoc.required.filter((k) => k !== "schema"), ...urlBranch.required])];
+            assert.deepEqual([...DSAF_RECON_URL_REQUIRED_KEYS].sort(), [...urlPublished].sort(), `URL required keys of ${schema} match ${file}`);
+          }
+        }
         assert.deepEqual([...keys].sort(), [...published].sort(), `required keys of ${schema} match ${file}`);
       }
     }

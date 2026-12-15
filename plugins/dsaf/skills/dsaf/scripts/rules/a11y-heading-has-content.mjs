@@ -22,7 +22,7 @@ function hasNamedDescendant(node, context) {
   const stack = [...(node.children || [])];
   while (stack.length > 0) {
     const ch = stack.pop();
-    if (ch.isNative && attrIsTrue(ch.byBase.get("aria-hidden"))) continue;
+    if ((ch.isNative && attrIsTrue(ch.byBase.get("aria-hidden"))) || ch.notRendered) continue;
     if (!ch.isNative || ch.hasSpread || ch.tag === "slot") return true; // a component, fragment or spread can render text
     if ([...ch.byBase.keys()].some((k) => CONTENT_ATTR_RE.test(k))) return true;
     if (attrHasValue(ch.byBase.get("aria-label")) || attrHasValue(ch.byBase.get("aria-labelledby")) || attrHasValue(ch.byBase.get("title"))) return true;
@@ -61,7 +61,7 @@ export default defineRule({
     const markupTemplate = /\.(?:html?|vue|svelte|astro)$/i.test(context.filePath || "");
     return {
       element(node) {
-        if (!node.isNative || node.hasSpread || node.notRendered) return;
+        if (!node.isNative || node.hasSpread || node.notRendered || node.hasHiddenAncestor) return;
         const role = firstRole(node);
         if (role === null) return;
         const isHeadingTag = /^h[1-6]$/.test(node.tag);

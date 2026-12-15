@@ -28,7 +28,8 @@ export default defineRule({
         if (attrIsTrue(node.byBase.get("aria-hidden"))) return;
         const cellIds = new Set();
         const withHeaders = [];
-        const stack = [...(node.children || [])];
+        const stack = [];
+        for (let i = (node.children || []).length - 1; i >= 0; i--) stack.push(node.children[i]);
         while (stack.length > 0) {
           const ch = stack.pop();
           if (!ch.isNative || ch.hasSpread) return; // a component or spread may add cells or ids: the table is not judged
@@ -49,8 +50,9 @@ export default defineRule({
               }
             }
           }
-          for (const g of ch.children || []) stack.push(g);
+          for (let i = (ch.children || []).length - 1; i >= 0; i--) stack.push(ch.children[i]);
         }
+        withHeaders.sort((a, b) => (a.headers.offset ?? a.cell.start ?? 0) - (b.headers.offset ?? b.cell.start ?? 0));
         for (const { cell, headers, tokens, ownId } of withHeaders) {
           const self = tokens.find((t) => t === ownId);
           const missing = tokens.filter((t) => t !== ownId && !cellIds.has(t));

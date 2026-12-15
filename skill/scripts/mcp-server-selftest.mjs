@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -136,10 +136,31 @@ export async function runMcpSelfTest({
     assert.equal(auditRes.schema, "dsaf-audit/1");
     assert.equal(auditRes.engine_version, MCP_SERVER_VERSION);
 
+    // R-33: Authentic mid-sequence split multibyte UTF-8 Content-Length frame
+    const mbReq = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 120,
+      method: "tools/call",
+      params: { name: "dsaf_classify_diff", arguments: { diffText: "/* café 🚀 */\n" } },
+    });
+    const mbFramed = Buffer.from(
+      `Content-Length: ${Buffer.byteLength(mbReq, "utf8")}\r\n\r\n${mbReq}`,
+      "utf8"
+    );
+    const rocketIdx = mbFramed.indexOf(Buffer.from("🚀", "utf8"));
+    assert.ok(rocketIdx > 0);
+    utfReader(mbFramed.subarray(0, rocketIdx + 2));
+    utfReader(mbFramed.subarray(rocketIdx + 2));
+    await utfQueue;
+    assert.equal(responses.length, 2, "R-33: mid-codepoint split UTF-8 frame must parse cleanly");
+    const mbParsed = JSON.parse(responses[1].split("\r\n\r\n")[1]);
+    assert.equal(mbParsed.id, 120);
+    assert.equal(mbParsed.result.isError, false);
+
     utfReader("{broken-json}\n" + JSON.stringify({ jsonrpc: "2.0", id: 13, method: "ping" }) + "\n");
     await utfQueue;
     assert.equal(frameErrors.length, 1, "Malformed line must report error without breaking subsequent frame");
-    assert.equal(responses.length, 2);
+    assert.equal(responses.length, 3);
 
     // 3. Test installMcpConfig merge, default exact-version pin vs --track-latest & dry-run
     const existingCfg = join(scratch, ".mcp.json");
@@ -1592,6 +1613,210 @@ export async function runMcpSelfTest({
       assert.equal(r20AtReflexJson.waived.length, 1, "R20-ENG-M1: wcag22-aa demoted transition-all waiver must appear under tier='reflex'");
       assert.equal(r20AtReflexJson.waived[0].tier, "reflex");
       assert.equal(r20AtReflexJson.counts.waived, 1);
+    }
+
+    // R-07: dsaf_tokens vendored demotion updates ciFindings.counts & works with scope
+    {
+      const vendRepo = join(scratch, "r07-vendored");
+      mkdirSync(join(vendRepo, "sub"), { recursive: true });
+      writeFileSync(join(vendRepo, "sub/gen.css"), "/* @generated */\n.a { color: #ff00aa; }\n", "utf8");
+      const r07NoScope = await dispatch({
+        jsonrpc: "2.0",
+        id: 8001,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: vendRepo, profile: "strict" } },
+      });
+      assert.equal(r07NoScope.result.isError, false);
+      const r07NoScopeJson = JSON.parse(r07NoScope.result.content[0].text);
+      assert.equal(r07NoScopeJson.ciFindings.counts.reflex, 0, "R-07: demoted vendored finding must update ciFindings.counts.reflex");
+      assert.ok(r07NoScopeJson.ciFindings.counts.finish >= 1, "R-07: demoted vendored finding must increment ciFindings.counts.finish");
+
+      const r07WithScope = await dispatch({
+        jsonrpc: "2.0",
+        id: 8002,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: vendRepo, scope: "sub", profile: "strict" } },
+      });
+      assert.equal(r07WithScope.result.isError, false);
+      const r07WithScopeJson = JSON.parse(r07WithScope.result.content[0].text);
+      assert.equal(r07WithScopeJson.ciFindings.counts.reflex, 0, "R-07: scoped dsaf_tokens must demote vendored files without double-prefixing scope");
+      assert.ok(r07WithScopeJson.ciFindings.active.every((f) => f.tier === "finish"));
+    }
+
+    // R-08 & R-31: stdio EPIPE does not crash, and stdin EOF flushes trailing NDJSON or reports truncated Content-Length
+    {
+      const epipeExitCode = await new Promise((resolveExit, rejectExit) => {
+        const child = spawn(process.execPath, [mcpServerFile], { stdio: ["pipe", "pipe", "pipe"] });
+        child.on("error", rejectExit);
+        child.on("close", (code) => resolveExit(code));
+        child.stdout.destroy();
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+        child.stdin.end();
+      });
+      assert.equal(epipeExitCode, 0, "R-08: destroyed stdout (EPIPE) must exit cleanly with 0");
+
+      const eofNdjson = spawnSync(process.execPath, [mcpServerFile], {
+        input: JSON.stringify({ jsonrpc: "2.0", id: 91, method: "ping" }),
+        encoding: "utf8",
+      });
+      assert.equal(eofNdjson.status, 0);
+      assert.equal(JSON.parse(eofNdjson.stdout.trim()).id, 91, "R-31: unterminated NDJSON on EOF must still dispatch");
+
+      const eofTrunc = spawnSync(process.execPath, [mcpServerFile], {
+        input: 'Content-Length: 100\r\n\r\n{"jsonrpc":"2.0"',
+        encoding: "utf8",
+      });
+      assert.equal(eofTrunc.status, 0);
+      assert.match(eofTrunc.stdout, /"-32700"|code":-32700/, "R-31: truncated Content-Length frame on EOF must emit -32700");
+    }
+
+    // R-15, R-18: dsaf_inspect Windows path handling, ancestor symlink check, and strict parameter validation
+    {
+      const r15Dir = join(scratch, "r15-inspect");
+      const r15Outside = join(scratch, "r15-outside");
+      mkdirSync(r15Dir, { recursive: true });
+      mkdirSync(r15Outside, { recursive: true });
+      writeFileSync(join(r15Outside, "sec.html"), "<!doctype html><html><body>hi</body></html>", "utf8");
+      symlinkSync(r15Outside, join(r15Dir, "symdir"));
+
+      const symAncRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8010,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { target: join(r15Dir, "symdir/sec.html") } },
+      });
+      assert.equal(symAncRes.result.isError, true, "R-15: dsaf_inspect must reject symlinked ancestor directory");
+      assert.match(symAncRes.result.content[0].text, /symlink/i);
+
+      const winPathRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8011,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { target: "C:\\project\\index.html" } },
+      });
+      assert.equal(winPathRes.result.isError, true);
+      assert.doesNotMatch(winPathRes.result.content[0].text, /disallowed URL scheme 'c:'/, "R-15: Windows drive path must not be treated as URL scheme");
+
+      const cdpOnlyRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8012,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { cdp: "9222" } },
+      });
+      assert.equal(cdpOnlyRes.result.isError, true);
+
+      const badSampleRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8013,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { target: "http://169.254.169.254/", sample: "bad-string" } },
+      });
+      assert.equal(badSampleRes.result.isError, true);
+      assert.match(badSampleRes.result.content[0].text, /'sample' must be an object/);
+
+      const badPatchSampleRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8014,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { sample: { found: false }, patchSample: "bad-string" } },
+      });
+      assert.equal(badPatchSampleRes.result.isError, true);
+      assert.match(badPatchSampleRes.result.content[0].text, /'patchSample' must be an object/);
+
+      const badUrlRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8015,
+        method: "tools/call",
+        params: { name: "dsaf_inspect", arguments: { target: join(r15Outside, "sec.html"), url: "   " } },
+      });
+      assert.equal(badUrlRes.result.isError, true);
+      assert.match(badUrlRes.result.content[0].text, /'url' must not be empty/);
+    }
+
+    // R-16: dsaf_design_md_diff preserves per-repo containment roots & emits portable baseFile/headFile
+    {
+      const rA = join(scratch, "r16-repo-a");
+      const rB = join(scratch, "r16-repo-b");
+      mkdirSync(join(rA, ".git"), { recursive: true });
+      mkdirSync(join(rA, "sub"), { recursive: true });
+      mkdirSync(join(rB, ".git"), { recursive: true });
+      writeFileSync(join(rA, "README.md"), "# Root README\n", "utf8");
+      const dmBody = (extra) => [
+        "# Design System",
+        "",
+        "## Color Palette",
+        "",
+        "- **Background** (`#ffffff`) — Canvas",
+        "- **Primary Ink** (`#111827`) — Primary text",
+        extra ? `- **Accent** (\`#1d4ed8\`) — Accent` : "",
+        "",
+        "## Links",
+        "",
+        extra ? "- [Root](../README.md)" : "- Local doc",
+        "",
+      ].join("\n");
+      writeFileSync(join(rA, "sub/DESIGN.md"), dmBody(true), "utf8");
+      writeFileSync(join(rB, "DESIGN.md"), dmBody(false), "utf8");
+
+      const dmDiffRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8020,
+        method: "tools/call",
+        params: { name: "dsaf_design_md_diff", arguments: { base: join(rA, "sub/DESIGN.md"), head: join(rB, "DESIGN.md") } },
+      });
+      assert.equal(dmDiffRes.result.isError, false, dmDiffRes.result.content[0].text);
+      const dmDiffJson = JSON.parse(dmDiffRes.result.content[0].text);
+      assert.equal(dmDiffJson.findingsDelta.floorDelta, 0, "R-16: cross-repo relative link inside repoA must not cause false Floor finding");
+      assert.equal(dmDiffJson.baseFile, "sub/DESIGN.md", "R-16: baseFile must be repo-relative");
+      assert.equal(dmDiffJson.headFile, "DESIGN.md", "R-16: headFile must be repo-relative");
+    }
+
+    // R-17: createFrameReader handles many small chunks linearly without O(N^2) Buffer.concat
+    {
+      const bigChunks = [];
+      const bigMsg = JSON.stringify({ jsonrpc: "2.0", id: 777, method: "ping", params: { pad: "x".repeat(2_000_000) } }) + "\n";
+      const bigBuf = Buffer.from(bigMsg, "utf8");
+      for (let off = 0; off < bigBuf.length; off += 512) {
+        bigChunks.push(bigBuf.subarray(off, Math.min(bigBuf.length, off + 512)));
+      }
+      const received = [];
+      const fastReader = createFrameReader((m) => received.push(m), (e) => { throw e; });
+      const t0 = performance.now();
+      for (const c of bigChunks) fastReader(c);
+      assert.ok(performance.now() - t0 < 1500, "R-17: ~4000 x 512B chunks must decode in < 1500ms");
+      assert.equal(received.length, 1);
+      assert.equal(received[0].id, 777);
+    }
+
+    // R-19 & R-30: dsCss empty comma-segment rejected uniformly & assertNoSymlinkSegments checks realRoot
+    {
+      const r19Dir = join(scratch, "r19-dscss");
+      mkdirSync(r19Dir, { recursive: true });
+      writeFileSync(join(r19Dir, "ok.css"), ".a { color: var(--fg); }\n", "utf8");
+      for (const toolName of ["dsaf_doctor", "dsaf_hook_check", "dsaf_audit", "dsaf_fix_preview"]) {
+        const res = await dispatch({
+          jsonrpc: "2.0",
+          id: 8030,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: r19Dir, dsCss: [","], ...(toolName === "dsaf_doctor" ? { offline: true } : {}) } },
+        });
+        assert.equal(res.result.isError, true, `R-19: ${toolName} must reject dsCss: [","]`);
+      }
+
+      const r30Real = join(scratch, "r30-real");
+      const r30Link = join(scratch, "r30-link");
+      mkdirSync(join(r30Real, "real-sub"), { recursive: true });
+      writeFileSync(join(r30Real, "real-sub/ds.css"), ":root { --ink: #111827; }\n", "utf8");
+      symlinkSync(r30Real, r30Link);
+      symlinkSync(join(r30Real, "real-sub"), join(r30Real, "sym-sub"));
+      const r30Res = await dispatch({
+        jsonrpc: "2.0",
+        id: 8031,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r30Link, dsCss: [join(r30Real, "sym-sub/ds.css")] } },
+      });
+      assert.equal(r30Res.result.isError, true, "R-30: internal symlink under realRoot must be caught even when target is symlinked workspace root");
+      assert.match(r30Res.result.content[0].text, /symlink/i);
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

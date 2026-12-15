@@ -25,26 +25,154 @@ export const WORKER_POOL_VERSION = DSAF_VERSION;
 export const AUTO_FILES_PER_JOB = 200;
 export const AUTO_JOBS_MAX = 4;
 
-// Exec flags that only apply to the main entry when it is an inline script. A worker inherits the parent's exec flags,
-// and with these a worker thread fails to start (ERR_INPUT_TYPE_NOT_ALLOWED); the caller, blocked in `collect()`,
-// would then wait forever. Each takes its value as the next argument unless written `--flag=value`.
-const ENTRY_ONLY_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-pe", "--input-type"]);
-const BUNDLED_SHORT_ENTRY_FLAG_RE = /^-[a-z]*[ep][a-z]*$/;
+// Exec flags that only apply to the main entry or are disallowed by `new Worker({ execArgv })`
+// (ERR_INPUT_TYPE_NOT_ALLOWED / ERR_WORKER_INVALID_EXEC_ARGV). Each value flag consumes its next argument when
+// written without `=`. Note V8 accepts both `-` and `_` spellings (`--max-old-space-size` / `--max_old_space_size`).
+const ENTRY_ONLY_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-pe", "--input-type", "-c", "--check", "-i", "--interactive", "-h", "--help", "-v", "--version", "--v8-options", "--run", "--completion-bash"]);
+const BUNDLED_SHORT_ENTRY_FLAG_RE = /^-[a-z]*[epchiv][a-z]*$/;
+const WORKER_DISALLOWED_BOOL_FLAGS = new Set([
+  "--abort-on-uncaught-exception",
+  "--bench",
+  "--build-sea",
+  "--disallow-code-generation-from-strings",
+  "--enable-etw-stack-walking",
+  "--enable-fips",
+  "--enable-fips-indicator-events",
+  "--expose-gc",
+  "--force-fips",
+  "--interpreted-frames-native-stack",
+  "--jitless",
+  "--node-memory-debug",
+  "--openssl-legacy-provider",
+  "--openssl-shared-config",
+  "--predictable",
+  "--prof",
+  "--report-compact",
+  "--report-on-fatalerror",
+  "--report-on-process-timeout",
+  "--trace-gc",
+  "--trace-opt",
+  "--trace-deopt",
+  "--trace-require-module",
+  "--trace-sigint",
+  "--use-bundled-ca",
+  "--use-openssl-ca",
+  "--zero-fill-buffers",
+]);
+const WORKER_DISALLOWED_VALUE_FLAGS = new Set([
+  "--bench-isolation",
+  "--bench-name-pattern",
+  "--bench-reporter",
+  "--bench-reporter-destination",
+  "--bench-samples",
+  "--bench-warmup",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--debug-port",
+  "--disable-proto",
+  "--disable-wasm-trap-handler",
+  "--experimental-config-file",
+  "--experimental-loader",
+  "--experimental-sea-config",
+  "--experimental-test-isolation",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--heapsnapshot-near-heap-limit",
+  "--icu-data-dir",
+  "--inspect-port",
+  "--inspect-publish-uid",
+  "--loader",
+  "--max-heap-size",
+  "--max-new-space-size",
+  "--max-old-space-size",
+  "--max-old-space-size-percentage",
+  "--max-semi-space-size",
+  "--openssl-config",
+  "--process-timeout",
+  "--report-dir",
+  "--report-directory",
+  "--report-filename",
+  "--secure-heap",
+  "--secure-heap-min",
+  "--snapshot-blob",
+  "--stack-trace-limit",
+  "--test-isolation",
+  "--title",
+  "--tls-cipher-list",
+  "--tls-max-v1.2",
+  "--tls-max-v1.3",
+  "--tls-min-v1.0",
+  "--tls-min-v1.1",
+  "--tls-min-v1.2",
+  "--tls-min-v1.3",
+  "--trace-event-categories",
+  "--trace-event-file-pattern",
+  "--unhandled-rejections",
+  "--use-largepages",
+  "--v8-pool-size",
+]);
 
-/** The parent's exec flags without the ones that only make sense for an inline-script entry. */
+function normalizeExecFlagName(flag) {
+  if (!flag.startsWith("--")) return flag;
+  const body = flag.slice(2).replace(/_/g, "-");
+  return `--${body}`;
+}
+
+/** The parent's exec flags without entry-only or Worker-disallowed V8/process flags. */
 export function workerExecArgv(argv = process.execArgv) {
   const out = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
+    if (arg === "--") break;
     const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
-    const flag = eq === -1 ? arg : arg.slice(0, eq);
-    if (ENTRY_ONLY_EXEC_FLAGS.has(flag) || (eq === -1 && BUNDLED_SHORT_ENTRY_FLAG_RE.test(flag))) {
+    const rawFlag = eq === -1 ? arg : arg.slice(0, eq);
+    const flag = normalizeExecFlagName(rawFlag);
+    const baseBool = flag.startsWith("--no-") ? `--${flag.slice(5)}` : flag;
+    if (ENTRY_ONLY_EXEC_FLAGS.has(rawFlag) || ENTRY_ONLY_EXEC_FLAGS.has(flag) || (eq === -1 && BUNDLED_SHORT_ENTRY_FLAG_RE.test(rawFlag))) {
+      if (
+        eq === -1 &&
+        (rawFlag === "--eval" ||
+          rawFlag === "--print" ||
+          rawFlag === "--input-type" ||
+          rawFlag === "--run" ||
+          /^-[a-z]*[ep][a-z]*$/.test(rawFlag))
+      ) {
+        i++;
+      }
+      continue;
+    }
+    if (WORKER_DISALLOWED_VALUE_FLAGS.has(flag) || WORKER_DISALLOWED_VALUE_FLAGS.has(baseBool)) {
       if (eq === -1) i++;
+      continue;
+    }
+    if (WORKER_DISALLOWED_BOOL_FLAGS.has(flag) || WORKER_DISALLOWED_BOOL_FLAGS.has(baseBool)) {
       continue;
     }
     out.push(arg);
   }
   return out;
+}
+
+function workerResourceLimits(argv = process.execArgv) {
+  let maxOldGenerationSizeMb = WORKER_HEAP_MB;
+  let maxYoungGenerationSizeMb = 16;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = normalizeExecFlagName(eq === -1 ? arg : arg.slice(0, eq));
+    if (flag === "--max-old-space-size" || flag === "--max-semi-space-size") {
+      const rawVal = eq !== -1 ? arg.slice(eq + 1) : argv[i + 1];
+      if (eq === -1) i++;
+      const num = Number(rawVal);
+      if (Number.isFinite(num) && num > 0) {
+        if (flag === "--max-old-space-size") maxOldGenerationSizeMb = Math.min(WORKER_HEAP_MB, Math.floor(num));
+        else maxYoungGenerationSizeMb = Math.min(64, Math.max(1, Math.floor(num)));
+      }
+    }
+  }
+  return { maxOldGenerationSizeMb, maxYoungGenerationSizeMb };
 }
 
 /** Worker count `--jobs auto` uses for `files` files on `cores` cores (default: this machine); 1 means sequential. */
@@ -289,16 +417,21 @@ function runSelfTest() {
   assert.equal(workerCount(4, 0), 0, "no files: no workers");
   assert.ok(wantsWorkers("auto") && wantsWorkers(2) && wantsWorkers("3"));
   assert.ok(!wantsWorkers(undefined) && !wantsWorkers(1) && !wantsWorkers("1") && !wantsWorkers(0));
-  // Inline-script flags never reach a worker; everything else does, in order.
-  assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
+  // Inline-script and Worker-disallowed V8/process flags never reach a worker; safe Node flags stay in order.
+  assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), []);
   assert.deepEqual(workerExecArgv(["--input-type", "module", "--eval", "code", "--no-warnings", "-p", "1"]), ["--no-warnings"]);
-  assert.deepEqual(workerExecArgv(["-ep", "1+1", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
+  assert.deepEqual(workerExecArgv(["-ep", "1+1", "--max-old-space-size", "512", "--expose-gc", "--prof", "--title=dsaf", "--stack-trace-limit=20", "--max-semi-space-size=16", "--enable-source-maps"]), ["--enable-source-maps"]);
+  assert.deepEqual(workerExecArgv(["--max_old_space_size=512", "--expose_gc", "--no-warnings"]), ["--no-warnings"]);
   assert.deepEqual(workerExecArgv(["--eval=code", "--enable-source-maps"]), ["--enable-source-maps"]);
   assert.deepEqual(workerExecArgv([]), []);
-  // End to end: a caller that is itself an inline module script gets its results instead of hanging.
+  // End to end: a caller with inline-script + Worker-forbidden V8/process flags gets its results instead of failing.
   const inline = spawnSync(
     process.execPath,
     [
+      "--max-old-space-size=512",
+      "--expose-gc",
+      "--stack-trace-limit=20",
+      "--title=dsaf-worker-test",
       "--input-type=module",
       "-e",
       `const { startWorkers } = await import(${JSON.stringify(import.meta.url)});
@@ -341,6 +474,11 @@ console.log("INLINE_WORKERS_OK " + out.length);`,
     assert.throws(() => startWorkers({ moduleUrl: import.meta.url, exportName: "selfTestTask", jobs: 1, payload: { failAt: "heap" } }).collect(), /thread ended without an answer/);
     console.log("heap limit ends the thread, not the process");
   }
+  assert.deepEqual(
+    workerExecArgv(["-c", "--expose-gc", "--run", "build", "--allow-env=FOO"]),
+    ["--allow-env=FOO"],
+    "workerExecArgv keeps args after -c while dropping --run's value"
+  );
   assert.ok(!ids(3).collect().some((id) => idsA.includes(id)), "a later batch gets fresh threads");
   console.log("WORKER_POOL_SELF_TEST_PASSED");
   return 0;
@@ -354,7 +492,7 @@ if (!isMainThread && workerData?.dsafSupervisor) {
       stdout: false,
       stderr: false,
       execArgv: workerExecArgv(),
-      resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB, maxYoungGenerationSizeMb: 16 },
+      resourceLimits: workerResourceLimits(),
     });
     worker.on("error", () => {}); // reported through `gone`
     worker.on("exit", () => Atomics.store(gone, 0, 1));

@@ -12,14 +12,13 @@
  */
 
 import { existsSync, lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
-import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets } from "./mcp-server.mjs";
+import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -228,10 +227,10 @@ function splitYamlCodeAndComment(line, state = null) {
       i++;
       continue;
     }
-    const canOpenQuote = (ch === "'" || ch === '"') && (i === 0 || /[\s:\-[{,=(]/.test(line[i - 1]));
+    const canOpenQuote = (ch === "'" || ch === '"') && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[\s:\-[{,=(]/.test(line[i - 1]));
     if (canOpenQuote) {
       quote = ch;
-    } else if (ch === "#" && (i === 0 || /[ \t]/.test(line[i - 1]))) {
+    } else if (ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
       return { code: line.slice(0, i), comment: line.slice(i) };
     }
   }
@@ -340,7 +339,9 @@ export function splitYamlDocumentLines(raw) {
   const blockState = { inBlockScalar: false };
 
   for (let idx = 0; idx < parts.length; idx += 2) {
-    const line = parts[idx];
+    const rawLine = parts[idx];
+    const bom = idx === 0 && rawLine.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const line = bom ? rawLine.slice(1) : rawLine;
     const eol = parts[idx + 1] || "";
     const leadingIndent = (/^ */.exec(line)?.[0] || "").length;
     const isBlank = /^[ \t]*$/.test(line);
@@ -355,7 +356,7 @@ export function splitYamlDocumentLines(raw) {
         }
         blockState.inBlockScalar = true;
         const { code, comment } = isBlank ? { code: line, comment: "" } : splitYamlCodeAndComment(line, blockState);
-        out.push({ code, comment, eol, inBlockScalar: true });
+        out.push({ code: bom + code, comment, eol, inBlockScalar: true });
         continue;
       }
       blockParentIndent = null;
@@ -364,7 +365,7 @@ export function splitYamlDocumentLines(raw) {
     }
 
     const { code, comment } = splitYamlCodeAndComment(line, null);
-    out.push({ code, comment, eol, inBlockScalar: false });
+    out.push({ code: bom + code, comment, eol, inBlockScalar: false });
 
     const blockHdr = parseYamlBlockScalarHeader(code);
     if (blockHdr) {
@@ -401,19 +402,32 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(@cyberskill\/dsaf@)(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=(?:\\?["'`])?\s+hook\b)/g;
+const HOOK_PIN_RE = /(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=(?:\\?["'`])?\s+hook\b)/g;
 function collectHookTargets(absTarget) {
   const items = [];
   for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
     const full = join(absTarget, rel);
     if (!assertContainedProjectReadPath(absTarget, full, rel)) continue;
-    let raw;
+    let lst = null;
     try {
-      if (!statSync(full).isFile()) continue;
-      raw = readBoundedUtf8(full, rel);
+      lst = lstatSync(full);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+      throw err;
+    }
+    if (lst.isSymbolicLink() && !existsSync(full)) {
+      throw new Error(`Existing ${rel} is a broken symlink: ${full}`);
+    }
+    let st;
+    try {
+      st = statSync(full);
     } catch {
       continue;
     }
+    if (!st.isFile() || st.size > 2_000_000) continue;
+    const raw = readBoundedUtf8(full, rel);
+    if (!raw.trim()) continue;
+    readJsonObjectStrict(full, rel);
     const pins = [...raw.matchAll(HOOK_PIN_RE)].map((m) => m[2].replace(/^v/i, ""));
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
@@ -742,6 +756,9 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
     if (!expectDir && st.isDirectory()) {
       throw new Error(`Destination file '${label}' is a directory: ${absPath}`);
     }
+    if (!expectDir && targetLst.isFile() && targetLst.nlink > 1) {
+      throw new Error(`Refusing hardlinked output path '${label}': ${absPath}`);
+    }
   }
 }
 
@@ -761,7 +778,7 @@ function inspectLocalUpdateState(targetDir = ".", opts = {}) {
     }
     scope = normScope;
   }
-  const rawHome = opts.home !== undefined ? opts.home : homedir();
+  const rawHome = opts.home !== undefined ? opts.home : scope === "project" ? null : safeHomedir();
   const hasHome = typeof rawHome === "string" && rawHome.trim().length > 0;
   if (scope === "user" && !hasHome) {
     throw new Error("User home directory could not be resolved (HOME is empty).");
@@ -1148,13 +1165,13 @@ if (isEntry) {
     if (values.scope !== undefined) {
       const normScope = values.scope.trim().toLowerCase();
       if (normScope !== "project" && normScope !== "user") {
-        console.error(`Unsupported --scope '${values.scope}'. Expected 'project' or 'user'.`);
+        console.error(`ERROR: Unsupported --scope '${escCtl(values.scope)}'. Expected 'project' or 'user'.`);
         process.exit(2);
       }
       cliScope = normScope;
     }
     if (positionals.length > 1) {
-      console.error(`ERROR: Unexpected extra positional argument '${positionals[1]}'. Pass a single [target].`);
+      console.error(`ERROR: Unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single [target].`);
       process.exit(2);
     }
     if (positionals.length > 0 && positionals[0].trim().length === 0) {

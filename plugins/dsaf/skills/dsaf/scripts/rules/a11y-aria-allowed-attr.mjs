@@ -42,7 +42,7 @@ const FIXED_ROLE = {
   h6: () => "heading",
   hr: () => "separator",
   i: () => "generic",
-  img: (n) => (attrValue(n.byBase.get("alt")) === "" ? null : "img"),
+  img: (n) => (attrValue(n.byBase.get("alt")) === "" ? "none" : "img"),
   label: () => "none",
   main: () => "main",
   nav: () => "navigation",
