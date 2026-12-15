@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.11 (2026-12-15)
+
 ### Behaviour change
 
 - `dsaf/a11y-no-duplicate-id` and `dsaf/a11y-aria-roles` read `id` and `role` on a framework component (`<Framework id="react">`, `<UChatMessage role="assistant">`) as a prop, not as a DOM attribute. DSAF looks for the component's own source: a definition in the same file, or a relative or tsconfig/jsconfig `paths` import of a `.tsx`, `.jsx`, `.vue`, `.svelte` or `.astro` file inside the repository (MDX imports included). When that source shows the prop never reaches an element (no spread, no `$attrs`, no Vue attribute fallthrough, no bound `id=`/`role=`), the component is left out. When no source is found (a package, a barrel, a dotted member such as `FormControl.Caption`, an auto-import), `dsaf/a11y-no-duplicate-id` still compares the id, because most design-system components forward it, and the message says that the duplicate is real only if the component renders `id`; `dsaf/a11y-aria-roles` judges `role` on a component only when its source forwards it. Native elements are checked as before.
