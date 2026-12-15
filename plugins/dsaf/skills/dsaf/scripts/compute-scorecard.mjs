@@ -14,6 +14,7 @@ import { errorExitCode, escMdProseCell, escMdProseInline, formatMdCodeSpan, isBo
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const ENGINE_VERSION = DSAF_VERSION;
 
@@ -823,7 +824,7 @@ export function compute(payload, options = {}) {
   return {
     schema: "dsaf-scores/2",
     engine_version: ENGINE_VERSION,
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     type: auditType,
     profile: profileName,
     weights,

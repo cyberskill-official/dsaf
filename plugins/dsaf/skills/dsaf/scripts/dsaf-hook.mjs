@@ -22,6 +22,7 @@ import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.
 import { extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import "./rules/index.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
+import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -89,6 +90,7 @@ import {
   fileKindFilesSection,
   formatFileKindSummary,
   dropOgTemplateStyleFindings,
+  hasOgRasterizerEvidence,
   imageResponseSpans,
   isOgTemplateFile,
   assertGateProfile,
@@ -3128,74 +3130,7 @@ export const TW_ARB_FONT_SIZE_RE =
   /(?<=^|[\s"'`:!])(text-\[(?:length:)?(?:\d+(?:\.\d+)?|\.\d+)px\](?:\/[^\s"'`;\]]+\]?)?!?|\[font-size:[\s_]*(?:\d+(?:\.\d+)?|\.\d+)px\]!?)/gi;
 const REFLEX_HEX_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const REFLEX_IMP_RE = /!\s*important\b/gi;
-function scanTwHashVariantSpans(src) {
-  const spans = [];
-  const str = String(src || "");
-  if (!str.includes("#") || !str.includes("[")) return spans;
-  for (let i = 0; i < str.length; i++) {
-    if (i > 0 && !/[\s"'`:!]/.test(str[i - 1])) continue;
-    let p = i;
-    if (str[p] === "@") p++;
-    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
-    if (p >= str.length || str[p] !== "[") continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\n" || ch === "\r" || ch === "`") {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\n" || str[k + 1] === "\r") {
-          valid = false;
-          break;
-        }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        k++;
-        continue;
-      }
-      if (ch === " " || ch === "\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0 || !hasHash) continue;
-    let end = k + 1;
-    if (end < str.length && str[end] === "/") {
-      end++;
-      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
-    }
-    if (end < str.length && str[end] === ":") {
-      spans.push([i, end + 1]);
-      i = end;
-    }
-  }
-  return spans;
-}
+// Shared linear-time scanTwHashVariantSpans imported from ./lib/tailwind-core.mjs.
 // Legacy inline Floor rules of the file scan; module rules (rules/index.mjs) are added from the registry.
 const FLOOR_EVALUATED_RULES = [
   "dsaf/no-transition-all",
@@ -17028,7 +16963,7 @@ function reportNavLandmarkNames(navNodes, pushA11y) {
   }
 }
 
-function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null }) {
+function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null, lockedRules = null }) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return;
   let openTags = rawOpenTags;
@@ -17202,7 +17137,10 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
   }
   // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
-  if (isOgTemplateFile(filePath || "")) return false;
+  if (isOgTemplateFile(filePath || "")) {
+    const hasLockedA11y = Boolean(lockedRules && lockedRules.size > 0 && ([...lockedRules].some((r) => String(r).startsWith("dsaf/a11y-")) || lockedRules.has("profile") || lockedRules.has("ruleSet")));
+    if (!hasLockedA11y || hasOgRasterizerEvidence(nonStyleClean, filePath)) return false;
+  }
   if (allowJsxForFile && nonStyleClean.includes("ImageResponse")) {
     const ogSpans = imageResponseSpans(nonStyleClean);
     for (const nd of nodes) if (ogSpans.some(([a, b]) => nd.start > a && nd.start < b)) nd.inOgTemplate = true;
@@ -23432,12 +23370,9 @@ function scanReflexChecks(ctx) {
         );
   const isHardcodedTwArbitraryColor = (tok) => {
     if (isTokenizedTwArbitraryColor(tok)) return false;
-    const tokStr = String(tok || "");
-    const openBr = tokStr.indexOf("[");
-    const closeBr = openBr !== -1 ? findTwBalancedEnd(tokStr, openBr, "[", "]") : -1;
-    if (closeBr <= openBr) return false;
-    const rawInner = tokStr
-      .slice(openBr + 1, closeBr)
+    const rawBracket = sharedExtractTwArbitraryBracket(tok);
+    if (!rawBracket) return false;
+    const rawInner = rawBracket
       .replace(
         /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
         ""
@@ -23911,6 +23846,7 @@ function scanMarkupWave1AndA11y(ctx) {
     });
     if ((includeFloor || includeReflex) && markupCtx && markupCtx.openTags.length > 0) {
       const a11yFindings = columnTracked([]);
+      const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
       followedImports = scanStaticA11yFindings({
         nonStyleClean,
         markupCtx,
@@ -23921,6 +23857,7 @@ function scanMarkupWave1AndA11y(ctx) {
         follow: !options.litProjection, // a Lit projection has lost the script around the template
         unknown: unknownByRule,
         mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
+        lockedRules: lockedSet,
       });
       colLastLine = 0;
       findings.push(...a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex)));
@@ -23994,7 +23931,8 @@ function finalizeScanResult(ctx) {
   }
   // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs
   // dropOgTemplateStyleFindings).
-  const keptFindings = dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath);
+  const lockedRulesSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
+  const keptFindings = dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath, lockedRulesSet ? { lockedRules: lockedRulesSet } : undefined);
   if (keptFindings !== findings) {
     findings.length = 0;
     for (const f of keptFindings) findings.push(f);

@@ -104,7 +104,7 @@ Static, runtime browser/craft (`audit-runtime.mjs` + `audit-craft-slop.mjs`), ed
 | **P1 Hierarchy & Focal Clarity** | **V01** | 3-Second Focal & Grayscale Test | Primary focal anchor matches top user goal; hierarchy holds in grayscale. |
 | | **V02** | Functional Zoning & Scanning Flow | Clear visual regions without border clutter; natural priority flow. |
 | **P2 Typography & Rhythm** | **V03** | Typography, Modular Scale & Rhythm | Font/weight discipline, scale ratios, leading (`>= 1.35` prose), measure (`35–80ch`), heading hierarchy & orphan balance, diacritics, `tabular-nums`. |
-| **P3 Color & Perceptual Contrast** | **V04** | Semantic Color Roles & Harmony | Clear canvas/surface/border/ink/accent/status roles without hue clashes or low-chroma gray text on chromatic fills. |
+| **P3 Color & WCAG Contrast** | **V04** | Semantic Color Roles & Harmony | Clear canvas/surface/border/ink/accent/status roles without hue clashes or low-chroma gray text on chromatic fills. |
 | | **V05** | WCAG 2.2 AA Contrast (Hard Floor) | `>= 4.5:1` text (incl. `:hover` & `pixelBehind`), `>= 3.00:1` UI borders (WCAG `1.4.11`), `forced-colors: active` preservation, clean Light/Dark layering. |
 | **P4 Grid, Spacing & Alignment** | **V06** | Grid Geometry & Gestalt Proximity | Consistent 4/8 px spacing, distinct macro/micro whitespace, non-cramped padding, zero edge-flush cards or box-in-box clutter. |
 | | **V07** | Axis Alignment & Concentric Radii | Crisp axes/baselines, equal-height/centerline sibling controls, concentric nested radii, balanced visual weight. |

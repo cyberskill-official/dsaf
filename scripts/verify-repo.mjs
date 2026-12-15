@@ -603,6 +603,21 @@ function main() {
       process.exit(1);
     }
   }
+  {
+    const docCheckDirs = [
+      join(SKILL_DIR, "SKILL.md"),
+      ...readdirSync(join(SKILL_DIR, "references")).map((n) => join(SKILL_DIR, "references", n)),
+      ...readdirSync(join(REPO_ROOT, "examples")).map((n) => join(REPO_ROOT, "examples", n)),
+    ];
+    for (const p of docCheckDirs) {
+      if (!p.endsWith(".md") || !existsSync(p)) continue;
+      const body = readFileSync(p, "utf8");
+      if (/Accessible Perceptual Contrast Algorithm|APCA-W3/i.test(body)) {
+        console.error(`ERROR: leftover APCA reference found in ${relative(REPO_ROOT, p)}`);
+        process.exit(1);
+      }
+    }
+  }
 
   // CLI/MCP Manifest Parity & Cost Budget Gate (scripts/command-costs.json)
   {

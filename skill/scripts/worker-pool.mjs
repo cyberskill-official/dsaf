@@ -29,6 +29,7 @@ export const AUTO_JOBS_MAX = 4;
 // and with these a worker thread fails to start (ERR_INPUT_TYPE_NOT_ALLOWED); the caller, blocked in `collect()`,
 // would then wait forever. Each takes its value as the next argument unless written `--flag=value`.
 const ENTRY_ONLY_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-pe", "--input-type"]);
+const BUNDLED_SHORT_ENTRY_FLAG_RE = /^-[a-z]*[ep][a-z]*$/;
 
 /** The parent's exec flags without the ones that only make sense for an inline-script entry. */
 export function workerExecArgv(argv = process.execArgv) {
@@ -36,7 +37,8 @@ export function workerExecArgv(argv = process.execArgv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
     const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
-    if (ENTRY_ONLY_EXEC_FLAGS.has(eq === -1 ? arg : arg.slice(0, eq))) {
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (ENTRY_ONLY_EXEC_FLAGS.has(flag) || (eq === -1 && BUNDLED_SHORT_ENTRY_FLAG_RE.test(flag))) {
       if (eq === -1) i++;
       continue;
     }
@@ -99,75 +101,110 @@ export function startWorkers({ moduleUrl, exportName, jobs, payload }) {
   const signal = new Int32Array(new SharedArrayBuffer(4));
   activeSignals.add(signal);
   const ports = [];
-  // C3: batches that overlap in time (the hook phase and the token scan of one `check`) share the same threads, one
-  // task after the other per thread, instead of doubling the thread count and the loaded script copies.
-  while (liveWorkers.length < jobs) {
-    if (!supervisor) {
-      const { port1, port2 } = new MessageChannel();
-      const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false, execArgv: workerExecArgv() });
-      worker.on("exit", () => {
-        for (const w of liveWorkers) Atomics.store(w.gone, 0, 1);
-        for (const sig of activeSignals) {
-          Atomics.add(sig, 0, 1);
-          Atomics.notify(sig, 0);
-        }
-      });
-      worker.unref();
-      supervisor = { worker, control: port1 };
-    }
-    const { port1, port2 } = new MessageChannel();
-    const gone = new Int32Array(new SharedArrayBuffer(4));
-    supervisor.control.postMessage({ tasks: port2, gone }, [port2]);
-    liveWorkers.push({ tasks: port1, gone });
-  }
-  openBatches++;
-  const mine = liveWorkers.slice(0, jobs);
-  for (let index = 0; index < jobs; index++) {
-    const { port1, port2 } = new MessageChannel();
-    mine[index].tasks.postMessage({ moduleUrl, exportName, payload, index, port: port2, signal }, [port2]);
-    ports.push(port1);
-  }
-  return {
-    collect() {
-      try {
-        const out = new Array(jobs);
-        let got = 0;
-        while (got < jobs) {
-          const seen = Atomics.load(signal, 0);
-          for (let i = 0; i < jobs; i++) {
-            if (out[i]) continue;
-            let msg = receiveMessageOnPort(ports[i]);
-            // A thread that ended (heap limit, process.exit in a task) is seen here within the 1 s wait below. The port
-            // is read once more first: an answer posted just before the thread ended still counts.
-            if (!msg && Atomics.load(mine[i].gone, 0)) {
-              msg = receiveMessageOnPort(ports[i]) || {
-                message: { ok: false, ended: true, error: `thread ended without an answer (each worker heap is limited to ${WORKER_HEAP_MB} MB; --jobs 1 runs without that limit)` },
-              };
-            }
-            if (msg) {
-              out[i] = msg.message;
-              got++;
-            }
+  let createdBatch = false;
+  let spawnedSupervisor = null;
+  try {
+    // C3: batches that overlap in time (the hook phase and the token scan of one `check`) share the same threads, one
+    // task after the other per thread, instead of doubling the thread count and the loaded script copies.
+    while (liveWorkers.length < jobs) {
+      if (!supervisor) {
+        const { port1, port2 } = new MessageChannel();
+        const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { dsafSupervisor: { control: port2 } }, transferList: [port2], stdout: false, stderr: false, execArgv: workerExecArgv() });
+        const sup = { worker, control: port1 };
+        const wakeDead = () => {
+          if (supervisor === sup) supervisor = null;
+          for (const w of liveWorkers) Atomics.store(w.gone, 0, 1);
+          for (const sig of activeSignals) {
+            Atomics.add(sig, 0, 1);
+            Atomics.notify(sig, 0);
           }
-          if (got < jobs) Atomics.wait(signal, 0, seen, 1000);
-        }
-        for (const p of ports) p.close();
-        // ponytail: a batch that is started and never collected keeps the threads until the process exits; a thread
-        // that ended stays in the pool (and fails its tasks) until the last open batch is collected.
-        if (--openBatches === 0) {
-          liveWorkers.length = 0;
-          supervisor?.worker.terminate(); // ends the task threads with it
-          supervisor = null;
-        }
-        const bad = out.find((m) => !m.ok);
-        // The code lets a CLI report a lost thread as "tool could not finish" (exit 3) instead of bad input.
-        if (bad) throw Object.assign(new Error(`worker failed: ${bad.error}`), bad.ended ? { code: "DSAF_WORKER_LOST" } : {});
-        return out.map((m) => m.result);
-      } finally {
-        activeSignals.delete(signal);
+        };
+        worker.on("exit", wakeDead);
+        worker.on("error", wakeDead);
+        worker.unref();
+        supervisor = sup;
+        spawnedSupervisor = sup;
       }
-    },
-  };
+      const { port1, port2 } = new MessageChannel();
+      const gone = new Int32Array(new SharedArrayBuffer(4));
+      supervisor.control.postMessage({ tasks: port2, gone }, [port2]);
+      liveWorkers.push({ tasks: port1, gone });
+    }
+    const mine = liveWorkers.slice(0, jobs);
+    for (let index = 0; index < jobs; index++) {
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1);
+      mine[index].tasks.postMessage({ moduleUrl, exportName, payload, index, port: port2, signal }, [port2]);
+    }
+    openBatches++;
+    createdBatch = true;
+    return {
+      collect() {
+        try {
+          const out = new Array(jobs);
+          let got = 0;
+          while (got < jobs) {
+            const seen = Atomics.load(signal, 0);
+            for (let i = 0; i < jobs; i++) {
+              if (out[i]) continue;
+              let msg = receiveMessageOnPort(ports[i]);
+              // A thread that ended (heap limit, process.exit in a task) is seen here within the 1 s wait below. The port
+              // is read once more first: an answer posted just before the thread ended still counts.
+              if (!msg && (Atomics.load(mine[i].gone, 0) || !supervisor)) {
+                msg = receiveMessageOnPort(ports[i]) || {
+                  message: { ok: false, ended: true, error: `thread ended without an answer (each worker heap is limited to ${WORKER_HEAP_MB} MB; --jobs 1 runs without that limit)` },
+                };
+              }
+              if (msg) {
+                out[i] = msg.message;
+                got++;
+              }
+            }
+            if (got < jobs) Atomics.wait(signal, 0, seen, 1000);
+          }
+          const bad = out.find((m) => !m.ok);
+          // The code lets a CLI report a lost thread as "tool could not finish" (exit 3) instead of bad input.
+          if (bad) throw Object.assign(new Error(`worker failed: ${bad.error}`), bad.ended ? { code: "DSAF_WORKER_LOST" } : {});
+          return out.map((m) => m.result);
+        } finally {
+          for (const p of ports) {
+            try {
+              p.close();
+            } catch {}
+          }
+          // ponytail: a batch that is started and never collected keeps the threads until the process exits; a thread
+          // that ended stays in the pool (and fails its tasks) until the last open batch is collected.
+          if (--openBatches <= 0) {
+            openBatches = 0;
+            liveWorkers.length = 0;
+            try {
+              supervisor?.worker.terminate();
+            } catch {}
+            supervisor = null;
+          }
+          activeSignals.delete(signal);
+        }
+      },
+    };
+  } catch (err) {
+    for (const p of ports) {
+      try {
+        p.close();
+      } catch {}
+    }
+    if (!createdBatch && openBatches === 0) {
+      liveWorkers.length = 0;
+      const toStop = supervisor || spawnedSupervisor;
+      if (toStop) {
+        try {
+          toStop.worker.terminate();
+        } catch {}
+        if (supervisor === toStop) supervisor = null;
+      }
+    }
+    activeSignals.delete(signal);
+    throw err;
+  }
 }
 
 const liveWorkers = [];
@@ -255,6 +292,7 @@ function runSelfTest() {
   // Inline-script flags never reach a worker; everything else does, in order.
   assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
   assert.deepEqual(workerExecArgv(["--input-type", "module", "--eval", "code", "--no-warnings", "-p", "1"]), ["--no-warnings"]);
+  assert.deepEqual(workerExecArgv(["-ep", "1+1", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
   assert.deepEqual(workerExecArgv(["--eval=code", "--enable-source-maps"]), ["--enable-source-maps"]);
   assert.deepEqual(workerExecArgv([]), []);
   // End to end: a caller that is itself an inline module script gets its results instead of hanging.

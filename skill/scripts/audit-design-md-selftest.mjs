@@ -448,6 +448,23 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(bombAudit.schema, "dsaf-design-md/1");
       assert.ok(performance.now() - tBomb < 2500, "R7-SEC-H2/M1: DESIGN.md alias bomb and ReDoS lines must complete in <2500ms");
 
+      const hopCyclePath = join(scratch, "object-hop-cycle.md");
+      writeFileSync(
+        hopCyclePath,
+        [
+          "---",
+          "name: Hop Cycle",
+          "colors:",
+          '  a: "{colors.nested.b}"',
+          "  nested:",
+          '    b: "{colors.a}"',
+          "---",
+          "# Hop Cycle",
+        ].join("\n")
+      );
+      const hopAudit = auditDesignMd(hopCyclePath);
+      assert.ok(hopAudit.aliases.circularCount >= 1, "circular alias across nested object hops must be detected without stack overflow");
+
       const xssMd = renderDesignMdMarkdown({
         file: "DESIGN`evil.md",
         designMdFormat: "schema-a",

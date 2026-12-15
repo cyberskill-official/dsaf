@@ -1156,6 +1156,8 @@ export function parseArgs(argv) {
       "rule-set": { type: "string" },
       "skip-interactions": { type: "boolean", default: false },
       "no-sandbox": { type: "boolean", default: false },
+      "no-target-peers": { type: "boolean", default: false },
+      "trust-target-peers": { type: "boolean", default: false },
       "same-origin-only": { type: "boolean", default: false },
       "zero-js": { type: "boolean", default: false },
       "focus-aaa": { type: "boolean", default: false },
@@ -1306,6 +1308,8 @@ export function parseArgs(argv) {
     })(),
     skipInteractions: Boolean(values["skip-interactions"]),
     noSandbox: Boolean(values["no-sandbox"]) || process.env.DSAF_NO_SANDBOX === "1",
+    noTargetPeers: Boolean(values["no-target-peers"]),
+    trustTargetPeers: Boolean(values["trust-target-peers"]),
     sameOriginOnly: Boolean(values["same-origin-only"]),
     zeroJs: Boolean(values["zero-js"]),
     focusAaa: Boolean(values["focus-aaa"]),
@@ -12083,12 +12087,13 @@ async function main() {
   }
   if (args.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
         EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
     ));
     process.exit(0);
   }
   if (args.selfTest) process.exit(await runSelfTest());
+  if (args.noTargetPeers) process.env.DSAF_NO_TARGET_PEERS = "1";
 
   if (Boolean(args.wiringBefore) !== Boolean(args.wiringAfter)) {
     console.error("Error: --wiring-before and --wiring-after must both be provided together.");
@@ -12377,7 +12382,7 @@ async function main() {
         validateOutputAgainstRoots(annCand, "--annotate-failures", outputGuardRoots);
       }
     }
-    const preSearchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+    const preSearchPaths = isCdpAttachedArg && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
@@ -12405,7 +12410,7 @@ async function main() {
     process.exit(2);
   }
 
-  const searchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+  const searchPaths = isCdpAttached && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
   const pw = loadPlaywright(searchPaths);
   const { chromium } = pw;
   const browser = isCdpAttached

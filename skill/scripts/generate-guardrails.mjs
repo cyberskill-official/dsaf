@@ -9,7 +9,9 @@ import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, HARDCODED_COLOR_EXEMPTION_SRC, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, OG_TEMPLATE_FILE_RE, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, computeJsOuterStringSpans, findBalancedDelimEndSimple, findGitRoot, HARDCODED_COLOR_EXEMPTION_SRC, imageResponseSpans, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, OG_TEMPLATE_FILE_RE, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { SINGLE_TOKEN_SELECTOR_RE, NESTED_THEME_ANCESTOR_RE, NESTED_TOKEN_MODIFIER_RE, splitTopLevelCommas, areValidNestedThemePseudos, isTokenDefinitionHeader, isNestedTokenModifierHeader } from "./lib/css-core.mjs";
+import { extractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
@@ -24,6 +26,17 @@ const FILLER_REASON_WORD_RE = ${FILLER_REASON_WORD_RE};
 ${isBoilerplateReason}
 const WEAK_WAIVER_REASON_RE = BOILERPLATE_REASON_RE;
 const isWeakWaiverReason = isBoilerplateReason;`;
+
+const TOKEN_HEADER_SRC = `const splitTopLevelCommas = ${splitTopLevelCommas};
+const SINGLE_TOKEN_SELECTOR_RE = ${SINGLE_TOKEN_SELECTOR_RE};
+const isTokenDefinitionHeader = ${isTokenDefinitionHeader};
+const NESTED_THEME_ANCESTOR_RE = ${NESTED_THEME_ANCESTOR_RE};
+const NESTED_TOKEN_MODIFIER_RE = ${NESTED_TOKEN_MODIFIER_RE};
+const areValidNestedThemePseudos = ${areValidNestedThemePseudos};
+const isNestedTokenModifierHeader = ${isNestedTokenModifierHeader};`;
+
+const TW_CORE_SRC = `${extractTwArbitraryBracket}
+${scanTwHashVariantSpans}`;
 
 function buildDisciplineChecker(stack) {
   const checkTailwind = stack === "tailwind" || stack === "react";
@@ -1560,32 +1573,7 @@ function hasUntokenizedColorFnExpr(norm) {
   return false;
 }
 
-function extractTwArbitraryBracket(tok) {
-  const s = String(tok || "");
-  let b = 0;
-  let p = 0;
-  let lastColon = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === "(") p++;
-    else if (ch === ")" && p > 0) p--;
-    else if (ch === "[") b++;
-    else if (ch === "]" && b > 0) b--;
-    else if (ch === ":" && b === 0 && p === 0) lastColon = i;
-  }
-  const base = lastColon === -1 ? s : s.slice(lastColon + 1);
-  const openIdx = base.indexOf("[");
-  if (openIdx === -1) return null;
-  let depth = 0;
-  for (let i = openIdx; i < base.length; i++) {
-    if (base[i] === "[") depth++;
-    else if (base[i] === "]") {
-      depth--;
-      if (depth === 0) return base.slice(openIdx + 1, i);
-    }
-  }
-  return null;
-}
+${TW_CORE_SRC.includes("extractTwArbitraryBracket") ? `// Embedded canonical extractTwArbitraryBracket\n${extractTwArbitraryBracket}` : ""}
 
 function isHardcodedTwArbitraryColor(tok) {
   if (isTokenizedTwArbitraryColor(tok)) return false;
@@ -2675,49 +2663,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
   return out.join("");
 }
 
-function splitHeaderCommaParts(hdr) {
-  const parts = [];
-  let cur = "";
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  for (let i = 0; i < hdr.length; i++) {
-    const c = hdr[i];
-    if (c === "(") parenDepth++;
-    else if (c === ")") parenDepth = Math.max(0, parenDepth - 1);
-    else if (c === "[") bracketDepth++;
-    else if (c === "]") bracketDepth = Math.max(0, bracketDepth - 1);
-    if (c === "," && parenDepth === 0 && bracketDepth === 0) {
-      parts.push(cur.trim());
-      cur = "";
-    } else {
-      cur += c;
-    }
-  }
-  if (cur.trim()) parts.push(cur.trim());
-  return parts;
-}
-
-function isTokenDefinitionHeader(hdr) {
-  if (!hdr) return false;
-  const parts = splitHeaderCommaParts(hdr);
-  if (!parts.length) return false;
-  return parts.every((sel) =>
-    /^(?::root|:host(?:\\([^)]*\\))?|@property\\s+--[a-zA-Z0-9_-]+|@theme(?:\\s+(?:inline|static|reference|default))*|html\\.(?:dark|light)|body\\.(?:dark|light)|(?:html|body|:root)?\\[data-(?:uxs-)?theme(?:[^\\]]*)\\])$/i.test(
-      sel.replace(/\\s+/g, " ")
-    )
-  );
-}
-
-function isNestedTokenModifierHeader(hdr) {
-  if (!hdr) return false;
-  const parts = splitHeaderCommaParts(hdr);
-  if (!parts.length) return false;
-  return parts.every((sel) =>
-    /^&(?:\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\]|\\.(?:dark|light))*$/i.test(
-      sel.replace(/\\s+/g, " ")
-    )
-  );
-}
+${TOKEN_HEADER_SRC}
 
 function isFullSkipTokenHeader(hdr) {
   if (!hdr) return false;
@@ -9004,74 +8950,7 @@ for (const { rel, full } of targets) {
   let svgHits = 0;
   let swHits = 0;
 
-function scanTwHashVariantSpans(src) {
-  const spans = [];
-  const str = String(src || "");
-  const BT_CH = String.fromCharCode(96);
-  for (let i = 0; i < str.length; i++) {
-    if (i > 0 && str[i - 1] !== BT_CH && !/[\\s"':!]/.test(str[i - 1])) continue;
-    let p = i;
-    if (str[p] === "@") p++;
-    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
-    if (p >= str.length || str[p] !== "[") continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\\n" || ch === "\\r" || ch === BT_CH) {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\\n" || str[k + 1] === "\\r") {
-          valid = false;
-          break;
-        }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        k++;
-        continue;
-      }
-      if (ch === " " || ch === "\\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0 || !hasHash) continue;
-    let end = k + 1;
-    if (end < str.length && str[end] === "/") {
-      end++;
-      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
-    }
-    if (end < str.length && str[end] === ":") {
-      spans.push([i, end + 1]);
-      i = end;
-    }
-  }
-  return spans;
-}
+${scanTwHashVariantSpans}
 
 function maskTwHashVariants(src) {
   const spans = scanTwHashVariantSpans(src);
@@ -10790,14 +10669,41 @@ if (isStyle) {
       if (OG_TEMPLATE_FILE_RE.test(rel)) {
         const n = raw.split("\\n").length;
         for (let k = 1; k <= n; k++) ogLines.push(k);
-      } else if (/\\.[cm]?[jt]sx?$/i.test(rel) && raw.includes("ImageResponse")) {
+      } else if (/\\.[cm]?[jt]sx?$/i.test(rel) && cleanRaw.includes("ImageResponse")) {
+        const maskChars = cleanRaw.split("");
+        const BT_CH = String.fromCharCode(96);
+        let sq = null;
+        for (let si = 0; si < maskChars.length; si++) {
+          const ch = maskChars[si];
+          if (sq) {
+            if (ch === "\\\\" && si + 1 < maskChars.length) {
+              maskChars[si] = " ";
+              if (maskChars[si + 1] !== "\\n") maskChars[si + 1] = " ";
+              si++;
+              continue;
+            }
+            if (ch === sq) {
+              sq = null;
+              maskChars[si] = " ";
+              continue;
+            }
+            if (ch !== "\\n") maskChars[si] = " ";
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === BT_CH) {
+            sq = ch;
+            maskChars[si] = " ";
+          }
+        }
+        const ogMasked = maskChars.join("");
         const ogRe = /\\bnew\\s+ImageResponse\\s*\\(/g;
         let om;
-        while ((om = ogRe.exec(raw)) !== null) {
+        while ((om = ogRe.exec(ogMasked)) !== null) {
           const open = om.index + om[0].length - 1;
-          const close = findBalancedDelimEnd(raw, open, "(", ")", true);
-          const b = lineAtOff(raw, close === -1 ? raw.length : close);
-          for (let k = lineAtOff(raw, open); k <= b; k++) ogLines.push(k);
+          const close = findBalancedDelimEnd(cleanRaw, open, "(", ")", true);
+          if (close === -1) continue;
+          const b = lineAtOff(cleanRaw, close);
+          for (let k = lineAtOff(cleanRaw, open); k <= b; k++) ogLines.push(k);
         }
       }
       if (ogLines.length > 0) {

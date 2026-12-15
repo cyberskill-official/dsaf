@@ -1,14 +1,5 @@
 import { defineRule } from "../rule-api.mjs";
-
-// Color-bearing CSS properties as js-style-objects.mjs reports them (kebab-case).
-const COLOR_PROPERTIES = [
-  "color", "background", "background-color", "background-image", "border", "border-color", "border-top",
-  "border-right", "border-bottom", "border-left", "border-top-color", "border-right-color", "border-bottom-color",
-  "border-left-color", "border-block", "border-block-color", "border-inline", "border-inline-color", "outline",
-  "outline-color", "box-shadow", "text-shadow", "text-decoration", "text-decoration-color", "fill", "stroke",
-  "caret-color", "accent-color", "column-rule", "column-rule-color", "stop-color", "flood-color", "lighting-color",
-  "scrollbar-color", "-webkit-text-fill-color", "-webkit-text-stroke-color",
-];
+import { COLOR_PROPERTIES } from "../lib/css-core.mjs";
 
 const HEX_RE = /(?<![\w&#-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![\w-])/;
 const COLOR_FN_RE = /(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(\s*([^()]*)\)/i;
@@ -41,7 +32,7 @@ export default defineRule({
     domains: ["jsx"],
     personaGroup: "color-token",
   },
-  properties: COLOR_PROPERTIES,
+  properties: [...COLOR_PROPERTIES],
   sources: ["js-object"],
   create(context) {
     return {

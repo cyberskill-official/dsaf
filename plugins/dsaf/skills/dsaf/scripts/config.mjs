@@ -187,6 +187,13 @@ function resolveExtends(spec, fromFile, boundaryReal = null) {
 
 const RANK = { off: 0, warn: 1, error: 2 };
 
+const customRuleBaseRank = (r, explicitBaseRule) => {
+  if (explicitBaseRule !== undefined) return RANK[explicitBaseRule];
+  if (r?.level === "error") return RANK.error;
+  if (r?.level === "warn") return RANK.warn;
+  return 0.5; // note > off (0)
+};
+
 /** A locked name may only be kept or strengthened: `cand` (the values a config brings) is checked against `base` (what was merged before it, with its locks). */
 function assertLocks(cand, base, file) {
   for (const name of base.locked) {
@@ -195,10 +202,22 @@ function assertLocks(cand, base, file) {
     for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "vendored"]) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
+    const baseCustom = Array.isArray(base.customRules) ? base.customRules : [];
     const candRuleVal = cand.rules && Object.prototype.hasOwnProperty.call(cand.rules, name) ? cand.rules[name] : undefined;
     const baseRuleVal = Object.prototype.hasOwnProperty.call(base.rules, name) ? base.rules[name] : undefined;
-    if (candRuleVal !== undefined && RANK[candRuleVal] < RANK[baseRuleVal ?? "error"]) {
+    const lockedCustomRule = baseCustom.find((r) => r.id === name);
+    const minRank = lockedCustomRule ? customRuleBaseRank(lockedCustomRule, baseRuleVal) : RANK[baseRuleVal ?? "error"];
+    if (candRuleVal !== undefined && RANK[candRuleVal] < minRank) {
       fail(file, `rule "${name}" is locked by ${by} and cannot be lowered to "${candRuleVal}"`);
+    }
+    if (name === "customRules" && cand.rules) {
+      for (const r of baseCustom) {
+        if (!Object.prototype.hasOwnProperty.call(cand.rules, r.id)) continue;
+        const cv = cand.rules[r.id];
+        if (cv !== undefined && RANK[cv] < customRuleBaseRank(r, base.rules[r.id])) {
+          fail(file, `custom rule "${r.id}" is locked by ${by} and cannot be lowered to "${cv}"`);
+        }
+      }
     }
   }
 }
@@ -219,7 +238,17 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       const c = candCustom.find((x) => x.id === r.id);
       if (!c || JSON.stringify(c) !== JSON.stringify(r)) fail(label, `custom rule "${r.id}" is locked by ${by} and must not be ${c ? "redefined" : "dropped"}`);
     }
-    if (name === "customRules") continue;
+    if (name === "customRules") {
+      for (const r of baseCustom) {
+        if (!Object.prototype.hasOwnProperty.call(candRules, r.id)) continue;
+        const candLvl = candRules[r.id];
+        const baseLvl = Object.prototype.hasOwnProperty.call(baseRules, r.id) ? baseRules[r.id] : r.level === "note" ? "note" : r.level;
+        if (candLvl === undefined || RANK[candLvl] < customRuleBaseRank(r, baseRules[r.id])) {
+          fail(label, `custom rule "${r.id}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
+        }
+      }
+      continue;
+    }
     if (name === "profile") {
       if (candidateCfg.profile !== lockedBaseCfg.profile) {
         fail(label, `"profile" is locked to ${lockedBaseCfg.profile === undefined ? "unset" : `"${lockedBaseCfg.profile}"`} by ${by}`);
@@ -233,22 +262,26 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       }
       continue;
     }
+    const lockedCustom = baseCustom.find((r) => r.id === name);
     const hasBaseRule = Object.prototype.hasOwnProperty.call(baseRules, name) && baseRules[name] !== undefined;
-    const baseLvl = hasBaseRule ? baseRules[name] : "error";
+    const baseLvl = hasBaseRule ? baseRules[name] : lockedCustom ? (lockedCustom.level === "note" ? "note" : lockedCustom.level) : "error";
+    const minRank = lockedCustom ? customRuleBaseRank(lockedCustom, baseRules[name]) : RANK[baseLvl];
     const candLvl = Object.prototype.hasOwnProperty.call(candRules, name) ? candRules[name] : undefined;
-    if (hasBaseRule ? candLvl === undefined || RANK[candLvl] < RANK[baseLvl] : candLvl !== undefined && RANK[candLvl] < RANK[baseLvl]) {
+    if ((hasBaseRule || lockedCustom) ? (candLvl !== undefined && RANK[candLvl] < minRank) || (hasBaseRule && candLvl === undefined) : candLvl !== undefined && RANK[candLvl] < minRank) {
       fail(label, `rule "${name}" is locked at "${baseLvl}" by ${by} and cannot be lowered to "${candLvl ?? "default"}"`);
     }
   }
 }
 
-/** What config `a` would change in `b` when both are parents of one file: the values `b` does not set itself, and ignores `b` does not have (ignores add up). */
+/** What config `a` would change in `b` when both are parents of one file: the values `b` does not set itself, and ignores/vendored entries `b` does not have (arrays add up). */
 function siblingView(a, b) {
-  const extra = a.ignores.filter((g) => !b.ignores.includes(g));
+  const extra = (a.ignores || []).filter((g) => !(b.ignores || []).includes(g));
+  const extraVendored = (a.vendored || []).filter((g) => !(b.vendored || []).includes(g));
   return {
     ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
     rules: a.rules,
     ignores: extra.length > 0 ? extra : undefined,
+    vendored: extraVendored.length > 0 ? extraVendored : undefined,
   };
 }
 
@@ -1079,6 +1112,19 @@ function runSelfTest() {
     const crOrg = loadConfig(join(root, "repo/cr-org"));
     assert.throws(() => assertConfigRespectsLocks({ customRules: [] }, crOrg, "explicit.json"), /custom rule "custom\/no-legacy-button" is locked by .* must not be dropped/);
     assert.doesNotThrow(() => assertConfigRespectsLocks({ customRules: [crOrg.customRules[0]] }, crOrg, "explicit.json"));
+    w("repo/cr-app/dsaf.config.json", { extends: "../cr-org", rules: { "custom/no-legacy-button": "off" } });
+    assert.throws(() => loadConfig(join(root, "repo/cr-app")), /rule "custom\/no-legacy-button" is locked by .* cannot be lowered|custom rule "custom\/no-legacy-button" is locked by .* cannot be lowered/, "locked customRules cannot be turned off via rules");
+    w("repo/cr-app/dsaf.config.json", { extends: "../cr-org", rules: { "custom/no-legacy-button": "warn" } });
+    assert.throws(() => loadConfig(join(root, "repo/cr-app")), /rule "custom\/no-legacy-button" is locked by .* cannot be lowered|custom rule "custom\/no-legacy-button" is locked by .* cannot be lowered/, "locked error custom rule cannot be lowered to warn");
+    assert.throws(() => assertConfigRespectsLocks({ customRules: [crOrg.customRules[0]], rules: { "custom/no-legacy-button": "off" } }, crOrg, "explicit.json"), /cannot be lowered/);
+    w("repo/cr-warn-org/dsaf.config.json", { customRules: [{ id: "custom/warn-only", message: "m", level: "warn", declaration: { property: "color" } }], locked: ["custom/warn-only"] });
+    const crWarnOrg = loadConfig(join(root, "repo/cr-warn-org"));
+    assert.doesNotThrow(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "warn" } }, crWarnOrg, "explicit-warn.json"));
+    assert.throws(() => assertConfigRespectsLocks({ customRules: crWarnOrg.customRules, rules: { "custom/warn-only": "off" } }, crWarnOrg, "explicit-off.json"), /cannot be lowered/);
+    w("repo/vend-p1/dsaf.config.json", { vendored: ["legacy/**"], locked: ["vendored"] });
+    w("repo/vend-p2/dsaf.config.json", { vendored: ["extra/**"] });
+    w("repo/vend-child/dsaf.config.json", { extends: ["../vend-p1", "../vend-p2"] });
+    assert.throws(() => loadConfig(join(root, "repo/vend-child")), /"vendored" is locked/, "sibling parent cannot add vendored globs when locked by earlier parent");
 
     if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
       const eaccesDir = join(root, "repo", "eacces-cfg");

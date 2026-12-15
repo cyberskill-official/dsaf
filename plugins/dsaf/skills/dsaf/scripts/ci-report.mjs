@@ -15,6 +15,9 @@ import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher, lockSourcesOf } from "./config.mjs";
+import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
+import { canonPathSimple as sharedCanonPathSimple, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -1940,17 +1943,33 @@ export function isOgTemplateFile(filePath) {
   return OG_TEMPLATE_FILE_RE.test(typeof filePath === "string" ? filePath : "");
 }
 
+export function hasOgRasterizerEvidence(raw, filePath = "") {
+  const s = typeof raw === "string" ? raw : "";
+  if (!s.trim()) return /\.(?:satori|takumi)\.|(?:^|[\\/])OgImage[\\/]/i.test(String(filePath || ""));
+  const clean = stripCommentsPreservingLines(s, { allowJsx: true });
+  return /\b(?:ImageResponse|defineOgImage)\b|\bsatori\b|\btakumi\b|next\/og|@vercel\/og|nuxt-og-image/i.test(clean);
+}
+
 /** [start, end) spans of the argument lists of `new ImageResponse(...)` in `src`. */
 export function imageResponseSpans(src) {
   const spans = [];
   const s = typeof src === "string" ? src : "";
   if (!s.includes("ImageResponse")) return spans;
+  const clean = stripCommentsPreservingLines(s, { allowJsx: true });
+  const strSpans = computeJsOuterStringSpans(clean, { isMarkupSfc: false, braceExprs: true });
+  let masked = clean;
+  if (strSpans.length > 0) {
+    const chars = clean.split("");
+    for (const [a, b] of strSpans) maskRangePreservingLines(chars, a, b);
+    masked = chars.join("");
+  }
   const re = /\bnew\s+ImageResponse\s*\(/g;
   let m;
-  while ((m = re.exec(s)) !== null) {
+  while ((m = re.exec(masked)) !== null) {
     const open = m.index + m[0].length - 1;
     const close = findBalancedDelimEndSimple(s, open, "(", ")", true);
-    spans.push([open, close === -1 ? s.length : close]);
+    if (close === -1) continue;
+    spans.push([open, close]);
   }
   return spans;
 }
@@ -1973,12 +1992,22 @@ export const OG_TEMPLATE_STYLE_RULES = new Set([
 /**
  * Drop findings of OG_TEMPLATE_STYLE_RULES that sit in an Open Graph image template: every such finding of a template
  * file (isOgTemplateFile), and in other script files the ones on the lines of a `new ImageResponse(...)` call. `raw` is
- * the file's text (for the ImageResponse lines). Returns the kept findings (the same array when nothing was dropped).
+ * the file's text (for the ImageResponse lines). When `opts.lockedRules` is non-empty, filename-only OG exemptions require
+ * rasterizer import/API evidence in `raw` before waiving any locked rule (or any rule when `"profile"`/`"ruleSet"` is locked).
  */
-export function dropOgTemplateStyleFindings(findings, raw, filePath) {
+export function dropOgTemplateStyleFindings(findings, raw, filePath, opts = {}) {
   if (!Array.isArray(findings) || findings.length === 0) return findings;
   if (!findings.some((f) => f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId))) return findings;
-  if (isOgTemplateFile(filePath)) return findings.filter((f) => !(f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId)));
+  const lockedRules = opts?.lockedRules instanceof Set ? opts.lockedRules : Array.isArray(opts?.lockedRules) ? new Set(opts.lockedRules) : null;
+  if (isOgTemplateFile(filePath)) {
+    const requireEvidence = Boolean(lockedRules && lockedRules.size > 0);
+    const hasEvidence = !requireEvidence || hasOgRasterizerEvidence(raw, filePath);
+    return findings.filter((f) => {
+      if (!f || !OG_TEMPLATE_STYLE_RULES.has(f.ruleId)) return true;
+      if (!hasEvidence && (lockedRules.has(f.ruleId) || lockedRules.has("profile") || lockedRules.has("ruleSet"))) return true;
+      return false;
+    });
+  }
   if (!/\.[cm]?[jt]sx?$/i.test(String(filePath || ""))) return findings;
   const spans = imageResponseSpans(raw);
   if (spans.length === 0) return findings;
@@ -3786,87 +3815,9 @@ export function maskRangePreservingLines(chars, start, end) {
   }
 }
 
-export function splitTopLevelCommas(selStr) {
-  const parts = [];
-  let paren = 0;
-  let bracket = 0;
-  let quote = null;
-  let start = 0;
-  for (let i = 0; i < selStr.length; i++) {
-    const ch = selStr[i];
-    if (quote) {
-      if (ch === "\\" && i + 1 < selStr.length) i++;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < selStr.length) {
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      paren++;
-    } else if (ch === ")") {
-      paren = Math.max(0, paren - 1);
-    } else if (ch === "[") {
-      bracket++;
-    } else if (ch === "]") {
-      bracket = Math.max(0, bracket - 1);
-    } else if (ch === "," && paren === 0 && bracket === 0) {
-      const part = selStr.slice(start, i).trim();
-      if (part) parts.push(part);
-      start = i + 1;
-    }
-  }
-  const tail = selStr.slice(start).trim();
-  if (tail) parts.push(tail);
-  return parts;
-}
-
-const SINGLE_THEME_ATTR_OR_CLASS =
-  "(?:\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\]|\\.(?:dark|light))";
-const SINGLE_TOKEN_SELECTOR_RE = new RegExp(
-  `^(?:@theme(?:\\s+(?:inline|static|reference|default))*|@property\\s+--[a-zA-Z0-9_-]+|(?::root|:host)${SINGLE_THEME_ATTR_OR_CLASS}*|(?:html|body)?${SINGLE_THEME_ATTR_OR_CLASS}+)$`,
-  "i"
-);
-
-export function isTokenDefinitionHeader(hdr) {
-  const clean = String(hdr || "").trim();
-  if (!clean) return false;
-  const branches = splitTopLevelCommas(clean);
-  return branches.length > 0 && branches.every((b) => SINGLE_TOKEN_SELECTOR_RE.test(b.trim()));
-}
-
-const NESTED_THEME_PART = "(?:\\.(?:dark|light)|\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\])";
-const NESTED_THEME_ANCESTOR_RE = new RegExp(`^(?:(?:html|body)${NESTED_THEME_PART}+|${NESTED_THEME_PART}+)$`, "i");
-const NESTED_TOKEN_MODIFIER_RE = new RegExp(
-  `^(?:&(?:${NESTED_THEME_PART}|:(?:where|is)\\([^()]+\\))*|(?:(?:html|body)${NESTED_THEME_PART}+|${NESTED_THEME_PART}+|:(?:where|is)\\([^()]+\\))\\s+&)$`,
-  "i"
-);
-
-function areValidNestedThemePseudos(branch) {
-  for (const pm of branch.matchAll(/:(?:where|is)\(([^()]+)\)/gi)) {
-    const innerBranches = splitTopLevelCommas(pm[1]);
-    if (innerBranches.length === 0 || !innerBranches.every((ib) => NESTED_THEME_ANCESTOR_RE.test(ib.trim()))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isNestedTokenModifierHeader(hdr) {
-  const clean = String(hdr || "").trim();
-  if (!clean) return false;
-  const branches = splitTopLevelCommas(clean);
-  return (
-    branches.length > 0 &&
-    branches.every((b) => {
-      const tb = b.trim();
-      return NESTED_TOKEN_MODIFIER_RE.test(tb) && areValidNestedThemePseudos(tb);
-    })
-  );
-}
+export const splitTopLevelCommas = sharedSplitTopLevelCommas;
+export const isTokenDefinitionHeader = sharedIsTokenDefinitionHeader;
+const isNestedTokenModifierHeader = sharedIsNestedTokenModifierHeader;
 
 // ponytail: replays a 2048-character window for every `="` the open-markup cursor does not claim, i.e. on every
 // attribute when markup is scanned as plain CSS text (hasCssSemanticTokensText in dsaf-hook.mjs, reached only when the
@@ -8538,59 +8489,7 @@ export function isTokenizedColorFn(fnText) {
   return true;
 }
 
-export function extractTwArbitraryBracket(tok) {
-  const s = String(tok || "");
-  let b = 0;
-  let p = 0;
-  let q = null;
-  let lastColon = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (q) {
-      if (ch === "\\" && i + 1 < s.length) {
-        i++;
-        continue;
-      }
-      if (ch === q) q = null;
-      continue;
-    }
-    if ((b > 0 || p > 0) && (ch === "'" || ch === '"')) {
-      q = ch;
-      continue;
-    }
-    if (ch === "(") p++;
-    else if (ch === ")" && p > 0) p--;
-    else if (ch === "[") b++;
-    else if (ch === "]" && b > 0) b--;
-    else if (ch === ":" && b === 0 && p === 0) lastColon = i;
-  }
-  const base = lastColon === -1 ? s : s.slice(lastColon + 1);
-  const openIdx = base.indexOf("[");
-  if (openIdx === -1) return null;
-  let depth = 0;
-  let bq = null;
-  for (let i = openIdx; i < base.length; i++) {
-    const ch = base[i];
-    if (bq) {
-      if (ch === "\\" && i + 1 < base.length) {
-        i++;
-        continue;
-      }
-      if (ch === bq) bq = null;
-      continue;
-    }
-    if (depth > 0 && (ch === "'" || ch === '"')) {
-      bq = ch;
-      continue;
-    }
-    if (ch === "[") depth++;
-    else if (ch === "]") {
-      depth--;
-      if (depth === 0) return base.slice(openIdx + 1, i);
-    }
-  }
-  return null;
-}
+export const extractTwArbitraryBracket = sharedExtractTwArbitraryBracket;
 
 export function isTokenizedTwArbitraryColor(tok) {
   const innerBracket = extractTwArbitraryBracket(tok);
@@ -11931,13 +11830,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
   return ranges;
 }
 
-function canonPathSimple(p) {
-  try {
-    return (realpathSync.native || realpathSync)(p);
-  } catch {
-    return resolve(p);
-  }
-}
+const canonPathSimple = sharedCanonPathSimple;
 
 export function resolvePathFollowingSymlinks(startBase, rawSpec, label = String(rawSpec || ""), maxHops = 40) {
   const spec = String(rawSpec || "");
@@ -12248,32 +12141,13 @@ export function assertWritableOutputDir(targetPath, label = "--out", opts = {}) 
 export function writeValidatedOutputFile(targetPath, content, opts = {}) {
   const label = opts.label || "--out";
   const abs = assertWritableOutputFile(targetPath, label, opts);
-  mkdirSync(dirname(abs), { recursive: true });
-  assertWritableOutputFile(abs, label, opts);
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = openSync(abs, flags, opts.mode ?? 0o666);
-  } catch (err) {
-    if (err?.code === "ELOOP") {
-      throw new Error(`Refusing symlinked output path '${label}': ${abs}`);
-    }
-    throw err;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error(`Output path '${label}' is not a regular file: ${abs}`);
-    }
-    const buf = typeof content === "string" ? Buffer.from(content, opts.encoding || "utf8") : Buffer.isBuffer(content) ? content : Buffer.from(content);
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
-  } finally {
-    closeSync(fd);
-  }
-  return abs;
+  return writeFileAtomicSafe(abs, content, {
+    label,
+    encoding: opts.encoding || "utf8",
+    mode: opts.mode,
+    rejectHardlink: opts.rejectHardlink !== false,
+    assertPathFn: (dest) => assertWritableOutputFile(dest, label, opts),
+  });
 }
 
 export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
@@ -15419,8 +15293,7 @@ const WAIVER_KEYS = ["rule", "files", "file", "snippetHash", "reason", "owner", 
 
 /** Today as YYYY-MM-DD (UTC); SOURCE_DATE_EPOCH pins it for reproducible runs and tests. */
 export function waiverToday(env = process.env) {
-  const epoch = Number(env.SOURCE_DATE_EPOCH);
-  return new Date(env.SOURCE_DATE_EPOCH && Number.isFinite(epoch) ? epoch * 1000 : Date.now()).toISOString().slice(0, 10);
+  return deterministicNowDate(env).toISOString().slice(0, 10);
 }
 
 /**

@@ -1,4 +1,7 @@
 import { defineRule } from "../rule-api.mjs";
+import { COLOR_PROPERTIES } from "../lib/css-core.mjs";
+
+export { COLOR_PROPERTIES };
 
 // CSS Color 4 named colors (transparent and currentColor are keywords, not literals, and are never reported).
 export const NAMED_COLORS = new Set(
@@ -20,18 +23,7 @@ export const NAMED_COLORS = new Set(
   ).split(" ")
 );
 
-// Properties whose value is (or contains) a color. Other properties (animation-name, grid-area, content, transition ...)
-// can hold the same words as names and are not read.
-export const COLOR_PROPERTIES = [
-  "color", "background-color", "border-color", "border-top-color", "border-right-color", "border-bottom-color",
-  "border-left-color", "border-inline-color", "border-inline-start-color", "border-inline-end-color", "border-block-color",
-  "border-block-start-color", "border-block-end-color", "outline-color", "fill", "stroke", "caret-color", "accent-color",
-  "text-decoration-color", "text-emphasis-color", "column-rule-color", "stop-color", "flood-color", "lighting-color",
-  "scrollbar-color", "-webkit-text-fill-color", "-webkit-text-stroke-color", "background", "background-image", "border",
-  "border-top", "border-right", "border-bottom", "border-left", "border-inline", "border-inline-start",
-  "border-inline-end", "border-block", "border-block-start", "border-block-end", "outline", "box-shadow", "text-shadow",
-  "text-decoration", "column-rule",
-];
+// COLOR_PROPERTIES imported from ../lib/css-core.mjs (includes logical properties, filter, backdrop-filter).
 
 // Functions whose arguments are colors written in place; every other function (var, env, url, theme, map-get, darken,
 // calc ...) is skipped whole, so `var(--red)` and `map-get($c, red)` are not read as literals.

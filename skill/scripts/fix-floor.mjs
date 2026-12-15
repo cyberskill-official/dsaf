@@ -3772,8 +3772,12 @@ export function applyFloorFixes(target = ".", options = {}) {
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
   for (const fp of plan.files) {
-    if (lstatSync(fp.file).isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
+    const fpLst = lstatSync(fp.file);
+    if (fpLst.isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
       throw new Error(`Refusing to overwrite symlinked file: ${fp.file}`);
+    }
+    if (fpLst.nlink > 1) {
+      throw new Error(`Refusing to overwrite hardlinked file: ${fp.file}`);
     }
     if (options.backup) {
       let bakPath = `${fp.file}.dsaf.bak`;
@@ -3790,6 +3794,7 @@ export function applyFloorFixes(target = ".", options = {}) {
       try {
         const bSt = fstatSync(bFd);
         if (!bSt.isFile()) throw new Error(`Refusing non-regular file for backup: ${fp.file}`);
+        if (bSt.nlink > 1) throw new Error(`Refusing hardlinked file for backup: ${fp.file}`);
         origBuf = readFileSync(bFd);
       } finally {
         closeSync(bFd);

@@ -42,6 +42,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PIPELINE_VERSION = DSAF_VERSION;
@@ -1905,7 +1906,7 @@ export function runAuditPipeline(optsArg = {}) {
     const summary = {
       schema: "dsaf-audit/1",
       engine_version: PIPELINE_VERSION,
-      generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+      generated: deterministicNowIso(),
       dataTier: "tier_0_readonly",
       target,
       passed: runtimePassed && regressionGatePassed && failOnNewPassed && ciVerdict.passed,
@@ -2066,26 +2067,20 @@ export function runAuditPipeline(optsArg = {}) {
 // C3: the complete finding list, one JSON object per line, written in batches (never one giant string).
 export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
   const opts = Array.isArray(guardRoots) && guardRoots.length > 0 ? { rootDirs: guardRoots } : {};
-  assertWritableOutputFile(absPath, "--findings-ndjson", opts);
-  mkdirSync(dirname(absPath), { recursive: true });
-  assertWritableOutputFile(absPath, "--findings-ndjson", opts);
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = openSync(absPath, flags, 0o666);
-  } catch (err) {
-    if (err?.code === "ELOOP") throw new Error(`Refusing symlinked output path '--findings-ndjson': ${absPath}`);
-    throw err;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) throw new Error(`Output path '--findings-ndjson' is not a regular file: ${absPath}`);
-    for (let i = 0; i < findings.length; i += 1000) {
-      writeSync(fd, findings.slice(i, i + 1000).map((f) => JSON.stringify(f) + "\n").join(""));
+  writeFileAtomicSafe(
+    absPath,
+    (fd) => {
+      for (let i = 0; i < findings.length; i += 1000) {
+        const buf = Buffer.from(findings.slice(i, i + 1000).map((f) => JSON.stringify(f) + "\n").join(""), "utf8");
+        let off = 0;
+        while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+      }
+    },
+    {
+      label: "--findings-ndjson",
+      assertPathFn: (dest) => assertWritableOutputFile(dest, "--findings-ndjson", opts),
     }
-  } finally {
-    closeSync(fd);
-  }
+  );
 }
 
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.

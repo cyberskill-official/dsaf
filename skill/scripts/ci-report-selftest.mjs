@@ -7329,6 +7329,21 @@ export function runSelfTest({
             assert.deepEqual(dropOgTemplateStyleFindings(og, ogSrc, "app/api/og/route.tsx").map((f) => f.line), [6, 2], "lines 2-4 hold the ImageResponse call; line 6 is a page element");
             assert.equal(dropOgTemplateStyleFindings(og, ogSrc, "styles/og.css"), og, "a stylesheet has no ImageResponse call");
             assert.equal(dropOgTemplateStyleFindings(og, "", "app/page.tsx"), og);
+            const decoyOgSrc = '// new ImageResponse(\nexport const s = "new ImageResponse(";\nexport const B = () => <div style={{ color: "#123456" }} />;\n';
+            assert.equal(dropOgTemplateStyleFindings([{ ruleId: "dsaf/hardcoded-color", tier: "reflex", line: 3, message: "c" }], decoyOgSrc, "app/page.tsx").length, 1, "comment/string ImageResponse decoys must not waive downstream elements");
+            const unclosedOgSrc = 'export function broken() { return new ImageResponse(<div style={{ color: "#123456" }} />';
+            assert.equal(dropOgTemplateStyleFindings([{ ruleId: "dsaf/hardcoded-color", tier: "reflex", line: 1, message: "c" }], unclosedOgSrc, "app/broken.tsx").length, 1, "unclosed ImageResponse call must not waive rest of file");
+            const fakeOgPage = 'export default function OpengraphImage() { return <div style={{ color: "#123456" }}>Fake OG</div>; }\n';
+            assert.deepEqual(
+              dropOgTemplateStyleFindings([{ ruleId: "dsaf/hardcoded-color", tier: "reflex", line: 1, message: "c" }], fakeOgPage, "app/opengraph-image.tsx", { lockedRules: ["dsaf/hardcoded-color"] }).map((f) => f.ruleId),
+              ["dsaf/hardcoded-color"],
+              "locked rule in filename-only OG file without rasterizer evidence must not be dropped"
+            );
+            assert.equal(
+              dropOgTemplateStyleFindings([{ ruleId: "dsaf/hardcoded-color", tier: "reflex", line: 1, message: "c" }], 'import { ImageResponse } from "next/og";\n' + fakeOgPage, "app/opengraph-image.tsx", { lockedRules: ["dsaf/hardcoded-color"] }).length,
+              0,
+              "real rasterizer import/API evidence still drops OG style findings under locked rules"
+            );
           }
           // A locked config setting is a policy the scanned code may not weaken. A lock on the profile, on
           // allowFloorWaivers or on the finding's rule holds the finding, unless the same policy also locks the vendored

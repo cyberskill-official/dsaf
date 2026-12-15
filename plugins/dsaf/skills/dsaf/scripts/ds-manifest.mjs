@@ -27,6 +27,7 @@ import { syncCustomRules } from "./custom-rules.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const {
   RULE_CATALOG,
@@ -800,7 +801,7 @@ export function buildDsManifest(targetPath = ".", _opts = {}) {
   return {
     schema: "dsaf-ds-manifest/1",
     version: DS_MANIFEST_VERSION,
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: absRoot,
     topology: {
       mode: recon.recommendedMode,

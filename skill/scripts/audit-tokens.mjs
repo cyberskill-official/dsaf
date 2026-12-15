@@ -11,6 +11,9 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cvdIndistinctMessage,
@@ -25,6 +28,7 @@ import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTok
 import { errorExitCode,
   applyFileKindDemotion,
   dropOgTemplateStyleFindings,
+  isOgTemplateFile,
   assertFailOn,
   assertGateProfile,
   applyCentralWaivers,
@@ -4566,30 +4570,7 @@ export function evaluateTonalGradeScale(colorEntries = []) {
   return { familiesChecked, pairsChecked, violations };
 }
 
-function findBalancedCssParenEnd(str, openIdx) {
-  let depth = 0;
-  let quote = null;
-  for (let k = openIdx; k < str.length; k++) {
-    const ch = str[k];
-    if (quote) {
-      if (ch === "\\" && k + 1 < str.length) {
-        k += quotedEscLen(str, k, str.length) - 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      depth++;
-    } else if (ch === ")") {
-      depth--;
-      if (depth === 0) return k;
-    }
-  }
-  return -1;
-}
+const findBalancedCssParenEndLegacyUnused = null;
 
 const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_`])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const CSS_DECL_HEX_COLOR_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
@@ -7586,9 +7567,32 @@ function collectCssTemplateDeclarations(src, ranges, rel, allowJsx, acc) {
 }
 
 const CENSUS_GLOBAL_KW_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
-// A value made only of literal lengths or percentages (`6px`, `0.875rem`, `4px 8px / 2px`, `50%`): no var(), no Sass or
-// Less variable, no function, no keyword.
-const CENSUS_RAW_LENGTHS_RE = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?(?:\s*\/?\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?)*$/i;
+const CENSUS_SINGLE_LENGTH_RE =
+  /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|cqw|cqh|cqi|cqb|cqmin|cqmax|ch|ex|cap|ic|lh|rlh)?$/i;
+// Linear validator (avoids catastrophic regex backtracking): accepts space-separated literal lengths with at most one `/`.
+function isCensusRawLengths(rawVal) {
+  const s = String(rawVal || "").trim();
+  if (!s || s.length > 256) return false;
+  let sawSlash = false;
+  let sawToken = false;
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r" || s[i] === "\f")) i++;
+    if (i >= s.length) break;
+    if (s[i] === "/") {
+      if (!sawToken || sawSlash) return false;
+      sawSlash = true;
+      i++;
+      while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r" || s[i] === "\f")) i++;
+      if (i >= s.length) return false;
+    }
+    const start = i;
+    while (i < s.length && s[i] !== " " && s[i] !== "\t" && s[i] !== "\n" && s[i] !== "\r" && s[i] !== "\f" && s[i] !== "/") i++;
+    if (!CENSUS_SINGLE_LENGTH_RE.test(s.slice(start, i))) return false;
+    sawToken = true;
+  }
+  return sawToken;
+}
 const CENSUS_COLOR_EXACT_PROPS = new Set([
   "color",
   "background-color",
@@ -7671,31 +7675,6 @@ const CENSUS_RADIUS_PROPS = new Set([
   "border-end-start-radius",
   "border-end-end-radius",
 ]);
-
-function replaceCssVarCallsWithTokenMarker(valStr) {
-  const s = String(valStr || "");
-  let out = "";
-  let i = 0;
-  let hasVar = false;
-  while (i < s.length) {
-    if (
-      (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1])) &&
-      /^var\s*\(/i.test(s.slice(i))
-    ) {
-      const openIdx = s.indexOf("(", i);
-      const closeIdx = findBalancedCssParenEnd(s, openIdx);
-      if (closeIdx !== -1) {
-        hasVar = true;
-        out += " __TOKEN__ ";
-        i = closeIdx + 1;
-        continue;
-      }
-    }
-    out += s[i];
-    i++;
-  }
-  return { masked: out, hasVar };
-}
 
 function hasHardcodedCssColorOutsideVar(maskedVal) {
   const noUrl = maskCssUrlsPreservingLines(String(maskedVal || ""));
@@ -7910,9 +7889,9 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
-      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
-      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
       addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
@@ -8189,7 +8168,8 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
   if (unread.length === 0) return;
   const prefixes = new Set();
   const helpers = new Set();
-  const texts = [];
+  // Keep file metadata instead of full file contents in RAM unless dynamic helper resolution needs a pass 2.
+  const scannedFiles = [];
   for (const file of [...codeFiles, ...scriptFiles]) {
     const isScript = SCRIPT_CONSUMER_EXT_RE.test(file.toLowerCase());
     if (isScript && TOOL_CONFIG_FILE_RE.test(file)) continue;
@@ -8201,11 +8181,10 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
     }
     if (typeof raw !== "string") continue;
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue; // minified bundle
-    if (!raw.includes("--")) {
-      texts.push(raw); // may call a helper defined in another file
-      continue;
-    }
-    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx: /\.[jt]sx$/i.test(file) });
+    const allowJsx = /\.[jt]sx$/i.test(file);
+    scannedFiles.push({ file, allowJsx });
+    if (!raw.includes("--")) continue;
+    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx });
     if (isScript) {
       for (const re of [VAR_CALL_RE, TW_VAR_CALL_RE, GET_SET_PROP_VAR_RE, SCRIPT_READER_CALL_RE]) {
         for (const m of text.matchAll(re)) {
@@ -8214,7 +8193,6 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
         }
       }
     }
-    texts.push(text); // may call a helper defined in another file
     if (!/-\$\{|-["'`]\s*\+/.test(text)) continue;
     for (const re of [DYN_TEMPLATE_PREFIX_RE, DYN_CONCAT_PREFIX_RE]) for (const m of text.matchAll(re)) prefixes.add(m[1]);
     for (const m of text.matchAll(DYN_HELPER_TEMPLATE_RE)) {
@@ -8223,8 +8201,19 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
     }
   }
   if (helpers.size > 0) {
-    const callRe = new RegExp(`\\b(?:${[...helpers].map((h) => h.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
-    for (const text of texts) {
+    const helperList = [...helpers];
+    const callRe = new RegExp(`\\b(?:${helperList.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*\\(`, "g");
+    for (const { file, allowJsx } of scannedFiles) {
+      let raw;
+      try {
+        raw = readText(file, 2_000_000);
+      } catch {
+        continue;
+      }
+      if (typeof raw !== "string" || !helperList.some((h) => raw.includes(h))) continue;
+      const text = raw.includes("--") || raw.includes("/*") || raw.includes("//") || raw.includes("<!--")
+        ? stripCommentsPreservingLines(raw, { filePath: file, allowJsx })
+        : raw;
       for (const m of text.matchAll(callRe)) {
         // the argument list up to the balancing parenthesis (bounded)
         let depth = 0;
@@ -8266,21 +8255,9 @@ const TOKEN_BLOCK_HEADER_HINT_RE = /@(?:theme|property)\b|:(?:root|host)\b|\[dat
 
 function isHardcodedTwArbitraryColor(tok) {
   if (isTokenizedTwArbitraryColor(tok)) return false;
-  const tokStr = String(tok || "");
-  const openBr = tokStr.indexOf("[");
-  if (openBr === -1) return false;
-  let brDepth = 0;
-  let closeBr = -1;
-  for (let bi = openBr; bi < tokStr.length; bi++) {
-    if (tokStr[bi] === "[") brDepth++;
-    else if (tokStr[bi] === "]") {
-      brDepth--;
-      if (brDepth === 0) { closeBr = bi; break; }
-    }
-  }
-  if (closeBr === -1) return false;
-  const rawInner = tokStr
-    .slice(openBr + 1, closeBr)
+  const innerBracket = sharedExtractTwArbitraryBracket(tok);
+  if (!innerBracket) return false;
+  const rawInner = innerBracket
     .replace(
       /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
       ""
@@ -8305,73 +8282,7 @@ function isHardcodedTwArbitraryColor(tok) {
   return false;
 }
 
-function scanTwHashVariantSpans(src) {
-  const spans = [];
-  const str = String(src || "");
-  for (let i = 0; i < str.length; i++) {
-    if (i > 0 && !/[\s"'`:!]/.test(str[i - 1])) continue;
-    let p = i;
-    if (str[p] === "@") p++;
-    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
-    if (p >= str.length || str[p] !== "[") continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\n" || ch === "\r" || ch === "`") {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\n" || str[k + 1] === "\r") {
-          valid = false;
-          break;
-        }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        k++;
-        continue;
-      }
-      if (ch === " " || ch === "\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0 || !hasHash) continue;
-    let end = k + 1;
-    if (end < str.length && str[end] === "/") {
-      end++;
-      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
-    }
-    if (end < str.length && str[end] === ":") {
-      spans.push([i, end + 1]);
-      i = end;
-    }
-  }
-  return spans;
-}
+const TW_HASH_VARIANT_SCAN_LOADED = true;
 
 /**
  * C5 worker entry (worker-pool.mjs) for scanTarget's per-file drift loop. `boundedRead` mirrors the audit pipeline's
@@ -9652,9 +9563,12 @@ export function scanTarget(targetPath, options = {}) {
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
     // Skip server-side raster OG/icon generators (e.g. next/og ImageResponse) that cannot read CSS var()
-    if (/\bImageResponse\b/.test(raw) && /next\/og|@vercel\/og|satori/i.test(raw)) {
-      serverImageFiles.push(rel);
-      continue;
+    if (raw.includes("ImageResponse")) {
+      const ogRaw = stripCommentsPreservingLines(raw, { filePath: cf, allowJsx: !STYLE_SHEET_FILE_RE.test(cf.toLowerCase()) });
+      if (/\bImageResponse\b/.test(ogRaw) && /next\/og|@vercel\/og|satori/i.test(ogRaw)) {
+        serverImageFiles.push(rel);
+        continue;
+      }
     }
     const lowerCf = cf.toLowerCase();
     const isStyle = STYLE_SHEET_FILE_RE.test(lowerCf);
@@ -11115,7 +11029,7 @@ export function scanTarget(targetPath, options = {}) {
       }
     }
 
-    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") ? raw : "", ciFindings: fileCiFindings });
+    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") || isOgTemplateFile(rel) ? raw : "", ciFindings: fileCiFindings });
 
     if ((fileColorDrift > 0 || fileImportantHits > 0 || fileOffGrid > 0 || fileTwArbColors > 0 || fileTwArbSpacing > 0) && sampleViolations.length < 25) {
       sampleViolations.push({
@@ -11595,7 +11509,8 @@ export function scanTarget(targetPath, options = {}) {
   for (const rec of fileRecords) {
     if (rec.ciFindings.length === 0 && !rec.raw) continue;
     // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs).
-    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel);
+    const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? options.config.locked : undefined;
+    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel, lockedSet ? { lockedRules: lockedSet } : undefined);
     const ignored = applyIgnores(recFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
@@ -11668,7 +11583,7 @@ export function scanTarget(targetPath, options = {}) {
 
   return {
     schema: "dsaf-tokens/2",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: resolved,
     filesScanned: { tokenJson: tokenJsonFiles.length, uiAndStyle: codeFiles.length, invalidTokenJson: invalidTokenFiles.length },
     invalidTokenFiles,

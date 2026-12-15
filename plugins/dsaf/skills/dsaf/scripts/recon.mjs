@@ -13,6 +13,7 @@ import { errorExitCode, assertWritableOutputFile, isDirectCliEntry, scanStaticIm
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -1091,7 +1092,7 @@ export function analyzeDirectory(inputDir, options = {}) {
 
   return {
     schema: "dsaf-recon/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: root,
     kind: "directory",
     filesScanned: allFiles.length,
@@ -1177,7 +1178,7 @@ export function analyzeUrlTarget(targetUrl) {
     /(?:^|\/)(?:dashboard|app|console|admin)(?:$|\/)/i.test(pathname);
   return {
     schema: "dsaf-recon/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: safeTarget,
     kind: "url",
     hostname,

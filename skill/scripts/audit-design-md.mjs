@@ -622,11 +622,15 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
       return val.map((item, idx) => resolveValue(item, `${currentPath}[${idx}]`, stack));
     }
     if (val && typeof val === "object") {
+      if (stack.length >= MAX_REFERENCE_DEPTH) {
+        cycleOrCapHit = true;
+        return val;
+      }
       const out = {};
       for (const [k, v] of Object.entries(val)) {
         if (DANGEROUS_KEYS.has(k)) continue;
         const nextPath = currentPath ? `${currentPath}.${k}` : k;
-        out[k] = resolveValue(v, nextPath, [nextPath]);
+        out[k] = resolveValue(v, nextPath, stack.length > 0 ? [...stack, nextPath] : [nextPath]);
       }
       return out;
     }

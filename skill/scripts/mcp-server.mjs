@@ -9,6 +9,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -636,8 +637,8 @@ async function executeTool(name, args = {}) {
             if (!RESERVED_STATIC.has(lower) && !/^annotated-.*\.png$/.test(lower)) continue;
             const entryPath = join(resolvedOutDir, entryName);
             const lst = lstatSync(entryPath);
-            if (lst.isSymbolicLink() || !lst.isFile()) {
-              throw new Error(`Refusing symlinked or non-file reserved entry in outDir: ${entryPath}`);
+            if (lst.isSymbolicLink() || !lst.isFile() || lst.nlink > 1) {
+              throw new Error(`Refusing symlinked, hardlinked, or non-file reserved entry in outDir: ${entryPath}`);
             }
             if (lower.endsWith(".json")) {
               if (lst.size > 2_000_000) {
@@ -2719,6 +2720,9 @@ function assertWritableMcpPath(targetPath, projectRoot = null) {
     if (!tLst.isFile()) {
       throw new Error(`Existing MCP config path is not a regular file: ${abs}`);
     }
+    if (tLst.nlink > 1) {
+      throw new Error(`Refusing hardlinked MCP config target: ${abs}`);
+    }
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
@@ -2848,35 +2852,38 @@ export function installMcpConfig(opts = {}) {
     planned.push({ t, merged });
   }
   const results = [];
+  const ensureSafePrefixDir = (dirPath) => {
+    try {
+      const st = lstatSync(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+      const parent = dirname(dirPath);
+      if (parent !== dirPath) {
+        try {
+          const pSt = lstatSync(parent);
+          if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
+        } catch (pErr) {
+          if (pErr?.code !== "ENOENT") throw pErr;
+        }
+      }
+    }
+    mkdirSync(dirPath, { recursive: true });
+  };
   for (const { t, merged, toml } of planned) {
     const launch = t.scope === "user" ? userLaunch : null;
     if (!opts.dryRun && toml) {
-      if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true });
+      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir);
       if (toml.changed) {
         mkdirSync(dirname(t.path), { recursive: true });
         writeConfigTextAtomic(t.path, toml.text, t.scope === "project" ? projectRoot : null);
       }
     } else if (!opts.dryRun) {
-      if (launch === "npx-prefix") mkdirSync(prefixDir, { recursive: true }); // npx fails with ENOENT when the --prefix directory is missing
+      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
-      assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
-      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
-      let fd;
-      try {
-        fd = openSync(t.path, flags, 0o666);
-      } catch (err) {
-        if (err?.code === "ELOOP") throw new Error(`Refusing symlinked MCP config target: ${t.path}`);
-        throw err;
-      }
-      try {
-        const st = fstatSync(fd);
-        if (!st.isFile()) throw new Error(`MCP config path is not a regular file: ${t.path}`);
-        const buf = Buffer.from(JSON.stringify(merged, null, 2) + "\n", "utf8");
-        let offset = 0;
-        while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset);
-      } finally {
-        closeSync(fd);
-      }
+      writeConfigTextAtomic(t.path, JSON.stringify(merged, null, 2) + "\n", t.scope === "project" ? projectRoot : null, 0o666);
     }
     const stale = t.scope === "custom" ? [] : findStaleMcpConfigs({ agent: t.agent, scope: t.scope, cwd: projectRoot || opts.cwd, home: opts.home || homedir() });
     results.push({
@@ -2898,15 +2905,22 @@ export function installMcpConfig(opts = {}) {
 // Replaces a config file through a temporary sibling and a rename, so a reader never sees half a file and a
 // symlink planted at the target is replaced, never followed. The path is checked (no symlinked target, parents are
 // directories, inside the project for project scope) before and after the temporary file is written.
-function writeConfigTextAtomic(targetPath, text, projectRoot = null) {
+function writeConfigTextAtomic(targetPath, text, projectRoot = null, defaultMode = 0o600) {
   assertWritableMcpPath(targetPath, projectRoot);
-  let mode = 0o600;
+  const abs = resolve(targetPath);
+  let realParent = dirname(abs);
   try {
-    mode = lstatSync(targetPath).mode & 0o777;
+    realParent = (realpathSync.native || realpathSync)(realParent);
+  } catch {}
+  const dest = join(realParent, basename(abs));
+  assertWritableMcpPath(dest, projectRoot);
+  let mode = defaultMode;
+  try {
+    mode = lstatSync(dest).mode & 0o777;
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
   }
-  const tmp = join(dirname(targetPath), `.${basename(targetPath)}.dsaf-${process.pid}-${Date.now()}.tmp`);
+  const tmp = join(realParent, `.${basename(dest)}.dsaf-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
   const fd = openSync(tmp, flags, mode);
   let renamed = false;
@@ -2919,8 +2933,8 @@ function writeConfigTextAtomic(targetPath, text, projectRoot = null) {
     } finally {
       closeSync(fd);
     }
-    assertWritableMcpPath(targetPath, projectRoot);
-    renameSync(tmp, targetPath);
+    assertWritableMcpPath(dest, projectRoot);
+    renameSync(tmp, dest);
     renamed = true;
   } finally {
     if (!renamed) {

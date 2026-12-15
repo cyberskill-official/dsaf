@@ -1,0 +1,191 @@
+/**
+ * Shared CSS token-header, property, and var()-masking helpers (zero external dependencies).
+ */
+
+export const COLOR_PROPERTIES = Object.freeze([
+  "color",
+  "background-color",
+  "border-color",
+  "border-top-color",
+  "border-right-color",
+  "border-bottom-color",
+  "border-left-color",
+  "border-inline-color",
+  "border-inline-start-color",
+  "border-inline-end-color",
+  "border-block-color",
+  "border-block-start-color",
+  "border-block-end-color",
+  "outline-color",
+  "fill",
+  "stroke",
+  "caret-color",
+  "accent-color",
+  "text-decoration-color",
+  "text-emphasis-color",
+  "column-rule-color",
+  "stop-color",
+  "flood-color",
+  "lighting-color",
+  "scrollbar-color",
+  "-webkit-text-fill-color",
+  "-webkit-text-stroke-color",
+  "background",
+  "background-image",
+  "border",
+  "border-top",
+  "border-right",
+  "border-bottom",
+  "border-left",
+  "border-inline",
+  "border-inline-start",
+  "border-inline-end",
+  "border-block",
+  "border-block-start",
+  "border-block-end",
+  "outline",
+  "box-shadow",
+  "text-shadow",
+  "text-decoration",
+  "column-rule",
+  "filter",
+  "backdrop-filter",
+]);
+
+export function splitTopLevelCommas(selStr) {
+  const parts = [];
+  let start = 0;
+  let paren = 0;
+  let brack = 0;
+  let q = null;
+  for (let i = 0; i < selStr.length; i++) {
+    const ch = selStr[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < selStr.length) i++;
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    else if (ch === "[") brack++;
+    else if (ch === "]" && brack > 0) brack--;
+    else if (ch === "," && paren === 0 && brack === 0) {
+      parts.push(selStr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = selStr.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+export const SINGLE_THEME_ATTR_OR_CLASS =
+  "(?:\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\]|\\.(?:dark|light))";
+export const HOST_THEME_ARGS =
+  "(?:\\.(?:dark|light)|\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\])(?:\\s*,\\s*(?:\\.(?:dark|light)|\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\]))*";
+export const SINGLE_TOKEN_SELECTOR_RE = new RegExp(
+  `^(?:@theme(?:\\s+(?:inline|static|reference|default))*|@property\\s+--[a-zA-Z0-9_-]+|(?::root|:host)${SINGLE_THEME_ATTR_OR_CLASS}*|:host\\(\\s*${HOST_THEME_ARGS}\\s*\\)|(?:html|body)?${SINGLE_THEME_ATTR_OR_CLASS}+)$`,
+  "i"
+);
+
+export function isTokenDefinitionHeader(hdr) {
+  const clean = String(hdr || "").trim();
+  if (!clean) return false;
+  const branches = splitTopLevelCommas(clean);
+  return branches.length > 0 && branches.every((b) => SINGLE_TOKEN_SELECTOR_RE.test(b.trim().replace(/\s+/g, " ")));
+}
+
+export const NESTED_THEME_PART = "(?:\\.(?:dark|light)|\\[data-(?:uxs-)?theme(?:\\s*(?:[~|^$*]?=[^\\]]*))?\\])";
+export const NESTED_THEME_ANCESTOR_RE = new RegExp(`^(?:(?:html|body)${NESTED_THEME_PART}+|${NESTED_THEME_PART}+)$`, "i");
+export const NESTED_TOKEN_MODIFIER_RE = new RegExp(
+  `^(?:&(?:${NESTED_THEME_PART}|:(?:where|is)\\([^()]+\\))*|(?:(?:html|body)${NESTED_THEME_PART}+|${NESTED_THEME_PART}+|:(?:where|is)\\([^()]+\\))\\s+&)$`,
+  "i"
+);
+
+export function areValidNestedThemePseudos(branch) {
+  for (const pm of branch.matchAll(/:(?:where|is)\(([^()]+)\)/gi)) {
+    const innerBranches = splitTopLevelCommas(pm[1]);
+    if (innerBranches.length === 0 || !innerBranches.every((ib) => NESTED_THEME_ANCESTOR_RE.test(ib.trim()))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isNestedTokenModifierHeader(hdr) {
+  const clean = String(hdr || "").trim();
+  if (!clean) return false;
+  const branches = splitTopLevelCommas(clean);
+  return (
+    branches.length > 0 &&
+    branches.every((b) => {
+      const tb = b.trim().replace(/\s+/g, " ");
+      return NESTED_TOKEN_MODIFIER_RE.test(tb) && areValidNestedThemePseudos(tb);
+    })
+  );
+}
+
+/** Find matching `)` index for `(` at `openIdx` inside a CSS value string. */
+export function findBalancedCssParenEnd(str, openIdx) {
+  if (openIdx < 0 || str[openIdx] !== "(") return -1;
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Replace balanced `var(...)` calls with ` __TOKEN__ `, avoiding O(N^2) slicing on non-`var` characters. */
+export function replaceCssVarCallsWithTokenMarker(valStr) {
+  const s = String(valStr || "");
+  if (!s.includes("(") || (!s.includes("v") && !s.includes("V"))) {
+    return { masked: s, hasVar: false };
+  }
+  let out = "";
+  let pos = 0;
+  let i = 0;
+  let hasVar = false;
+  while (i < s.length) {
+    const c = s[i];
+    if (
+      (c === "v" || c === "V") &&
+      (s[i + 1] === "a" || s[i + 1] === "A") &&
+      (s[i + 2] === "r" || s[i + 2] === "R") &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]))
+    ) {
+      let k = i + 3;
+      while (k < s.length && /\s/.test(s[k])) k++;
+      if (s[k] === "(") {
+        const closeIdx = findBalancedCssParenEnd(s, k);
+        if (closeIdx !== -1) {
+          hasVar = true;
+          out += s.slice(pos, i) + " __TOKEN__ ";
+          pos = closeIdx + 1;
+          i = pos;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return hasVar ? { masked: out + s.slice(pos), hasVar: true } : { masked: s, hasVar: false };
+}

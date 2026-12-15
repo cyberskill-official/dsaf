@@ -16,6 +16,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_TOKEN_DEPTH = 64;
@@ -6087,7 +6088,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
 
   return {
     schema: "dsaf-figma-diff/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     triangulationStatus,
     summary: {
       figmaVariables: totalFigma,
@@ -6451,7 +6452,7 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
 
   return {
     schema: "dsaf-figma-diff/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     triangulationStatus: designMdDrift ? "3-vertex (Defined <-> Shipped <-> DESIGN.md)" : "2-vertex (Defined <-> Shipped)",
     summary: {
       figmaVariables: 0,

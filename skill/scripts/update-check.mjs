@@ -8,9 +8,28 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit } from "./command-manifest.mjs";
@@ -295,36 +314,99 @@ export async function checkLatestVersion(opts = {}) {
     };
   }
 
+  const MAX_REGISTRY_BYTES = 262_144;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchImpl(registryUrl, {
       headers: { accept: "application/json" },
+      redirect: "error",
       signal: controller.signal,
     });
     if (!res || !res.ok) {
       throw new Error(`HTTP ${res?.status ?? "error"}`);
     }
-    const payload = await res.json();
+    const clHeader = typeof res.headers?.get === "function" ? res.headers.get("content-length") : null;
+    if (clHeader !== null && Number.isFinite(Number(clHeader)) && Number(clHeader) > MAX_REGISTRY_BYTES) {
+      throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
+    }
+    let payload;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_REGISTRY_BYTES) {
+            try {
+              await reader.cancel();
+            } catch {}
+            throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+      payload = JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+    } else if (typeof res.text === "function") {
+      const rawText = await res.text();
+      if (Buffer.byteLength(rawText, "utf8") > MAX_REGISTRY_BYTES) {
+        throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
+      }
+      payload = JSON.parse(rawText);
+    } else {
+      payload = await res.json();
+    }
     const latestVersion = typeof payload?.version === "string" ? payload.version.trim() : "";
     if (!parseSemver(latestVersion)) {
       throw new Error("Invalid version in npm registry response");
     }
     const checkedAt = new Date().toISOString();
     if (cachePath) {
-      const tmpCachePath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      let tmpCachePath = null;
+      let tmpFd = null;
       try {
         mkdirSync(dirname(cachePath), { recursive: true });
-        writeFileSync(
-          tmpCachePath,
-          JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion, checkedAt, registryUrl }, null, 2) + "\n",
-          "utf8"
-        );
-        renameSync(tmpCachePath, cachePath);
-      } catch {
+        const realParent = (realpathSync.native || realpathSync)(dirname(cachePath));
+        const dest = join(realParent, basename(cachePath));
+        let existingLst = null;
         try {
-          rmSync(tmpCachePath, { force: true });
+          existingLst = lstatSync(dest);
+        } catch (e) {
+          if (e?.code !== "ENOENT") throw e;
+        }
+        if (existingLst && (existingLst.isSymbolicLink() || !existingLst.isFile() || existingLst.nlink > 1)) {
+          throw new Error(`Refusing unsafe update cache target: ${dest}`);
+        }
+        tmpCachePath = join(realParent, `.${basename(cachePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+        const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+        tmpFd = openSync(tmpCachePath, flags, 0o600);
+        const buf = Buffer.from(JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion, checkedAt, registryUrl }, null, 2) + "\n", "utf8");
+        let off = 0;
+        while (off < buf.length) off += writeSync(tmpFd, buf, off, buf.length - off);
+        try {
+          fsyncSync(tmpFd);
         } catch {}
+        closeSync(tmpFd);
+        tmpFd = null;
+        renameSync(tmpCachePath, dest);
+      } catch {
+        if (tmpFd !== null) {
+          try {
+            closeSync(tmpFd);
+          } catch {}
+        }
+        if (tmpCachePath) {
+          try {
+            unlinkSync(tmpCachePath);
+          } catch {}
+        }
       }
     }
     const cmp = compareSemver(currentVersion, latestVersion);
