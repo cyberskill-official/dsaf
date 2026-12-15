@@ -11,6 +11,10 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - Output that no schema required is gone: `checks[].apca` and `pixelBehind[].apcaLc` in `dsaf runtime` JSON, `apcaLc` in `dsaf inspect` `patchPreview`, `shippedSummary.apcaBodyMin` in `dsaf figma-diff`, `apcaLc`, `apcaPass`, `requiredApca` and `apcaPassBody` on contrast pair records, and the `apcaLc=`, `apcaBodyMin=`, `apcaWarn=`, `Lc=` and `apca=` fields of text and dense output.
 - Scorecard pillar `P3` is named "Color & WCAG (Hard Floor)". The `apca` npm keyword and the APCA row of `THIRD_PARTY_NOTICES.md` are removed.
 
+### Licensing and governance
+
+- `LICENSE` now names the legal entity: CyberSkill Software Solutions Consultancy and Development Joint Stock Company (CyberSkill). The licence terms (MIT) are unchanged.
+
 ### Deprecated output
 
 - Keys the schemas require stay for now: `dtcgModes.contrast.apcaWarnings` (`dsaf-tokens/2`) and `contrast.apcaWarnings` (`dsaf-design-md/1`) are always `0`, and `element.colors.apcaLc` (`dsaf-inspect/1`) is always `null`. The schemas mark the three keys `"deprecated": true`; they will be removed in the next major version of each schema.
