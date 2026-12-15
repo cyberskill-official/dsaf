@@ -5857,8 +5857,8 @@ export function runSelfTest({
       assert.equal(cc.uniqueZIndexes.count, 11, `Expected 11 unique z-indexes: ${JSON.stringify(cc.uniqueZIndexes)}`);
       assert.equal(cc.uniqueZIndexes.arbitrarySpikes.length, 1);
       assert.equal(cc.uniqueZIndexes.arbitrarySpikes[0].numericValue, 9999);
-      assert.equal(cc.uniqueBoxShadows.count, 2);
-      // Raw literals only: var(--radius-md) and var(--fs-base) are token references, not proliferation.
+      // Raw literals only: var(--sh-sm), var(--radius-md) and var(--fs-base) are token references, not proliferation.
+      assert.equal(cc.uniqueBoxShadows.count, 1);
       assert.equal(cc.uniqueBorderRadii.count, 1);
       assert.equal(cc.uniqueFontSizes.count, 1);
       assert.equal(cc.uniqueFontFamilies.count, 1);

@@ -8106,6 +8106,14 @@ export function hardcodedColorExemption(text, start, end, options = {}) {
   return null;
 }
 
+// The same exemption as source text, for the zero-dependency checker that `dsaf guardrails` writes into a repository.
+export const HARDCODED_COLOR_EXEMPTION_SRC = [
+  `const HC_PURE_HUES = new Set(${JSON.stringify([...HC_PURE_HUES])});`,
+  `const HC_NAMED_RGB = ${JSON.stringify(HC_NAMED_RGB)};`,
+  `const HC_PICKER_CONTEXT_RE = ${HC_PICKER_CONTEXT_RE};`,
+  ...[hcNumber, colorLiteralAlpha, hcRgbKey, hcDeclarationAt, hcInVarFallback, hcBraceDepthAt, hcColorLiterals, hcIsPickerSpectrum, hardcodedColorExemption].map(String),
+].join("\n");
+
 export function findHardcodedColorFunctions(src) {
   const s = String(src || "");
   const out = [];

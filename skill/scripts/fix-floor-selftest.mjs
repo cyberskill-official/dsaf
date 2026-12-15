@@ -3496,7 +3496,7 @@ export function runSelfTest({
       assert.match(tkSkip("src/app.scss", 12), /defined only under `\.panel`/, "rule 3: token not defined at :root");
       assert.match(tkSkip("src/app.scss", 13), /--surface is not a static color/, "rule 3: light-dark() token");
       assert.match(tkSkip("src/app.scss", 15), /--color-sky is defined 2 times/, "rule 3: token also set from a style object");
-      assert.match(tkSkip("src/app.scss", 7), /fallback of var\(\)/, "rule 4: var() fallback");
+      assert.equal(tkSkip("src/app.scss", 7), "", "rule 4: a var() fallback is not a dsaf/hardcoded-color finding, so there is nothing to skip");
       assert.match(tkSkip("src/app.scss", 8), /argument of darken\(\)/, "rule 4: Sass function argument");
       assert.match(tkSkip("src/app.scss", 10), /argument of rgba\(\)/, "rule 4: Sass rgba(#hex, a)");
       assert.match(tkSkip("src/app.scss", 19), /block that defines custom properties/, "rule 4: token/theme block");
