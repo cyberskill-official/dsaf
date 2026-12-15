@@ -33,6 +33,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/focus-outline-keyboard-only` no longer reports a `:focus` rule whose `:focus-visible` twin differs only by a focus opt-in attribute such as `[data-focus-ring]`.
 - `dsaf/no-classname-clobber` no longer reports a props spread whose type annotation is inline object types and `RefAttributes` with no `className` member.
 - `dsaf/no-useless-hover` no longer reports hover utilities on elements with a `mouseenter`/`mouseover`/`pointerenter` handler, nor descendant variants such as `prose-a:hover:` or `[&_a]:hover:`.
+- `dsaf/off-scale-z-index` no longer reports integers whose absolute value is below 100: they order elements inside one component's stacking context, below the layer scale. Values of 100 and above that are not on the scale are still reported.
 
 ### Hardening and fixes
 

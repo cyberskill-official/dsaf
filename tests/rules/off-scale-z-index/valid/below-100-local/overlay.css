@@ -1,0 +1,2 @@
+/* 50 is below 100: it orders elements inside one component, below the layer scale. */
+.overlay { position: fixed; z-index: 50; }
