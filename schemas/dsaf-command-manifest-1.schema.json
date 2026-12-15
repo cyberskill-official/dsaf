@@ -28,13 +28,47 @@
         "commands": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "name",
+              "script",
+              "desc"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "script": {
+                "type": "string"
+              },
+              "desc": {
+                "type": "string"
+              },
+              "defaultArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "builtins": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "name",
+              "desc"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "desc": {
+                "type": "string"
+              }
+            }
           }
         },
         "checkValueFlags": {
@@ -59,7 +93,23 @@
         "tools": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "name",
+              "description",
+              "inputSchema"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "inputSchema": {
+                "type": "object"
+              }
+            }
           }
         }
       }

@@ -22,14 +22,15 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const SKILL_DIR = join(REPO_ROOT, "skill");
 const FIXTURES_DIR = join(REPO_ROOT, "fixtures");
 
-const PRIVATE_LEAK_RE = /(?:(?<![A-Za-z0-9_.-])(?<!https?:\/\/[^\s"'<>()[\]{},;\\|`]*)(?:\/|(?:[A-Za-z]:)?\\{1,2})(?:Users|home)(?:\/|\\{1,2})[A-Za-z0-9._-]+(?=$|[\s"'<>()[\]{},;`:\/\\])|(?:^|[^a-z])(?:audit\.example-private|file:\/\/[A-Za-z0-9._:/\\-]+|[A-Za-z0-9._%+-]+@(?!(?:[A-Za-z0-9.-]*\.(?:png|jpe?g|webp|svg|gif|avif|tar|tgz|zip)(?![A-Za-z0-9-]|\.[A-Za-z0-9])))(?!gmail\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9])|example\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9])|users\.noreply\.github\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9]))(?!v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|next|canary|dev|pre|preview|nightly|insiders|snapshot|experimental)(?:[.-](?:alpha|beta|rc|\d+))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9-]|\.[A-Za-z0-9]))[A-Za-z0-9.-]+\.[A-Za-z]{2,}))/i;
+const PRIVATE_LEAK_RE = /(?:(?<![A-Za-z0-9_.-])(?<!https?:\/\/[^\s"'<>()[\]{},;\\|`]*)(?:(?:\/|(?:[A-Za-z]:)?\\{1,2})(?:Users|home)(?:\/|\\{1,2})[A-Za-z0-9._-]+|(?:\/private)?\/var\/folders\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?=$|[\s"'<>()[\]{},;`:\/\\])|(?:^|[^a-z])(?:audit\.example-private|file:\/\/[A-Za-z0-9._:/\\-]+|[A-Za-z0-9._%+-]+@(?!(?:[A-Za-z0-9.-]*\.(?:png|jpe?g|webp|svg|gif|avif|tar|tgz|zip)(?![A-Za-z0-9-]|\.[A-Za-z0-9])))(?!gmail\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9])|example\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9])|users\.noreply\.github\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9]))(?!v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|next|canary|dev|pre|preview|nightly|insiders|snapshot|experimental)(?:[.-](?:alpha|beta|rc|\d+))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9-]|\.[A-Za-z0-9]))[A-Za-z0-9.-]+\.[A-Za-z]{2,}))/i;
 const STRICT_PKG_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const EXTRA_TERMS = String(process.env.DSAF_PRIVATE_TERMS || "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const TEXT_EXTS = new Set([".md", ".mjs", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonl", ".yml", ".yaml", ".html", ".css", ".svg", ".xml", ".txt"]);
+const TEXT_EXTS = new Set([".md", ".mjs", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonl", ".yml", ".yaml", ".html", ".css", ".svg", ".xml", ".txt", ".vue", ".svelte", ".scss", ".less", ".mdx", ".astro", ".cjs", ".toml", ".sh", ".diff", ".map"]);
+const TEXT_FILENAMES = new Set(["CODEOWNERS", "LICENSE", ".gitignore", ".gitattributes", "_scanner"]);
 
 function runNode(scriptPath, args = [], opts = {}) {
   const res = spawnSync(process.execPath, [scriptPath, ...args], { cwd: REPO_ROOT, encoding: "utf8" });
@@ -43,7 +44,7 @@ function runNode(scriptPath, args = [], opts = {}) {
 
 function scanRepoTexts(dir, out = []) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (["node_modules", ".git", ".DS_Store", ".cache", "audit-output", "dsaf-audit-output", "draft", "coverage", ".tmp", ".tmp-action-smoke"].includes(e.name)) {
+    if (["node_modules", ".git", ".DS_Store", ".cache", "audit-output", "dsaf-audit-output", "draft", "coverage", ".tmp", ".tmp-action-smoke", ".claude", ".remember"].includes(e.name)) {
       continue;
     }
     // Git-ignored VitePress build output and cache (docs/.vitepress/dist, docs/.vitepress/cache).
@@ -51,7 +52,7 @@ function scanRepoTexts(dir, out = []) {
     if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) scanRepoTexts(full, out);
-    else if (TEXT_EXTS.has(extname(e.name).toLowerCase())) out.push(full);
+    else if (TEXT_EXTS.has(extname(e.name).toLowerCase()) || TEXT_FILENAMES.has(e.name)) out.push(full);
   }
   return out;
 }
@@ -1374,6 +1375,7 @@ function main() {
   // The release script only runs at release time, so its own suite runs here: it covers how --release-notes
   // turns the Unreleased section into the section of the version being released.
   runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--self-test"]);
+  runNode(join(REPO_ROOT, "scripts/bump-version.mjs"), ["--check"]);
   runNode(join(REPO_ROOT, "plugins/dsaf/skills/dsaf/scripts/check-integrity.mjs"));
   const skillPreviewPath = join(SKILL_DIR, "resources/preview-shell.html");
   const docsPreviewPath = join(REPO_ROOT, "docs/public/demo/preview-shell.html");

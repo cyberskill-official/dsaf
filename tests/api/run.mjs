@@ -200,7 +200,77 @@ test("API validates target, options=null, locked profile, jobs/sarifMaxResults, 
     assert.equal(r15UnsetRes.profile, "wcag22-aa", "R15-ENG-M2: default api.audit must succeed when profile is locked unset");
     assert.throws(() => api.audit(r15UnsetLockDir, { profile: "wcag22-aa", waivers: null }), /locked/i, "R15-ENG-M2: explicit wcag22-aa must still reject");
     assert.throws(() => api.audit(r15UnsetLockDir, { profile: "strict", waivers: null }), /locked/i, "R15-ENG-M2: explicit strict must still reject");
+
+    // lowerStoryFloor, eslint-disable waivers, normalized failOn, locked gateVendored, and changedLines
+    const swDir = join(app, "story-waiver-api");
+    mkdirSync(swDir, { recursive: true });
+    writeFileSync(
+      join(swDir, "Card.stories.jsx"),
+      [
+        "export function Story() {",
+        "  // eslint-disable-next-line jsx-a11y/click-events-have-key-events -- interactive preview row",
+        "  return <div onClick={() => {}} />;",
+        "}",
+        "",
+      ].join("\n")
+    );
+    const swDefault = api.audit(swDir, { config: { rules: {}, ignores: [], locked: [] }, waivers: null });
+    assert.equal(swDefault.files.fileKindFloorKept >= 1, true);
+    assert.equal(
+      swDefault.ciFindings.some((f) => f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable"),
+      true
+    );
+    const swLowered = api.audit(swDir, { config: { lowerStoryFloor: true, rules: {}, ignores: [], locked: [] }, waivers: null });
+    const clickFinding = swLowered.ciFindings.find((f) => f.ruleId === "dsaf/a11y-click-events-have-key-events");
+    assert.equal(clickFinding?.fileKind, "story");
+    assert.equal(clickFinding?.fileKindFrom, "floor");
+    assert.equal(clickFinding?.tier, "reflex");
+    const swWarn = api.audit(swDir, {
+      config: { rules: { "dsaf/a11y-click-events-have-key-events": "warn" }, ignores: [], locked: [] },
+      waivers: null,
+    });
+    assert.equal(swWarn.ciGate.waived, 1, "eslint-disable waives rule demoted to warn");
+    const failNoneRes = api.audit(swDir, { failOn: "NONE", config: null, waivers: null });
+    assert.equal(failNoneRes.ciVerdict.passed, true);
+    assert.equal(failNoneRes.ciVerdict.failOn, "none");
+    const failReflexRes = api.audit(swDir, {
+      failOn: "REFLEX",
+      config: { lowerStoryFloor: true, rules: {}, ignores: [], locked: [] },
+      waivers: null,
+    });
+    assert.equal(failReflexRes.ciVerdict.passed, false);
+    assert.equal(failReflexRes.ciVerdict.failOn, "reflex");
+    assert.throws(
+      () => api.audit(swDir, { gateVendored: false, config: { gateVendored: true, locked: ["gateVendored"], rules: {}, ignores: [] }, waivers: null }),
+      /locked/i
+    );
+
+    const clDir = join(app, "changed-lines-api");
+    mkdirSync(clDir, { recursive: true });
+    writeFileSync(join(clDir, "old.html"), '<!doctype html><html lang="en"><head><title>Old</title></head><body><main><img src="old.png"></main></body></html>\n');
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    const git = (args) => {
+      const gr = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: clDir, encoding: "utf8", env: gitEnv });
+      assert.equal(gr.status, 0, gr.stderr || gr.stdout);
+    };
+    git(["init"]);
+    git(["add", "old.html"]);
+    git(["commit", "-m", "init"]);
+    writeFileSync(join(clDir, "new.html"), '<!doctype html><html lang="en"><head><title>New</title></head><body><main><img src="a.png"></main></body></html>\n');
+    const clRes = api.audit(clDir, { changedLines: "HEAD", config: null, waivers: null });
+    assert.equal(clRes.ciGate.preExisting?.floor, 1);
+    assert.equal(clRes.changedLines?.preExistingByTier?.floor, 1);
+    assert.equal(clRes.ciFindings.find((f) => f.file === "old.html")?.scope, "pre-existing");
+    assert.equal(clRes.ciFindings.find((f) => f.file === "new.html")?.scope, "changed");
   } finally {
+    rmSync(join(app, "story-waiver-api"), { recursive: true, force: true });
+    rmSync(join(app, "changed-lines-api"), { recursive: true, force: true });
     rmSync(join(app, "r15-unset-profile-lock"), { recursive: true, force: true });
     rmSync(join(app, "r15-locked-repo"), { recursive: true, force: true });
     rmSync(join(app, "dsaf.config.json"), { force: true });

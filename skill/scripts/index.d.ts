@@ -33,8 +33,26 @@ export interface Finding {
   fileKind?: "story" | "example";
   /** The tier before the story or example lowering (absent when the finding kept its tier). */
   fileKindFrom?: "floor" | "reflex";
-  /** On waived findings: "eslint-disable" when an eslint-disable comment naming the equivalent ESLint rule waived it. */
+  /** On waived findings and on `dsaf/floor-waiver-rejected` / `dsaf/waiver-reason-weak`: "eslint-disable" when an eslint-disable comment naming the equivalent ESLint rule waived or attempted to waive it. */
   waiverSource?: "eslint-disable";
+  scaleClass?: string;
+  nearestToken?: string;
+  scaleCandidates?: string[];
+  scaleDistance?: number;
+  scaleDistancePx?: number;
+  storyCoveragePct?: number;
+  exportedComponentsCount?: number;
+  coveredComponentsCount?: number;
+  missingStories?: string[];
+  tokenFix?: {
+    match: "exact" | "near";
+    literal?: string;
+    token?: string;
+    deltaE?: number;
+    safe: boolean;
+    replacement?: string;
+    reason?: string;
+  };
   [key: string]: unknown;
 }
 
@@ -55,6 +73,8 @@ export interface Coverage {
   failed: SkippedFile[];
   /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
   generatedCount?: number;
+  /** How many of those generated files are not under this run's output directory and count as not analysed. */
+  generatedUnanalysedCount?: number;
   generated?: string[];
   /** Present only when analysed files declare themselves vendored or generated; their findings are at Finish unless `gateVendored` (Floor findings of a file that only carries a marker stay at Floor unless `trustVendoredMarkers`). */
   vendoredCount?: number;
@@ -99,9 +119,12 @@ export interface Verdict {
   finishCount: number;
   skippedCount: number;
   skippedChecks: unknown[];
+  isProtectedBranch: boolean;
+  failOnSoftSkip: boolean;
+  softSkipOnProtected: boolean;
   gateFailures: unknown[];
-  coverageStatus?: string;
-  files?: { discovered: number; analysed: number; excluded: number; skipped: number; failed: number };
+  coverageStatus: "complete" | "partial" | "incomplete" | "no_files";
+  files: { discovered: number; analysed: number; excluded: number; skipped: number; failed: number };
   [key: string]: unknown;
 }
 
@@ -138,7 +161,7 @@ export interface Config {
   hash: string;
   profile?: GateProfile;
   ruleSet?: string;
-  rules: Record<string, "off" | "warn" | "error" | (string & {})>;
+  rules: Record<string, "off" | "warn" | "error">;
   ignores: string[];
   failOnUnanalysed?: boolean;
   maxFileSize?: number;
@@ -216,6 +239,7 @@ export interface AuditOptions {
   ruleSet?: string | [number, number] | [number, number, number];
   /** Sub-directory of the target to audit. */
   scope?: string;
+  scopeNew?: boolean;
   dsCss?: string | string[];
   includeDemos?: boolean;
   reportUnusedIgnores?: boolean;
@@ -228,17 +252,42 @@ export interface AuditOptions {
   metricsPath?: string;
   wcagSummaryPath?: string;
   htmlPath?: string;
+  previewHref?: string;
   findingsNdjsonPath?: string;
   cacheDir?: string;
   sarifMaxResults?: number;
+  maxFindingsInSummary?: number;
   designMdPath?: string;
   figmaPath?: string;
+  codeConnectDir?: string;
+  prefix?: string;
   /** Runtime (browser) checks; needs Playwright installed by the caller. */
   url?: string;
   routes?: string;
+  cdp?: string;
+  cdpTarget?: string;
+  storybook?: string;
+  browser?: "chromium" | "firefox" | "webkit" | (string & {});
+  brandPath?: string;
+  mask?: string;
+  maxAccentArea?: number | string;
+  lighthouse?: boolean;
+  zeroJs?: boolean;
+  focusAaa?: boolean;
+  reflow400?: boolean;
+  annotateFailures?: boolean;
+  inlineScreenshots?: boolean;
+  extendedViewports?: boolean;
+  noHideOverlays?: boolean;
+  axePath?: string;
+  executablePath?: string;
+  themeToggle?: string;
+  baselinePath?: string;
+  currentPath?: string;
   jobs?: number | "auto";
   maxFileSize?: number;
   maxFileBytes?: number;
+  isProtectedBranch?: boolean;
   allowSoftSkip?: boolean;
   failOnNew?: boolean;
   failOnSoftSkip?: boolean;
@@ -257,17 +306,60 @@ export interface AuditResult {
   schema: "dsaf-audit/1";
   engine_version: string;
   generated: string;
+  dataTier: string;
   /** Absolute path of the audited directory. */
   target: string;
   passed: boolean;
   profile: GateProfile;
+  ruleSet?: string;
+  config?: { path: string; hash: string; [key: string]: unknown };
+  waivers?: {
+    waived?: number;
+    expired?: number;
+    expiringSoon?: number;
+    findings?: Array<{
+      ruleId: string;
+      tier: string;
+      severity: string;
+      file: string;
+      line?: number;
+      message: string;
+      waiverReason?: string;
+      waiverSource?: string;
+      [key: string]: unknown;
+    }>;
+    [key: string]: unknown;
+  };
+  changedLines?: {
+    baseRef: string;
+    mergeBase: string;
+    changedFiles: number;
+    changedCount: number;
+    preExistingCount: number;
+    projectCount: number;
+    preExistingByTier: { floor?: number; reflex?: number; finish?: number; [key: string]: unknown };
+    [key: string]: unknown;
+  };
   ciVerdict: Verdict;
-  ciGate: { floor: number; reflex: number; finish: number; waived: number; [key: string]: unknown };
+  ciGate: {
+    floor: number;
+    reflex: number;
+    finish: number;
+    waived: number;
+    waiversExpired: number;
+    waiversExpiringSoon: number;
+    unusedIgnores: number;
+    baselined?: { total?: number; floor?: number; reflex?: number; finish?: number; [key: string]: unknown };
+    preExisting?: { floor?: number; reflex?: number; finish?: number; [key: string]: unknown };
+    [key: string]: unknown;
+  };
   files: Coverage;
   /** Attribute values that only exist at runtime: not judged, counted per rule (`count` is 0 when there are none). */
   unknownValues?: { count: number; byRule: Record<string, number> };
   /** Active findings, Floor first. */
   ciFindings: Finding[];
+  truncated?: { total: number; included: number; lists?: Record<string, unknown>; [key: string]: unknown };
+  findingBaselineDiff?: unknown;
   [key: string]: unknown;
 }
 
@@ -287,7 +379,7 @@ export interface SarifOptions {
 export function formatSarif(findings: Finding[], options?: SarifOptions): { version: "2.1.0"; runs: unknown[]; [key: string]: unknown };
 
 /** Effective config for a target directory (or file), or null when there is none. Throws on an invalid config. */
-export function loadConfig(startDir: string, options?: { configPath?: string | null }): Config | null;
+export function loadConfig(startDir: string, options?: { configPath?: string | null; containInRepo?: boolean }): Config | null;
 
 export const RULE_CATALOG: Readonly<Record<string, RuleCatalogEntry>>;
 export const RULE_METADATA: Readonly<Record<string, RuleMetadata>>;

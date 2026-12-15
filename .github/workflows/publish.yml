@@ -252,12 +252,12 @@ jobs:
             exit 0
           fi
 
-          for _ in $(seq 1 24); do
+          for _ in $(seq 1 90); do
             mstate="$(GH_TOKEN="$APP_TOKEN" gh pr view "$pr_url" --repo "$GITHUB_REPOSITORY" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null || true)"
             if [ "$mstate" = "CLEAN" ]; then
               break
             fi
-            sleep 5
+            sleep 10
           done
 
           merged=false
@@ -500,12 +500,13 @@ jobs:
         run: |
           awk -v h="## $TAG" '$0 == h || index($0, h " ") == 1{f=1;next} f&&/^## v/{exit} f' RELEASE_NOTES.md | sed '/^---$/d' > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See RELEASE_NOTES.md" > "$RUNNER_TEMP/notes.md"; fi
-          pre=""; if [ "$IS_PRERELEASE" = "true" ]; then pre="--prerelease"; fi
+          pre_args=()
+          if [ "$IS_PRERELEASE" = "true" ]; then pre_args+=(--prerelease); fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
               "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" "$RUNNER_TEMP/SHA256SUMS.txt"
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" $pre \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${pre_args[@]}" \
               "$RUNNER_TEMP/dsaf-${TAG}.plugin" "$RUNNER_TEMP/dsaf-${TAG}-plugin.zip" "$RUNNER_TEMP/SHA256SUMS.txt"
           fi
 

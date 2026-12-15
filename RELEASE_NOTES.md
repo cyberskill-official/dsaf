@@ -4,6 +4,20 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Behaviour change
+
+- `dsaf/a11y-button-name` now also checks `<input type="button">` without an accessible name, and `dsaf/a11y-label` no longer exempts `checkbox` or `radio` inputs via `placeholder`.
+- `dsaf fix --apply --dry-run` now exits `2` on conflicting flags instead of letting `--dry-run` override `--apply`, and `dsaf fix --apply --rule <id>` gates its exit code on remaining findings matching `--rule` rather than unrelated Floor findings.
+- `dsaf runtime --cdp` stops reading cross-origin peer targets by default unless `--trust-target-peers` is passed (`--no-target-peers` opts out explicitly), and `dsaf_audit` / `dsaf_inspect` align with updated MCP parameter validation and gate flags.
+- `action.yml` separates doctor exit handling into `fail-on-doctor` (default `"false"`) instead of turning non-fatal doctor exit `1` warnings into a Floor gate failure under `fail-on-floor: "true"`, probes `--gate-vendored` before passing it to pinned older CLI versions, and exposes `fail-on`, `config`, `finding-baseline`, `fail-on-new`, `fail-on-unanalysed`, and `jobs` inputs.
+
+### Hardening and fixes
+
+- Extracted shared zero-dependency helpers under `skill/scripts/lib/` (`fs-safe.mjs`, `css-core.mjs`, `tailwind-core.mjs`) and hardened CSPRNG/hardlink-safe atomic writers, locked config enforcement (`gateVendored`, `siblingView` `vendored`, `customRules`, upfront pipeline lock checks before `recon.json`), alias cycle guards, ReDoS/OOM caps, and worker-pool error cleanup (`-ep` flag stripping and `DSAF_WORKER_LOST` parity).
+- Hardened static rule precision and parsers across HTML/JSX/Vue/Svelte/MDX/CSS/DTCG (`off-scale-font-size`, `off-scale-spacing`, `off-scale-radius`, `style-object-color`, `a11y-td-headers-attr`, `a11y-html-lang-valid`, `a11y-meta-viewport`, `a11y-no-autoplay-audio`, `a11y-heading-has-content`, `js-style-objects.mjs`, `custom-rules.mjs`, `audit-tokens.mjs`, `dsaf-hook.mjs`, `ci-report.mjs`, `generate-guardrails.mjs`, and 19 regression fixtures) plus Open Graph template masking and remaining spelled-out APCA `Lc` reference removal.
+- Hardened runtime probes, auditors, CLI dispatch, and MCP tools (`audit-runtime.mjs` `--read-only`, listener cleanup, Shadow DOM labels, pointer cancellation; `setup.mjs` preserving `PreToolUse` hook slots; `doctor.mjs` vendored/fileKind token demotion and `DSAF_OFFLINE`; `bin/dsaf.mjs` `--` flag boundaries and `SIGHUP` exit `129`; `update-check.mjs` suppression parity; `mcp-server.mjs` containment, batch limits, backpressure, and schema alignment).
+- Extracted `scripts/action-validate-paths.mjs` for cross-platform Action path validation, added `action-smoke-windows` and doctor smoke checks in `.github/workflows/ci.yml`, tightened `scripts/verify-repo.mjs` leak guards and `.gitignore`, tightened Draft 2020-12 JSON Schemas + TypeScript `index.d.ts` definitions + `tests/schemas/` / `tests/api/` test coverage, refreshed accuracy scorecards, and synced documentation inventories.
+
 ## v2026.12.11 (2026-12-15)
 
 ### Behaviour change

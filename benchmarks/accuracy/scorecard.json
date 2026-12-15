@@ -1,6 +1,6 @@
 {
   "act": {
-    "dsafVersion": "2026.12.10",
+    "dsafVersion": "2026.12.11",
     "corpus": {
       "repo": "w3c/wcag-act-rules",
       "commit": "aa98c8d1c58fccf910f82b58de4b0f64b793ea4d",
@@ -609,7 +609,7 @@
     ]
   },
   "forensic": {
-    "dsafVersion": "2026.12.4",
+    "dsafVersion": "2026.12.11",
     "totals": {
       "staticCases": 6,
       "detected": 4,
@@ -1139,8 +1139,7 @@
         ],
         "result": "needs-runtime",
         "reported": [
-          "dsaf/hardcoded-color",
-          "dsaf/no-unguarded-ime-keydown"
+          "dsaf/hardcoded-color"
         ]
       },
       {

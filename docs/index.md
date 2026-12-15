@@ -174,7 +174,7 @@ DSAF's rendered browser verification engine (`dsaf runtime`) is evaluated reprod
 
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
-| **DSAF (`2026.12.4`)** | **44** | 12 | **0.871** |
+| **DSAF (`2026.12.7`)** | **44** | 9 | **0.898** |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
 | Lighthouse 13.7.0 (accessibility, 11 pages not scored) | 19 | 3 | 0.613 |
@@ -189,9 +189,7 @@ See [Benchmarks & Accuracy](benchmarks.md) for the complete forensic, ACT, stric
 
 | Version | Scope | Channel |
 |---|---|---|
-| **v2026.12.11** | **172 audit rules** (`91` Floor, `63` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Pre-release (`next`) |
-
-On `main` / upcoming release (`Unreleased`), DSAF adds this VitePress documentation site and standalone Claude plugin bundle, replaces the third-party benchmark rows with the repeatable 78-page comparison harness above, moves `dsaf/runtime-contrast` labeled-control borders from `Reflex` to `Finish`, and hardens path containment, config/rule-set propagation, and Continuous Integration workflows.
+| **v2026.12.11** | **172 audit rules** (`91` Floor, `63` Reflex, `18` Finish) · **31 command-line commands** · **16 Model Context Protocol tools** · **33 versioned JSON Schemas** · Zero npm dependencies · Node.js 20 or later | Latest (`latest`) |
 
 <p class="dsaf-link-row"><a href="https://github.com/cyberskill-official/dsaf/blob/main/RELEASE_NOTES.md">Read the full changelog in Release Notes</a></p>
 

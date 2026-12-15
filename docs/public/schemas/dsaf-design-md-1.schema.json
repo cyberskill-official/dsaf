@@ -180,7 +180,72 @@
         "checks": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "pair",
+              "label",
+              "mode",
+              "fgKey",
+              "bgKey",
+              "fgHex",
+              "bgHex",
+              "wcagRatio",
+              "requiredWcag",
+              "largeOrUi",
+              "wcagPassNormal",
+              "wcagPassLargeOrUi",
+              "passed",
+              "floorOnFail",
+              "line"
+            ],
+            "properties": {
+              "pair": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "fgKey": {
+                "type": "string"
+              },
+              "bgKey": {
+                "type": "string"
+              },
+              "fgHex": {
+                "type": "string"
+              },
+              "bgHex": {
+                "type": "string"
+              },
+              "wcagRatio": {
+                "type": "number"
+              },
+              "requiredWcag": {
+                "type": "number"
+              },
+              "largeOrUi": {
+                "type": "boolean"
+              },
+              "wcagPassNormal": {
+                "type": "boolean"
+              },
+              "wcagPassLargeOrUi": {
+                "type": "boolean"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "floorOnFail": {
+                "type": "boolean"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           }
         },
         "failingPairs": {

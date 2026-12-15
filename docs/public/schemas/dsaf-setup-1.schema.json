@@ -94,11 +94,99 @@
           },
           "packageSpec": {
             "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "toml"
+            ]
+          },
+          "unchanged": {
+            "type": "boolean"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "binPath": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "fix": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
     },
-    "ci": {}
+    "ci": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "mode",
+        "surfaceMode",
+        "created",
+        "updated",
+        "skipped",
+        "workflowFile",
+        "autoUpdateWorkflowFile"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "surfaceMode": {
+          "type": "string"
+        },
+        "created": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "workflowFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoUpdateWorkflowFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
   },
   "additionalProperties": true
 }

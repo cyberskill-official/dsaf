@@ -247,7 +247,7 @@ While DSAF spans design tokens, component adoption, visual craft, and policy gov
 
 | Tool | Defects found (of 45) | Reports on clean pages (of 33) | F1 |
 |---|---|---|---|
-| **DSAF (`2026.12.4`)** | **44** | 12 | **0.871** |
+| **DSAF (`2026.12.7`)** | **44** | 9 | **0.898** |
 | pa11y 10.0.0 | 30 | 16 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 0.649 |
 | Lighthouse 13.7.0 (accessibility, 11 pages not scored) | 19 | 3 | 0.613 |
@@ -256,7 +256,7 @@ While DSAF spans design tokens, component adoption, visual craft, and policy gov
 | HTML_CodeSniffer 2.5.1 (1 page not scored) | 21 | 12 | 0.538 |
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 
-**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks fourth of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
+**Scope and limits:** DSAF achieves the highest overall recall and F1 across all 78 pages primarily because the 21 forensic defect pages test rendered interaction and layout behaviors that static or DOM-only scanners do not attempt. On the 47 W3C ACT snippets alone, DSAF detects 24 of 24 defects and ranks third of eight by F1 because additional rendered-page rules fire on minimal fragment HTML. Full methodology, strict vs. loose scoring tables, and reproduction scripts live in [Benchmarks & Accuracy](docs/benchmarks.md), [benchmarks/accuracy/COMPARISON.md](benchmarks/accuracy/COMPARISON.md), [benchmarks/comparison/](benchmarks/comparison/), and the 1,195-case static [accuracy scorecard](benchmarks/accuracy/SCORECARD.md).
 
 Design-system drift detection (token drift, Tailwind arbitrary values, DTCG token files, component adoption, DESIGN.md) has its own labelled benchmark and CI ratchet in [benchmarks/design-system/](benchmarks/design-system/), with a comparison against other design-system tools, including the tasks where DSAF trails, in [Benchmarks & Accuracy](docs/benchmarks.md).
 
@@ -274,7 +274,7 @@ DSAF includes **31 commands** plus `dsaf version` and `dsaf help`. Run `dsaf <co
 | `dsaf audit <target>` | Complete read-only audit pipeline emitting HTML reports, SARIF 2.1.0, JUnit XML, GitLab Code Quality, metrics, WCAG summaries, and `--out` bundles. |
 | `dsaf fix <target>` | Preview (`--dry-run`) or apply (`--apply --backup`) deterministic Floor fixes, `DESIGN.md` section ordering repairs, and safe replacements of hardcoded colors with their token (`var(--token)`, exact single-token matches only; `--allow-near` for near matches). |
 | `dsaf recon <dir-or-url>` | Read-only detection of Audit Mode (`Mode S`, `Mode C`, or `Mode P`), Surface Mode, stack, and themes. |
-| `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus an 11th `mcp_entry` check when a path-based user-scope Model Context Protocol entry is present) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
+| `dsaf doctor [directory]` | 10-check read-only diagnostic (including `artifact_provenance`, plus 3 conditional checks `mcp_entry`, `mcp_stale_config`, and `custom_rules` when applicable; 13 check IDs total) verifying guardrails, tokens, hooks, Continuous Integration, active Floor defects, waivers, SHA-256 receipt parity, manifest coverage, and npm freshness (`--config`, `--profile`, `--rule-set`, `--max-file-size`, `--offline`). |
 | `dsaf integrity` | Run skill payload integrity checks and the self-tests (the full set runs from a repository checkout). |
 
 ### Design systems, tokens, and component adoption

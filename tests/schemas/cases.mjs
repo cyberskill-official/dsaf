@@ -30,6 +30,8 @@ export const CASES = [
   // finding stays, a marker alone does not lower it) and demotedBy "vendored:<marker>" on the Reflex one (additive fields).
   { name: "check-vendored", schema: "dsaf-audit-1", args: ["check", "@/vendored", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendoredCount === 1 && doc.files.vendored[0].floorKept === 1 && doc.ciFindings.some((f) => f.demotedBy === "vendored:code-generated") },
   { name: "hook-check-vendored", schema: "dsaf-hook-1", args: ["hook", "check", "@/vendored", "--tier", "all", "--json"], exit: [0, 1], expect: (doc) => doc.files.vendored?.[0]?.marker === "code-generated" && doc.files.vendored[0].floorKept === 1 && doc.counts.finish >= 1 },
+  { name: "check-story-waiver", schema: "dsaf-audit-1", args: ["check", "@/story-waiver", "--json"], exit: [0, 1], expect: (doc) => doc.files.fileKindLoweredCount >= 1 && doc.files.fileKindFloorKept >= 1 && doc.ciGate.waived >= 1 && doc.ciFindings.some((f) => f.fileKind === "story" && f.fileKindFrom === "reflex") && doc.ciFindings.some((f) => f.waiverSource === "eslint-disable") },
+  { name: "setup-codex-ci-hook", schema: "dsaf-setup-1", args: ["setup", "@/repo", "--agent", "codex", "--scope", "project", "--with-ci", "--with-hook", "--dry-run", "--json"], exit: [0], expect: (doc) => doc.mcp[0]?.format === "toml" && doc.ci && Array.isArray(doc.ci.created) && doc.ci.workflowFile === ".github/workflows/dsaf-gate.yml" },
   { name: "ci-verdict", schema: "dsaf-ci-verdict-1", pre: ["audit"], pick: "ciVerdict", args: ["audit", "@/repo", "--json"], exit: [0, 1] },
   { name: "metrics", schema: "dsaf-metrics-1", pre: ["audit"], read: "@/out/metrics.json", golden: true },
   { name: "wcag-summary", schema: "dsaf-wcag-summary-1", pre: ["audit"], read: "@/out/wcag.json" },

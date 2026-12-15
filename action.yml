@@ -37,16 +37,44 @@ inputs:
     description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated or auto-generated marker in a comment of their first 10 lines, or config vendored globs) like authored code. Default false: they are reported at Finish and listed in files.vendored (a marker alone lowers Reflex findings only; Floor findings move when dsaf.config.json lists the file under vendored or sets trustVendoredMarkers). Read by dsaf since 2026.12.7; an older dsaf-version ignores it."
     required: false
     default: "false"
+  fail-on:
+    description: "Minimum severity tier that fails the gate: floor (default), reflex, finish or none. Empty keeps the CLI default."
+    required: false
+    default: ""
+  config:
+    description: "Optional path to an explicit dsaf.config.json file relative to repository root."
+    required: false
+    default: ""
+  finding-baseline:
+    description: "Optional path to a finding baseline JSON file (--finding-baseline)."
+    required: false
+    default: ""
+  fail-on-new:
+    description: "Fail only on unbaselined findings when finding-baseline is set (--fail-on-new)"
+    required: false
+    default: "false"
+  fail-on-unanalysed:
+    description: "Fail when zero files were analysed or any file was skipped (--fail-on-unanalysed)"
+    required: false
+    default: "false"
+  jobs:
+    description: "Worker thread count for static scanning (positive integer or 'auto'). Empty keeps the CLI default."
+    required: false
+    default: ""
   extra-reports:
     description: "Also write junit.xml, gl-code-quality-report.json, metrics.json and wcag-summary.md into out-dir (needs dsaf >= 2026.12)"
     required: false
     default: "false"
   fail-on-floor:
-    description: "Fail the workflow if active Floor findings remain"
+    description: "Fail the workflow if active Floor findings remain or the audit fails"
     required: false
     default: "true"
   run-doctor:
     description: "Also run read-only dsaf doctor diagnostic checks"
+    required: false
+    default: "false"
+  fail-on-doctor:
+    description: "Fail the workflow if dsaf doctor reports non-zero issues when run-doctor is true"
     required: false
     default: "false"
   upload-sarif:
@@ -107,268 +135,25 @@ runs:
         DSAF_RULE_SET: ${{ inputs.rule-set }}
         DSAF_CHANGED_LINES: ${{ inputs.changed-lines }}
         DSAF_GATE_VENDORED: ${{ inputs.gate-vendored }}
+        DSAF_FAIL_ON: ${{ inputs.fail-on }}
+        DSAF_CONFIG: ${{ inputs.config }}
+        DSAF_FINDING_BASELINE: ${{ inputs.finding-baseline }}
+        DSAF_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        DSAF_FAIL_ON_UNANALYSED: ${{ inputs.fail-on-unanalysed }}
+        DSAF_JOBS: ${{ inputs.jobs }}
         DSAF_EXTRA_REPORTS: ${{ inputs.extra-reports }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
         set +e
-        PREP_JSON=$(node -e '
-          const fs = require("node:fs");
-          const path = require("node:path");
-          const repoRoot = fs.realpathSync(process.cwd());
-          const cwdAbs = path.resolve(process.cwd());
-          const rawTarget = (process.env.DSAF_TARGET || ".").trim() || ".";
-          const rawScope = (process.env.DSAF_SCOPE || "").trim();
-          const rawOutDir = (process.env.DSAF_OUT_DIR || "").trim();
-          const rawSarif = (process.env.DSAF_SARIF_FILE || "").trim();
-          const rawVer = (process.env.DSAF_VERSION || "").trim();
-          const ci = process.platform === "darwin" || process.platform === "win32";
-          const norm = (p) => (ci ? p.toLowerCase() : p);
-          const isWithin = (root, child) => {
-            const r = path.relative(norm(root), norm(child));
-            return r === "" || (r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r));
-          };
-          const assertRawPathNoSymlinks = (rawSpec, label) => {
-            let relRaw = rawSpec;
-            if (path.isAbsolute(rawSpec)) {
-              const lexAbs = path.resolve(rawSpec);
-              if (isWithin(repoRoot, lexAbs)) {
-                relRaw = path.relative(repoRoot, lexAbs);
-              } else if (isWithin(cwdAbs, lexAbs)) {
-                relRaw = path.relative(cwdAbs, lexAbs);
-              } else {
-                console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                process.exit(2);
-              }
-            } else {
-              const lexAbs = path.resolve(repoRoot, rawSpec);
-              if (!isWithin(repoRoot, lexAbs)) {
-                console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                process.exit(2);
-              }
-            }
-            const segs = String(relRaw).split(/[\\/]+/).filter(Boolean);
-            let cur = repoRoot;
-            for (let idx = 0; idx < segs.length; idx++) {
-              const s = segs[idx];
-              if (s === ".") continue;
-              if (s === "..") {
-                if (norm(cur) === norm(repoRoot)) {
-                  console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                  process.exit(2);
-                }
-                cur = path.dirname(cur);
-                continue;
-              }
-              cur = path.join(cur, s);
-              let st = null;
-              try { st = fs.lstatSync(cur); } catch {}
-              if (st && st.isSymbolicLink()) {
-                console.error(`ERROR: Input '\''${label}'\'' traverses symlink: ${cur}`);
-                process.exit(2);
-              }
-              if (idx < segs.length - 1 && st && !st.isDirectory()) {
-                console.error(`ERROR: Parent path of '\''${label}'\'' exists and is not a directory: ${cur}`);
-                process.exit(2);
-              }
-            }
-          };
-          const resolveNoCollapse = (baseDir, rawSpec, label) => {
-            let root, curSegs, queue;
-            if (path.isAbsolute(rawSpec)) {
-              root = path.parse(rawSpec).root;
-              curSegs = [];
-              queue = rawSpec.slice(root.length).split(/[\\/]+/).filter(Boolean);
-            } else {
-              const absBase = path.isAbsolute(baseDir) ? baseDir : path.resolve(baseDir);
-              root = path.parse(absBase).root;
-              curSegs = [];
-              queue = [
-                ...absBase.slice(root.length).split(/[\\/]+/).filter(Boolean),
-                ...rawSpec.split(/[\\/]+/).filter(Boolean),
-              ];
-            }
-            let hops = 0;
-            while (queue.length > 0) {
-              const seg = queue.shift();
-              if (!seg || seg === ".") continue;
-              if (seg === "..") {
-                if (curSegs.length > 0) curSegs.pop();
-                continue;
-              }
-              const probe = curSegs.length > 0 ? path.join(root, ...curSegs, seg) : path.join(root, seg);
-              let lst = null;
-              try { lst = fs.lstatSync(probe); } catch {}
-              if (lst && lst.isSymbolicLink()) {
-                hops++;
-                if (hops > 40) {
-                  console.error(`ERROR: Too many symbolic link hops resolving ${label}: ${rawSpec}`);
-                  process.exit(2);
-                }
-                const targetLink = fs.readlinkSync(probe);
-                if (path.isAbsolute(targetLink)) {
-                  root = path.parse(targetLink).root;
-                  curSegs = [];
-                  queue = [...targetLink.slice(root.length).split(/[\\/]+/).filter(Boolean), ...queue];
-                } else {
-                  queue = [...targetLink.split(/[\\/]+/).filter(Boolean), ...queue];
-                }
-                continue;
-              }
-              if (lst) {
-                const cp = fs.realpathSync(probe);
-                root = path.parse(cp).root;
-                curSegs = cp.slice(root.length).split(/[\\/]+/).filter(Boolean);
-              } else {
-                curSegs.push(seg);
-              }
-            }
-            return curSegs.length > 0 ? path.join(root, ...curSegs) : root;
-          };
-          const assertNotSymlink = (p, label) => {
-            try {
-              const st = fs.lstatSync(p);
-              if (st.isSymbolicLink()) {
-                console.error(`ERROR: Refusing to overwrite symlinked ${label}: ${p}`);
-                process.exit(2);
-              }
-            } catch {}
-          };
-          const assertAncestorsValid = (resolvedAbs, label) => {
-            const relDir = path.relative(repoRoot, path.dirname(resolvedAbs));
-            if (!relDir || relDir === ".") return;
-            const segs = relDir.split(path.sep).filter(Boolean);
-            let cur = repoRoot;
-            for (const s of segs) {
-              cur = path.join(cur, s);
-              try {
-                const st = fs.lstatSync(cur);
-                if (st.isSymbolicLink()) {
-                  console.error(`ERROR: Parent directory of '\''${label}'\'' is a symlink: ${cur}`);
-                  process.exit(2);
-                }
-                if (!fs.statSync(cur).isDirectory()) {
-                  console.error(`ERROR: Parent path of '\''${label}'\'' exists and is not a directory: ${cur}`);
-                  process.exit(2);
-                }
-              } catch {}
-            }
-          };
-
-          if (rawVer && rawVer !== "bundled" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawVer)) {
-            console.error(`ERROR: Input '\''dsaf-version'\'' (${rawVer}) must be '\''bundled'\'' or a valid npm version/dist-tag.`);
-            process.exit(2);
-          }
-          if (!rawOutDir) {
-            console.error("ERROR: Input '\''out-dir'\'' must be a non-empty path.");
-            process.exit(2);
-          }
-          assertRawPathNoSymlinks(rawOutDir, "out-dir");
-          const resolvedOutDir = resolveNoCollapse(repoRoot, rawOutDir, "out-dir");
-          if (!isWithin(repoRoot, resolvedOutDir)) {
-            console.error(`ERROR: Input '\''out-dir'\'' (${rawOutDir}) escapes repository root.`);
-            process.exit(2);
-          }
-          assertAncestorsValid(resolvedOutDir, "out-dir");
-          assertNotSymlink(resolvedOutDir, "out-dir");
-          assertNotSymlink(path.resolve(repoRoot, rawOutDir), "out-dir");
-          if (fs.existsSync(resolvedOutDir) && !fs.statSync(resolvedOutDir).isDirectory()) {
-            console.error(`ERROR: Input '\''out-dir'\'' exists and is not a directory: ${rawOutDir}`);
-            process.exit(2);
-          }
-          const canonOutRel = path.relative(repoRoot, resolvedOutDir).replace(/\\/g, "/") || ".";
-
-          const realTarget = resolveNoCollapse(repoRoot, rawTarget, "target");
-          if (!isWithin(repoRoot, realTarget)) {
-            console.error(`ERROR: Input '\''target'\'' (${rawTarget}) escapes repository root.`);
-            process.exit(2);
-          }
-          if (!fs.existsSync(realTarget)) {
-            console.error(`ERROR: Input '\''target'\'' not found: ${rawTarget}`);
-            process.exit(2);
-          }
-          if (!fs.statSync(realTarget).isDirectory()) {
-            console.error(`ERROR: Input '\''target'\'' must be a directory; got file '\''${rawTarget}'\''.`);
-            process.exit(2);
-          }
-          const relTarget = path.relative(repoRoot, realTarget).replace(/\\/g, "/");
-          let cliScope = rawScope;
-          if (rawScope) {
-            const effScope = resolveNoCollapse(realTarget, rawScope, "scope");
-            if (!isWithin(realTarget, effScope)) {
-              console.error(`ERROR: Input '\''scope'\'' (${rawScope}) escapes target '\''${rawTarget}'\''.`);
-              process.exit(2);
-            }
-            if (!fs.existsSync(effScope) || !fs.statSync(effScope).isDirectory()) {
-              console.error(`ERROR: Input '\''scope'\'' directory not found: ${rawScope}`);
-              process.exit(2);
-            }
-            cliScope = path.relative(repoRoot, effScope).replace(/\\/g, "/") || relTarget;
-          } else if (relTarget !== "" && !relTarget.startsWith("..")) {
-            cliScope = relTarget;
-          }
-          if (cliScope && cliScope.toLowerCase() === "new") {
-            cliScope = `./${cliScope}`;
-          }
-
-          const OUT_RESERVED = [
-            "audit-summary.json",
-            "audit-summary.md",
-            "recon.json",
-            "tokens.json",
-            "runtime.json",
-            "figma-diff.json",
-            "figma-diff.md",
-            "audit-diff.md",
-            ...(process.env.DSAF_RUN_DOCTOR === "true" ? ["doctor.json"] : []),
-            ...(process.env.DSAF_EXTRA_REPORTS === "true" ? ["junit.xml", "gl-code-quality-report.json", "metrics.json", "wcag-summary.md"] : []),
-          ];
-
-          let canonSarifRel = "";
-          let directSarif = null;
-          if (rawSarif) {
-            assertRawPathNoSymlinks(rawSarif, "sarif-file");
-            directSarif = resolveNoCollapse(repoRoot, rawSarif, "sarif-file");
-            if (!isWithin(repoRoot, directSarif)) {
-              console.error(`ERROR: Input '\''sarif-file'\'' (${rawSarif}) escapes repository root.`);
-              process.exit(2);
-            }
-            assertAncestorsValid(directSarif, "sarif-file");
-            assertNotSymlink(directSarif, "sarif-file");
-            assertNotSymlink(path.resolve(repoRoot, rawSarif), "sarif-file");
-            if (fs.existsSync(directSarif) && !fs.statSync(directSarif).isFile()) {
-              console.error(`ERROR: Input '\''sarif-file'\'' exists and is not a file: ${rawSarif}`);
-              process.exit(2);
-            }
-            if (norm(directSarif) === norm(resolvedOutDir) || isWithin(directSarif, resolvedOutDir)) {
-              console.error(`ERROR: Input '\''sarif-file'\'' (${rawSarif}) collides with audit output directory.`);
-              process.exit(2);
-            }
-            for (const fname of OUT_RESERVED) {
-              const p = path.join(resolvedOutDir, fname);
-              if (norm(directSarif) === norm(p) || isWithin(p, directSarif) || isWithin(directSarif, p)) {
-                console.error(`ERROR: Input '\''sarif-file'\'' (${rawSarif}) collides with reserved output path '\''${fname}'\''.`);
-                process.exit(2);
-              }
-            }
-            canonSarifRel = path.relative(repoRoot, directSarif).replace(/\\/g, "/");
-          }
-
-          for (const fname of OUT_RESERVED) {
-            const p = path.join(resolvedOutDir, fname);
-            assertNotSymlink(p, fname);
-            if (fs.existsSync(p) && !fs.statSync(p).isFile()) {
-              console.error(`ERROR: Output target is not a file: ${p}`);
-              process.exit(2);
-            }
-          }
-          process.stdout.write(JSON.stringify([".", cliScope, canonOutRel, canonSarifRel]));
-        ')
+        PREP_JSON=$(node "${DSAF_ACTION_PATH}/scripts/action-validate-paths.mjs" audit)
         PREP_EXIT=$?
         if [ "$PREP_EXIT" -eq 0 ]; then
           EFFECTIVE_TARGET=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[0])' "$PREP_JSON")
           EFFECTIVE_SCOPE=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[1])' "$PREP_JSON")
           EFFECTIVE_OUT_DIR=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[2])' "$PREP_JSON")
           EFFECTIVE_SARIF=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[3])' "$PREP_JSON")
+          EFFECTIVE_CONFIG=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[4])' "$PREP_JSON")
+          EFFECTIVE_BASELINE=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[5])' "$PREP_JSON")
           SUMMARY_JSON="${EFFECTIVE_OUT_DIR}/audit-summary.json"
           SUMMARY_MD="${EFFECTIVE_OUT_DIR}/audit-summary.md"
           ARGS=(audit "$EFFECTIVE_TARGET" --out "$EFFECTIVE_OUT_DIR" --github --report-unused-ignores)
@@ -377,6 +162,12 @@ runs:
           fi
           if [ -n "$EFFECTIVE_SCOPE" ]; then
             ARGS+=(--scope "$EFFECTIVE_SCOPE")
+          fi
+          if [ -n "$EFFECTIVE_CONFIG" ]; then
+            ARGS+=(--config "$EFFECTIVE_CONFIG")
+          fi
+          if [ -n "$EFFECTIVE_BASELINE" ]; then
+            ARGS+=(--finding-baseline "$EFFECTIVE_BASELINE")
           fi
           if [ -n "${DSAF_GATE_PROFILE:-}" ]; then
             ARGS+=(--profile "$DSAF_GATE_PROFILE")
@@ -387,8 +178,17 @@ runs:
           if [ -n "${DSAF_CHANGED_LINES:-}" ]; then
             ARGS+=(--changed-lines "$DSAF_CHANGED_LINES")
           fi
-          if [ "${DSAF_GATE_VENDORED:-}" = "true" ]; then
-            ARGS+=(--gate-vendored)
+          if [ -n "${DSAF_FAIL_ON:-}" ]; then
+            ARGS+=(--fail-on "$DSAF_FAIL_ON")
+          fi
+          if [ "${DSAF_FAIL_ON_NEW:-}" = "true" ]; then
+            ARGS+=(--fail-on-new)
+          fi
+          if [ "${DSAF_FAIL_ON_UNANALYSED:-}" = "true" ]; then
+            ARGS+=(--fail-on-unanalysed)
+          fi
+          if [ -n "${DSAF_JOBS:-}" ]; then
+            ARGS+=(--jobs "$DSAF_JOBS")
           fi
           if [ "${DSAF_EXTRA_REPORTS:-}" = "true" ]; then
             ARGS+=(--junit "${EFFECTIVE_OUT_DIR}/junit.xml" --gitlab-codequality "${EFFECTIVE_OUT_DIR}/gl-code-quality-report.json" --metrics "${EFFECTIVE_OUT_DIR}/metrics.json" --wcag-summary "${EFFECTIVE_OUT_DIR}/wcag-summary.md")
@@ -403,10 +203,7 @@ runs:
           else
             # A pinned dsaf-version is installed into a private temp prefix from outside the audited checkout, so a
             # node_modules directory or .npmrc committed there cannot choose the code that runs.
-            _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-            _TMP_BASE="${_TMP_BASE%/}"
-            _TMP_BASE="${_TMP_BASE%\\}"
-            DSAF_PREFIX=$(mktemp -d "${_TMP_BASE}/dsaf-cli-XXXXXX")
+            DSAF_PREFIX=$(node -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP||process.env.TMPDIR||os.tmpdir(),"dsaf-cli-")));')
             MKTEMP_EXIT=$?
             if [ "$MKTEMP_EXIT" -ne 0 ] || [ -z "$DSAF_PREFIX" ] || [ ! -d "$DSAF_PREFIX" ]; then
               echo "::error::Failed to create temp directory for @cyberskill/dsaf@${DSAF_VER_TRIMMED}."
@@ -424,6 +221,13 @@ runs:
               else
                 CLI_BIN="$DSAF_PREFIX/node_modules/@cyberskill/dsaf/bin/dsaf.mjs"
               fi
+            fi
+          fi
+          if [ "$CLI_READY" -eq 1 ] && [ "${DSAF_GATE_VENDORED:-}" = "true" ]; then
+            if node "$CLI_BIN" audit --help 2>/dev/null | grep -q -- "--gate-vendored"; then
+              ARGS+=(--gate-vendored)
+            else
+              echo "::notice::The gate-vendored input is available since 2026.12.7; ignoring --gate-vendored on this dsaf-version."
             fi
           fi
           if [ "$CLI_READY" -eq 1 ] && [ -n "${DSAF_CHANGED_LINES:-}" ]; then
@@ -484,7 +288,7 @@ runs:
         fi
 
         UPDATE_NOTICE=""
-        if [ "${DSAF_NO_UPDATE_CHECK:-}" != "1" ] && [ "${DSAF_NO_UPDATE_CHECK:-}" != "true" ] && [ -f "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" ]; then
+        if [ "${DSAF_NO_UPDATE_CHECK:-}" != "1" ] && [ "${DSAF_NO_UPDATE_CHECK:-}" != "true" ] && [ "${DSAF_OFFLINE:-}" != "1" ] && [ "${DSAF_OFFLINE:-}" != "true" ] && [ -f "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" ]; then
           RUNNING_VER=$(node -e 'try{const fs=require("node:fs");const s=process.argv[1];const p=process.argv[2];let v="";if(s&&fs.existsSync(s)){try{v=String(JSON.parse(fs.readFileSync(s,"utf8")).engine_version||"")}catch{}}if(!v&&p&&fs.existsSync(p)){try{v=String(JSON.parse(fs.readFileSync(p,"utf8")).version||"")}catch{}}console.log(v)}catch{}' "$SUMMARY_JSON" "${DSAF_ACTION_PATH}/package.json")
           UPD_JSON=$(node "${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" --json 2>/dev/null || true)
           UPDATE_NOTICE=$(DSAF_UPD_JSON="$UPD_JSON" DSAF_RUNNING_VER="$RUNNING_VER" DSAF_UPD_MOD="${DSAF_ACTION_PATH}/skill/scripts/update-check.mjs" node --input-type=module -e '
@@ -599,240 +403,25 @@ runs:
         DSAF_VERSION: ${{ inputs.dsaf-version }}
         DSAF_GATE_PROFILE: ${{ inputs.profile }}
         DSAF_RULE_SET: ${{ inputs.rule-set }}
+        DSAF_CONFIG: ${{ inputs.config }}
         DSAF_AUDIT_CLI_BIN: ${{ steps.audit.outputs.cli-bin }}
         DSAF_AUDIT_CLI_PREFIX: ${{ steps.audit.outputs.cli-prefix }}
         DSAF_ACTION_PATH: ${{ github.action_path }}
       run: |
         set +e
-        DOC_PREP_JSON=$(node -e '
-          const fs = require("node:fs");
-          const path = require("node:path");
-          const repoRoot = fs.realpathSync(process.cwd());
-          const cwdAbs = path.resolve(process.cwd());
-          const rawTarget = (process.env.DSAF_TARGET || ".").trim() || ".";
-          const rawScope = (process.env.DSAF_SCOPE || "").trim();
-          const rawOutDir = (process.env.DSAF_OUT_DIR || "").trim();
-          const rawSarif = (process.env.DSAF_SARIF_FILE || "").trim();
-          const rawVer = (process.env.DSAF_VERSION || "").trim();
-          const ci = process.platform === "darwin" || process.platform === "win32";
-          const norm = (p) => (ci ? p.toLowerCase() : p);
-          const isWithin = (root, child) => {
-            const r = path.relative(norm(root), norm(child));
-            return r === "" || (r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r));
-          };
-          const assertRawPathNoSymlinks = (rawSpec, label) => {
-            let relRaw = rawSpec;
-            if (path.isAbsolute(rawSpec)) {
-              const lexAbs = path.resolve(rawSpec);
-              if (isWithin(repoRoot, lexAbs)) {
-                relRaw = path.relative(repoRoot, lexAbs);
-              } else if (isWithin(cwdAbs, lexAbs)) {
-                relRaw = path.relative(cwdAbs, lexAbs);
-              } else {
-                console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                process.exit(2);
-              }
-            } else {
-              const lexAbs = path.resolve(repoRoot, rawSpec);
-              if (!isWithin(repoRoot, lexAbs)) {
-                console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                process.exit(2);
-              }
-            }
-            const segs = String(relRaw).split(/[\\/]+/).filter(Boolean);
-            let cur = repoRoot;
-            for (let idx = 0; idx < segs.length; idx++) {
-              const s = segs[idx];
-              if (s === ".") continue;
-              if (s === "..") {
-                if (norm(cur) === norm(repoRoot)) {
-                  console.error(`ERROR: Input '\''${label}'\'' (${rawSpec}) escapes repository root.`);
-                  process.exit(2);
-                }
-                cur = path.dirname(cur);
-                continue;
-              }
-              cur = path.join(cur, s);
-              let st = null;
-              try { st = fs.lstatSync(cur); } catch {}
-              if (st && st.isSymbolicLink()) {
-                console.error(`ERROR: Input '\''${label}'\'' traverses symlink: ${cur}`);
-                process.exit(2);
-              }
-              if (idx < segs.length - 1 && st && !st.isDirectory()) {
-                console.error(`ERROR: Parent path of '\''${label}'\'' exists and is not a directory: ${cur}`);
-                process.exit(2);
-              }
-            }
-          };
-          const resolveNoCollapse = (baseDir, rawSpec, label) => {
-            let root, curSegs, queue;
-            if (path.isAbsolute(rawSpec)) {
-              root = path.parse(rawSpec).root;
-              curSegs = [];
-              queue = rawSpec.slice(root.length).split(/[\\/]+/).filter(Boolean);
-            } else {
-              const absBase = path.isAbsolute(baseDir) ? baseDir : path.resolve(baseDir);
-              root = path.parse(absBase).root;
-              curSegs = [];
-              queue = [
-                ...absBase.slice(root.length).split(/[\\/]+/).filter(Boolean),
-                ...rawSpec.split(/[\\/]+/).filter(Boolean),
-              ];
-            }
-            let hops = 0;
-            while (queue.length > 0) {
-              const seg = queue.shift();
-              if (!seg || seg === ".") continue;
-              if (seg === "..") {
-                if (curSegs.length > 0) curSegs.pop();
-                continue;
-              }
-              const probe = curSegs.length > 0 ? path.join(root, ...curSegs, seg) : path.join(root, seg);
-              let lst = null;
-              try { lst = fs.lstatSync(probe); } catch {}
-              if (lst && lst.isSymbolicLink()) {
-                hops++;
-                if (hops > 40) {
-                  console.error(`ERROR: Too many symbolic link hops resolving ${label}: ${rawSpec}`);
-                  process.exit(2);
-                }
-                const targetLink = fs.readlinkSync(probe);
-                if (path.isAbsolute(targetLink)) {
-                  root = path.parse(targetLink).root;
-                  curSegs = [];
-                  queue = [...targetLink.slice(root.length).split(/[\\/]+/).filter(Boolean), ...queue];
-                } else {
-                  queue = [...targetLink.split(/[\\/]+/).filter(Boolean), ...queue];
-                }
-                continue;
-              }
-              if (lst) {
-                const cp = fs.realpathSync(probe);
-                root = path.parse(cp).root;
-                curSegs = cp.slice(root.length).split(/[\\/]+/).filter(Boolean);
-              } else {
-                curSegs.push(seg);
-              }
-            }
-            return curSegs.length > 0 ? path.join(root, ...curSegs) : root;
-          };
-          const assertNotSymlink = (p, label) => {
-            try {
-              const st = fs.lstatSync(p);
-              if (st.isSymbolicLink()) {
-                console.error(`ERROR: Refusing to overwrite symlinked ${label}: ${p}`);
-                process.exit(2);
-              }
-            } catch {}
-          };
-          const assertAncestorsValid = (resolvedAbs, label) => {
-            const relDir = path.relative(repoRoot, path.dirname(resolvedAbs));
-            if (!relDir || relDir === ".") return;
-            const segs = relDir.split(path.sep).filter(Boolean);
-            let cur = repoRoot;
-            for (const s of segs) {
-              cur = path.join(cur, s);
-              try {
-                const st = fs.lstatSync(cur);
-                if (st.isSymbolicLink()) {
-                  console.error(`ERROR: Parent directory of '\''${label}'\'' is a symlink: ${cur}`);
-                  process.exit(2);
-                }
-                if (!fs.statSync(cur).isDirectory()) {
-                  console.error(`ERROR: Parent path of '\''${label}'\'' exists and is not a directory: ${cur}`);
-                  process.exit(2);
-                }
-              } catch {}
-            }
-          };
-
-          if (rawVer && rawVer !== "bundled" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawVer)) {
-            console.error(`ERROR: Input '\''dsaf-version'\'' (${rawVer}) must be '\''bundled'\'' or a valid npm version/dist-tag.`);
-            process.exit(2);
-          }
-          if (!rawOutDir) {
-            console.error("ERROR: Input '\''out-dir'\'' must be a non-empty path.");
-            process.exit(2);
-          }
-          assertRawPathNoSymlinks(rawOutDir, "out-dir");
-          const resolvedOutDir = resolveNoCollapse(repoRoot, rawOutDir, "out-dir");
-          if (!isWithin(repoRoot, resolvedOutDir)) {
-            console.error(`ERROR: Input '\''out-dir'\'' (${rawOutDir}) escapes repository root.`);
-            process.exit(2);
-          }
-          assertAncestorsValid(resolvedOutDir, "out-dir");
-          assertNotSymlink(resolvedOutDir, "out-dir");
-          assertNotSymlink(path.resolve(repoRoot, rawOutDir), "out-dir");
-          if (fs.existsSync(resolvedOutDir) && !fs.statSync(resolvedOutDir).isDirectory()) {
-            console.error(`ERROR: Input '\''out-dir'\'' exists and is not a directory: ${rawOutDir}`);
-            process.exit(2);
-          }
-          const canonOutRel = path.relative(repoRoot, resolvedOutDir).replace(/\\/g, "/") || ".";
-
-          const realTarget = resolveNoCollapse(repoRoot, rawTarget, "target");
-          if (!isWithin(repoRoot, realTarget)) {
-            console.error(`ERROR: Input '\''target'\'' (${rawTarget}) escapes repository root.`);
-            process.exit(2);
-          }
-          if (!fs.existsSync(realTarget)) {
-            console.error(`ERROR: Input '\''target'\'' not found: ${rawTarget}`);
-            process.exit(2);
-          }
-          if (!fs.statSync(realTarget).isDirectory()) {
-            console.error(`ERROR: Input '\''target'\'' must be a directory; got file '\''${rawTarget}'\''.`);
-            process.exit(2);
-          }
-          const relTarget = path.relative(repoRoot, realTarget).replace(/\\/g, "/");
-          let cliScope = rawScope;
-          if (rawScope) {
-            const effScope = resolveNoCollapse(realTarget, rawScope, "scope");
-            if (!isWithin(realTarget, effScope)) {
-              console.error(`ERROR: Input '\''scope'\'' (${rawScope}) escapes target '\''${rawTarget}'\''.`);
-              process.exit(2);
-            }
-            if (!fs.existsSync(effScope) || !fs.statSync(effScope).isDirectory()) {
-              console.error(`ERROR: Input '\''scope'\'' directory not found: ${rawScope}`);
-              process.exit(2);
-            }
-            cliScope = path.relative(repoRoot, effScope).replace(/\\/g, "/") || relTarget;
-          } else if (relTarget !== "" && !relTarget.startsWith("..")) {
-            cliScope = relTarget;
-          }
-          if (cliScope && cliScope.toLowerCase() === "new") {
-            cliScope = `./${cliScope}`;
-          }
-
-          const docFile = path.join(resolvedOutDir, "doctor.json");
-          assertNotSymlink(docFile, "doctor.json");
-          if (fs.existsSync(docFile) && !fs.statSync(docFile).isFile()) {
-            console.error(`ERROR: Output target is not a file: ${docFile}`);
-            process.exit(2);
-          }
-          if (rawSarif) {
-            assertRawPathNoSymlinks(rawSarif, "sarif-file");
-            const directSarif = resolveNoCollapse(repoRoot, rawSarif, "sarif-file");
-            if (!isWithin(repoRoot, directSarif)) {
-              console.error(`ERROR: Input '\''sarif-file'\'' (${rawSarif}) escapes repository root.`);
-              process.exit(2);
-            }
-            if (norm(docFile) === norm(directSarif) || isWithin(docFile, directSarif) || isWithin(directSarif, docFile)) {
-              console.error(`ERROR: Input '\''sarif-file'\'' (${rawSarif}) collides with doctor output path '\''doctor.json'\''.`);
-              process.exit(2);
-            }
-          }
-
-          const docOutRel = canonOutRel === "." ? "doctor.json" : `${canonOutRel}/doctor.json`;
-          process.stdout.write(JSON.stringify([".", cliScope, docOutRel]));
-        ')
+        DOC_PREP_JSON=$(node "${DSAF_ACTION_PATH}/scripts/action-validate-paths.mjs" doctor)
         DOC_PREP_EXIT=$?
         if [ "$DOC_PREP_EXIT" -eq 0 ]; then
           DOC_EFFECTIVE_TARGET=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[0])' "$DOC_PREP_JSON")
           DOC_EFFECTIVE_SCOPE=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[1])' "$DOC_PREP_JSON")
           DOCTOR_JSON=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[2])' "$DOC_PREP_JSON")
+          DOC_EFFECTIVE_CONFIG=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[3])' "$DOC_PREP_JSON")
           DOCTOR_ARGS=(doctor "$DOC_EFFECTIVE_TARGET" --out "$DOCTOR_JSON")
           if [ -n "$DOC_EFFECTIVE_SCOPE" ]; then
             DOCTOR_ARGS+=(--scope "$DOC_EFFECTIVE_SCOPE")
+          fi
+          if [ -n "$DOC_EFFECTIVE_CONFIG" ]; then
+            DOCTOR_ARGS+=(--config "$DOC_EFFECTIVE_CONFIG")
           fi
           if [ -n "${DSAF_GATE_PROFILE:-}" ]; then
             DOCTOR_ARGS+=(--profile "$DSAF_GATE_PROFILE")
@@ -852,10 +441,7 @@ runs:
           else
             # A pinned dsaf-version is installed into a private temp prefix from outside the audited checkout, so a
             # node_modules directory or .npmrc committed there cannot choose the code that runs.
-            _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-            _TMP_BASE="${_TMP_BASE%/}"
-            _TMP_BASE="${_TMP_BASE%\\}"
-            DSAF_PREFIX=$(mktemp -d "${_TMP_BASE}/dsaf-cli-XXXXXX")
+            DSAF_PREFIX=$(node -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP||process.env.TMPDIR||os.tmpdir(),"dsaf-cli-")));')
             MKTEMP_EXIT=$?
             if [ "$MKTEMP_EXIT" -ne 0 ] || [ -z "$DSAF_PREFIX" ] || [ ! -d "$DSAF_PREFIX" ]; then
               echo "::error::Failed to create temp directory for @cyberskill/dsaf@${DSAF_VER_TRIMMED} for doctor."
@@ -898,14 +484,20 @@ runs:
         if [ -n "${DOC_OWNED_PREFIX:-}" ]; then
           rm -rf "$DOC_OWNED_PREFIX" 2>/dev/null || true
         fi
-        _TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-        _TMP_BASE="${_TMP_BASE%/}"
-        _TMP_BASE="${_TMP_BASE%\\}"
-        EXPECTED_TMP_BASE="${_TMP_BASE}/dsaf-cli-"
         if [ -n "${DSAF_AUDIT_CLI_PREFIX:-}" ]; then
-          case "$DSAF_AUDIT_CLI_PREFIX" in
-            "${EXPECTED_TMP_BASE}"*) rm -rf "$DSAF_AUDIT_CLI_PREFIX" 2>/dev/null || true ;;
-          esac
+          DSAF_CLEAN_TARGET="$DSAF_AUDIT_CLI_PREFIX" node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const target = process.env.DSAF_CLEAN_TARGET || "";
+            const base = path.resolve(process.env.RUNNER_TEMP || process.env.TMPDIR || os.tmpdir());
+            if (!target) process.exit(0);
+            const resolved = path.resolve(target);
+            const rel = path.relative(base, resolved);
+            if (rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel) && path.basename(resolved).startsWith("dsaf-cli-")) {
+              fs.rmSync(resolved, { recursive: true, force: true });
+            }
+          ' 2>/dev/null || true
         fi
         set -e
         OUT_DOC_EXIT="$DOCTOR_EXIT" node - "$GITHUB_OUTPUT" <<'EOF'
@@ -981,14 +573,24 @@ runs:
           }
 
     - name: Enforce Floor Gate
-      if: inputs.fail-on-floor == 'true'
+      if: inputs.fail-on-floor == 'true' || inputs.fail-on-doctor == 'true'
       shell: bash
       env:
+        FAIL_ON_FLOOR: ${{ inputs.fail-on-floor }}
+        FAIL_ON_DOCTOR: ${{ inputs.fail-on-doctor }}
+        DSAF_FAIL_ON: ${{ inputs.fail-on }}
         AUDIT_EXIT: ${{ steps.audit.outputs.audit-exit }}
         FLOOR_COUNT: ${{ steps.audit.outputs.floor-count }}
         DOCTOR_EXIT: ${{ steps.doctor.outputs.doctor-exit }}
       run: |
-        if [ "${FLOOR_COUNT:-0}" -gt 0 ] || [ "${AUDIT_EXIT:-0}" -ne 0 ] || [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
-          echo "::error::DSAF Floor gate failed (audit-exit=${AUDIT_EXIT}, floor=${FLOOR_COUNT}, doctor-exit=${DOCTOR_EXIT:-0})."
+        FAIL_ON_LOWER=$(printf '%s' "${DSAF_FAIL_ON:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ "${FAIL_ON_FLOOR:-true}" = "true" ]; then
+          if [ "${AUDIT_EXIT:-0}" -ne 0 ] || { [ "$FAIL_ON_LOWER" != "none" ] && [ "${FLOOR_COUNT:-0}" -gt 0 ]; }; then
+            echo "::error::DSAF Floor gate failed (audit-exit=${AUDIT_EXIT}, floor=${FLOOR_COUNT}, doctor-exit=${DOCTOR_EXIT:-0})."
+            exit 1
+          fi
+        fi
+        if [ "${FAIL_ON_DOCTOR:-false}" = "true" ] && [ "${DOCTOR_EXIT:-0}" -ne 0 ]; then
+          echo "::error::DSAF Doctor gate failed (doctor-exit=${DOCTOR_EXIT:-0})."
           exit 1
         fi
