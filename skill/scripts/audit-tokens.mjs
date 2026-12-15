@@ -8054,9 +8054,10 @@ const VAR_CALL_RE = /var\(\s*--([a-zA-Z0-9_-]+)/g;
 //    `"--color-" + name`) consumes every defined `--pill-height-*`; a helper whose template starts the name with a
 //    parameter (`var(--${prefix}-${size})`) consumes `--<literal>-*` for each kebab literal passed to it
 //    (`getSize(size, 'pill-height')`). A defined variable that no prefix covers stays an orphan.
-const DYN_TEMPLATE_PREFIX_RE = /--([a-zA-Z_][a-zA-Z0-9_-]*-)\$\{/g;
+// `--` after a word character is a BEM modifier (`Button--color-${c}`), not a custom property name.
+const DYN_TEMPLATE_PREFIX_RE = /(?<![\w-])--([a-zA-Z_][a-zA-Z0-9_-]*-)\$\{/g;
 const DYN_CONCAT_PREFIX_RE = /["'`](?:var\(\s*)?--([a-zA-Z_][a-zA-Z0-9_-]*-)["'`]\s*\+/g;
-const DYN_HELPER_TEMPLATE_RE = /--\$\{\s*[A-Za-z_$][\w$]*\s*\}-/g;
+const DYN_HELPER_TEMPLATE_RE = /(?<![\w-])--\$\{\s*[A-Za-z_$][\w$]*\s*\}-/g;
 const SCRIPT_READER_CALL_RE = /\b(?:get|read|use)[A-Za-z0-9_$]*\(\s*["'`]--([a-zA-Z0-9_-]+)["'`]/g;
 const TOOL_CONFIG_FILE_RE = /(?:^|[\\/])[^\\/]*\.config\.[a-z]+$/i;
 function enclosingFunctionName(text, idx) {
