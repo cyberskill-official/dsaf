@@ -1,0 +1,6 @@
+/* Each variable is read only from a plain .ts module: CSS in a string, a Tailwind v4 utility, a reader call. */
+:root {
+  --ui-text-toned: #444444;
+  --percent: 0%;
+  --color-selection: #b4b0ff;
+}

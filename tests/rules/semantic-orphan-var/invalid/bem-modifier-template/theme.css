@@ -1,0 +1,5 @@
+:root {
+  --color-primary: #6965db;
+  --color-primary-offset: #625ee0;
+}
+.Button--color-primary { background: var(--color-primary); }

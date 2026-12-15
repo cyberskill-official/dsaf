@@ -82,6 +82,7 @@ import { errorExitCode,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
   writeValidatedOutputFile,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -115,6 +116,7 @@ const SKIP_DIRS = new Set([
 
 // `.less` is read through its SCSS projection (projectLessAsScss), `.pcss`/`.postcss` as CSS.
 const STYLE_SHEET_FILE_RE = /\.(?:css|scss|less|pcss|postcss)$/i;
+const SCRIPT_CONSUMER_EXT_RE = /(?<!\.d)\.(?:ts|mts|cts|js|mjs|cjs)$/;
 const CODE_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
 
 const isFrameworkInternalVar = (v) =>
@@ -7709,6 +7711,7 @@ function hasHardcodedCssColorOutsideVar(maskedVal) {
   return false;
 }
 
+const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
 function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
@@ -7717,6 +7720,12 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     if (!norm) return;
     if (!map.has(norm)) map.set(norm, { file, line });
   };
+  // The census counts raw literals only (as radius and font-size always did): a value that is just a token reference
+  // (`var(--duration-fast)`, `$z-modal`, `@ease`, `theme(...)`) is the scale being used, not a new value.
+  const addRawCensusItem = (map, val, file, line) => {
+    if (CENSUS_TOKEN_REF_RE.test(normalizeVal(val))) return;
+    addCensusItem(map, val, file, line);
+  };
   const maskAttrAndQuotes = (str) => {
     let out = "";
     let q = null;
@@ -7724,17 +7733,31 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     for (let k = 0; k < str.length; k++) {
       const ch = str[k];
       if (q) {
-        if (ch === "\\" && k + 1 < str.length) { out += "  "; k++; continue; }
+        if (ch === "\\" && k + 1 < str.length) { out += "__"; k++; continue; }
         if (ch === q) q = null;
-        out += " ";
+        out += "_";
         continue;
       }
-      if (ch === '"' || ch === "'") { q = ch; out += " "; continue; }
-      if (ch === "[") { bDepth++; out += " "; continue; }
-      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += " "; continue; }
-      out += bDepth > 0 ? " " : ch;
+      // Masked with `_`, not spaces: `.A[data-x]:not(...)` stays one compound.
+      if (ch === '"' || ch === "'") { q = ch; out += "_"; continue; }
+      if (ch === "[") { bDepth++; out += "_"; continue; }
+      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += "_"; continue; }
+      out += bDepth > 0 ? "_" : ch;
     }
     return out;
+  };
+  // `:global(<selector>)` (Svelte, CSS Modules) compiles to <selector>: `:global(& > code)` is `& > code`.
+  const unwrapGlobal = (str) => {
+    let cur = String(str || "");
+    for (let guard = 0; guard < 32; guard++) {
+      const gm = /:global\s*\(/i.exec(cur);
+      if (!gm) break;
+      const openIdx = gm.index + gm[0].length - 1;
+      const closeIdx = findBalancedCssParenEnd(cur, openIdx);
+      if (closeIdx === -1) break;
+      cur = cur.slice(0, gm.index) + cur.slice(openIdx + 1, closeIdx) + cur.slice(closeIdx + 1);
+    }
+    return cur;
   };
   const maskParensForCombinators = (str) => {
     let out = "";
@@ -7770,7 +7793,8 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const sels = splitCssTopLevel(rawHeader, ",");
     let maxDepth = parentDepth || 1;
     for (const rawSel of sels) {
-      const sel = rawSel.trim();
+      const shown = rawSel.trim();
+      const sel = unwrapGlobal(shown).trim();
       if (!sel) continue;
       const noAttr = maskAttrAndQuotes(sel);
       const noWhere = maskZeroSpecWhere(noAttr);
@@ -7794,7 +7818,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         acc.specificitySpikes.push({
           file: rel,
           line: lineOffset + offsetToLine(cleaned, headerOffset),
-          selector: normalizeVal(sel),
+          selector: normalizeVal(shown),
           hasId,
           depth: effDepth,
         });
@@ -7838,7 +7862,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
 
     if (propLow === "z-index") {
       if (!/^auto$/i.test(val)) {
-        addCensusItem(acc.uniqueZIndexes, val, rel, line);
+        addRawCensusItem(acc.uniqueZIndexes, val, rel, line);
         if (/^-?\d+(?:\.\d+)?$/.test(val)) {
           const n = Number(val);
           if (Math.abs(n) >= 9999) {
@@ -7849,21 +7873,21 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       return;
     }
     if (propLow === "box-shadow") {
-      if (!/^none$/i.test(val)) addCensusItem(acc.uniqueBoxShadows, val, rel, line);
+      if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
-      addCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
+      addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueDurations, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, line);
       }
     } else if (propLow === "transition-timing-function" || propLow === "animation-timing-function") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueTimingFunctions, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, line);
       }
     } else if (propLow === "transition" || propLow === "animation") {
       for (const item of splitCssTopLevel(val, ",")) {
@@ -7873,14 +7897,14 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
             !sawDur &&
             (/^(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(tok) || /^var\(--[^)]*(?:duration|time|speed)[^)]*\)$/i.test(tok))
           ) {
-            addCensusItem(acc.uniqueDurations, tok, rel, line);
+            addRawCensusItem(acc.uniqueDurations, tok, rel, line);
             sawDur = true;
           } else if (
             /^(?:ease(?:-in(?:-out)?|-out)?|linear|step-start|step-end)$/i.test(tok) ||
             /^(?:cubic-bezier|steps)\s*\(/i.test(tok) ||
             /^var\(--[^)]*(?:ease|timing|curve)[^)]*\)$/i.test(tok)
           ) {
-            addCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
+            addRawCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
           }
         }
       }
@@ -8103,6 +8127,93 @@ const TW_PRIM_COLOR_RE =
 const TW_PRIM_PREFIX_HINT_RE = /(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-/;
 const TW_UTIL_COUNT_RE = /(?:^|[\s"'`:/!])([a-z]+-[a-zA-Z0-9_-]+)(?=(?:\/[^\s"'`!]+)?(?:$|[\s"'`!]))/g;
 const VAR_CALL_RE = /var\(\s*--([a-zA-Z0-9_-]+)/g;
+
+// dsaf/semantic-orphan-var: consumers outside the audited code files.
+// 1. Plain script modules (.ts/.js, never audited themselves): `var(--x)` in CSS-in-a-string, Tailwind v4 `w-(--x)`,
+//    and a string argument to a reader (`getPropertyValue("--x")`, `getColor("--x", ...)`). An object key that only SETS
+//    a variable (`'--x': 'red'`) is not a read. Tool config files (`*.config.js`) are left to tailwindConfigVarUses.
+// 2. Names built at runtime: a template or concatenation with a literal prefix (`var(--pill-height-${size})`,
+//    `"--color-" + name`) consumes every defined `--pill-height-*`; a helper whose template starts the name with a
+//    parameter (`var(--${prefix}-${size})`) consumes `--<literal>-*` for each kebab literal passed to it
+//    (`getSize(size, 'pill-height')`). A defined variable that no prefix covers stays an orphan.
+// `--` after a word character is a BEM modifier (`Button--color-${c}`), not a custom property name.
+const DYN_TEMPLATE_PREFIX_RE = /(?<![\w-])--([a-zA-Z_][a-zA-Z0-9_-]*-)\$\{/g;
+const DYN_CONCAT_PREFIX_RE = /["'`](?:var\(\s*)?--([a-zA-Z_][a-zA-Z0-9_-]*-)["'`]\s*\+/g;
+const DYN_HELPER_TEMPLATE_RE = /(?<![\w-])--\$\{\s*[A-Za-z_$][\w$]*\s*\}-/g;
+const SCRIPT_READER_CALL_RE = /\b(?:get|read|use)[A-Za-z0-9_$]*\(\s*["'`]--([a-zA-Z0-9_-]+)["'`]/g;
+const TOOL_CONFIG_FILE_RE = /(?:^|[\\/])[^\\/]*\.config\.[a-z]+$/i;
+function enclosingFunctionName(text, idx) {
+  const before = text.slice(Math.max(0, idx - 800), idx);
+  let name = null;
+  for (const m of before.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*[(<]|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>)/g)) {
+    name = m[1] || m[2];
+  }
+  return name;
+}
+function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFiles, readText }) {
+  const unread = [...definedVars].filter((v) => !usedVars.has(v));
+  if (unread.length === 0) return;
+  const prefixes = new Set();
+  const helpers = new Set();
+  const texts = [];
+  for (const file of [...codeFiles, ...scriptFiles]) {
+    const isScript = SCRIPT_CONSUMER_EXT_RE.test(file.toLowerCase());
+    if (isScript && TOOL_CONFIG_FILE_RE.test(file)) continue;
+    let raw;
+    try {
+      raw = readText(file, 2_000_000);
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "string") continue;
+    if (raw.length > 100_000 && raw.split("\n").length < 5) continue; // minified bundle
+    if (!raw.includes("--")) {
+      texts.push(raw); // may call a helper defined in another file
+      continue;
+    }
+    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx: /\.[jt]sx$/i.test(file) });
+    if (isScript) {
+      for (const re of [VAR_CALL_RE, TW_VAR_CALL_RE, GET_SET_PROP_VAR_RE, SCRIPT_READER_CALL_RE]) {
+        for (const m of text.matchAll(re)) {
+          const name = `--${m[1]}`;
+          if (!isFrameworkInternalVar(name)) usedVars.add(name);
+        }
+      }
+    }
+    texts.push(text); // may call a helper defined in another file
+    if (!/-\$\{|-["'`]\s*\+/.test(text)) continue;
+    for (const re of [DYN_TEMPLATE_PREFIX_RE, DYN_CONCAT_PREFIX_RE]) for (const m of text.matchAll(re)) prefixes.add(m[1]);
+    for (const m of text.matchAll(DYN_HELPER_TEMPLATE_RE)) {
+      const fn = enclosingFunctionName(text, m.index);
+      if (fn) helpers.add(fn);
+    }
+  }
+  if (helpers.size > 0) {
+    const callRe = new RegExp(`\\b(?:${[...helpers].map((h) => h.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
+    for (const text of texts) {
+      for (const m of text.matchAll(callRe)) {
+        // the argument list up to the balancing parenthesis (bounded)
+        let depth = 0;
+        let end = -1;
+        for (let k = m.index + m[0].length - 1; k < Math.min(text.length, m.index + 400); k++) {
+          if (text[k] === "(") depth++;
+          else if (text[k] === ")" && --depth === 0) {
+            end = k;
+            break;
+          }
+        }
+        if (end === -1) continue;
+        for (const lm of text.slice(m.index + m[0].length, end).matchAll(/["'`]([a-z][a-z0-9]*(?:-[a-z0-9]+)*)["'`]/g)) prefixes.add(`${lm[1]}-`);
+      }
+    }
+  }
+  const usable = [...prefixes].filter((p) => p.length >= 3);
+  if (usable.length === 0) return;
+  for (const name of unread) {
+    if (usable.some((p) => name.startsWith(`--${p}`) && name.length > p.length + 2)) usedVars.add(name);
+  }
+}
+
 const TW_VAR_CALL_RE = /(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--([a-zA-Z0-9_-]+)\)/g;
 const GET_SET_PROP_VAR_RE = /\b(?:getPropertyValue|setProperty)\(\s*["']--([a-zA-Z0-9_-]+)["']/g;
 const PRIMITIVE_VAR_NAME_RE = /^--(gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|palette|raw)-?\d+/i;
@@ -8480,6 +8591,8 @@ export function scanTarget(targetPath, options = {}) {
   const tokenJsonEntries = [];
   const tokenJsonFiles = [];
   const codeFiles = [];
+  // dsaf/semantic-orphan-var: plain script modules (.ts/.js), read only for custom-property consumers, never audited.
+  const scriptConsumerFiles = [];
   const demoFilesSkipped = [];
   const invalidTokenFiles = [];
   const ciFsGlobal = process.platform === "darwin" || process.platform === "win32";
@@ -8502,6 +8615,7 @@ export function scanTarget(targetPath, options = {}) {
   const collectFromDir = (scanBase, { jsonOnly = false } = {}) => {
     const foundTokens = [];
     const foundCode = [];
+    const foundScripts = [];
     const foundDemoSkipped = [];
     const rootReal = safeReal(scanBase) || scanBase;
     const isInsideRoot = (candidateReal) => {
@@ -8573,6 +8687,8 @@ export function scanTarget(targetPath, options = {}) {
         }
       } else if (!jsonOnly && CODE_EXTS.has(extname(lower))) {
         foundCode.push(full);
+      } else if (!jsonOnly && SCRIPT_CONSUMER_EXT_RE.test(lower)) {
+        foundScripts.push(full);
       }
     };
     const canUsePrecollected =
@@ -8595,7 +8711,7 @@ export function scanTarget(targetPath, options = {}) {
         const entryName = basename(full);
         const lowerName = entryName.toLowerCase();
         const isCandJson = lowerName.endsWith(".json");
-        const isCandCode = !jsonOnly && !isCandJson && CODE_EXTS.has(extname(lowerName));
+        const isCandCode = !jsonOnly && !isCandJson && (CODE_EXTS.has(extname(lowerName)) || SCRIPT_CONSUMER_EXT_RE.test(lowerName));
         if (!isCandJson && !isCandCode) continue;
         const rel = relative(scanBase, full).replace(/\\/g, "/");
         if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
@@ -8641,7 +8757,7 @@ export function scanTarget(targetPath, options = {}) {
         visitedFiles.add(sf.fileKey);
         classifyScannedFile(sf.full, sf.entryName, sf.rel);
       }
-      return { tokenEntries: foundTokens, codeFiles: foundCode, demoFilesSkipped: foundDemoSkipped };
+      return { tokenEntries: foundTokens, codeFiles: foundCode, scriptFiles: foundScripts, demoFilesSkipped: foundDemoSkipped };
     }
     const queue = [{ dir: scanBase, inDemoCtx: false }];
     const symQueue = [];
@@ -8722,7 +8838,7 @@ export function scanTarget(targetPath, options = {}) {
       visitedFiles.add(sf.fileKey);
       classifyScannedFile(sf.full, sf.entryName, sf.rel);
     }
-    return { tokenEntries: foundTokens, codeFiles: foundCode, demoFilesSkipped: foundDemoSkipped };
+    return { tokenEntries: foundTokens, codeFiles: foundCode, scriptFiles: foundScripts, demoFilesSkipped: foundDemoSkipped };
   };
 
   if (c5Part) {
@@ -8741,6 +8857,7 @@ export function scanTarget(targetPath, options = {}) {
     tokenJsonEntries.push(...primaryRes.tokenEntries);
     tokenJsonFiles.push(...primaryRes.tokenEntries.map((e) => e.path));
     codeFiles.push(...primaryRes.codeFiles);
+    scriptConsumerFiles.push(...primaryRes.scriptFiles);
     demoFilesSkipped.push(...primaryRes.demoFilesSkipped);
 
     const fbRootRaw = options.fallbackTokenRoot ?? (cleanScope ? targetRoot : null);
@@ -10297,8 +10414,9 @@ export function scanTarget(targetPath, options = {}) {
 
       const hexSpansInFile = [];
       for (const m of colorScanSurface.matchAll(CSS_DECL_HEX_COLOR_RE)) {
-        fileColorDrift++;
         hexSpansInFile.push([m.index, m.index + m[0].length]);
+        if (hardcodedColorExemption(commentFreeRaw, m.index, m.index + m[0].length, { filePath: cf })) continue;
+        fileColorDrift++;
         const norm = normalizeHexKey(m[0]);
         if (norm) hardcodedHexSet.add(norm);
         const finding = {
@@ -10407,6 +10525,7 @@ export function scanTarget(targetPath, options = {}) {
             }
             continue;
           }
+          if (hardcodedColorExemption(commentFreeRaw, absIndex, absEnd, { filePath: cf })) continue;
           fileColorDrift++;
           const finding = {
             file: rel,
@@ -11183,6 +11302,8 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
+  // Consumers the per-file scan above cannot see: plain script modules, and names built at runtime.
+  markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles: c5Files, scriptFiles: scriptConsumerFiles, readText });
   const orphanCssVars = [...definedVars].filter((v) => !usedVars.has(v) && !externalOnlyDsCssVars.has(v)).sort();
   const semanticOrphans = orphanCssVars.filter((v) => !isPaletteScaleVar(v));
   const paletteScaleUnused = orphanCssVars.filter((v) => isPaletteScaleVar(v));

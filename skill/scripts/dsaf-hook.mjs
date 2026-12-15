@@ -95,6 +95,7 @@ import {
   hasSortedSpanAt,
   mergeSortedSpans,
   EXIT_CODES_HELP,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
@@ -13278,13 +13279,17 @@ export function collectTwThemeColorNames(text, out = new Set()) {
 }
 
 // dsaf/token-role-mismatch: the role a color token name declares is its last role segment (`surface-foreground` is a
-// text-role token, `card-background` a surface one, `on-primary` a text one).
+// text-role token, `card-background` a surface one, `on-primary` a text one). A role word followed by a scale step or
+// `contrast` names a tonal palette, not a role (Skeleton's `surface-50`..`surface-950`, the light/dark pairing
+// `surface-800-200`, the contrast colours `surface-contrast-50-950`), so it declares none.
 function twTokenNameRole(name) {
   const segs = String(name || "").toLowerCase().split("-");
   if (segs.length > 1 && segs[0] === "on") return "content";
   for (let i = segs.length - 1; i >= 0; i--) {
-    if (/^(?:foreground|fg|ink)$/.test(segs[i])) return "content";
-    if (/^(?:background|bg|surface|canvas)$/.test(segs[i])) return "surface";
+    const role = /^(?:foreground|fg|ink)$/.test(segs[i]) ? "content" : /^(?:background|bg|surface|canvas)$/.test(segs[i]) ? "surface" : null;
+    if (!role) continue;
+    if (segs.slice(i + 1).some((seg) => /^\d+$|^contrast$/.test(seg))) return null;
+    return role;
   }
   return null;
 }
@@ -23609,6 +23614,7 @@ function scanReflexChecks(ctx) {
     REFLEX_HEX_RE.lastIndex = 0;
     for (const m of declColorSurface.matchAll(REFLEX_HEX_RE)) {
       hexSpansInFile.push([m.index, m.index + m[0].length]);
+      if (hardcodedColorExemption(cleanComments, m.index, m.index + m[0].length, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, m.index),
@@ -23697,6 +23703,7 @@ function scanReflexChecks(ctx) {
         }
         continue;
       }
+      if (hardcodedColorExemption(cleanComments, absIndex, absEnd, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, absIndex),

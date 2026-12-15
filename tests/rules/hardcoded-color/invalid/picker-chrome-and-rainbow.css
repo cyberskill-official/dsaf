@@ -1,0 +1,3 @@
+/* expect: 7 (chrome around a colour picker, and a six-stop rainbow outside any colour picker) */
+.color-picker-border { border: 1px solid #e5e7eb; }
+.banner { background-image: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f); }

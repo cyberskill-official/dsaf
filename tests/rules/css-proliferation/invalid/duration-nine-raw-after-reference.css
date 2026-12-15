@@ -1,0 +1,11 @@
+/* expect: 1 (nine raw durations; the finding points at the first raw value, line 3, not the token reference) */
+.ref { transition-duration: var(--duration-fast); }
+.a { transition-duration: 100ms; }
+.b { transition-duration: 150ms; }
+.c { transition-duration: 200ms; }
+.d { transition-duration: 400ms; }
+.e { animation-duration: 1.5s; }
+.f { animation-duration: 5s; }
+.g { transition-duration: 250ms; }
+.h { transition-duration: 300ms; }
+.i { animation-duration: 2s; }

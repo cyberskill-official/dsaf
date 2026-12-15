@@ -7960,6 +7960,160 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
   return chars.join("");
 }
 
+// dsaf/hardcoded-color: colour literals in a place where they are not a theme colour. `text` is the source with the
+// same offsets as the scan surface (comments blanked), [start, end) the literal. Returns the reason, or null:
+//   "alpha-zero"     fully transparent (`rgba(0,0,0,0)`, `#0000`): the keyword `transparent`, which is never reported
+//   "var-fallback"   the fallback argument of `var(--token, <literal>)`: the token is the value, the literal a safety net
+//   "mask"           a stop in `mask` / `mask-image` / `mask-border*` (and `-webkit-`): only its alpha is used
+//   "sass-variable"  a top-level Sass variable definition (`$red-1: #ffe3e3;`): a token definition, like `--x:` in :root
+//   "color-picker"   a hue spectrum or saturation/value plane in a colour-picker rule: content, not theme
+const HC_PURE_HUES = new Set(["255,0,0", "255,255,0", "0,255,0", "0,255,255", "0,0,255", "255,0,255"]);
+const HC_NAMED_RGB = { red: "255,0,0", yellow: "255,255,0", lime: "0,255,0", aqua: "0,255,255", cyan: "0,255,255", blue: "0,0,255", fuchsia: "255,0,255", magenta: "255,0,255", black: "0,0,0", white: "255,255,255" };
+const HC_PICKER_CONTEXT_RE = /colou?r[-_ ]?(?:picker|wheel|area|plane|slider|spectrum|input)|saturation|\bhue\b|[-_]hue|hue[-_]/i;
+function hcNumber(t) {
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))(%?)\s*$/.exec(String(t));
+  if (!m) return NaN;
+  return m[2] ? Number(m[1]) / 100 : Number(m[1]);
+}
+/** Alpha of a colour literal (hex or functional), or NaN when it is not written as a number. */
+export function colorLiteralAlpha(lit) {
+  const s = String(lit || "").trim();
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(s);
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 4) return parseInt(h[3] + h[3], 16) / 255;
+    if (h.length === 8) return parseInt(h.slice(6), 16) / 255;
+    return h.length === 3 || h.length === 6 ? 1 : NaN;
+  }
+  const fn = /^([a-z-]+)\(([\s\S]*)\)$/i.exec(s);
+  if (!fn || !/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)$/i.test(fn[1])) return NaN;
+  const inner = fn[2];
+  if (/\bvar\s*\(|\$|@|calc\s*\(/i.test(inner)) return NaN;
+  if (inner.includes("/")) return hcNumber(inner.slice(inner.lastIndexOf("/") + 1));
+  const parts = inner.split(",");
+  if (parts.length === 4) return hcNumber(parts[3]);
+  return 1;
+}
+function hcRgbKey(lit) {
+  const s = String(lit || "").trim().toLowerCase();
+  if (HC_NAMED_RGB[s]) return HC_NAMED_RGB[s];
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(s);
+  if (hex) {
+    const h = hex[1].length === 3 ? hex[1].replace(/./g, "$&$&") : hex[1];
+    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)).join(",");
+  }
+  const fn = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(s);
+  return fn ? `${fn[1]},${fn[2]},${fn[3]}` : null;
+}
+// The declaration around `start`: scans back to the `;`, `{` or `}` that opens it (outside parentheses).
+function hcDeclarationAt(text, start) {
+  let depth = 0;
+  let k = start - 1;
+  for (; k >= 0 && start - k < 6000; k--) {
+    const c = text[k];
+    if (c === ")") depth++;
+    else if (c === "(") depth = Math.max(0, depth - 1);
+    else if ((c === ";" || c === "{" || c === "}") && depth === 0) break;
+  }
+  const segStart = k + 1;
+  const seg = text.slice(segStart, start);
+  let property = null;
+  let colonAt = -1;
+  for (const m of seg.matchAll(/([A-Za-z_-][\w-]*)["']?\s*:(?!:)/g)) {
+    const before = seg.slice(0, m.index);
+    const d = (before.match(/\(/g) || []).length - (before.match(/\)/g) || []).length;
+    if (d === 0) {
+      property = m[1];
+      colonAt = segStart + m.index + m[0].length;
+    }
+  }
+  if (property) property = property.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`).replace(/^webkit-/, "-webkit-").toLowerCase();
+  // the value runs to the next `;` / `}` / `,"` outside parentheses
+  let end = colonAt === -1 ? start : colonAt;
+  for (let d = 0; end < text.length && end - start < 6000; end++) {
+    const c = text[end];
+    if (c === "(") d++;
+    else if (c === ")") d = Math.max(0, d - 1);
+    else if ((c === ";" || c === "}" || c === "{" || c === "\n") && d === 0) break;
+  }
+  const openBrace = k >= 0 && text[k] === "{" ? k : text.lastIndexOf("{", k);
+  const selectorStart = Math.max(text.lastIndexOf("}", openBrace - 1), text.lastIndexOf(";", openBrace - 1)) + 1;
+  return {
+    segStart,
+    statement: seg,
+    property,
+    value: colonAt === -1 ? "" : text.slice(colonAt, end),
+    selector: openBrace > 0 ? text.slice(selectorStart, openBrace) : "",
+  };
+}
+function hcInVarFallback(text, start) {
+  let depth = 0;
+  for (let k = start - 1; k >= 0 && start - k < 4000; k--) {
+    const c = text[k];
+    if (c === ")") depth++;
+    else if (c === "(") {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      if (/\bvar\s*$/i.test(text.slice(Math.max(0, k - 8), k))) {
+        let d = 0;
+        for (let j = k + 1; j < start; j++) {
+          if (text[j] === "(") d++;
+          else if (text[j] === ")") d--;
+          else if (text[j] === "," && d === 0) return true;
+        }
+        return false;
+      }
+    } else if ((c === ";" || c === "{" || c === "}") && depth === 0) return false;
+  }
+  return false;
+}
+function hcBraceDepthAt(text, pos) {
+  const t = text.slice(0, pos).replace(/#\{[^{}]*\}/g, "");
+  return (t.match(/\{/g) || []).length - (t.match(/\}/g) || []).length;
+}
+function hcColorLiterals(value) {
+  const out = [];
+  for (const m of String(value).matchAll(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\([^()]*\)|\b(?:transparent|red|yellow|lime|aqua|cyan|blue|fuchsia|magenta|black|white)\b|\b[a-z]{3,}\b/gi)) out.push(m[0]);
+  return out;
+}
+function hcIsPickerSpectrum(value) {
+  if (!/gradient\s*\(/i.test(value)) return false;
+  const lits = hcColorLiterals(value.replace(/\b(?:repeating-)?(?:linear|radial|conic)-gradient\b|\b(?:to|top|bottom|left|right|from|at|in|deg|turn|circle|ellipse|closest|farthest|side|corner)\b/gi, " "));
+  const hues = new Set();
+  let plane = true;
+  for (const lit of lits) {
+    if (/^transparent$/i.test(lit)) continue;
+    const key = hcRgbKey(lit);
+    if (key && HC_PURE_HUES.has(key)) hues.add(key);
+    if (key !== "0,0,0" && key !== "255,255,255") plane = false;
+  }
+  return hues.size >= 5 || (plane && lits.some((l) => !/^transparent$/i.test(l)));
+}
+export function hardcodedColorExemption(text, start, end, options = {}) {
+  const src = String(text || "");
+  if (!(start >= 0 && end <= src.length)) return null;
+  const lit = src.slice(start, end);
+  if (colorLiteralAlpha(lit) === 0) return "alpha-zero";
+  if (hcInVarFallback(src, start)) return "var-fallback";
+  const decl = hcDeclarationAt(src, start);
+  if (decl.property && /^(?:-webkit-)?mask(?:-image|-border(?:-source)?)?$/.test(decl.property)) return "mask";
+  if (/\.(?:scss|sass)$/i.test(options.filePath || "") && /^\s*\$[\w-]+\s*:/.test(decl.statement) && hcBraceDepthAt(src, decl.segStart) === 0) return "sass-variable";
+  if (decl.property && /^background(?:-image)?$/.test(decl.property) && HC_PICKER_CONTEXT_RE.test(`${options.filePath || ""} ${decl.selector}`) && hcIsPickerSpectrum(decl.value)) {
+    return "color-picker";
+  }
+  return null;
+}
+
+// The same exemption as source text, for the zero-dependency checker that `dsaf guardrails` writes into a repository.
+export const HARDCODED_COLOR_EXEMPTION_SRC = [
+  `const HC_PURE_HUES = new Set(${JSON.stringify([...HC_PURE_HUES])});`,
+  `const HC_NAMED_RGB = ${JSON.stringify(HC_NAMED_RGB)};`,
+  `const HC_PICKER_CONTEXT_RE = ${HC_PICKER_CONTEXT_RE};`,
+  ...[hcNumber, colorLiteralAlpha, hcRgbKey, hcDeclarationAt, hcInVarFallback, hcBraceDepthAt, hcColorLiterals, hcIsPickerSpectrum, hardcodedColorExemption].map(String),
+].join("\n");
+
 export function findHardcodedColorFunctions(src) {
   const s = String(src || "");
   const out = [];

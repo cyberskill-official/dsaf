@@ -1,0 +1,5 @@
+{
+  "invalid/bem-modifier-template": ["theme.css:3"],
+  "invalid/dynamic-name-other-prefix": ["Button.module.css:5"],
+  "invalid/script-module-sets-only": ["theme.css:3"]
+}

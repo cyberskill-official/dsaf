@@ -194,6 +194,8 @@ export function extractJsStyleObjectDeclarations(src) {
     // `(opts = { ... })` is a parameter default: configuration passed in, not a style applied here.
     // `attr={{ ... }}` is a JSX prop: style={{}} and sx={{}} belong to dsaf/hardcoded-color, other props are not styles.
     if (b.jsxAttr) continue;
+    // `expect(el).toHaveStyle({ ... })`: the expected value of an assertion, not a style applied to UI (any file name).
+    if (/\.\s*toHaveStyle(?:Rule)?\s*\(\s*(?:[^(){};]*,\s*)?$/.test(text.slice(Math.max(0, b.open - 300), b.open))) continue;
     if (b.prevSig === ")" || b.prevSig === ">" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
       continue;
     }
@@ -257,6 +259,8 @@ async function runSelfTest() {
   assert.deepEqual(props('<Custom Style={{ color: "#dead00", background: "#bad123" }} />'), [], "a JSX prop object is left to the JSX rules");
   assert.deepEqual(props('function css(opts = { outline: "none", color: "#f0a" }) { return opts; }'), [], "a parameter default is not a style object");
   assert.deepEqual(props('const s = [fn(), { color: "#f0a", margin: 0 }];'), ["color=#f0a"], "brackets balance across calls");
+  assert.deepEqual(props('expect(el).toHaveStyle({ color: "rgb(250, 128, 114)", background: "olive" });'), [], "an assertion's expected value is not a style object");
+  assert.deepEqual(props('expect(el).not.toHaveStyle({ color: "#f0a", margin: 0 });'), []);
   // not style objects
   assert.deepEqual(props('const id = "#main"; const a = { label: "red" }; const b = { status: "green", color: "#0f0" };'), []);
   assert.deepEqual(props('const el = { type: "rectangle", x: 0, strokeColor: "#1e1e1e", backgroundColor: "#ffffff" };'), []);

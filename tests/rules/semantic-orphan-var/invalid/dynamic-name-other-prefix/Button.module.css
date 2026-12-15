@@ -1,0 +1,7 @@
+/* Button.tsx builds --button-height-${size}; --button-orphan-gap shares no runtime prefix and is never read. */
+.root {
+  --button-height-sm: 30px;
+  --button-height-md: 36px;
+  --button-orphan-gap: 4px;
+  height: var(--button-height);
+}

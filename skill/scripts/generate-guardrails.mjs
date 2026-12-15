@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, HARDCODED_COLOR_EXEMPTION_SRC, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
@@ -10131,6 +10131,8 @@ const WAIVABLE_REFLEX_RULES = new Set([
   "dsaf/tailwind-arbitrary",
 ]);
 ${WEAK_WAIVER_REASON_SRC}
+// dsaf/hardcoded-color exemptions (var() fallback, mask stop, alpha 0, Sass variable, colour-picker spectrum), as in dsaf hook.
+${HARDCODED_COLOR_EXEMPTION_SRC}
 let cachedWaiverNlSrc = null;
 let cachedWaiverNlOffs = [];
 const lineAtOff = (str, off) => {
@@ -10576,7 +10578,7 @@ function countChunksUnwaived(chunks, re, ruleId, waivedByRule) {
   }
   return count;
 }
-function countStyleColorsUnwaived(chunks, waivedByRule) {
+function countStyleColorsUnwaived(chunks, waivedByRule, filePath = "") {
   const waivedSet = waivedByRule.get("dsaf/hardcoded-color");
   const gHex = new RegExp(HEX_RE.source, HEX_RE.flags.includes("g") ? HEX_RE.flags : HEX_RE.flags + "g");
   const fnHeadRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\\(/gi;
@@ -10654,6 +10656,7 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
     let hm;
     while ((hm = gHex.exec(ch.text)) !== null) {
       hexSpans.push([hm.index, hm.index + hm[0].length]);
+      if (hardcodedColorExemption(ch.text, hm.index, hm.index + hm[0].length, { filePath })) continue;
       const ln = (ch.baseLine || 1) + lineAtOff(ch.text, hm.index) - 1;
       if (!waivedSet || !waivedSet.has(ln)) count++;
     }
@@ -10720,6 +10723,7 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
           }
           continue;
         }
+        if (hardcodedColorExemption(fnText, absIdx, absEnd, { filePath })) continue;
         const ln = (ch.baseLine || 1) + lineAtOff(fnText, absIdx) - 1;
         if (!waivedSet || !waivedSet.has(ln)) count++;
       }
@@ -10755,7 +10759,7 @@ if (isStyle) {
       }
       nonTwCss = twChars.join("");
     }
-    sHits = countStyleColorsUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], waivedByRule);
+    sHits = countStyleColorsUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], waivedByRule, rel);
     iHits = countChunksUnwaived([{ text: maskCssUrls(nonVarsNoQ, false), baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
     var twHits = ${checkTailwind} ? countChunksUnwaived(applyChunks, TW_ARB_RE, "dsaf/tailwind-arbitrary", waivedByRule) : 0;
   } else {
@@ -10813,7 +10817,7 @@ if (isStyle) {
           return { text: chChars.join(""), baseLine: ch.baseLine };
         })
       : styleChunks;
-    sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule);
+    sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule, rel);
     iHits = countChunksUnwaived(
       importantChunks.map((ch) => ({ ...ch, text: maskCssUrls(ch.text, false) })),
       /!\\s*important\\b/gi,
