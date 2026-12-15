@@ -7643,6 +7643,7 @@ function hasHardcodedCssColorOutsideVar(maskedVal) {
   return false;
 }
 
+const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
 function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   const normalizeVal = (v) => String(v || "").replace(/\s+/g, " ").trim();
@@ -7651,6 +7652,12 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     if (!norm) return;
     if (!map.has(norm)) map.set(norm, { file, line });
   };
+  // The census counts raw literals only (as radius and font-size always did): a value that is just a token reference
+  // (`var(--duration-fast)`, `$z-modal`, `@ease`, `theme(...)`) is the scale being used, not a new value.
+  const addRawCensusItem = (map, val, file, line) => {
+    if (CENSUS_TOKEN_REF_RE.test(normalizeVal(val))) return;
+    addCensusItem(map, val, file, line);
+  };
   const maskAttrAndQuotes = (str) => {
     let out = "";
     let q = null;
@@ -7658,17 +7665,31 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     for (let k = 0; k < str.length; k++) {
       const ch = str[k];
       if (q) {
-        if (ch === "\\" && k + 1 < str.length) { out += "  "; k++; continue; }
+        if (ch === "\\" && k + 1 < str.length) { out += "__"; k++; continue; }
         if (ch === q) q = null;
-        out += " ";
+        out += "_";
         continue;
       }
-      if (ch === '"' || ch === "'") { q = ch; out += " "; continue; }
-      if (ch === "[") { bDepth++; out += " "; continue; }
-      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += " "; continue; }
-      out += bDepth > 0 ? " " : ch;
+      // Masked with `_`, not spaces: `.A[data-x]:not(...)` stays one compound.
+      if (ch === '"' || ch === "'") { q = ch; out += "_"; continue; }
+      if (ch === "[") { bDepth++; out += "_"; continue; }
+      if (ch === "]") { bDepth = Math.max(0, bDepth - 1); out += "_"; continue; }
+      out += bDepth > 0 ? "_" : ch;
     }
     return out;
+  };
+  // `:global(<selector>)` (Svelte, CSS Modules) compiles to <selector>: `:global(& > code)` is `& > code`.
+  const unwrapGlobal = (str) => {
+    let cur = String(str || "");
+    for (let guard = 0; guard < 32; guard++) {
+      const gm = /:global\s*\(/i.exec(cur);
+      if (!gm) break;
+      const openIdx = gm.index + gm[0].length - 1;
+      const closeIdx = findBalancedCssParenEnd(cur, openIdx);
+      if (closeIdx === -1) break;
+      cur = cur.slice(0, gm.index) + cur.slice(openIdx + 1, closeIdx) + cur.slice(closeIdx + 1);
+    }
+    return cur;
   };
   const maskParensForCombinators = (str) => {
     let out = "";
@@ -7704,7 +7725,8 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const sels = splitCssTopLevel(rawHeader, ",");
     let maxDepth = parentDepth || 1;
     for (const rawSel of sels) {
-      const sel = rawSel.trim();
+      const shown = rawSel.trim();
+      const sel = unwrapGlobal(shown).trim();
       if (!sel) continue;
       const noAttr = maskAttrAndQuotes(sel);
       const noWhere = maskZeroSpecWhere(noAttr);
@@ -7728,7 +7750,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         acc.specificitySpikes.push({
           file: rel,
           line: lineOffset + offsetToLine(cleaned, headerOffset),
-          selector: normalizeVal(sel),
+          selector: normalizeVal(shown),
           hasId,
           depth: effDepth,
         });
@@ -7762,7 +7784,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
 
     if (propLow === "z-index") {
       if (!/^auto$/i.test(val)) {
-        addCensusItem(acc.uniqueZIndexes, val, rel, line);
+        addRawCensusItem(acc.uniqueZIndexes, val, rel, line);
         if (/^-?\d+(?:\.\d+)?$/.test(val)) {
           const n = Number(val);
           if (Math.abs(n) >= 9999) {
@@ -7773,21 +7795,21 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       return;
     }
     if (propLow === "box-shadow") {
-      if (!/^none$/i.test(val)) addCensusItem(acc.uniqueBoxShadows, val, rel, line);
+      if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
       if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
-      addCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
+      addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueDurations, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueDurations, part, rel, line);
       }
     } else if (propLow === "transition-timing-function" || propLow === "animation-timing-function") {
       for (const part of splitCssTopLevel(val, ",")) {
-        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addCensusItem(acc.uniqueTimingFunctions, part, rel, line);
+        if (part && !CENSUS_GLOBAL_KW_RE.test(part)) addRawCensusItem(acc.uniqueTimingFunctions, part, rel, line);
       }
     } else if (propLow === "transition" || propLow === "animation") {
       for (const item of splitCssTopLevel(val, ",")) {
@@ -7797,14 +7819,14 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
             !sawDur &&
             (/^(?:\d+(?:\.\d+)?|\.\d+)(?:ms|s)$/i.test(tok) || /^var\(--[^)]*(?:duration|time|speed)[^)]*\)$/i.test(tok))
           ) {
-            addCensusItem(acc.uniqueDurations, tok, rel, line);
+            addRawCensusItem(acc.uniqueDurations, tok, rel, line);
             sawDur = true;
           } else if (
             /^(?:ease(?:-in(?:-out)?|-out)?|linear|step-start|step-end)$/i.test(tok) ||
             /^(?:cubic-bezier|steps)\s*\(/i.test(tok) ||
             /^var\(--[^)]*(?:ease|timing|curve)[^)]*\)$/i.test(tok)
           ) {
-            addCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
+            addRawCensusItem(acc.uniqueTimingFunctions, tok, rel, line);
           }
         }
       }

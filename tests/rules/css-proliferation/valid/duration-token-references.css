@@ -1,0 +1,11 @@
+/* Six raw durations (<= 8); the three token references are the motion scale in use, not new values. */
+:root { --anim-duration: 200ms; --default-transition-duration: 150ms; --marquee-duration: 5s; }
+.a { transition-duration: 100ms; }
+.b { transition-duration: 150ms; }
+.c { transition-duration: 200ms; }
+.d { transition-duration: 400ms; }
+.e { animation-duration: 1.5s; }
+.f { animation-duration: 5s; }
+.g { transition-duration: var(--anim-duration); }
+.h { transition: opacity var(--default-transition-duration) ease; }
+.i { animation-duration: var(--marquee-duration); }

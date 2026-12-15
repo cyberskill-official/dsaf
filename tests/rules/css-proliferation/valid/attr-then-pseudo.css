@@ -1,0 +1,2 @@
+/* Three compounds: `.Banner[data-title-hidden]:not([data-has-actions])` is one compound, then .BannerIcon, then svg. */
+.Banner[data-title-hidden]:not([data-has-actions]) .BannerIcon svg { display: none; }

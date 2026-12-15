@@ -1,0 +1,2 @@
+/* expect: 1 (four compounds; the attribute and :not() stay inside the first) */
+.Banner[data-title-hidden]:not([data-has-actions]) .BannerContent .BannerIcon svg { display: none; }
