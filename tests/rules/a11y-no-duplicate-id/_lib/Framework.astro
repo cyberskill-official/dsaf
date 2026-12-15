@@ -1,0 +1,12 @@
+---
+// Shared by the component-id fixtures: `id` picks which block is visible and is never rendered.
+interface Props {
+	id: "react" | "svelte";
+}
+const { id } = Astro.props;
+const active = "react";
+---
+
+<div class={active === id ? "contents" : "hidden"}>
+	<slot />
+</div>

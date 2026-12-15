@@ -15234,18 +15234,19 @@ function computeJsTopDeclIds(src, markupCtx, openTags) {
       braceDepth = Math.max(0, braceDepth - 1);
       if (braceDepth === 0 && parenDepth === 0) sawTopBoundary = true;
     } else if (ch === "(") {
+      // The first paren of a top-level statement opens a new declaration: arrow parameters or a concise arrow body
+      // (`const X = () => (...)`), a wrapping call (`meta.story(() => ...)`, `figma.connect(...)`), a parenthesised value.
       if (braceDepth === 0 && parenDepth === 0 && sawTopBoundary) {
-        // Concise arrow body `const X = () => (...)` after `=>`
-        const before = src.slice(Math.max(0, i - 24), i);
-        if (/=>\s*$/.test(before)) {
-          declId++;
-          sawTopBoundary = false;
-        }
+        declId++;
+        sawTopBoundary = false;
       }
       parenDepth++;
     } else if (ch === ")") {
       parenDepth = Math.max(0, parenDepth - 1);
     } else if (ch === ";" && braceDepth === 0 && parenDepth === 0) {
+      sawTopBoundary = true;
+    } else if (ch === "\n" && braceDepth === 0 && parenDepth === 0 && /^[A-Za-z_$@]/.test(src[i + 1] || "") && !/[=,([{+\-*/?:&|.!]\s*$/.test(src.slice(Math.max(0, i - 8), i))) {
+      // ASI (Prettier `semi: false`): a column-0 statement after a complete one starts a new declaration.
       sawTopBoundary = true;
     } else if (ch === "=" && src[i + 1] === ">" && braceDepth === 0 && parenDepth === 0 && sawTopBoundary) {
       // Handle `const X = () => <div...>`
@@ -15267,11 +15268,19 @@ function computeJsTopDeclIds(src, markupCtx, openTags) {
 // `display:none` / `visibility` only; stylesheet- or script-driven hiding is not decided here.
 function a11yInlineRenderState(byBase) {
   const hiddenAttr = byBase.get("hidden");
-  const style = (getStaticStringAttr(byBase.get("style")) || "").toLowerCase();
+  const styleAttr = byBase.get("style");
+  const style = (getStaticStringAttr(styleAttr) || "").toLowerCase();
   const vis = /(?:^|;)\s*visibility\s*:\s*(hidden|collapse|visible)\b/.exec(style);
+  // A literal style object (`style={{ display: "none" }}`, Vue `:style="{ display: 'none' }"`): only a key whose value is
+  // the literal itself counts; `display: open ? "block" : "none"` stays unknown.
+  const obj = styleAttr && styleAttr.isDynamic && typeof styleAttr.expr === "string" && /^\s*\{[\s\S]*\}\s*$/.test(styleAttr.expr) ? styleAttr.expr : "";
+  const objVis = obj ? /[{,]\s*["']?visibility["']?\s*:\s*(["'])(hidden|collapse|visible)\1\s*(?=[,}])/.exec(obj) : null;
   return {
-    displayNone: Boolean(hiddenAttr && !isAttrExplicitlyFalse(hiddenAttr)) || /(?:^|;)\s*display\s*:\s*none\b/.test(style),
-    visibility: vis ? (vis[1] === "visible" ? "visible" : "hidden") : null,
+    displayNone:
+      Boolean(hiddenAttr && !isAttrExplicitlyFalse(hiddenAttr)) ||
+      /(?:^|;)\s*display\s*:\s*none\b/.test(style) ||
+      (obj !== "" && /[{,]\s*["']?display["']?\s*:\s*(["'])none\1\s*(?=[,}])/.test(obj)),
+    visibility: vis ? (vis[1] === "visible" ? "visible" : "hidden") : objVis ? (objVis[2] === "visible" ? "visible" : "hidden") : null,
   };
 }
 
@@ -15534,12 +15543,378 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
   return state;
 }
 
+// Component attribute forwarding (dsaf/a11y-no-duplicate-id, dsaf/a11y-aria-roles). `id` or `role` written on a framework
+// component (`<Framework id="react">`, `<UChatMessage role="user">`) is a prop: it reaches the DOM only if the component
+// renders it. The resolver reads the component's own source when it can find it (a definition in the same file, or a
+// relative / tsconfig-`paths` import of a .tsx/.jsx/.vue/.svelte/.astro file inside the repo) and answers:
+//   true   the source can put the attribute on an element (a spread, `$attrs`, Vue attribute fallthrough, a bound `id=`)
+//   false  the source has markup and none of those, so the attribute never reaches the DOM
+//   null   no source was found (a package, a barrel re-export, a dotted member such as `FormControl.Caption`, auto-imports)
+// ponytail: forwarding is a textual test over the whole component source, so a component that binds the attribute on one
+// branch and not another counts as forwarding, and a spread anywhere counts too. That errs towards reporting.
+const A11Y_COMPONENT_EXTS = [".tsx", ".jsx", ".vue", ".svelte", ".astro", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
+const A11Y_PASCAL_TAG_RE = /^[A-Z][\w$]*$/;
+
+function escapeRegExpA11y(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** JSON with comments and trailing commas (tsconfig.json) -> object, or null. Strings are kept whole (`"@/*"`). */
+function parseJsoncLoose(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      const e = text.indexOf("*/", i + 2);
+      i = e === -1 ? text.length : e + 1;
+    } else out += c;
+  }
+  try {
+    return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+  } catch {
+    return null;
+  }
+}
+
+/** The source text of the top-level declaration of `name` (function or const/let), up to the next column-0 statement. */
+function extractTopLevelComponentDef(text, name) {
+  const esc = escapeRegExpA11y(name);
+  const re = new RegExp(`(?:^|\\n)(?:export[ \\t]+(?:default[ \\t]+)?)?(?:(?:async[ \\t]+)?function[ \\t]*\\*?[ \\t]*${esc}(?![\\w$])|(?:const|let|var)[ \\t]+${esc}(?![\\w$]))`);
+  const m = re.exec(text);
+  if (!m) return null;
+  const start = m.index + (text[m.index] === "\n" ? 1 : 0);
+  const endRe = /\n(?=[^\s})\]])/g;
+  endRe.lastIndex = m.index + m[0].length;
+  const e = endRe.exec(text);
+  return text.slice(start, e ? e.index : text.length);
+}
+
+/** The default-exported component of a JS/TS module, as source text; null when it is not defined in that file. */
+function extractDefaultExportDef(text) {
+  const fn = /(?:^|\n)export[ \t]+default[ \t]+(?:async[ \t]+)?function\b/.exec(text);
+  if (fn) {
+    const start = fn.index + (text[fn.index] === "\n" ? 1 : 0);
+    const endRe = /\n(?=[^\s})\]])/g;
+    endRe.lastIndex = fn.index + fn[0].length;
+    const e = endRe.exec(text);
+    return text.slice(start, e ? e.index : text.length);
+  }
+  const named = /(?:^|\n)export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*(?:\n|$)/.exec(text);
+  return named ? extractTopLevelComponentDef(text, named[1]) : null;
+}
+
+/** Can this component source put `attr` on a DOM element? true / false; null when it has no markup to judge. */
+function componentSourceForwardsAttr(text, attr, kind) {
+  if (!/<\/[A-Za-z]|\/>/.test(text)) return null;
+  const a = escapeRegExpA11y(attr);
+  if (kind === "vue") {
+    // A declared prop is not a fallthrough attribute: it reaches the DOM only through an explicit binding. Anything else
+    // falls through onto the root element unless the component sets `inheritAttrs: false` (then only `$attrs` carries it).
+    const script = (text.match(/<script\b[\s\S]*?<\/script>/gi) || []).join("\n");
+    // (`props.role` read anywhere also proves a declared prop: Vue's props object holds declared props only.)
+    const declaredProp =
+      (/\bdefineProps\b|\bprops\s*:/.test(script) && new RegExp(`(?:^|[\\s{;,])${a}\\??\\s*:`).test(script)) ||
+      new RegExp(`(?<![\\w$.])(?:\\$props|props|_props)\\.${a}(?![\\w$])`).test(text);
+    if (declaredProp) {
+      if (/\buseForwardProps(?:Emits)?\b/.test(script)) return true;
+      if (/\bv-bind\s*=\s*"\s*(?:\$props|props|_props)\s*"|\bv-bind\s*=\s*"\{[^"]*\.\.\.\s*(?:\$props|props|_props)\b(?!\.)/.test(text)) return true;
+    } else {
+      if (/\$attrs\b/.test(text)) return true;
+      if (!/\binheritAttrs\s*:\s*false\b/.test(text)) return true;
+    }
+    return new RegExp(`(?<![\\w$.-])(?::|v-bind:)${a}\\s*=`).test(text);
+  }
+  if (/\{\s*\.\.\./.test(text)) return true; // JSX / Astro / Svelte spread, or an object spread that may feed one
+  if (kind === "svelte" && /\$\$(?:restProps|props)\b/.test(text)) return true;
+  if (new RegExp(`(?<![\\w$.:-])${a}\\s*=\\s*(?:\\{|"[^"]*\\{|'[^']*\\{)`).test(text)) return true; // id={x}, id="a-{x}"
+  if (new RegExp(`(?<![\\w$.-])(?::|v-bind:)${a}\\s*=`).test(text)) return true; // Vue :id="x"
+  if (new RegExp(`<[A-Za-z][\\w.:-]*\\s(?:[^<>]*\\s)?\\{\\s*${a}\\s*\\}`).test(text)) return true; // Svelte / Astro shorthand <div {id}>
+  return false;
+}
+
+function makeComponentForwardResolver({ src, mdxRaw = null, filePath, fileDir }) {
+  const state = { followed: false };
+  const cache = new Map();
+  const isJsLike = /\.(?:[cm]?[jt]sx?|mdx)$/i.test(filePath || "");
+  let roots = null;
+  const repoRoots = () => {
+    if (roots) return roots;
+    roots = { pkg: null, top: null };
+    for (let cur = fileDir, lvl = 0; cur && lvl < 20; lvl++, cur = dirname(cur)) {
+      if (!roots.pkg && existsSync(join(cur, "package.json"))) roots.pkg = cur;
+      if (existsSync(join(cur, ".git"))) {
+        roots.top = cur;
+        break;
+      }
+      if (dirname(cur) === cur) break;
+    }
+    roots.top ||= roots.pkg;
+    return roots;
+  };
+  const inside = (abs) => {
+    const top = repoRoots().top;
+    if (!top) return false;
+    const rel = relative(top, abs);
+    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && !abs.split(/[\\/]/).includes("node_modules");
+  };
+  let aliasList = null; // [{ prefix, suffix, targets: [abs pattern] }] from the nearest tsconfig/jsconfig with `paths`
+  const aliases = () => {
+    if (aliasList) return aliasList;
+    aliasList = [];
+    const stop = repoRoots().top;
+    for (let cur = fileDir, lvl = 0; cur && lvl < 20; lvl++, cur = dirname(cur)) {
+      for (const cfgName of ["tsconfig.json", "jsconfig.json"]) {
+        const cfgPath = join(cur, cfgName);
+        if (!existsSync(cfgPath)) continue;
+        let cfg = null;
+        try {
+          if (lstatSync(cfgPath).size < 256_000) cfg = parseJsoncLoose(readFileSync(cfgPath, "utf8"));
+        } catch {}
+        const paths = cfg?.compilerOptions?.paths;
+        if (paths && typeof paths === "object") {
+          const base = resolve(cur, typeof cfg.compilerOptions.baseUrl === "string" ? cfg.compilerOptions.baseUrl : ".");
+          for (const [pat, targets] of Object.entries(paths)) {
+            if (!Array.isArray(targets)) continue;
+            const star = pat.indexOf("*");
+            aliasList.push({
+              prefix: star === -1 ? pat : pat.slice(0, star),
+              suffix: star === -1 ? "" : pat.slice(star + 1),
+              exact: star === -1,
+              targets: targets.filter((t) => typeof t === "string").map((t) => resolve(base, t)),
+            });
+          }
+          return aliasList;
+        }
+      }
+      if (cur === stop || dirname(cur) === cur) break;
+    }
+    return aliasList;
+  };
+  const resolveSpec = (spec) => {
+    let bases = [];
+    if (/^\.\.?\//.test(spec)) bases = [resolve(fileDir, spec)];
+    else {
+      for (const al of aliases()) {
+        if (al.exact ? spec === al.prefix : spec.startsWith(al.prefix) && spec.endsWith(al.suffix) && spec.length >= al.prefix.length + al.suffix.length) {
+          const mid = al.exact ? "" : spec.slice(al.prefix.length, spec.length - al.suffix.length);
+          bases = al.targets.map((t) => t.replace("*", mid));
+          break;
+        }
+      }
+    }
+    for (const b of bases) {
+      for (const suffix of ["", ...A11Y_COMPONENT_EXTS]) {
+        const cand = b + suffix;
+        if (!/\.(?:[jt]sx?|vue|svelte|astro)$/i.test(cand)) continue;
+        try {
+          if (existsSync(cand) && lstatSync(cand).isFile() && inside(cand)) return cand;
+        } catch {}
+      }
+    }
+    return null;
+  };
+  // MDX blanks its ESM lines out of the scanned text, so they are read from the original file (line-start `import` only).
+  const importSrc = typeof mdxRaw === "string" ? mdxRaw.split("\n").map((l) => (/^import\b/.test(l) ? l : "")).join("\n") : src;
+  const importOf = (name) => {
+    const esc = escapeRegExpA11y(name);
+    const def = new RegExp(`\\bimport\\s+${esc}\\s*(?:,\\s*\\{[^}]*\\})?\\s+from\\s*["']([^"']+)["']`).exec(importSrc);
+    if (def) return { spec: def[1], imported: "default" };
+    const re = /\bimport\s*(?:type\s+)?(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
+    let m;
+    while ((m = re.exec(importSrc)) !== null) {
+      for (const part of m[1].split(",")) {
+        const pm = /^\s*(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+        if (pm && (pm[2] || pm[1]) === name) return { spec: m[2], imported: pm[1] };
+      }
+    }
+    return null;
+  };
+  const lookup = (name, attr) => {
+    if (isJsLike) {
+      const local = extractTopLevelComponentDef(src, name);
+      if (local && !/^(?:export\s+)?import\b/.test(local)) return componentSourceForwardsAttr(local, attr, "jsx");
+    }
+    if (!fileDir) return null;
+    const imp = importOf(name);
+    if (!imp) return null;
+    state.followed = true; // the verdict now depends on another file, found or not
+    const abs = resolveSpec(imp.spec);
+    if (!abs) return null;
+    let text;
+    try {
+      if (lstatSync(abs).size > 256_000) return null;
+      text = stripCommentsPreservingLines(readFileSync(abs, "utf8"), { filePath: abs });
+    } catch {
+      return null;
+    }
+    const kind = /\.vue$/i.test(abs) ? "vue" : /\.svelte$/i.test(abs) ? "svelte" : /\.astro$/i.test(abs) ? "astro" : /\.[jt]sx$/i.test(abs) ? "jsx" : null;
+    if (!kind) return null; // a .ts/.js barrel or helper: the component is somewhere else
+    if (kind !== "jsx") return imp.imported === "default" ? componentSourceForwardsAttr(text, attr, kind) : null;
+    const def = imp.imported === "default" ? extractDefaultExportDef(text) : extractTopLevelComponentDef(text, imp.imported);
+    return def ? componentSourceForwardsAttr(def, attr, "jsx") : null;
+  };
+  state.forwards = (rawTag, attr) => {
+    if (!A11Y_PASCAL_TAG_RE.test(rawTag)) return null;
+    const key = `${rawTag}\u0000${attr}`;
+    if (!cache.has(key)) cache.set(key, lookup(rawTag, attr));
+    return cache.get(key);
+  };
+  return state;
+}
+
+/** A framework component tag (`<Framework>`, `<FormControl.Caption>`), as opposed to a native or custom (kebab) element. */
+function isA11yFrameworkComponent(nd) {
+  return !nd.isNative && nd.tag !== "" && /^[A-Z]/.test(String(nd.rawTag || ""));
+}
+
+// Storybook stories (`*.stories.*`, `*.story.*`) and Figma Code Connect files: each top-level declaration (story export,
+// `figma.connect(...)` call) renders on its own, so document-level checks (duplicate ids, landmark names) are scoped per
+// declaration there. Plain modules keep one scope: module-level constants such as icons can render side by side.
+const A11Y_STORY_FILE_RE = /\.(?:stories|story)\.[cm]?[jt]sx?$/i;
+const A11Y_FIGMA_CONNECT_RE = /\bfigma\.connect\s*\(/;
+
+// dsaf/a11y-no-autofocus: autofocus that is not a page-load focus jump.
+//  - forwarding: the value is the component's own prop (`autoFocus={autoFocus}`, `autoFocus={autoFocus && i === 0}`,
+//    `:autofocus="props.autofocus"`), so the consumer decides, and a hard-coded `autoFocus` at the call site is reported there;
+//  - a just-opened surface: inside a native `<dialog>`, `role="dialog|alertdialog"`, `aria-modal="true"`, a component named
+//    like a dialog, popover, menu, drawer or palette, or the swapped-in branch of an editing/open toggle. Moving focus into
+//    the surface the user just opened is what the APG dialog and menu patterns ask for.
+const A11Y_AUTOFOCUS_PROP_RE = /^\s*(?:(?:props|\$props|this\.props)\.[A-Za-z_$][\w$]*|autoFocus|autofocus)\s*(?:&&[\s\S]*)?$/;
+const A11Y_TRANSIENT_COMPONENT_RE = /(?:Dialog|Modal|Popover|Popup|Dropdown|Drawer|Sheet|Slideover|Menu|Palette|Combobox)$/;
+const A11Y_TRANSIENT_GUARD_RE = /(?:^|[^A-Za-z])(?:is|show|set)?(?:edit|editing|open|opened|show|showing|visible|expanded|renaming|adding|creating)(?:$|[^a-z])/i;
+
+/** The conditional that mounts `nd`, when `nd` is the root element of a `{cond && ...}` or `{cond ? ... : ...}` branch. */
+function a11yBranchGuard(nd, src) {
+  if (!nd.parent) return null;
+  const siblings = nd.parent.children;
+  const k = siblings.indexOf(nd);
+  const prev = k > 0 ? siblings[k - 1] : null;
+  const from = prev ? Math.max(prev.closeEnd, prev.end) : nd.parent.end;
+  const pre = src.slice(Math.max(from, nd.start - 400), nd.start);
+  const and = /\{\s*([^{}]*?)\s*&&\s*\(?\s*$/.exec(pre);
+  if (and) return { kind: "and", cond: and[1].trim(), at: nd.start - pre.length + and.index };
+  const then = /\{\s*([^{}]*?)\s*\?\s*\(?\s*$/.exec(pre);
+  if (then) return { kind: "then", cond: then[1].trim(), at: nd.start - pre.length + then.index };
+  if (prev && prev.branchGuard && prev.branchGuard.kind === "then" && /^\s*\)?\s*:\s*\(?\s*$/.test(pre)) {
+    return { kind: "else", cond: prev.branchGuard.cond, at: prev.branchGuard.at };
+  }
+  return null;
+}
+
+/** Two branch guards that can never both hold: the arms of one ternary, or `x === "a" &&` next to `x === "b" &&`. */
+function a11yGuardsExclusive(g1, g2) {
+  if (!g1 || !g2) return false;
+  if (g1.kind !== "and" && g2.kind !== "and") return g1.at === g2.at && g1.kind !== g2.kind;
+  if (g1.kind === "and" && g2.kind === "and") {
+    const eq = /^([A-Za-z_$][\w$.]*)\s*===?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)$/;
+    const a = eq.exec(g1.cond);
+    const b = eq.exec(g2.cond);
+    return Boolean(a && b && a[1] === b[1] && a[2].slice(1, -1) !== b[2].slice(1, -1) && a[2] !== b[2]);
+  }
+  return false;
+}
+
+/** Branch guards of `nd` and its ancestors (nearest first). */
+function a11yGuardChain(nd) {
+  const out = [];
+  for (let cur = nd; cur; cur = cur.parent) if (cur.branchGuard) out.push(cur.branchGuard);
+  return out;
+}
+
+function a11yInTransientSurface(nd) {
+  for (let cur = nd; cur; cur = cur.parent) {
+    if (cur.isNative) {
+      if (cur.tag === "dialog") return true;
+      const role = (getStaticStringAttr(cur.byBase.get("role")) || "").trim().toLowerCase();
+      if (role === "dialog" || role === "alertdialog") return true;
+      if (isAttrAriaTrue(cur.byBase.get("aria-modal"))) return true;
+    } else if (String(cur.rawTag || "").split(/[.:]/).some((seg) => A11Y_TRANSIENT_COMPONENT_RE.test(seg))) {
+      return true;
+    }
+    const g = cur.branchGuard;
+    if (g && g.kind !== "else" && A11Y_TRANSIENT_GUARD_RE.test(g.cond)) return true;
+  }
+  return false;
+}
+
+/** An inline click handler that only cancels the default action or propagation (`e => { if (...) e.preventDefault() }`). */
+function a11yClickOnlyCancels(attr) {
+  if (!attr || !attr.isDynamic || typeof attr.expr !== "string") return false;
+  const m = /^\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|([A-Za-z_$][\w$]*))\s*=>\s*([\s\S]*)$/.exec(attr.expr);
+  if (!m) return false;
+  const p = escapeRegExpA11y(m[1] || m[2]);
+  let body = m[3];
+  // Drop `if (<condition>)` heads (balanced), then the cancel calls themselves; nothing else may remain.
+  for (let i = body.search(/\bif\s*\(/); i !== -1; i = body.search(/\bif\s*\(/)) {
+    const open = body.indexOf("(", i);
+    const close = findBalancedDelimEndSimple(body, open, "(", ")", false);
+    if (close === -1) return false;
+    body = body.slice(0, i) + body.slice(close + 1);
+  }
+  body = body.replace(new RegExp(`(?<![\\w$.])${p}\\s*\\.\\s*(?:preventDefault|stopPropagation|stopImmediatePropagation)\\s*\\(\\s*\\)`, "g"), "");
+  return /^[\s{};]*$/.test(body) && new RegExp(`(?<![\\w$.])${p}\\s*\\.`).test(m[3]);
+}
+
+// Open Graph image templates: markup handed to satori / takumi (`new ImageResponse(...)`, Next.js `opengraph-image.tsx` /
+// `twitter-image.tsx`, `*.satori.*` / `*.takumi.*`, Nuxt OG Image `OgImage/` components) is rasterised to a PNG and never
+// reaches a browser DOM, so DOM accessibility rules do not apply to it.
+const A11Y_OG_TEMPLATE_FILE_RE = /(?:^|[\\/])(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^\\/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|[\\/])OgImage[\\/][^\\/]+\.vue$/i;
+
+/** [start, end) spans of `new ImageResponse(...)` argument lists. */
+function a11yImageResponseSpans(src) {
+  const spans = [];
+  const re = /\bnew\s+ImageResponse\s*\(/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = findBalancedDelimEndSimple(src, open, "(", ")", true);
+    spans.push([open, close === -1 ? src.length : close]);
+  }
+  return spans;
+}
+
+// dsaf/a11y-landmark-main: an SPA shell (`<div id="root"></div>` plus scripts, `%sveltekit.body%`) is a mount point, not
+// the page: the app mounted into it decides whether a `<main>` exists, so the shell alone is not judged.
+const A11Y_MOUNT_PLACEHOLDER_RE = /%sveltekit\.body%|<!--\s*(?:app-html|ssr-outlet|app)\s*-->|\{\{\s*APP\s*\}\}/g;
+function a11yIsSpaMountShell(body, src) {
+  if (!body || body.closeStart <= body.end) return false;
+  const inner = src.slice(body.end, body.closeStart);
+  let mount = A11Y_MOUNT_PLACEHOLDER_RE.test(inner);
+  A11Y_MOUNT_PLACEHOLDER_RE.lastIndex = 0;
+  const chars = inner.replace(A11Y_MOUNT_PLACEHOLDER_RE, (s) => " ".repeat(s.length)).split("");
+  const mask = (s, e) => {
+    for (let i = Math.max(0, s - body.end); i < Math.min(chars.length, e - body.end); i++) chars[i] = " ";
+  };
+  const stack = [...body.children];
+  while (stack.length > 0) {
+    const ch = stack.pop();
+    if (ch.isNative && /^(?:script|noscript|template|style|link|meta)$/.test(ch.tag)) {
+      mask(ch.start, Math.max(ch.end, ch.closeEnd));
+      continue;
+    }
+    if (!ch.isNative || ch.hasSpread) return false; // a component or spread renders content of its own
+    if (ch.byBase.has("id") && ch.children.length === 0) mount = true;
+    mask(ch.start, ch.end);
+    if (ch.closeEnd > ch.closeStart) mask(ch.closeStart, ch.closeEnd);
+    stack.push(...ch.children);
+  }
+  return mount && chars.join("").trim() === "";
+}
+
 // scanStaticA11yFindings driver: the per-element static a11y checks over the node tree, in document order (inline
 // rules and rule-module element visitors). Updates prevHeadingScope, prevHeadingLevel and hasMainLandmark on a11yScan.
 function checkA11yNodes(a11yScan) {
-  const { allowJsxForFile, braceExprs, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, unknown, visitRuleElement } = a11yScan;
+  const { allowJsxForFile, braceExprs, componentForwards, declScopes, getInnerRawSlice, hasAccessibleChildName, hasAnyDynamicLabelFor, hasDescendant, hasFocusHandler, hasNonEmptyTextOrExpr, isMarkupSfc, labelForDynamicExprs, labelForStaticIds, navNodes, nodes, nonStyleClean, pushA11y, seenIds, storyScoped, unknown, visitRuleElement } = a11yScan;
   for (const nd of nodes) {
-    if (nd.inRawScript || nd.tag === "") continue;
+    if (nd.inRawScript || nd.tag === "" || nd.inOgTemplate) continue;
     const { tag, byBase, hasSpread, isNative } = nd;
     const ariaHiddenAttr = byBase.get("aria-hidden");
     const isAriaHidden = isAttrAriaTrue(ariaHiddenAttr);
@@ -15571,20 +15946,31 @@ function checkA11yNodes(a11yScan) {
     }
 
     // 18. dsaf/a11y-no-duplicate-id
+    // On a framework component `id` is a prop: a component whose source shows it never renders `id` is left out; one whose
+    // source was not found is still compared (most design-system components forward `id`), and the message says so.
+    // In story files the ids are compared per story export, and copies in provably exclusive branches are not duplicates.
     const idAttr = byBase.get("id");
     const staticId = getStaticStringAttr(idAttr);
-    if (staticId !== null && staticId.trim().length > 0) {
+    const idForward = isA11yFrameworkComponent(nd) ? componentForwards(nd.rawTag, "id") : true;
+    if (staticId !== null && staticId.trim().length > 0 && idForward !== false) {
       const cleanId = staticId.trim();
-      const prevIdNode = seenIds.get(cleanId);
+      const idKey = storyScoped ? `${declScopes.get(nd.start) ?? 0}\u0000${cleanId}` : cleanId;
+      const prevIdNodes = seenIds.get(idKey) || [];
+      const guards = a11yGuardChain(nd);
+      const prevIdNode = prevIdNodes.find((p) => !a11yGuardChain(p).some((g1) => guards.some((g2) => a11yGuardsExclusive(g1, g2))));
       if (prevIdNode) {
+        const unresolved = [nd, prevIdNode].find((x) => isA11yFrameworkComponent(x) && x.idForward === null);
         pushA11y(
           nd,
           "dsaf/a11y-no-duplicate-id",
-          `Duplicate static \`id="${cleanId}"\` (first declared at line ${offsetToLine(nonStyleClean, prevIdNode.start)}).`,
+          `Duplicate static \`id="${cleanId}"\` (first declared at line ${offsetToLine(nonStyleClean, prevIdNode.start)}).` +
+            (unresolved ? ` \`<${unresolved.rawTag}>\` is a component whose source DSAF could not read, so this is a duplicate DOM id if it renders \`id\` on an element.` : ""),
           idAttr.offset
         );
       } else {
-        seenIds.set(cleanId, nd);
+        nd.idForward = idForward;
+        prevIdNodes.push(nd);
+        seenIds.set(idKey, prevIdNodes);
       }
     }
 
@@ -15611,7 +15997,8 @@ function checkA11yNodes(a11yScan) {
     // 9. dsaf/a11y-no-autofocus
     const autoFocusAttr = byBase.get("autofocus");
     if (autoFocusAttr && !(isAttrExplicitlyFalse(autoFocusAttr) && !(isMarkupSfc && autoFocusAttr.kind === "string"))) {
-      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr))) {
+      const forwardsOwnProp = autoFocusAttr.isDynamic && typeof autoFocusAttr.expr === "string" && A11Y_AUTOFOCUS_PROP_RE.test(autoFocusAttr.expr);
+      if (!(autoFocusAttr.isDynamic && /^false$/i.test(autoFocusAttr.expr)) && !forwardsOwnProp && !a11yInTransientSurface(nd)) {
         pushA11y(
           nd,
           "dsaf/a11y-no-autofocus",
@@ -15623,7 +16010,8 @@ function checkA11yNodes(a11yScan) {
 
     // 10. dsaf/a11y-aria-roles
     // An empty role is ignored by browsers; a token list is valid when at least one token is (fallback roles).
-    if (roleAttr && staticRoleRaw !== null && !notRendered) {
+    // On a framework component `role` is a prop (`<UChatMessage role="assistant">`): judged only when its source forwards it.
+    if (roleAttr && staticRoleRaw !== null && !notRendered && (!isA11yFrameworkComponent(nd) || componentForwards(nd.rawTag, "role") === true)) {
       if (roleTokens.length > 0 && !primaryRole && !roleTokens.some((rt) => A11Y_EXTENSION_ARIA_ROLE_RE.test(rt))) {
         pushA11y(
           nd,
@@ -15803,7 +16191,8 @@ function checkA11yNodes(a11yScan) {
 
     // 6. dsaf/a11y-click-events-have-key-events
     if (A11Y_NON_INTERACTIVE_TAGS.has(tag) && !hasSpread && !isAriaHidden && !isPresRole) {
-      const hasClick = Boolean(byBase.get("onclick"));
+      // A handler that only cancels navigation or propagation (`e => { if (...) e.preventDefault() }`) activates nothing.
+      const hasClick = Boolean(byBase.get("onclick")) && !a11yClickOnlyCancels(byBase.get("onclick"));
       if (hasClick) {
         const hasKey = Boolean(byBase.get("onkeydown") || byBase.get("onkeyup") || byBase.get("onkeypress"));
         if (!hasKey) {
@@ -16124,7 +16513,40 @@ function isDocumentTitleFrameworkSupplied({ docHeadNode, nonStyleClean, isHtmlDo
   return checkStrippedTextOrExpr(chars.join(""));
 }
 
-function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null }) {
+// dsaf/a11y-landmark-unique over one page's `<nav>` landmarks: flag the first unlabelled-or-duplicate one after the first.
+function reportNavLandmarkNames(navNodes, pushA11y) {
+  if (navNodes.length > 1) {
+    const seenNavLabels = new Set();
+    let flaggedNav = false;
+    for (const nav of navNodes) {
+      const lblAttr = nav.byBase.get("aria-label");
+      const lblByAttr = nav.byBase.get("aria-labelledby");
+      if (lblAttr?.isDynamic || lblByAttr?.isDynamic) continue;
+      const lbl = getStaticStringAttr(lblAttr);
+      const lblBy = getStaticStringAttr(lblByAttr);
+      const nameKey = lbl && lbl.trim() ? `l:${lbl.trim().toLowerCase()}` : lblBy && lblBy.trim() ? `id:${lblBy.trim()}` : "";
+      if (!nameKey || seenNavLabels.has(nameKey)) {
+        if (!flaggedNav) {
+          // Flag the 2nd+ unlabeled/duplicate navigation landmark
+          if (!nameKey && seenNavLabels.size === 0 && nav === navNodes[0]) {
+            seenNavLabels.add("");
+            continue;
+          }
+          pushA11y(
+            nav,
+            "dsaf/a11y-landmark-unique",
+            "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names."
+          );
+          flaggedNav = true;
+        }
+      } else {
+        seenNavLabels.add(nameKey);
+      }
+    }
+  }
+}
+
+function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null }) {
   const rawOpenTags = markupCtx?.openTags || [];
   if (rawOpenTags.length === 0) return;
   let openTags = rawOpenTags;
@@ -16293,6 +16715,16 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
+  // Conditional mounting (`{cond && <x/>}`, `{cond ? <a/> : <b/>}`), in document order so an else arm can see its then arm.
+  if (braceExprs || allowJsxForFile) {
+    for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
+  }
+  // Open Graph image templates are rasterised, never rendered as DOM (see A11Y_OG_TEMPLATE_FILE_RE).
+  if (A11Y_OG_TEMPLATE_FILE_RE.test(filePath || "")) return false;
+  if (allowJsxForFile && nonStyleClean.includes("ImageResponse")) {
+    const ogSpans = a11yImageResponseSpans(nonStyleClean);
+    for (const nd of nodes) if (ogSpans.some(([a, b]) => nd.start > a && nd.start < b)) nd.inOgTemplate = true;
+  }
 
   // Helper: check if subtree has accessible text, dynamic {expr}/{{expr}}, or accessible child
   const getInnerRawSlice = (nd) => (nd.isVoid || nd.closeStart <= nd.end ? "" : nonStyleClean.slice(nd.end, nd.closeStart));
@@ -16451,7 +16883,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
 
   const visitRuleElement = elementVisitor({ filePath, findings, lineOf: (offset) => offsetToLine(nonStyleClean, offset), hasTextContent: hasNonEmptyTextOrExpr });
   const seenIds = new Map();
-  const declScopes = !isMarkupSfc && headingCandidateCount >= 2 ? computeJsTopDeclIds(nonStyleClean, markupCtx, openTags) : null;
+  const storyScoped = !isMarkupSfc && (A11Y_STORY_FILE_RE.test(filePath || "") || A11Y_FIGMA_CONNECT_RE.test(nonStyleClean));
+  const declScopes = !isMarkupSfc && (headingCandidateCount >= 2 || storyScoped) ? computeJsTopDeclIds(nonStyleClean, markupCtx, openTags) : null;
+  const componentResolver = makeComponentForwardResolver({ src: nonStyleClean, mdxRaw, filePath, fileDir: follow ? fileDir : null });
 
   let docHtmlNode = null;
   let docHeadNode = null;
@@ -16468,6 +16902,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   const a11yScan = {
     allowJsxForFile,
     braceExprs,
+    componentForwards: componentResolver.forwards,
     declScopes,
     getInnerRawSlice,
     hasAccessibleChildName,
@@ -16483,6 +16918,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     nonStyleClean,
     pushA11y,
     seenIds,
+    storyScoped,
     unknown,
     visitRuleElement,
     prevHeadingScope: null,
@@ -16503,7 +16939,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   }
 
   // 25. dsaf/a11y-landmark-unique
-  if (docHtmlNode && !docHtmlNode.hasSpread && !a11yScan.hasMainLandmark) {
+  if (docHtmlNode && !docHtmlNode.hasSpread && !a11yScan.hasMainLandmark && !(isHtmlDocFile && a11yIsSpaMountShell(docBodyNode, nonStyleClean))) {
     const bodyHasDynChildren =
       docBodyNode &&
       ((braceExprs || allowJsxForFile) && /\{[^}]*[A-Za-z0-9_$][^}]*\}/.test(getInnerRawSlice(docBodyNode)) ||
@@ -16520,36 +16956,15 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       });
     }
   }
-  if (navNodes.length > 1) {
-    const seenNavLabels = new Set();
-    let flaggedNav = false;
-    for (const nav of navNodes) {
-      const lblAttr = nav.byBase.get("aria-label");
-      const lblByAttr = nav.byBase.get("aria-labelledby");
-      if (lblAttr?.isDynamic || lblByAttr?.isDynamic) continue;
-      const lbl = getStaticStringAttr(lblAttr);
-      const lblBy = getStaticStringAttr(lblByAttr);
-      const nameKey = lbl && lbl.trim() ? `l:${lbl.trim().toLowerCase()}` : lblBy && lblBy.trim() ? `id:${lblBy.trim()}` : "";
-      if (!nameKey || seenNavLabels.has(nameKey)) {
-        if (!flaggedNav) {
-          // Flag the 2nd+ unlabeled/duplicate navigation landmark
-          if (!nameKey && seenNavLabels.size === 0 && nav === navNodes[0]) {
-            seenNavLabels.add("");
-            continue;
-          }
-          pushA11y(
-            nav,
-            "dsaf/a11y-landmark-unique",
-            "Multiple `<nav>` landmarks require unique `aria-label` or `aria-labelledby` names."
-          );
-          flaggedNav = true;
-        }
-      } else {
-        seenNavLabels.add(nameKey);
-      }
-    }
+  // In story files each story export is its own page, so navigation landmarks are compared per export.
+  const navGroups = new Map();
+  for (const nav of navNodes) {
+    const key = storyScoped ? declScopes.get(nav.start) ?? 0 : 0;
+    if (!navGroups.has(key)) navGroups.set(key, []);
+    navGroups.get(key).push(nav);
   }
-  return Boolean(refResolver && refResolver.followed);
+  for (const group of navGroups.values()) reportNavLandmarkNames(group, pushA11y);
+  return Boolean((refResolver && refResolver.followed) || componentResolver.followed);
 }
 
 // B7: Lit `html\`...\`` templates are markup. Returns one projection per template (nested ones included) in the Vue
@@ -16740,7 +17155,8 @@ function scanDialectContent(raw, filePath, options, ext) {
   const less = ext === ".less" ? projectLessAsScss(raw, { blankVarDefs: true }) : null;
   const text = less ? less.text : ext === ".mdx" ? projectMdxAsAstro(raw) : String(raw || "");
   const alias = `${filePath}${DIALECT_SCAN_EXT.get(ext)}`;
-  const res = scanUiContent(text, alias, options);
+  // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
+  const res = scanUiContent(text, alias, ext === ".mdx" ? { ...options, mdxRaw: String(raw || "") } : options);
   for (const key of ["active", "waived", "unusedIgnores"]) {
     for (const f of Array.isArray(res[key]) ? res[key] : []) {
       if (!f || typeof f !== "object") continue;
@@ -22944,6 +23360,7 @@ function scanMarkupWave1AndA11y(ctx) {
         fileDir: options.fileDir || null,
         follow: !options.litProjection, // a Lit projection has lost the script around the template
         unknown: unknownByRule,
+        mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
       });
       colLastLine = 0;
       findings.push(...a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex)));
