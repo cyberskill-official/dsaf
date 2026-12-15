@@ -54,7 +54,7 @@ function safeReadJson(filePath) {
   const txt = safeReadText(filePath);
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    return JSON.parse(txt.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
@@ -64,7 +64,7 @@ export function hasDesignTokenEvidence(raw) {
   if (!raw || typeof raw !== "string") return { dtcg: false, valid: false };
   let parsed;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch {
     return { dtcg: false, valid: false };
   }
@@ -786,7 +786,7 @@ export function extractWorkspaceGlobsFromRoot(readFn) {
   let rootPkg = null;
   if (pkgRaw) {
     try {
-      rootPkg = JSON.parse(pkgRaw);
+      rootPkg = JSON.parse(pkgRaw.replace(/^\uFEFF/, ""));
     } catch {}
   }
   const pkgWsGlobs = Array.isArray(rootPkg?.workspaces)
@@ -812,7 +812,7 @@ export function analyzeDirectory(inputDir, options = {}) {
     const txt = readText(filePath, 250_000);
     if (!txt) return null;
     try {
-      return JSON.parse(txt);
+      return JSON.parse(txt.replace(/^\uFEFF/, ""));
     } catch {
       return null;
     }

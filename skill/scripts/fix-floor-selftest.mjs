@@ -3665,8 +3665,11 @@ export function runSelfTest({
       mkdirSync(join(r1ZeroCap, ".git"), { recursive: true });
       const bigPadLine = `/* ${"x".repeat(1_000_100)} */\n`;
       writeFileSync(join(r1ZeroCap, "big.css"), `.hero { width: 100vw; }\n${bigPadLine.repeat(10)}`);
-      const r1ZeroPlan = planFloorFixes(r1ZeroCap, { dsCss: false, maxFileBytes: 0 });
+      const r1ZeroPlan = planFloorFixes(r1ZeroCap, { dsCss: false, maxFileBytes: 0, fileTimeoutMs: 60_000 });
       assert.equal(r1ZeroPlan.filesPlanned, 1, "C-20: maxFileBytes=0 must disable size cap in planFloorFixes");
+      const r1ZeroApplied = applyFloorFixes(r1ZeroCap, { dryRun: false, dsCss: false, maxFileBytes: 0, fileTimeoutMs: 60_000 });
+      assert.equal(r1ZeroApplied.filesModified, 1, "CI-2: applyFloorFixes must forward fileTimeoutMs and fix >10MB file");
+      assert.equal(r1ZeroApplied.afterFloor, 0, "CI-2: fixed >10MB file must yield afterFloor=0");
 
       // C-21 / #23-5: hardlinked second file aborts preflight before modifying first file
       const r1HlDir = join(scratch, "r1-hardlink-atomic");
@@ -3885,6 +3888,24 @@ export function runSelfTest({
           'export const Row5 = () => <><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both1</button><button type="button" className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2">both2</button></>;',
           "C3-05 clean control: two naked buttons on same line are both fixed"
         );
+      }
+
+      // C4-05: UTF-8 BOM-prefixed .dsaf/rules.json parses cleanly in findRulesContexts
+      {
+        const c405Dir = join(scratch, "c4-05-bom-rules");
+        mkdirSync(join(c405Dir, ".git"), { recursive: true });
+        mkdirSync(join(c405Dir, ".dsaf"), { recursive: true });
+        writeFileSync(join(c405Dir, ".dsaf/rules.json"), `\uFEFF${JSON.stringify({ protectedFiles: ["protected.css"] })}`);
+        writeFileSync(join(c405Dir, "protected.css"), ".p { width: 100vw; }\n");
+        writeFileSync(join(c405Dir, "app.css"), ".a { width: 100vw; }\n");
+        const c405Plan = planFloorFixes(c405Dir, { dsCss: false });
+        assert.equal(c405Plan.protectedSkipped.length, 1, "C4-05: BOM .dsaf/rules.json must protect protected.css");
+        assert.equal(c405Plan.filesPlanned, 1, "C4-05: BOM .dsaf/rules.json must allow planning app.css");
+        const c405Applied = applyFloorFixes(c405Dir, { dryRun: false, dsCss: false });
+        assert.equal(c405Applied.filesModified, 1);
+        assert.equal(readFileSync(join(c405Dir, "protected.css"), "utf8"), ".p { width: 100vw; }\n");
+        writeFileSync(join(c405Dir, ".dsaf/rules.json"), "\uFEFF{broken");
+        assert.throws(() => planFloorFixes(c405Dir, { dsCss: false }), /Invalid JSON/, "C4-05 control: malformed BOM rules.json must still error");
       }
     }
 

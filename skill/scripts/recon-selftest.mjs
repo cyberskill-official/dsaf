@@ -1365,6 +1365,38 @@ export function runSelfTest({
       const reconBadFlag = spawnSync(process.execPath, [reconCli, `--bad\x1b[31mflag`], { encoding: "utf8" });
       assert.equal(reconBadFlag.status, 2);
       assert.equal(reconBadFlag.stderr.includes("\x1b"), false, "C2-26: recon parseArgs error must escape ANSI");
+
+      // C4-05: UTF-8 BOM-prefixed JSON files (package.json, workspace package.json, DTCG tokens) parse cleanly
+      assert.equal(
+        hasDesignTokenEvidence(`\uFEFF${JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })}`).valid,
+        true,
+        "C4-05: hasDesignTokenEvidence must accept UTF-8 BOM DTCG JSON"
+      );
+      assert.equal(
+        hasDesignTokenEvidence("\uFEFF{bad").valid,
+        false,
+        "C4-05 control: malformed BOM JSON must remain invalid"
+      );
+      const bomReconRes = mk("r4-c405-bom", {
+        "package.json": `\uFEFF${JSON.stringify({
+          name: "@acme/ui",
+          exports: "./index.js",
+          workspaces: ["packages/*"],
+          dependencies: { "@supabase/supabase-js": "^2.0.0" },
+        })}`,
+        "packages/btn/package.json": `\uFEFF${JSON.stringify({ name: "@acme/btn", exports: "./index.js" })}`,
+        "tokens/c.tokens.json": `\uFEFF${JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } })}`,
+      });
+      assert.equal(bomReconRes.recommendedMode, "S", "C4-05: BOM package.json + tokens must classify Mode S");
+      assert.equal(bomReconRes.counts.tokenJsonFiles, 1, "C4-05: BOM token JSON must be counted");
+      assert.equal(bomReconRes.counts.packages, 2, "C4-05: BOM workspaces package.json must resolve workspace packages");
+      assert.equal(bomReconRes.t2MockRequired, true, "C4-05: BOM package.json cloud SDK deps must enable t2MockRequired");
+      const bomBadRes = mk("r4-c405-bom-bad", {
+        "package.json": "\uFEFF{not-json",
+        "tokens/bad.tokens.json": "\uFEFF{not-json",
+      });
+      assert.equal(bomBadRes.recommendedMode, "P", "C4-05 control: malformed BOM JSON falls back safely to Mode P");
+      assert.equal(bomBadRes.counts.tokenJsonFiles, 0, "C4-05 control: malformed BOM token JSON is not counted");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

@@ -132,7 +132,7 @@ function readOne(file) {
   if (st.size > 262_144) fail(file, `exceeds 256 KiB size limit (${st.size} bytes)`);
   let json;
   try {
-    json = JSON.parse(readFileSync(file, "utf8"));
+    json = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch (err) {
     fail(file, `cannot be read as JSON (${err.message})`);
   }
@@ -1200,6 +1200,37 @@ function runSelfTest() {
       const subSources = lockSourcesOf(subEff);
       assert.ok(subSources?.gateVendored?.includes(rootCfg.path), "S2-18: lockSources preserves fallbackDir lock source");
       assert.ok(subSources?.profile?.includes(subEff.path), "S2-18: lockSources preserves scoped config lock source");
+    }
+
+    // S4-14: UTF-8 BOM in dsaf.config.json and extended parent configs parses cleanly; malformed BOM JSON still fails
+    {
+      const bomRoot = join(root, "repo/s4-bom");
+      const bomParent = join(root, "repo/s4-bom-parent");
+      mkdirSync(bomRoot, { recursive: true });
+      mkdirSync(bomParent, { recursive: true });
+      const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+      writeFileSync(
+        join(bomParent, "dsaf.config.json"),
+        Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ profile: "strict", trustVendoredMarkers: true, locked: ["profile", "trustVendoredMarkers"] }))])
+      );
+      writeFileSync(
+        join(bomRoot, "dsaf.config.json"),
+        Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ extends: "../s4-bom-parent", lowerStoryFloor: true, locked: ["lowerStoryFloor"] }))])
+      );
+      const bomCfg = loadConfig(bomRoot);
+      assert.equal(bomCfg.profile, "strict", "S4-14: BOM parent config profile preserved");
+      assert.equal(bomCfg.trustVendoredMarkers, true, "S4-14: BOM parent config trustVendoredMarkers preserved");
+      assert.equal(bomCfg.lowerStoryFloor, true, "S4-14: BOM child config lowerStoryFloor preserved");
+      assert.deepEqual(bomCfg.locked, ["lowerStoryFloor", "profile", "trustVendoredMarkers"], "S4-14: BOM locked keys merged");
+      const bomSources = lockSourcesOf(bomCfg);
+      assert.ok(bomSources?.profile?.some((p) => p.endsWith("s4-bom-parent/dsaf.config.json") || p.endsWith("s4-bom-parent\\dsaf.config.json")));
+      const bomEff = loadEffectiveConfig(bomRoot);
+      assert.equal(lockSourcesOf(withLockSources({ ...bomEff }, bomEff))?.lowerStoryFloor?.[0], bomEff.path, "S4-03/S4-14: withLockSources preserves non-enumerable lockSources");
+      assert.equal(Object.keys(withLockSources({ ...bomEff }, bomEff)).includes("lockSources"), false);
+      const badBomDir = join(root, "repo/s4-bom-bad");
+      mkdirSync(badBomDir, { recursive: true });
+      writeFileSync(join(badBomDir, "dsaf.config.json"), Buffer.concat([utf8Bom, Buffer.from("{not-json")]));
+      assert.throws(() => loadConfig(badBomDir), /cannot be read as JSON/, "S4-14: malformed JSON after BOM still fails closed");
     }
 
     if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {

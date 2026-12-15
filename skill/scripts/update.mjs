@@ -388,11 +388,11 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
   const out = [];
   for (const { code, comment, eol } of entries) {
     let nextCode = code.replace(
-      /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'#&|]|$)|$)/g,
+      /(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(\/[A-Za-z0-9._/-]+)?@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, sub, ref) => (isOlderSemver(ref, targetVersion) ? `cyberskill-official/dsaf${sub || ""}@v${targetVersion}` : full)
     );
     nextCode = nextCode.replace(
-      /(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'#&|]|$)|$)/g,
+      /(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=[\s"'\\#,;:)\]}\`&|]|\.(?:[\s,;:)\]}\`"'\\#&|]|$)|$)/g,
       (full, ref) => (isOlderSemver(ref, targetVersion) ? `@cyberskill/dsaf@${targetVersion}` : full)
     );
     out.push(nextCode + comment + eol);
@@ -457,10 +457,10 @@ function collectWorkflowTargets(absTarget) {
     }
     const raw = readBoundedUtf8(full, rel);
     const codeOnly = stripYamlComments(raw);
-    const actionRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@([^\s"'#,;:)\]}\`&|]+)/g)]
+    const actionRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@([^\s"'\\#,;:)\]}\`&|]+)/g)]
       .map((m) => stripWorkflowRefDelims(m[1]))
       .filter(Boolean);
-    const npmRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([^\s"'#,;:)\]}\`&|]+)/g)]
+    const npmRefs = [...codeOnly.matchAll(/(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf@([^\s"'\\#,;:)\]}\`&|]+)/g)]
       .map((m) => stripWorkflowRefDelims(m[1]))
       .filter(Boolean);
     const refs = [...actionRefs, ...npmRefs];

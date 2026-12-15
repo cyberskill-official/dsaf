@@ -2520,8 +2520,16 @@ export function auditDesignMd(targetPath, opts = {}) {
   }
   const cvdCheck = evaluateCvdPaletteDistinctness(cvdInputs);
 
+  const canonForDisplay = (p) => {
+    const absP = resolve(p);
+    try {
+      return (realpathSync.native || realpathSync)(absP);
+    } catch {
+      return absP;
+    }
+  };
   const displayFile = opts.rootDir
-    ? relative(resolve(opts.rootDir), fileAbs).replace(/\\/g, "/") || basename(fileAbs)
+    ? relative(canonForDisplay(opts.rootDir), canonForDisplay(fileAbs)).replace(/\\/g, "/") || basename(fileAbs)
     : fileAbs;
 
   const findings = [];

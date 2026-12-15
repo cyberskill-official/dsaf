@@ -19,7 +19,7 @@ import { parseArgs } from "node:util";
 import { parseDesignMd } from "./audit-design-md.mjs";
 import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
-import { discoverRepoHookContext } from "./dsaf-hook.mjs";
+import { decodeSourceBytes, discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
 import { MODULE_RULES, activeCustomCatalogRules, attachCustomCatalog, catalogEntryOf, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { loadConfig } from "./config.mjs";
@@ -290,7 +290,8 @@ function safeReadTextWithinRoot(rootAbs, rootReal, relOrAbs, maxBytes = 250_000)
     if (!isWithinRootDir(rootReal, real)) return null;
     const st = statSync(real);
     if (!st.isFile() || st.size > maxBytes) return null;
-    return readFileSync(real, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(real));
+    return typeof decoded === "string" ? decoded.replace(/^\uFEFF/, "") : null;
   } catch {
     return null;
   }
@@ -1253,14 +1254,17 @@ export function auditComponentParity(rootDir, opts = {}) {
     for (const item of opts.precollectedFiles) {
       const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
       if (!abs) continue;
-      const relRaw = relative(absRoot, abs);
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(abs);
+      if (!real || !isWithinRootDir(rootReal, real)) continue;
+      let relRaw = relative(absRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        relRaw = relative(rootReal, real);
+      }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
       const rel = relRaw.replace(/\\/g, "/");
       const segs = rel.split("/");
       if (segs.length > 9) continue;
       if (segs.slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
-      const real = (typeof item === "object" && item?.real) || safeRealStrict(abs);
-      if (!real || !isWithinRootDir(rootReal, real)) continue;
       try {
         if (!statSync(real).isFile()) continue;
       } catch {
@@ -1487,7 +1491,9 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
           const fpReal = (realpathSync.native || realpathSync)(fp);
           if (!isWithinRootDir(rootReal, fpReal)) return null;
-          return JSON.parse(readFileSync(fpReal, "utf8").replace(/^\uFEFF/, ""));
+          const decoded = decodeSourceBytes(readFileSync(fpReal));
+          if (typeof decoded !== "string") return null;
+          return JSON.parse(decoded.replace(/^\uFEFF/, ""));
         } catch {
           return null;
         }
@@ -1572,14 +1578,24 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
     for (const item of precollectedFiles) {
       const abs = typeof item === "string" ? resolve(absRoot, item) : item?.abs || item?.full;
       if (!abs) continue;
-      const rel = relative(absRoot, abs).replace(/\\/g, "/");
+      const real = (typeof item === "object" && item?.real) || safeRealStrict(abs);
+      if (!real || !isWithinRootDir(rootReal, real)) continue;
+      let relRaw = relative(absRoot, abs);
+      if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) {
+        relRaw = relative(rootReal, real);
+      }
+      const rel = relRaw.replace(/\\/g, "/");
+      const realRel = relative(rootReal, real).replace(/\\/g, "/");
       if (
         rel &&
+        rel !== "." &&
+        rel !== ".." &&
         !rel.startsWith("../") &&
         !isAbsolute(rel) &&
         !/(?:^|\/)node_modules\//.test(rel) &&
+        !/(?:^|\/)node_modules\//.test(realRel) &&
         routeRe.test(rel) &&
-        isSafeRegularFileWithinRoot(absRoot, rootReal, abs)
+        isSafeRegularFileWithinRoot(absRoot, rootReal, rel)
       ) {
         return rel;
       }

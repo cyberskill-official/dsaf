@@ -600,6 +600,90 @@ export function runSelfTest({
       assert.equal(bomClean.findings.length, 0);
     }
 
+    // 12. Round 4 Audit Fixes: S4-12 (symlinked rootDir + canonical precollectedFiles), S4-19 (UTF-16 LE/BE)
+    {
+      const dirSymType = process.platform === "win32" ? "junction" : "dir";
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S4-12
+      const s412Real = join(scratch, "s412-real");
+      const s412Sym = join(scratch, "s412-sym");
+      const s412Out = join(scratch, "s412-outside");
+      mkdirSync(join(s412Real, "src/components"), { recursive: true });
+      mkdirSync(join(s412Real, "app/llms.txt"), { recursive: true });
+      mkdirSync(join(s412Out, "src/components"), { recursive: true });
+      mkdirSync(join(s412Out, "app/llms.txt"), { recursive: true });
+      const btnAbs = join(s412Real, "src/components/Button.tsx");
+      const routeAbs = join(s412Real, "app/llms.txt/route.ts");
+      writeFileSync(btnAbs, "export const Button = () => <button />;\n");
+      writeFileSync(routeAbs, "export function GET() { return new Response('ok'); }\n");
+      writeFileSync(join(s412Out, "src/components/Evil.tsx"), "export const Evil = () => <div />;\n");
+      writeFileSync(join(s412Out, "app/llms.txt/route.ts"), "export function GET() { return new Response('evil'); }\n");
+
+      let s412SymOk = true;
+      try {
+        symlinkSync(s412Real, s412Sym, dirSymType);
+      } catch (err) {
+        if (process.platform === "win32" && err?.code === "EPERM") s412SymOk = false;
+        else throw err;
+      }
+      if (s412SymOk) {
+        const s412RealCanon = safeReal(s412Real);
+        const btnReal = join(s412RealCanon, "src/components/Button.tsx");
+        const routeReal = join(s412RealCanon, "app/llms.txt/route.ts");
+        const canonPre = [
+          { abs: btnReal, real: btnReal },
+          { abs: routeReal, real: routeReal },
+        ];
+        const parityRes = auditComponentParity(s412Sym, { mode: "S", precollectedFiles: canonPre });
+        assert.equal(parityRes.totalComponents, 1, "S4-12: symlinked rootDir with canonical precollectedFiles must keep Button.tsx");
+        assert.equal(parityRes.components[0]?.parity?.aiManifest, true);
+        const llmsRes = checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: canonPre });
+        assert.equal(llmsRes.present, true, "S4-12: symlinked rootDir with canonical precollectedFiles must detect llms route");
+        assert.equal(auditComponentParity(s412Sym, { mode: "S", precollectedFiles: [btnReal, routeReal] }).totalComponents, 1);
+        assert.equal(checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: [btnReal, routeReal] }).present, true);
+
+        // Clean negative control: escaping outside files in precollectedFiles remain rejected
+        const escPre = [
+          { abs: join(s412Out, "src/components/Evil.tsx"), real: join(s412Out, "src/components/Evil.tsx") },
+          { abs: join(s412Out, "app/llms.txt/route.ts"), real: join(s412Out, "app/llms.txt/route.ts") },
+        ];
+        assert.equal(auditComponentParity(s412Sym, { mode: "S", precollectedFiles: escPre }).totalComponents, 0, "S4-12 control: escaping component rejected");
+        assert.equal(checkLlmsTxt(s412Sym, { mode: "S", precollectedFiles: escPre }).present, false, "S4-12 control: escaping llms route rejected");
+      }
+
+      // S4-19: UTF-16 LE/BE BOM DESIGN.md + locales in buildDsManifest, auditComponentParity, auditBilingualParity
+      const s419Repo = join(scratch, "s419-utf16");
+      mkdirSync(join(s419Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s419Repo, "locales/en"), { recursive: true });
+      mkdirSync(join(s419Repo, "locales/zh"), { recursive: true });
+      writeFileSync(join(s419Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(
+        join(s419Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Colors\n- primary: #1d4ed8\n\n## Components\n- Button\n")
+      );
+      writeFileSync(join(s419Repo, "locales/en/common.json"), toUtf16BeBom(JSON.stringify({ ok: "OK", extra: "Extra" })));
+      writeFileSync(join(s419Repo, "locales/zh/common.json"), toUtf16LeBom(JSON.stringify({ ok: "好" })));
+
+      const manUtf16 = buildDsManifest(s419Repo);
+      assert.equal(manUtf16.designMd.colors.count, 1, "S4-19: UTF-16 LE BOM DESIGN.md colors must be parsed in buildDsManifest");
+      const parityUtf16 = auditComponentParity(s419Repo, { mode: "S" });
+      assert.equal(parityUtf16.components[0]?.parity?.docs, true, "S4-19: UTF-16 LE BOM DESIGN.md Button docs must match");
+      const biUtf16 = auditBilingualParity(s419Repo);
+      assert.equal(biUtf16.applicable, true, "S4-19: UTF-16 BE/LE locale JSONs must decode in auditBilingualParity");
+      assert.deepEqual(biUtf16.missingKeys.zh, ["common.extra"]);
+
+      // Clean control: binary DESIGN.md / locale does not crash
+      writeFileSync(join(s419Repo, "DESIGN.md"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
+      const manBin = buildDsManifest(s419Repo);
+      assert.equal(manBin.designMd.colors.count, 0, "S4-19 control: binary DESIGN.md ignored cleanly");
+    }
+
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);
     return 0;
   } finally {

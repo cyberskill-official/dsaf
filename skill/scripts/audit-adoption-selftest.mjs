@@ -1483,4 +1483,111 @@ function runHardeningR1SelfTest(scratch, {
     assert.equal(s314Rep.waivedFindings[0].demotedBy, "vendored:@generated");
     assert.equal(s314Rep.filesScanned.vendored?.[0]?.findings, 0, "S3-14 control: filesScanned.vendored[].findings counts only active demotions");
   }
+
+  // Round 4 Audit Fixes: S4-10, S4-18
+  {
+    const r4Dir = join(scratch, "r4-adp-fixes");
+
+    // S4-10: CLI loadWaivers merges customRules across root dsaf.config.json, scoped local config, and --config
+    const s410Dir = join(r4Dir, "s410-custom-waiver");
+    mkdirSync(join(s410Dir, ".git"), { recursive: true });
+    write(
+      s410Dir,
+      "dsaf.config.json",
+      JSON.stringify({
+        customRules: [
+          {
+            id: "custom/no-ml",
+            message: "Use logical margin-inline-start.",
+            level: "warn",
+            declaration: { property: "margin-left" },
+          },
+        ],
+      })
+    );
+    write(
+      s410Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/no-ml",
+            files: ["apps/web/**"],
+            owner: "ui-team",
+            reason: "Migrating directional margins in Q3",
+          },
+        ],
+      })
+    );
+    write(s410Dir, "package.json", JSON.stringify({ name: "s410-mono", private: true, workspaces: ["apps/*"] }));
+    write(s410Dir, "apps/web/package.json", JSON.stringify({ name: "@acme/web", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(s410Dir, "apps/web/dsaf.config.json", JSON.stringify({ ignores: ["dist/**"] }));
+    write(s410Dir, "apps/web/src/App.tsx", 'import { Button } from "@acme/ui";\nexport const App = () => <Button>Ok</Button>;\n');
+    const altCfg = join(r4Dir, "s410-alt.json");
+    writeFileSync(altCfg, JSON.stringify({ ignores: ["dist/**"] }));
+
+    const s410ScopeCli = spawnSync(process.execPath, [selfScript, s410Dir, "--scope", "apps/web", "--json"], { encoding: "utf8" });
+    assert.equal(s410ScopeCli.status, 0, `S4-10: --scope hitting local config without customRules must not reject root custom/* waiver: ${s410ScopeCli.stderr}`);
+    assert.equal(JSON.parse(s410ScopeCli.stdout).passed, true);
+
+    const s410AltCli = spawnSync(process.execPath, [selfScript, s410Dir, "--config", altCfg, "--json"], { encoding: "utf8" });
+    assert.equal(s410AltCli.status, 0, `S4-10: --config omitting customRules must not reject root custom/* waiver: ${s410AltCli.stderr}`);
+    assert.equal(JSON.parse(s410AltCli.stdout).passed, true);
+
+    // Clean negative control: truly undeclared custom/* rule still fails with exit 2
+    write(
+      s410Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/not-defined-anywhere",
+            files: ["apps/web/**"],
+            owner: "ui-team",
+            reason: "Must fail validation",
+          },
+        ],
+      })
+    );
+    const s410BadCli = spawnSync(process.execPath, [selfScript, s410Dir, "--scope", "apps/web", "--json"], { encoding: "utf8" });
+    assert.equal(s410BadCli.status, 2, "S4-10 control: undeclared custom/* waiver must still exit 2");
+    assert.match(s410BadCli.stderr, /unknown rule id/);
+
+    // S4-18: central waivers on vendored findings decrement filesScanned.vendored[].findings & vendoredFindingsCount
+    const s418Dir = join(r4Dir, "s418-central-vendored");
+    write(s418Dir, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }));
+    write(s418Dir, "package.json", JSON.stringify({ name: "s418-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(
+      s418Dir,
+      "src/thirdparty/Legacy.tsx",
+      '// @generated\nimport { Button } from "@acme/ui";\nexport const Legacy = () => <Button oldProp="x" />;\n'
+    );
+    write(
+      s418Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "dsaf/deprecated-prop-used",
+            files: ["src/thirdparty/**"],
+            owner: "ui-team",
+            reason: "Generated legacy wrapper awaiting upgrade",
+          },
+        ],
+      })
+    );
+    const s418Cli = spawnSync(process.execPath, [selfScript, s418Dir, "--json"], { encoding: "utf8" });
+    assert.equal(s418Cli.status, 0, `S4-18 CLI failed: ${s418Cli.stderr}`);
+    const s418Json = JSON.parse(s418Cli.stdout);
+    assert.equal(s418Json.findings.length, 0);
+    assert.equal(s418Json.waivedFindings.length, 1);
+    assert.equal(s418Json.waivedFindings[0].demotedBy, "vendored:@generated");
+    assert.equal(s418Json.filesScanned.vendoredCount, 1);
+    assert.equal(s418Json.filesScanned.vendoredFindingsCount, 0, "S4-18: centrally waived vendored finding must not count in vendoredFindingsCount");
+    assert.equal(s418Json.filesScanned.vendored[0].findings, 0, "S4-18: centrally waived vendored finding must not count in vendored[].findings");
+
+    const s418Unwaived = scanAdoption(s418Dir, { applyGatePolicy: true });
+    assert.equal(s418Unwaived.filesScanned.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
+    assert.equal(s418Unwaived.filesScanned.vendored[0].findings, 1);
+  }
 }

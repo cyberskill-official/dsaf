@@ -951,6 +951,193 @@ export function runSelfTest({
       assert.deepEqual(r321SassPropRes.evidence.cssPropertyHits[0]?.properties, ["color"]);
     }
 
+    // R4-01..R4-05, R4-07: Round 4 regressions + clean controls
+    {
+      // R4-01: Destructured and typed single-line arrow style callbacks
+      for (const line of [
+        '+const Box = styled("div")(({ theme }) => ({ pointerEvents: "none" }));',
+        '+const useStyles = makeStyles(({ palette }) => ({ root: { pointerEvents: "none" } }));',
+        '+const Box2 = styled.div((p: { open: boolean }) => ({ pointerEvents: "none" }));',
+      ]) {
+        const diff = `diff --git a/src/A.tsx b/src/A.tsx\n+++ b/src/A.tsx\n@@ -1 +1 @@\n${line}`;
+        assert.equal(classifyVisualDiff(diff).bucket, "interaction-affecting", `R4-01: must classify ${line} as interaction-affecting`);
+      }
+
+      const r401Control = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        '-const Box = styled("div")(({ theme }) => ({ color: "red", pointerEvents: "none" }));',
+        '+const Box = styled("div")(({ theme }) => ({ color: "blue", pointerEvents: "none" }));',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r401Control).bucket, "appearance-only", "R4-01 control: unchanged pointerEvents on color-edited arrow style callback stays appearance-only");
+
+      // R4-02: Balanced inline style extraction without trailing attr leakage & multiple inline styles on one line
+      const r402JsxControl = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        '-export const B = () => <button type="button" style={{ cursor: "pointer" }} className="bg-red-500">Go</button>;',
+        '+export const B = () => <button type="button" style={{ cursor: "pointer" }} className="bg-blue-500">Go</button>;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r402JsxControl).bucket, "appearance-only", "R4-02 control: trailing className edit must not break symmetric diffing on unchanged JSX cursor");
+
+      const r402VueControl = [
+        "diff --git a/src/A.vue b/src/A.vue",
+        "+++ b/src/A.vue",
+        "@@ -1 +1 @@",
+        '-<div :style="{ cursor: \'pointer\' }" class="bg-red-500" />',
+        '+<div :style="{ cursor: \'pointer\' }" class="bg-blue-500" />',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r402VueControl).bucket, "appearance-only", "R4-02 control: trailing class edit must not break symmetric diffing on unchanged Vue :style cursor");
+
+      const r402MultiInline = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        '+export const M = () => <div style={{ color: "red" }}><span style={{ pointerEvents: "none" }} /></div>;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r402MultiInline).bucket, "interaction-affecting", "R4-02: second inline style={{ pointerEvents: 'none' }} on same line must not be swallowed");
+
+      const r402MultilineClose = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1,2 +1,2 @@",
+        " <button style={{",
+        '-  cursor: "pointer" }} className="bg-red-500">',
+        '+  cursor: "pointer" }} className="bg-blue-500">',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r402MultilineClose).bucket, "appearance-only", "R4-02 control: multi-line style={{ closing line with trailing className change stays appearance-only");
+
+      // R4-03: Linear O(N) angle scanning on repeated unclosed <A< tokens + JSX control
+      for (const payload of [
+        `+const x = ${" <A<".repeat(10000)}`,
+        `+const x = ${" <A<".repeat(10000)}>`,
+        `+const x = ${'<A< \\" '.repeat(5000)}>`,
+      ]) {
+        const tAng0 = performance.now();
+        classifyVisualDiff(`diff --git a/src/B.tsx b/src/B.tsx\n+++ b/src/B.tsx\n@@ -1 +1 @@\n${payload}`);
+        assert.ok(performance.now() - tAng0 < 5000, "R4-03: repeated unclosed <A< tokens must scan linearly (<5000ms)");
+      }
+      assert.equal(
+        classifyVisualDiff("diff --git a/src/A.tsx b/src/A.tsx\n+++ b/src/A.tsx\n@@ -1 +1 @@\n+<div /><span disabled />").bucket,
+        "interaction-affecting",
+        "R4-03 control: adjacent tag after /> must still detect disabled attribute"
+      );
+      assert.equal(
+        classifyVisualDiff("diff --git a/src/A.tsx b/src/A.tsx\n+++ b/src/A.tsx\n@@ -1 +1 @@\n+const f = <Array<string>>(x) => x;").bucket,
+        "logic-only",
+        "R4-03 control: TS generic arrow <Array<string>>(x) => x remains logic-only"
+      );
+
+      // R4-04: Multi-line TS generics on styled.*<{...}>`...` and css<{...}>({...})
+      const r404Tpl = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1,5 @@",
+        "+const B = styled.button<{",
+        "+  onClick: () => void;",
+        "+}>`",
+        "+  &:disabled { pointer-events: none; }",
+        "+`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r404Tpl).bucket, "interaction-affecting", "R4-04: multi-line TS generic on styled.button<{...}>`...` must classify as interaction-affecting");
+
+      const r404Call = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1,5 @@",
+        "+const C = css<{",
+        "+  a: number;",
+        "+}>({",
+        '+  pointerEvents: "none",',
+        "+});",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r404Call).bucket, "interaction-affecting", "R4-04: multi-line TS generic on css<{...}>({...}) must classify as interaction-affecting");
+
+      const r404Control = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1,5 @@",
+        "+const B = styled.button<{",
+        "+  items: Array<string>;",
+        "+}>`",
+        "+  color: red;",
+        "+`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r404Control).bucket, "appearance-only", "R4-04 control: multi-line TS generic with appearance-only CSS stays appearance-only");
+
+      const r404AbortControl = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1,3 @@",
+        '+const s = "css < 10";',
+        "+const ok = css <",
+        "+  maxCount;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r404AbortControl).bucket, "logic-only", "R4-04 control: comparison and string literal < stay logic-only");
+
+      // R4-05: Nested ${`https://...`} URLs & CSS /* ... */ comments on single-line styled.*`...`
+      const r405UrlLeak = [
+        "diff --git a/src/M.tsx b/src/M.tsx",
+        "+++ b/src/M.tsx",
+        "@@ -1 +1,4 @@",
+        "+const B = styled.div`background: url(${`https://a.com`});`;",
+        "+const e = `",
+        "+  .n { position: fixed; }",
+        "+`;",
+      ].join("\n");
+      const r405UrlRes = classifyVisualDiff(r405UrlLeak);
+      assert.equal(r405UrlRes.bucket, "appearance-only", "R4-05: nested ${`https://...`} inside styled.div must not leak CSS mode to subsequent JS");
+      assert.deepEqual(r405UrlRes.evidence.interactionProperties, []);
+
+      const r405LeadComment = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        "+const B = styled.div`/* c */ pointer-events: none;`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r405LeadComment).bucket, "interaction-affecting", "R4-05: leading CSS comment inside single-line styled.div must be stripped before parsing");
+
+      const r405CommentFalsePos = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        "+const B = styled.div`color: red; /*; pointer-events: none; */`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r405CommentFalsePos).bucket, "appearance-only", "R4-05 control: semicolon-split CSS comment inside single-line styled.div must not false-positive");
+
+      // R4-07: Continue past unbalanced < comparisons (`style < 10`, `css < 10`)
+      const r407Ve = [
+        "diff --git a/src/a.css.ts b/src/a.css.ts",
+        "+++ b/src/a.css.ts",
+        "@@ -1 +1 @@",
+        '+const ok = style < 10; export const b = style({ pointerEvents: "none" });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r407Ve).bucket, "interaction-affecting", "R4-07: unbalanced style < 10 must not abort style(...) detection later on the line");
+
+      const r407Css = [
+        "diff --git a/src/A.tsx b/src/A.tsx",
+        "+++ b/src/A.tsx",
+        "@@ -1 +1 @@",
+        "+const ok = css < 10; const B = styled.div`pointer-events: none;`;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r407Css).bucket, "interaction-affecting", "R4-07: unbalanced css < 10 must not abort styled.div`...` detection later on the line");
+
+      const r407Control = [
+        "diff --git a/src/a.css.ts b/src/a.css.ts",
+        "+++ b/src/a.css.ts",
+        "@@ -1 +1 @@",
+        "+const ok = style < 10; const x = 20;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r407Control).bucket, "logic-only", "R4-07 control: plain comparison style < 10 without style call stays logic-only");
+
+      const r407Perf = `+const ok = ${"style < 10 && css < 10 && ".repeat(5000)}a > b;`;
+      const t407 = performance.now();
+      classifyVisualDiff(`diff --git a/src/a.css.ts b/src/a.css.ts\n+++ b/src/a.css.ts\n@@ -1 +1 @@\n${r407Perf}`);
+      assert.ok(performance.now() - t407 < 5000, "R4-07: repeated < comparisons must stay linear (<5000ms)");
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

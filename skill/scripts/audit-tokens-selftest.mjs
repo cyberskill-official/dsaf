@@ -40,6 +40,7 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  tailwindConfigScales,
   tailwindConfigVarUses,
   toTailwindV4VarName,
   validateDtcgTokens,
@@ -7321,6 +7322,181 @@ export function runSelfTest({
       const s313Clean = exportDtcgTokens({ sp: { $type: "dimension", $value: "16px" }, note: { $type: "string", $value: "ok" } }, "ios-swift");
       assert.match(s313Clean, /public static let sp: CGFloat = 16\.0/);
       assert.match(s313Clean, /public static let note: String = "ok"/);
+    }
+
+    // Round 4 Audit Fixes: S4-01, S4-02, S4-08, S4-09, S4-15, S4-16, S4-18
+    {
+      const r4Dir = join(scratch, "r4-audit-fixes");
+      mkdirSync(r4Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+
+      // S4-01: O(N) guard in extractAtThemeVars, extractStyleQueryVarsAndMaskPreludes, blankJsCustomPropEntriesPreservingLines, tailwindConfigScales
+      const s401Dir = join(r4Dir, "s401-perf");
+      mkdirSync(s401Dir, { recursive: true });
+      writeFileSync(join(s401Dir, "theme.css"), "@theme {\n".repeat(6000));
+      writeFileSync(join(s401Dir, "supports.css"), "@supports (".repeat(6000));
+      writeFileSync(join(s401Dir, "import.css"), "@import (".repeat(6000));
+      writeFileSync(join(s401Dir, "container.css"), "@container style(".repeat(6000));
+      writeFileSync(join(s401Dir, "jsx.tsx"), `<div style={{\n${'"--a": `${\n'.repeat(6000)}`);
+      writeFileSync(join(s401Dir, "obj.tsx"), `const o = {\n${'"--a": `${\n'.repeat(6000)}`);
+      writeFileSync(join(s401Dir, "tailwind.config.js"), `module.exports = { ${"spacing:{".repeat(6000)} };\n`);
+      const tS401 = performance.now();
+      const s401Scan = scanTarget(s401Dir, { color: "off" });
+      assert.ok(performance.now() - tS401 < 5000, "S4-01: scanTarget must stay linear on 6k unclosed @theme/@supports/@import/@container/JS/TW constructs");
+      assert.equal(s401Scan.filesScanned.uiAndStyle, 6);
+
+      const tAt0 = performance.now();
+      const s401Theme = extractAtThemeVars("@theme {\n".repeat(8000));
+      assert.ok(performance.now() - tAt0 < 5000, "S4-01: extractAtThemeVars must stay linear");
+      assert.equal(s401Theme.size, 0);
+      assert.deepEqual([...extractAtThemeVars("@theme { --a: 1px; }\n@theme inline { --b: 2px; }")].sort(), ["--a", "--b"], "S4-01 control: valid @theme blocks still extract vars");
+
+      const tTw0 = performance.now();
+      const s401Tw = tailwindConfigScales(`module.exports = { ${"spacing:{".repeat(8000)} };\n`);
+      assert.ok(performance.now() - tTw0 < 5000, "S4-01: tailwindConfigScales must stay linear on unclosed spacing:{");
+      assert.equal(s401Tw.spacing.length, 0);
+      const s401TwClean = tailwindConfigScales('// spacing: {\nmodule.exports = { theme: { spacing: { sm: "4px" } } };\n');
+      assert.equal(s401TwClean.spacing.length, 1, "S4-01 control: commented spacing:{ must not block real theme.spacing");
+      assert.equal(s401TwClean.spacing[0].px, 4);
+
+      const s401CtrlDir = join(r4Dir, "s401-ctrl");
+      mkdirSync(s401CtrlDir, { recursive: true });
+      writeFileSync(join(s401CtrlDir, "style.css"), ":root { --card-pad: 8px; }\n@container style(--card-pad: 8px) { .c { color: var(--skip-c); } }\n");
+      writeFileSync(join(s401CtrlDir, "App.tsx"), 'export const A = () => <div style={{ "--skip-c": "#ff0000", color: "#112233" }} />;\n');
+      const s401CtrlScan = scanTarget(s401CtrlDir);
+      assert.equal(s401CtrlScan.drift.hardcodedColorHits, 1, "S4-01 control: valid custom prop blanking preserves real hardcoded color");
+      assert.equal(s401CtrlScan.drift.orphanCssVariableCount, 0, "S4-01 control: @container style(--card-pad) marks --card-pad used");
+
+      // S4-02: cached paren/brace matching across allowJsx=false (.svelte/.vue/.html) and allowJsx=true (.tsx)
+      const s402Dir = join(r4Dir, "s402-cache");
+      mkdirSync(s402Dir, { recursive: true });
+      writeFileSync(join(s402Dir, "Styled.svelte"), `<script>\n${"styled(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Css.svelte"), `<script>\n${"css(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Styled.vue"), `<script>\n${"styled(".repeat(4000)}\n</script>\n`);
+      writeFileSync(join(s402Dir, "Tpl.tsx"), `export const x = ${"styled(`${".repeat(4000)}\n`);
+      writeFileSync(join(s402Dir, "Swatch.tsx"), `const SWATCH = [\`${"${".repeat(4000)}\`];\n`);
+      writeFileSync(join(s402Dir, "Spacing.vue"), `<template><div :style="\`${"${".repeat(4000)}\`" /></template>\n`);
+      writeFileSync(join(s402Dir, "Split.html"), `<div style="\`${"${".repeat(4000)}\`" />\n`);
+      writeFileSync(join(s402Dir, "Collect.vue"), `<template><div :style="{a:${"{".repeat(4000)}}" /></template>\n`);
+      writeFileSync(join(s402Dir, "Svg.tsx"), `export const I = () => (<path ${"{".repeat(4000)}${" ".repeat(20000)}/>);\n`);
+      const tS402 = performance.now();
+      const s402Scan = scanTarget(s402Dir, { color: "off" });
+      assert.ok(performance.now() - tS402 < 5000, "S4-02: scanTarget must stay linear across all uncached findBalIdx paths");
+      assert.equal(s402Scan.filesScanned.uiAndStyle, 9);
+
+      const s402CtrlDir = join(r4Dir, "s402-ctrl");
+      mkdirSync(s402CtrlDir, { recursive: true });
+      writeFileSync(join(s402CtrlDir, "Ok.svelte"), "<script>\nimport styled from 'styled-components';\nconst B = styled.div`color: #ff0000;`;\n</script>\n");
+      writeFileSync(join(s402CtrlDir, "Ok.tsx"), 'export const SWATCH = ["#ff0000"];\nexport const I = () => <svg><path fill="#112233" /></svg>;\nexport const B = () => <div style={{ color: "#223344" }} />;\n');
+      const s402CtrlScan = scanTarget(s402CtrlDir);
+      assert.equal(s402CtrlScan.drift.hardcodedColorHits, 2, "S4-02 control: real colors in styled template & JSX style remain detected");
+      assert.equal(s402CtrlScan.drift.swatchPaletteHits, 1);
+      assert.equal(s402CtrlScan.drift.svgPaletteHits, 1);
+
+      // S4-08: worker mode (--jobs > 1) preserves default 10 MB maxFileBytes cap
+      const s408Dir = join(r4Dir, "s408-worker-cap");
+      mkdirSync(s408Dir, { recursive: true });
+      writeFileSync(join(s408Dir, "ok.css"), ".a { color: #ff0000; }\n");
+      writeFileSync(join(s408Dir, "huge.css"), `.b { color: #ff0000; }\n${`/* ${"x".repeat(1_200_000)} */\n`.repeat(9)}`);
+      const s408Seq = scanTarget(s408Dir, { jobs: 1 });
+      const s408Par = scanTarget(s408Dir, { jobs: 2 });
+      assert.equal(s408Seq.ciFindings.active.length, 1, "S4-08 baseline: jobs=1 skips >10MB file");
+      assert.equal(s408Par.ciFindings.active.length, 1, "S4-08: jobs=2 must also enforce default 10MB maxFileBytes limit");
+      const s408CfgCap = scanTarget(s408Dir, { jobs: 2, config: { maxFileSize: 10 } });
+      assert.equal(s408CfgCap.ciFindings.active.length, 0, "S4-08 control: configured maxFileSize is forwarded to workers");
+      const s408Unl = scanTarget(s408Dir, { jobs: 2, maxFileBytes: 0 });
+      assert.equal(s408Unl.ciFindings.active.length, 2, "S4-08 control: explicit maxFileBytes: 0 still opts into unlimited in worker mode");
+
+      // S4-09: SCSS #{...} scanner respects quotes and comments
+      const s409Dir = join(r4Dir, "s409-scss-interp");
+      mkdirSync(s409Dir, { recursive: true });
+      const fS409a = join(s409Dir, "quote-close.scss");
+      const s409a = ':root { --c: #ff0000; }\n.a {\n  .x#{"}"} { color: #ff0000; }\n  background: #ff0000;\n}\n';
+      writeFileSync(fS409a, s409a);
+      const scS409a = scanTarget(fS409a);
+      const eS409a = buildTokenFixEdits(s409a, fS409a, scS409a.ciFindings.active);
+      assert.equal(eS409a.edits.length, 2, `S4-09: quoted } inside #{} must not break following rules: ${JSON.stringify(eS409a.skipped)}`);
+      assert.equal(eS409a.skipped.length, 0);
+
+      const fS409b = join(s409Dir, "quote-open.scss");
+      const s409b = ':root { --c: #ff0000; }\n.a#{"{"} { color: #111111; }\n.b { color: #ff0000; }\n';
+      writeFileSync(fS409b, s409b);
+      const scS409b = scanTarget(fS409b);
+      const eS409b = buildTokenFixEdits(s409b, fS409b, scS409b.ciFindings.active);
+      assert.equal(eS409b.edits.length, 1, `S4-09: quoted { inside #{} must not swallow .b: ${JSON.stringify(eS409b.skipped)}`);
+      assert.equal(eS409b.skipped.length, 0);
+
+      const fS409c = join(s409Dir, "comment-brace.scss");
+      const s409c = ':root { --c: #ff0000; }\n.a#{ /* } */ "x" } { color: #ff0000; }\n';
+      writeFileSync(fS409c, s409c);
+      const scS409c = scanTarget(fS409c);
+      const eS409c = buildTokenFixEdits(s409c, fS409c, scS409c.ciFindings.active);
+      assert.equal(eS409c.edits.length, 1, "S4-09: comment inside #{} must not prematurely close interpolation");
+
+      const fS409Ctrl = join(s409Dir, "val-interp.scss");
+      const s409Ctrl = ':root { --c: #ff0000; }\n.a { border-color: #{if($flag, #ff0000, #111111)}; }\n';
+      writeFileSync(fS409Ctrl, s409Ctrl);
+      const scS409Ctrl = scanTarget(fS409Ctrl);
+      const eS409Ctrl = buildTokenFixEdits(s409Ctrl, fS409Ctrl, scS409Ctrl.ciFindings.active);
+      assert.equal(eS409Ctrl.edits.length, 0, "S4-09 control: literal inside interpolation value must still be skipped");
+      assert.match(eS409Ctrl.skipped[0]?.reason || "", /Sass interpolation/);
+
+      // S4-15: quoteSwiftString preserves literal \\uXXXX while rewriting unescaped \uXXXX
+      const s415Out = exportDtcgTokens(
+        {
+          lit: { $type: "string", $value: "\\u0041" },
+          dbl: { $type: "string", $value: "\\\\u0042" },
+          surr: { $type: "string", $value: "x\uD800" },
+        },
+        "ios-swift"
+      );
+      assert.match(s415Out, /public static let lit: String = "\\\\u0041"/, "S4-15: literal \\u0041 must not become \\\\u{0041}");
+      assert.match(s415Out, /public static let dbl: String = "\\\\\\\\u0042"/, "S4-15: literal \\\\u0042 must stay escaped");
+      assert.match(s415Out, /public static let surr: String = "x\\u\{D800\}"/, "S4-15 control: JSON.stringify \\uXXXX still converts to \\u{...}");
+
+      // S4-16: siteReason must stay O(1) inside deeply nested safe wrappers
+      const s416Css = `.a { color: ${"color-mix(".repeat(6000)} ${"#ff0000 ".repeat(6000)}; }`;
+      const tS416 = performance.now();
+      const s416Res = collectColorLiteralSites(s416Css, 0, s416Css.length, "css");
+      assert.ok(performance.now() - tS416 < 5000, "S4-16: collectColorLiteralSites must stay linear in nested color-mix(");
+      assert.equal(s416Res.sites.length, 6000);
+      assert.equal(s416Res.sites[5999].reason, null);
+      const s416Ctrl = collectColorLiteralSites(".a { color: darken(#ff0000, 10%); background: color-mix(in srgb, #112233, #445566); }");
+      assert.equal(s416Ctrl.sites[0].reason, "argument of darken()", "S4-16 control: unsafe wrapper still blocks token-fix");
+      assert.equal(s416Ctrl.sites[1].reason, null, "S4-16 control: safe wrapper still allows token-fix");
+
+      // S4-18: central waivers on vendored findings decrement files.vendored[].findings and vendoredFindingsCount
+      const s418Dir = join(r4Dir, "s418-vendored-waiver");
+      mkdirSync(join(s418Dir, "src/thirdparty"), { recursive: true });
+      writeFileSync(join(s418Dir, "src/thirdparty/gen.css"), "/* @generated */\n.v { color: #ff0000; }\n");
+      writeFileSync(join(s418Dir, "src/live.css"), ".a { color: #00ff00; }\n");
+      mkdirSync(join(s418Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(s418Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              files: ["src/thirdparty/**"],
+              owner: "ui-team",
+              reason: "Generated vendor CSS scheduled for removal",
+            },
+          ],
+        })
+      );
+      const s418Waivers = loadWaivers(s418Dir);
+      const s418Res = scanTarget(s418Dir, { applyGatePolicy: true, waivers: s418Waivers });
+      assert.equal(s418Res.ciFindings.active.length, 1);
+      assert.equal(s418Res.ciFindings.active[0].file, "src/live.css");
+      assert.equal(s418Res.ciFindings.waived.length, 1);
+      assert.equal(s418Res.ciFindings.waived[0].demotedBy, "vendored:@generated");
+      assert.equal(s418Res.files.vendoredCount, 1);
+      assert.equal(s418Res.files.vendoredFindingsCount, 0, "S4-18: centrally waived vendored finding must not count in vendoredFindingsCount");
+      assert.equal(s418Res.files.vendored[0].findings, 0, "S4-18: centrally waived vendored finding must not count in vendored[].findings");
+
+      const s418NoWaiver = scanTarget(s418Dir, { applyGatePolicy: true });
+      assert.equal(s418NoWaiver.files.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
+      assert.equal(s418NoWaiver.files.vendored[0].findings, 1);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

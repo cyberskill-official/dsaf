@@ -69,21 +69,28 @@ function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
     while (k < end && /\s/.test(c[k])) k++;
     return k;
   };
-  const closeParen = (open, end) => {
-    let d = 0;
-    let q = null;
-    for (let k = open; k < end; k++) {
+  let parenCloseMap = null;
+  const ensureParenCloseMap = () => {
+    if (parenCloseMap) return parenCloseMap;
+    parenCloseMap = new Map();
+    const st = [];
+    let pq = null;
+    for (let k = 0; k < n; k++) {
       const ch = c[k];
-      if (q) {
+      if (pq) {
         if (ch === "\\") k++;
-        else if (ch === q || ch === "\n") q = null;
+        else if (ch === pq || ch === "\n") pq = null;
         continue;
       }
-      if (ch === '"' || ch === "'") q = ch;
-      else if (ch === "(") d++;
-      else if (ch === ")" && --d === 0) return k;
+      if (ch === '"' || ch === "'") pq = ch;
+      else if (ch === "(") st.push(k);
+      else if (ch === ")" && st.length > 0) parenCloseMap.set(st.pop(), k);
     }
-    return -1;
+    return parenCloseMap;
+  };
+  const closeParen = (open, end) => {
+    const k = ensureParenCloseMap().get(open);
+    return k !== undefined && k < end ? k : -1;
   };
   const handleStmt = (s, e, term) => {
     if (maskedDepth > 0) return false;
@@ -140,11 +147,15 @@ function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
         break;
       }
     }
+    let blankedUntil = f;
     for (const pm of c.slice(f, e).matchAll(/(?<!:)[.#][A-Za-z_-][\w-]*\s*\(/g)) {
       const open = f + pm.index + pm[0].length - 1;
       const close = closeParen(open, e);
       if (close !== -1) {
-        blank(open, close + 1);
+        if (close + 1 > blankedUntil) {
+          blank(Math.max(open, blankedUntil), close + 1);
+          blankedUntil = close + 1;
+        }
         if (blocks.length > 0) blocks[blocks.length - 1].hasMixinDef = true;
       }
     }
@@ -258,7 +269,7 @@ function projectMdxAsAstro(raw) {
         k = e + 1;
         continue;
       }
-      if (ch === "/" && s[k + 1] === "//") {
+      if (ch === "/" && s[k + 1] === "/") {
         k = lineEnd(k) - 1;
         continue;
       }
@@ -689,6 +700,22 @@ const TW_ARB_SPACE_RE =
 const TW_ARB_FONT_SIZE_RE =
   /(?<=^|[\\s"'\`:!])(!?text-\\[(?:length:)?(?:\\d+(?:\\.\\d+)?|\\.\\d+)px\\](?:\\/[^\\s"'\`;\\]]+\\]?)?!?|!?\\[font-size:[\\s_]*(?:\\d+(?:\\.\\d+)?|\\.\\d+)px\\]!?)/gi;
 const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source + "|" + TW_ARB_FONT_SIZE_RE.source, "gi");
+
+function decodeSourceBytes(buf) {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.toString("utf8", 3);
+  const be = (b) => Buffer.from(b).swap16().toString("utf16le");
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.toString("utf16le", 2);
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return be(buf.subarray(2, buf.length - (buf.length % 2)));
+  const head = buf.subarray(0, 8192);
+  if (!head.includes(0)) return buf.toString("utf8");
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.toString("utf16le");
+  if (evenNul > half * 0.6 && oddNul < half * 0.1) return be(buf.subarray(0, buf.length - (buf.length % 2)));
+  return null;
+}
 
 function findHtmlCommentClose(str, openIdx) {
   if (!str || !str.startsWith("<!--", openIdx)) return -1;
@@ -1753,11 +1780,23 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
         continue;
       }
       if (ch === "/") {
-        const reEnd = skipJsRegexLiteral(buf, curPos, lastSig, 0);
-        if (reEnd !== -1 && reEnd <= buf.length) {
-          lastSig = "/";
-          curPos = reEnd;
-          continue;
+        const nx = (curPos + 1 < buf.length && buf[curPos + 1]) || "";
+        if (
+          nx !== "/" &&
+          nx !== "*" &&
+          nx !== ">" &&
+          !(curPos > 0 && buf[curPos - 1] === "<" && (!nx || /[A-Za-z>\\s]/.test(nx)))
+        ) {
+          const lbStart = Math.max(0, curPos - 8192);
+          const rxNl = buf.indexOf("\\n", curPos + 1);
+          const winEnd = rxNl === -1 ? buf.length : rxNl + 1;
+          const win = lbStart === 0 && winEnd === buf.length ? buf : buf.slice(lbStart, winEnd);
+          const reEnd = skipJsRegexLiteral(win, curPos - lbStart, lastSig, 0, false, false);
+          if (reEnd !== -1 && lbStart + reEnd <= buf.length) {
+            lastSig = "/";
+            curPos = lbStart + reEnd;
+            continue;
+          }
         }
       }
       if (ch === '"' || ch === "'" || ch === BT) {
@@ -1918,7 +1957,7 @@ function getLineSlashIndex(s) {
   for (let p = s.indexOf("\\n"); p !== -1; p = s.indexOf("\\n", p + 1)) nlOffsets.push(p);
   const ssOffsets = [];
   for (let p = s.indexOf("//"); p !== -1; p = s.indexOf("//", p + 2)) ssOffsets.push(p);
-  cached = { nlOffsets, ssOffsets };
+  cached = { nlOffsets, ssOffsets, lcCache: new Map() };
   if (SRC_LINE_SLASH_CACHE.size >= 8) {
     SRC_LINE_SLASH_CACHE.delete(SRC_LINE_SLASH_CACHE.keys().next().value);
   }
@@ -1926,34 +1965,41 @@ function getLineSlashIndex(s) {
   return cached;
 }
 
-function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStart, allowJsx = true) {
-  const lsStart = Math.max(0, lineStart);
-  const firstRel = str.slice(lsStart, lineEnd).indexOf("//");
-  if (firstRel === -1) return -1;
-  const firstSlash = lsStart + firstRel;
-  if (firstSlash >= lineEnd) return -1;
-  const prevBlockOpen = str.lastIndexOf("/*", lineStart);
-  const prevBlockClose = str.lastIndexOf("*/", lineStart);
-  const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
-  let anchor = Math.max(minStart, lineStart - 4096);
-  if (maybeInBlock && prevBlockOpen < anchor) anchor = prevBlockOpen;
-  let scanStart = minStart;
-  if (anchor > minStart) {
-    const prevNl = str.lastIndexOf("\\n", anchor);
-    scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
-  }
-  while (scanStart > minStart) {
-    let prevEnd = scanStart - 1;
-    if (str[prevEnd] === "\\n") prevEnd--;
-    if (prevEnd >= minStart && str[prevEnd] === "\\r") prevEnd--;
-    if (prevEnd >= minStart && str[prevEnd] === "\\\\") {
-      const prevNl = str.lastIndexOf("\\n", prevEnd);
-      scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
-    } else {
-      break;
-    }
-  }
+function runLineCommentScan(str, scanStart, endLimit, allowJsx, lineStart, fullCache = null) {
   const BT = String.fromCharCode(96);
+  const lineComments = fullCache ? fullCache.lineComments : null;
+  const blockSpans = fullCache ? fullCache.blockSpans : null;
+  const nlOffsets = fullCache ? fullCache.nlOffsets : null;
+  const ssOffsets = fullCache ? fullCache.ssOffsets : null;
+  let nlIdx = 0;
+  let curLineStart = scanStart;
+  if (nlOffsets) {
+    while (nlIdx < nlOffsets.length && nlOffsets[nlIdx] < scanStart) nlIdx++;
+  }
+  let ssIdx = 0;
+  if (ssOffsets) {
+    while (ssIdx < ssOffsets.length && ssOffsets[ssIdx] < scanStart) ssIdx++;
+  }
+  const syncLine = (pos) => {
+    if (!nlOffsets) return;
+    while (nlIdx < nlOffsets.length && nlOffsets[nlIdx] < pos) {
+      curLineStart = nlOffsets[nlIdx] + 1;
+      nlIdx++;
+    }
+  };
+  const nextNlFrom = (pos) => {
+    if (!nlOffsets) return str.indexOf("\\n", pos);
+    while (nlIdx < nlOffsets.length && nlOffsets[nlIdx] < pos) {
+      curLineStart = nlOffsets[nlIdx] + 1;
+      nlIdx++;
+    }
+    return nlIdx < nlOffsets.length ? nlOffsets[nlIdx] : -1;
+  };
+  const hasSsInRange = (from, to) => {
+    if (!ssOffsets) return false;
+    while (ssIdx < ssOffsets.length && ssOffsets[ssIdx] < from) ssIdx++;
+    return ssIdx < ssOffsets.length && ssOffsets[ssIdx] < to;
+  };
   let q = null;
   let qInJsxAttr = false;
   let lastSig = "";
@@ -1963,14 +2009,15 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   let prevIdent = "";
   let lastIdentIsMember = false;
   const resetIdent = () => { lastIdent = ""; prevIdent = ""; lastIdentIsMember = false; };
-  for (let k = scanStart; k < lineEnd; k++) {
+  for (let k = scanStart; k < endLimit; k++) {
+    if (lineComments) syncLine(k);
     const ch = str[k];
     if (q) {
-      if (!qInJsxAttr && ch === "\\\\" && k + 1 < lineEnd) {
+      if (!qInJsxAttr && ch === "\\\\" && k + 1 < endLimit) {
         k++;
         continue;
       }
-      if (q === BT && ch === "$" && k + 1 < lineEnd && str[k + 1] === "{") {
+      if (q === BT && ch === "$" && k + 1 < endLimit && str[k + 1] === "{") {
         stack.push({ kind: "tpl", braceDepth: 0 });
         q = null;
         qInJsxAttr = false;
@@ -1989,18 +2036,40 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     }
     const top = stack.length > 0 ? stack[stack.length - 1] : null;
     if (top && top.kind === "jsxTag") {
-      if (ch === '"' || ch === "'") { q = ch; qInJsxAttr = true; lastSig = ch; resetIdent(); continue; }
+      if (ch === '"' || ch === "'" || (top.gDepth > 0 && ch === BT)) {
+        q = ch;
+        qInJsxAttr = ch !== BT;
+        lastSig = ch;
+        resetIdent();
+        continue;
+      }
       if (ch === "{") { stack.push({ kind: "expr", braceDepth: 0 }); lastSig = "{"; resetIdent(); continue; }
-      if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") {
+      if (ch === "/" && k + 1 < endLimit && str[k + 1] === "/") {
+        if (lineComments) {
+          lineComments.set(curLineStart, k);
+          const nl = nextNlFrom(k + 2);
+          if (nl === -1 || nl >= endLimit) break;
+          k = nl;
+          continue;
+        }
         if (k >= lineStart) return k;
         const nl = str.indexOf("\\n", k + 2);
-        if (nl === -1 || nl >= lineEnd) return -1;
+        if (nl === -1 || nl >= endLimit) return -1;
         k = nl;
         continue;
       }
-      if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "*") {
+      if (ch === "/" && k + 1 < endLimit && str[k + 1] === "*") {
         const ce = str.indexOf("*/", k + 2);
-        if (ce === -1 || ce + 2 > lineEnd) return -1;
+        if (lineComments) {
+          if (ce === -1 || ce + 2 > endLimit) {
+            blockSpans.push([k, endLimit]);
+            break;
+          }
+          blockSpans.push([k, ce + 2]);
+          k = ce + 1;
+          continue;
+        }
+        if (ce === -1 || ce + 2 > endLimit) return -1;
         k = ce + 1;
         continue;
       }
@@ -2015,8 +2084,9 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
           resetIdent();
         } else {
           const isSelf = lastSig === "/";
+          const isVoid = top.isLower && GUARDRAIL_VOID_HTML_TAGS.has(top.tag);
           stack.pop();
-          if (!isSelf) stack.push({ kind: "jsx", tag: top.tag });
+          if (!isSelf && !isVoid) stack.push({ kind: "jsx", tag: top.tag });
           lastSig = "jsx>";
           resetIdent();
         }
@@ -2031,12 +2101,15 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       if (ch === "<") {
         if (str.startsWith("<!--", k)) {
           const ce = findHtmlCommentClose(str, k);
-          if (ce === -1 || ce > lineEnd) return -1;
+          if (ce === -1 || ce > endLimit) {
+            if (lineComments) break;
+            return -1;
+          }
           k = ce - 1;
           continue;
         }
         if (str[k + 1] === "/") {
-          const closeM = /^<\\/\\s*([A-Za-z][A-Za-z0-9_.:-]*)?\\s*>/.exec(str.slice(k, Math.min(lineEnd, k + 80)));
+          const closeM = /^<\\/\\s*([A-Za-z][A-Za-z0-9_.:-]*)?\\s*>/.exec(str.slice(k, Math.min(endLimit, k + 80)));
           if (closeM) {
             const ct = (closeM[1] || "").toLowerCase();
             if (!ct) stack.pop();
@@ -2062,7 +2135,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         if (/[A-Za-z]/.test(str[k + 1] || "")) {
           const openRes = parseJsxOpenTagAt(str, k);
           if (openRes) {
-            if (openRes.end <= lineEnd) {
+            let fastJump = openRes.end <= endLimit;
+            if (fastJump && lineComments) {
+              const tagNl = nextNlFrom(k);
+              fastJump = tagNl === -1 || tagNl >= openRes.end || !hasSsInRange(k, openRes.end);
+            }
+            if (fastJump) {
               const isVoid = /^[a-z]/.test(str[k + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openRes.tag);
               if (!openRes.selfClosing && !isVoid) stack.push({ kind: "jsx", tag: openRes.tag });
               lastSig = "jsx>";
@@ -2070,9 +2148,9 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
               k = openRes.end - 1;
               continue;
             }
-            const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(str.slice(k, Math.min(lineEnd, k + 64)));
+            const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(str.slice(k, Math.min(endLimit, k + 64)));
             if (tm) {
-              stack.push({ kind: "jsxTag", tag: tm[1].toLowerCase(), gDepth: 0 });
+              stack.push({ kind: "jsxTag", tag: tm[1].toLowerCase(), isLower: /^[a-z]/.test(tm[1]), gDepth: 0 });
               lastSig = "";
               resetIdent();
               k += tm[0].length - 1;
@@ -2117,7 +2195,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         }
         const openRes = parseJsxOpenTagAt(str, k);
         if (openRes) {
-          if (openRes.end <= lineEnd) {
+          let fastJump = openRes.end <= endLimit;
+          if (fastJump && lineComments) {
+            const tagNl = nextNlFrom(k);
+            fastJump = tagNl === -1 || tagNl >= openRes.end || !hasSsInRange(k, openRes.end);
+          }
+          if (fastJump) {
             const isVoid = /^[a-z]/.test(str[k + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openRes.tag);
             if (!openRes.selfClosing && !isVoid) stack.push({ kind: "jsx", tag: openRes.tag });
             lastSig = "jsx>";
@@ -2125,9 +2208,9 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
             k = openRes.end - 1;
             continue;
           }
-          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(str.slice(k, Math.min(lineEnd, k + 64)));
+          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(str.slice(k, Math.min(endLimit, k + 64)));
           if (tm) {
-            stack.push({ kind: "jsxTag", tag: tm[1].toLowerCase(), gDepth: 0 });
+            stack.push({ kind: "jsxTag", tag: tm[1].toLowerCase(), isLower: /^[a-z]/.test(tm[1]), gDepth: 0 });
             lastSig = "";
             resetIdent();
             k += tm[0].length - 1;
@@ -2136,22 +2219,38 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         }
       }
     }
-    if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") {
+    if (ch === "/" && k + 1 < endLimit && str[k + 1] === "/") {
+      if (lineComments) {
+        lineComments.set(curLineStart, k);
+        const nl = nextNlFrom(k + 2);
+        if (nl === -1 || nl >= endLimit) break;
+        k = nl;
+        continue;
+      }
       if (k >= lineStart) return k;
       const nl = str.indexOf("\\n", k + 2);
-      if (nl === -1 || nl >= lineEnd) return -1;
+      if (nl === -1 || nl >= endLimit) return -1;
       k = nl;
       continue;
     }
-    if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "*") {
+    if (ch === "/" && k + 1 < endLimit && str[k + 1] === "*") {
       const ce = str.indexOf("*/", k + 2);
-      if (ce === -1 || ce + 2 > lineEnd) return -1;
+      if (lineComments) {
+        if (ce === -1 || ce + 2 > endLimit) {
+          blockSpans.push([k, endLimit]);
+          break;
+        }
+        blockSpans.push([k, ce + 2]);
+        k = ce + 1;
+        continue;
+      }
+      if (ce === -1 || ce + 2 > endLimit) return -1;
       k = ce + 1;
       continue;
     }
     if (ch === "/") {
       const reEnd = skipJsRegexLiteral(str, k, lastSig, scanStart, allowJsx, false);
-      if (reEnd !== -1 && reEnd <= lineEnd) {
+      if (reEnd !== -1 && reEnd <= endLimit) {
         lastSig = "/";
         resetIdent();
         k = reEnd - 1;
@@ -2168,7 +2267,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     if (/[A-Za-z0-9_$]/.test(ch)) {
       const isMember = lastSig === "." || lastSig === "#";
       let wEnd = k + 1;
-      while (wEnd < lineEnd && /[A-Za-z0-9_$]/.test(str[wEnd])) wEnd++;
+      while (wEnd < endLimit && /[A-Za-z0-9_$]/.test(str[wEnd])) wEnd++;
       const word = str.slice(k, wEnd);
       prevIdent = lastIdentIsMember ? "" : lastIdent;
       lastIdent = word;
@@ -2188,7 +2287,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     } else if (ch === ")") {
       lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
       resetIdent();
-    } else if (ch === "=" && k + 1 < lineEnd && str[k + 1] === ">") {
+    } else if (ch === "=" && k + 1 < endLimit && str[k + 1] === ">") {
       lastSig = "=>";
       resetIdent();
       k++;
@@ -2200,8 +2299,85 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   return -1;
 }
 
-function skipWsAndJsCommentsBack(str, pos, minStart = 0, allowJsx = true) {
+function getLineCommentState(str, minStart, allowJsx, lsMeta) {
+  const key = minStart + ":" + (allowJsx ? 1 : 0);
+  let state = lsMeta.lcCache.get(key);
+  if (state) return state;
+  if (minStart !== 0 && lsMeta.lcCache.size >= 16) return null;
+  const lineComments = new Map();
+  const blockSpans = [];
+  runLineCommentScan(str, minStart, str.length, allowJsx, -1, {
+    lineComments,
+    blockSpans,
+    nlOffsets: lsMeta.nlOffsets,
+    ssOffsets: lsMeta.ssOffsets,
+  });
+  state = { lineComments, blockSpans };
+  lsMeta.lcCache.set(key, state);
+  return state;
+}
+
+function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStart, allowJsx = true) {
+  const lsStart = Math.max(0, lineStart);
+  const firstRel = str.slice(lsStart, lineEnd).indexOf("//");
+  if (firstRel === -1) return -1;
+  const firstSlash = lsStart + firstRel;
+  if (firstSlash >= lineEnd) return -1;
   const lsMeta = getLineSlashIndex(str);
+  if (lsMeta && (minStart === 0 || lineEnd - minStart > 4096)) {
+    const state = getLineCommentState(str, minStart, allowJsx, lsMeta);
+    if (state) {
+      const hit = state.lineComments.get(lineStart);
+      return hit !== undefined && hit < lineEnd ? hit : -1;
+    }
+  }
+  let anchor = Math.max(minStart, lineStart - 4096);
+  if (lsMeta) {
+    const baseState = getLineCommentState(str, 0, allowJsx, lsMeta);
+    const spans = baseState ? baseState.blockSpans : null;
+    if (spans && spans.length > 0) {
+      let lo = 0;
+      let hi = spans.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (spans[mid][0] < lineStart) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) {
+        const [bs, be] = spans[lo - 1];
+        if (bs >= minStart && be > lineStart) {
+          if (be > lineEnd) return -1;
+          if (bs < anchor) anchor = bs;
+        }
+      }
+    }
+  } else {
+    const prevBlockOpen = str.lastIndexOf("/*", lineStart);
+    const prevBlockClose = str.lastIndexOf("*/", lineStart);
+    const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
+    if (maybeInBlock && prevBlockOpen < anchor) anchor = prevBlockOpen;
+  }
+  let scanStart = minStart;
+  if (anchor > minStart) {
+    const prevNl = str.lastIndexOf("\\n", anchor);
+    scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
+  }
+  while (scanStart > minStart) {
+    let prevEnd = scanStart - 1;
+    if (str[prevEnd] === "\\n") prevEnd--;
+    if (prevEnd >= minStart && str[prevEnd] === "\\r") prevEnd--;
+    if (prevEnd >= minStart && str[prevEnd] === "\\\\") {
+      const prevNl = str.lastIndexOf("\\n", prevEnd);
+      scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
+    } else {
+      break;
+    }
+  }
+  return runLineCommentScan(str, scanStart, lineEnd, allowJsx, lineStart, null);
+}
+
+function skipWsAndJsCommentsBack(str, pos, minStart = 0, allowJsx = true) {
+  let lsMeta = str && str.length >= 2048 ? SRC_LINE_SLASH_CACHE.get(str) || null : null;
   let cur = pos;
   while (cur >= minStart) {
     while (cur >= minStart && /\\s/.test(str[cur])) cur--;
@@ -2230,8 +2406,10 @@ function skipWsAndJsCommentsBack(str, pos, minStart = 0, allowJsx = true) {
       hasSlashSlash = sLo < ss.length && ss[sLo] < cur + 1;
     } else {
       lineStart = Math.max(minStart, str.lastIndexOf("\\n", cur) + 1);
-      const ssIdx = str.indexOf("//", lineStart);
-      hasSlashSlash = ssIdx !== -1 && ssIdx < cur + 1;
+      hasSlashSlash = str.slice(lineStart, cur + 1).includes("//");
+      if (str.length >= 2048 && (hasSlashSlash || cur - lineStart >= 2048)) {
+        lsMeta = getLineSlashIndex(str);
+      }
     }
     if (hasSlashSlash) {
       const lc = findLineCommentStartOnLine(str, lineStart, cur + 1, minStart, allowJsx);
@@ -2663,6 +2841,8 @@ function isTokenizedTwArbitraryColor(tok) {
   return isTokenizedColorFnExpr(normFn);
 }
 
+const TS_BANG_PARENS_CACHE = new Map();
+
 function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJsx = true) {
   const skipBack = (pos) =>
     skipLineComments ? skipWsAndJsCommentsBack(str, pos, minStart, allowJsx) : skipWsAndBlockCommentsBack(str, pos, minStart, true);
@@ -2674,19 +2854,56 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
   if (!/[A-Za-z0-9_$\\])\\]]/.test(prevC)) return false;
   if (prevC === ")") {
     const BT = String.fromCharCode(96);
-    const rawWin = Math.max(minStart, p - 8192);
-    const winNl = rawWin > minStart ? str.indexOf("\\n", rawWin) : -1;
-    const scanStart = rawWin === minStart ? minStart : (winNl !== -1 && winNl < p ? winNl + 1 : rawWin);
+    const cacheKey = str.length >= 256 ? minStart + "|" + (skipLineComments ? 1 : 0) + "|" + (allowJsx ? 1 : 0) : "";
+    let state = null;
+    if (cacheKey) {
+      const byOpts = TS_BANG_PARENS_CACHE.get(str);
+      if (byOpts && byOpts.has(cacheKey)) {
+        state = byOpts.get(cacheKey);
+        if (state.closeMap.has(p)) return !state.closeMap.get(p);
+        if (p < state.fk) state = null;
+      }
+    }
+    const scanStart = state ? minStart : (cacheKey ? minStart : (() => {
+      const rawWin = Math.max(minStart, p - 8192);
+      const winNl = rawWin > minStart ? str.indexOf("\\n", rawWin) : -1;
+      return rawWin === minStart ? minStart : (winNl !== -1 && winNl < p ? winNl + 1 : rawWin);
+    })());
+    if (!state) {
+      state = {
+        fk: scanStart,
+        openParens: [],
+        qF: null,
+        tplBraces: [],
+        braceDepthF: 0,
+        lastSigF: "",
+        lastPoppedCtrl: false,
+        lastBangIsNonNull: false,
+        closeMap: new Map(),
+      };
+      if (cacheKey) {
+        let byOpts = TS_BANG_PARENS_CACHE.get(str);
+        if (!byOpts) {
+          if (TS_BANG_PARENS_CACHE.size >= 8) {
+            TS_BANG_PARENS_CACHE.delete(TS_BANG_PARENS_CACHE.keys().next().value);
+          }
+          byOpts = new Map();
+          TS_BANG_PARENS_CACHE.set(str, byOpts);
+        }
+        byOpts.set(cacheKey, state);
+      }
+    }
     const skipScanBack = (pos) =>
       skipLineComments ? skipWsAndJsCommentsBack(str, pos, scanStart, allowJsx) : skipWsAndBlockCommentsBack(str, pos, scanStart, true);
-    const openParens = [];
-    let matchedOpen = -1;
-    let qF = null;
-    const tplBraces = [];
-    let braceDepthF = 0;
-    let lastSigF = "";
-    let lastPoppedCtrl = false;
-    let lastBangIsNonNull = false;
+    const openParens = state.openParens;
+    let matchedOpenIsCtrl = false;
+    let matchedFound = false;
+    let qF = state.qF;
+    const tplBraces = state.tplBraces;
+    let braceDepthF = state.braceDepthF;
+    let lastSigF = state.lastSigF;
+    let lastPoppedCtrl = state.lastPoppedCtrl;
+    let lastBangIsNonNull = state.lastBangIsNonNull;
     const isCtrlWord = (pos) => {
       const kwEnd = skipScanBack(pos - 1);
       if (kwEnd >= scanStart && /[A-Za-z0-9_$]/.test(str[kwEnd])) {
@@ -2743,6 +2960,7 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         lastSigF === "" ||
         lastSigF === "control)" ||
         lastSigF === "=>" ||
+        lastSigF === "kw" ||
         (lastSigF === "!" && !lastBangIsNonNull) ||
         (!isJsxGtF && lastSigF.length === 1 && /[=([,:;&|?{}~+\\-*%^<>]/.test(lastSigF)) ||
         (Boolean(kwMatchF) && !hasDotF) ||
@@ -2769,15 +2987,15 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
       }
       return okClose ? rj : -1;
     };
-    let fk = scanStart;
+    let fk = state.fk;
     while (fk <= p) {
       const fc = str[fk];
       if (qF) {
-        if (fc === "\\\\" && fk + 1 <= p) {
+        if (fc === "\\\\" && fk + 1 < str.length) {
           fk += 2;
           continue;
         }
-        if (qF === BT && fc === "$" && fk + 1 <= p && str[fk + 1] === "{") {
+        if (qF === BT && fc === "$" && fk + 1 < str.length && str[fk + 1] === "{") {
           tplBraces.push(braceDepthF);
           braceDepthF++;
           qF = null;
@@ -2792,14 +3010,14 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         fk++;
         continue;
       }
-      if (fc === "/" && fk + 1 <= p && str[fk + 1] === "/") {
+      if (fc === "/" && fk + 1 < str.length && str[fk + 1] === "/") {
         const eol = str.indexOf("\\n", fk + 2);
-        fk = eol === -1 || eol > p ? p + 1 : eol + 1;
+        fk = eol === -1 ? str.length : eol + 1;
         continue;
       }
-      if (fc === "/" && fk + 1 <= p && str[fk + 1] === "*") {
+      if (fc === "/" && fk + 1 < str.length && str[fk + 1] === "*") {
         const ce = str.indexOf("*/", fk + 2);
-        fk = ce === -1 || ce + 2 > p ? p + 1 : ce + 2;
+        fk = ce === -1 ? str.length : ce + 2;
         continue;
       }
       const rxEnd = skipFwdRegex(fk);
@@ -2842,8 +3060,12 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
       if (fc === ")") {
         const popped = openParens.length > 0 ? openParens.pop() : null;
         lastPoppedCtrl = Boolean(popped && popped.isCtrl);
+        state.closeMap.set(fk, lastPoppedCtrl);
         if (fk === p) {
-          matchedOpen = popped ? popped.pos : -1;
+          matchedOpenIsCtrl = lastPoppedCtrl;
+          matchedFound = true;
+          lastSigF = lastPoppedCtrl ? "control)" : ")";
+          fk++;
           break;
         }
         lastSigF = lastPoppedCtrl ? "control)" : ")";
@@ -2856,12 +3078,32 @@ function isTsNonNullBang(str, idx, minStart = 0, skipLineComments = true, allowJ
         fk++;
         continue;
       }
+      if (/[A-Za-z0-9_$]/.test(fc)) {
+        const isMemF = lastSigF === "." || lastSigF === "#";
+        let wEnd = fk + 1;
+        while (wEnd < str.length && /[A-Za-z0-9_$]/.test(str[wEnd])) wEnd++;
+        const w = str.slice(fk, wEnd);
+        lastSigF =
+          !isMemF && /^(?:return|case|default|throw|typeof|void|delete|in|of|instanceof|new|yield|await|else|do)$/.test(w)
+            ? "kw"
+            : "id";
+        fk = wEnd;
+        continue;
+      }
       if (!/\\s/.test(fc)) {
         lastSigF = fc === ">" && fk > scanStart && str[fk - 1] === "=" ? "=>" : fc;
       }
       fk++;
     }
-    if (matchedOpen !== -1 && isCtrlWord(matchedOpen)) return false;
+    state.fk = fk;
+    state.qF = qF;
+    state.braceDepthF = braceDepthF;
+    state.lastSigF = lastSigF;
+    state.lastPoppedCtrl = lastPoppedCtrl;
+    state.lastBangIsNonNull = lastBangIsNonNull;
+    if (matchedFound) return !matchedOpenIsCtrl;
+    if (state.closeMap.has(p)) return !state.closeMap.get(p);
+    return true;
   }
   if (/[A-Za-z0-9_$]/.test(prevC)) {
     let ks = p;
@@ -3022,6 +3264,7 @@ function skipJsRegexLiteral(str, i, lastSig, minStart = 0, allowJsx = false, ski
     lastSig === "" ||
     lastSig === "control)" ||
     lastSig === "=>" ||
+    lastSig === "kw" ||
     (lastSig === "!" && !isTsNonNullBang(str, i, minStart, skipLineComments, allowJsx)) ||
     (!isJsxGt && lastSig.length === 1 && /[=([,:;&|?{}~+\\-*%^<>]/.test(lastSig)) ||
     (Boolean(kwMatch) && !hasDotBeforeKw) ||
@@ -4941,6 +5184,12 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
     const next = str[i + 1] || "";
     if (allowJsx && !inS && !inD && !inT && topJsxCtx()?.kind === "jsx") {
       if (ch === "<") {
+        if (str.startsWith("<!--", i)) {
+          const ce = findHtmlCommentClose(str, i);
+          if (ce === -1) return failAll();
+          i = ce - 1;
+          continue;
+        }
         if (str.startsWith("<>", i)) {
           jsxCtxStack.push({ kind: "jsx", tag: "" });
           i++;
@@ -4975,7 +5224,8 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         }
         const openTag = parseJsxOpenTagAt(str, i);
         if (openTag) {
-          if (!openTag.selfClosing) jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
+          const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag.toLowerCase());
+          if (!openTag.selfClosing && !isVoidHtml) jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
           i = openTag.end - 1;
           lastSig = ">";
           continue;
@@ -5027,6 +5277,13 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       i = reEnd - 1;
       continue;
     }
+    if (allowJsx && ch === "<" && str.startsWith("<!--", i) && isJsxStartAllowedAt(str, i, lastSig, openIdx)) {
+      const ce = findHtmlCommentClose(str, i);
+      if (ce !== -1) {
+        i = ce - 1;
+        continue;
+      }
+    }
     if (allowJsx && ch === "<" && next !== "/") {
       if (isJsxStartAllowedAt(str, i, lastSig, openIdx)) {
         if (str.startsWith("<>", i)) {
@@ -5037,7 +5294,8 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
         }
         const openTag = parseJsxOpenTagAt(str, i);
         if (openTag) {
-          if (!openTag.selfClosing) jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
+          const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(openTag.tag.toLowerCase());
+          if (!openTag.selfClosing && !isVoidHtml) jsxCtxStack.push({ kind: "jsx", tag: openTag.tag });
           i = openTag.end - 1;
           lastSig = ">";
           continue;
@@ -10025,7 +10283,9 @@ for (const { rel, full } of targets) {
   if (!fileSt.isFile() || fileSt.size > maxFileBytes) continue;
   let rawSrc;
   try {
-    rawSrc = readFileSync(full, "utf8").replace(/\\r\\n?/g, "\\n");
+    const decoded = decodeSourceBytes(readFileSync(full));
+    if (decoded === null) continue;
+    rawSrc = (decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded).replace(/\\r\\n?/g, "\\n");
   } catch (err) {
     console.error("ERROR: Failed to read " + escLog(rel) + ": " + escLog(err && err.message ? err.message : String(err)));
     process.exit(2);

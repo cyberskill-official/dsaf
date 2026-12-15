@@ -262,6 +262,8 @@ function buildColorFnParenMap(text, vs, ve, dialect) {
 }
 
 function skipBalanced(text, open, end, dialect) {
+  const openCh = text[open];
+  const closeCh = openCh === "{" ? "}" : openCh === "[" ? "]" : ")";
   let depth = 0;
   for (let k = open; k < end; k++) {
     const c = text[k];
@@ -273,8 +275,8 @@ function skipBalanced(text, open, end, dialect) {
     } else if (dialect === "scss" && isScssLineCommentStart(text, k, end)) {
       const nl = text.indexOf("\n", k);
       k = nl === -1 || nl >= end ? end : nl;
-    } else if (c === "(") depth++;
-    else if (c === ")" && --depth === 0) return k + 1;
+    } else if (c === openCh) depth++;
+    else if (c === closeCh && --depth === 0) return k + 1;
   }
   return end;
 }
@@ -310,6 +312,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
 
   const analyzeValue = (vs, ve, property, ctxReason, block) => {
     const fnStack = [];
+    const pushFn = (name) => {
+      const prevBlocking = fnStack.length > 0 ? fnStack[fnStack.length - 1].blockingReason : null;
+      fnStack.push({ name, blockingReason: prevBlocking || fnBlockingReason(name) });
+    };
     let colorParenMap = null;
     for (let j = vs; j < ve; ) {
       const c = text[j];
@@ -334,7 +340,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         continue;
       }
       if (c === "(") {
-        fnStack.push({ name: "" });
+        pushFn("");
         j++;
         continue;
       }
@@ -378,7 +384,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
               continue;
             }
           }
-          fnStack.push({ name });
+          pushFn(name);
           j = n + 1;
           continue;
         }
@@ -426,6 +432,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       }
       if (c === "(") {
         k = skipBalanced(text, k, e, dialect) - 1;
+        continue;
+      }
+      if (c === "#" && k + 1 < e && text[k + 1] === "{") {
+        k = skipBalanced(text, k + 1, e, dialect) - 1;
         continue;
       }
       if (c === ":") {
@@ -486,14 +496,8 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       i = skipString(text, i, end);
       continue;
     }
-    if (c === "#" && text[i + 1] === "{") {
-      let d = 0;
-      let k = i + 1;
-      for (; k < end; k++) {
-        if (text[k] === "{") d++;
-        else if (text[k] === "}" && --d === 0) break;
-      }
-      i = k + 1;
+    if (c === "#" && i + 1 < end && text[i + 1] === "{") {
+      i = skipBalanced(text, i + 1, end, dialect);
       continue;
     }
     if (c === "(") {
@@ -534,14 +538,16 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
   return { sites, ignored };
 }
 
+function fnBlockingReason(name) {
+  if (name === "var") return "fallback of var()";
+  if (name === "") return "inside parentheses (Sass or Less expression)";
+  if (!SAFE_WRAPPER_FN_RE.test(name)) return `argument of ${name}()`;
+  return null;
+}
+
 function siteReason(ctxReason, fnStack) {
   if (ctxReason) return ctxReason;
-  for (const f of fnStack) {
-    if (f.name === "var") return "fallback of var()";
-    if (f.name === "") return "inside parentheses (Sass or Less expression)";
-    if (!SAFE_WRAPPER_FN_RE.test(f.name)) return `argument of ${f.name}()`;
-  }
-  return null;
+  return fnStack.length > 0 ? fnStack[fnStack.length - 1].blockingReason : null;
 }
 
 function lineStartOffsets(raw) {

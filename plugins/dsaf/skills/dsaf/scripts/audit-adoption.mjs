@@ -50,7 +50,7 @@ import {
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
-import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -2722,7 +2722,18 @@ export function scanAdoption(targetPath, opts = {}) {
         },
       });
       gated = cw.active;
-      if (cw.waived.length > 0) gatedWaived.push(...cw.waived);
+      if (cw.waived.length > 0) {
+        gatedWaived.push(...cw.waived);
+        if (vendored && vendored.size > 0) {
+          for (const wf of cw.waived) {
+            if (typeof wf?.demotedBy === "string" && wf.demotedBy.startsWith("vendored:")) {
+              vendoredMoved = Math.max(0, vendoredMoved - 1);
+              const vEntry = typeof wf.file === "string" ? vendored.get(wf.file) : undefined;
+              if (vEntry && vEntry.findings > 0) vEntry.findings--;
+            }
+          }
+        }
+      }
     }
     allActiveFindings.length = 0;
     allActiveFindings.push(...gated);
@@ -3618,7 +3629,22 @@ function main() {
       throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
     syncCustomRules(cfg);
-    const waivers = loadWaivers(cfgBaseDir) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir) : null);
+    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
+    const seenCr = new Set(waiverCustomRules.map((r) => r?.id).filter(Boolean));
+    const addCustomRulesFrom = (dir) => {
+      const extraCfg = loadConfig(dir);
+      if (!Array.isArray(extraCfg?.customRules)) return;
+      for (const r of extraCfg.customRules) {
+        if (r?.id && !seenCr.has(r.id)) {
+          seenCr.add(r.id);
+          waiverCustomRules.push(r);
+        }
+      }
+    };
+    if (values.config !== undefined) addCustomRulesFrom(cfgBaseDir);
+    if (cfgBaseDir !== realRootDir) addCustomRulesFrom(realRootDir);
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
+    const waivers = loadWaivers(cfgBaseDir, waiverOpts) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir, waiverOpts) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
     const effRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     report = scanAdoption(positionals[0], {

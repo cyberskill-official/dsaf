@@ -5931,6 +5931,60 @@ spacing:
           assert.equal(fbClean.get("color.ok"), "#1d4ed8", "S2-21 control: real fallbackTokenRoot must still load tokens");
         }
       }
+
+      // Round 4 Audit Fixes: S4-11, S4-19
+      {
+        const r4Dir = join(scratch, "r4-figma-fixes");
+        mkdirSync(r4Dir, { recursive: true });
+        const figCli = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const toUtf16BeBom = (str) => {
+          const le = Buffer.from(str, "utf16le");
+          le.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+        };
+        const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+        // S4-11: O(N) stripBalancedPseudo & containsNegatedLightPseudo on unclosed :not( / :where( / :is(
+        const s411Css = join(r4Dir, "unclosed-not.css");
+        writeFileSync(s411Css, `${":not(".repeat(8000)}{ --a: #112233; }\n@media (prefers-color-scheme: dark) {\n  :root:not(.light) { --fg: #f8fafc; }\n  .light { --fg: #0f172a; }\n}\n`);
+        const tS411 = performance.now();
+        const s411Def = loadDefinedTokens(s411Css);
+        assert.ok(performance.now() - tS411 < 5000, "S4-11: loadDefinedTokens must stay linear on 8k unclosed :not(");
+        assert.equal(s411Def.get("a"), "#112233");
+        assert.equal(s411Def.__darkCssTokens.get("fg"), "#f8fafc", "S4-11 control: :not(.light) inside dark @media preserved while .light ignored");
+
+        // S4-19: UTF-16 LE/BE BOM decoding across Figma JSON, defined tokens JSON/CSS/manifest, Code Connect, and runtime JSON
+        const s419Dir = join(r4Dir, "s419-utf16");
+        mkdirSync(join(s419Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s419Dir, "cc"), { recursive: true });
+        const s419Fig = join(s419Dir, "figma.json");
+        const s419Tok = join(s419Dir, "tokens/design.tokens.json");
+        const s419Css = join(s419Dir, "tokens/extra.css");
+        const s419Manifest = join(s419Dir, "dsaf-tokens.json");
+        const s419Rt = join(s419Dir, "runtime.json");
+        writeFileSync(s419Fig, toUtf16LeBom(JSON.stringify({ "color/bg": "#ffffff", "color/accent": "#1d4ed8" })));
+        writeFileSync(s419Tok, toUtf16BeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+        writeFileSync(s419Css, toUtf16LeBom(":root { --color-accent: #1d4ed8; }\n"));
+        writeFileSync(s419Manifest, toUtf16LeBom(JSON.stringify({ schema: "dsaf-tokens/2", dtcgFiles: [{ file: "tokens/design.tokens.json" }] })));
+        writeFileSync(s419Rt, toUtf16BeBom(JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff", "--color-accent": "#1d4ed8" }, checks: [] }] })));
+        writeFileSync(join(s419Dir, "cc/Btn.figma.tsx"), toUtf16LeBom('figma.connect(Btn, "https://figma.com/file/x", {});\n'));
+        writeFileSync(join(s419Dir, "cc/Batch.figma.batch.mjs"), toUtf16LeBom("// batch\n"));
+        writeFileSync(join(s419Dir, "cc/Batch.figma.batch.json"), toUtf16BeBom(JSON.stringify(["Badge"])));
+
+        const s419Cli = spawnSync(process.execPath, [figCli, "--figma", s419Fig, "--tokens", join(s419Dir, "tokens"), "--runtime", s419Rt, "--code-connect", join(s419Dir, "cc"), "--json"], { encoding: "utf8" });
+        assert.equal(s419Cli.status, 0, `S4-19: CLI must decode UTF-16 LE/BE files: ${s419Cli.stderr}`);
+        const s419Out = JSON.parse(s419Cli.stdout);
+        assert.equal(s419Out.summary.matchedCount, 2);
+        assert.equal(s419Out.shippedSummary.shippedMatchedCount, 2);
+        assert.deepEqual(s419Out.codeConnect.mappedComponents, ["Badge", "Btn"]);
+        assert.equal(loadDefinedTokens(s419Manifest).get("color.bg"), "#ffffff", "S4-19: UTF-16 manifest + dtcgFiles must decode");
+
+        // Clean negative control: binary file still fails cleanly with exit 2
+        const s419Bin = join(s419Dir, "binary.json");
+        writeFileSync(s419Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
+        const s419BadCli = spawnSync(process.execPath, [figCli, "--figma", s419Bin, "--tokens", s419Tok, "--json"], { encoding: "utf8" });
+        assert.equal(s419BadCli.status, 2, "S4-19 control: binary file passed as --figma must still exit 2");
+      }
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");

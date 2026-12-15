@@ -4812,17 +4812,68 @@ const findBalancedCssParenEndLegacyUnused = null;
 const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_`])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const CSS_DECL_HEX_COLOR_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 
-function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false, nest = 0) {
-  if (nest > 64) return -1;
-  if (allowJsx) {
-    const hay = maxLimit < srcStr.length ? srcStr.slice(0, maxLimit) : srcStr;
-    return findBalancedDelimEndSimple(hay, openIdx, openCh, closeCh, true);
+const BAL_IDX_CACHE = new Map();
+
+function getBalIdxEntry(srcStr, limit) {
+  let byLim = BAL_IDX_CACHE.get(srcStr);
+  if (!byLim) {
+    byLim = new Map();
+    if (BAL_IDX_CACHE.size >= 8) BAL_IDX_CACHE.delete(BAL_IDX_CACHE.keys().next().value);
+    BAL_IDX_CACHE.set(srcStr, byLim);
+  } else {
+    BAL_IDX_CACHE.delete(srcStr);
+    BAL_IDX_CACHE.set(srcStr, byLim);
   }
-  let depth = 1;
+  let entry = byLim.get(limit);
+  if (!entry) {
+    entry = { hay: limit < srcStr.length ? srcStr.slice(0, limit) : srcStr, modes: new Map() };
+    if (byLim.size >= 32) byLim.delete(byLim.keys().next().value);
+    byLim.set(limit, entry);
+  } else {
+    byLim.delete(limit);
+    byLim.set(limit, entry);
+  }
+  return entry;
+}
+
+function getBalIdxBucket(entry, modeKey) {
+  let m = entry.modes.get(modeKey);
+  if (!m) {
+    m = new Map();
+    entry.modes.set(modeKey, m);
+  }
+  return m;
+}
+
+function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, cache = null, braceCache = null, allowJsx = false, haySlice = srcStr) {
+  const limit = Math.min(maxLimit, srcStr.length);
+  if (openIdx < 0 || openIdx >= limit || srcStr[openIdx] !== openCh) return -1;
+  if (cache) {
+    const hit = cache.get(openIdx);
+    if (hit !== undefined) return hit;
+  }
+  const frames = [
+    {
+      openIdx,
+      openCh,
+      closeCh,
+      restoreQuote: null,
+      restoreParenStack: [],
+      restoreExprStart: openIdx + 1,
+      isCtrl: false,
+      cacheMap: cache,
+    },
+  ];
+  const failAll = () => {
+    for (const f of frames) if (f.cacheMap) f.cacheMap.set(f.openIdx, -1);
+    return -1;
+  };
+  let curOpenCh = openCh;
+  let curCloseCh = closeCh;
   let q = null;
   let lastSig = openCh;
-  const parenStack = [];
-  const limit = Math.min(maxLimit, srcStr.length);
+  let parenStack = [];
+  let exprStart = openIdx + 1;
   for (let k = openIdx + 1; k < limit; k++) {
     const c = srcStr[k];
     if (q) {
@@ -4831,43 +4882,185 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < limit && srcStr[k + 1] === "{") {
-        const se = findBalIdx(srcStr, k + 1, "{", "}", limit, false, nest + 1);
-        if (se === -1) return -1;
-        k = se;
-        lastSig = "}";
+        const cachedSub = braceCache ? braceCache.get(k + 1) : undefined;
+        if (cachedSub !== undefined) {
+          if (cachedSub === -1) return failAll();
+          k = cachedSub;
+          lastSig = "}";
+          continue;
+        }
+        frames.push({
+          openIdx: k + 1,
+          openCh: "{",
+          closeCh: "}",
+          restoreQuote: "`",
+          restoreParenStack: parenStack,
+          restoreExprStart: exprStart,
+          isCtrl: false,
+          cacheMap: braceCache,
+        });
+        curOpenCh = "{";
+        curCloseCh = "}";
+        q = null;
+        lastSig = "{";
+        parenStack = [];
+        exprStart = k + 2;
+        k += 1;
         continue;
       }
       if (c === q || (q !== "`" && c === "\n")) {
         q = null;
-        lastSig = c;
+        if (!allowJsx || c !== "\n") lastSig = c;
       }
       continue;
     }
-    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, openIdx + 1);
+    if (allowJsx) {
+      if (c === "/" && k + 1 < limit && srcStr[k + 1] === "*") {
+        const ce = srcStr.indexOf("*/", k + 2);
+        if (ce === -1 || ce + 2 > limit) return failAll();
+        k = ce + 1;
+        continue;
+      }
+      if (c === "/" && k + 1 < limit && srcStr[k + 1] === "/") {
+        const nl = srcStr.indexOf("\n", k + 2);
+        if (nl === -1 || nl >= limit) return failAll();
+        k = nl;
+        continue;
+      }
+    }
+    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, exprStart, true, allowJsx);
     if (reEnd !== -1 && reEnd <= limit) {
       k = reEnd - 1;
       lastSig = "/";
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") q = c;
-    else {
-      if (c === "(") {
-        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(openIdx + 1, k - 16), k)));
+    if (allowJsx && c === "<") {
+      const je = skipJsxElementIfAllowed(srcStr, k, limit, lastSig, exprStart);
+      if (je !== -1 && je <= limit) {
+        k = je - 1;
+        lastSig = ">";
+        continue;
       }
-      if (c === openCh) {
-        depth++;
-      } else if (c === closeCh) {
-        depth--;
-        if (depth === 0) return k;
-      }
-      if (c === ")") {
-        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-      } else if (!/\s/.test(c)) {
-        lastSig = c;
+      if (
+        /^<(?:>|[A-Za-z]|!--)/.test(srcStr.slice(k, Math.min(limit, k + 4))) &&
+        (lastSig === "" ||
+          lastSig === "control)" ||
+          lastSig === "=>" ||
+          /[=([,:;?&|{}>!]/.test(lastSig) ||
+          /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 24), k)))
+      ) {
+        const fb = findBalancedDelimEndSimple(haySlice, openIdx, openCh, closeCh, true);
+        if (cache) cache.set(openIdx, fb);
+        return fb;
       }
     }
+    if (c === '"' || c === "'" || c === "`") {
+      q = c;
+      continue;
+    }
+    if (c === "(") {
+      const isCtrl = /(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 16), k));
+      if (curOpenCh === "(") {
+        const frameCache = openCh === "(" ? cache : null;
+        if (frameCache) {
+          const cachedSub = frameCache.get(k);
+          if (cachedSub !== undefined) {
+            if (cachedSub === -1) return failAll();
+            k = cachedSub;
+            lastSig = isCtrl ? "control)" : ")";
+            continue;
+          }
+        }
+        frames.push({
+          openIdx: k,
+          openCh: "(",
+          closeCh: ")",
+          restoreQuote: null,
+          restoreParenStack: parenStack,
+          restoreExprStart: exprStart,
+          isCtrl,
+          cacheMap: frameCache,
+        });
+        lastSig = "(";
+        parenStack = [];
+        exprStart = k + 1;
+      } else {
+        parenStack.push(isCtrl);
+        lastSig = "(";
+      }
+    } else if (c === ")") {
+      if (curCloseCh === ")") {
+        const closed = frames.pop();
+        if (closed.cacheMap) closed.cacheMap.set(closed.openIdx, k);
+        if (frames.length === 0) return k;
+        const parent = frames[frames.length - 1];
+        curOpenCh = parent.openCh;
+        curCloseCh = parent.closeCh;
+        q = closed.restoreQuote;
+        parenStack = closed.restoreParenStack;
+        exprStart = closed.restoreExprStart;
+        lastSig = closed.isCtrl ? "control)" : ")";
+      } else {
+        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      }
+    } else if (c === curOpenCh) {
+      const frameCache = curOpenCh === "{" ? braceCache : curOpenCh === openCh ? cache : null;
+      if (frameCache) {
+        const cachedSub = frameCache.get(k);
+        if (cachedSub !== undefined) {
+          if (cachedSub === -1) return failAll();
+          k = cachedSub;
+          lastSig = curCloseCh;
+          continue;
+        }
+      }
+      frames.push({
+        openIdx: k,
+        openCh: curOpenCh,
+        closeCh: curCloseCh,
+        restoreQuote: null,
+        restoreParenStack: parenStack,
+        restoreExprStart: exprStart,
+        isCtrl: false,
+        cacheMap: frameCache,
+      });
+      lastSig = curOpenCh;
+      parenStack = [];
+      exprStart = k + 1;
+    } else if (c === curCloseCh) {
+      const closed = frames.pop();
+      if (closed.cacheMap) closed.cacheMap.set(closed.openIdx, k);
+      if (frames.length === 0) return k;
+      const parent = frames[frames.length - 1];
+      curOpenCh = parent.openCh;
+      curCloseCh = parent.closeCh;
+      q = closed.restoreQuote;
+      parenStack = closed.restoreParenStack;
+      exprStart = closed.restoreExprStart;
+      lastSig = closed.closeCh;
+    } else if (!/\s/.test(c)) {
+      lastSig = allowJsx && c === ">" && k > exprStart && srcStr[k - 1] === "=" ? "=>" : c;
+    }
   }
-  return -1;
+  return failAll();
+}
+
+function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false, nest = 0) {
+  if (nest > 64) return -1;
+  const limit = Math.min(maxLimit, srcStr.length);
+  if (openIdx < 0 || openIdx >= limit || srcStr[openIdx] !== openCh) return -1;
+  const entry = getBalIdxEntry(srcStr, limit);
+  if (allowJsx) {
+    const modeCache = getBalIdxBucket(entry, `${openCh}${closeCh}:1`);
+    const braceCache = openCh === "{" && closeCh === "}" ? modeCache : getBalIdxBucket(entry, "{}:1");
+    return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, true, entry.hay);
+  }
+  if (openCh === "{" && closeCh === "}") {
+    return findBalBraceCached(srcStr, openIdx, limit, getBalIdxBucket(entry, "{}:0"));
+  }
+  const modeCache = getBalIdxBucket(entry, `${openCh}${closeCh}:0`);
+  const braceCache = getBalIdxBucket(entry, "{}:0");
+  return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, false, srcStr);
 }
 
 /**
@@ -4875,8 +5068,8 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
  * loops never degrade to O(N^2) retries.
  */
 function findBalBraceCached(srcStr, openIdx, maxLimit = srcStr.length, cache = null) {
-  if (openIdx < 0 || srcStr[openIdx] !== "{") return -1;
   const limit = Math.min(maxLimit, srcStr.length);
+  if (openIdx < 0 || openIdx >= limit || srcStr[openIdx] !== "{") return -1;
   if (cache) {
     const hit = cache.get(openIdx);
     if (hit !== undefined) return hit;
@@ -4894,6 +5087,16 @@ function findBalBraceCached(srcStr, openIdx, maxLimit = srcStr.length, cache = n
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < limit && srcStr[k + 1] === "{") {
+        const cachedSub = cache ? cache.get(k + 1) : undefined;
+        if (cachedSub !== undefined) {
+          if (cachedSub === -1) {
+            for (const f of frames) cache.set(f.openIdx, -1);
+            return -1;
+          }
+          k = cachedSub;
+          lastSig = "}";
+          continue;
+        }
         frames.push({
           openIdx: k + 1,
           restoreQuote: "`",
@@ -4925,6 +5128,16 @@ function findBalBraceCached(srcStr, openIdx, maxLimit = srcStr.length, cache = n
       parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 16), k)));
       lastSig = "(";
     } else if (c === "{") {
+      const cachedSub = cache ? cache.get(k) : undefined;
+      if (cachedSub !== undefined) {
+        if (cachedSub === -1) {
+          for (const f of frames) cache.set(f.openIdx, -1);
+          return -1;
+        }
+        k = cachedSub;
+        lastSig = "}";
+        continue;
+      }
       frames.push({
         openIdx: k,
         restoreQuote: null,
@@ -5244,6 +5457,7 @@ function extractAtThemeVars(cssText, facts) {
       else if (ch === "}") depth--;
       idx++;
     }
+    re.lastIndex = idx;
     const block = maskCssQuotedStringsPreservingLines(cleaned.slice(start, Math.max(start, idx - 1)));
     for (const m of block.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
       const name = `--${m[1]}`;
@@ -5263,7 +5477,9 @@ function extractAtThemeVars(cssText, facts) {
 function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
   const s = maskCssUrlsPreservingLines(String(maskedCss || ""));
   const chars = s.split("");
+  let lastImportEnd = -1;
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$-])@(?:import|charset|namespace)\b/gi)) {
+    if (m.index < lastImportEnd) continue;
     let j = m.index + m[0].length;
     let pD = 0;
     let q = null;
@@ -5285,9 +5501,12 @@ function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
       j++;
     }
     maskRangePreservingLines(chars, m.index, j);
+    lastImportEnd = j;
   }
   const sAfterAt = chars.join("");
+  let lastAtEnd = -1;
   for (const m of sAfterAt.matchAll(/@(container|supports)\b/gi)) {
+    if (m.index < lastAtEnd) continue;
     const kind = m[1].toLowerCase();
     let j = m.index + m[0].length;
     let pD = 0;
@@ -5300,7 +5519,9 @@ function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
     }
     if (kind === "container") {
       const prelude = sAfterAt.slice(m.index, j);
+      let lastStyleEnd = -1;
       for (const sm of prelude.matchAll(/\bstyle\s*\(/gi)) {
+        if (sm.index < lastStyleEnd) continue;
         let p = sm.index + sm[0].length;
         let sd = 1;
         while (p < prelude.length && sd > 0) {
@@ -5313,9 +5534,11 @@ function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
           const name = `--${vm[1]}`;
           if (!isFrameworkInternalVar(name)) usedVars.add(name);
         }
+        lastStyleEnd = p;
       }
     }
     maskRangePreservingLines(chars, m.index, j);
+    lastAtEnd = j;
   }
   return chars.join("");
 }
@@ -6008,8 +6231,9 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
   const outerStrMerged = mergeSortedSpans(outerStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
   const isInsideOuterString = (idx) => hasSortedSpanAt(outerStrMerged, idx);
   let braceCache = null;
+  let lastMaskedEnd = -1;
   for (const m of s.matchAll(/(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g)) {
-    if (isInsideOuterString(m.index) || !isValidJsObjKeyPos(s, m.index, scanOptions, effMarkupCtx)) continue;
+    if (m.index < lastMaskedEnd || isInsideOuterString(m.index) || !isValidJsObjKeyPos(s, m.index, scanOptions, effMarkupCtx)) continue;
     let j = m.index + m[0].length;
     let pD = 0;
     let bD = 0;
@@ -6085,6 +6309,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
       j++;
     }
     maskRangePreservingLines(chars, m.index, j);
+    lastMaskedEnd = j;
   }
   return chars.join("");
 }
@@ -6678,12 +6903,13 @@ function splitCssStyleDecls(attrText) {
   let quote = null;
   let lastExprSig = "";
   const exprParenStack = [];
+  let braceCache = null;
   for (let i = 0; i <= s.length; i++) {
     const ch = i < s.length ? s[i] : ";";
     if (i < s.length && quote) {
       if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length) - 1;
       else if (quote === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
-        const se = findBalIdx(s, i + 1, "{", "}");
+        const se = findBalBraceCached(s, i + 1, s.length, (braceCache ??= new Map()));
         if (se !== -1) {
           i = se;
           lastExprSig = "}";
@@ -6783,7 +7009,8 @@ function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = 
   };
   const opts = markupOpts || {};
   const ctx = markupCtx || scanMarkupContexts(src, opts);
-  const inJsStr = (idx) => ctx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
+  const jsStrMerged = mergeSortedSpans(ctx.jsStringSpans || []);
+  const inJsStr = (idx) => hasSortedSpanAt(jsStrMerged, idx);
   const initChars = src.split("");
   for (const r of findSvgBlockRanges(src, { ...opts, markupCtx: ctx })) {
     blank(src.slice(r.start, r.end));
@@ -6792,6 +7019,7 @@ function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = 
   let masked = initChars.join("");
   const chars = masked.split("");
   const tagRe = /<(?:path|circle|rect|line|polygon|polyline|ellipse|defs|linearGradient|stop)(?=\s|\/?>)/gi;
+  let braceCache = null;
   for (const m of masked.matchAll(tagRe)) {
     if (inJsStr(m.index)) continue;
     let i = m.index + m[0].length;
@@ -6809,7 +7037,7 @@ function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = 
       }
       if (ch === '"' || ch === "'" || ch === "`") quote = ch;
       else if (ch === "{") {
-        const endB = findBalIdx(masked, i, "{", "}");
+        const endB = findBalBraceCached(masked, i, masked.length, (braceCache ??= new Map()));
         if (endB !== -1) {
           i = endB + 1;
           continue;
@@ -6831,6 +7059,7 @@ function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = 
 function stripSwatchTablesPreservingLines(src) {
   let hits = 0;
   let lastMaskedEnd = -1;
+  let braceCache = null;
   const chars = src.split("");
   const declRe =
     /\b(?:const|let|var)\s+[A-Za-z0-9_]*(?:SWATCH|PALETTE|THEME_COLOR|PRESET_COLOR|COLOR_MAP|COLOR_PRESET|BRAND_PALETTE)[A-Za-z0-9_]*\s*(?::[^=;\n]+)?=\s*(?=[[{])/gi;
@@ -6852,7 +7081,7 @@ function stripSwatchTablesPreservingLines(src) {
           continue;
         }
         if (quote === "`" && ch === "$" && idx + 1 < src.length && src[idx + 1] === "{") {
-          const se = findBalIdx(src, idx + 1, "{", "}");
+          const se = findBalBraceCached(src, idx + 1, src.length, (braceCache ??= new Map()));
           if (se !== -1) {
             idx = se + 1;
             lastSig = "}";
@@ -7427,7 +7656,7 @@ function splitJsObjectEntries(body) {
  * Values built from functions, variables or spreads are left out.
  */
 export function tailwindConfigScales(text, file = "tailwind.config") {
-  const src = String(text || "");
+  const src = stripCommentsPreservingLines(String(text || ""), { allowJsx: false });
   const out = { fontSizes: [], radii: [], spacing: [] };
   for (const [key, bucket] of [
     ["fontSize", out.fontSizes],
@@ -7439,7 +7668,7 @@ export function tailwindConfigScales(text, file = "tailwind.config") {
     while ((m = re.exec(src))) {
       const open = m.index + m[0].length - 1;
       const close = matchJsBracket(src, open);
-      if (close < 0) continue;
+      if (close < 0) break;
       for (const { key: name, value } of splitJsObjectEntries(src.slice(open + 1, close))) {
         const first = /^\[?\s*(["'`])([^"'`$]+)\1/.exec(value);
         if (!first) continue;
@@ -7628,7 +7857,7 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
   while ((m = sectionRe.exec(src))) {
     const open = m.index + m[0].length - 1;
     const close = matchJsBracket(src, open);
-    if (close < 0) continue;
+    if (close < 0) break;
     spans.push([open, close]);
     scanSection(open, close, TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes);
     sectionRe.lastIndex = close;
@@ -9967,7 +10196,7 @@ export function scanTarget(targetPath, options = {}) {
         files: c5Files,
         next: new SharedArrayBuffer(4),
         boundedRead: typeof options.readText === "function",
-        maxFileBytes: effectiveMaxCodeBytes,
+        ...(effectiveMaxCodeBytes > 0 || explicitUnlimited ? { maxFileBytes: effectiveMaxCodeBytes } : {}),
         ...(options.config?.customRules?.length > 0 ? { customRulesConfig: { path: options.config.path || null, customRules: options.config.customRules } } : {}),
       },
     });
@@ -10271,7 +10500,8 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         const rawOuterStrSpans = computeMarkupJsOuterStringSpans(commentFreeRaw, markupOpts, rawMarkupCtx);
-        const isInsideRawOuterStr = (idx) => rawOuterStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
+        const rawOuterStrMerged = mergeSortedSpans(rawOuterStrSpans.map(([s0, e0]) => [s0 + 1, e0]));
+        const isInsideRawOuterStr = (idx) => hasSortedSpanAt(rawOuterStrMerged, idx);
         for (const m of commentFreeRaw.matchAll(/(?:\[\s*(?:["']--([a-zA-Z0-9_-]+)["']|`--([a-zA-Z0-9_-]+)`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|["']--([a-zA-Z0-9_-]+)["'])\s*:/g)) {
           if (isInsideRawOuterStr(m.index) || !isValidJsObjKeyPos(commentFreeRaw, m.index, markupOpts, rawMarkupCtx)) continue;
           const name = `--${m[1] || m[2] || m[3]}`;
@@ -11271,9 +11501,11 @@ export function scanTarget(targetPath, options = {}) {
             }
             if (hasCssInJsHint) {
               const spJsStrSpans = computeMarkupJsOuterStringSpans(jsSpacingSurface, markupOpts, spacingMarkupCtx);
-              const isSpProseOrStr = (idx) =>
-                spacingMarkupCtx.proseSpans?.some(([ps, pe]) => idx >= ps && idx < pe) ||
-                spJsStrSpans.some(([ss, se]) => idx > ss && idx < se);
+              const spNonCodeMerged = mergeSortedSpans([
+                ...(spacingMarkupCtx.proseSpans || []),
+                ...spJsStrSpans.map(([ss, se]) => [ss + 1, se]),
+              ]);
+              const isSpProseOrStr = (idx) => hasSortedSpanAt(spNonCodeMerged, idx);
               const skipTsGenLocal = (srcStr, curStart) => {
                 let cur = curStart;
                 while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
@@ -12050,7 +12282,18 @@ export function scanTarget(targetPath, options = {}) {
         absPath: (f) => resolve(baseForRel, String(f.file || "")),
       });
       finalCiActive = tokCentral.active;
-      if (tokCentral.waived?.length) finalCiWaived = [...finalCiWaived, ...tokCentral.waived];
+      if (tokCentral.waived?.length) {
+        finalCiWaived = [...finalCiWaived, ...tokCentral.waived];
+        if (vendoredMap && vendoredMap.size > 0) {
+          for (const wf of tokCentral.waived) {
+            if (typeof wf?.demotedBy === "string" && wf.demotedBy.startsWith("vendored:")) {
+              vendoredMoved = Math.max(0, vendoredMoved - 1);
+              const vEntry = typeof wf.file === "string" ? vendoredMap.get(wf.file) : undefined;
+              if (vEntry && vEntry.findings > 0) vEntry.findings--;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -13216,7 +13459,9 @@ export function exportDtcgTokens(targetOrObj, format = "dtcg", opts = {}) {
   // Format: iOS Swift
   if (cleanFmt === "ios-swift") {
     const quoteSwiftString = (str) =>
-      JSON.stringify(str).replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => `\\u{${hex.toUpperCase()}}`);
+      JSON.stringify(str).replace(/(\\+)u([0-9a-fA-F]{4})/g, (m, slashes, hex) =>
+        slashes.length % 2 === 1 ? `${slashes.slice(0, -1)}\\u{${hex.toUpperCase()}}` : m
+      );
     const emitSwiftDecl = (ent, mode, usedLower, indent = "    ") => {
       const ident = allocSwiftIdent(ent.basePath, usedLower);
       const tLow = typeof ent.type === "string" ? ent.type.toLowerCase() : "";
@@ -13376,6 +13621,7 @@ async function runSelfTest() {
     resolveColorRgba,
     resolveDtcgExtends,
     scanTarget,
+    tailwindConfigScales,
     tailwindConfigVarUses,
     toTailwindV4VarName,
     validateDtcgTokens,

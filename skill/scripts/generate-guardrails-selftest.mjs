@@ -6203,6 +6203,150 @@ export const Logo = () => (
         const plainManifest = plainFiles.find((f) => f.endsWith("plugin.json"));
         assert.equal(JSON.parse(readFileSync(plainManifest, "utf8")).name, "acme-ui-tokens-ds-plugin", "C3-12 clean control: non-BOM package.json#name matches");
       }
+
+      // C4-01: projectMdxAsAstro exprEnd skips // line comments inside MDX {...} expressions
+      {
+        const c401Out = join(scratch, "r4-c401-out");
+        mkdirSync(c401Out, { recursive: true });
+        const [c401Checker] = generateGuardrails({ targetDir: appDir, outDir: c401Out, stack: "react" });
+
+        const c401FailDir = join(scratch, "r4-c401-fail");
+        mkdirSync(c401FailDir, { recursive: true });
+        writeFileSync(join(c401FailDir, "A1.mdx"), '<Widget\n  x={fn(\n    // it\'s fine\n    1\n  )}\n  className="bg-[#ff00aa]"\n/>\n');
+        writeFileSync(join(c401FailDir, "A7.mdx"), '<div style={{ color: "#ff00aa" }} x={fn(\n  // it\'s fine\n  1\n)} />\n');
+        writeFileSync(join(c401FailDir, "M1.mdx"), '<Widget x={x > // note\n  /`/.test(y)} style={{ color: "#ff00aa" }} />\n');
+        const c401Fail = runGate(c401Checker, c401FailDir);
+        assert.equal(c401Fail.status, 1, `C4-01: MDX expr // comment cases must fail gate: ${c401Fail.stdout}`);
+        assert.match(c401Fail.stdout, /styleColors=2 \(max 0\).*twArbitrary=1 \(max 0\)/, `C4-01: expected 2 styleColors & 1 twArbitrary: ${c401Fail.stdout}`);
+
+        const c401CleanDir = join(scratch, "r4-c401-clean");
+        mkdirSync(c401CleanDir, { recursive: true });
+        writeFileSync(
+          join(c401CleanDir, "Clean.mdx"),
+          '<Widget x={fn(\n  // it\'s fine\n  1\n)} y={x > // note\n  /`/.test(y)} className="text-fg" />\n'
+        );
+        assert.equal(runGate(c401Checker, c401CleanDir).status, 0, "C4-01 clean control: MDX expr // comments with clean styling must pass");
+      }
+
+      // C4-02: skipJsRegexLiteral + isTsNonNullBang handle lastSig === "kw" across // line comments
+      {
+        const c402Out = join(scratch, "r4-c402-out");
+        mkdirSync(c402Out, { recursive: true });
+        const [c402Checker] = generateGuardrails({ targetDir: appDir, outDir: c402Out, stack: "react" });
+
+        const c402FailDir = join(scratch, "r4-c402-fail");
+        mkdirSync(c402FailDir, { recursive: true });
+        writeFileSync(
+          join(c402FailDir, "Unwaived.tsx"),
+          'function helper(y: string) {\n  return // note\n  /`/.test(y);\n}\n(helper("a"))! // trailing comment\n/ 2 + ` / 1`;\nexport const Hero = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c402Fail = runGate(c402Checker, c402FailDir);
+        assert.equal(c402Fail.status, 1, `C4-02: unwaived TSX after kw+//+regex must fail: ${c402Fail.stdout}`);
+        assert.match(c402Fail.stdout, /styleColors=1 \(max 0\)/, `C4-02: expected 1 styleColor: ${c402Fail.stdout}`);
+
+        const c402CleanDir = join(scratch, "r4-c402-clean");
+        mkdirSync(c402CleanDir, { recursive: true });
+        writeFileSync(
+          join(c402CleanDir, "Waived.tsx"),
+          'function helper(y: string) {\n  return // note\n  /`/.test(y);\n}\n(helper("a"))! // trailing comment\n/ 2 + ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Hero = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c402CleanDir, "WaivedBang.tsx"),
+          'function helper(y: string) {\n  return // note\n  /`/.test(y);\n}\nif (true) {\n  const z = (helper(return // note\n    /`/.test("a") ? "a" : "b"))! // trailing\n  / 2 + ` / 1`;\n}\n// dsaf-ignore dsaf/tailwind-arbitrary -- brand legacy hero exception\nexport const Hero = () => <div className="bg-[#ff00aa]" />;\n'
+        );
+        writeFileSync(
+          join(c402CleanDir, "MemberKw.tsx"),
+          'const obj = { return: 10 };\nexport const x = obj.return // note\n  / 2 / 3 + ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Hero = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c402Clean = runGate(c402Checker, c402CleanDir);
+        assert.equal(c402Clean.status, 0, `C4-02 clean control: waived TSX after return // + regex and member .return must pass: ${c402Clean.stdout}`);
+      }
+
+      // C4-03: findBalancedDelimEnd ignores void HTML tags & skips <!-- ... --> inside jsxCtxStack
+      {
+        const c403Out = join(scratch, "r4-c403-out");
+        mkdirSync(c403Out, { recursive: true });
+        const [c403Checker] = generateGuardrails({ targetDir: appDir, outDir: c403Out, stack: "react" });
+
+        const c403FailDir = join(scratch, "r4-c403-fail");
+        mkdirSync(c403FailDir, { recursive: true });
+        writeFileSync(join(c403FailDir, "Void.mdx"), '<Widget prop={cond ? <hr> : <span />} className="bg-[#ff00aa]" />\n');
+        writeFileSync(
+          join(c403FailDir, "VoidComment.astro"),
+          '---\n---\n<Widget prop={<div><!-- } --><span><br>}</span></div>} style={{ color: "#ff00aa" }} />\n'
+        );
+        writeFileSync(
+          join(c403FailDir, "VoidLinkComp.astro"),
+          '---\n---\n<Widget prop={<Link>don\'t</Link>} style={{ color: "#112233" }} />\n'
+        );
+        const c403Fail = runGate(c403Checker, c403FailDir);
+        assert.equal(c403Fail.status, 1, `C4-03: JSX prop with void HTML tag / HTML comment must still catch trailing drift: ${c403Fail.stdout}`);
+        assert.match(c403Fail.stdout, /styleColors=2 \(max 0\).*twArbitrary=1 \(max 0\)/, `C4-03: expected 2 styleColors & 1 twArbitrary: ${c403Fail.stdout}`);
+
+        const c403CleanDir = join(scratch, "r4-c403-clean");
+        mkdirSync(c403CleanDir, { recursive: true });
+        writeFileSync(join(c403CleanDir, "Clean.mdx"), '<Widget prop={cond ? <hr> : <span />} className="text-fg" />\n');
+        writeFileSync(
+          join(c403CleanDir, "CleanComment.astro"),
+          '---\n---\n<Widget prop={<div><!-- } --><span><br>}</span></div>} class="text-fg" />\n'
+        );
+        writeFileSync(join(c403CleanDir, "CleanLinkComp.astro"), '---\n---\n<Widget prop={<Link>don\'t</Link>} class="text-fg" />\n');
+        assert.equal(runGate(c403Checker, c403CleanDir).status, 0, "C4-03 clean control: clean JSX void/comment props must pass");
+      }
+
+      // C4-04: O(N) scaling in findLineCommentStartOnLine / isTsNonNullBang and projectLessAsScss handleStmt
+      {
+        const c404Out = join(scratch, "r4-c404-out");
+        mkdirSync(c404Out, { recursive: true });
+        const [c404Checker] = generateGuardrails({ targetDir: appDir, outDir: c404Out, stack: "react" });
+        const c404Cases = [
+          ["tsx-id.tsx", '"/*"\n' + "a // c\n / 2\n".repeat(12000) + '\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n', 0],
+          ["tsx-kw.tsx", '"/*"\n' + "return // c\n / 2\n".repeat(10000) + '\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n', 1],
+          ["tsx-bang.tsx", '"/*"\n' + "(a)! // c\n / 2\n".repeat(8000) + '\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n', 1],
+          ["less-clean.less", ".a(\n".repeat(15000) + ")".repeat(15000) + "{}\n", 0],
+          ["less-bad.less", ".a(\n".repeat(15000) + ")".repeat(15000) + "{}\n.bad { color: #ff00aa; }\n", 1],
+        ];
+        for (const [fname, body, expStatus] of c404Cases) {
+          const pDir = join(scratch, `r4-c404-${fname}`);
+          mkdirSync(pDir, { recursive: true });
+          writeFileSync(join(pDir, fname), body);
+          const t0 = performance.now();
+          const res = runGate(c404Checker, pDir);
+          const dt = performance.now() - t0;
+          assert.equal(res.status, expStatus, `C4-04 (${fname}): expected exit ${expStatus}, got ${res.status}: ${res.stdout}`);
+          assert.ok(dt < 5000, `C4-04 (${fname}): expected < 5000ms (O(N)), took ${dt.toFixed(1)}ms`);
+        }
+      }
+
+      // C4-10: generated checker decodes UTF-16 LE/BE BOMs and strips leading \uFEFF
+      {
+        const c410Out = join(scratch, "r4-c410-out");
+        mkdirSync(c410Out, { recursive: true });
+        const [c410Checker] = generateGuardrails({ targetDir: appDir, outDir: c410Out, stack: "react" });
+        const toUtf16Be = (text) => {
+          const body = Buffer.from(text, "utf16le");
+          body.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), body]);
+        };
+        const toUtf16Le = (text) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+
+        const c410FailDir = join(scratch, "r4-c410-fail");
+        mkdirSync(c410FailDir, { recursive: true });
+        writeFileSync(join(c410FailDir, "BadLe.css"), toUtf16Le(".bad { color: #ff00aa; }\n"));
+        writeFileSync(join(c410FailDir, "BadBe.css"), toUtf16Be(".bad2 { color: #112233; }\n"));
+        writeFileSync(join(c410FailDir, "BomBad.mdx"), '\uFEFFexport const re = /`/;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        const c410Fail = runGate(c410Checker, c410FailDir);
+        assert.equal(c410Fail.status, 1, `C4-10: UTF-16 BOM / UTF-8 BOM violations must fail gate: ${c410Fail.stdout}`);
+        assert.match(c410Fail.stdout, /styleColors=3 \(max 0\)/, `C4-10: expected 3 styleColors: ${c410Fail.stdout}`);
+
+        const c410CleanDir = join(scratch, "r4-c410-clean");
+        mkdirSync(c410CleanDir, { recursive: true });
+        writeFileSync(join(c410CleanDir, "BomClean.mdx"), '\uFEFFexport const re = /`/;\nconst s = `<div style={{ color: "#ff00aa" }} />`;\n');
+        writeFileSync(join(c410CleanDir, "CleanLe.css"), toUtf16Le(".ok { color: var(--fg); }\n"));
+        writeFileSync(join(c410CleanDir, "CleanBe.css"), toUtf16Be(".ok2 { color: var(--fg); }\n"));
+        const c410Clean = runGate(c410Checker, c410CleanDir);
+        assert.equal(c410Clean.status, 0, `C4-10 clean control: BOM-prefixed clean MDX/UTF-16 CSS must pass: ${c410Clean.stdout}`);
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

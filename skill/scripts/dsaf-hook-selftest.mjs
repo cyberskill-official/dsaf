@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
-import { loadConfig } from "./config.mjs";
+import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { registeredRules } from "./rule-api.mjs";
@@ -11090,6 +11090,297 @@ export function runSelfTest({
         r317Claude.hooks.PostToolUse[0].hooks.map((h) => h.command),
         [agentHookCommand("claude")],
         "R3-17: backtick-quoted PostToolUse entry is updated cleanly"
+      );
+    }
+
+    // Round 4 audit regressions (S4-03, S4-04, S4-05, S4-06, S4-07, S4-13, S4-14):
+    {
+      const dirSymType = process.platform === "win32" ? "junction" : "dir";
+      const tryFileSymlink = (target, link) => {
+        try {
+          symlinkSync(target, link);
+          return lstatSync(link).isSymbolicLink();
+        } catch (err) {
+          if (process.platform === "win32" && err?.code === "EPERM") return false;
+          throw err;
+        }
+      };
+
+      // S4-03: runHookStdin canonCfg preserves non-enumerable lockSources for locked vendored/story policies
+      const s403Dir = realpathSync(mkdtempSync(join(scratch, "r4-s403-")));
+      mkdirSync(join(s403Dir, "src"), { recursive: true });
+      writeFileSync(
+        join(s403Dir, "dsaf.config.json"),
+        JSON.stringify({
+          profile: "strict",
+          trustVendoredMarkers: true,
+          lowerStoryFloor: true,
+          locked: ["profile", "trustVendoredMarkers", "lowerStoryFloor"],
+        })
+      );
+      const s403Story = join(s403Dir, "src/Btn.stories.jsx");
+      const s403Gen = join(s403Dir, "src/Gen.jsx");
+      const s403StoryCode = 'export const Primary = () => <button style={{ outline: "none" }}>x</button>;\n';
+      const s403GenCode = `/* @generated */\n${s403StoryCode}`;
+      writeFileSync(s403Story, s403StoryCode);
+      writeFileSync(s403Gen, s403GenCode);
+      const s403Cfg = loadEffectiveConfig(s403Dir);
+      assert.equal(checkTarget(s403Dir, { config: s403Cfg }).counts.floor, 0, "S4-03: checkTarget baseline floor=0");
+      for (const [label, filePath, content] of [
+        ["story", s403Story, s403StoryCode],
+        ["generated", s403Gen, s403GenCode],
+      ]) {
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content } }), { config: s403Cfg, gate: "pre-edit" }),
+          {},
+          `S4-03: PreToolUse with explicit config honors locked policy (${label})`
+        );
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: filePath, content } }), { gate: "pre-edit" }),
+          {},
+          `S4-03: PreToolUse auto-loaded config honors locked policy (${label})`
+        );
+        assert.deepEqual(
+          runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s403Dir, tool_input: { file_path: filePath } }), { config: s403Cfg, gate: "post-edit" }),
+          {},
+          `S4-03: PostToolUse honors locked policy (${label})`
+        );
+      }
+      // Failing control: without trustVendoredMarkers/lowerStoryFloor in locked, profile lock keeps Floor gating
+      writeFileSync(
+        join(s403Dir, "dsaf.config.json"),
+        JSON.stringify({
+          profile: "strict",
+          trustVendoredMarkers: true,
+          lowerStoryFloor: true,
+          locked: ["profile"],
+        })
+      );
+      const s403StrictCfg = loadEffectiveConfig(s403Dir);
+      assert.equal(checkTarget(s403Dir, { config: s403StrictCfg }).counts.floor, 2, "S4-03 failing control: profile-only lock keeps 2 Floor findings");
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Story, content: s403StoryCode } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-03 failing control: profile-only lock still denies story Floor violation"
+      );
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s403Dir, tool_input: { file_path: s403Gen, content: s403GenCode } }), { config: s403StrictCfg, gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-03 failing control: profile-only lock still denies generated Floor violation"
+      );
+
+      // S4-04: runHookStdin canonical cwd fallback discovers subdir config and --ds-css while keeping PreToolUse symlink rejection
+      const s404Base = realpathSync(mkdtempSync(join(scratch, "r4-s404-")));
+      const s404Real = join(s404Base, "real");
+      const s404Sym = join(s404Base, "sym");
+      const s404Outside = join(s404Base, "outside");
+      mkdirSync(join(s404Real, ".git"), { recursive: true });
+      mkdirSync(join(s404Real, "apps/web"), { recursive: true });
+      mkdirSync(join(s404Real, "apps/promo"), { recursive: true });
+      mkdirSync(s404Outside, { recursive: true });
+      symlinkSync(s404Real, s404Sym, dirSymType);
+      writeFileSync(join(s404Real, "dsaf.config.json"), JSON.stringify({ profile: "wcag22-aa" }));
+      writeFileSync(join(s404Real, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["**/*.css"] }));
+      writeFileSync(join(s404Real, "apps/promo/dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-transition-all": "error" } }));
+      writeFileSync(join(s404Real, "apps/promo/tokens.css"), ":root { --fg: #111111; }\n");
+      writeFileSync(join(s404Outside, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/no-outline-none-naked": "off" } }));
+      const s404IgnFile = join(s404Real, "apps/web/Bad.css");
+      const s404BadCss = "button:focus { outline: none; }\n";
+      writeFileSync(s404IgnFile, s404BadCss);
+      const s404PromoFile = join(s404Real, "apps/promo/Anim.css");
+      const s404AnimCss = ".a { transition: all 0.2s; }\n";
+      writeFileSync(s404PromoFile, s404AnimCss);
+      assert.deepEqual(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404IgnFile, content: s404BadCss } }), { gate: "pre-edit" }),
+        {},
+        "S4-04: PreToolUse with symlinked cwd and canonical file_path honors nested ignores"
+      );
+      assert.deepEqual(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s404Sym, tool_input: { file_path: s404IgnFile } }), { gate: "post-edit" }),
+        {},
+        "S4-04: PostToolUse with symlinked cwd and canonical file_path honors nested ignores"
+      );
+      assert.deepEqual(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", workspace_roots: [s404Outside, s404Sym], tool_input: { file_path: s404IgnFile } }), { gate: "post-edit" }),
+        {},
+        "S4-04: workspace_roots canonical fallback picks matching symlinked root"
+      );
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404PromoFile, content: s404AnimCss } }), { gate: "pre-edit" })?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-04: PreToolUse with symlinked cwd enforces nested promoted rule"
+      );
+      assert.match(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s404Sym, tool_input: { file_path: s404PromoFile } }), { gate: "post-edit" })?.hookSpecificOutput?.additionalContext || "",
+        /no-transition-all/,
+        "S4-04: PostToolUse with symlinked cwd enforces nested promoted rule"
+      );
+      const s404TokenTarget = join(s404Real, "apps/promo/Token.css");
+      const s404TokenCss = ".t { color: var(--fg); }\n";
+      writeFileSync(s404TokenTarget, s404TokenCss);
+      assert.deepEqual(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404TokenTarget, content: s404TokenCss } }),
+          { gate: "pre-edit", tier: "all", dsCss: "tokens.css" }
+        ),
+        {},
+        "S4-04: relative --ds-css resolves against dirname(filePath) when cwd is symlinked"
+      );
+      assert.equal(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Real, tool_input: { file_path: join(s404Sym, "apps/web/Bad.css"), content: ".ok { color: inherit; }\n" } }),
+          { gate: "pre-edit" }
+        )?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-04 security control: PreToolUse denies file_path traversing symlink when cwd is canonical"
+      );
+      const s404SymFile = join(s404Real, "apps/web/sym-file.css");
+      if (tryFileSymlink(s404IgnFile, s404SymFile)) {
+        assert.equal(
+          runHookStdin(
+            JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: s404SymFile, content: ".ok { color: inherit; }\n" } }),
+            { gate: "pre-edit" }
+          )?.hookSpecificOutput?.permissionDecision,
+          "deny",
+          "S4-04 security control: PreToolUse still denies symlinked file_path under symlinked cwd"
+        );
+      }
+      assert.equal(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PreToolUse", cwd: s404Sym, tool_input: { file_path: join(s404Outside, "Ext.css"), content: s404BadCss } }),
+          { gate: "pre-edit" }
+        )?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-04 security control: external file_path still uses cwd config, not external dsaf.config.json"
+      );
+
+      // S4-05: findCssUrlParenClose handles earlier balanced url(...) when a later unclosed url( populates urlCache
+      assert.deepEqual(
+        extractCssRuleBlocks(".a { width: calc({a}); } .b { background: url(http://x/{y}); } .c { background: url(unclosed; color: red; }").map((b) => b.selector),
+        [".a", ".b", ".c"],
+        "S4-05: balanced url(...) before later unclosed url( preserves rule blocks"
+      );
+      assert.deepEqual(
+        extractCssRuleBlocks(".b { background: url(http://x/{y}); } .c { background: url(unclosed; } .a { width: calc({a}); }").map((b) => b.selector),
+        [".b", ".c", ".a"],
+        "S4-05: balanced url(...) before unclosed url( before calc({a}) preserves rule blocks"
+      );
+      assert.deepEqual(
+        extractCssRuleBlocks(".a { width: calc({a}); } .b { background: url(http://x/{y}); } .c { color: red; }").map((b) => b.selector),
+        [".a", ".b", ".c"],
+        "S4-05 clean control: balanced url(...) without unclosed url( preserves rule blocks"
+      );
+      assert.equal(
+        scanUiContent(
+          ".a { width: calc({a}); }\n.b { background: url(http://x/{y}); }\n.c { background: url(unclosed; color: #ff00aa; }\n",
+          "s405.css",
+          { tier: "all", dsCss: false }
+        ).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "S4-05: scanUiContent still flags rule after balanced url(...) with braces"
+      );
+
+      // S4-06: isInvisibleTwFocusUtility evaluates multi-layer shadow-[...] / [box-shadow:...] before generic [...] loop
+      for (const visTok of [
+        "focus:shadow-[0_0_0_2px_#000,0_0_0_4px_rgba(0,0,0,0)]",
+        "focus:shadow-[0_0_calc(0px)_2px_#000]",
+        "focus:[box-shadow:0_0_0_2px_#000,0_0_0_4px_rgba(0,0,0,0)]",
+        "focus:[box-shadow:0_0_calc(0px)_2px_#000]",
+      ]) {
+        assert.equal(isInvisibleTwFocusUtility(visTok), false, `S4-06 clean: ${visTok} is visible`);
+        assert.equal(analyzeTailwindOutline(`focus:outline-none ${visTok}`).naked, false, `S4-06 clean: outline-none + ${visTok} is not naked`);
+        assert.deepEqual(
+          scanUiContent(`<button className="focus:outline-none ${visTok}">x</button>`, "s406-clean.jsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+          [],
+          `S4-06 clean JSX: ${visTok}`
+        );
+      }
+      for (const invTok of [
+        "focus:shadow-[0_0_0_0_#000]",
+        "focus:shadow-[0_0_0_2px_rgba(0,0,0,0),0_0_0_4px_transparent]",
+        "focus:[box-shadow:0_0_0_0_#000]",
+        "focus:[box-shadow:none]",
+        "focus:shadow-[0_0_0_2px_#000]/0",
+      ]) {
+        assert.equal(isInvisibleTwFocusUtility(invTok), true, `S4-06 failing control: ${invTok} is invisible`);
+        assert.equal(
+          scanUiContent(`<button className="focus:outline-none ${invTok}">x</button>`, "s406-bad.jsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+          1,
+          `S4-06 failing control JSX: ${invTok}`
+        );
+      }
+
+      // S4-07: buildFileProjectCompanionIndex excludes checked file via canonical path across in-repo symlink
+      const s407Dir = realpathSync(mkdtempSync(join(scratch, "r4-s407-")));
+      mkdirSync(join(s407Dir, "src"), { recursive: true });
+      writeFileSync(join(s407Dir, "package.json"), "{}");
+      writeFileSync(join(s407Dir, "src/a.css"), ".a { color: inherit; }\n.b:focus { outline: auto; }\n");
+      symlinkSync(join(s407Dir, "src"), join(s407Dir, "sym"), dirSymType);
+      const s407SymIdx = buildFileProjectCompanionIndex(join(s407Dir, "sym/a.css"), {});
+      assert.equal(s407SymIdx.rows.length, 0, "S4-07: symlinked checked file must not leak into its own companion index");
+      assert.equal(s407SymIdx.note.stylesheets, 0, "S4-07: stylesheets count excludes self via symlink");
+      writeFileSync(join(s407Dir, "src/other.css"), ".other:focus { outline: auto; }\n");
+      const s407WithSibling = buildFileProjectCompanionIndex(join(s407Dir, "sym/a.css"), {});
+      assert.equal(s407WithSibling.note.stylesheets, 1, "S4-07 clean control: sibling stylesheet still indexed");
+      assert.equal(s407WithSibling.rows.some((r) => r[0] === "b"), false, "S4-07: self class still excluded");
+      assert.equal(s407WithSibling.rows.some((r) => r[0] === "other"), true, "S4-07 clean control: sibling class indexed");
+
+      // S4-13: scanCssMotionAndPartReflex masks nested var(...) in transition/animation declarations
+      const s413Dir = mkdtempSync(join(scratch, "r4-s413-"));
+      writeFileSync(join(s413Dir, "tokens.css"), ":root { --motion-fast: 150ms; }\n");
+      writeFileSync(
+        join(s413Dir, "clean.css"),
+        ".a { transition: var(--transition-btn, opacity var(--duration-fast, 150ms) cubic-bezier(0.2, 0, 0, 1)); }\n"
+      );
+      writeFileSync(
+        join(s413Dir, "bad.css"),
+        ".a { transition: opacity var(--duration-fast, 150ms) cubic-bezier(0.2, 0, 0, 1); }\n"
+      );
+      assert.deepEqual(
+        checkFile(join(s413Dir, "clean.css"), { dsCss: join(s413Dir, "tokens.css"), tier: "all" }).active.filter((f) => f.ruleId === "dsaf/motion-raw-timing"),
+        [],
+        "S4-13 clean control: nested var(...) fallback does not trigger dsaf/motion-raw-timing"
+      );
+      assert.equal(
+        checkFile(join(s413Dir, "bad.css"), { dsCss: join(s413Dir, "tokens.css"), tier: "all" }).active.filter((f) => f.ruleId === "dsaf/motion-raw-timing").length,
+        1,
+        "S4-13 failing control: raw cubic-bezier outside var(...) still triggers dsaf/motion-raw-timing"
+      );
+
+      // S4-14: strip UTF-8 BOM in .dsaf/rules.json, package.json, and stdin JSON payload
+      const s414Dir = realpathSync(mkdtempSync(join(scratch, "r4-s414-")));
+      const utf8Bom = Buffer.from([0xef, 0xbb, 0xbf]);
+      mkdirSync(join(s414Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(s414Dir, ".dsaf/rules.json"), Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ rtl: true }))]));
+      writeFileSync(join(s414Dir, "a.css"), ".a { margin-left: 10px; }\n");
+      assert.deepEqual(
+        checkFile(join(s414Dir, "a.css"), { tier: "all" }).active.map((f) => f.ruleId),
+        ["dsaf/no-physical-properties"],
+        "S4-14: UTF-8 BOM .dsaf/rules.json rtl:true is detected"
+      );
+      rmSync(join(s414Dir, ".dsaf/rules.json"));
+      writeFileSync(join(s414Dir, "package.json"), Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ dependencies: { i18next: "^23.0.0" } }))]));
+      assert.deepEqual(
+        checkFile(join(s414Dir, "a.css"), { tier: "all" }).active.map((f) => f.ruleId),
+        ["dsaf/no-physical-properties"],
+        "S4-14: UTF-8 BOM package.json i18n dep is detected"
+      );
+      writeFileSync(join(s414Dir, "dsaf.config.json"), Buffer.concat([utf8Bom, Buffer.from(JSON.stringify({ profile: "wcag22-aa" }))]));
+      assert.equal(
+        runHookStdin(
+          "\uFEFF" + JSON.stringify({ hook_event_name: "PreToolUse", cwd: s414Dir, tool_input: { file_path: join(s414Dir, "b.css"), content: ".b:focus { outline: none; }\n" } }),
+          { gate: "pre-edit" }
+        )?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S4-14: UTF-8 BOM stdin payload and BOM dsaf.config.json parse and deny Floor violation"
+      );
+      assert.deepEqual(
+        runHookStdin(
+          "\uFEFF" + JSON.stringify({ hook_event_name: "PreToolUse", cwd: s414Dir, tool_input: { file_path: join(s414Dir, "c.css"), content: ".c { margin-inline-start: 10px; }\n" } }),
+          { gate: "pre-edit", tier: "all" }
+        ),
+        {},
+        "S4-14 clean control: UTF-8 BOM stdin payload with logical properties allows"
       );
     }
 

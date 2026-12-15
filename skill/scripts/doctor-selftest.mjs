@@ -1480,6 +1480,263 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.doesNotThrow(() => refreshReceipts(c311Dir, { scope: "packages/web" }), "C3-11: refreshReceipts must skip default .dsaf/waivers.json when .dsaf is a regular file");
       assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", waiversPath: ".dsaf/waivers.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit waiversPath under regular-file .dsaf must still error");
       assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", scoresPath: ".dsaf/scores.json" }), /ENOTDIR|not a directory/i, "C3-11 control: explicit scoresPath under regular-file .dsaf must still error");
+
+      // CI-1 / C4-09: nested explicit waiversPath/scoresPath under regular-file .dsaf and escaping/broken symlink ancestors
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", waiversPath: ".dsaf/sub/waivers.json" }), /ENOTDIR|not a directory/i, "C4-09: nested explicit waiversPath under regular-file .dsaf must error");
+      assert.throws(() => refreshReceipts(c311Dir, { scope: "packages/web", scoresPath: ".dsaf/sub/scores.json" }), /ENOTDIR|not a directory/i, "C4-09: nested explicit scoresPath under regular-file .dsaf must error");
+      for (const [docOpts, label] of [
+        [{ waiversPath: ".dsaf/waivers.json" }, "root explicit waiversPath"],
+        [{ waiversPath: ".dsaf/sub/waivers.json" }, "root nested explicit waiversPath"],
+        [{ scoresPath: ".dsaf/sub/scores.json" }, "root nested explicit scoresPath"],
+        [{ scope: "packages/web", waiversPath: "packages/web/.dsaf/sub/waivers.json" }, "scoped nested explicit waiversPath"],
+      ]) {
+        const c409Doc = runDoctor(c311Dir, { offline: true, ...docOpts });
+        const c409Rec = c409Doc.checks.find((c) => c.id === "receipt_drift");
+        assert.equal(c409Rec?.status, "ACTION", `C4-09: runDoctor (${label}) under regular-file .dsaf must ACTION`);
+        assert.match(c409Rec?.malformed?.[0]?.reason || "", /ENOTDIR|not a directory/i);
+      }
+      assert.doesNotThrow(() => refreshReceipts(c311Dir, { waiversPath: "nonexistent/sub/waivers.json" }), "C4-09 clean control: missing ancestor dir must skip cleanly");
+      const c409SymRoot = join(scratch, "r4-c409-sym");
+      mkdirSync(c409SymRoot, { recursive: true });
+      let c409SymCreated = false;
+      try {
+        symlinkSync(join(scratch, "outside-missing-dir"), join(c409SymRoot, "broken-ext"), process.platform === "win32" ? "junction" : "dir");
+        c409SymCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "ENOENT")) throw err;
+      }
+      if (c409SymCreated) {
+        assert.throws(() => refreshReceipts(c409SymRoot, { waiversPath: "broken-ext/sub/waivers.json" }), /Refusing.*symlink|escapes target root/i, "C4-09: broken external symlink ancestor must throw");
+        const c409SymDoc = runDoctor(c409SymRoot, { offline: true, waiversPath: "broken-ext/sub/waivers.json" });
+        assert.equal(c409SymDoc.checks.find((c) => c.id === "receipt_drift")?.status, "ACTION");
+      }
+
+      // C4-05: UTF-8 BOM-prefixed JSONs across doctor (tokens, waivers, provenance, manifest, report JSON skip)
+      const c405Dir = join(scratch, "r4-c405-bom");
+      mkdirSync(join(c405Dir, "tokens"), { recursive: true });
+      mkdirSync(join(c405Dir, "dist"), { recursive: true });
+      mkdirSync(join(c405Dir, ".dsaf"), { recursive: true });
+      mkdirSync(join(c405Dir, "src/components"), { recursive: true });
+      writeFileSync(join(c405Dir, "src/components/Btn.tsx"), "export const Btn = () => null;\n");
+      writeFileSync(join(c405Dir, "tokens/c.tokens.json"), `\uFEFF${JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } })}`);
+      writeFileSync(join(c405Dir, "tokens/dsaf-report.tokens.json"), `\uFEFF${JSON.stringify({ schema: "dsaf-audit/1", findings: [] })}`);
+      const c405TokHash = computeFileReceipt(c405Dir, "tokens/c.tokens.json");
+      writeFileSync(join(c405Dir, ".dsaf/waivers.json"), `\uFEFF${JSON.stringify({ evidence: { "tokens/c.tokens.json": c405TokHash } })}`);
+      writeFileSync(join(c405Dir, ".dsaf/provenance.json"), `\uFEFF${JSON.stringify({ sources: { "tokens/c.tokens.json": c405TokHash } })}`);
+      writeFileSync(join(c405Dir, "dist/tokens.css"), `\uFEFF/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/c.tokens.json": c405TokHash } })} */\n`);
+      writeFileSync(join(c405Dir, "_ds_manifest.json"), `\uFEFF${JSON.stringify({ components: ["src/components/Btn.tsx"] })}`);
+      const c405Ok = runDoctor(c405Dir, { offline: true });
+      assert.equal(c405Ok.checks.find((c) => c.id === "tokens_and_docs_freshness")?.status, "OK", "C4-05: BOM token JSON must be discovered");
+      assert.match(c405Ok.checks.find((c) => c.id === "tokens_and_docs_freshness")?.detail || "", /^1 token file\(s\)/, "C4-05: BOM DSAF report JSON must still be skipped");
+      assert.equal(c405Ok.checks.find((c) => c.id === "receipt_drift")?.status, "OK", "C4-05: BOM waivers.json must verify");
+      assert.equal(c405Ok.checks.find((c) => c.id === "artifact_provenance")?.status, "OK", "C4-05: BOM provenance.json & bundle header must verify");
+      assert.equal(c405Ok.checks.find((c) => c.id === "manifest_coverage")?.status, "OK", "C4-05: BOM _ds_manifest.json must verify");
+      writeFileSync(join(c405Dir, ".dsaf/waivers.json"), `\uFEFF${JSON.stringify({ evidence: { "tokens/c.tokens.json": "0".repeat(64) } })}`);
+      assert.equal(runDoctor(c405Dir, { offline: true }).checks.find((c) => c.id === "receipt_drift")?.status, "ACTION", "C4-05 control: stale BOM receipt triggers ACTION");
+
+      // R4-06 / C4-06: multi-byte UTF-8 (>16KB bytes, <=16384 chars), `*/` inside JSON strings, multiline header, and >16384 / >64KB caps
+      const r406Dir = join(scratch, "r4-c406-prov");
+      mkdirSync(join(r406Dir, "tokens"), { recursive: true });
+      mkdirSync(join(r406Dir, "dist"), { recursive: true });
+      writeFileSync(join(r406Dir, "tokens/base.json"), '{"a":1}\n');
+      const r406GoodHash = computeFileReceipt(r406Dir, "tokens/base.json");
+      const r406StaleHash = `sha256:${"0".repeat(64)}`;
+      for (const [label, body] of [
+        ["utf8-18kb", `/* @dsaf-provenance: ${JSON.stringify({ note: "😀".repeat(4500), sources: { "tokens/base.json": r406StaleHash } })} */\n`],
+        ["glob-star-slash", `/* @dsaf-provenance: ${JSON.stringify({ glob: "tokens/**/*.json", note: "/* css */ \"*/\"", sources: { "tokens/base.json": r406StaleHash } })} */\n`],
+        ["multiline", `/* @dsaf-provenance:\n{\n  "note": "/* ok */",\n  "sources": {\n    "tokens/base.json": "${r406StaleHash}"\n  }\n}\n*/\n:root { --a: 1; }\n`],
+      ]) {
+        writeFileSync(join(r406Dir, "dist/tokens.css"), body);
+        const res = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(res?.status, "WARN", `C4-06 (${label}) stale hash must WARN`);
+        assert.equal(res?.checked, 1, `C4-06 (${label}) must check 1 source hash`);
+        assert.equal(res?.changed?.length, 1, `C4-06 (${label}) must report 1 changed hash`);
+        assert.equal(res?.malformed?.length, 0, `C4-06 (${label}) must not report malformed`);
+      }
+      writeFileSync(
+        join(r406Dir, "dist/tokens.css"),
+        `/* @dsaf-provenance:\n{\n  "glob": "tokens/**/*.json",\n  "sources": {\n    "tokens/base.json": "${r406GoodHash}"\n  }\n}\n*/\n`
+      );
+      const r406Clean = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r406Clean?.status, "OK", "C4-06 clean control: fresh multiline + */-in-string provenance must pass");
+      assert.equal(r406Clean?.checked, 1);
+
+      for (const [label, body] of [
+        ["utf8-over-16384-chars", `/* @dsaf-provenance: ${JSON.stringify({ note: "😀".repeat(8300), sources: { "tokens/base.json": r406GoodHash } })} */\n`],
+        ["over-64kb-truncated", `/* @dsaf-provenance: ${JSON.stringify({ note: "a".repeat(70_000), sources: { "tokens/base.json": r406GoodHash } })} */\n`],
+      ]) {
+        writeFileSync(join(r406Dir, "dist/tokens.css"), body);
+        const capRes = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(capRes?.status, "WARN", `C4-06 cap (${label}) must WARN`);
+        assert.equal(capRes?.malformed?.length, 1, `C4-06 cap (${label}) must report malformed header`);
+      }
+      writeFileSync(join(r406Dir, "dist/tokens.css"), `:root{}\n/* @dsaf-provenance: ${JSON.stringify({ sources: { "tokens/base.json": r406StaleHash } })} */\n`);
+      const r406Line2 = runDoctor(r406Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+      assert.equal(r406Line2?.checked, 0, "C4-06 control: line-2 provenance comment must not be parsed");
+
+      // R4-08: scoped root customRules merge for waivers when options.config is passed (including dsaf_doctor) while syncCustomRules stays scoped
+      const r408Dir = join(scratch, "r4-08-scoped-custom-waiver");
+      mkdirSync(join(r408Dir, "src"), { recursive: true });
+      mkdirSync(join(r408Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(r408Dir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+      );
+      writeFileSync(join(r408Dir, "src/dsaf.config.json"), JSON.stringify({ ignores: ["ignored.css"] }));
+      writeFileSync(join(r408Dir, "src/app.css"), ".a { margin-left: 4px; color: inherit; }\n");
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const r408Ok = runDoctor(r408Dir, { offline: true, scope: "src", config: { ignores: ["ignored.css"] } });
+      assert.equal(r408Ok.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "R4-08 clean control: runDoctor with scope + explicit config must accept root customRules waiver");
+      assert.equal(r408Ok.checks.some((c) => c.id === "custom_rules"), false, "R4-08: syncCustomRules must stay scoped to cfg without pulling root customRules");
+
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            { rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" },
+            { rule: "dsaf/nonexistent-rule", files: ["src/**"], owner: "eng", reason: "Invalid second waiver" },
+          ],
+        })
+      );
+      const r408Bad = runDoctor(r408Dir, { offline: true, scope: "src", config: { ignores: ["ignored.css"] } });
+      const r408BadHyg = r408Bad.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r408BadHyg?.status, "ACTION");
+      assert.match(r408BadHyg?.detail || "", /dsaf\/nonexistent-rule/, "R4-08: runDoctor must blame second invalid waiver");
+      assert.equal((r408BadHyg?.detail || "").includes("custom/no-ml"), false, "R4-08: runDoctor must not misattribute error to root customRule");
+
+      const r408McpPath = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
+      const r408McpInput =
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 4080, method: "initialize", params: {} }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4081,
+            method: "tools/call",
+            params: { name: "dsaf_doctor", arguments: { target: r408Dir, scope: "src", offline: true } },
+          }),
+        ].join("\n") + "\n";
+      const r408McpRun = spawnSync(process.execPath, [r408McpPath], { input: r408McpInput, encoding: "utf8" });
+      assert.equal(r408McpRun.status, 0, `R4-08: dsaf_doctor stdio run must exit 0: ${r408McpRun.stderr}`);
+      const r408McpLines = r408McpRun.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+      const r408Mcp = r408McpLines.find((m) => m.id === 4081);
+      assert.equal(r408Mcp?.result?.isError, false);
+      const r408McpDoc = JSON.parse(r408Mcp.result.content[0].text);
+      const r408McpHyg = r408McpDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene");
+      assert.equal(r408McpHyg?.status, "ACTION");
+      assert.match(r408McpHyg?.detail || "", /dsaf\/nonexistent-rule/, "R4-08: dsaf_doctor must attribute error to waivers[1]");
+      assert.equal((r408McpHyg?.detail || "").includes("custom/no-ml"), false, "R4-08: dsaf_doctor must recognize root custom/no-ml");
+      assert.equal(r408McpDoc.checks.some((c) => c.id === "custom_rules"), false, "R4-08: dsaf_doctor custom_rules remains scoped");
+
+      writeFileSync(
+        join(r408Dir, "alt.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-border", level: "warn", declaration: { property: "border" }, message: "No border" }] })
+      );
+      writeFileSync(
+        join(r408Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const r408CfgPath = runDoctor(r408Dir, { offline: true, scope: "src", configPath: join(r408Dir, "alt.config.json") });
+      assert.equal(r408CfgPath.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "R4-08: explicit configPath with scope still validates root customRules waiver");
+      assert.deepEqual(r408CfgPath.checks.find((c) => c.id === "custom_rules")?.customRules?.map((r) => r.id), ["custom/no-border"], "R4-08: explicit configPath governs active custom_rules");
+
+      // R4-09 / C4-07: reject @other/dsaf, accept subpath action pins, YAML line continuations, YAML '' escapes, and JSON double-escaped quotes
+      for (const [label, hookCmd, ciYml] of [
+        [
+          "subpath-and-cont",
+          JSON.stringify({ command: 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"' }),
+          `jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf/action@v${DOCTOR_VERSION}\n`,
+        ],
+        [
+          "yaml-cont",
+          JSON.stringify({ command: "npx -y '@cyberskill/dsaf@0.9.1' hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: |\n          npx -y "@cyberskill/dsaf" \\\n            check .\n`,
+        ],
+        [
+          "yaml-cont-tight",
+          JSON.stringify({ command: "npx -y `@cyberskill/dsaf` hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: |\n          npx -y @cyberskill/dsaf\\\n            check .\n`,
+        ],
+        [
+          "yaml-single-quote-escape",
+          JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: 'echo "ok" && npx -y ''@cyberskill/dsaf@${DOCTOR_VERSION}'' check .'\n`,
+        ],
+        [
+          "yaml-double-escaped",
+          JSON.stringify({ command: "dsaf hook stdin" }),
+          `jobs:\n  t:\n    steps:\n      - run: "sh -c \\"npx -y \\\\\\"@cyberskill/dsaf@0.9.1\\\\\\" check .\\""\n`,
+        ],
+      ]) {
+        const c407Dir = join(scratch, `r4-c407-${label}`);
+        mkdirSync(join(c407Dir, ".claude"), { recursive: true });
+        mkdirSync(join(c407Dir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c407Dir, ".claude/settings.json"), hookCmd);
+        writeFileSync(join(c407Dir, ".github/workflows/ci.yml"), ciYml);
+        const c407Res = runDoctor(c407Dir, { offline: true });
+        assert.equal(c407Res.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `C4-07 (${label}): edit_time_hook must be OK`);
+        assert.equal(c407Res.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", `C4-07 (${label}): ci_regression_gate must be OK`);
+      }
+      for (const [label, hookCmd, ciYml] of [
+        [
+          "other-scope-quoted",
+          JSON.stringify({ command: 'npx -y "@other/dsaf" hook stdin' }),
+          "jobs:\n  t:\n    steps:\n      - run: npx -y \"@other/dsaf\" check .\n",
+        ],
+        [
+          "other-scope-bare",
+          JSON.stringify({ command: "npx -y @other/dsaf@0.9.1 hook stdin" }),
+          "jobs:\n  t:\n    steps:\n      - uses: evil-cyberskill-official/dsaf/action@v0.9.1\n",
+        ],
+        [
+          "action-fork",
+          JSON.stringify({ command: "npx -y my-dsaf hook stdin" }),
+          "jobs:\n  t:\n    steps:\n      - uses: cyberskill-official/dsaf-fork@v0.9.1\n",
+        ],
+      ]) {
+        const c407Neg = join(scratch, `r4-c407-neg-${label}`);
+        mkdirSync(join(c407Neg, ".claude"), { recursive: true });
+        mkdirSync(join(c407Neg, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c407Neg, ".claude/settings.json"), hookCmd);
+        writeFileSync(join(c407Neg, ".github/workflows/ci.yml"), ciYml);
+        const c407NegRes = runDoctor(c407Neg, { offline: true });
+        assert.equal(c407NegRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C4-07 negative (${label}): edit_time_hook must WARN`);
+        assert.equal(c407NegRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C4-07 negative (${label}): ci_regression_gate must WARN`);
+      }
+
+      // R4-11 / C4-08: config.ignores canonicalized across symlinked root / canonical configPath
+      const r411Real = join(scratch, "r4-11-real");
+      const r411Sym = join(scratch, "r4-11-sym");
+      mkdirSync(join(r411Real, "ignored"), { recursive: true });
+      mkdirSync(join(r411Real, "src"), { recursive: true });
+      mkdirSync(join(r411Real, ".dsaf"), { recursive: true });
+      writeFileSync(join(r411Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
+      writeFileSync(join(r411Real, "ignored/a.css"), ".a { color: #ff00aa; transition: all 100ms; }\n");
+      writeFileSync(join(r411Real, "src/ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(
+        join(r411Real, ".dsaf/waivers.json"),
+        JSON.stringify({
+          evidence: {
+            "ignored/a.css": `sha256:${"0".repeat(64)}`,
+            "ignored/deleted.css": `sha256:${"0".repeat(64)}`,
+          },
+        })
+      );
+      symlinkSync(r411Real, r411Sym, process.platform === "win32" ? "junction" : "dir");
+      const r411Doc = runDoctor(r411Sym, { offline: true, configPath: join(r411Real, "dsaf.config.json") });
+      assert.equal(r411Doc.checks.find((c) => c.id === "receipt_drift")?.status, "OK", "C4-08: ignored stale/missing receipts must stay ignored across symlinked root");
+      assert.equal(r411Doc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C4-08: ignored Floor/Reflex findings must stay ignored across symlinked root");
+      writeFileSync(
+        join(r411Real, ".dsaf/waivers.json"),
+        JSON.stringify({ evidence: { "src/ok.css": `sha256:${"0".repeat(64)}` } })
+      );
+      assert.equal(
+        runDoctor(r411Sym, { offline: true, configPath: join(r411Real, "dsaf.config.json") }).checks.find((c) => c.id === "receipt_drift")?.status,
+        "ACTION",
+        "C4-08 control: non-ignored stale receipt still triggers ACTION"
+      );
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

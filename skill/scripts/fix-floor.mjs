@@ -160,7 +160,7 @@ function findRulesContexts(startDir, boundaryDir = null) {
         if (!candSt.isFile() || candSt.size > 2_000_000) {
           throw new Error(`Refusing oversized or non-regular .dsaf/rules.json (> 2 MB): ${candidate}`);
         }
-        parsed = JSON.parse(readFileSync(candidate, "utf8"));
+        parsed = JSON.parse(readFileSync(candidate, "utf8").replace(/^\uFEFF/, ""));
       } catch (err) {
         throw new Error(
           err?.message?.includes("2 MB") ? err.message : `Invalid JSON in ${candidate}: ${escCtl(err?.message || err)}`
@@ -3729,6 +3729,7 @@ export function planFloorFixes(target = ".", options = {}) {
     ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
     ...(options.rtl ? { rtl: true } : {}),
     ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
+    ...(options.fileTimeoutMs !== undefined ? { fileTimeoutMs: options.fileTimeoutMs } : {}),
   });
   const uiFiles = collectUiFiles(target);
   const absByRel = new Map(uiFiles.map((f) => [f.rel, f.full]));
@@ -4003,6 +4004,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
     ...(options.rtl ? { rtl: true } : {}),
     ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+    ...(options.fileTimeoutMs !== undefined ? { fileTimeoutMs: options.fileTimeoutMs } : {}),
   });
   const reqMaxFileBytes = resolveFloorMaxFileBytes(options);
   const startDir = existsSync(plan.target) && statSync(plan.target).isFile() ? dirname(plan.target) : plan.target;

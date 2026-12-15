@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, computeJsOuterStringSpans, errorExitCode, findGitRoot, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
+import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 import { parseDesignMd, readDesignMdBounded } from "./audit-design-md.mjs";
@@ -31,6 +32,11 @@ function parseJsonText(rawText) {
   return JSON.parse(stripBom(rawText));
 }
 
+function readDecodedText(filePath) {
+  const decoded = decodeSourceBytes(readFileSync(filePath));
+  return typeof decoded === "string" ? stripBom(decoded) : null;
+}
+
 function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSymlink = false } = {}) {
   const abs = resolve(filePath);
   let lst;
@@ -45,7 +51,11 @@ function readRegularJsonFile(filePath, label, maxBytes = 10_000_000, { allowSyml
   if (lst.size > maxBytes) {
     throw new Error(`${label} file exceeds ${Math.round(maxBytes / 1_000_000)} MB limit (${lst.size} bytes): ${abs}`);
   }
-  return parseJsonText(readFileSync(abs, "utf8"));
+  const txt = readDecodedText(abs);
+  if (txt === null) {
+    throw new Error(`Invalid or binary ${label} file: ${abs}`);
+  }
+  return parseJsonText(txt);
 }
 
 function normalizeKey(rawKey) {
@@ -3149,6 +3159,8 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
         i = k;
         continue;
       }
+      out += s.slice(i);
+      break;
     }
     out += s[i];
     i++;
@@ -3171,7 +3183,7 @@ function containsNegatedLightPseudo(selStr) {
       continue;
     }
     if (ch === '"' || ch === "'") { q = ch; j++; continue; }
-    if (ch === ":" && /^:not\(/i.test(sInner.slice(j))) {
+    if (ch === ":" && sInner.slice(j, j + 5).toLowerCase() === ":not(") {
       const pOpen = j + 4;
       let pd = 1;
       let pq = null;
@@ -4088,7 +4100,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           ) {
             try {
               if (statSync(full).size > 10_000_000) continue;
-              const rawTokJson = stripBom(readFileSync(full, "utf8"));
+              const rawTokJson = readDecodedText(full);
+              if (rawTokJson === null) continue;
               const ev = hasDesignTokenEvidence(rawTokJson);
               if (!(isSoftAuth ? ev.dtcg : ev.valid)) continue;
               const parsed = JSON.parse(rawTokJson);
@@ -4097,7 +4110,10 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
             } catch {}
           } else if (!jsonOnly && (low.endsWith(".css") || low.endsWith(".scss"))) {
             try {
-              if (statSync(full).size <= 10_000_000) cssTexts.push(stripBom(readFileSync(full, "utf8")));
+              if (statSync(full).size <= 10_000_000) {
+                const cssTxt = readDecodedText(full);
+                if (cssTxt !== null) cssTexts.push(cssTxt);
+              }
             } catch {}
           }
         }
@@ -4133,7 +4149,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   } else if (abs.toLowerCase().endsWith(".json")) {
     const absSt = statSync(abs);
     if (absSt.size > 10_000_000) throw new Error(`Tokens JSON exceeds 10 MB limit (${absSt.size} bytes): ${abs}`);
-    const json = parseJsonText(readFileSync(abs, "utf8"));
+    const rawJsonTxt = readDecodedText(abs);
+    if (rawJsonTxt === null) throw new Error(`Invalid or binary tokens JSON '${abs}': unreadable encoding.`);
+    const json = parseJsonText(rawJsonTxt);
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
@@ -4187,15 +4205,21 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
         if (tLow.endsWith(".json")) {
           try {
             if (targetStat.size <= 10_000_000) {
-              const parsedTarget = parseJsonText(readFileSync(resolvedTarget, "utf8"));
-              if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
-                queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
+              const targetTxt = readDecodedText(resolvedTarget);
+              if (targetTxt !== null) {
+                const parsedTarget = parseJsonText(targetTxt);
+                if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
+                  queueTokenJson(parsedTarget, basename(resolvedTarget), resolvedTarget);
+                }
               }
             }
           } catch {}
         } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
           try {
-            if (targetStat.size <= 10_000_000) cssTexts.push(stripBom(readFileSync(resolvedTarget, "utf8")));
+            if (targetStat.size <= 10_000_000) {
+              const cssTxt = readDecodedText(resolvedTarget);
+              if (cssTxt !== null) cssTexts.push(cssTxt);
+            }
           } catch {}
         }
       }
@@ -4226,7 +4250,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
           const pSt = statSync(p);
           if (pSt.isFile() && pSt.size <= 10_000_000 && !canonExcludes.has(canonFsPath(p))) {
             try {
-              queueTokenJson(parseJsonText(readFileSync(p, "utf8")), df.file, p);
+              const dfTxt = readDecodedText(p);
+              if (dfTxt !== null) queueTokenJson(parseJsonText(dfTxt), df.file, p);
             } catch {}
           }
         }
@@ -4236,7 +4261,9 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     }
   } else if (!canonExcludes.has(canonFsPath(abs))) {
     if (st.size > 10_000_000) throw new Error(`CSS/SCSS file exceeds 10 MB limit (${st.size} bytes): ${abs}`);
-    cssTexts.push(stripBom(readFileSync(abs, "utf8")));
+    const cssTxt = readDecodedText(abs);
+    if (cssTxt === null) throw new Error(`Invalid or binary CSS/SCSS file: ${abs}`);
+    cssTexts.push(cssTxt);
   }
 
   // Pass 1: collect mode-local paths before cross-file $extends so mode-local refs stay bound to source mode
@@ -4716,7 +4743,8 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
     let txt;
     try {
       if (statSync(full).size > 5_000_000) return;
-      txt = stripBom(readFileSync(full, "utf8"));
+      txt = readDecodedText(full);
+      if (txt === null) return;
     } catch {
       return;
     }
@@ -4933,13 +4961,16 @@ export function scanCodeConnect(codeConnectDir, options = {}) {
         }
         if (realBatchJson && isWithinRoot(realBatchJson, rootBoundary)) {
           try {
-            const batchData = parseJsonText(readFileSync(realBatchJson, "utf8"));
-            const items = Array.isArray(batchData) ? batchData : Array.isArray(batchData?.components) ? batchData.components : [];
-            for (const item of items) {
-              const name = typeof item === "string" ? item : item?.component || item?.name || item?.id;
-              if (typeof name === "string" && name.trim()) {
-                found.add(name.trim());
-                batchEntriesCount++;
+            const batchTxt = readDecodedText(realBatchJson);
+            if (batchTxt !== null) {
+              const batchData = parseJsonText(batchTxt);
+              const items = Array.isArray(batchData) ? batchData : Array.isArray(batchData?.components) ? batchData.components : [];
+              for (const item of items) {
+                const name = typeof item === "string" ? item : item?.component || item?.name || item?.id;
+                if (typeof name === "string" && name.trim()) {
+                  found.add(name.trim());
+                  batchEntriesCount++;
+                }
               }
             }
           } catch {}

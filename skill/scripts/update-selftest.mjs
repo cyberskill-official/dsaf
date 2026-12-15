@@ -919,6 +919,49 @@ export async function runSelfTest({
       }
     }
 
+    // R4-10: YAML double-quoted escaped quotes (\"@cyberskill/dsaf@0.9.1\") detect and rewrite cleanly
+    {
+      const r410Repo = join(scratch, "r410-yaml-escaped-quotes");
+      mkdirSync(join(r410Repo, ".github/workflows"), { recursive: true });
+      const wfPath = join(r410Repo, ".github/workflows/ci.yml");
+      writeFileSync(
+        wfPath,
+        [
+          "jobs:",
+          "  t:",
+          "    steps:",
+          '      - run: "echo \\"x\\" && npx -y \\"@cyberskill/dsaf@0.9.1\\" check ."',
+          '      - run: "echo \\"y\\" && echo \\"cyberskill-official/dsaf@v0.9.1\\""',
+          "",
+        ].join("\n")
+      );
+      const r410Check = await inspectProjectUpdates(r410Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Check.workflows.length, 1);
+      assert.deepEqual(r410Check.workflows[0].refs, ["v0.9.1", "0.9.1"], "R4-10: escaped quotes must not leak trailing backslash into ref");
+      assert.equal(r410Check.workflows[0].status, "outdated", "R4-10: escaped double-quoted workflow pins must report outdated");
+
+      const r410Apply = await runUpdate(r410Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Apply.outdatedCount, 0);
+      const r410After = readFileSync(wfPath, "utf8");
+      assert.equal(
+        r410After,
+        [
+          "jobs:",
+          "  t:",
+          "    steps:",
+          `      - run: "echo \\"x\\" && npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" check ."`,
+          `      - run: "echo \\"y\\" && echo \\"cyberskill-official/dsaf@v${UPDATE_VERSION}\\""`,
+          "",
+        ].join("\n"),
+        "R4-10: rewriteWorkflowPins must update pins while preserving surrounding escaped quotes"
+      );
+
+      // R4-10 clean control: current version inside escaped double quotes reports up_to_date
+      const r410Control = await inspectProjectUpdates(r410Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r410Control.workflows[0].status, "up_to_date", "R4-10 control: current version in escaped double quotes must be up_to_date");
+      assert.deepEqual(r410Control.workflows[0].refs, [`v${UPDATE_VERSION}`, UPDATE_VERSION]);
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

@@ -84,7 +84,7 @@ function isDsafReportJson(absPath) {
     const st = statSync(absPath);
     if (!st.isFile()) return false;
     if (st.size <= 2_000_000) {
-      const parsed = JSON.parse(readFileSync(absPath, "utf8"));
+      const parsed = JSON.parse(readFileSync(absPath, "utf8").replace(/^\uFEFF/, ""));
       return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.schema === "string" && /^dsaf-/i.test(parsed.schema));
     }
     const buf = Buffer.alloc(1024);
@@ -106,6 +106,23 @@ function safeRealpath(p) {
     return (realpathSync.native || realpathSync)(p);
   } catch {
     return resolve(p);
+  }
+}
+
+function canonicalizePathWithAncestor(p) {
+  const resolved = resolve(p);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = (realpathSync.native || realpathSync)(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(basename(cur));
+      cur = parent;
+    }
   }
 }
 
@@ -186,7 +203,7 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           if (isDsafReportJson(full)) continue;
           try {
             if (statSync(full).size > 2_000_000) continue;
-            const rawJson = readFileSync(full, "utf8");
+            const rawJson = readFileSync(full, "utf8").replace(/^\uFEFF/, "");
             if (!hasDesignTokenEvidence(rawJson).valid) continue;
           } catch {
             continue;
@@ -369,28 +386,31 @@ function extractEvidenceContainers(parsed, displayRel, isWaiversFile) {
   return { containers, parseErrors };
 }
 
+function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  const samePath = (a, b) => (ciFs ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const absRoot = resolve(root);
+  let cur = dirname(absFilePath);
+  while (true) {
+    const check = isSymlinkContained(rootReal, cur, isWithinRoot);
+    if (check.exists) {
+      if (!check.valid) return check.reason || "Invalid parent directory.";
+      if (!check.isDir) return `Parent path is not a directory: ${relative(absRoot, cur).replace(/\\/g, "/") || "."}`;
+      return null;
+    }
+    if (samePath(cur, rootReal) || samePath(cur, absRoot)) return null;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
 function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot) {
   const candidates = [];
   const byKey = new Map();
-  const canonPendingPath = (p) => {
-    const resolved = resolve(p);
-    const tail = [];
-    let cur = resolved;
-    while (true) {
-      try {
-        const real = (realpathSync.native || realpathSync)(cur);
-        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-      } catch {
-        const parent = dirname(cur);
-        if (parent === cur) return resolved;
-        tail.push(basename(cur));
-        cur = parent;
-      }
-    }
-  };
   const ci = process.platform === "darwin" || process.platform === "win32";
   const addCandidate = (absPath, displayRel, isWaiversFile, isExplicit = false) => {
-    const canon = canonPendingPath(absPath);
+    const canon = canonicalizePathWithAncestor(absPath);
     const key = ci ? canon.toLowerCase() : canon;
     const existing = byKey.get(key);
     if (existing) {
@@ -419,13 +439,13 @@ function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, option
   }
   if (typeof options.waiversPath === "string" && options.waiversPath.trim()) {
     const absW = resolve(root, options.waiversPath.trim());
-    const canonW = canonPendingPath(absW);
+    const canonW = canonicalizePathWithAncestor(absW);
     if (!isWithinRoot(canonW)) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
     addCandidate(absW, displayRelFor(absW, canonW, "waivers.json"), true, true);
   }
   if (typeof options.scoresPath === "string" && options.scoresPath.trim()) {
     const absS = resolve(root, options.scoresPath.trim());
-    const canonS = canonPendingPath(absS);
+    const canonS = canonicalizePathWithAncestor(absS);
     if (!isWithinRoot(canonS)) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
     addCandidate(absS, displayRelFor(absS, canonS, "scores.json"), false, true);
   }
@@ -468,9 +488,9 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
     ) {
       continue;
     }
-    const parentCheck = isSymlinkContained(rootReal, dirname(cand.absPath), isWithinRoot);
-    if (parentCheck.exists && !parentCheck.valid) {
-      malformed.push({ source: cand.displayRel, entry: "parent", path: cand.displayRel, reason: parentCheck.reason });
+    const parentReason = validateReceiptParent(root, rootReal, cand.absPath, isWithinRoot);
+    if (parentReason) {
+      malformed.push({ source: cand.displayRel, entry: "parent", path: cand.displayRel, reason: parentReason });
       continue;
     }
     const fileCheck = isSymlinkContained(rootReal, cand.absPath, isWithinRoot);
@@ -496,7 +516,7 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
         });
         continue;
       }
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
+      parsed = JSON.parse(readFileSync(cand.absPath, "utf8").replace(/^\uFEFF/, ""));
     } catch (err) {
       malformed.push({
         source: cand.displayRel,
@@ -602,9 +622,9 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     ) {
       continue;
     }
-    const parentCheck = isSymlinkContained(rootReal, dirname(cand.absPath), isWithinRoot);
-    if (parentCheck.exists && !parentCheck.valid) {
-      throw new Error(`${cand.displayRel}: ${parentCheck.reason}`);
+    const parentReason = validateReceiptParent(root, rootReal, cand.absPath, isWithinRoot);
+    if (parentReason) {
+      throw new Error(`${cand.displayRel}: ${parentReason}`);
     }
     const fileCheck = isSymlinkContained(rootReal, cand.absPath, isWithinRoot);
     if (!fileCheck.exists) continue;
@@ -626,7 +646,7 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(cand.absPath, "utf8"));
+      parsed = JSON.parse(readFileSync(cand.absPath, "utf8").replace(/^\uFEFF/, ""));
     } catch (err) {
       throw new Error(`Invalid JSON in ${cand.displayRel}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -907,7 +927,10 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(abs)) continue;
     try {
       const raw = readBoundedUtf8(abs);
-      if (raw !== null && /dsaf-hook|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\?["'`])?\s+hook\b/i.test(raw)) {
+      if (
+        raw !== null &&
+        /dsaf-hook|(?:(?<![A-Za-z0-9_.-])(?<!@[^/\s"'`\\]+\/)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b/i.test(raw)
+      ) {
         installedHooks.push(hc);
       }
     } catch {}
@@ -982,7 +1005,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       const raw = readBoundedUtf8(join(root, wf));
       if (raw === null) return false;
       const active = stripYamlComments(raw);
-      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:\bdsaf(?:\.mjs)?|@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\?["'`])?\s+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
+      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:(?<![A-Za-z0-9_.-])(?<!@[^/\s"'`\\]+\/)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
     } catch {
       return false;
     }
@@ -1045,7 +1068,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     let curWaiverDir = scopedRoot;
     try {
       const waiverCustomRules = cfg?.customRules ? [...cfg.customRules] : [];
-      if (scopedRoot !== root && options.config === undefined) {
+      if (scopedRoot !== root) {
         const fbCfg = loadConfig(root);
         if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
           const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
@@ -1126,10 +1149,11 @@ export function runDoctor(targetDir = ".", options = {}) {
   let tokRawWaived = tokRes.ciFindings?.waived || [];
   if (cfg && cfg.ignores && cfg.ignores.length > 0) {
     const isIgnoredTok = ignoreMatcher(cfg);
-    const cfgDir = cfg.path ? dirname(cfg.path) : root;
+    const cfgDir = canonicalizePathWithAncestor(cfg.path ? dirname(cfg.path) : root);
+    const scopedCanon = canonicalizePathWithAncestor(scopedRoot);
     const keepTok = (item) => {
       if (isRootWaiverFile(item?.file)) return true;
-      const relFromCfg = relative(cfgDir, resolve(scopedRoot, String(item?.file || ""))).replace(/\\/g, "/");
+      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))).replace(/\\/g, "/");
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnoredTok(relFromCfg));
     };
     tokActive = tokActive.filter(keepTok);
@@ -1490,7 +1514,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: "Provenance file exceeds 5 MB limit." });
         continue;
       }
-      doc = JSON.parse(readFileSync(abs, "utf8"));
+      doc = JSON.parse(readFileSync(abs, "utf8").replace(/^\uFEFF/, ""));
     } catch (err) {
       if (!filterOpts?.skipMalformedManifest?.(provRel, baseRel)) {
         malformed.push({ artifact: withBase(provRel), source: withBase(provRel), reason: `Invalid JSON: ${err.message}` });
@@ -1519,27 +1543,52 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
     if (!isReg(abs)) continue;
     try {
       const fd = openSync(abs, "r");
-      let firstLine = "";
+      let hdrText = "";
+      let bytesRead = 0;
+      const hdrBuf = Buffer.alloc(65_536);
       try {
-        const hdrBuf = Buffer.alloc(16_400);
-        const bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
-        firstLine = hdrBuf.toString("utf8", 0, bytesRead).split(/\r?\n/, 1)[0] || "";
+        bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
+        hdrText = hdrBuf.toString("utf8", 0, bytesRead).replace(/^\uFEFF/, "");
       } finally {
         closeSync(fd);
       }
+      const firstLine = hdrText.split(/\r?\n/, 1)[0] || "";
       const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
       if (!hmStart) continue;
-      const closeIdx = firstLine.indexOf("*/", hmStart.index + hmStart[0].length);
-      if ((closeIdx === -1 && firstLine.length > 16_384) || closeIdx + 2 > 16_384) {
+      const bodyStart = hmStart.index + hmStart[0].length;
+      let scanStart = bodyStart;
+      while (scanStart < hdrText.length && /\s/.test(hdrText[scanStart])) scanStart++;
+      let closeIdx = -1;
+      if (hdrText[scanStart] === "{") {
+        let inStr = false;
+        let esc = false;
+        for (let i = scanStart; i < hdrText.length - 1; i++) {
+          const ch = hdrText[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === "\\") esc = true;
+            else if (ch === '"') inStr = false;
+          } else if (ch === '"') {
+            inStr = true;
+          } else if (ch === "*" && hdrText[i + 1] === "/") {
+            closeIdx = i;
+            break;
+          }
+        }
+      } else {
+        closeIdx = hdrText.indexOf("*/", bodyStart);
+      }
+      const headerSpan = closeIdx === -1 ? hdrText.length - hmStart.index : closeIdx + 2 - hmStart.index;
+      if ((bytesRead === hdrBuf.length && closeIdx === -1) || headerSpan > 16_384) {
         malformed.push({
           artifact: withBase(bundleRel),
           source: withBase(bundleRel),
-          reason: "Invalid provenance comment header: first line exceeds 16384 characters.",
+          reason: "Invalid provenance comment header: exceeds 16384 characters.",
         });
         continue;
       }
       if (closeIdx === -1) continue;
-      const bodyStr = firstLine.slice(hmStart.index + hmStart[0].length, closeIdx).trim();
+      const bodyStr = hdrText.slice(bodyStart, closeIdx).trim();
       if (!(bodyStr.startsWith("{") && bodyStr.endsWith("}"))) continue;
       const meta = JSON.parse(bodyStr);
       const srcMap = meta?.sources || meta?.sourceHashes || meta;
@@ -1583,7 +1632,7 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
     if (statSync(manifestAbs).size > 5_000_000) {
       throw new Error(`Manifest file exceeds 5 MB limit: ${reportedManifest}`);
     }
-    manifestDoc = JSON.parse(readFileSync(manifestAbs, "utf8"));
+    manifestDoc = JSON.parse(readFileSync(manifestAbs, "utf8").replace(/^\uFEFF/, ""));
   } catch (err) {
     return {
       manifestFound: true,
@@ -1643,12 +1692,13 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
 
 function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularFile, isWithinRoot, rawReceipts = null) {
   const cfgIgnored = config?.ignores?.length ? ignoreMatcher(config) : null;
-  const cfgDir = config?.path ? dirname(config.path) : root;
+  const cfgDir = canonicalizePathWithAncestor(config?.path ? dirname(config.path) : root);
+  const rootCanon = canonicalizePathWithAncestor(root);
   const isIgnoredRootRel = (relPath) => {
     if (!cfgIgnored || !relPath) return false;
     const raw = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
     if (!raw || isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) return false;
-    const relCfg = relative(cfgDir, resolve(root, raw)).replace(/\\/g, "/");
+    const relCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))).replace(/\\/g, "/");
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
   };
   const inScopeRel = (relPath) => {

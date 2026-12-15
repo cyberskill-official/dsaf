@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
@@ -1032,7 +1032,7 @@ function selectorListLevel(rawSelector) {
 export const CSS_RULE_MAX_NESTING = 32;
 
 function findCssUrlParenClose(str, openP, cache) {
-  if (cache.map) return openP >= cache.from ? (cache.map.get(openP) ?? -1) : -1;
+  if (cache?.map && openP >= cache.from) return cache.map.get(openP) ?? -1;
   let uj = openP + 1;
   let ud = 1;
   let uq = null;
@@ -4449,6 +4449,21 @@ export function isInvisibleTwFocusUtility(tok) {
     if (arbPropM[2]?.toLowerCase() === "color") return isArbitraryFocusSpecInvisible(arbPropM[1], `color:${arbPropM[3]}`);
     return isArbitraryFocusSpecInvisible(arbPropM[1], arbPropM[3]);
   }
+  if (/^shadow-none$/i.test(util)) return true;
+  let rawShadowBracket = null;
+  const { bare: shadowBare, alphaMod: shadowAlpha } = stripTrailingTwAlphaModifier(util);
+  const shadowUtil = !shadowAlpha || /^(?:\d+(?:\.\d+)?|\.\d+)%?$|^(?:\[[^\]]+\])$/.test(shadowAlpha) ? shadowBare : util;
+  if (/^shadow-\[/i.test(shadowUtil) && findTwBalancedEnd(shadowUtil, 7, "[", "]") === shadowUtil.length - 1) {
+    rawShadowBracket = shadowUtil.slice(8, -1);
+  } else if (/^\[box-shadow:/i.test(util) && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1) {
+    rawShadowBracket = util.slice(12, -1);
+  }
+  if (rawShadowBracket !== null) {
+    const rawShadow = rawShadowBracket.replace(/_/g, " ").trim().replace(/^shadow\s*:\s*/i, "");
+    if (!rawShadow) return true;
+    const layers = splitTopLevelCommas(rawShadow).filter(Boolean);
+    return layers.length === 0 || !layers.some((l) => isBoxShadowLayerVisible(l));
+  }
   const propM = new RegExp(`^(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?=-|$)`, "i").exec(util);
   const utilProp = propM ? propM[1] : "";
   for (let bi = util.indexOf("["); bi !== -1; ) {
@@ -4456,19 +4471,6 @@ export function isInvisibleTwFocusUtility(tok) {
     if (bEnd <= bi) break;
     if (isArbitraryFocusSpecInvisible(utilProp, util.slice(bi + 1, bEnd))) return true;
     bi = util.indexOf("[", bEnd + 1);
-  }
-  if (/^shadow-none$/i.test(util)) return true;
-  let rawShadowBracket = null;
-  if (/^shadow-\[/i.test(util) && findTwBalancedEnd(util, 7, "[", "]") === util.length - 1) {
-    rawShadowBracket = util.slice(8, -1);
-  } else if (/^\[box-shadow:/i.test(util) && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1) {
-    rawShadowBracket = util.slice(12, -1);
-  }
-  if (rawShadowBracket !== null) {
-    const rawShadow = rawShadowBracket.replace(/_/g, " ").trim();
-    if (!rawShadow) return true;
-    const layers = splitTopLevelCommas(rawShadow).filter(Boolean);
-    return layers.length === 0 || !layers.some((l) => isBoxShadowLayerVisible(l));
   }
   return false;
 }
@@ -11356,7 +11358,12 @@ export function buildFileProjectCompanionIndex(absFile, { config = null, maxFile
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnored(relFromCfg));
     });
   }
-  sheets = sheets.filter((f) => resolve(f.full) !== file);
+  const canonKey = (p) => {
+    const cp = canonicalizePathWithAncestor(p);
+    return process.platform === "win32" ? cp.toLowerCase() : cp;
+  };
+  const canonFile = canonKey(file);
+  sheets = sheets.filter((f) => canonKey(f.full) !== canonFile);
   const perFile = Math.min(maxFileBytes > 0 ? maxFileBytes : COMPANION_INDEX_MAX_FILE_BYTES, COMPANION_INDEX_MAX_FILE_BYTES);
   let total = 0;
   let counted = 0;
@@ -13532,7 +13539,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
         if (!lstatSync(dsafDir).isSymbolicLink() && !lstatSync(rulesPath).isSymbolicLink() && isWithinReal(realCur, rulesPath)) {
           const rulesSt = statSync(rulesPath);
           if (rulesSt.isFile() && rulesSt.size <= 2_000_000) {
-            const parsed = JSON.parse(readFileSync(rulesPath, "utf8"));
+            const parsed = JSON.parse(readFileSync(rulesPath, "utf8").replace(/^\uFEFF/, ""));
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
               if (parsed.rtl === true) rtlFromRepo = true;
               if (Array.isArray(parsed.componentSources)) {
@@ -13567,7 +13574,7 @@ export function discoverRepoHookContext(startDir, options = {}) {
         if (!lstatSync(pkgPath).isSymbolicLink()) {
           const pkgSt = statSync(pkgPath);
           if (pkgSt.isFile() && pkgSt.size <= 2_000_000) {
-            const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+            const pkg = JSON.parse(readFileSync(pkgPath, "utf8").replace(/^\uFEFF/, ""));
             const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
             for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
               if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
@@ -24805,7 +24812,7 @@ function scanCssMotionAndPartReflex(ctx) {
         if (/^(?::root|@theme\b|@property\b)/i.test(effSel)) continue;
         const declSurf = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(blk.body)));
         for (const m of declSurf.matchAll(/(?<![a-zA-Z0-9_$@-])(transition(?:-duration|-timing-function)?|animation(?:-duration|-timing-function)?)\s*:\s*([^;{}]+)/gi)) {
-          const valWithoutVars = m[2].replace(/var\([^)]*\)/gi, " ").trim();
+          const valWithoutVars = replaceCssVarCallsWithTokenMarker(m[2]).masked.trim();
           const hasNonZeroDur = [...valWithoutVars.matchAll(/(?<![a-zA-Z0-9_$-])(\d+(?:\.\d+)?|\.\d+)(m?s)\b/gi)].some(
             (dm) => Number(dm[1]) * (dm[2].toLowerCase() === "s" ? 1000 : 1) > 1
           );
@@ -25538,14 +25545,23 @@ export function runHookStdin(rawStdin, options = {}) {
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
   let payload = null;
   let parseErr = null;
-  if (rawStdin && rawStdin.trim()) {
+  const cleanStdin = typeof rawStdin === "string" ? rawStdin.replace(/^\uFEFF/, "") : rawStdin;
+  if (cleanStdin && cleanStdin.trim()) {
     try {
-      payload = JSON.parse(rawStdin);
+      payload = JSON.parse(cleanStdin);
     } catch (err) {
       parseErr = err;
       payload = null;
     }
   }
+  const isCanonInsideCwd = (cwdDir, targetPath) => {
+    const ci = process.platform === "darwin" || process.platform === "win32";
+    const norm = (p) => (ci ? p.toLowerCase() : p);
+    const canonCwd = norm(canonicalizePathWithAncestor(cwdDir));
+    const canonTarget = norm(canonicalizePathWithAncestor(targetPath));
+    const rel = relative(canonCwd, canonTarget);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  };
   const rawFilePath = payload?.tool_input?.file_path || payload?.tool_input?.path || payload?.file_path;
   let payloadCwd = null;
   if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
@@ -25555,7 +25571,10 @@ export function runHookStdin(rawStdin, options = {}) {
     if (roots.length > 0) {
       if (typeof rawFilePath === "string" && rawFilePath.trim() && isAbsolute(rawFilePath.trim())) {
         const absRaw = resolve(rawFilePath.trim());
-        payloadCwd = roots.find((r) => resolveLexInsideCwd(r, absRaw).inside) || roots[0];
+        payloadCwd =
+          roots.find((r) => resolveLexInsideCwd(r, absRaw).inside) ||
+          roots.find((r) => isCanonInsideCwd(r, absRaw)) ||
+          roots[0];
       } else {
         payloadCwd = roots[0];
       }
@@ -25624,7 +25643,8 @@ export function runHookStdin(rawStdin, options = {}) {
   const inWorkspaceCwd = Boolean(
     payloadCwd &&
       filePath &&
-      (preTargetCheck ? preTargetCheck.inCwd : resolveLexInsideCwd(payloadCwd, filePath).inside)
+      ((preTargetCheck ? preTargetCheck.inCwd : resolveLexInsideCwd(payloadCwd, filePath).inside) ||
+        isCanonInsideCwd(payloadCwd, filePath))
   );
   const effectiveContextDir =
     payloadCwd && filePath && !inWorkspaceCwd
@@ -25742,7 +25762,7 @@ export function runHookStdin(rawStdin, options = {}) {
   }
   const canonFilePath = canonicalizePathWithAncestor(filePath);
   const canonCfgBaseDir = canonicalizePathWithAncestor(options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir));
-  const canonCfg = cfg?.path ? { ...cfg, path: canonicalizePathWithAncestor(cfg.path) } : cfg;
+  const canonCfg = cfg?.path ? withLockSources({ ...cfg, path: canonicalizePathWithAncestor(cfg.path) }, cfg) : cfg;
   if (canonCfg && canonCfg.ignores && canonCfg.ignores.length > 0) {
     const cfgDir = canonCfg.path ? dirname(canonCfg.path) : canonCfgBaseDir;
     const relFromCfg = relative(cfgDir, canonFilePath).replace(/\\/g, "/");

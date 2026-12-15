@@ -1182,6 +1182,42 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(s315Clean.passed, true);
     }
 
+    // Round 4 Audit Fix: S4-17 (displayFile canonicalizes opts.rootDir & fileAbs across symlinks)
+    {
+      const dirSymType = process.platform === "win32" ? "junction" : "dir";
+      const s417Real = join(scratch, "s417-real");
+      const s417Sym = join(scratch, "s417-sym");
+      const s417Out = join(scratch, "s417-outside");
+      mkdirSync(join(s417Real, "docs"), { recursive: true });
+      mkdirSync(s417Out, { recursive: true });
+      const dmRoot = join(s417Real, "DESIGN.md");
+      const dmNested = join(s417Real, "docs/DESIGN.md");
+      const dmBody = '---\ncolors:\n  canvas: "#888888"\n  ink: "#777777"\n---\n# S4-17\n';
+      writeFileSync(dmRoot, dmBody);
+      writeFileSync(dmNested, dmBody);
+      writeFileSync(join(s417Out, "DESIGN.md"), dmBody);
+
+      let s417SymOk = true;
+      try {
+        symlinkSync(s417Real, s417Sym, dirSymType);
+      } catch (err) {
+        if (process.platform === "win32" && err?.code === "EPERM") s417SymOk = false;
+        else throw err;
+      }
+      if (s417SymOk) {
+        const resRoot = auditDesignMd(dmRoot, { rootDir: s417Sym });
+        assert.equal(resRoot.file, "DESIGN.md", "S4-17: symlinked rootDir must emit canonical relative 'DESIGN.md'");
+        assert.equal(resRoot.findings[0]?.file, "DESIGN.md");
+        const resNested = auditDesignMd(dmNested, { rootDir: s417Sym });
+        assert.equal(resNested.file, "docs/DESIGN.md", "S4-17 control: nested DESIGN.md under symlinked rootDir emits 'docs/DESIGN.md'");
+        assert.throws(
+          () => auditDesignMd(join(s417Out, "DESIGN.md"), { rootDir: s417Sym }),
+          /Refusing DESIGN\.md outside workspace root/,
+          "S4-17 control: escaping DESIGN.md outside symlinked rootDir still refused"
+        );
+      }
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {
