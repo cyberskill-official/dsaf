@@ -1,0 +1,4 @@
+{
+  "invalid/docs-site-and-ds-gap": ["src/components/Card.tsx:1"],
+  "invalid/compound-family-missing-test": ["src/components/ActionList/ActionList.tsx:1"]
+}
