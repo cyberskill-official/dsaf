@@ -92,6 +92,9 @@ export function audit(target = ".", options = {}) {
     if (opts.config.trustVendoredMarkers !== undefined && typeof opts.config.trustVendoredMarkers !== "boolean") {
       throw new Error("Audit option 'config.trustVendoredMarkers' must be a boolean when provided.");
     }
+    if (opts.config.lowerStoryFloor !== undefined && typeof opts.config.lowerStoryFloor !== "boolean") {
+      throw new Error("Audit option 'config.lowerStoryFloor' must be a boolean when provided.");
+    }
     if (opts.config.maxFileSize !== undefined && (!Number.isInteger(opts.config.maxFileSize) || opts.config.maxFileSize < 0)) {
       throw new Error("Audit option 'config.maxFileSize' must be a non-negative integer when provided.");
     }

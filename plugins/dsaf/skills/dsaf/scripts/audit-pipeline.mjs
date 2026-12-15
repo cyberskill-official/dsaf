@@ -24,7 +24,7 @@ import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigma
 import { checkTarget, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
 import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { agentConfigDirIn, applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { agentConfigDirIn, applyCentralWaivers, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
 import { MODULE_RULES } from "./rule-registry.mjs";
@@ -1702,11 +1702,11 @@ export function runAuditPipeline(optsArg = {}) {
     const vendoredDemotion = applyVendoredDemotion(profiled, vendored, { config: cfg });
     profiled = vendoredDemotion.findings;
     Object.assign(hookRes.files, vendoredFilesSection(vendored, vendoredDemotion.moved));
-    // Story and example files (ci-report.mjs fileKindOf): every scanner's findings in them one level lower, after the
-    // profile, config and vendored levels and before central waivers.
-    const fileKindDemotion = applyFileKindDemotion(profiled);
+    // Story and example files (ci-report.mjs fileKindOf): every scanner's Reflex findings in them one level lower (Floor
+    // too only with config lowerStoryFloor), after the profile, config and vendored levels and before central waivers.
+    const fileKindDemotion = applyFileKindDemotion(profiled, { config: cfg });
     profiled = fileKindDemotion.findings;
-    if (fileKindDemotion.moved > 0) hookRes.files.fileKindLoweredCount = fileKindDemotion.moved;
+    Object.assign(hookRes.files, fileKindFilesSection(fileKindDemotion));
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
     const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, {
       allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
@@ -2187,7 +2187,7 @@ export function renderCheckSummary(summary) {
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
     // Vendored and generated files: one line, so moving their findings to Finish is never silent.
     if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
-    if (cov.fileKindLoweredCount > 0) lines.push(formatFileKindSummary(cov.fileKindLoweredCount));
+    if (formatFileKindSummary(cov)) lines.push(formatFileKindSummary(cov));
   }
   if (summary.unknownValues?.count > 0) lines.push(`Unknown values: ${formatUnknownValues(summary.unknownValues)}`);
   const findings = summary.ciFindings || [];
@@ -2247,7 +2247,7 @@ export function renderAuditMarkdown(summary) {
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
     ...(summary.files?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdInline(formatVendoredSummary(summary.files).replace(/^Vendored: /, ""))}`] : []),
-    ...(summary.files?.fileKindLoweredCount > 0 ? [`- **Story and example files:** ${escMdInline(formatFileKindSummary(summary.files.fileKindLoweredCount).replace(/^Story and example files: /, ""))}`] : []),
+    ...(formatFileKindSummary(summary.files) ? [`- **Story and example files:** ${escMdInline(formatFileKindSummary(summary.files).replace(/^Story and example files: /, ""))}`] : []),
     "",
     "## Codebase Tokens & Drift",
     "",

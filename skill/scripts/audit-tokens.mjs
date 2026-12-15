@@ -11602,9 +11602,9 @@ export function scanTarget(targetPath, options = {}) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);
       finalCiWaived = applyConfigRules(finalCiWaived, options.config);
     }
-    // Story and example files: one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
-    finalCiActive = applyFileKindDemotion(finalCiActive).findings;
-    finalCiWaived = applyFileKindDemotion(finalCiWaived).findings;
+    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    finalCiActive = applyFileKindDemotion(finalCiActive, { config: options.config || null }).findings;
+    finalCiWaived = applyFileKindDemotion(finalCiWaived, { config: options.config || null }).findings;
     if (options.waivers) {
       const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
       const tokCentral = applyCentralWaivers(finalCiActive, options.waivers, {

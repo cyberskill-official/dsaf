@@ -1849,35 +1849,82 @@ export function lowerFindingLevel(tier, severity) {
 }
 
 /**
- * Story and example files stay in scope, but every finding in them is reported one level lower (lowerFindingLevel),
- * after the gate profile, the config levels and the vendored demotion, and before central waivers. A lowered finding
- * gains `fileKind` ("story" or "example") and `fileKindFrom` (its tier before), and `demotedBy: "file-kind:<kind>"`
- * when no earlier step set `demotedBy`; a finding already at Finish only gains `fileKind`. Rules about the tool or
- * waivers themselves (basis "meta") keep their level. A finding that carries `fileKind` has had the whole policy
- * applied: applyGateProfile and applyConfigRules leave it as it is, and this function does not lower it twice.
- * `fileOf(f)` gives the path to classify. Returns `{ findings, moved }` (moved: findings whose tier changed).
+ * Whether a locked config setting covers `finding`, so that its file kind may not lower it (as vendoredHeldByLock): a lock
+ * on `profile`, `allowFloorWaivers` or the finding's own rule holds it, unless, for a Floor finding, every config file that
+ * locks the covering setting also locks `lowerStoryFloor`. Reflex findings have no such switch: a covering lock holds them.
  */
-export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file } = {}) {
-  if (!Array.isArray(findings)) return { findings, moved: 0 };
+export function fileKindHeldByLock(finding, config) {
+  const locked = Array.isArray(config?.locked) ? config.locked : [];
+  if (locked.length === 0) return false;
+  const covering = [...new Set(["profile", "allowFloorWaivers", finding?.ruleId])].filter((n) => typeof n === "string" && locked.includes(n));
+  if (covering.length === 0) return false;
+  if (finding?.tier !== "floor" || !locked.includes("lowerStoryFloor")) return true;
+  const sources = lockSourcesOf(config);
+  if (!sources) return true;
+  const decisionSources = new Set(sources.lowerStoryFloor || []);
+  return !covering.every((n) => Array.isArray(sources[n]) && sources[n].length > 0 && sources[n].every((src) => decisionSources.has(src)));
+}
+
+/**
+ * Story and example files stay in scope, and their Reflex findings are reported one level lower, at Finish, after the
+ * gate profile, the config levels and the vendored demotion, and before central waivers. A file's name or place is part
+ * of the scanned change, so it does not lower a Floor finding by itself: Floor findings keep gating unless the reviewed
+ * config sets `lowerStoryFloor: true` (then Floor to Reflex). A finding a locked setting covers keeps its tier
+ * (fileKindHeldByLock). A lowered finding gains `fileKind` ("story" or "example") and `fileKindFrom` (its tier before),
+ * and `demotedBy: "file-kind:<kind>"` when no earlier step set `demotedBy`; a finding that keeps its tier only gains
+ * `fileKind`. Rules about the tool or waivers themselves (basis "meta") are left as they are. A finding that carries
+ * `fileKind` has had the whole policy applied: applyGateProfile and applyConfigRules leave it as it is, and this function
+ * does not lower it twice. `fileOf(f)` gives the path to classify. Returns `{ findings, moved, floorKept, heldByLock }`.
+ */
+export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, config = null } = {}) {
+  if (!Array.isArray(findings)) return { findings, moved: 0, floorKept: 0, heldByLock: 0 };
   let moved = 0;
+  let floorKept = 0;
+  let heldByLock = 0;
   const out = findings.map((f) => {
     if (!f || typeof f !== "object" || f.fileKind) return f;
     const kind = fileKindOf(fileOf(f));
     if (!kind) return f;
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
     if (cat?.basis === "meta") return f;
+    if (f.tier === "finish") return { ...f, fileKind: kind };
+    if (f.tier === "floor" && config?.lowerStoryFloor !== true) {
+      floorKept++;
+      return { ...f, fileKind: kind };
+    }
+    if (fileKindHeldByLock(f, config)) {
+      heldByLock++;
+      return { ...f, fileKind: kind };
+    }
     const lowered = lowerFindingLevel(f.tier, f.severity);
     if (lowered.tier === f.tier) return { ...f, fileKind: kind };
     moved++;
     return { ...f, ...lowered, fileKind: kind, fileKindFrom: f.tier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
   });
-  return { findings: out, moved };
+  return { findings: out, moved, floorKept, heldByLock };
 }
 
-/** The one summary line for findings lowered in story and example files, or "" when there are none. */
-export function formatFileKindSummary(moved) {
-  if (!(moved > 0)) return "";
-  return `Story and example files: ${moved} finding(s) reported one level lower (Floor to Reflex, Reflex to Finish); see fileKind in --json.`;
+/** The additive `files` fields for story and example files; {} when nothing was lowered or kept. */
+export function fileKindFilesSection(res) {
+  return {
+    ...(res?.moved > 0 ? { fileKindLoweredCount: res.moved } : {}),
+    ...(res?.floorKept > 0 ? { fileKindFloorKept: res.floorKept } : {}),
+    ...(res?.heldByLock > 0 ? { fileKindHeldByLock: res.heldByLock } : {}),
+  };
+}
+
+/** The one summary line for story and example files (from a `files` section), or "" when there is nothing to say. */
+export function formatFileKindSummary(files) {
+  const moved = files?.fileKindLoweredCount || 0;
+  const kept = files?.fileKindFloorKept || 0;
+  const held = files?.fileKindHeldByLock || 0;
+  if (!(moved > 0 || kept > 0 || held > 0)) return "";
+  return (
+    `Story and example files: ${moved} finding(s) reported one level lower; see fileKind in --json` +
+    (kept > 0 ? `; ${kept} Floor finding(s) still gate, since a file's name or place lowers Reflex findings only (set "lowerStoryFloor": true in dsaf.config.json to report them at Reflex)` : "") +
+    (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
+    "."
+  );
 }
 
 /**
@@ -14993,6 +15040,119 @@ export function parseInlineIgnores(raw, options = {}) {
   return directives;
 }
 
+// eslint-disable comments for the DSAF a11y rules that have an exact ESLint equivalent: a disable names the plugin rule
+// whose check is the same one DSAF makes (eslint-plugin-jsx-a11y, eslint-plugin-vuejs-accessibility). Only these pairs
+// count; a bare `eslint-disable...` with no rule list, or a disable of any other rule, waives nothing. applyIgnores
+// treats such a comment as a dsaf-ignore: it never waives a Floor finding, and it needs a concrete `-- <reason>`.
+export const ESLINT_A11Y_EQUIVALENTS = Object.freeze({
+  "dsaf/a11y-click-events-have-key-events": ["jsx-a11y/click-events-have-key-events", "vuejs-accessibility/click-events-have-key-events"],
+  "dsaf/a11y-mouse-events-have-key-events": ["jsx-a11y/mouse-events-have-key-events", "vuejs-accessibility/mouse-events-have-key-events"],
+  "dsaf/a11y-interactive-supports-focus": ["jsx-a11y/interactive-supports-focus", "vuejs-accessibility/interactive-supports-focus"],
+  "dsaf/a11y-no-autofocus": ["jsx-a11y/no-autofocus", "vuejs-accessibility/no-autofocus"],
+  "dsaf/a11y-no-distracting-elements": ["jsx-a11y/no-distracting-elements", "vuejs-accessibility/no-distracting-elements"],
+  "dsaf/a11y-heading-has-content": ["jsx-a11y/heading-has-content", "vuejs-accessibility/heading-has-content"],
+  "dsaf/a11y-media-has-caption": ["jsx-a11y/media-has-caption", "vuejs-accessibility/media-has-caption"],
+  "dsaf/a11y-aria-props": ["jsx-a11y/aria-props", "vuejs-accessibility/aria-props"],
+  "dsaf/a11y-aria-roles": ["jsx-a11y/aria-role", "vuejs-accessibility/aria-role"],
+  "dsaf/a11y-aria-required-attr": ["jsx-a11y/role-has-required-aria-props", "vuejs-accessibility/role-has-required-aria-props"],
+  "dsaf/a11y-positive-tabindex": ["jsx-a11y/tabindex-no-positive", "vuejs-accessibility/tabindex-no-positive"],
+  "dsaf/a11y-frame-title": ["jsx-a11y/iframe-has-title", "vuejs-accessibility/iframe-has-title"],
+  "dsaf/a11y-image-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-area-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-object-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-link-name": ["jsx-a11y/anchor-has-content", "vuejs-accessibility/anchor-has-content"],
+  "dsaf/a11y-anchor-is-valid": ["jsx-a11y/anchor-is-valid"],
+  "dsaf/a11y-aria-valid-attr-value": ["jsx-a11y/aria-proptypes"],
+  "dsaf/a11y-aria-allowed-attr": ["jsx-a11y/role-supports-aria-props"],
+  "dsaf/a11y-autocomplete-valid": ["jsx-a11y/autocomplete-valid"],
+  "dsaf/a11y-html-has-lang": ["jsx-a11y/html-has-lang"],
+  "dsaf/a11y-html-lang-valid": ["jsx-a11y/lang"],
+});
+const ESLINT_TO_DSAF_A11Y = new Map();
+for (const [dsafId, eslintIds] of Object.entries(ESLINT_A11Y_EQUIVALENTS)) {
+  for (const id of eslintIds) {
+    if (!ESLINT_TO_DSAF_A11Y.has(id)) ESLINT_TO_DSAF_A11Y.set(id, new Set());
+    ESLINT_TO_DSAF_A11Y.get(id).add(dsafId);
+  }
+}
+
+/**
+ * The eslint-disable directives in the real comments of `raw` (scanCommentsPreservingLines: `//`, `/* *\/`, JSX
+ * `{/* *\/}`, and `<!-- -->` in HTML and SFC templates; text in strings and template literals is not a comment) that
+ * name an equivalent of a DSAF a11y rule: [{ ruleId (DSAF), from, to, line, endLine, text, reason }], where the directive
+ * covers lines from..to (inclusive). `eslint-disable-next-line r` covers the line after the comment; `eslint-disable-line
+ * r` the comment's own line; a block or HTML comment `eslint-disable r` covers the lines from it to the next
+ * `eslint-enable` that names r or names no rule (or to the end of the file). `reason` is the text after ` -- `.
+ */
+export function eslintA11yDisables(raw, filePath = "") {
+  const src = typeof raw === "string" ? raw : "";
+  const out = [];
+  if (!src.includes("eslint-")) return out;
+  const fp = String(filePath || "");
+  const lowerFp = fp.toLowerCase();
+  const scanOpts = /\.(?:html?|htm)$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: false, filePath: fp }
+    : /\.vue$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: fp }
+    : /\.(?:svelte|astro)$/.test(lowerFp)
+    ? { isMarkupSfc: true, braceExprs: true, filePath: fp }
+    : /\.(?:css|scss|sass|less)$/.test(lowerFp)
+    ? { allowJsx: false, filePath: fp }
+    : { filePath: fp };
+  const { tokens } = scanCommentsPreservingLines(src, true, false, scanOpts);
+  if (!tokens || tokens.length === 0) return out;
+  const lineStarts = [0];
+  for (let i = src.indexOf("\n"); i !== -1; i = src.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+  const lineOf = (offset) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const open = new Map(); // DSAF rule id -> the open block `eslint-disable` directive
+  for (const t of [...tokens].sort((x, y) => x.start - y.start)) {
+    const text0 = String(t.text || "");
+    const isLine = t.kind === "line";
+    const inner = isLine ? text0.replace(/^\/\//, "") : t.kind === "html" ? text0.replace(/^<!--/, "").replace(/-->$/, "") : text0.replace(/^\/\*/, "").replace(/\*\/$/, "");
+    const body = inner.replace(/^[\s*]+/, "");
+    const d = /^eslint-(disable-next-line|disable-line|disable|enable)(?=\s|$)([\s\S]*)$/.exec(body);
+    if (!d) continue;
+    const kind = d[1];
+    // A block `eslint-disable` / `eslint-enable` must be a block or HTML comment, as in ESLint.
+    if (isLine && (kind === "disable" || kind === "enable")) continue;
+    const parts = d[2].split(/\s--(?:\s|$)/);
+    const eslintIds = parts[0].split(",").map((x) => x.trim()).filter(Boolean);
+    const reason = parts.length > 1 ? parts.slice(1).join(" -- ").replace(/\s+/g, " ").trim() : "";
+    const startLine = lineOf(t.start);
+    const endLine = lineOf(Math.max(t.start, t.end - 1));
+    const text = `eslint-${kind}${eslintIds.length > 0 ? ` ${eslintIds.join(", ")}` : ""}`;
+    if (kind === "enable") {
+      const closing = eslintIds.length === 0 ? [...open.keys()] : eslintIds.flatMap((id) => [...(ESLINT_TO_DSAF_A11Y.get(id) || [])]);
+      for (const ruleId of closing) {
+        const o = open.get(ruleId);
+        if (!o) continue;
+        out.push({ ...o, to: Math.max(o.from, startLine - 1) });
+        open.delete(ruleId);
+      }
+      continue;
+    }
+    for (const id of eslintIds) {
+      for (const ruleId of ESLINT_TO_DSAF_A11Y.get(id) || []) {
+        const base = { ruleId, line: startLine, endLine, text, reason, source: "eslint-disable" };
+        if (kind === "disable-next-line") out.push({ ...base, from: endLine + 1, to: endLine + 1 });
+        else if (kind === "disable-line") out.push({ ...base, from: startLine, to: endLine });
+        else if (!open.has(ruleId)) open.set(ruleId, { ...base, from: startLine });
+      }
+    }
+  }
+  for (const o of open.values()) out.push({ ...o, to: lineStarts.length });
+  return out;
+}
+
 function normalizeRuleId(rawRuleId) {
   const clean = String(rawRuleId || "").trim().toLowerCase();
   if (!clean) return "dsaf/unknown";
@@ -15010,11 +15170,12 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
   const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
   const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
-  // Story and example files (applyFileKindDemotion): a waiver is judged at the level the finding is reported at.
+  // Story and example files (applyFileKindDemotion): a Reflex finding there is judged at Finish. A Floor finding is judged
+  // at Floor whatever the file kind: a file's name or place never makes a Floor finding waivable inline.
   const fileKind = fileKindOf(options.fileKindPath ?? filePath);
   const resolveEffectivePolicy = (finding) => {
     const pol = resolveBasePolicy(finding);
-    if (!fileKind || pol.tier === "finish" || (Object.prototype.hasOwnProperty.call(RULE_CATALOG, finding.ruleId) && RULE_CATALOG[finding.ruleId].basis === "meta")) return pol;
+    if (!fileKind || pol.tier !== "reflex" || (Object.prototype.hasOwnProperty.call(RULE_CATALOG, finding.ruleId) && RULE_CATALOG[finding.ruleId].basis === "meta")) return pol;
     return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
   };
   const resolveBasePolicy = (finding) => {
@@ -15075,6 +15236,16 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       pushDirSlot(dirByRuleLine, `${d.ruleId}:${d.targetLine}`, d);
     }
   }
+  // eslint-disable comments naming the ESLint rule that makes the same check as a DSAF a11y rule (ESLINT_A11Y_EQUIVALENTS)
+  // are waivers under the dsaf-ignore policy below: never for a Floor finding, and only with a concrete `-- <reason>`.
+  const eslintDirs =
+    typeof rawContent === "string" &&
+    rawContent.includes("eslint-") &&
+    findings.some((f) => f && Object.prototype.hasOwnProperty.call(ESLINT_A11Y_EQUIVALENTS, normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "")))
+      ? eslintA11yDisables(rawContent, filePath)
+      : [];
+  const findEslintDirective = (ruleId, line) =>
+    eslintDirs.length > 0 && Number.isInteger(line) ? eslintDirs.find((d) => d.ruleId === ruleId && line >= d.from && line <= d.to) || null : null;
   const findMatchingDirective = (ruleId, line) => {
     const exact = dirByRuleLine.get(`${ruleId}:${line}`);
     let best = exact ? exact[0] : null;
@@ -15103,7 +15274,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const effPol = resolveEffectivePolicy(norm);
     const effectiveTier = effPol.tier;
 
-    const matchingDir = findMatchingDirective(norm.ruleId, norm.line);
+    const matchingDir = findMatchingDirective(norm.ruleId, norm.line) || findEslintDirective(norm.ruleId, norm.line);
+    const via = matchingDir?.source === "eslint-disable" ? matchingDir.text : "dsaf-ignore";
 
     if (!matchingDir) {
       active.push(norm);
@@ -15123,7 +15295,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
             tier: "floor",
             severity: "error",
             targetRuleId: norm.ruleId,
-            message: `Cannot waive Floor rule '${norm.ruleId}' via dsaf-ignore; fix the underlying Floor defect.`,
+            message: `Cannot waive Floor rule '${norm.ruleId}' via ${via}; fix the underlying Floor defect.`,
+            ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
           });
         }
       }
@@ -15143,7 +15316,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
             tier: "reflex",
             severity: "warning",
             targetRuleId: norm.ruleId,
-            message: `Reflex waiver for '${norm.ruleId}' requires concrete justification (-- <reason >= 12 chars>).`,
+            message: `Reflex waiver for '${norm.ruleId}' ${matchingDir.source ? `(${via}) ` : ""}requires concrete justification (-- <reason >= 12 chars>).`,
+            ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
           });
         }
       }
@@ -15161,6 +15335,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       ...(effPol.fileKind ? { fileKind: effPol.fileKind, fileKindFrom: effPol.fileKindFrom } : {}),
       waiverReason: matchingDir.reason,
       waiverLine: matchingDir.line,
+      ...(matchingDir.source ? { waiverSource: matchingDir.source } : {}),
     });
   }
 

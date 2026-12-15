@@ -2512,9 +2512,9 @@ export function scanAdoption(targetPath, opts = {}) {
       gated = applyConfigRules(gated, opts.config);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
-    // Story and example files: one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
-    gated = applyFileKindDemotion(gated).findings;
-    gatedWaived = applyFileKindDemotion(gatedWaived).findings;
+    // Story and example files: Reflex findings one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    gated = applyFileKindDemotion(gated, { config: opts.config || null }).findings;
+    gatedWaived = applyFileKindDemotion(gatedWaived, { config: opts.config || null }).findings;
     if (opts.waivers) {
       const waiverReportBase = isSingleFile ? dirname(scanRoot) : scanRoot;
       const cw = applyCentralWaivers(gated, opts.waivers, {

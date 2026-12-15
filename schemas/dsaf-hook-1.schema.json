@@ -118,6 +118,16 @@
           "minimum": 1,
           "description": "Optional. Findings reported one level lower because they are in a story or example file (see fileKind on each finding). Present only when there are some."
         },
+        "fileKindFloorKept": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Floor findings in story or example files that keep gating, because a file's name or place lowers Reflex findings only unless the config sets lowerStoryFloor. Present only when there are some."
+        },
+        "fileKindHeldByLock": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Findings in story or example files that keep their tier under a locked config setting (profile, allowFloorWaivers or the rule). Present only when there are some."
+        },
         "vendoredCount": {
           "type": "integer",
           "minimum": 1,
@@ -284,17 +294,17 @@
           "fileKind": {
             "type": "string",
             "enum": ["story", "example"],
-            "description": "Optional. The finding is in a story file (*.stories.*, *.story.*, under stories/ or __stories__/) or an example file (*.example.*, *.examples.*, under examples/, demo/ or demos/). Such findings are reported one level lower than they would be elsewhere."
+            "description": "Optional. The finding is in a story file (*.stories.*, *.story.*, under stories/ or __stories__/) or an example file (*.example.*, *.examples.*, under examples/, demo/ or demos/). Reflex findings there are reported at Finish; Floor findings keep their tier unless the config sets lowerStoryFloor (then Reflex). See fileKindFrom."
           },
           "fileKindFrom": {
             "type": "string",
             "enum": ["floor", "reflex"],
-            "description": "Optional. The tier the finding had before it was lowered for its file kind (Floor to Reflex, Reflex to Finish). Absent when the finding was already at Finish."
+            "description": "Optional. The tier the finding had before it was lowered for its file kind (Reflex to Finish; Floor to Reflex only with config lowerStoryFloor). Absent when the finding kept its tier."
           },
           "waiverSource": {
             "type": "string",
             "enum": ["eslint-disable"],
-            "description": "Optional, waived findings. The waiver is an eslint-disable comment naming the ESLint rule that makes the same check (jsx-a11y, vuejs-accessibility); waiverReason holds the directive. Absent for dsaf-ignore waivers."
+            "description": "Optional. On a waived finding, and on dsaf/floor-waiver-rejected and dsaf/waiver-reason-weak findings: the waiver is an eslint-disable comment naming the ESLint rule that makes the same check (jsx-a11y, vuejs-accessibility), judged like dsaf-ignore (never for Floor, a concrete -- reason required). Absent for dsaf-ignore waivers."
           },
           "demotedBy": {
             "type": "string",
@@ -370,17 +380,17 @@
           "fileKind": {
             "type": "string",
             "enum": ["story", "example"],
-            "description": "Optional. The finding is in a story file (*.stories.*, *.story.*, under stories/ or __stories__/) or an example file (*.example.*, *.examples.*, under examples/, demo/ or demos/). Such findings are reported one level lower than they would be elsewhere."
+            "description": "Optional. The finding is in a story file (*.stories.*, *.story.*, under stories/ or __stories__/) or an example file (*.example.*, *.examples.*, under examples/, demo/ or demos/). Reflex findings there are reported at Finish; Floor findings keep their tier unless the config sets lowerStoryFloor (then Reflex). See fileKindFrom."
           },
           "fileKindFrom": {
             "type": "string",
             "enum": ["floor", "reflex"],
-            "description": "Optional. The tier the finding had before it was lowered for its file kind (Floor to Reflex, Reflex to Finish). Absent when the finding was already at Finish."
+            "description": "Optional. The tier the finding had before it was lowered for its file kind (Reflex to Finish; Floor to Reflex only with config lowerStoryFloor). Absent when the finding kept its tier."
           },
           "waiverSource": {
             "type": "string",
             "enum": ["eslint-disable"],
-            "description": "Optional, waived findings. The waiver is an eslint-disable comment naming the ESLint rule that makes the same check (jsx-a11y, vuejs-accessibility); waiverReason holds the directive. Absent for dsaf-ignore waivers."
+            "description": "Optional. On a waived finding, and on dsaf/floor-waiver-rejected and dsaf/waiver-reason-weak findings: the waiver is an eslint-disable comment naming the ESLint rule that makes the same check (jsx-a11y, vuejs-accessibility), judged like dsaf-ignore (never for Floor, a concrete -- reason required). Absent for dsaf-ignore waivers."
           },
           "demotedBy": {
             "type": "string",

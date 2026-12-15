@@ -1,4 +1,4 @@
-// expect: 1 (the block ends at eslint-enable; the element after it is reported)
+// expect: 2 (a block disable never waives a Floor finding, and the element after eslint-enable is outside the block anyway)
 /* eslint-disable jsx-a11y/click-events-have-key-events */
 export const A = ({ go }) => <div onClick={go}>A</div>;
 /* eslint-enable */

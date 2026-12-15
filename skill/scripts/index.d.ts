@@ -31,7 +31,7 @@ export interface Finding {
   demotedBy?: string;
   /** Present when the finding is in a story or example file; such findings are reported one level lower. */
   fileKind?: "story" | "example";
-  /** The tier before the story or example lowering (absent when the finding was already at Finish). */
+  /** The tier before the story or example lowering (absent when the finding kept its tier). */
   fileKindFrom?: "floor" | "reflex";
   /** On waived findings: "eslint-disable" when an eslint-disable comment naming the equivalent ESLint rule waived it. */
   waiverSource?: "eslint-disable";
@@ -62,6 +62,10 @@ export interface Coverage {
   vendored?: VendoredFile[];
   /** Present only when findings were reported one level lower because they are in story or example files. */
   fileKindLoweredCount?: number;
+  /** Present only when Floor findings in story or example files kept their tier (see `lowerStoryFloor`). */
+  fileKindFloorKept?: number;
+  /** Present only when findings in story or example files kept their tier under a locked config setting. */
+  fileKindHeldByLock?: number;
 }
 
 export interface VendoredFile {
@@ -145,6 +149,8 @@ export interface Config {
   gateVendored?: boolean;
   /** true: a marker a file carries (DO NOT EDIT, @generated) lowers its Floor findings too, not only its Reflex findings. */
   trustVendoredMarkers?: boolean;
+  /** true: Floor findings in story and example files are reported at Reflex too (default: only Reflex findings are lowered). */
+  lowerStoryFloor?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];

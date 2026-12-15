@@ -46,7 +46,7 @@ A file that declares itself vendored or generated (a `DO NOT EDIT`, `@generated`
 
 ### Story and example files
 
-Findings in Storybook stories and usage examples (`*.stories.*`, `*.story.*`, `*.example.*`, `*.examples.*`, and files under `stories/`, `__stories__/`, `examples/`, `demo/` or `demos/`) are still reported, one level lower than elsewhere: `Floor` becomes `Reflex` and `Reflex` becomes `Finish`. The finding carries `fileKind` and `fileKindFrom`, and the gate follows the lowered tier in every output. See [Story and example files](configuration.md#story-and-example-files).
+Findings in Storybook stories and usage examples (`*.stories.*`, `*.story.*`, `*.example.*`, `*.examples.*`, and files under `stories/`, `__stories__/`, `examples/`, `demo/` or `demos/`) are still reported. Their `Reflex` findings are reported one level lower, at `Finish`; their `Floor` findings keep gating, because a file's name and place are part of the change, unless the reviewed config sets `"lowerStoryFloor": true` (then `Floor` becomes `Reflex`). Each finding carries `fileKind`, a lowered one also `fileKindFrom`, and the gate follows the reported tier in every output. See [Story and example files](configuration.md#story-and-example-files).
 
 ## 4. Four-vertex design system triangulation
 
