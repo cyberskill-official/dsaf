@@ -1,0 +1,9 @@
+/* expect: 1 */
+/* The property the focus state sets is consumed by nothing that draws. */
+.input {
+  border: 1px solid #ccc;
+  &:focus {
+    outline: none;
+    --unused-token: red;
+  }
+}

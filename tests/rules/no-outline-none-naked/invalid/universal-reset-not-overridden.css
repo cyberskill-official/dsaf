@@ -1,0 +1,10 @@
+/* expect: 1 */
+/* The same reset, but no descendant gets a focus style back. */
+.root {
+  & :where(*) {
+    outline: 0;
+  }
+  svg:hover {
+    opacity: 0.9;
+  }
+}

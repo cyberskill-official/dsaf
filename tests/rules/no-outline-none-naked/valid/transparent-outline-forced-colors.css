@@ -1,0 +1,16 @@
+/* The transparent outline is the Windows High Contrast technique: invisible until forced colours paint it. */
+.ButtonBase {
+  border: 1px solid var(--border);
+  &:focus-visible {
+    outline: 2px solid var(--focus);
+  }
+  @media (forced-colors: active) {
+    &:focus {
+      outline: solid 1px transparent;
+    }
+  }
+}
+.Item:hover {
+  background: var(--hover);
+  outline: 2px solid transparent;
+}

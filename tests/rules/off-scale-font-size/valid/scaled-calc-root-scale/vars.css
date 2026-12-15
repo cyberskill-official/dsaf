@@ -1,0 +1,9 @@
+/* The root type scale is written as rem multiplied by a scale factor; a component's private sizes are not the scale. */
+:root {
+  --app-scale: 1;
+  --app-font-size-xs: calc(0.75rem * var(--app-scale));
+  --app-font-size-sm: calc(0.875rem * var(--app-scale));
+  --app-font-size-md: calc(1rem * var(--app-scale));
+  --app-font-size-lg: calc(1.125rem * var(--app-scale));
+  --app-font-size-xl: calc(1.25rem * var(--app-scale));
+}

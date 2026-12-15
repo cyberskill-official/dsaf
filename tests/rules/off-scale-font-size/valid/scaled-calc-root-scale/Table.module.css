@@ -1,0 +1,3 @@
+/* 12px and 20px are the xs and xl steps of the root scale. */
+.table { font-size: 12px; }
+.title { font-size: 20px; }

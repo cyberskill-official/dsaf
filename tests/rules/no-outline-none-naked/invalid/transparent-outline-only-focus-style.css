@@ -1,0 +1,6 @@
+/* expect: 1 */
+/* Outside forced-colors, a transparent outline that is the only :focus-visible style hides the focus. */
+.Plain:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 0;
+}

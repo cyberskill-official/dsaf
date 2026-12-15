@@ -1,0 +1,7 @@
+/* The file's only disabled styling belongs to .control; the hover is on another element. */
+.control:where([data-disabled]) {
+  cursor: not-allowed;
+}
+.details > button:hover {
+  background-color: var(--details-hover);
+}

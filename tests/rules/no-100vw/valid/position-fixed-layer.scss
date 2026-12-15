@@ -1,0 +1,17 @@
+// Fixed boxes and a top-layer <dialog> are laid out against the viewport and add no scrollable overflow.
+.svg-layer {
+  pointer-events: none;
+  width: 100vw;
+  height: 100vh;
+  position: fixed;
+  inset: 0;
+}
+.overlay {
+  @media (max-width: 768px) {
+    position: fixed;
+    width: 100vw;
+  }
+}
+dialog[open] {
+  max-width: 100vw;
+}

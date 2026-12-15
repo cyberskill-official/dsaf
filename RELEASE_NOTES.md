@@ -4,6 +4,20 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Fewer false positives
+
+- `dsaf/no-outline-none-naked` accepts more replacement indicators: a `:focus-within` or `:has(:focus)` rule on the element or an ancestor in the same file (including `-container`/`-wrapper` naming and `.root` in CSS modules), an indicator drawn on a child or on a `::before`/`::after` of the focused element, a universal `:where(*)` reset that a later focus rule under the same parent overrides, and a focus state that switches a custom property consumed by the border, box-shadow or outline. A transparent outline is no longer reported inside `@media (forced-colors: active)` or outside a focus selector, since it is the Windows High Contrast technique. In markup, outline removal on a tag with a literal `tabindex="-1"` (and not natively focusable) is no longer reported. Mantine's `rem(2px)`/`em(2px)` count as the length they convert.
+- `dsaf/no-100vw` no longer reports a `max-width` (or `max-inline-size`) cap that subtracts at least 24px from `100vw` (literal lengths, a spacing variable multiplied by 2 or more, or a layout variable such as a sidebar width), nor `100vw` in a `position: fixed` rule or on a `<dialog>`.
+- `dsaf/no-transition-all` no longer reports a `transition` shorthand without a property when a later `transition-property` in the same rule names the properties.
+- `dsaf/no-hover-on-disabled` no longer reports a hover rule when the file's disabled selectors belong to other elements, when the disabled state carries its own `:hover` that resets every hovered property, or when a later disabled rule for the same element redeclares every hovered property.
+- `dsaf/no-unguarded-ime-keydown` no longer reports handlers on elements that never host an IME composition (buttons, links, selects, SVG shapes, non-text input types and ARIA widget roles such as `button`, `tab`, `option` or `radio`), nor handlers that only stop propagation or prevent the default.
+- `dsaf/off-scale-font-size` reads type scales written as `calc(<rem> * var(--scale))`, including framework variables such as `--mantine-font-size-*`, and when a root scale has three or more steps it ignores component-scoped font-size variables, so the message names the nearest step of the real scale.
+- `dsaf/no-physical-properties` no longer reports a left/right pair with the same value, nor a physical property that an `[dir="rtl"]` rule for the same element mirrors by hand (and the declarations inside that rtl rule). A lone rtl rule that mirrors nothing is still reported.
+- `dsaf/off-scale-radius` no longer reports a radius of at least half the smaller literal width or height set in the same rule (a circle or pill).
+- `dsaf/focus-outline-keyboard-only` no longer reports a `:focus` rule whose `:focus-visible` twin differs only by a focus opt-in attribute such as `[data-focus-ring]`.
+- `dsaf/no-classname-clobber` no longer reports a props spread whose type annotation is inline object types and `RefAttributes` with no `className` member.
+- `dsaf/no-useless-hover` no longer reports hover utilities on elements with a `mouseenter`/`mouseover`/`pointerenter` handler, nor descendant variants such as `prose-a:hover:` or `[&_a]:hover:`.
+
 ## v2026.12.10 (2026-12-15)
 
 ### Behaviour change

@@ -1,0 +1,11 @@
+// expect: 1
+// The toolbar's :focus-within says nothing about the search input, which is not inside it.
+.toolbar {
+  &:focus-within {
+    box-shadow: 0 0 0 1px var(--primary);
+  }
+}
+.search-input {
+  border: 0;
+  outline: none;
+}

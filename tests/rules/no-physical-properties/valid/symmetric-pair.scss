@@ -1,0 +1,10 @@
+// The same value on both sides is direction-neutral.
+:root[dir="rtl"] { --rtl: 1; }
+.spinner {
+  margin-left: auto;
+  margin-right: auto;
+}
+.dialog {
+  padding-left: 0.5rem;
+  padding-right: 0.5rem;
+}
