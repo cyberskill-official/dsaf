@@ -1,0 +1,4 @@
+/* A fully transparent literal is the keyword transparent, which is never reported. */
+.hide-track { scrollbar-color: var(--thumb) rgba(0, 0, 0, 0); }
+.fade { background: linear-gradient(to top, var(--surface) 0%, rgb(255 255 255 / 0%) 100%); }
+.clear { border-color: #0000; }

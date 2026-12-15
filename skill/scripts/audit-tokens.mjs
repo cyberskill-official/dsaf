@@ -82,6 +82,7 @@ import { errorExitCode,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
   writeValidatedOutputFile,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
@@ -10306,8 +10307,9 @@ export function scanTarget(targetPath, options = {}) {
 
       const hexSpansInFile = [];
       for (const m of colorScanSurface.matchAll(CSS_DECL_HEX_COLOR_RE)) {
-        fileColorDrift++;
         hexSpansInFile.push([m.index, m.index + m[0].length]);
+        if (hardcodedColorExemption(commentFreeRaw, m.index, m.index + m[0].length, { filePath: cf })) continue;
+        fileColorDrift++;
         const norm = normalizeHexKey(m[0]);
         if (norm) hardcodedHexSet.add(norm);
         const finding = {
@@ -10416,6 +10418,7 @@ export function scanTarget(targetPath, options = {}) {
             }
             continue;
           }
+          if (hardcodedColorExemption(commentFreeRaw, absIndex, absEnd, { filePath: cf })) continue;
           fileColorDrift++;
           const finding = {
             file: rel,

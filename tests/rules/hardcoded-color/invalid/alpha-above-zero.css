@@ -1,0 +1,2 @@
+/* expect: 1 (a visible translucent colour) */
+.scrim { background: rgba(0, 0, 0, 0.2); }

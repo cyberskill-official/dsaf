@@ -1,0 +1,4 @@
+/* The literal is only the fallback of a token reference, also when nested. */
+.panel { border: 1px solid var(--borderColor-default, #d1d9e0); }
+.track { background-color: var(--track-bg-disabled, var(--switch-track-bg, #8c959f)); }
+.wash { background-image: var(--wash, linear-gradient(#fff, rgba(0, 0, 0, 0.1))); }

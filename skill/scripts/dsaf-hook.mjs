@@ -95,6 +95,7 @@ import {
   hasSortedSpanAt,
   mergeSortedSpans,
   EXIT_CODES_HELP,
+  hardcodedColorExemption,
 } from "./ci-report.mjs";
 
 const isUnusedOrUnknownIgnore = (f) =>
@@ -22632,6 +22633,7 @@ function scanReflexChecks(ctx) {
     REFLEX_HEX_RE.lastIndex = 0;
     for (const m of declColorSurface.matchAll(REFLEX_HEX_RE)) {
       hexSpansInFile.push([m.index, m.index + m[0].length]);
+      if (hardcodedColorExemption(cleanComments, m.index, m.index + m[0].length, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, m.index),
@@ -22720,6 +22722,7 @@ function scanReflexChecks(ctx) {
         }
         continue;
       }
+      if (hardcodedColorExemption(cleanComments, absIndex, absEnd, { filePath })) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(declColorSurface, absIndex),
