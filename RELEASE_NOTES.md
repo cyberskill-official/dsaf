@@ -37,6 +37,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-useless-hover` no longer reports hover utilities on elements with a `mouseenter`/`mouseover`/`pointerenter` handler, nor descendant variants such as `prose-a:hover:` or `[&_a]:hover:`.
 - The token, spacing, typography and scale rules (`dsaf/hardcoded-color`, `dsaf/named-color`, `dsaf/style-object-color`, `dsaf/no-spectral-tailwind-color`, `dsaf/tailwind-arbitrary`, `dsaf/off-grid-spacing` and the `dsaf/off-scale-*` rules) skip Open Graph image templates, with the same detector as the accessibility rules: a template file is skipped whole, and in other files only the lines of the `new ImageResponse(...)` call. The checker `dsaf guardrails` writes does the same for colors and arbitrary Tailwind values.
 - `dsaf/off-scale-z-index` no longer reports integers whose absolute value is below 100: they order elements inside one component's stacking context, below the layer scale. Values of 100 and above that are not on the scale are still reported.
+- `dsaf/css-proliferation` no longer counts a leading theme or direction compound toward selector depth: `[data-theme...]`, `[data-mode...]`, `[data-color-scheme...]` and `[dir...]` attribute selectors and `.dark` / `.light` classes, alone or on `:root` or `html`, as in `[data-theme="dark"] .a .b pre` (depth 3) or the SCSS nesting `[dir="ltr"] &` and `:root[dir="rtl"] &` (no extra level). Any other attribute selector still counts.
 
 ### Hardening and fixes
 

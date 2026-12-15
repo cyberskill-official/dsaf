@@ -1,0 +1,4 @@
+// expect: 2 (the depth-4 parent, and the nested rule: its direction prefix adds nothing, so it stays at depth 4)
+.page .toolbar .group .button {
+  [dir="ltr"] & { margin-right: var(--space-2); }
+}

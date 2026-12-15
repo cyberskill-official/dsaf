@@ -1,0 +1,5 @@
+// `[dir="ltr"] &` and `:root[dir="rtl"] &` put the parent selector under a direction switch: no extra level.
+.toolbar .group .button {
+  [dir="ltr"] & { margin-right: var(--space-2); }
+  :root[dir="rtl"] & { margin-left: var(--space-2); }
+}

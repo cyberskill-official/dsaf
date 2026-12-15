@@ -7713,6 +7713,38 @@ function hasHardcodedCssColorOutsideVar(maskedVal) {
   return false;
 }
 
+// A theme or direction prefix: one compound made only of `[data-theme...]`, `[data-mode...]`, `[data-color-scheme...]` or
+// `[dir...]` attribute selectors and `.dark` / `.light` classes, optionally on `:root` or `html`. It switches the whole page
+// between themes or writing directions rather than nesting the element deeper, so it adds no selector depth.
+const THEME_PREFIX_COMPOUND_RE =
+  /^(?::root|html)?(?:\[\s*(?:data-(?:theme|mode|color-scheme)(?:-[\w-]*)?|dir)\s*(?:[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[\w-]+)\s*(?:[is]\s*)?)?\]|\.(?:dark|light)(?![\w-]))+$/i;
+
+/** `sel` without a leading theme or direction compound (THEME_PREFIX_COMPOUND_RE) when other compounds follow it. */
+export function stripThemePrefixCompound(sel) {
+  const s = String(sel || "");
+  let k = 0;
+  let bracket = 0;
+  let paren = 0;
+  let q = null;
+  for (; k < s.length; k++) {
+    const ch = s[k];
+    if (q) {
+      if (ch === "\\") { k++; continue; }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (bracket === 0 && paren === 0 && /[\s>+~]/.test(ch)) break;
+  }
+  const first = s.slice(0, k);
+  const rest = s.slice(k).replace(/^\s*[>+~]?\s*/, "");
+  return rest && THEME_PREFIX_COMPOUND_RE.test(first) ? rest : s;
+}
+
 const CENSUS_TOKEN_REF_RE = /^(?:var\(\s*--[\w-]+\s*(?:,[\s\S]*)?\)|[$@][\w-]+|theme\([^()]*\)|calc\(\s*var\(\s*--[\w-]+\s*\)\s*\))$/i;
 function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSource = "stylesheet") {
   const cleaned = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
@@ -7796,7 +7828,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     let maxDepth = parentDepth || 1;
     for (const rawSel of sels) {
       const shown = rawSel.trim();
-      const sel = unwrapGlobal(shown).trim();
+      const sel = stripThemePrefixCompound(unwrapGlobal(shown).trim());
       if (!sel) continue;
       const noAttr = maskAttrAndQuotes(sel);
       const noWhere = maskZeroSpecWhere(noAttr);
