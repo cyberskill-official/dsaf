@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.10 (2026-12-15)
+
 ### Behaviour change
 
 - APCA contrast is removed. DSAF no longer computes APCA lightness contrast (`Lc`) in `dsaf tokens`, `dsaf design-md`, `dsaf runtime`, `dsaf inspect`, `dsaf figma-diff` or `dsaf guardrails`. The code was a port of the apca-w3 reference implementation, whose licence is not compatible with shipping it under MIT. WCAG 2 contrast checks, their thresholds and every rule id are unchanged: no rule depended on APCA, so none is retired.
