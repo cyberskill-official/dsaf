@@ -4,6 +4,22 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+### Behaviour change
+
+- `dsaf/component-parity-gap` judges component families: a compound part (`ActionList/Item.tsx`, `TabsList`) is covered by its family's story, test and docs, and one finding names the family. It checks design-system sources only (docs sites, `www/`, `website/`, sandboxes, examples, `__tests__`, `internal/`, `hooks/` and `utils/` folders are skipped), ranks `packages/*/src` and root `src/` first, and caps at 200 families (was the first 120 component files in walk order). `X.docs.json` counts as docs, `X.story.tsx` and Svelte/Vue stories count as stories, and `*.figma.tsx` Code Connect files, hooks (`useX`) and `index` files are not components.
+- `dsaf/llms-txt-missing` and the AI evidence of `dsaf/component-parity-gap` accept an `llms.txt` served by a route handler (`app/**/llms.txt/route.ts`).
+- `dsaf/story-coverage-gap` counts component families instead of every exported symbol, applies only to projects that use Storybook (a story file, a Storybook dependency or `.storybook/`), and leaves out React contexts and classes that do not extend a component class. `exportedComponentsCount`, `coveredComponentsCount` and `missingStories` count families.
+- `dsaf/adoption-low` needs a styled design system to adopt: a headless-only dependency (`@headlessui/react`, Radix primitives, React Aria, Ariakit) with no DS source of its own is not reported. A package that lists `nuxt` or `next` only in `devDependencies` and publishes `exports` is a library or framework module, so its own components count as DS source.
+- The duration, timing-function, z-index, box-shadow and font-family census of `dsaf/css-proliferation` counts raw literals only; `var()`, Sass/Less variables and `theme()` references are not distinct values. A census finding points at the first raw value instead of line 1.
+
+### Hardening and fixes
+
+- `dsaf/semantic-orphan-var` sees custom properties whose names are built at runtime (`` `--size-${size}` ``, `"--chip-" + tone`, and helpers such as `getSize(size, "pill")` that build `--${prefix}-...`), and reads plain `.ts`/`.js` modules that consume a property through `var()`, `getPropertyValue()` or a reader call. Mantine's orphans went from 276 to 7.
+- `dsaf/hardcoded-color` (repo scan, hook and the checker `dsaf guardrails` writes) skips a literal that is the fallback inside `var()`, a Sass `$name: #hex;` definition at the top level, a `mask`/`mask-image` gradient stop, a fully transparent literal (`#0000`, `rgba(0,0,0,0)`, `rgb(255 255 255 / 0%)`), and the hue track and saturation plane of a colour picker (a selector or file named for a picker, painting a full hue spectrum or a black/white-to-transparent plane).
+- `dsaf/token-role-mismatch` reads a role word followed by a scale step (`surface-500`, `surface-contrast`) as a palette name, not as the surface role.
+- `dsaf/css-proliferation` counts Svelte `:global(&.x)` as the compound it wraps, and keeps `[attr]:not(...)` in one compound.
+- `dsaf/style-object-color` skips the expected value passed to `toHaveStyle()` / `toHaveStyleRule()`, also in shared test helpers not named `*.test.*`.
+
 ## v2026.12.10 (2026-12-15)
 
 ### Behaviour change

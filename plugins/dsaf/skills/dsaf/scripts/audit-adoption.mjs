@@ -110,6 +110,8 @@ const BUILTIN_DS_IMPORT_PATTERNS = [
 // B7(d): one definition, in recon.mjs, of which package names are a design system.
 const BUILTIN_SCOPED_DS_PKG_RE = SCOPED_DS_PACKAGE_RE;
 const BUILTIN_WELL_KNOWN_DS_RE = WELL_KNOWN_DS_PACKAGE_RE;
+// Behaviour-only (unstyled) component libraries: no visual DS component to adopt.
+const HEADLESS_UI_PKG_RE = /^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui|headlessui|react-aria|ark-ui|floating-ui|zag-js|melt-ui)\/)/i;
 
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
@@ -568,11 +570,15 @@ function discoverPackagesMetadata(allFiles, readTextOpt = null) {
     if (!isPlainObject(data)) continue;
     const pkgDir = posix.dirname(pf.rel);
     const name = typeof data.name === "string" ? data.name.trim() : "";
-    const deps = { ...(isPlainObject(data.dependencies) ? data.dependencies : {}), ...(isPlainObject(data.devDependencies) ? data.devDependencies : {}) };
-    const hasAppDep = Boolean(deps.next || deps.nuxt || deps["@sveltejs/kit"] || deps.astro || deps["react-router"]);
+    const runtimeDeps = isPlainObject(data.dependencies) ? data.dependencies : {};
+    const deps = { ...runtimeDeps, ...(isPlainObject(data.devDependencies) ? data.devDependencies : {}) };
+    const hasExports = Boolean(data.exports || data.main || data.module);
+    // An app runs on its framework; a library or framework module (Nuxt UI: `nuxt` only in devDependencies, `exports`
+    // set) builds and tests against it. A package that publishes nothing is an app whichever list names the framework.
+    const isAppFramework = (d) => Boolean(d.next || d.nuxt || d["@sveltejs/kit"] || d.astro || d["react-router"]);
+    const hasAppDep = isAppFramework(runtimeDeps) || (isAppFramework(deps) && (!hasExports || data.private === true));
     const hasDsKeywords =
       Array.isArray(data.keywords) && data.keywords.some((kw) => /design[-_\s]?system|design[-_\s]?tokens|ui[-_\s]?kit|components/i.test(String(kw)));
-    const hasExports = Boolean(data.exports || data.main || data.module);
     const dirBase = pkgDir === "." ? "" : posix.basename(pkgDir);
     const dirLooksDs = /^(?:ui|design[-_]?system|ds|components|primitives|ui-kit)$/i.test(dirBase);
     const nameLooksDs = isDesignSystemLibraryName(name);
@@ -580,7 +586,8 @@ function discoverPackagesMetadata(allFiles, readTextOpt = null) {
       (hasDsKeywords || dirLooksDs || nameLooksDs) && !hasAppDep
     ) || Boolean(pkgDir.startsWith("packages/") && hasExports && !hasAppDep && !/^(?:web|app|client|admin|docs|site)$/i.test(dirBase));
 
-    pkgByDir.set(pkgDir, { pkgDir, name, hasExports, hasDsKeywords, hasAppDep, isDsPkg });
+    const usesStorybook = Object.keys(deps).some((d) => d === "storybook" || d.startsWith("@storybook/"));
+    pkgByDir.set(pkgDir, { pkgDir, name, hasExports, hasDsKeywords, hasAppDep, isDsPkg, usesStorybook, depNames: Object.keys(deps) });
     if (isDsPkg) {
       if (name) dsPackageNames.add(name);
       if (pkgDir !== ".") dsPackageDirs.add(pkgDir);
@@ -710,6 +717,15 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
 }
 
 /** Extract exported component symbols from a component module or SFC. */
+// dsaf/story-coverage-gap counts symbols that render: not a React context, and not a class unless it extends a
+// component class (React.Component, LitElement, HTMLElement).
+function rendersAsComponent(name, cleanComments) {
+  if (/Context$/.test(name)) return false;
+  const cls = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b([^{]*)\\{`).exec(cleanComments);
+  if (cls && !/\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/.test(cls[1])) return false;
+  return true;
+}
+
 function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCtx) {
   const ext = extname(relPath).toLowerCase();
   if (ext === ".vue" || ext === ".svelte") {
@@ -1880,6 +1896,7 @@ export function scanAdoption(targetPath, opts = {}) {
     }
     if (!expInfo.isBarrelOnly && isModeSComponentCandidate(f.rel) && storyCoverageApplicable) {
       for (const compName of expInfo.names) {
+        if (!rendersAsComponent(compName, cleanComments)) continue;
         exportedComponentMap.set(`${f.rel}::${compName}`, { name: compName, file: f.rel, storyFiles: new Set() });
       }
     }
@@ -2369,27 +2386,77 @@ export function scanAdoption(targetPath, opts = {}) {
     .map((r) => ({ tag: r.tag, count: r.count, files: [...r.files].sort() }))
     .sort((a, b) => b.count - a.count || RAW_HTML_ORDER.indexOf(a.tag) - RAW_HTML_ORDER.indexOf(b.tag));
 
-  // Finalize Mode S Story Coverage
+  // Finalize Mode S Story Coverage, per component family: compound parts (AccordionItem, AccordionItemTrigger) and the
+  // sub-part files of a component folder (ActionList/Item.tsx) are covered by the family's stories, the way Chakra and
+  // Primer organise them. Only a project that uses Storybook (a story file, a Storybook dependency or .storybook/) is held
+  // to story coverage.
+  const usesStorybook =
+    storyFiles.length > 0 ||
+    [...pkgsMeta.pkgByDir.values(), ...repoPkgsMeta.pkgByDir.values()].some((p) => p.usesStorybook) ||
+    existsSync(join(scanRoot, ".storybook")) ||
+    existsSync(join(absRoot, ".storybook"));
+  const normStem = (t) => String(t || "").toLowerCase().replace(/[-_.]/g, "");
+  const storyStems = new Set(storyFiles.map((f) => normStem(posix.basename(f.rel).replace(STORY_FILE_RE, ""))));
+  const GENERIC_DIRS = new Set(["", ".", "src", "lib", "components", "component", "ui", "primitives", "internal", "core", "react", "vue", "svelte"]);
+  const familyOfComponent = (c) => {
+    const dir = posix.dirname(c.file);
+    const dirKey = normStem(posix.basename(dir));
+    const stem = normStem(posix.basename(c.file).replace(/\.[^.]+$/, ""));
+    const name = c.name.toLowerCase();
+    if (!GENERIC_DIRS.has(dirKey) && (stem === dirKey || name.startsWith(dirKey) || storyStems.has(dirKey))) {
+      return { key: `dir:${dir}`, label: toPascalCase(posix.basename(dir)) || c.name, stem: dirKey };
+    }
+    if (stem.length >= 3 && name.startsWith(stem)) return { key: `file:${c.file}`, label: toPascalCase(posix.basename(c.file).replace(/\.[^.]+$/, "")) || c.name, stem };
+    return { key: `comp:${c.file}::${c.name}`, label: c.name, stem: name };
+  };
+  const families = new Map();
+  for (const c of exportedComponentMap.values()) {
+    const fam = familyOfComponent(c);
+    if (!families.has(fam.key)) families.set(fam.key, { ...fam, members: [], covered: storyStems.has(fam.stem) });
+    const entry = families.get(fam.key);
+    entry.members.push(c);
+    if (c.storyFiles.size > 0) entry.covered = true;
+  }
+  const familyOfKey = new Map();
+  for (const fam of families.values()) for (const c of fam.members) familyOfKey.set(`${c.file}::${c.name}`, fam);
   const exportedComponents = [...exportedComponentMap.values()]
     .map((c) => ({
       name: c.name,
       file: c.file,
-      covered: c.storyFiles.size > 0,
+      covered: c.storyFiles.size > 0 || Boolean(familyOfKey.get(`${c.file}::${c.name}`)?.covered),
       storyFiles: [...c.storyFiles].sort(),
     }))
     .sort((a, b) => a.name.localeCompare(b.name, "en") || a.file.localeCompare(b.file, "en"));
-  const exportedComponentsCount = exportedComponents.length;
-  const coveredComponentsCount = exportedComponents.filter((c) => c.covered).length;
-  const missingStoryDetails = exportedComponents.filter((c) => !c.covered).map((c) => ({ name: c.name, file: c.file }));
+  const familyList = [...families.values()];
+  const exportedComponentsCount = familyList.length;
+  const coveredComponentsCount = familyList.filter((f) => f.covered).length;
+  const missingStoryDetails = familyList
+    .filter((f) => !f.covered)
+    .map((f) => ({ name: f.label, file: f.members[0].file }))
+    .sort((a, b) => a.name.localeCompare(b.name, "en") || a.file.localeCompare(b.file, "en"));
   const missingStories = [...new Set(missingStoryDetails.map((m) => m.name))].sort();
   const storyCoveragePct =
-    storyCoverageApplicable && exportedComponentsCount > 0
+    storyCoverageApplicable && usesStorybook && exportedComponentsCount > 0
       ? Number(((coveredComponentsCount / exportedComponentsCount) * 100).toFixed(1))
       : null;
 
   // Threshold Finish findings
   const scopeLabel = normScope || ".";
-  if (totalOpportunities >= 10 && componentAdoptionPct !== null && componentAdoptionPct < 50) {
+  // A styled DS must be there to adopt: a design-system dependency that is not a headless behaviour library
+  // (@headlessui/react, Radix primitives, React Aria, Ariakit ...), a DS package or DS source folder of the project, a
+  // configured component source, or DS usage. Without one there is no DS button to use instead of <button>.
+  const dsLikeDeps = [...new Set([...pkgsMeta.pkgByDir.values(), ...repoPkgsMeta.pkgByDir.values()].flatMap((p) => p.depNames || []))].filter(
+    (d) => (BUILTIN_WELL_KNOWN_DS_RE.test(d) || BUILTIN_SCOPED_DS_PKG_RE.test(d)) && !HEADLESS_UI_PKG_RE.test(d)
+  );
+  const styledDsPresent =
+    dsLikeDeps.length > 0 ||
+    dsInstances > 0 ||
+    rules.componentSources.length > 0 ||
+    hasDsLibraryPkg ||
+    rootPkgIsDs ||
+    repoRootPkgIsDs ||
+    codeFiles.some((f) => isUnderDsDirectory(f.rel));
+  if (styledDsPresent && totalOpportunities >= 10 && componentAdoptionPct !== null && componentAdoptionPct < 50) {
     allActiveFindings.push({
       file: scopeLabel,
       line: 1,
@@ -2415,7 +2482,7 @@ export function scanAdoption(targetPath, opts = {}) {
       exportedComponentsCount,
       coveredComponentsCount,
       missingStories,
-      message: `Mode S story coverage is ${storyCoveragePct}% (${coveredComponentsCount}/${exportedComponentsCount} exported components covered; < 80% threshold). Missing stories: ${preview}.`,
+      message: `Story coverage is ${storyCoveragePct}% (${coveredComponentsCount}/${exportedComponentsCount} exported component families covered; < 80% threshold). Missing stories: ${preview}.`,
     });
   }
 
