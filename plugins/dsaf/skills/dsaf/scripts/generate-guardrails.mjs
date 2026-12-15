@@ -11050,7 +11050,7 @@ function buildAgentsRules(stack, mode) {
 - Declarative SVG presentation \`fill\`/\`stroke\` brand marks and data-visualization swatch constants are reported separately (\`info: svgColors, swatchColors\`) while CSS/inline-style hex literals and Tailwind arbitrary brackets are blocked.${twNote}
 - **Three-tier gates (\`Floor\` / \`Reflex\` / \`Finish\`):** Floor rules (\`transition: all\`, layout transitions, \`100vw\`, naked \`outline: none\`, unmuted \`<video autoplay>\`, hidden \`.reveal\` at rest, invalid DTCG) can never be waived via inline comments; non-\`meta\` Floor findings require \`"allowFloorWaivers": true\` in \`dsaf.config.json\` plus a central \`.dsaf/waivers.json\` entry with \`owner\`, \`approvedBy\`, non-expired \`expires\`, concrete \`reason >= 12\` chars, and \`files\` or \`file\` + \`snippetHash\`. Waive Reflex rules with \`/* dsaf-ignore <rule-id> -- <concrete reason >= 12 chars> */\` (or centrally with \`owner\` + \`reason >= 12\` chars) and verify with \`dsaf doctor\`.
 - Never add \`!important\` overrides in component CSS (keep spec-level \`[hidden]\` and \`prefers-reduced-motion\` overrides budgeted via \`DSAF_MAX_IMPORTANT\`).
-- Maintain >= 44x44px hit targets on mobile controls, WCAG 2.2 AA (>= 4.5:1 text, >= 3:1 UI borders/icons), and APCA-W3 Lc >= 60 for body copy.
+- Maintain >= 44x44px hit targets on mobile controls and WCAG 2.2 AA contrast (>= 4.5:1 text, >= 3:1 UI borders/icons).
 - Enable edit-time agent enforcement via \`npx @cyberskill/dsaf@${GENERATOR_VERSION} hook install\` and verify before merging with \`node .dsaf-guardrails/check-design-discipline.mjs\` + \`dsaf audit\`.
 `;
 }
@@ -11527,7 +11527,7 @@ export function compileLlmsTxt(opts = {}) {
     "## Verification & Live-Inspect Commands",
     "- `dsaf rules --for <changed-files> --format dense` — route applicable Floor/Reflex/Finish rules before editing",
     "- `dsaf hook check <file> --tier all --format dense` — pre/post-edit Floor/Reflex + motion-token check",
-    "- `dsaf inspect <url> --selector <sel>` — live DOM box, WCAG+APCA contrast, CSS variables & ARIA state",
+    "- `dsaf inspect <url> --selector <sel>` — live DOM box, WCAG contrast, CSS variables & ARIA state",
     "",
   ];
   const content = lines.join("\n");

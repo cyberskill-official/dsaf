@@ -173,7 +173,9 @@
           "type": "number"
         },
         "apcaWarnings": {
-          "type": "number"
+          "type": "number",
+          "deprecated": true,
+          "description": "Deprecated: DSAF no longer computes APCA contrast, so this is always 0. The key will be removed in the next schema major version."
         },
         "checks": {
           "type": "array",

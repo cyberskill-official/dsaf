@@ -55,7 +55,7 @@ For each pillar $p$ with assigned weight $W_p$ ($\sum W_p = 100$):
 | **L1 — Documented / Mentioned** | `20 – 39.9` | Style guides or docs exist (prose cap max `40%`), without automated tokens or Continuous Integration enforcement. |
 | **L2 — Defined Baseline** | `40 – 59.9` | Core token files and base components exist, with manual governance and partial parity. |
 | **L3 — Built & Shipped** | `60 – 74.9` | Token pipeline, core components, live Storybook/preview, and WCAG AA floor verified in runtime. *(Maximum public self-audit level without third-party verification.)* |
-| **L4 — Measured & Enforced** | `75 – 89.9` | Zero unresolved regressions, W3C Design Tokens (DTCG) validation + drift lint + APCA/accessibility CI gates running on pull requests, measured adoption telemetry. |
+| **L4 — Measured & Enforced** | `75 – 89.9` | Zero unresolved regressions, W3C Design Tokens (DTCG) validation + drift lint + accessibility CI gates running on pull requests, measured adoption telemetry. |
 | **L5 — Optimizing & Agent-Ready** | `90 – 100` | Multi-platform DTCG parity, automated design-to-code triangulation, live behavioral telemetry, external verification, and executable AI guardrails. |
 
 ### 3-band evidence cap (anti-prose-inflation rule for `system` audits)
@@ -105,7 +105,7 @@ Static, runtime browser/craft (`audit-runtime.mjs` + `audit-craft-slop.mjs`), ed
 | | **V02** | Functional Zoning & Scanning Flow | Clear visual regions without border clutter; natural priority flow. |
 | **P2 Typography & Rhythm** | **V03** | Typography, Modular Scale & Rhythm | Font/weight discipline, scale ratios, leading (`>= 1.35` prose), measure (`35–80ch`), heading hierarchy & orphan balance, diacritics, `tabular-nums`. |
 | **P3 Color & Perceptual Contrast** | **V04** | Semantic Color Roles & Harmony | Clear canvas/surface/border/ink/accent/status roles without hue clashes or low-chroma gray text on chromatic fills. |
-| | **V05** | WCAG 2.2 AA & APCA Contrast (Hard Floor) | `>= 4.5:1` text (incl. `:hover` & `pixelBehind`), `>= 3.00:1` UI borders (WCAG `1.4.11`), `forced-colors: active` preservation, APCA `Lc` targets, clean Light/Dark layering. |
+| | **V05** | WCAG 2.2 AA Contrast (Hard Floor) | `>= 4.5:1` text (incl. `:hover` & `pixelBehind`), `>= 3.00:1` UI borders (WCAG `1.4.11`), `forced-colors: active` preservation, clean Light/Dark layering. |
 | **P4 Grid, Spacing & Alignment** | **V06** | Grid Geometry & Gestalt Proximity | Consistent 4/8 px spacing, distinct macro/micro whitespace, non-cramped padding, zero edge-flush cards or box-in-box clutter. |
 | | **V07** | Axis Alignment & Concentric Radii | Crisp axes/baselines, equal-height/centerline sibling controls, concentric nested radii, balanced visual weight. |
 | **P5 Brand Craft & Motion** | **V08** | Authentic Craft & Anti-"AI Slop" | Passes 5-Line Brand Direction, `--brand DESIGN.md` live check & Template Swap Test; zero advisory AI-slop clusters (respecting square-callout exception) or numeric/copy slop. |
@@ -113,7 +113,7 @@ Static, runtime browser/craft (`audit-runtime.mjs` + `audit-craft-slop.mjs`), ed
 | **P6 Design System & Resilience** | **V10** | 3-Tier System & Component Consistency | Primitive -> Semantic -> Component tokens, 4-level button hierarchy, unified icon family & stroke weight. |
 | | **V11** | Extreme Content & Viewport Resilience | Zero overflow/clipping under accented stress copy, 200% zoom, `375px` mobile; `overflow-x: clip`, no `100vw`, `minmax(0, 1fr)`. |
 
-**Accessible Perceptual Contrast Algorithm (APCA) Reference (`audit-tokens.mjs` / `audit-runtime.mjs` vs. Craft Targets):** Automated scripts enforce WCAG 2.2 Level AA (`>= 4.5:1` text in DTCG/`axe` and `>= 3.00:1` UI borders) and report APCA warnings (`apcaWarnings` / `apca.lowWarnings`) when `|Lc| < 60` for body copy (12 to 16px) or `|Lc| < 45` for large headings (`>= 24px` or `18.66px` bold); `|Lc| >= 75` for 14 to 16px body prose and `APCA >= Lc 30` for non-text icons/borders are manual editorial/visual craft targets.
+**Contrast reference (`audit-tokens.mjs` / `audit-runtime.mjs`):** Automated scripts enforce WCAG 2.2 Level AA (`>= 4.5:1` text in DTCG/`axe` and `>= 3.00:1` UI borders). DSAF removed its APCA contrast code for licensing reasons, so WCAG 2 contrast is the only contrast metric it computes.
 
 ### WCAG 1.4.11 Non-Text Contrast and Independent-Cue Verification (`DR2` Suppression Test in `V05` / `DS06`)
 Interactive UI components, boundaries, focus rings, and active/selected states must satisfy WCAG 2.2 SC `1.4.11` (`>= 3.00:1` against adjacent colors; `>= 4.5:1` for text cues):
@@ -131,7 +131,7 @@ Interactive UI components, boundaries, focus rings, and active/selected states m
 | | **DS03** | Modern Color & Multi-Mode Parity | OKLCH/P3 support (`modernColorCount`) + Light/Dark parity (`dtcgModes`); High-Contrast / `forced-colors` inspection | `DYNAMIC` / `AUTO` |
 | **P2 Component Architecture & Accessibility** | **DS04** | Core Component Coverage & APIs | Coverage of core primitives (Button, Input, Select, Dialog, Table, Tabs, Toast, Nav), cohesive properties & `deprecatedProps` hygiene (`audit-adoption.mjs`) | `FIXED` / `AUTO` |
 | | **DS05** | Variant & Interactive State Matrix | Complete hover, focus-visible, active, disabled, loading, error states across light/dark | `FIXED` / `AUTO` |
-| | **DS06** | Baked-In WCAG 2.2 AA + APCA | Runtime verified `0` axe errors, WCAG `>= 4.5:1` / `>= 3.00:1`, APCA `Lc` floors, `forced-colors: active`, modal Escape stack, disabled `:hover`/cursor probes, WCAG 2.2 `2.4.11`/`2.5.3`/`2.5.2` + WAI-ARIA pattern probes, `>= 44px` touch & keyboard traps | `FIXED` / `AUTO` |
+| | **DS06** | Baked-In WCAG 2.2 AA | Runtime verified `0` axe errors, WCAG `>= 4.5:1` / `>= 3.00:1`, `forced-colors: active`, modal Escape stack, disabled `:hover`/cursor probes, WCAG 2.2 `2.4.11`/`2.5.3`/`2.5.2` + WAI-ARIA pattern probes, `>= 44px` touch & keyboard traps | `FIXED` / `AUTO` |
 | **P3 Conformance & Drift** | **DS07** | Token Compliance & Component Adoption | High token compliance % + opportunity-weighted design system component adoption % (`dsInstances` vs raw HTML `<button>/<input>/<select>/<textarea>/<dialog>/<table>`), minimal rogue hex/rgb/off-grid spacing or orphan tokens | `FIXED` / `AUTO` |
 | | **DS08** | Override Hygiene, Property Census & `N-of-1` Consolidation | Low `!important`, `{...props}` spread & color/spacing property overrides (`audit-adoption.mjs`); unified button/input/card DOM signatures | `FIXED` / `AUTO` |
 | | **DS09** | Design-to-Code Triangulation | Parity across Defined (DTCG/docs) `<->` Designed (Figma/Code Connect) `<->` Shipped (DOM/Storybook) `<->` `DESIGN.md` | `FIXED` / `AUTO+MANUAL` |

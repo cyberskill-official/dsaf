@@ -110,7 +110,7 @@ export function runSelfTest({
     assert.ok(broken.blockingIssues.some((i) => i.type === "circular_reference"), "Must detect circular ref");
     assert.ok(broken.blockingIssues.some((i) => i.type === "unresolved_reference"), "Must detect unresolved ref");
 
-    // 3. Light/Dark DTCG parity + token-level WCAG & APCA contrast
+    // 3. Light/Dark DTCG parity + token-level WCAG contrast
     const themed = analyzeDtcgModesAndContrast({
       light: {
         surface: { default: { $type: "color", $value: "#ffffff" } },
@@ -128,6 +128,7 @@ export function runSelfTest({
     assert.deepEqual(themed.parity.missingInDark, ["text.muted"]);
     assert.ok(themed.contrast.pairsEvaluated >= 3);
     assert.equal(themed.contrast.wcagFailures, 1, "Must fail #a3a3a3 on #ffffff");
+    assert.equal(themed.contrast.apcaWarnings, 0, "apcaWarnings is deprecated and always 0");
 
     // 4. Scoped CSS + Tailwind drift (excludes --tw-*, max-width/font-size, minified public/assets)
     const appDir = join(scratch, "app");
@@ -5827,9 +5828,8 @@ export function runSelfTest({
       assert.equal(rm.syntaxPunctuation.failures, 1, `Expected light syntax.punctuation to fail < 4.5:1: ${JSON.stringify(rm.syntaxPunctuation)}`);
       assert.ok(rm.semanticStatus.pairsEvaluated >= 6, `Expected >=6 badge/toast status pairs: ${JSON.stringify(rm.semanticStatus)}`);
       assert.equal(rm.semanticStatus.failures, 1, `Expected light badge.warning.text on pastel to fail: ${JSON.stringify(rm.semanticStatus)}`);
-      assert.ok(rm.semanticStatus.pairs.every((p) => Number.isFinite(p.apcaLc)), "semanticStatus pairs must record APCA Lc");
-      assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.muted" && !p.wcagPassAA && Number.isFinite(p.apcaLc)));
-      assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.selected" && p.wcagPassAA && Number.isFinite(p.apcaLc)));
+      assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.muted" && !p.wcagPassAA));
+      assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.selected" && p.wcagPassAA));
       const skelFindings = roleScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/token-skeleton-contrast");
       assert.equal(skelFindings.length, 2);
       assert.equal(skelFindings.every((f) => f.tier === "reflex"), true);

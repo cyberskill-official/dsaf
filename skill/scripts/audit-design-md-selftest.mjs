@@ -164,7 +164,8 @@ Minimal body without required sections.
     const mdReport = renderDesignMdMarkdown(auditFail);
     assert.match(mdReport, /DSAF DESIGN\.md Audit Report/);
     assert.match(mdReport, /dsaf\/design-md-contrast-fail/);
-    assert.match(mdReport, /APCA-W3 Lc/);
+    assert.match(mdReport, /Semantic Contrast Audit \(WCAG 2\.2\)/);
+    assert.equal(auditFail.contrast.apcaWarnings, 0, "apcaWarnings is deprecated and always 0");
 
     // 3. Schema B parsing (numbered Markdown sections + Agent Prompt Guide hex colors)
     const schemaBPath = join(scratch, "SCHEMA_B_DESIGN.md");

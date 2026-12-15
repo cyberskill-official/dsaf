@@ -464,7 +464,7 @@
       "DS06": {
         "score": "N/A",
         "findings": [],
-        "reason": "Static-only fixture — runtime WCAG/APCA audit not run",
+        "reason": "Static-only fixture — runtime WCAG audit not run",
         "secondary_impact": false,
         "volatility": "FIXED",
         "bands": null,
@@ -612,7 +612,7 @@
       "DS06": {
         "score": "N/A",
         "findings": [],
-        "reason": "Static-only fixture — runtime WCAG/APCA audit not run",
+        "reason": "Static-only fixture — runtime WCAG audit not run",
         "secondary_impact": false,
         "volatility": "FIXED",
         "bands": null,
@@ -754,7 +754,7 @@
       "DS06": {
         "score": "N/A",
         "findings": [],
-        "reason": "Static-only fixture — runtime WCAG/APCA audit not run",
+        "reason": "Static-only fixture — runtime WCAG audit not run",
         "secondary_impact": false,
         "volatility": "FIXED",
         "bands": null,

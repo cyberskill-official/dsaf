@@ -2,10 +2,10 @@
  * Minimal JSON Schema validator for `schemas/*.schema.json` (zero dependencies).
  * Supported keywords — keep the schemas inside this subset: type, required, properties, additionalProperties,
  * items, minItems, enum, const, pattern, minimum, maximum, anyOf, oneOf, $ref to a local `#/$defs/<name>`.
- * Annotations ($schema, $id, $defs, title, description) are ignored; any other keyword is an error, so a schema
+ * Annotations ($schema, $id, $defs, title, description, deprecated) are ignored; any other keyword is an error, so a schema
  * cannot silently rely on something this validator does not check.
  */
-const KNOWN = new Set(["$schema", "$id", "$defs", "$ref", "title", "description", "type", "required", "properties", "additionalProperties", "items", "minItems", "enum", "const", "pattern", "minimum", "maximum", "anyOf", "oneOf"]);
+const KNOWN = new Set(["$schema", "$id", "$defs", "$ref", "title", "description", "deprecated", "type", "required", "properties", "additionalProperties", "items", "minItems", "enum", "const", "pattern", "minimum", "maximum", "anyOf", "oneOf"]);
 
 const typeOf = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
 const isType = (v, t) => (t === "integer" ? Number.isInteger(v) : typeOf(v) === t);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF — DESIGN.md Parser, WCAG 2.2 / APCA-W3 Contrast Auditor,
+ * DSAF — DESIGN.md Parser, WCAG 2.2 Contrast Auditor,
  * Completeness Checker & Contrast-Verified DESIGN.md Generator.
  * Supports Schema A (YAML frontmatter + {token.ref} aliases) and
  * Schema B (Markdown numbered sections + Agent Prompt Guide hex colors).
@@ -10,7 +10,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { apcaContrast, cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
+import { cvdIndistinctMessage, evaluateCvdPaletteDistinctness, wcagContrast } from "./audit-runtime.mjs";
 import { dtcgColorValueProblem, parseCssColorToRgba } from "./audit-tokens.mjs";
 import { RULE_METADATA } from "./rule-metadata.mjs";
 import { assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, EXIT_CODES_HELP, formatMdCodeSpan, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
@@ -1312,7 +1312,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["ink", "text", "foreground", "fg", "ink-primary", "text-primary", "on-canvas", "on-surface", "on-background"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 4.5,
-    minApca: 60,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1322,7 +1321,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["ink-muted", "text-secondary", "text-muted", "muted-foreground", "fg-muted", "ink-secondary"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 4.5,
-    minApca: 45,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1332,7 +1330,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["ink-subtle", "text-tertiary", "text-subtle", "subtle-foreground", "fg-subtle", "ink-tertiary"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 3.0,
-    minApca: 30,
     floorOnFail: true,
     largeOrUi: true,
   },
@@ -1342,7 +1339,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["on-primary", "primary-foreground", "primary-ink", "text-on-primary", "on-brand"],
     bgCandidates: ["primary", "brand", "brand-primary", "accent", "interactive-primary"],
     minWcag: 4.5,
-    minApca: 60,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1352,7 +1348,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["primary", "brand", "brand-primary", "accent", "interactive-primary"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 4.5,
-    minApca: 45,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1362,7 +1357,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["error", "danger", "destructive", "status-error", "text-error", "fg-error"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 4.5,
-    minApca: 45,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1372,7 +1366,6 @@ const SEMANTIC_PAIR_SPECS = [
     fgCandidates: ["success", "positive", "status-success", "text-success", "fg-success"],
     bgCandidates: ["canvas", "bg", "background", "surface", "surface-default", "bg-canvas", "page"],
     minWcag: 4.5,
-    minApca: 45,
     floorOnFail: true,
     largeOrUi: false,
   },
@@ -1398,11 +1391,9 @@ function evaluateContrastPairs(parsed) {
       const bgRgb = (bg.rgba[3] ?? 1) >= 0.999 ? [bg.rgba[0], bg.rgba[1], bg.rgba[2]] : compositeOver(bg.rgba, baseFallbackBg);
       const fgRgb = compositeOver(fg.rgba, bgRgb);
       const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
-      const apcaLc = apcaContrast(fgRgb, bgRgb);
       const wcagPassNormal = wcagRatio >= 4.5;
       const wcagPassLargeOrUi = wcagRatio >= 3.0;
       const passed = wcagRatio >= spec.minWcag;
-      const apcaPass = Math.abs(apcaLc) >= spec.minApca;
 
       checks.push({
         pair: spec.name,
@@ -1413,13 +1404,10 @@ function evaluateContrastPairs(parsed) {
         fgHex: fg.hex,
         bgHex: bg.hex,
         wcagRatio,
-        apcaLc,
         requiredWcag: spec.minWcag,
-        requiredApca: spec.minApca,
         largeOrUi: spec.largeOrUi,
         wcagPassNormal,
         wcagPassLargeOrUi,
-        apcaPass,
         passed,
         floorOnFail: spec.floorOnFail,
         line: fg.line || bg.line || 1,
@@ -1464,7 +1452,6 @@ function evaluateComponentContrastPairs(parsed) {
       const bgRgb = (bgRgba[3] ?? 1) >= 0.999 ? [bgRgba[0], bgRgba[1], bgRgba[2]] : compositeOver(bgRgba, baseFallbackBg);
       const fgRgb = compositeOver(fgRgba, bgRgb);
       const wcagRatio = Math.floor(wcagContrast(fgRgb, bgRgb) * 100 + 1e-9) / 100;
-      const apcaLc = apcaContrast(fgRgb, bgRgb);
       checks.push({
         pair: `component:${name}`,
         label: `Component ${name}`,
@@ -1477,13 +1464,10 @@ function evaluateComponentContrastPairs(parsed) {
         fgHex: rgbaToHex(fgRgba),
         bgHex: rgbaToHex(bgRgba),
         wcagRatio,
-        apcaLc,
         requiredWcag: 4.5,
-        requiredApca: 60,
         largeOrUi: false,
         wcagPassNormal: wcagRatio >= 4.5,
         wcagPassLargeOrUi: wcagRatio >= 3.0,
-        apcaPass: Math.abs(apcaLc) >= 60,
         passed: wcagRatio >= 4.5,
         floorOnFail: true,
         line: parsed.keyLineMap.get(`components.${name}.${fgProp}`) || parsed.keyLineMap.get(`components.${name}`) || 1,
@@ -2330,11 +2314,10 @@ export function auditDesignMd(targetPath, opts = {}) {
       pair: c.pair,
       mode: c.mode,
       wcagRatio: c.wcagRatio,
-      apcaLc: c.apcaLc,
       ...(c.component ? { component: c.component } : {}),
       message: c.component
-        ? `DESIGN.md component contrast fail (${c.mode}): component '${c.component}' ${c.fgKey.split(".").pop()} ${c.fgRef ? `${c.fgRef} ` : ""}(${c.fgHex}) on ${c.bgKey.split(".").pop()} ${c.bgRef ? `${c.bgRef} ` : ""}(${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2 AA, APCA Lc ${c.apcaLc}).`
-        : `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2, APCA Lc ${c.apcaLc}).`,
+        ? `DESIGN.md component contrast fail (${c.mode}): component '${c.component}' ${c.fgKey.split(".").pop()} ${c.fgRef ? `${c.fgRef} ` : ""}(${c.fgHex}) on ${c.bgKey.split(".").pop()} ${c.bgRef ? `${c.bgRef} ` : ""}(${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2 AA).`
+        : `DESIGN.md contrast fail (${c.mode}): '${c.fgKey}' (${c.fgHex}) on '${c.bgKey}' (${c.bgHex}) = ${c.wcagRatio}:1 (< ${c.requiredWcag}:1 WCAG 2.2).`,
     });
   }
   if (missingPrimary) {
@@ -2406,7 +2389,6 @@ export function auditDesignMd(targetPath, opts = {}) {
   const floorFindings = findings.filter((f) => f.tier === "floor").length;
   const reflexFindings = findings.filter((f) => f.tier === "reflex").length;
   const finishFindings = findings.filter((f) => f.tier === "finish").length;
-  const apcaWarnings = contrastChecks.filter((c) => !c.apcaPass).length;
   // An experimental rule reports at its tier but does not fail the audit (dsaf/design-md-invalid-color for now).
   const blockingFloor = findings.filter((f) => f.tier === "floor" && RULE_METADATA[f.ruleId]?.maturity !== "experimental").length;
 
@@ -2444,7 +2426,8 @@ export function auditDesignMd(targetPath, opts = {}) {
       pairsEvaluated: contrastChecks.length,
       passedCount: contrastChecks.filter((c) => c.passed).length,
       wcagFailures: failingPairs.length,
-      apcaWarnings,
+      // Deprecated in dsaf-design-md/1: APCA is no longer computed; kept at 0 until the next schema major removes the key.
+      apcaWarnings: 0,
       checks: contrastChecks,
       failingPairs,
       cvd: cvdCheck,
@@ -2488,18 +2471,18 @@ export function renderDesignMdMarkdown(report) {
     "",
   ];
 
-  lines.push("## Semantic Contrast Audit (WCAG 2.2 & APCA-W3)", "");
+  lines.push("## Semantic Contrast Audit (WCAG 2.2)", "");
   if (report.contrast.checks.length === 0) {
     lines.push("_No semantic foreground/background color pairs found to evaluate._", "");
   } else {
     lines.push(
-      "| Pair | Mode | Foreground | Background | WCAG 2.2 | APCA-W3 Lc | Status |",
-      "|---|---|---|---|---:|---:|---|"
+      "| Pair | Mode | Foreground | Background | WCAG 2.2 | Status |",
+      "|---|---|---|---|---:|---|"
     );
     for (const c of report.contrast.checks) {
       const status = c.passed ? "PASS" : `FAIL (< ${c.requiredWcag}:1)`;
       lines.push(
-        `| ${escMdProseCell(c.label)} | ${escMdProseCell(c.mode)} | ${formatMdCodeSpan(c.fgKey, true)} (${formatMdCodeSpan(c.fgHex, true)}) | ${formatMdCodeSpan(c.bgKey, true)} (${formatMdCodeSpan(c.bgHex, true)}) | ${c.wcagRatio.toFixed(2)}:1 | ${c.apcaLc} | ${status} |`
+        `| ${escMdProseCell(c.label)} | ${escMdProseCell(c.mode)} | ${formatMdCodeSpan(c.fgKey, true)} (${formatMdCodeSpan(c.fgHex, true)}) | ${formatMdCodeSpan(c.bgKey, true)} (${formatMdCodeSpan(c.bgHex, true)}) | ${c.wcagRatio.toFixed(2)}:1 | ${status} |`
       );
     }
     lines.push("");
@@ -2617,7 +2600,7 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     ...(opts.spacing && typeof opts.spacing === "object" ? opts.spacing : {}),
   };
 
-  // Compute verified WCAG & APCA contrast rows directly from the configured colors
+  // Compute verified WCAG contrast rows directly from the configured colors
   const verifyRows = [];
   const rowSpecs = [
     ["Body Ink / Canvas", "ink", "canvas", "4.5:1"],
@@ -2640,9 +2623,8 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
       const bgRgb = [bgRgba[0], bgRgba[1], bgRgba[2]];
       const fgRgb = compositeOver(fgRgba, bgRgb);
       const ratio = wcagContrast(fgRgb, bgRgb).toFixed(2);
-      const lc = apcaContrast(fgRgb, bgRgb);
       verifyRows.push(
-        `| ${label} | ${modeLabel} | \`${palette[fgKey]}\` | \`${palette[bgKey]}\` | ${ratio}:1 (req ${req}) | Lc ${lc} |`
+        `| ${label} | ${modeLabel} | \`${palette[fgKey]}\` | \`${palette[bgKey]}\` | ${ratio}:1 (req ${req}) |`
       );
     }
   }
@@ -2705,10 +2687,10 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     "",
     description,
     "",
-    "## 1. Verified Contrast Matrix (WCAG 2.2 AA & APCA-W3)",
+    "## 1. Verified Contrast Matrix (WCAG 2.2 AA)",
     "",
-    "| Pair | Mode | Foreground | Background | WCAG 2.2 | APCA-W3 |",
-    "|---|---|---|---|---:|---:|",
+    "| Pair | Mode | Foreground | Background | WCAG 2.2 |",
+    "|---|---|---|---|---:|",
     ...verifyRows,
     "",
     "## 2. Light & Dark Parity and Interactive State Contract",
@@ -2727,7 +2709,7 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     "## 4. Photography Geometry",
     "",
     "- Standardize editorial cards and media frames on explicit aspect ratios (`16 / 9` hero banners, `4 / 3` feature cards, `1 / 1` avatars) with `object-fit: cover` to eliminate CLS.",
-    "- Any text placed over imagery or gradients must sit on a contrast scrim guaranteeing >= 4.5:1 WCAG 2.2 AA and APCA Lc >= 60 across the worst-case pixel region.",
+    "- Any text placed over imagery or gradients must sit on a contrast scrim guaranteeing >= 4.5:1 WCAG 2.2 AA across the worst-case pixel region.",
     "",
     "## 5. Whitespace Philosophy",
     "",

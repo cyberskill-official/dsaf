@@ -86,9 +86,9 @@ function buildBaselinePersonas(stackSummary) {
       device: "Desktop 720p Effective Zoom",
       viewport: "720x900",
       network: "Normal",
-      assistive: "High contrast needs (APCA Lc >= 65) + Reduced Motion",
+      assistive: "High contrast needs + Reduced Motion",
       goal: "Read primary and secondary copy comfortably with zero strobe or zoom clipping",
-      expectations: ["WCAG 2.2 AA & APCA contrast", "Zero text clipped on zoom", "Non-essential motion disabled"],
+      expectations: ["WCAG 2.2 AA contrast", "Zero text clipped on zoom", "Non-essential motion disabled"],
       failureModes: ["Muted grey failing dark mode contrast", "Low-contrast button borders (<3:1)", "Fixed sticky headers covering zoomed headings"],
     },
     {
