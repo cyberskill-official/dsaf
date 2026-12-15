@@ -2,7 +2,7 @@
 /**
  * DSAF — Deterministic W3C DTCG Token Validator & Codebase Drift Scanner.
  * Zero external dependencies. Validates $value/$type/{alias}/$ref tokens, Light/Dark
- * mode parity, token-level WCAG 2.2 + APCA-W3 contrast, and scans stylesheets/UI
+ * mode parity, token-level WCAG 2.2 contrast, and scans stylesheets/UI
  * components for hardcoded color drift, property-scoped spacing drift, !important
  * overrides, authored orphan CSS variables (excluding Tailwind @theme & JS refs),
  * Tailwind arbitrary/primitive drift, and emits SARIF 2.1.0 / GitHub annotations.
@@ -13,7 +13,6 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { parseArgs } from "node:util";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
-  apcaContrast,
   cvdIndistinctMessage,
   evaluateCvdPaletteDistinctness,
   rgbHexString,
@@ -4072,15 +4071,12 @@ export function analyzeDtcgModesAndContrast(source) {
               Math.round(fg.rgb[2] * fgAlpha + bg.rgb[2] * (1 - fgAlpha)),
             ];
       const wcagRatio = Math.floor(wcagContrast(effFgRgb, bg.rgb) * 100 + 1e-9) / 100;
-      const apcaLc = apcaContrast(effFgRgb, bg.rgb);
       pairs.push({
         mode: fg.mode,
         fg: fg.path,
         bg: bg.path,
         wcagRatio,
-        apcaLc,
         wcagPassAA: wcagRatio >= 4.5,
-        apcaPassBody: Math.abs(apcaLc) >= 60,
       });
     }
   }
@@ -4189,7 +4185,6 @@ export function analyzeDtcgModesAndContrast(source) {
         const effAlpha = clamp01((skel.alpha ?? 1) * 0.925);
         const effRgb = blendOverRgb(skel.rgb, effAlpha, surf.rgb);
         const wcagRatio = Math.floor(wcagContrast(effRgb, surf.rgb) * 100 + 1e-9) / 100;
-        const apcaLc = apcaContrast(effRgb, surf.rgb);
         const pass = wcagRatio >= 1.2;
         skeletonPairs.push({
           mode: modeName,
@@ -4197,7 +4192,6 @@ export function analyzeDtcgModesAndContrast(source) {
           bg: surf.path,
           simulatedAlpha: 0.925,
           wcagRatio,
-          apcaLc,
           pass,
         });
         if (!pass) {
@@ -4210,8 +4204,7 @@ export function analyzeDtcgModesAndContrast(source) {
             bg: surf.path,
             simulatedAlpha: 0.925,
             wcagRatio,
-            apcaLc,
-            message: `Skeleton contrast fail (${modeName}): ${skel.path} @ 0.925 pulse on ${surf.path} = ${wcagRatio}:1 (< 1.2:1, Lc ${apcaLc})`,
+            message: `Skeleton contrast fail (${modeName}): ${skel.path} @ 0.925 pulse on ${surf.path} = ${wcagRatio}:1 (< 1.2:1)`,
           });
         }
       }
@@ -4236,14 +4229,12 @@ export function analyzeDtcgModesAndContrast(source) {
       for (const surf of targets) {
         const effRgb = blendOverRgb(syn.rgb, syn.alpha ?? 1, surf.rgb);
         const wcagRatio = Math.floor(wcagContrast(effRgb, surf.rgb) * 100 + 1e-9) / 100;
-        const apcaLc = apcaContrast(effRgb, surf.rgb);
         const pass = wcagRatio >= 4.5;
         syntaxPairs.push({
           mode: modeName,
           fg: syn.path,
           bg: surf.path,
           wcagRatio,
-          apcaLc,
           pass,
         });
         if (!pass) {
@@ -4255,8 +4246,7 @@ export function analyzeDtcgModesAndContrast(source) {
             fg: syn.path,
             bg: surf.path,
             wcagRatio,
-            apcaLc,
-            message: `Syntax punctuation contrast fail (${modeName}): ${syn.path} on ${surf.path} = ${wcagRatio}:1 (< 4.5:1, Lc ${apcaLc})`,
+            message: `Syntax punctuation contrast fail (${modeName}): ${syn.path} on ${surf.path} = ${wcagRatio}:1 (< 4.5:1)`,
           });
         }
       }
@@ -4310,17 +4300,13 @@ export function analyzeDtcgModesAndContrast(source) {
         const effBgRgb = (bg.alpha ?? 1) < 1 ? blendOverRgb(bg.rgb, bg.alpha, defaultModeCanvas) : bg.rgb;
         const effFgRgb = blendOverRgb(fg.rgb, fg.alpha ?? 1, effBgRgb);
         const wcagRatio = Math.floor(wcagContrast(effFgRgb, effBgRgb) * 100 + 1e-9) / 100;
-        const apcaLc = apcaContrast(effFgRgb, effBgRgb);
         const wcagPassAA = wcagRatio >= 4.5;
-        const apcaPassBody = Math.abs(apcaLc) >= 60;
         const entry = {
           mode: modeName,
           fg: fg.path,
           bg: bg.path,
           wcagRatio,
-          apcaLc,
           wcagPassAA,
-          apcaPassBody,
         };
         semanticStatusPairs.push(entry);
         const pKey = `${modeName}\0${fg.path}\0${bg.path}`;
@@ -4337,14 +4323,13 @@ export function analyzeDtcgModesAndContrast(source) {
             fg: fg.path,
             bg: bg.path,
             wcagRatio,
-            apcaLc,
-            message: `Semantic status contrast fail (${modeName}): ${fg.path} on ${bg.path} = ${wcagRatio}:1 (< 4.5:1, Lc ${apcaLc})`,
+            message: `Semantic status contrast fail (${modeName}): ${fg.path} on ${bg.path} = ${wcagRatio}:1 (< 4.5:1)`,
           });
         }
       }
     }
 
-    // D. Muted / subtle / selected text roles (flag < 4.5:1 + record APCA Lc)
+    // D. Muted / subtle / selected text roles (flag < 4.5:1)
     const textRoleCands = nonPrimList.filter((c) => {
       if ((c.alpha ?? 1) <= 0) return false;
       const np = splitCamel(c.path);
@@ -4366,8 +4351,7 @@ export function analyzeDtcgModesAndContrast(source) {
               fg: mp.fg,
               bg: mp.bg,
               wcagRatio: mp.wcagRatio,
-              apcaLc: mp.apcaLc,
-              message: `Text role contrast fail (${modeName}): ${mp.fg} on ${mp.bg} = ${mp.wcagRatio}:1 (< 4.5:1, Lc ${mp.apcaLc})`,
+              message: `Text role contrast fail (${modeName}): ${mp.fg} on ${mp.bg} = ${mp.wcagRatio}:1 (< 4.5:1)`,
             });
           }
         }
@@ -4393,17 +4377,13 @@ export function analyzeDtcgModesAndContrast(source) {
       for (const bg of bgTargets) {
         const effFgRgb = blendOverRgb(tr.rgb, tr.alpha ?? 1, bg.rgb);
         const wcagRatio = Math.floor(wcagContrast(effFgRgb, bg.rgb) * 100 + 1e-9) / 100;
-        const apcaLc = apcaContrast(effFgRgb, bg.rgb);
         const wcagPassAA = wcagRatio >= 4.5;
-        const apcaPassBody = Math.abs(apcaLc) >= 60;
         const entry = {
           mode: modeName,
           fg: tr.path,
           bg: bg.path,
           wcagRatio,
-          apcaLc,
           wcagPassAA,
-          apcaPassBody,
         };
         textRolePairs.push(entry);
         const pKey = `${modeName}\0${tr.path}\0${bg.path}`;
@@ -4420,8 +4400,7 @@ export function analyzeDtcgModesAndContrast(source) {
             fg: tr.path,
             bg: bg.path,
             wcagRatio,
-            apcaLc,
-            message: `Text role contrast fail (${modeName}): ${tr.path} on ${bg.path} = ${wcagRatio}:1 (< 4.5:1, Lc ${apcaLc})`,
+            message: `Text role contrast fail (${modeName}): ${tr.path} on ${bg.path} = ${wcagRatio}:1 (< 4.5:1)`,
           });
         }
       }
@@ -4477,7 +4456,8 @@ export function analyzeDtcgModesAndContrast(source) {
     contrast: {
       pairsEvaluated: pairs.length,
       wcagFailures: failingPairs.length,
-      apcaWarnings: pairs.filter((p) => !p.apcaPassBody).length,
+      // Deprecated in dsaf-tokens/2: APCA is no longer computed; kept at 0 until the next schema major removes the key.
+      apcaWarnings: 0,
       failingPairs,
       samplePairs: sortedForSample.slice(0, 12),
       cvdDistinctness,
@@ -13099,7 +13079,7 @@ function main() {
         );
         if (m) {
           console.log(
-            `DTCG Modes/Contrast: hasModes=${m.parity.hasModes} (L=${m.parity.lightCount}/D=${m.parity.darkCount}, missD=${m.parity.missingInDark.length}, missL=${m.parity.missingInLight.length}) | pairs=${m.contrast.pairsEvaluated} wcagFail=${m.contrast.wcagFailures} apcaWarn=${m.contrast.apcaWarnings}`
+            `DTCG Modes/Contrast: hasModes=${m.parity.hasModes} (L=${m.parity.lightCount}/D=${m.parity.darkCount}, missD=${m.parity.missingInDark.length}, missL=${m.parity.missingInLight.length}) | pairs=${m.contrast.pairsEvaluated} wcagFail=${m.contrast.wcagFailures}`
           );
         }
         const dtcgFindings = (result.ciFindings.active || []).filter((f) => String(f.ruleId).startsWith("dsaf/dtcg-"));

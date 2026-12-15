@@ -96,7 +96,7 @@ Before promoting `@cyberskill/dsaf` from the `next` channel to general availabil
 | Criterion | Completion standard |
 |---|---|
 | **Full codebase security review** | Complete audit across all CLI, MCP, hook, and GitHub Action scripts with zero unresolved high/critical findings recorded. |
-| **APCA licensing verification** | Legal confirmation covering Accessible Perceptual Contrast Algorithm (`Lc`) metric output in commercial contexts, or removal if restricted. |
+| **APCA licensing verification** | Resolved by removal: DSAF no longer ships the APCA contrast code, whose licence is not compatible with MIT redistribution. WCAG 2 contrast checks remain. |
 | **Legal copyright & governance** | Verified legal entity listed in `LICENSE` and multi-maintainer team ownership configured in `.github/CODEOWNERS`. |
 | **Trusted publishing verification** | OpenID Connect (OIDC) npm trusted publisher linked to `.github/workflows/publish.yml` with a verified `next` publication. |
 | **Early adopter triage** | False positives and accuracy reports from pre-release evaluations triaged and reflected in `benchmarks/accuracy/`. |

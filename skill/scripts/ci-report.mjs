@@ -263,7 +263,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).",
-    help: "Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60).",
+    help: "Adjust light/dark semantic token contrast to >= 4.5:1.",
   },
   "dsaf/dtcg-invalid-color": {
     id: "dsaf/dtcg-invalid-color",
@@ -361,7 +361,7 @@ export const LEGACY_RULE_CATALOG = {
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Live runtime accessibility, layout, or contrast check failed.",
-    help: "Inspect Playwright runtime output (APCA/WCAG, overflow, hit areas, axe-core) and fix Floor failures.",
+    help: "Inspect Playwright runtime output (WCAG contrast, overflow, hit areas, axe-core) and fix Floor failures.",
   },
   "dsaf/regression-detected": {
     id: "dsaf/regression-detected",
@@ -15863,7 +15863,7 @@ function formatDenseFindingLine(f, repoRoot, opts = {}) {
       : f?.actual !== undefined
       ? f.actual
       : f?.wcagRatio !== undefined
-      ? `wcag=${f.wcagRatio}:1${f.apcaLc !== undefined ? `,Lc=${f.apcaLc}` : ""}`
+      ? `wcag=${f.wcagRatio}:1`
       : f?.expr !== undefined
       ? f.expr
       : f?.value !== undefined
@@ -16123,7 +16123,7 @@ function appendDensePayloadSections(lines, payload) {
         `EL|tag=${denseOneLine(el.tag || "-")}|role=${denseOneLine(el.role || "-")}|name=${denseOneLine(el.accessibleName || "")}|focusable=${Boolean(el.focusable)}|bbox=${bb.width ?? 0}x${bb.height ?? 0}`
       );
       lines.push(
-        `STYLE|font=${denseOneLine(ty.fontFamily || "-")}|size=${ty.fontSizePx ?? "-"}|wcag=${co.wcagContrast ?? "-"}|apca=${co.apcaLc ?? "-"}|fg=${denseOneLine(co.color || "-")}|bg=${denseOneLine(co.backgroundColor || "-")}`
+        `STYLE|font=${denseOneLine(ty.fontFamily || "-")}|size=${ty.fontSizePx ?? "-"}|wcag=${co.wcagContrast ?? "-"}|fg=${denseOneLine(co.color || "-")}|bg=${denseOneLine(co.backgroundColor || "-")}`
       );
       const varEntries = Object.entries(el.cssCustomProperties || {}).slice(0, 20);
       if (varEntries.length > 0) {

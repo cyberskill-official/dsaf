@@ -29,7 +29,7 @@ const USABILITY_PILLARS = [
 const VISUAL_PILLARS = [
   ["P1", "Hierarchy & 3-Second Focal Clarity", ["V01", "V02"]],
   ["P2", "Typography & Reading Rhythm", ["V03"]],
-  ["P3", "Color, WCAG & APCA (Hard Floor)", ["V04", "V05"]],
+  ["P3", "Color & WCAG (Hard Floor)", ["V04", "V05"]],
   ["P4", "Grid, Spacing & Alignment", ["V06", "V07"]],
   ["P5", "Brand Craft, Anti-Slop & Motion", ["V08", "V09"]],
   ["P6", "3-Tier Design System & Resilience", ["V10", "V11"]],

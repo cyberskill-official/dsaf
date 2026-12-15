@@ -48,7 +48,7 @@ node benchmarks/vibe-evals/evaluate.mjs --suite <directory> [--json] [--out <fil
 |---|---|---|
 | [`dsaf-hook.mjs`](../../skill/scripts/dsaf-hook.mjs) | `scanUiContent`, `checkTarget` | `Floor` and `Reflex` static rules: Input Method Editor composition guards, disabled `:hover` and `cursor: pointer`, naked `outline: none`, `100vw`, `transition: all`, layout property animations, hidden-at-rest `.reveal`, unmuted `<video autoplay>`, `:focus-visible`, right-to-left logical properties. |
 | [`audit-tokens.mjs`](../../skill/scripts/audit-tokens.mjs) | `scanTarget` | Hardcoded color drift, `!important` overrides, off-grid spacing, Tailwind arbitrary/spectral drift, semantic orphan variables, and token compliance percentage. |
-| [`audit-design-md.mjs`](../../skill/scripts/audit-design-md.mjs) | `auditDesignMd` | `DESIGN.md` Schema A/B alias validation, WCAG 2.2 Level AA and APCA contrast pairs, light/dark parity, state tokens, motion/RTL/focus contracts, and 7 design-intent completeness checks. |
+| [`audit-design-md.mjs`](../../skill/scripts/audit-design-md.mjs) | `auditDesignMd` | `DESIGN.md` Schema A/B alias validation, WCAG 2.2 Level AA contrast pairs, light/dark parity, state tokens, motion/RTL/focus contracts, and 7 design-intent completeness checks. |
 | [`audit-craft-slop.mjs`](../../skill/scripts/audit-craft-slop.mjs) | `evaluateTypographyCraft`, `scoreAiSlop` | 13 visual and typography craft checks plus the advisory `0..100` AI-slop score (preserving the square-callout exception on `border-accent-on-rounded`). |
 
 ## External suite directory layout (`--suite <directory>`)

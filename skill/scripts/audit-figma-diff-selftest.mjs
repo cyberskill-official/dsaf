@@ -166,7 +166,7 @@ export function runSelfTest({
               "--ds-color-brand-800": "#2c2c2c",
               "--ds-color-background-brand-default": "#ff0000",
             },
-            checks: [{ apca: { minBodyLc: 85 }, componentInventory: { buttons: { distinctSignatures: 2 } } }],
+            checks: [{ componentInventory: { buttons: { distinctSignatures: 2 } } }],
           },
         ],
       })
@@ -618,7 +618,7 @@ export function runSelfTest({
               "--ds-color-surface-canvas": "#ffffff",
               "--ds-spacing-md": "16px",
             },
-            checks: [{ apca: { minBodyLc: 75 }, componentInventory: { buttons: { distinctSignatures: 1 } } }],
+            checks: [{ componentInventory: { buttons: { distinctSignatures: 1 } } }],
           },
         ],
       })

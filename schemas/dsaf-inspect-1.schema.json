@@ -144,7 +144,9 @@
               "type": [
                 "number",
                 "null"
-              ]
+              ],
+              "deprecated": true,
+              "description": "Deprecated: DSAF no longer computes APCA contrast, so this is always null. The key will be removed in the next schema major version."
             }
           }
         },

@@ -18,7 +18,6 @@ import { RULE_CATALOG } from "./ci-report.mjs";
 
 export async function runSelfTest({
   RUNTIME_MODULE_URL,
-  apcaContrast,
   auditDisabledHoverViaCdp,
   buildInspectReport,
   buildInteractiveInspectOverlaySource,
@@ -104,12 +103,6 @@ export async function runSelfTest({
   writeValidatedBinaryFile,
 }) {
   assert.equal(Number(wcagContrast([0, 0, 0], [255, 255, 255]).toFixed(2)), 21.0);
-  const lcBow = apcaContrast([0, 0, 0], [255, 255, 255]);
-  const lcWob = apcaContrast([255, 255, 255], [0, 0, 0]);
-  const lcLow = Math.abs(apcaContrast([150, 150, 150], [170, 170, 170]));
-  assert.ok(lcBow >= 104 && lcBow <= 108, `Expected BoW Lc ~106, got ${lcBow}`);
-  assert.ok(lcWob <= -104 && lcWob >= -110, `Expected WoB Lc ~-108, got ${lcWob}`);
-  assert.ok(lcLow < 15, `Expected low contrast |Lc| < 15, got ${lcLow}`);
 
   const inv = clusterSignatures([
     { height: 40, radius: 8, fontSize: 14, borderWidth: 1, label: "Save" },
@@ -588,7 +581,8 @@ export async function runSelfTest({
     const btnOpChain = [{ bg: { r: 255, g: 255, b: 255, a: 1 }, op: 0.5 }];
     const c1Bg = compositeIsolatedChain(btnOpChain, darkCanvas);
     const c1Fg = compositeIsolatedChain(btnOpChain, darkCanvas, (n) => sourceOverRgba({ r: 11, g: 17, b: 27, a: 1 }, n.bg));
-    assert.ok(Math.abs(apcaContrast([c1Fg.r, c1Fg.g, c1Fg.b], [c1Bg.r, c1Bg.g, c1Bg.b])) < 45, "0.5 opacity button on #0b111b must fail APCA body/large contrast");
+    assert.deepEqual([Math.round(c1Bg.r), Math.round(c1Bg.g), Math.round(c1Bg.b)], [133, 136, 141], "0.5 opacity white button composites over #0b111b");
+    assert.deepEqual([Math.round(c1Fg.r), Math.round(c1Fg.g), Math.round(c1Fg.b)], [11, 17, 27], "0.5 opacity button text composites over #0b111b");
 
     const ancOpChain = [
       { bg: { r: 0, g: 0, b: 0, a: 1 }, op: 0.5 },
@@ -1578,7 +1572,6 @@ export async function runSelfTest({
         inlineHeightMismatches: [],
         axeViolations: [{ id: `rule${P}` }],
         rtlChecks: { passed: true },
-        apca: { minBodyLc: 60 },
         componentInventory: { buttons: { distinctSignatures: 1 } },
       };
       const i7Report = {
@@ -1593,7 +1586,7 @@ export async function runSelfTest({
             shell: { failures: [`shell${P}`] },
             interactions: { tabsTested: 0, disclosuresTested: 0, themeToggleTested: false, failures: [`ix${P}`] },
             screenshot: `shot${P}.png`,
-            pixelBehind: [{ label: `h1("Head${P}")`, ratio: 21, threshold: 3, apcaLc: 106, pass: true }],
+            pixelBehind: [{ label: `h1("Head${P}")`, ratio: 21, threshold: 3, pass: true }],
             checks: [i7Check],
           },
         ],
@@ -1613,7 +1606,7 @@ export async function runSelfTest({
       const i7Inspect = formatInspectTextLine({
         found: true,
         selector: `#x${P}`,
-        element: { tag: `b${P}`, typography: { fontSizePx: 16 }, colors: { wcagContrast: 4.5, apcaLc: 60 } },
+        element: { tag: `b${P}`, typography: { fontSizePx: 16 }, colors: { wcagContrast: 4.5, apcaLc: null } },
         hints: [],
       });
       assert.doesNotMatch(i7Inspect, ctlRe);
@@ -1962,18 +1955,13 @@ export async function runSelfTest({
       assert.equal(collected.includes(join(distDir, "broken.html")), false, "R155 collectHtmlFiles skips broken symlink");
     }
 
-    // R158: probePixelBehindElements gradient div/label/td/li/h4 coverage & disabled control exclusion from APCA textSamples
+    // R158: probePixelBehindElements gradient div/label/td/li/h4 coverage
     {
       const rtSelfSrc = readFileSync(rtSelfPath, "utf8");
       assert.match(
         rtSelfSrc,
         /(?:querySelectorAll|queryAllDeep)\("h1, h2, h3, h4, h5, h6, p, a, button, label, td, th, li, dt, dd, figcaption, blockquote, span, div, strong, em, small"\)/,
         "R158 probePixelBehindElements must include div, h4-h6, label, td, th, li, and phrasing elements"
-      );
-      assert.match(
-        rtSelfSrc,
-        /if\s*\(\s*textSamples\.length\s*>=\s*60\s*\|\|\s*!visible\(el\)\s*\|\|\s*isDisabledControl\(el\)\s*\)\s*continue;/,
-        "R158 APCA textSamples collector must exclude disabled controls and their descendants"
       );
       // Hardening: Chromium sandbox on by default (--no-sandbox / DSAF_NO_SANDBOX=1 opt out) and the navigation policy.
       {
@@ -2189,8 +2177,7 @@ export async function runSelfTest({
         if (!disMissingBrowser) {
           assert.equal(disRes.status, 0, `R158 disabled control must not fail runtime audit: ${disRes.stdout}\n${disRes.stderr}`);
           const disJson = JSON.parse(disRes.stdout);
-          assert.deepEqual(disJson.files?.[0]?.checks?.[0]?.apca?.lowWarnings, []);
-          assert.equal(disJson.files?.[0]?.checks?.[0]?.apca?.minBodyLc, null);
+          assert.equal(disJson.allPassed, true, "R158 disabled control must not produce runtime failures");
         }
 
         const containerToggleHtml = join(scratch, "r160-container-toggle.html");
@@ -2749,7 +2736,7 @@ export async function runSelfTest({
       assert.equal(inspReport.schema, "dsaf-inspect/1");
       assert.equal(inspReport.found, true);
       assert.ok(inspReport.element.colors.wcagContrast > 6);
-      assert.ok(inspReport.element.colors.apcaLc >= 60);
+      assert.equal(inspReport.element.colors.apcaLc, null, "apcaLc is deprecated and always null");
       assert.equal(inspReport.hints.length, 0);
 
       const missInsp = buildInspectReport({ found: false }, { selector: ".missing" });
@@ -3350,6 +3337,6 @@ export async function runSelfTest({
     rmSync(scratch, { recursive: true, force: true });
   }
 
-  console.log("AUDIT_RUNTIME_SELF_TEST_PASSED (APCA-W3 0.1.9 + WCAG 2.2 + keyboard map + Storybook + routes + CDP/RTL/320-1920 + N-of-1 + Wave2)");
+  console.log("AUDIT_RUNTIME_SELF_TEST_PASSED (WCAG 2.2 + keyboard map + Storybook + routes + CDP/RTL/320-1920 + N-of-1 + Wave2)");
   return 0;
 }

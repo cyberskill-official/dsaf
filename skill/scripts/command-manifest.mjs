@@ -113,12 +113,12 @@ export const CLI_COMMANDS = {
   },
   runtime: {
     script: "skill/scripts/audit-runtime.mjs",
-    desc: "Run live browser verification with Playwright: WCAG and APCA contrast, keyboard contracts, Storybook, screenshots, and interaction states",
+    desc: "Run live browser verification with Playwright: WCAG contrast, keyboard contracts, Storybook, screenshots, and interaction states",
   },
   inspect: {
     script: "skill/scripts/audit-runtime.mjs",
     defaultArgs: ["--inspect"],
-    desc: "Inspect a live element: box model, WCAG and APCA contrast, CSS custom properties, and ARIA state",
+    desc: "Inspect a live element: box model, WCAG contrast, CSS custom properties, and ARIA state",
   },
   scorecard: {
     script: "skill/scripts/compute-scorecard.mjs",
@@ -410,7 +410,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_design_md",
-    description: "Audit DESIGN.md YAML frontmatter tokens, alias resolution, WCAG 2.2 / APCA contrast pairs, and 7-section specification completeness.",
+    description: "Audit DESIGN.md YAML frontmatter tokens, alias resolution, WCAG 2.2 contrast pairs, and 7-section specification completeness.",
     inputSchema: {
       type: "object",
       properties: {
@@ -514,7 +514,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "dsaf_inspect",
-    description: "Live-inspect a DOM element (box model, typography, WCAG+APCA contrast, matched CSS custom properties, ARIA & focusability) from a sample snapshot or live target/Chrome DevTools Protocol endpoint.",
+    description: "Live-inspect a DOM element (box model, typography, WCAG contrast, matched CSS custom properties, ARIA & focusability) from a sample snapshot or live target/Chrome DevTools Protocol endpoint.",
     inputSchema: {
       type: "object",
       properties: {

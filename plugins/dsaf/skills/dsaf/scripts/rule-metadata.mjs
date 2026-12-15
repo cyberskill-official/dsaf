@@ -6,7 +6,7 @@
  *
  * basis:
  *   "wcag-failure"  violating the rule is a failure of a WCAG 2.2 Level A or AA success criterion
- *   "best-practice" accessibility/UX good practice that is NOT an A/AA failure (APG, AAA, APCA, heuristics)
+ *   "best-practice" accessibility/UX good practice that is NOT an A/AA failure (APG, AAA, heuristics)
  *   "design-system" token / design-system conformance or drift
  *   "engineering"   code hygiene, performance or build integrity
  *   "meta"          rules about dsaf itself (waivers, ignores, baselines, runtime plumbing)

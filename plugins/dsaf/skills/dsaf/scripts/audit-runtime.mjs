@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF — Runtime Browser, APCA-W3, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
+ * DSAF — Runtime Browser, Keyboard, CDP, WebKit, WCAG 2.2, Craft/Slop & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`), Chromium or WebKit, or attach via `--cdp`.
  */
@@ -203,7 +203,7 @@ export function computeImagePixelDiffRatio(imgA, imgB, channelThreshold = 16) {
   return { totalPixels, mismatchedPixels, diffPct, sizeMismatch: false };
 }
 
-/* ---------- Published APCA-W3 0.1.9 & WCAG 2.2 Pure Math ---------- */
+/* ---------- WCAG 2.2 Contrast Pure Math ---------- */
 
 export function wcagLuminance([r, g, b]) {
   const f = (v) => {
@@ -217,44 +217,6 @@ export function wcagContrast(rgb1, rgb2) {
   const l1 = wcagLuminance(rgb1);
   const l2 = wcagLuminance(rgb2);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
-
-export function apcaContrast(textRgb, bgRgb) {
-  const k = {
-    mainTRC: 2.4,
-    Rco: 0.2126729,
-    Gco: 0.7151522,
-    Bco: 0.072175,
-    normBG: 0.56,
-    normTXT: 0.57,
-    revTXT: 0.62,
-    revBG: 0.65,
-    blkThrs: 0.022,
-    blkClmp: 1.414,
-    scaleBoW: 1.14,
-    loBoWoffset: 0.027,
-    scaleWoB: 1.14,
-    loWoBoffset: 0.027,
-    loClip: 0.1,
-    deltaYmin: 0.0005,
-  };
-  const y = ([r, g, b]) => {
-    let val = Math.pow(r / 255, k.mainTRC) * k.Rco + Math.pow(g / 255, k.mainTRC) * k.Gco + Math.pow(b / 255, k.mainTRC) * k.Bco;
-    if (val < k.blkThrs) val += Math.pow(k.blkThrs - val, k.blkClmp);
-    return val;
-  };
-  const yT = y(textRgb);
-  const yB = y(bgRgb);
-  if (Math.abs(yT - yB) < k.deltaYmin) return 0;
-  let out = 0;
-  if (yB > yT) {
-    const sapc = (Math.pow(yB, k.normBG) - Math.pow(yT, k.normTXT)) * k.scaleBoW;
-    out = sapc < k.loClip ? 0 : sapc < k.loBoWoffset ? sapc - (sapc * k.loBoWoffset) / k.loClip : sapc - k.loBoWoffset;
-  } else {
-    const sapc = (Math.pow(yB, k.revBG) - Math.pow(yT, k.revTXT)) * k.scaleWoB;
-    out = sapc > -k.loClip ? 0 : sapc > -k.loWoBoffset ? sapc - (sapc * k.loWoBoffset) / k.loClip : sapc + k.loWoBoffset;
-  }
-  return Math.round(out * 100);
 }
 
 /* ---------- Pure Zero-Dep OKLab & Machado 2009 CVD Math ---------- */
@@ -2933,10 +2895,9 @@ async function probePixelBehindElements(page) {
       const effFg = resolvePixelBehindFg(t, medianBg);
 
       const ratio = Number(wcagContrast(effFg, medianBg).toFixed(2));
-      const apcaLc = apcaContrast(effFg, medianBg);
       const isLarge = t.fontSize >= 24 || (t.fontSize >= 18.66 && t.fontWeight >= 700);
       const threshold = isLarge ? 3.0 : 4.5;
-      results.push({ label: t.label, fg: effFg, medianBg, ratio, threshold, apcaLc, pass: ratio >= threshold });
+      results.push({ label: t.label, fg: effFg, medianBg, ratio, threshold, pass: ratio >= threshold });
     }
   } finally {
     await page.evaluate(() => {
@@ -3964,7 +3925,7 @@ export function mergeStateFindings(list) {
   return [...byKey.values()];
 }
 
-async function auditGeometryApcaInventoryAndSlop(page, isMobile, readOnly = false) {
+async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
   const raw = await page.evaluate((mobile) => {
     // Shortest stable CSS path for a finding: #id when unique, else tag:nth-of-type chain (max 5 levels).
     const selOf = (el) => {
@@ -4632,31 +4593,8 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile, readOnly = fals
       }
     }
 
-    // Collect visible text samples for APCA-W3 evaluation in Node
     const hasDirectTextNode = (el) =>
       Array.from(el?.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || "").trim().length > 0);
-    const textSamples = [];
-    for (const el of queryAllDeep("h1, h2, h3, p, a, button, label, td, li, span")) {
-      if (textSamples.length >= 60 || !visible(el) || isDisabledControl(el)) continue;
-      if (!hasDirectTextNode(el)) continue;
-      const cs = getComputedStyle(el);
-      const effOp = effectiveOpacity(el);
-      const rawTextFill = (cs.webkitTextFillColor || cs.getPropertyValue("-webkit-text-fill-color") || "").trim();
-      const fg = (rawTextFill && parseColorToRgba(rawTextFill)) || parseColorToRgba(cs.color);
-      if (!fg || fg.a === 0 || effOp <= 0) continue;
-      const elChain = buildChain(el);
-      if (hasVisibleComplex(elChain, elChain.length - 1)) continue;
-      const bg = resolveIsolated(elChain, canvasBase);
-      const effFg = resolveIsolated(elChain, canvasBase, (n) => sourceOver(fg, n.bg));
-      const fs = parseFloat(cs.fontSize) || 16;
-      const fw = parseInt(cs.fontWeight, 10) || 400;
-      textSamples.push({
-        label: `${el.tagName.toLowerCase()}("${(el.textContent || "").trim().slice(0, 24)}")`,
-        fg: [Math.round(effFg.r), Math.round(effFg.g), Math.round(effFg.b)],
-        bg: [Math.round(bg.r), Math.round(bg.g), Math.round(bg.b)],
-        isLarge: fs >= 24 || (fs >= 18.66 && fw >= 700),
-      });
-    }
 
     const focusLeaks = [];
     const leakedNodes = new Set();
@@ -5401,7 +5339,6 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile, readOnly = fals
       focusableControls,
       buttonShapes,
       inputShapes,
-      textSamples,
     };
   }, isMobile);
 
@@ -5429,21 +5366,7 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile, readOnly = fals
     if (stays) raw.focusLeaks = raw.focusLeaks.filter((_, i) => stays[i]);
   }
 
-  // Compute real APCA-W3 Lc, keyboard map, RTL diagnostics, and N-of-1 clusters cleanly in Node
-  let minApcaBodyLc = null;
-  let minApcaLargeLc = null;
-  const apcaLowWarnings = [];
-  for (const s of raw.textSamples) {
-    const absLc = Math.abs(apcaContrast(s.fg, s.bg));
-    if (s.isLarge) {
-      minApcaLargeLc = minApcaLargeLc === null ? absLc : Math.min(minApcaLargeLc, absLc);
-      if (absLc < 45) apcaLowWarnings.push({ label: s.label, lc: absLc, target: 45 });
-    } else {
-      minApcaBodyLc = minApcaBodyLc === null ? absLc : Math.min(minApcaBodyLc, absLc);
-      if (absLc < 60) apcaLowWarnings.push({ label: s.label, lc: absLc, target: 60 });
-    }
-  }
-
+  // Compute keyboard map, RTL diagnostics, and N-of-1 clusters cleanly in Node
   const smallTargetsAnnotated = raw.smallTargets;
   const rtlChecks = evaluateRtlDiagnostics(raw.rtlSnapshot);
   const layoutHealth = evaluateLayoutHealth({
@@ -5476,7 +5399,6 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile, readOnly = fals
     coveredText: raw.coveredText,
     rtlChecks,
     keyboardMap: summarizeKeyboardAccessibility(raw.focusableControls),
-    apca: { minBodyLc: minApcaBodyLc, minLargeLc: minApcaLargeLc, lowWarnings: apcaLowWarnings.slice(0, 8) },
     componentInventory: {
       buttons: clusterSignatures(raw.buttonShapes),
       inputs: clusterSignatures(raw.inputShapes),
@@ -9900,7 +9822,7 @@ export function buildInteractiveInspectOverlaySource() {
     host.setAttribute(ATTR, "1");
     host.style.cssText = "position:fixed;bottom:16px;right:16px;z-index:2147483647;font-family:ui-sans-serif,system-ui,sans-serif;";
     const shadow = host.attachShadow({ mode: "open" });
-    shadow.innerHTML = '<style>:host{all:initial} .hud{width:340px;max-width:92vw;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px rgba(0,0,0,0.45);font:12px/1.45 ui-sans-serif,system-ui,sans-serif} .hdr{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:8px} button{background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:11px} textarea{width:100%;box-sizing:border-box;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px;font:11px ui-monospace,monospace;margin:6px 0} .meta{font:11px ui-monospace,monospace;color:#cbd5e1;white-space:pre-wrap;margin-top:6px}</style><div class="hud"><div class="hdr"><span>DSAF Live Inspect (Click Element)</span><button type="button" id="dsaf-hud-close">Close</button></div><div id="dsaf-hud-target" class="meta">Click any visible element to inspect WCAG/APCA contrast and tokens. Press Escape to close.</div><textarea id="dsaf-hud-patch" rows="2" placeholder="color: #0f172a; background-color: #ffffff"></textarea><button type="button" id="dsaf-hud-apply">Preview Patch (Non-Destructive)</button></div>';
+    shadow.innerHTML = '<style>:host{all:initial} .hud{width:340px;max-width:92vw;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px rgba(0,0,0,0.45);font:12px/1.45 ui-sans-serif,system-ui,sans-serif} .hdr{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:8px} button{background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:11px} textarea{width:100%;box-sizing:border-box;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px;font:11px ui-monospace,monospace;margin:6px 0} .meta{font:11px ui-monospace,monospace;color:#cbd5e1;white-space:pre-wrap;margin-top:6px}</style><div class="hud"><div class="hdr"><span>DSAF Live Inspect (Click Element)</span><button type="button" id="dsaf-hud-close">Close</button></div><div id="dsaf-hud-target" class="meta">Click any visible element to inspect WCAG contrast and tokens. Press Escape to close.</div><textarea id="dsaf-hud-patch" rows="2" placeholder="color: #0f172a; background-color: #ffffff"></textarea><button type="button" id="dsaf-hud-apply">Preview Patch (Non-Destructive)</button></div>';
     let selectedEl = null;
     let origStyle = null;
     const out = shadow.getElementById("dsaf-hud-target");
@@ -9958,7 +9880,7 @@ export function buildInteractiveInspectOverlaySource() {
 
 /**
  * Pure Dev Live-Inspect formatter (`dsaf-inspect/1`), enriching box, typography,
- * computed WCAG/APCA contrast, CSS custom properties, and accessibility hints,
+ * computed WCAG contrast, CSS custom properties, and accessibility hints,
  * plus optional non-destructive `--patch` before/after comparison.
  */
 export function buildInspectReport(rawSample = {}, opts = {}) {
@@ -9980,7 +9902,6 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   const fg = Array.isArray(s.fgRgb) && s.fgRgb.length >= 3 ? s.fgRgb : null;
   const bg = Array.isArray(s.bgRgb) && s.bgRgb.length >= 3 ? s.bgRgb : null;
   const contrastRatio = fg && bg ? Number(wcagContrast(fg, bg).toFixed(2)) : null;
-  const apcaLc = fg && bg ? Math.round(Math.abs(apcaContrast(fg, bg))) : null;
   const fs = Number(s.fontSizePx) || 0;
   const lh = Number(s.lineHeightPx) || 0;
   const isLargeText = fs >= 24 || (fs >= 18.66 && Number(s.fontWeight || 400) >= 700);
@@ -10004,14 +9925,11 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
     const parsedDecls = opts.patch ? parseCssPatchDeclarations(opts.patch) : [];
     const beforeWcag = contrastRatio;
     const afterWcag = afterRep.element?.colors?.wcagContrast ?? null;
-    const beforeLc = apcaLc;
-    const afterLc = afterRep.element?.colors?.apcaLc ?? null;
     patchPreview = {
       nonDestructive: true,
       declarations: parsedDecls,
       before: {
         wcagContrast: beforeWcag,
-        apcaLc: beforeLc,
         fontSizePx: fs || null,
         lineHeightPx: lh || null,
         bbox: s.bbox || null,
@@ -10019,7 +9937,6 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       },
       after: {
         wcagContrast: afterWcag,
-        apcaLc: afterLc,
         fontSizePx: afterRep.element?.typography?.fontSizePx ?? null,
         lineHeightPx: afterRep.element?.typography?.lineHeightPx ?? null,
         bbox: afterRep.element?.bbox || null,
@@ -10028,7 +9945,6 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
       delta: {
         wcagContrast:
           beforeWcag !== null && afterWcag !== null ? Number((afterWcag - beforeWcag).toFixed(2)) : null,
-        apcaLc: beforeLc !== null && afterLc !== null ? afterLc - beforeLc : null,
         hintsResolved: Math.max(0, hints.length - afterRep.hints.length),
         hintsRemaining: afterRep.hints.length,
       },
@@ -10058,7 +9974,8 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
         color: s.color || null,
         backgroundColor: s.backgroundColor || null,
         wcagContrast: contrastRatio,
-        apcaLc,
+        // Deprecated in dsaf-inspect/1: APCA is no longer computed; kept null until the next schema major removes the key.
+        apcaLc: null,
       },
       cssCustomProperties: s.cssCustomProperties || {},
       ariaStates: s.ariaStates || {},
@@ -11951,7 +11868,6 @@ async function runSelfTest() {
   }
   return selfTest.runSelfTest({
     RUNTIME_MODULE_URL: import.meta.url,
-    apcaContrast,
     auditDisabledHoverViaCdp,
     buildInspectReport,
     buildInteractiveInspectOverlaySource,
@@ -13213,7 +13129,7 @@ async function main() {
           }
           await waitForSettled(page, 150);
 
-          const geom = await auditGeometryApcaInventoryAndSlop(page, m.isMobile, isCdpAttached);
+          const geom = await auditGeometryInventoryAndSlop(page, m.isMobile, isCdpAttached);
           const hoverFails = m.isMobile || isCdpAttached || m.action ? [] : await auditFilledButtonHoverContrast(page);
           let axeViolations = [];
           let axeIncomplete = [];
@@ -13998,7 +13914,7 @@ export function formatInspectTextLine(inspRes) {
     ? ` patchDeltaWCAG=${inspRes.patchPreview.delta.wcagContrast >= 0 ? "+" : ""}${inspRes.patchPreview.delta.wcagContrast}`
     : "";
   return escCtl(
-    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 apcaLc=${inspRes.element.colors.apcaLc ?? "n/a"} hints=${inspRes.hints.length}${patchNote}`
+    `DSAF INSPECT ${escCtl(inspRes.selector)}: <${escCtl(inspRes.element.tag)}> font=${inspRes.element.typography.fontSizePx}px contrast=${inspRes.element.colors.wcagContrast ?? "n/a"}:1 hints=${inspRes.hints.length}${patchNote}`
   );
 }
 
@@ -14023,11 +13939,11 @@ export function formatRuntimeTextLines(report) {
     if (f.craftQuality || f.slopScore) out.push(`  craft: floor=${f.craftQuality?.floorPassed ? "PASS" : "FAIL"} slopScore=${f.slopScore?.slopScore ?? 0}(${f.slopScore?.grade ?? "A"})`);
     if (f.brandDrift) out.push(`  brandDrift: ${f.brandDrift.passed ? "PASS" : "FAIL"} (score=${f.brandDrift.brandScore}, drifts=${f.brandDrift.drifts?.length ?? 0})`);
     for (const pb of f.pixelBehind) {
-      out.push(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1, Lc=${pb.apcaLc}) ${pb.pass ? "PASS" : "FAIL"}`);
+      out.push(`  pixelBehind ${escCtl(pb.label)}: ${pb.ratio}:1 (min ${pb.threshold}:1) ${pb.pass ? "PASS" : "FAIL"}`);
     }
     for (const c of f.checks) {
       out.push(
-        `  [${escCtl(c.state)}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | apcaBodyMin=${c.apca.minBodyLc ?? "n/a"} btnSigs=${c.componentInventory.buttons.distinctSignatures}`
+        `  [${escCtl(c.state)}] ${c.passed ? "PASS" : "FAIL"} | overflow=${c.docOverflow}/${c.bodyOverflow} child=${c.childOverflows.length} small24=${c.smallTargets.length} small44=${c.smallTargets44?.length ?? c.smallTargets.length} clip=${c.clippedTargets.length}${c.clippedTargets.length ? `(${c.clippedTargets.map((t) => escCtl(t.text)).join(",")})` : ""} hdrBloat=${c.headerBloat ? c.headerBloat.height + "px" : 0} badges=${c.crushedBadges?.length || 0} clipTbl=${c.clippedTables?.length || 0} tblHdr=${c.tableHeaderFails?.length || 0} borders=${c.borderFails.length} hover=${c.hoverFails.length} covered=${c.coveredText.length} leaks=${c.focusLeaks.length} tab=${c.keyboardMap.tabbableCount}(+${c.keyboardMap.positiveTabindexCount}/un=${c.keyboardMap.unnamedInteractiveCount}) slop=${c.badTransitions.length + c.hiddenAtRest.length + c.inlineHeightMismatches.length} axe=${c.axeViolations.length}${c.axeViolations.length ? `(${c.axeViolations.map((v) => escCtl(v.id)).join(",")})` : ""} rtl=${c.rtlChecks?.passed === false ? `FAIL(${[c.rtlChecks.missingDirRtl ? "missing dir=rtl" : "", c.rtlChecks.arabicLetterSpacingViolations ? `letterSpacing=${c.rtlChecks.arabicLetterSpacingViolations}` : "", c.rtlChecks.physicalLeftAlignViolations ? `leftAlign=${c.rtlChecks.physicalLeftAlignViolations}` : ""].filter(Boolean).join(",")})` : "ok"} | btnSigs=${c.componentInventory.buttons.distinctSignatures}`
       );
     }
   }

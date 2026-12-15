@@ -7549,7 +7549,7 @@ export function runSelfTest({
         selector: "button",
         found: true,
         url: "http://127.0.0.1/",
-        element: { tag: "button", role: "button", accessibleName: "Save", focusable: true, bbox: { width: 80, height: 36 }, typography: { fontFamily: "Inter", fontSizePx: 14 }, colors: { wcagContrast: 7.1, apcaLc: 82, color: "#fff", backgroundColor: "#1d4ed8" }, cssCustomProperties: { "--bg": "#1d4ed8" } },
+        element: { tag: "button", role: "button", accessibleName: "Save", focusable: true, bbox: { width: 80, height: 36 }, typography: { fontFamily: "Inter", fontSizePx: 14 }, colors: { wcagContrast: 7.1, apcaLc: null, color: "#fff", backgroundColor: "#1d4ed8" }, cssCustomProperties: { "--bg": "#1d4ed8" } },
         hints: ["OK"],
       });
       assert.match(inspDense, /^INSPECT\|selector=button\|found=true/m);

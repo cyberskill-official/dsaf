@@ -43,7 +43,7 @@
         },
         {
           "id": "P3",
-          "name": "Color, WCAG & APCA (Hard Floor)",
+          "name": "Color & WCAG (Hard Floor)",
           "weight": 18,
           "scored_criteria": 2,
           "total_criteria": 2,
@@ -180,7 +180,7 @@
         },
         {
           "id": "P3",
-          "name": "Color, WCAG & APCA (Hard Floor)",
+          "name": "Color & WCAG (Hard Floor)",
           "weight": 18,
           "scored_criteria": 2,
           "total_criteria": 2,
@@ -317,7 +317,7 @@
         },
         {
           "id": "P3",
-          "name": "Color, WCAG & APCA (Hard Floor)",
+          "name": "Color & WCAG (Hard Floor)",
           "weight": 18,
           "scored_criteria": 2,
           "total_criteria": 2,

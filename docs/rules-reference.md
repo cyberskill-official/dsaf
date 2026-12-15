@@ -59,7 +59,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/design-md-contrast-fail`](#design-md-contrast-fail) | `error` | `design-md` | `always` | DESIGN.md semantic color pair fails WCAG 2.2 AA contrast. **Fix:** Fix DESIGN.md token contrast pairs so body text >= 4.5:1 and large/UI pairs >= 3.0:1 in Light and Dark modes. |
 | [`dsaf/design-md-invalid-color`](#design-md-invalid-color) | `error` | `design-md` | `always` | DESIGN.md color value cannot be parsed as a color. **Fix:** Use a quoted 3/4/6/8-digit hex such as "#1d4ed8", a CSS color function (rgb(), hsl(), oklch() ...), a named color, or a {colors.x} reference. |
 | [`dsaf/dtcg-circular-ref`](#dtcg-circular-ref) | `error` | `tokens`, `design-md` | `always` | Circular DTCG token reference detected. **Fix:** Break alias/$ref cycles in your W3C DTCG token graph. |
-| [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60). |
+| [`dsaf/dtcg-contrast-fail`](#dtcg-contrast-fail) | `error` | `tokens` | `always` | Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1). **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1. |
 | [`dsaf/dtcg-invalid-color`](#dtcg-invalid-color) | `error` | `tokens` | `always` | DTCG color token value cannot be parsed as a color. **Fix:** Use a 3/4/6/8-digit hex or valid CSS color string, or a DTCG color object with a known colorSpace, 3 numeric components, alpha 0-1 and an optional 6-digit hex. |
 | [`dsaf/dtcg-invalid-composite`](#dtcg-invalid-composite) | `error` | `tokens` | `always` | DTCG composite token has a missing or wrongly typed sub-value. **Fix:** Give shadow, border, transition, typography, gradient and strokeStyle tokens every required sub-value, each a valid value of its type or an alias to a token of that type. |
 | [`dsaf/dtcg-invalid-dimension`](#dtcg-invalid-dimension) | `error` | `tokens` | `always` | DTCG dimension token value is not a dimension. **Fix:** Use a number with a unit ("16px", "1rem"), 0, or a DTCG dimension object { value: &lt;number>, unit: "px" \| "rem" }. |
@@ -78,7 +78,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/regression-detected`](#regression-detected) | `error` | `config` | `always` | Audit scorecard regressed against baseline. **Fix:** Resolve scorecard or floor regressions reported in audit-diff before merging. |
 | [`dsaf/rsc-barrel-use-client`](#rsc-barrel-use-client) | `error` | `jsx` | `modeS` | Mode S barrel index re-exports multiple modules with a blanket 'use client' directive, breaking RSC tree-shaking. **Fix:** Move 'use client' directives into individual client leaf components instead of package/folder index barrels. |
 | [`dsaf/runtime-broken-image`](#runtime-broken-image) | `error` | `jsx`, `html` | `always` | Visible image failed to load (naturalWidth === 0). **Fix:** Fix broken asset path/URL or provide valid fallback media so naturalWidth > 0. |
-| [`dsaf/runtime-check-failed`](#runtime-check-failed) | `error` | `jsx`, `html` | `always` | Live runtime accessibility, layout, or contrast check failed. **Fix:** Inspect Playwright runtime output (APCA/WCAG, overflow, hit areas, axe-core) and fix Floor failures. |
+| [`dsaf/runtime-check-failed`](#runtime-check-failed) | `error` | `jsx`, `html` | `always` | Live runtime accessibility, layout, or contrast check failed. **Fix:** Inspect Playwright runtime output (WCAG contrast, overflow, hit areas, axe-core) and fix Floor failures. |
 | [`dsaf/runtime-contrast`](#runtime-contrast) | `error` | `jsx`, `html` | `always` | Rendered text or control boundary fails WCAG contrast. **Fix:** Raise text contrast to 4.5:1 (3:1 large text) and form control boundaries (input, select, textarea) to 3:1 against their rendered background (low-contrast borders on text-labeled buttons and links are reported at Finish tier as non-blocking advice). |
 | [`dsaf/runtime-covered-text`](#runtime-covered-text) | `error` | `jsx`, `html` | `always` | Rendered text is covered by another element. **Fix:** Fix stacking or layout so no element paints over readable text. |
 | [`dsaf/runtime-disabled-hover`](#runtime-disabled-hover) | `error` | `jsx`, `html` | `always` | Disabled interactive control mutates painted styles under forced :hover. **Fix:** Ensure disabled controls emit zero visual paint changes on hover via :not(:disabled):not([aria-disabled='true']). |
@@ -3051,7 +3051,7 @@ Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).
 - **Success criteria:** WCAG 2.2 1.4.3 (Level AA)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** Text drawn with this semantic text/surface token pair is below 4.5:1, so low-vision users cannot read it wherever the pair is used.
-- **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1 (APCA Lc >= 60).
+- **Fix:** Adjust light/dark semantic token contrast to >= 4.5:1.
 - **Configure:** `"rules": { "dsaf/dtcg-contrast-fail": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
@@ -4546,7 +4546,7 @@ Live runtime accessibility, layout, or contrast check failed.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** no
 - **Why:** An aggregate runtime probe failed, so the page has at least one live defect that the static rules could not attribute to a specific rule id.
-- **Fix:** Inspect Playwright runtime output (APCA/WCAG, overflow, hit areas, axe-core) and fix Floor failures.
+- **Fix:** Inspect Playwright runtime output (WCAG contrast, overflow, hit areas, axe-core) and fix Floor failures.
 - **Configure:** `"rules": { "dsaf/runtime-check-failed": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** cannot be waived (it reports on the tool or on waivers).
 
