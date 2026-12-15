@@ -1,0 +1,4 @@
+/* theme.ts only sets --accent-strong (an object key); nothing reads it. */
+:root {
+  --accent-strong: #0055ff;
+}

@@ -1,0 +1,7 @@
+/* Button.tsx reads the size scale through a name built at runtime: var(--button-height-${size}). */
+.root {
+  --button-height-sm: 30px;
+  --button-height-md: 36px;
+  --button-height: var(--button-height-sm);
+  height: var(--button-height);
+}
