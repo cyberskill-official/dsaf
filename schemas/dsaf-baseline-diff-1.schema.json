@@ -33,7 +33,7 @@
     },
     "baselineMismatch": {
       "type": "object",
-      "description": "Optional (0.19+). Present only when the baseline was written by another major.minor tool version, gate profile or rule set than this run uses; one entry per differing aspect. Information only: it never changes a count, `passed` or the exit code.",
+      "description": "Optional (2026.12+). Present only when the baseline was written by another major.minor tool version, gate profile or rule set than this run uses; one entry per differing aspect. Information only: it never changes a count, `passed` or the exit code.",
       "properties": {
         "toolVersion": {
           "type": "object",

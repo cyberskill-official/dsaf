@@ -81,7 +81,7 @@ function stripYamlTrailingComment(raw) {
       if (i === 0) return "";
       if (/\s/.test(s[i - 1])) {
         const rest = s.slice(i);
-        const hexLead = /^#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?=$|\s)/.exec(rest);
+        const hexLead = /^#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?=$|[\s,}\]])/.exec(rest);
         if (hexLead) {
           i += hexLead[0].length - 1;
           continue;
@@ -95,8 +95,15 @@ function stripYamlTrailingComment(raw) {
 
 function unquoteYamlKey(rawKey) {
   const t = String(rawKey || "").trim();
-  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
-    return t.slice(1, -1);
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    try {
+      return JSON.parse(t);
+    } catch {
+      return t.slice(1, -1).replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    }
+  }
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
+    return t.slice(1, -1).replace(/''/g, "'");
   }
   return t;
 }
@@ -137,7 +144,7 @@ function splitYamlTopLevel(str, sepChar = ",") {
       cur += ch;
     }
   }
-  if (cur.trim().length > 0 || parts.length > 0) parts.push(cur);
+  if (cur.trim().length > 0) parts.push(cur);
   return parts;
 }
 
@@ -165,7 +172,7 @@ function findYamlColonIndex(line) {
     } else if (ch === "}" || ch === "]") {
       depth = Math.max(0, depth - 1);
     } else if (ch === ":" && depth === 0) {
-      if (i + 1 === line.length || /\s/.test(line[i + 1])) return i;
+      if (i + 1 === line.length || /\s/.test(line[i + 1]) || (i > 0 && (line[i - 1] === '"' || line[i - 1] === "'"))) return i;
     }
   }
   return -1;
@@ -206,8 +213,14 @@ function parseYamlScalar(rawVal, depth = 0, dup = null) {
       const k = unquoteYamlKey(item.slice(0, cIdx));
       if (!k || DANGEROUS_KEYS.has(k)) continue;
       const kPath = dup ? `${dup.path}.${k}` : "";
+      const rawItemVal = item.slice(cIdx + 1).trim();
       if (dup && hasOwn(out, k)) dup.out.push({ path: kPath, key: k, line: dup.line, firstLine: dup.line });
-      out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1, dup ? { ...dup, path: kPath } : null);
+      if (dup?.unquotedHex && UNQUOTED_HEX_VALUE_RE.test(rawItemVal)) {
+        dup.unquotedHex.push({ path: kPath, pathParts: [...(dup.pathParts || []), k], line: dup.line, value: rawItemVal });
+        out[k] = "";
+      } else {
+        out[k] = parseYamlScalar(item.slice(cIdx + 1), depth + 1, dup ? { ...dup, path: kPath, pathParts: [...(dup.pathParts || []), k] } : null);
+      }
     }
     return out;
   }
@@ -246,12 +259,49 @@ function parseYamlLines(lines, startLineOffset = 2) {
   // empty; the value stays empty here and parseDesignMd reads it as the color where a color is expected.
   const unquotedHex = [];
 
+  const BLOCK_SCALAR_RE = /^[|>](?:[+-]?\d+|\d*[+-]?)$/;
+  function isUnclosedFlow(str) {
+    const t = String(str || "").trimStart();
+    if (!t.startsWith("[") && !t.startsWith("{")) return false;
+    let q = null;
+    let depth = 0;
+    for (let k = 0; k < t.length; k++) {
+      const ch = t[k];
+      if (q) {
+        if (q === '"' && ch === "\\" && k + 1 < t.length) {
+          k++;
+          continue;
+        }
+        if (q === "'" && ch === "'" && t[k + 1] === "'") {
+          k++;
+          continue;
+        }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "[" || ch === "{") depth++;
+      else if (ch === "]" || ch === "}") depth--;
+    }
+    return depth > 0;
+  }
+  function collectMultilineFlow(idx, valRaw) {
+    let combined = valRaw;
+    let nextIdx = idx + 1;
+    while (isUnclosedFlow(combined) && nextIdx < entries.length) {
+      combined += " " + entries[nextIdx].text;
+      nextIdx++;
+    }
+    return { val: combined, nextIdx };
+  }
   function parseBlockScalar(idx, parentIndent, style) {
     const startRawLine = entries[idx]?.rawLine || "";
     const fold = style.startsWith(">");
-    const chomp = style.endsWith("-") ? "strip" : style.endsWith("+") ? "keep" : "clip";
+    const chomp = style.includes("-") ? "strip" : style.includes("+") ? "keep" : "clip";
+    const indMatch = /(\d+)/.exec(style);
+    const explicitDelta = indMatch ? Number.parseInt(indMatch[1], 10) : 0;
     const blockLines = [];
-    let blockIndent = null;
+    let blockIndent = explicitDelta > 0 ? parentIndent + explicitDelta : null;
     // Scan directly from original lines starting right after entries[idx].lineNo
     const startOrigIdx = entries[idx].lineNo - startLineOffset + 1;
     let lastOrigUsed = startOrigIdx - 1;
@@ -274,8 +324,28 @@ function parseYamlLines(lines, startLineOffset = 2) {
     while (chomp !== "keep" && blockLines.length > 0 && blockLines[blockLines.length - 1] === "") {
       blockLines.pop();
     }
-    let joined = fold ? blockLines.join(" ").replace(/\s+/g, " ").trim() : blockLines.join("\n");
-    if (chomp === "clip" && joined && !joined.endsWith("\n")) joined += "\n";
+    let joined;
+    if (fold) {
+      const paras = [];
+      let curPara = [];
+      for (const bl of blockLines) {
+        if (bl === "") {
+          if (curPara.length > 0) {
+            paras.push(curPara.join(" ").replace(/[ \t]+/g, " ").trim());
+            curPara = [];
+          } else if (paras.length > 0) {
+            paras.push("");
+          }
+        } else {
+          curPara.push(bl.trim());
+        }
+      }
+      if (curPara.length > 0) paras.push(curPara.join(" ").replace(/[ \t]+/g, " ").trim());
+      joined = paras.join("\n\n");
+    } else {
+      joined = blockLines.join("\n");
+    }
+    if (chomp === "keep") return { value: joined ? joined + "\n" : "\n".repeat(Math.max(1, blockLines.length)), nextIdx, startRawLine };
     return { value: fold ? joined.trim() : joined.replace(/\n$/, ""), nextIdx, startRawLine };
   }
 
@@ -342,10 +412,18 @@ function parseYamlLines(lines, startLineOffset = 2) {
             if (k && !DANGEROUS_KEYS.has(k)) obj[k] = {};
             i++;
           }
+        } else if (BLOCK_SCALAR_RE.test(valRaw)) {
+          const bs = parseBlockScalar(i, ent.indent, valRaw);
+          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = bs.value;
+          i = bs.nextIdx;
         } else {
-          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(valRaw, 0, { path: `${itemPath}.${k}`, line: ent.lineNo, out: duplicateKeys });
-          if (k && !DANGEROUS_KEYS.has(k) && UNQUOTED_HEX_VALUE_RE.test(valRaw)) unquotedHex.push({ path: `${itemPath}.${k}`, line: ent.lineNo, value: valRaw });
-          i++;
+          const flow = collectMultilineFlow(i, valRaw);
+          const scalarCtx = { path: `${itemPath}.${k}`, line: ent.lineNo, out: duplicateKeys, unquotedHex };
+          if (k && !DANGEROUS_KEYS.has(k)) obj[k] = parseYamlScalar(flow.val, 0, scalarCtx);
+          if (k && !DANGEROUS_KEYS.has(k) && UNQUOTED_HEX_VALUE_RE.test(flow.val)) {
+            unquotedHex.push({ path: `${itemPath}.${k}`, line: ent.lineNo, value: flow.val });
+          }
+          i = flow.nextIdx;
         }
         if (i < entries.length && entries[i].indent >= seqIndent + 2 && !entries[i].text.startsWith("- ")) {
           const restMap = parseMapping(i, entries[i].indent, itemPath, depth + 1, itemSeen);
@@ -358,14 +436,16 @@ function parseYamlLines(lines, startLineOffset = 2) {
         }
         arr.push(obj);
       } else {
-        arr.push(parseYamlScalar(afterDash));
-        i++;
+        const flow = collectMultilineFlow(i, afterDash);
+        if (UNQUOTED_HEX_VALUE_RE.test(flow.val)) arr.push(flow.val);
+        else arr.push(parseYamlScalar(flow.val, 0, { path: `${pathPrefix}[${arr.length}]`, line: ent.lineNo, out: duplicateKeys, unquotedHex }));
+        i = flow.nextIdx;
       }
     }
     return { value: arr, nextIdx: i };
   }
 
-  function parseMapping(idx, mapIndent, pathPrefix, depth = 0, seenInit = null) {
+  function parseMapping(idx, mapIndent, pathPrefix, depth = 0, seenInit = null, pathPartsInit = null) {
     if (depth > MAX_YAML_DEPTH) {
       let skipIdx = idx;
       while (skipIdx < entries.length && entries[skipIdx].indent >= mapIndent) skipIdx++;
@@ -373,6 +453,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
     }
     const obj = {};
     const seen = seenInit || new Map();
+    const prefixParts = pathPartsInit || (pathPrefix ? pathPrefix.split(".") : []);
     let i = idx;
     while (i < entries.length) {
       const ent = entries[i];
@@ -390,18 +471,23 @@ function parseYamlLines(lines, startLineOffset = 2) {
       const key = unquoteYamlKey(ent.text.slice(0, cIdx));
       const valRaw = ent.text.slice(cIdx + 1).trim();
       const childPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+      const childParts = key ? [...prefixParts, key] : prefixParts;
       if (key && !DANGEROUS_KEYS.has(key)) {
         if (seen.has(key)) duplicateKeys.push({ path: childPath, key, line: ent.lineNo, firstLine: seen.get(key) });
         else seen.set(key, ent.lineNo);
         keyLineMap.set(childPath, ent.lineNo);
       }
-      if (/^[|>][+-]?$/.test(valRaw)) {
+      if (BLOCK_SCALAR_RE.test(valRaw)) {
         const bs = parseBlockScalar(i, ent.indent, valRaw);
         if (key && !DANGEROUS_KEYS.has(key)) obj[key] = bs.value;
         i = bs.nextIdx;
       } else if (!valRaw) {
         if (i + 1 < entries.length && entries[i + 1].indent > ent.indent) {
-          const child = parseNode(i + 1, ent.indent + 1, childPath, depth + 1);
+          const nextEnt = entries[i + 1];
+          const child =
+            nextEnt.text.startsWith("- ") || nextEnt.text === "-"
+              ? parseNode(i + 1, ent.indent + 1, childPath, depth + 1)
+              : parseMapping(i + 1, nextEnt.indent, childPath, depth + 1, null, childParts);
           if (key && !DANGEROUS_KEYS.has(key)) obj[key] = child.value;
           i = child.nextIdx;
         } else {
@@ -409,9 +495,13 @@ function parseYamlLines(lines, startLineOffset = 2) {
           i++;
         }
       } else {
-        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(valRaw, 0, { path: childPath, line: ent.lineNo, out: duplicateKeys });
-        if (key && !DANGEROUS_KEYS.has(key) && UNQUOTED_HEX_VALUE_RE.test(valRaw)) unquotedHex.push({ path: childPath, line: ent.lineNo, value: valRaw });
-        i++;
+        const flow = collectMultilineFlow(i, valRaw);
+        const scalarCtx = { path: childPath, pathParts: childParts, line: ent.lineNo, out: duplicateKeys, unquotedHex };
+        if (key && !DANGEROUS_KEYS.has(key)) obj[key] = parseYamlScalar(flow.val, 0, scalarCtx);
+        if (key && !DANGEROUS_KEYS.has(key) && UNQUOTED_HEX_VALUE_RE.test(flow.val)) {
+          unquotedHex.push({ path: childPath, pathParts: childParts, line: ent.lineNo, value: flow.val });
+        }
+        i = flow.nextIdx;
       }
     }
     return { value: obj, nextIdx: i };
@@ -430,10 +520,10 @@ function splitFrontmatter(markdownText) {
   const src = String(markdownText || "").replace(/\r\n/g, "\n");
   const clean = src.startsWith("\uFEFF") ? src.slice(1) : src;
   const lines = clean.split("\n");
-  if (lines.length >= 2 && lines[0].trim() === "---") {
+  if (lines.length >= 2 && lines[0].trimEnd() === "---") {
     for (let i = 1; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (trimmed === "---" || trimmed === "...") {
+      const noTrail = lines[i].trimEnd();
+      if (noTrail === "---" || noTrail === "...") {
         return {
           hasFrontmatter: true,
           yamlLines: lines.slice(1, i),
@@ -622,11 +712,15 @@ function resolveFrontmatterAliases(rootObj, keyLineMap) {
       return val.map((item, idx) => resolveValue(item, `${currentPath}[${idx}]`, stack));
     }
     if (val && typeof val === "object") {
+      if (stack.length >= MAX_REFERENCE_DEPTH) {
+        cycleOrCapHit = true;
+        return val;
+      }
       const out = {};
       for (const [k, v] of Object.entries(val)) {
         if (DANGEROUS_KEYS.has(k)) continue;
         const nextPath = currentPath ? `${currentPath}.${k}` : k;
-        out[k] = resolveValue(v, nextPath, [nextPath]);
+        out[k] = resolveValue(v, nextPath, stack.length > 0 ? [...stack, nextPath] : [nextPath]);
       }
       return out;
     }
@@ -758,6 +852,7 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
   const blocks = [];
   let inYamlFence = false;
   let fenceChar = "";
+  let fenceLen = 0;
   let blockStartIdx = -1;
   let buf = [];
 
@@ -768,12 +863,14 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
       if (m) {
         inYamlFence = true;
         fenceChar = m[1][0];
+        fenceLen = m[1].length;
         blockStartIdx = i + 1;
         buf = [];
       }
       continue;
     }
-    if (trimmed.startsWith(fenceChar.repeat(3))) {
+    const closeM = new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}[ \\t]*$`).test(trimmed);
+    if (closeM) {
       blocks.push({
         startLine: bodyStartLine + blockStartIdx,
         startIdx: blockStartIdx,
@@ -781,6 +878,7 @@ function extractInterleavedYamlBlocks(bodyText, bodyStartLine, headings) {
       });
       inYamlFence = false;
       fenceChar = "";
+      fenceLen = 0;
       buf = [];
     } else {
       buf.push(lines[i]);
@@ -839,6 +937,7 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
   const numberedSections = [];
   let inFence = false;
   let fenceMarker = "";
+  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -848,9 +947,11 @@ function parseMarkdownSections(bodyText, bodyStartLine = 1) {
       if (!inFence) {
         inFence = true;
         fenceMarker = fenceM[1][0];
-      } else if (trimmed.startsWith(fenceMarker.repeat(3))) {
+        fenceLen = fenceM[1].length;
+      } else if (fenceM[1][0] === fenceMarker && fenceM[1].length >= fenceLen && trimmed.slice(fenceM[1].length).trim() === "") {
         inFence = false;
         fenceMarker = "";
+        fenceLen = 0;
       }
       continue;
     }
@@ -1133,14 +1234,14 @@ export function parseDesignMd(markdownText) {
   const unquotedHexColors = [];
   const unquotedHexLast = new Map();
   for (const u of [...fmUnquotedHex, ...interleaved.unquotedHex]) {
-    const last = u.path.split(".").pop();
+    const last = Array.isArray(u.pathParts) && u.pathParts.length > 0 ? u.pathParts[u.pathParts.length - 1] : u.path.split(".").pop();
     const isColorPath = /^colors\./.test(u.path) ? !COLOR_META_KEY_RE.test(last) : /^components\./.test(u.path) && COMPONENT_COLOR_PROPS.has(last);
     if (!isColorPath) continue;
     unquotedHexColors.push(u);
     unquotedHexLast.set(u.path, u);
   }
   for (const u of unquotedHexLast.values()) {
-    const keys = u.path.split(".");
+    const keys = Array.isArray(u.pathParts) && u.pathParts.length > 0 ? u.pathParts : u.path.split(".");
     let node = rawFm;
     for (const k of keys.slice(0, -1)) node = node && typeof node === "object" && !Array.isArray(node) && hasOwn(node, k) ? node[k] : undefined;
     const leaf = keys[keys.length - 1];
@@ -1529,8 +1630,8 @@ function detectInvalidColors(parsed, allLines) {
       // `key: #f7f9fag` unquoted: the parser (like YAML) read the value as a comment.
       const ln = parsed.keyLineMap.get(path);
       const src = ln ? String(allLines[ln - 1] || "") : "";
-      const m = /:\s+(#[0-9a-f]{2,}[0-9a-z]*)\s*$/i.exec(src);
-      if (m && m[1].length <= 12) {
+      const m = /:\s+(#[0-9a-z_-]+)(?:\s+#.*)?\s*$/i.exec(src);
+      if (m && !UNQUOTED_HEX_VALUE_RE.test(m[1]) && m[1].length <= 24) {
         out.push({ path, line: ln, value: m[1], reason: "unquoted and not a valid hex color, so YAML reads it as a comment and the key has no value" });
       }
       return;
@@ -1770,6 +1871,7 @@ function collectAnchorsFromText(fileText, isHtml = false) {
   if (!isHtml) {
     let inFence = false;
     let fenceCh = "";
+    let fenceLen = 0;
     for (const line of String(fileText || "").split("\n")) {
       const tr = line.trim();
       const fm = /^(`{3,}|~{3,})/.exec(tr);
@@ -1777,8 +1879,11 @@ function collectAnchorsFromText(fileText, isHtml = false) {
         if (!inFence) {
           inFence = true;
           fenceCh = fm[1][0];
-        } else if (tr.startsWith(fenceCh.repeat(3))) {
+          fenceLen = fm[1].length;
+        } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
+          fenceCh = "";
+          fenceLen = 0;
         }
         continue;
       }
@@ -1818,6 +1923,7 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
     const lines = String(text || "").split("\n");
     let inFence = false;
     let fenceCh = "";
+    let fenceLen = 0;
     for (let li = 0; li < lines.length; li++) {
       const line = lines[li];
       const tr = line.trim();
@@ -1826,8 +1932,11 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         if (!inFence) {
           inFence = true;
           fenceCh = fm[1][0];
-        } else if (tr.startsWith(fenceCh.repeat(3))) {
+          fenceLen = fm[1].length;
+        } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
           inFence = false;
+          fenceCh = "";
+          fenceLen = 0;
         }
         continue;
       }
@@ -1899,7 +2008,8 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         }
         continue;
       }
-      const [rawTarget, rawFrag] = href.split("#");
+      const [rawTargetWithQuery, rawFrag] = href.split("#");
+      const rawTarget = rawTargetWithQuery.split("?")[0];
       let decodedTarget;
       try {
         decodedTarget = decodeURIComponent(rawTarget);
@@ -1923,13 +2033,25 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' escapes workspace root.` });
         continue;
       }
-      const targetStat = statSync(targetReal);
+      let targetStat;
+      try {
+        targetStat = statSync(targetReal);
+      } catch {
+        errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot stat referenced file '${rawTarget}'.` });
+        continue;
+      }
       if (targetStat.isFile() && /\.(?:md|mdx|markdown|html?)$/i.test(targetReal)) {
         if (targetStat.size > 5_000_000) {
           errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' exceeds 5 MB limit.` });
           continue;
         }
-        const targetText = readFileSync(targetReal, "utf8");
+        let targetText;
+        try {
+          targetText = readFileSync(targetReal, "utf8");
+        } catch {
+          errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot read referenced file '${rawTarget}'.` });
+          continue;
+        }
         if (rawFrag) {
           const anchor = rawFrag.trim().toLowerCase();
           if (anchor && !getAnchors(targetReal, targetText).has(anchor)) {
@@ -2099,7 +2221,9 @@ function checkSectionOrder(parsed) {
  * to match canonical specification order, preserving frontmatter, preamble, and custom sections.
  */
 export function fixSectionOrder(markdownText) {
-  const src = String(markdownText || "").replace(/\r\n/g, "\n");
+  const rawText = String(markdownText || "");
+  const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+  const src = rawText.replace(/\r\n/g, "\n");
   const { hasFrontmatter, yamlLines, bodyText } = splitFrontmatter(src);
   const lines = bodyText.split("\n");
   const sections = [];
@@ -2107,6 +2231,7 @@ export function fixSectionOrder(markdownText) {
   let current = null;
   let inFence = false;
   let fenceCh = "";
+  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -2116,8 +2241,11 @@ export function fixSectionOrder(markdownText) {
       if (!inFence) {
         inFence = true;
         fenceCh = fm[1][0];
-      } else if (tr.startsWith(fenceCh.repeat(3))) {
+        fenceLen = fm[1].length;
+      } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
         inFence = false;
+        fenceCh = "";
+        fenceLen = 0;
       }
     }
     const hm = !inFence ? /^##\s+(.+)$/.exec(tr) : null;
@@ -2136,9 +2264,13 @@ export function fixSectionOrder(markdownText) {
 
   const sorted = [...sections].sort((a, b) => a.rank - b.rank || a.idx - b.idx);
   const bodyOut = [...preamble, ...sorted.flatMap((s) => s.lines)].join("\n");
-  if (!hasFrontmatter) return bodyOut.endsWith("\n") ? bodyOut : bodyOut + "\n";
+  if (!hasFrontmatter) {
+    const out = bodyOut.endsWith("\n") ? bodyOut : bodyOut + "\n";
+    return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
+  }
   const rebuilt = ["---", ...yamlLines, "---", bodyOut].join("\n");
-  return rebuilt.endsWith("\n") ? rebuilt : rebuilt + "\n";
+  const out = rebuilt.endsWith("\n") ? rebuilt : rebuilt + "\n";
+  return eol === "\r\n" ? out.replace(/\n/g, "\r\n") : out;
 }
 
 export function resolveDesignMdTarget(targetPath, opts = {}) {
@@ -2629,21 +2761,27 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     }
   }
 
+  const safeYamlKey = (k) => (/^[A-Za-z0-9_.-]+$/.test(String(k)) ? String(k) : yamlStr(String(k)));
+  const flatPrim = (obj) =>
+    Object.entries(flattenCategory(obj, ""))
+      .filter(([, v]) => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean");
+  const safeMdHeadingName = String(name || "Design System").replace(/[\r\n\u0000-\u001f\u007f-\u009f]+/g, " ").trim() || "Design System";
+  const safeMdDesc = String(description || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+/g, " ").replace(/^(---|\.\.\.)(?=\s|$)/gm, "\\$1");
   const lines = [
     "---",
     `version: ${yamlStr(version)}`,
     `name: ${yamlStr(name)}`,
     `description: ${yamlStr(description)}`,
     "colors:",
-    ...Object.entries(lightColors).map(([k, v]) => `  ${k}: ${yamlStr(v)}`),
+    ...flatPrim(lightColors).map(([k, v]) => `  ${safeYamlKey(k)}: ${yamlStr(v)}`),
     "  dark:",
-    ...Object.entries(darkColors).map(([k, v]) => `    ${k}: ${yamlStr(v)}`),
+    ...flatPrim(darkColors).map(([k, v]) => `    ${safeYamlKey(k)}: ${yamlStr(v)}`),
     "typography:",
-    ...Object.entries(typography).map(([k, v]) => `  ${k}: ${typeof v === "number" ? v : yamlStr(v)}`),
+    ...flatPrim(typography).map(([k, v]) => `  ${safeYamlKey(k)}: ${typeof v === "number" ? v : yamlStr(v)}`),
     "rounded:",
-    ...Object.entries(rounded).map(([k, v]) => `  ${k}: ${yamlStr(v)}`),
+    ...flatPrim(rounded).map(([k, v]) => `  ${safeYamlKey(k)}: ${yamlStr(v)}`),
     "spacing:",
-    ...Object.entries(spacing).map(([k, v]) => `  ${k}: ${yamlStr(v)}`),
+    ...flatPrim(spacing).map(([k, v]) => `  ${safeYamlKey(k)}: ${yamlStr(v)}`),
     "components:",
     "  button-primary:",
     '    background: "{colors.primary}"',
@@ -2683,9 +2821,9 @@ export function generateContrastVerifiedDesignMd(opts = {}) {
     '    state-disabled: "{colors.primary-disabled}"',
     "---",
     "",
-    `# ${name}`,
+    `# ${safeMdHeadingName}`,
     "",
-    description,
+    safeMdDesc,
     "",
     "## 1. Verified Contrast Matrix (WCAG 2.2 AA)",
     "",
@@ -2785,7 +2923,7 @@ function buildDesignMdExportObj(parsed) {
         $value: String(entry.raw),
         ...(darkEntry ? { $extensions: { mode: { dark: String(darkEntry.raw) } } } : {}),
       };
-      setNested(colorGroup, normalizeKeySegs(entry.key), tokenObj);
+      setNested(colorGroup, normalizeKeySegs(lowK), tokenObj);
     }
   }
   const spacingGroup = {};
@@ -2848,10 +2986,10 @@ export function exportDesignMd(targetPathOrMarkdown, format = "dtcg", opts = {})
     return rawStr.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\${ch.charCodeAt(0).toString(16)} `);
   };
   const lightColorLines = lightBucket
-    ? [...lightBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${cssVal(e.raw)};`)
+    ? [...lightBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
     : [];
   const darkColorLines = darkBucket
-    ? [...darkBucket.map.values()].map((e) => `  --color-${toSlug(e.key)}: ${cssVal(e.raw)};`)
+    ? [...darkBucket.map.entries()].map(([lowK, e]) => `  --color-${toSlug(lowK)}: ${cssVal(e.raw)};`)
     : [];
   const spacingLines = Object.entries(flattenCategory(parsed.spacing, "")).map(
     ([k, v]) => `  --spacing-${toSlug(k)}: ${cssVal(v)};`

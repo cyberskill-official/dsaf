@@ -35,7 +35,7 @@ export function audit(target = ".", options = {}) {
   }
   const opts = options ?? {};
   if (opts.profile !== undefined && opts.profile !== null) assertGateProfile(String(opts.profile));
-  if (opts.failOn !== undefined && opts.failOn !== null) assertFailOn(String(opts.failOn));
+  const failOn = opts.failOn !== undefined && opts.failOn !== null ? assertFailOn(String(opts.failOn)) : undefined;
   if (opts.ruleSet !== undefined && opts.ruleSet !== null) {
     if (typeof opts.ruleSet === "string" && !opts.ruleSet.trim()) {
       throw new Error("Option 'ruleSet' cannot be an empty string. Omit it or pass a version such as 2026.12.");
@@ -98,37 +98,41 @@ export function audit(target = ".", options = {}) {
     if (opts.config.maxFileSize !== undefined && (!Number.isInteger(opts.config.maxFileSize) || opts.config.maxFileSize < 0)) {
       throw new Error("Audit option 'config.maxFileSize' must be a non-negative integer when provided.");
     }
+    let candidateConfig = opts.config;
     if (opts.config.customRules !== undefined) {
-      validateCustomRules(opts.config.customRules, (msg) => {
+      const normalizedCustom = validateCustomRules(opts.config.customRules, (msg) => {
         throw new Error(`Audit option 'config': ${msg}`);
       });
+      candidateConfig = { ...opts.config, customRules: normalizedCustom };
     }
+    var _candCfg = candidateConfig;
   }
+  const effectiveCandidateConfig = opts.config && typeof opts.config === "object" && !Array.isArray(opts.config) ? _candCfg : opts.config;
   const cfgLookupDir =
     typeof opts.scope === "string" && opts.scope.trim() && opts.scope.trim().toLowerCase() !== "new"
       ? resolveScopedDir(absTarget, opts.scope).scopedDir
       : absTarget;
   let config;
-  if (opts.config === undefined) {
+  if (effectiveCandidateConfig === undefined) {
     config = loadEffectiveConfig(cfgLookupDir, { configPath: opts.configPath, fallbackDir: absTarget });
   } else {
     const wsCfg = loadConfig(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadConfig(absTarget) : null);
     if (wsCfg?.locked?.length) {
-      if (opts.config === null) {
+      if (effectiveCandidateConfig === null) {
         throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
       }
-      assertConfigRespectsLocks(opts.config, wsCfg);
+      assertConfigRespectsLocks(effectiveCandidateConfig, wsCfg);
       config = withLockSources(
         {
-          ...opts.config,
-          locked: [...new Set([...(opts.config.locked || []), ...wsCfg.locked])],
+          ...effectiveCandidateConfig,
+          locked: [...new Set([...(effectiveCandidateConfig.locked || []), ...wsCfg.locked])],
           ...(wsCfg.path ? { lockedBy: wsCfg.path } : {}),
         },
-        { locked: [], ...opts.config },
+        { locked: [], ...effectiveCandidateConfig },
         wsCfg
       );
     } else {
-      config = opts.config;
+      config = effectiveCandidateConfig;
     }
   }
   if (config?.locked?.includes("profile") && opts.profile && opts.profile !== config.profile) {
@@ -159,6 +163,9 @@ export function audit(target = ".", options = {}) {
   if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
     throw new Error("Audit option 'gateVendored' must be a boolean when provided.");
   }
+  if (config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(config.gateVendored)) {
+    throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${Boolean(config.gateVendored)}, locked by ${config.path || config.lockedBy || "config"}`);
+  }
   if (opts.waivers !== undefined && opts.waivers !== null) {
     if (
       typeof opts.waivers !== "object" ||
@@ -173,6 +180,7 @@ export function audit(target = ".", options = {}) {
   const waivers = opts.waivers === undefined ? loadWaivers(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget) : null) : opts.waivers;
   return runAuditPipeline({
     ...opts,
+    ...(failOn !== undefined ? { failOn } : {}),
     target: absTarget,
     config,
     waivers,

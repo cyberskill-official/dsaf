@@ -10,7 +10,7 @@ import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
 import { dsafGeneratorMetaTag } from "./config.mjs";
-import { safeErr } from "./term-safe.mjs";
+import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const HTML_REPORT_VERSION = DSAF_VERSION;
@@ -1013,7 +1013,7 @@ function runCli() {
       }),
       { label: "--out", rootDir: outRoot }
     );
-    console.log(`DSAF_HTML_REPORT_WRITTEN: ${writtenHtml}`);
+    console.log(`DSAF_HTML_REPORT_WRITTEN: ${escCtl(writtenHtml)}`);
   } catch (err) {
     console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));

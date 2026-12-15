@@ -42,6 +42,36 @@
           },
           "packageSpec": {
             "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "toml"
+            ]
+          },
+          "unchanged": {
+            "type": "boolean"
+          },
+          "launch": {
+            "type": "string"
+          },
+          "binPath": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "fix": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

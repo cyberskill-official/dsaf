@@ -15,3 +15,5 @@ coverage/
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+.claude/
+.remember/

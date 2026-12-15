@@ -48,32 +48,64 @@
         "currentVersion": {
           "type": "string"
         },
-        "latestVersion": {},
+        "latestVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "outdated": {
           "type": "boolean"
         },
         "fromCache": {
           "type": "boolean"
         },
-        "checkedAt": {},
+        "checkedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "type": "string"
         }
       }
     },
     "skills": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
-    "personas": {},
-    "guardrails": {},
+    "personas": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "guardrails": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "workflows": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
     "mcpConfigs": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
     "hooks": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
     "outdatedCount": {
       "type": "integer",
@@ -87,10 +119,16 @@
       "type": "string"
     },
     "updated": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     },
     "preserved": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "additionalProperties": true

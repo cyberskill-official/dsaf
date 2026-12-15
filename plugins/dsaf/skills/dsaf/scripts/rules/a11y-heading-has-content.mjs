@@ -18,7 +18,7 @@ function firstRole(node) {
 }
 
 /** True when a descendant can give the heading a name: a component, slot, named element, or image with alt text. */
-function hasNamedDescendant(node) {
+function hasNamedDescendant(node, context) {
   const stack = [...(node.children || [])];
   while (stack.length > 0) {
     const ch = stack.pop();
@@ -33,7 +33,7 @@ function hasNamedDescendant(node) {
       if (!alt) return true; // no alt at all: dsaf/a11y-image-alt reports the image, the heading is not judged
       if (attrHasValue(alt) && !PRESENTATIONAL.has(role)) return true;
     }
-    if (ch.tag === "svg" && (ch.children || []).some((g) => g.isNative && g.tag === "title")) return true;
+    if (ch.tag === "svg" && (ch.children || []).some((g) => g.isNative && g.tag === "title" && context.hasTextContent(g))) return true;
     for (const g of ch.children || []) stack.push(g);
   }
   return false;
@@ -72,7 +72,7 @@ export default defineRule({
         const names = [...byBase.keys()];
         if (names.some((k) => CONTENT_ATTR_RE.test(k) || RUNTIME_FILLED_ATTR_RE.test(k))) return;
         if (markupTemplate && names.some((k) => SCRIPT_TARGET_ATTR_RE.test(k))) return;
-        if (context.hasTextContent(node) || hasNamedDescendant(node)) return;
+        if (context.hasTextContent(node) || hasNamedDescendant(node, context)) return;
         const label = isHeadingTag ? `<${node.tag}>` : `<${node.tag} role="heading">`;
         context.report({ node, message: `Heading \`${label}\` is empty; give it text or remove it.` });
       },

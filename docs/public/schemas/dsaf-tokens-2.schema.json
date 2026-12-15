@@ -486,6 +486,9 @@
             },
             "primitiveColors": {
               "type": "number"
+            },
+            "arbitraryFontSizes": {
+              "type": "number"
             }
           }
         },

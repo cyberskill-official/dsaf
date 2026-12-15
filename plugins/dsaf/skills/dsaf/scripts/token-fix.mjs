@@ -192,6 +192,13 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         j = e;
         continue;
       }
+      if (dialect === "scss" && c === "/" && text[j + 1] === "/" && text[j - 1] !== ":") {
+        const nl = text.indexOf("\n", j);
+        const e = nl === -1 || nl >= ve ? ve : nl;
+        ignored.push([j, e]);
+        j = e;
+        continue;
+      }
       if (c === "(") {
         fnStack.push({ name: "", close: skipBalanced(text, j, ve, dialect) - 1 });
         j++;
@@ -222,7 +229,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         while (n < ve && (text[n] === " " || text[n] === "\t")) n++;
         if (text[n] === "(") {
           const name = word.toLowerCase();
-          const close = skipBalanced(text, n, ve, dialect);
+          const close = skipBalanced(text, n, ve, name === "url" ? "css" : dialect);
           if (name === "url") {
             ignored.push([j, close]);
             j = close;
@@ -319,6 +326,17 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       ignored.push([i, e]);
       i = e;
       continue;
+    }
+    if ((c === "u" || c === "U") && (text[i + 1] === "r" || text[i + 1] === "R") && (text[i + 2] === "l" || text[i + 2] === "L")) {
+      const prevCh = i > start ? text[i - 1] : " ";
+      if (!/[a-zA-Z0-9_-]/.test(prevCh)) {
+        let k = i + 3;
+        while (k < end && (text[k] === " " || text[k] === "\t")) k++;
+        if (text[k] === "(") {
+          i = skipBalanced(text, k, end, "css");
+          continue;
+        }
+      }
     }
     if (c === '"' || c === "'") {
       i = skipString(text, i, end);
@@ -471,16 +489,23 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
  */
 export function tokenFixTokenVerdict({ names, defsOf, scriptDefsOf, dtcgModesOf, isStaticColor }) {
   const cssNames = new Map();
+  const cssByLower = new Map();
   const others = [];
   const canon = (n) => (n.startsWith("--") ? n : n.startsWith("$") ? n : `--${n.replace(/[.\s/]+/g, "-")}`);
   for (const n of names || []) {
-    if (n.startsWith("--")) cssNames.set(n.toLowerCase(), n);
+    if (n.startsWith("--")) {
+      cssNames.set(n, n);
+      const low = n.toLowerCase();
+      if (!cssByLower.has(low)) cssByLower.set(low, []);
+      cssByLower.get(low).push(n);
+    }
   }
   for (const n of names || []) {
     if (n.startsWith("--")) continue;
-    if (!n.startsWith("$") && cssNames.has(canon(n).toLowerCase())) {
+    const matches = !n.startsWith("$") ? cssByLower.get(canon(n).toLowerCase()) : null;
+    if (matches && matches.length === 1) {
       if ((dtcgModesOf?.(n) ?? 1) > 1) {
-        return { safe: false, token: cssNames.get(canon(n).toLowerCase()), reason: `token ${n} has more than one mode value (theme-dependent)` };
+        return { safe: false, token: matches[0], reason: `token ${n} has more than one mode value (theme-dependent)` };
       }
       continue;
     }

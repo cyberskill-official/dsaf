@@ -251,6 +251,41 @@ export function emitErrorJsonAndExit(code, message, argv = []) {
   process.exit(code);
 }
 
+export function shouldSuppressUpdateCheck({ command = "", argv = [], env = process.env } = {}) {
+  if (env.DSAF_NO_UPDATE_CHECK === "1" || env.DSAF_NO_UPDATE_CHECK === "true") return true;
+  if (env.DSAF_OFFLINE === "1" || env.DSAF_OFFLINE === "true") return true;
+  if (env.CI === "true" || env.CI === "1") return true;
+  const cmdLow = String(command || "").toLowerCase();
+  if (["mcp", "hook", "integrity", "verify", "version", "update", "upgrade", "doctor", "help", "recon", "config", "manifest", "ds-manifest", "rules"].includes(cmdLow)) {
+    return true;
+  }
+  const args = Array.isArray(argv) ? argv : [];
+  let explicitFormat = null;
+  for (let i = 0; i < args.length; i++) {
+    const low = String(args[i]).toLowerCase();
+    if (low === "--") break;
+    if (
+      low === "--help" ||
+      low === "-h" ||
+      low === "--json" ||
+      low === "--sarif" ||
+      low.startsWith("--sarif=") ||
+      low === "--github" ||
+      low === "--self-test" ||
+      low === "--offline" ||
+      low === "--format=json" ||
+      low === "--format=sarif" ||
+      low === "--format=dense"
+    ) {
+      return true;
+    }
+    if (low === "--format" && ["json", "sarif", "dense"].includes(String(args[i + 1] || "").toLowerCase())) return true;
+    if (low.startsWith("--format=")) explicitFormat = low.slice(9);
+    else if (low === "--format" && i + 1 < args.length) explicitFormat = String(args[i + 1] || "").toLowerCase();
+  }
+  return cmdLow === "figma-diff" && (!explicitFormat || ["json", "sarif", "dense"].includes(explicitFormat));
+}
+
 const FORMAT_SCHEMA_PROP = {
   type: "string",
   enum: ["json", "dense"],
@@ -284,6 +319,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        gateVendored: { type: "boolean", description: "Gate vendored/generated files like authored code." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -367,6 +403,16 @@ export const MCP_TOOL_DEFINITIONS = [
         failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
         gateVendored: { type: "boolean", description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated, auto-generated marker, or config 'vendored' globs) like authored code. Default: they are reported at Finish and listed in files.vendored; a marker alone lowers Reflex findings only, its Floor findings move when the config lists the file under 'vendored' or sets 'trustVendoredMarkers'." },
         changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
+        failOn: { type: "string", enum: ["floor", "reflex", "finish", "none"], description: "Highest blocking tier." },
+        failOnUnusedIgnores: { type: "boolean", description: "Fail on unused dsaf-ignore hints." },
+        reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore hints." },
+        includeDemos: { type: "boolean", description: "Include demo files." },
+        rtl: { type: "boolean", description: "Run static RTL layout checks." },
+        designMdPath: { type: "string", description: "Explicit DESIGN.md path." },
+        findingBaselinePath: { type: "string", description: "Finding baseline JSON path." },
+        scopeNew: { type: "boolean", description: "Gate only new findings vs baseline." },
+        failOnNew: { type: "boolean", description: "Fail on new/moved findings vs baseline." },
+        jobs: { type: ["integer", "string"], description: "Worker threads (>=1 or 'auto')." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -388,6 +434,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        gateVendored: { type: "boolean", description: "Include vendored/generated files." },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],

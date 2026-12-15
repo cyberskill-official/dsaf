@@ -22,11 +22,11 @@ process.exitCode = result.ciVerdict.exitCode; // 0 pass, 1 gate failed, 3 incomp
 | `audit(target = ".", options?)` | Audits a directory and returns the `dsaf-audit/1` result (`passed`, `profile`, `ciVerdict`, `ciGate`, `files`, `unknownValues`, `ciFindings`, and related fields). Runs the same engine as `dsaf audit`. |
 | `check(target = ".", options?)` | Alias of `audit`. In the command-line tool, `dsaf check` maps to `dsaf audit --compact`, differing only in terminal formatting. |
 | `formatSarif(findings, { repoRoot?, maxResults?, toolVersion? })` | Generates a Static Analysis Results Interchange Format (SARIF 2.1.0) log object for a list of findings. |
-| `loadConfig(startDir, { configPath? })` | Resolves the effective `dsaf.config.json` policy for a directory, or returns `null` when absent. Throws an `Error` if configuration or lock validation fails. |
+| `loadConfig(startDir, { configPath?, containInRepo? })` | Resolves the effective `dsaf.config.json` policy for a directory, or returns `null` when absent. Throws an `Error` if configuration, containment (`containInRepo`), or lock validation fails. |
 | `RULE_CATALOG` | Lookup object keyed by rule identifier: `tier`, `defaultLevel`, `shortDescription`, `help`, `helpUri`, and rule metadata. |
 | `RULE_METADATA` | Metadata lookup keyed by rule identifier: `basis`, `standards`, `rationale`, `fixable`, `maturity`, `since`. |
 
-TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `AuditOptions`, `AuditResult`, `Finding`, `Severity` (`"error" | "warning" | "note" | "info"`), `Verdict`, `Coverage`, `Config`, `InlineConfig`, `Waivers`, `RuleCatalogEntry`, and `RuleMetadata`.
+TypeScript declarations ship inside the package (`skill/scripts/index.d.ts`), exporting `Tier`, `Severity` (`"error" | "warning" | "note" | "info"`), `GateProfile`, `FailOn`, `Finding`, `SkippedFile`, `VendoredFile`, `Verdict`, `Coverage`, `Standard`, `Config`, `InlineConfig`, `CustomRule`, `Waivers`, `AuditOptions`, `AuditResult`, `SarifOptions`, `RuleCatalogEntry`, and `RuleMetadata`.
 
 ## Defaults and options of `audit` and `check`
 
@@ -41,7 +41,7 @@ Behavior matches the command-line tool ([Configuration & Policy](configuration.m
 
 ### Typed `AuditOptions`
 
-`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `gateVendored` (findings in vendored or generated files gate like authored code; default: reported at Finish and listed in `files.vendored`; a marker comment alone moves Reflex findings only, see `config.trustVendoredMarkers`), `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, `jobs`, `maxFileSize`, `maxFileBytes`, `allowSoftSkip`, `failOnNew`, `failOnSoftSkip`, `failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `changed`, `ratchetTolerance`, `crossOsRatchet`, `findingsNdjsonPath`, `cacheDir`, and the output paths listed above.
+`profile`, `ruleSet`, `failOn`, `failOnUnanalysed`, `gateVendored` (findings in vendored or generated files gate like authored code; default: reported at Finish and listed in `files.vendored`; a marker comment alone moves Reflex findings only, see `config.trustVendoredMarkers`), `configPath`, `config`, `waivers`, `scope`, `dsCss`, `includeDemos`, `reportUnusedIgnores`, `rtl`, `sarifMaxResults`, `designMdPath`, `figmaPath`, `url`, `routes`, `jobs`, `maxFileSize`, `maxFileBytes`, `allowSoftSkip`, `failOnNew`, `failOnSoftSkip`, `failOnUnusedIgnores` (implies `reportUnusedIgnores`), `findingBaselinePath`, `changed`, `changedLines`, `ratchetTolerance`, `crossOsRatchet`, `findingsNdjsonPath`, `cacheDir`, and the output paths listed above.
 
 Other `dsaf audit` flags are accepted in camelCase through the index signature and are outside the stability promise below (for example `scopeNew`). Runtime checks (`url`) launch a browser and require Playwright to be installed by the caller.
 

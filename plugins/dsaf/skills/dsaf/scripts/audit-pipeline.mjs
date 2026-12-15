@@ -42,6 +42,7 @@ import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PIPELINE_VERSION = DSAF_VERSION;
@@ -474,6 +475,23 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
 
 export { classifyFindingsByChangedLines } from "./changed-lines.mjs";
 
+function canonicalizeOutputPath(absPath) {
+  const resolved = resolve(absPath);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = (realpathSync.native || realpathSync)(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 export function runAuditPipeline(optsArg = {}) {
   const opts = optsArg ?? {};
   if (typeof opts !== "object" || Array.isArray(opts)) {
@@ -529,22 +547,6 @@ export function runAuditPipeline(optsArg = {}) {
       throw new Error("--ratchet-tolerance is only supported when both --baseline and --current are provided.");
     }
   }
-  const canonicalizeOutputPath = (absPath) => {
-    const resolved = resolve(absPath);
-    const tail = [];
-    let cur = resolved;
-    while (true) {
-      try {
-        const real = (realpathSync.native || realpathSync)(cur);
-        return tail.length ? join(real, ...tail.reverse()) : real;
-      } catch {
-        const parent = dirname(cur);
-        if (parent === cur) return resolved;
-        tail.push(basename(cur));
-        cur = parent;
-      }
-    }
-  };
   const rawOptPath = (val, label) => {
     if (val === undefined || val === null) return null;
     if (typeof val !== "string" || val.trim().length === 0) {
@@ -603,10 +605,16 @@ export function runAuditPipeline(optsArg = {}) {
       }
     }
   }
-  // Outputs are confined against the audit target and against the repository that holds it: with a subdirectory target,
-  // a path elsewhere in the repository must not leave it through a committed symlink (reports -> /somewhere/else).
-  const outRepoRoot = findGitRoot(target);
-  const outGuardRoots = outRepoRoot && resolve(outRepoRoot) !== resolve(target) ? [target, outRepoRoot] : [target];
+  // Outputs are confined against the audit target, the repository holding it, and process.cwd() so committed symlinks
+  // cannot redirect writes outside the checkout even for URL targets or subdirectory scans.
+  const outGuardSet = new Set([resolve(target)]);
+  const addOutGuardRoot = (d) => {
+    if (d) outGuardSet.add(resolve(d));
+  };
+  addOutGuardRoot(findGitRoot(target));
+  addOutGuardRoot(process.cwd());
+  addOutGuardRoot(findGitRoot(process.cwd()));
+  const outGuardRoots = [...outGuardSet];
   const guardOutput = (assertFn, path, label, extra = {}) => outGuardRoots.forEach((rootDir) => assertFn(path, label, { rootDir, ...extra }));
   if (outDir) guardOutput(assertWritableOutputDir, opts.outDir, "--out", { allowEqualRoot: true });
   if (absSarif) guardOutput(assertWritableOutputFile, opts.sarifPath, "--sarif");
@@ -1096,6 +1104,31 @@ export function runAuditPipeline(optsArg = {}) {
       } catch {}
     }
   }
+  if (typeof opts.ruleSet === "string" && !opts.ruleSet.trim()) {
+    throw new Error("Option '--rule-set' cannot be empty. Omit the flag or pass a version such as 2026.12.");
+  }
+  const reqRuleSetEarly = opts.ruleSet !== undefined && opts.ruleSet !== null ? parseRuleSet(opts.ruleSet) : null;
+  if (opts.config?.locked?.includes("profile") && opts.profile && opts.profile !== opts.config.profile) {
+    throw new Error(`profile '${opts.profile}' conflicts with "profile": "${opts.config.profile ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+  }
+  if (opts.config?.locked?.includes("ruleSet") && reqRuleSetEarly) {
+    const reqRs = reqRuleSetEarly.join(".");
+    const cfgRs = opts.config.ruleSet !== undefined && opts.config.ruleSet !== null ? parseRuleSet(opts.config.ruleSet)?.join(".") : null;
+    if (reqRs !== cfgRs) {
+      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+    }
+  }
+  const reqMaxBytesEarly = opts.maxFileBytes ?? opts.maxFileSize;
+  if (opts.config?.locked?.includes("maxFileSize") && reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null && reqMaxBytesEarly !== opts.config.maxFileSize) {
+    throw new Error(`maxFileSize '${reqMaxBytesEarly}' conflicts with "maxFileSize": ${opts.config.maxFileSize ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+  }
+  if (opts.config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && Boolean(opts.failOnUnanalysed) !== Boolean(opts.config.failOnUnanalysed)) {
+    throw new Error(`failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}' conflicts with "failOnUnanalysed": ${Boolean(opts.config.failOnUnanalysed)}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+  }
+  if (opts.config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)) {
+    throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
+  }
+
   let tempRtDir = null;
   let finishHookWorkers = null;
   const textCacheHandle = createBoundedReadTextCache();
@@ -1161,30 +1194,6 @@ export function runAuditPipeline(optsArg = {}) {
     const hookTarget = scopedDir;
     const reportUnused = Boolean(opts.reportUnusedIgnores || opts.failOnUnusedIgnores);
     const earlyProfile = opts.profile || opts.config?.profile || opts.defaultProfile || "strict";
-    if (typeof opts.ruleSet === "string" && !opts.ruleSet.trim()) {
-      throw new Error("Option '--rule-set' cannot be empty. Omit the flag or pass a version such as 2026.12.");
-    }
-    const reqRuleSetEarly = opts.ruleSet !== undefined && opts.ruleSet !== null ? parseRuleSet(opts.ruleSet) : null;
-    if (opts.config?.locked?.includes("profile") && opts.profile && opts.profile !== opts.config.profile) {
-      throw new Error(`profile '${opts.profile}' conflicts with "profile": "${opts.config.profile ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-    }
-    if (opts.config?.locked?.includes("ruleSet") && reqRuleSetEarly) {
-      const reqRs = reqRuleSetEarly.join(".");
-      const cfgRs = opts.config.ruleSet !== undefined && opts.config.ruleSet !== null ? parseRuleSet(opts.config.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-      }
-    }
-    const reqMaxBytesEarly = opts.maxFileBytes ?? opts.maxFileSize;
-    if (opts.config?.locked?.includes("maxFileSize") && reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null && reqMaxBytesEarly !== opts.config.maxFileSize) {
-      throw new Error(`maxFileSize '${reqMaxBytesEarly}' conflicts with "maxFileSize": ${opts.config.maxFileSize ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-    }
-    if (opts.config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && Boolean(opts.failOnUnanalysed) !== Boolean(opts.config.failOnUnanalysed)) {
-      throw new Error(`failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}' conflicts with "failOnUnanalysed": ${Boolean(opts.config.failOnUnanalysed)}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-    }
-    if (opts.config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)) {
-      throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-    }
     // Vendored and generated files: findings reported at Finish unless --gate-vendored / config "gateVendored": true.
     const gateVendored = opts.gateVendored !== undefined && opts.gateVendored !== null ? Boolean(opts.gateVendored) : opts.config?.gateVendored === true;
     const earlyRuleSet = reqRuleSetEarly || parseRuleSet(opts.config?.ruleSet);
@@ -1817,7 +1826,7 @@ export function runAuditPipeline(optsArg = {}) {
       }
     }
 
-    const effFailOn = opts.failOn || "floor";
+    const effFailOn = opts.failOn !== undefined && opts.failOn !== null ? assertFailOn(String(opts.failOn)) : "floor";
     const blocksByFailOn = (tier) =>
       effFailOn === "none"
         ? false
@@ -1905,7 +1914,7 @@ export function runAuditPipeline(optsArg = {}) {
     const summary = {
       schema: "dsaf-audit/1",
       engine_version: PIPELINE_VERSION,
-      generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+      generated: deterministicNowIso(),
       dataTier: "tier_0_readonly",
       target,
       passed: runtimePassed && regressionGatePassed && failOnNewPassed && ciVerdict.passed,
@@ -2066,26 +2075,20 @@ export function runAuditPipeline(optsArg = {}) {
 // C3: the complete finding list, one JSON object per line, written in batches (never one giant string).
 export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
   const opts = Array.isArray(guardRoots) && guardRoots.length > 0 ? { rootDirs: guardRoots } : {};
-  assertWritableOutputFile(absPath, "--findings-ndjson", opts);
-  mkdirSync(dirname(absPath), { recursive: true });
-  assertWritableOutputFile(absPath, "--findings-ndjson", opts);
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW || 0);
-  let fd;
-  try {
-    fd = openSync(absPath, flags, 0o666);
-  } catch (err) {
-    if (err?.code === "ELOOP") throw new Error(`Refusing symlinked output path '--findings-ndjson': ${absPath}`);
-    throw err;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) throw new Error(`Output path '--findings-ndjson' is not a regular file: ${absPath}`);
-    for (let i = 0; i < findings.length; i += 1000) {
-      writeSync(fd, findings.slice(i, i + 1000).map((f) => JSON.stringify(f) + "\n").join(""));
+  writeFileAtomicSafe(
+    absPath,
+    (fd) => {
+      for (let i = 0; i < findings.length; i += 1000) {
+        const buf = Buffer.from(findings.slice(i, i + 1000).map((f) => JSON.stringify(f) + "\n").join(""), "utf8");
+        let off = 0;
+        while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+      }
+    },
+    {
+      label: "--findings-ndjson",
+      assertPathFn: (dest) => assertWritableOutputFile(dest, "--findings-ndjson", opts),
     }
-  } finally {
-    closeSync(fd);
-  }
+  );
 }
 
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.
@@ -2637,6 +2640,9 @@ function main() {
     if (cliConfig?.locked.includes("failOnUnanalysed") && values["fail-on-unanalysed"] && !cliConfig.failOnUnanalysed) {
       throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cliConfig.path}`);
     }
+    if (cliConfig?.locked.includes("gateVendored") && values["gate-vendored"] && !cliConfig.gateVendored) {
+      throw new Error(`--gate-vendored conflicts with "gateVendored": false, locked by ${cliConfig.path}`);
+    }
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
@@ -2646,11 +2652,10 @@ function main() {
   for (const [flag, p, isDir] of [["--out", values.out, true], ["--sarif", values.sarif], ["--html", values.html], ["--junit", values.junit], ["--gitlab-codequality", values["gitlab-codequality"]], ["--metrics", values.metrics], ["--wcag-summary", values["wcag-summary"]], ["--findings-ndjson", values["findings-ndjson"]]]) {
     if (typeof p !== "string" || !p.trim()) continue;
     const abs = resolve(p);
-    let agentDir = agentConfigDirIn(isDir ? abs : dirname(abs));
+    const checkDir = isDir ? abs : dirname(abs);
+    let agentDir = agentConfigDirIn(checkDir);
     if (!agentDir) {
-      try {
-        agentDir = agentConfigDirIn(realpathSync(isDir ? abs : dirname(abs)));
-      } catch {}
+      agentDir = agentConfigDirIn(canonicalizeOutputPath(checkDir));
     }
     if (agentDir) console.error(`Warning: ${flag} ${escCtl(p)} is inside '${escCtl(agentDir)}', a directory coding agents or editors load instructions or settings from; the report quotes the audited repository. Prefer a plain reports directory.`);
   }

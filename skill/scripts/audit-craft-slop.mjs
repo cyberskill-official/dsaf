@@ -1625,13 +1625,15 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
 
   const expectedColors = [];
   const semanticColors = new Map();
-  for (const [key, val] of flattenObjEntries(parsed.colors)) {
-    if (typeof val !== "string") continue;
+  const entriesList = flattenObjEntries(parsed.colors).filter(([, v]) => typeof v === "string");
+  const hasNonDarkColor = entriesList.some(([k]) => !/^dark[._-]/i.test(k));
+  for (const [key, val] of entriesList) {
     const lowK = key.toLowerCase();
     const isDarkKey = /^dark[._-]/i.test(lowK);
     const isLightKey = /^light[._-]/i.test(lowK);
     if (modeHint === "light" && isDarkKey) continue;
     if (modeHint === "dark" && isLightKey) continue;
+    if (!modeHint && hasNonDarkColor && isDarkKey) continue;
     const rgba = parseCssColorToRgba(val, modeHint === "dark" ? "dark" : modeHint === "light" ? "light" : null);
     if (!rgba) continue;
     const entry = { key, hex: rgbaToHex(rgba), rgba };
@@ -1692,6 +1694,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
   };
 
   // Semantic color role checks when explicitly provided in snapshot
+  const checkedRoleHexes = new Set();
   for (const [snapProp, roleCandidates] of [
     ["primaryColor", ["primary", "brand", "brand-primary", "accent"]],
     ["canvasColor", ["canvas", "bg", "background", "surface"]],
@@ -1702,6 +1705,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
     if (!actualRgba) continue;
     const expectedEntry = roleCandidates.map((r) => semanticColors.get(r)).find(Boolean);
     if (!expectedEntry) continue;
+    checkedRoleHexes.add(rgbaToHex(actualRgba));
     checkedColors++;
     const dE = oklabDistance(actualRgba, expectedEntry.rgba);
     if (dE > 0.045) {
@@ -1718,7 +1722,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
   // Rendered color palette check
   const rawSnapColors = [...(Array.isArray(snap.colors) ? snap.colors : []), ...(Array.isArray(snap.renderedColors) ? snap.renderedColors : [])];
   if (expectedColors.length > 0) {
-    const seenHex = new Set();
+    const seenHex = new Set(checkedRoleHexes);
     for (const c of rawSnapColors) {
       const rgba = toRgbaTuple(typeof c === "object" && c !== null && !Array.isArray(c) ? c.value ?? c.hex ?? c.color : c);
       if (!rgba || rgba[3] < 0.15) continue;
@@ -1821,7 +1825,7 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText) {
   const brandScore =
     drifts.length === 0
       ? 100
-      : Math.max(0, Math.round(100 * (1 - drifts.length / Math.max(1, totalChecked + drifts.length))));
+      : Math.max(0, Math.round(100 * (1 - drifts.length / Math.max(1, totalChecked))));
 
   return {
     passed: drifts.length === 0,

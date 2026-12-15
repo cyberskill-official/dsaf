@@ -3581,6 +3581,65 @@ export function runSelfTest({
       assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-positive-tabindex"], config: { rules: { "dsaf/a11y-positive-tabindex": "warn" } } }).patchesPlanned, 0, "config warn still excludes");
     }
 
+    // Hardening regressions: applyGatePolicy on tokens, shared exemptions, CRLF, encoding, HTML autofocus="false", --apply --dry-run, --rule exit
+    {
+      const hr = join(scratch, "hardening-reg");
+      mkdirSync(join(hr, ".git"), { recursive: true });
+      writeFileSync(join(hr, "tokens.css"), ":root { --color-brand: #ff0000; }\n");
+      writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badtr { transition: 80ms ease; }\n.layer { position: fixed; width: 100vw; } .badvw { width: 100vw; }\n");
+      writeFileSync(join(hr, "page.html"), '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus="false" aria-label="N" /></body></html>\n');
+      writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
+      writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
+
+      // Config off excludes hardcoded-color even when --rule is not overriding, while shared-line exemptions skip .ok and .layer
+      const offTok = applyFloorFixes(join(hr, "app.css"), {
+        dryRun: false,
+        dsCss: false,
+        config: { rules: { "dsaf/hardcoded-color": "off" }, hash: "off" },
+      });
+      assert.equal(offTok.patchesApplied, 2, "hardcoded-color disabled via config must not be planned, while badtr/badvw are fixed");
+      assert.equal(offTok.afterFloor, 0);
+      const appOut = readFileSync(join(hr, "app.css"), "utf8");
+      assert.ok(appOut.includes(".ok { transition: 80ms ease; transition-property: color; }"), "narrowedLater transition on shared line untouched");
+      assert.ok(appOut.includes(".layer { position: fixed; width: 100vw; }"), "viewport-layer 100vw on shared line untouched");
+      assert.ok(appOut.includes("color: #ff0000;"), "config off hardcoded-color untouched");
+
+      // CRLF preserved in focus-visible insertion + exemption of transition narrowedLater & fixed 100vw
+      const crApplied = applyFloorFixes(join(hr, "cr.css"), { dryRun: false, dsCss: false });
+      assert.equal(crApplied.afterFloor, 0);
+      assert.ok(readFileSync(join(hr, "cr.css"), "utf8").includes("\r\n.btn:focus-visible"), "CRLF must be preserved");
+
+      // Shared line exemption: dialog autoFocus untouched while outside autoFocus removed; HTML autofocus="false" removed
+      const mdRes = applyFloorFixes(join(hr, "modal.tsx"), { dryRun: false, dsCss: false });
+      assert.equal(mdRes.afterFloor, 0);
+      const mdOut = readFileSync(join(hr, "modal.tsx"), "utf8");
+      assert.ok(mdOut.includes('<dialog><input autoFocus aria-label="D" /></dialog>'), "autoFocus inside <dialog> must remain untouched");
+      assert.ok(mdOut.includes('<input  aria-label="B" />') || mdOut.includes('<input aria-label="B" />'), "autoFocus outside <dialog> must be removed");
+
+      const pgRes = applyFloorFixes(join(hr, "page.html"), { dryRun: false, dsCss: false });
+      assert.equal(pgRes.afterFloor, 0);
+      assert.ok(!readFileSync(join(hr, "page.html"), "utf8").includes("autofocus"), "HTML autofocus=\"false\" must be removed");
+
+      // Binary/UTF-16 protection
+      const u16 = join(hr, "u16.html");
+      const u16Text = '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus /></body></html>\n';
+      writeFileSync(u16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(u16Text, "utf16le")]));
+      const u16Plan = planFloorFixes(u16, { dsCss: false });
+      assert.equal(u16Plan.patchesPlanned, 0);
+      assert.ok(u16Plan.manualSkipped.some((m) => /UTF-16/i.test(m.reason)));
+
+      // Conflicting --apply --dry-run must exit 2, and --rule hardcoded-color exits 0 despite unrelated transition Floor finding
+      const mixCli = join(scratch, "mix-cli");
+      mkdirSync(join(mixCli, ".git"), { recursive: true });
+      writeFileSync(join(mixCli, "tokens.css"), ":root { --color-brand: #ff0000; }\n");
+      writeFileSync(join(mixCli, "a.css"), ".bad { color: #ff0000; transition: all 0.2s; }\n");
+      const fixCliPath = fileURLToPath(FIX_MODULE_URL);
+      const conflictCli = spawnSync(process.execPath, [fixCliPath, mixCli, "--apply", "--dry-run"], { encoding: "utf8" });
+      assert.equal(conflictCli.status, 2, "--apply --dry-run must exit 2");
+      const ruleCli = spawnSync(process.execPath, [fixCliPath, mixCli, "--apply", "--rule", "hardcoded-color"], { encoding: "utf8" });
+      assert.equal(ruleCli.status, 0, "--rule hardcoded-color exits 0 when hardcoded-color fixes cleanly despite unrelated Floor finding");
+    }
+
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;
   } finally {

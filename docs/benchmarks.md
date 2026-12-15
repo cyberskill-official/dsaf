@@ -21,7 +21,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 
 | Tool | True positives | False positives | False negatives | True negatives | Not scored | Recall | Precision | F1 |
 |---|---|---|---|---|---|---|---|---|
-| **DSAF (`2026.12.4`)** | **44** | 12 | 1 | 21 | 0 | **0.978** | 0.786 | **0.871** |
+| **DSAF (`2026.12.7`)** | **44** | 9 | 1 | 24 | 0 | **0.978** | 0.830 | **0.898** |
 | pa11y 10.0.0 | 30 | 16 | 15 | 17 | 0 | 0.667 | 0.652 | 0.659 |
 | axe-core 4.14.1 | 25 | 7 | 20 | 26 | 0 | 0.556 | 0.781 | 0.649 |
 | Lighthouse 13.7.0 (accessibility) | 19 | 3 | 21 | 24 | 11 | 0.475 | **0.864** | 0.613 |
@@ -33,7 +33,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 ### Breakdown by test set
 
 - **Forensic pages (21 defect, 5 clean):** DSAF achieves **0.976 F1** (20 of 21 defects detected, 0 false positives on the 5 clean pages). Next highest is `pa11y` at **0.429 F1** (6 detected, 1 false positive). The 1 missed forensic page (`f13-accent-area-budget.html`) is a visual craft check reported at DSAF's advisory `Finish` tier, which the strict error-level scoring rule excludes.
-- **Official W3C ACT pages (24 defect, 23 clean):** DSAF finds **24 of 24 defects (1.000 recall)** and ranks **4th of 8 by F1 (0.800)** because additional rendered-page checks (such as forced-colors boundaries and iOS input zoom thresholds) fire on minimal 3-to-5 line HTML test fragments that omit full page styling.
+- **Official W3C ACT pages (24 defect, 23 clean):** DSAF finds **24 of 24 defects (1.000 recall)** and ranks **3rd of 8 by F1 (0.842)** because additional rendered-page checks (such as forced-colors boundaries and iOS input zoom thresholds) fire on minimal 3-to-5 line HTML test fragments that omit full page styling.
 - **Clean control pages (5 clean):** DSAF reports **0 findings** across all 5 clean controls (`6` of `8` tools report `0` on all 5 pages; `HTML_CodeSniffer` reports `0` across `4` scored controls with `1` error; `pa11y` reports `1`).
 
 ### Important limitations
@@ -46,7 +46,7 @@ The comparison harness runs DSAF and seven other tools on the same machine, in t
 
 In Continuous Integration (`accuracy` job in `.github/workflows/ci.yml`), DSAF enforces a strict accuracy ratchet across all 1,195 HTML test cases (`393` failed, `472` passed, `330` inapplicable) of the `w3c/wcag-act-rules` suite:
 
-- **Mapped ACT rules (`22` rules):** `7` consistent, `9` partial, `5` inconsistent, `1` none (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
+- **Mapped ACT rules (`29` rules):** `12` consistent, `11` partial, `5` inconsistent, `1` none (`0` inconsistent rules belong to the default gating profile `wcag22-aa`).
 - **Default gate pass rate on clean ACT snippets:** **64.0%** (`513` of `802` non-failing pages pass cleanly; strict document-level Floor rules like `<title>` and `<html lang>` intentionally flag incomplete fragments).
 - **Forensic browser runtime ratchet (`77` total cases):** **53 of 54** defect cases detected with their exact expected rule (`0` missed; `1` detected via a sibling rule), and **23 of 23** clean controls passing at both `wcag22-aa` and `strict` profiles.
 

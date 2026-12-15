@@ -44,8 +44,9 @@ export default defineRule({
             const headers = ch.byBase.get("headers");
             if (headers) {
               const value = attrValue(headers);
-              if (value === null) return;
-              withHeaders.push({ cell: ch, headers, tokens: value.trim().split(/\s+/).filter(Boolean), ownId: (attrValue(idAttr) || "").trim() });
+              if (value !== null) {
+                withHeaders.push({ cell: ch, headers, tokens: value.trim().split(/\s+/).filter(Boolean), ownId: (attrValue(idAttr) || "").trim() });
+              }
             }
           }
           for (const g of ch.children || []) stack.push(g);

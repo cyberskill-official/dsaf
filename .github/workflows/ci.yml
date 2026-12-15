@@ -169,21 +169,60 @@ jobs:
         uses: ./
         env:
           DSAF_CLI_BIN: bin/dsaf.mjs
+          DSAF_OFFLINE: "1"
         with:
           target: docs/.vitepress/theme
           out-dir: .tmp-action-smoke
           sarif-file: .tmp-action-smoke/dsaf.sarif
           extra-reports: "true"
           fail-on-floor: "true"
-          run-doctor: "false"
+          run-doctor: "true"
+          fail-on-doctor: "false"
           upload-sarif: "false"
           comment-pr: "false"
       - name: Verify action-smoke outputs
         run: |
           test -f .tmp-action-smoke/audit-summary.json
           test -f .tmp-action-smoke/dsaf.sarif
+          test -f .tmp-action-smoke/doctor.json
           for f in junit.xml gl-code-quality-report.json metrics.json wcag-summary.md; do test -s ".tmp-action-smoke/$f"; done
-          node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); console.log("ACTION_SMOKE_PASSED");'
+          node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); const d=JSON.parse(fs.readFileSync(".tmp-action-smoke/doctor.json","utf8")); if(d.schema!=="dsaf-doctor/1") process.exit(1); console.log("ACTION_SMOKE_PASSED");'
+
+  action-smoke-windows:
+    runs-on: windows-latest
+    needs: verify
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Run local composite GitHub Action on Windows against the site's custom theme
+        uses: ./
+        env:
+          DSAF_CLI_BIN: bin/dsaf.mjs
+          DSAF_OFFLINE: "1"
+        with:
+          target: docs/.vitepress/theme
+          out-dir: .tmp-action-smoke
+          sarif-file: .tmp-action-smoke/dsaf.sarif
+          extra-reports: "true"
+          fail-on-floor: "true"
+          run-doctor: "true"
+          fail-on-doctor: "false"
+          upload-sarif: "false"
+          comment-pr: "false"
+      - name: Verify Windows action-smoke outputs
+        run: |
+          test -f .tmp-action-smoke/audit-summary.json
+          test -f .tmp-action-smoke/dsaf.sarif
+          test -f .tmp-action-smoke/doctor.json
+          for f in junit.xml gl-code-quality-report.json metrics.json wcag-summary.md; do test -s ".tmp-action-smoke/$f"; done
+          node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(".tmp-action-smoke/audit-summary.json","utf8")); if((s.ciGate?.floor ?? s.ci?.counts?.floor ?? 0)!==0) process.exit(1); const d=JSON.parse(fs.readFileSync(".tmp-action-smoke/doctor.json","utf8")); if(d.schema!=="dsaf-doctor/1") process.exit(1); console.log("ACTION_SMOKE_WINDOWS_PASSED");'
 
   accuracy:
     runs-on: ubuntu-latest

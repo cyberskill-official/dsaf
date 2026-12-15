@@ -47,7 +47,7 @@ export const dsafVersion = () => JSON.parse(readFileSync(join(REPO, "package.jso
  * @param {{ext?: string, text: string}[]} docs
  * @returns {{rules: string[], passed: boolean}[]} per document, same order: sorted unique
  *   ruleIds reported, and whether the gate would exit 0 on that document alone
- *   (no Floor or Reflex finding).
+ *   (no Floor finding).
  */
 export function staticCheck(docs) {
   // Copies get neutral names in a temp dir: the checker skips paths that look like
@@ -126,7 +126,7 @@ function renderMarkdown(card) {
     const g = a.gate;
     L.push(
       "",
-      `**Gating rules:** ${a.totals.inconsistentGating} of the ${a.totals.inconsistent} inconsistent ACT rules involve a dsaf rule that blocks the default gate (profile \`wcag22-aa\`). The 0.19 release criterion is 0.`,
+      `**Gating rules:** ${a.totals.inconsistentGating} of the ${a.totals.inconsistent} inconsistent ACT rules involve a dsaf rule that blocks the default gate (profile \`wcag22-aa\`). The release criterion is 0.`,
       "",
       `**Gate on clean pages:** ${g.cleanPagesPassing} of ${g.cleanPages} ACT pages with no expected failure pass the default static gate (no Floor finding): **${pct(g.cleanPassShare)}**. ` +
         `Over all ${a.corpus.htmlCases} pages, ${g.allPagesPassing} pass.`,

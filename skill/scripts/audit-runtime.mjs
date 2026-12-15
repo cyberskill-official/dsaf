@@ -1155,7 +1155,10 @@ export function parseArgs(argv) {
       profile: { type: "string", default: DEFAULT_GATE_PROFILE },
       "rule-set": { type: "string" },
       "skip-interactions": { type: "boolean", default: false },
+      "read-only": { type: "boolean", default: false },
       "no-sandbox": { type: "boolean", default: false },
+      "no-target-peers": { type: "boolean", default: false },
+      "trust-target-peers": { type: "boolean", default: false },
       "same-origin-only": { type: "boolean", default: false },
       "zero-js": { type: "boolean", default: false },
       "focus-aaa": { type: "boolean", default: false },
@@ -1305,7 +1308,10 @@ export function parseArgs(argv) {
       return parseRuleSet(values["rule-set"]);
     })(),
     skipInteractions: Boolean(values["skip-interactions"]),
+    readOnly: Boolean(values["read-only"]),
     noSandbox: Boolean(values["no-sandbox"]) || process.env.DSAF_NO_SANDBOX === "1",
+    noTargetPeers: Boolean(values["no-target-peers"]),
+    trustTargetPeers: Boolean(values["trust-target-peers"]),
     sameOriginOnly: Boolean(values["same-origin-only"]),
     zeroJs: Boolean(values["zero-js"]),
     focusAaa: Boolean(values["focus-aaa"]),
@@ -1815,7 +1821,9 @@ function fetchPinnedHttp(
             if (lk === "transfer-encoding" || lk === "connection" || lk === "keep-alive" || lk === "proxy-connection" || lk === "content-length") {
               continue;
             }
-            if (v !== undefined && v !== null) flatHeaders[lk] = Array.isArray(v) ? v.join(", ") : String(v);
+            if (v !== undefined && v !== null) {
+              flatHeaders[lk] = lk === "set-cookie" && Array.isArray(v) ? v : Array.isArray(v) ? v.join(", ") : String(v);
+            }
           }
           resolveReq({
             status: res.statusCode || 200,
@@ -2374,6 +2382,18 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
     if (curUrl.protocol !== "http:" && curUrl.protocol !== "https:") {
       throw new StorybookSecurityError(`Disallowed URL scheme '${curUrl.protocol}' for '--storybook' redirect.`);
     }
+    const cleanMetaHost = String(curUrl.hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (
+      cleanMetaHost === "metadata" ||
+      cleanMetaHost === "metadata.google.internal" ||
+      cleanMetaHost === "metadata.goog" ||
+      cleanMetaHost === "instance-data" ||
+      /^169\.254\./.test(cleanMetaHost) ||
+      /^fe80:/i.test(cleanMetaHost) ||
+      cleanMetaHost === "fd00:ec2::254"
+    ) {
+      throw new StorybookSecurityError(`Disallowed private or metadata host (link-local) for '--storybook': ${curUrl.hostname}`);
+    }
     const blockLoopback = hop === 0 ? false : !startIsLoopback;
     if (blockPrivateHosts) {
       const pinned = await resolvePinnedAddresses(curUrl.hostname, { blockLoopback });
@@ -2505,8 +2525,14 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     }
   } else {
     const absJson = /^file:/i.test(storybookArg) ? fileURLToPath(new URL(storybookArg)) : resolve(storybookArg);
-    if (!existsSync(absJson)) {
+    let jsonLst;
+    try {
+      jsonLst = lstatSync(absJson);
+    } catch {
       throw new Error(`Storybook index JSON not found: ${absJson}`);
+    }
+    if (jsonLst.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked Storybook index JSON: ${absJson}`);
     }
     const jsonSt = statSync(absJson);
     if (!jsonSt.isFile()) {
@@ -2521,8 +2547,14 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     }
     indexData = parsedJson;
     const siblingIframe = join(dirname(absJson), "iframe.html");
-    if (!existsSync(siblingIframe) || !statSync(siblingIframe).isFile()) {
+    let iframeLst;
+    try {
+      iframeLst = lstatSync(siblingIframe);
+    } catch {
       throw new Error(`Local Storybook index requires sibling iframe.html next to ${absJson}`);
+    }
+    if (iframeLst.isSymbolicLink() || !statSync(siblingIframe).isFile()) {
+      throw new Error(`Local Storybook index requires non-symlink regular sibling iframe.html next to ${absJson}`);
     }
     baseUrl = pathToFileURL(dirname(absJson)).href;
   }
@@ -2588,26 +2620,33 @@ async function probePixelBehindElements(page) {
   const targets = await page.evaluate(() => {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
+    const nextParent = (el) => {
+      if (!el) return null;
+      if (el.parentElement) return el.parentElement;
+      const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+    };
     const isInsideClosedDetails = (el) => {
       let cur = el;
+      let directSummary = null;
       while (cur && cur.nodeType === 1) {
-        const det = cur.closest("details:not([open])");
-        if (!det) return false;
-        const sum = cur.closest("summary");
-        if (!(sum && sum.parentElement === det)) return true;
-        cur = det.parentElement;
+        if (cur.tagName === "SUMMARY" && !directSummary) directSummary = cur;
+        if (cur.tagName === "DETAILS" && !cur.hasAttribute("open")) {
+          if (!(directSummary && directSummary.parentElement === cur)) return true;
+        }
+        cur = nextParent(cur);
       }
       return false;
     };
     const isHiddenSubtree = (el) => {
       if (!el || el.nodeType !== 1) return false;
       if (isInsideClosedDetails(el)) return true;
-      if (el.closest("[hidden]")) return true;
       let cur = el;
       while (cur && cur.nodeType === 1) {
+        if (cur.hasAttribute("hidden")) return true;
         if (getComputedStyle(cur).contentVisibility === "hidden") return true;
         if (cur === document.documentElement) break;
-        cur = cur.parentElement;
+        cur = nextParent(cur);
       }
       return false;
     };
@@ -2638,12 +2677,6 @@ async function probePixelBehindElements(page) {
 
     const found = [];
     const seen = new Set();
-    const nextParent = (el) => {
-      if (!el) return null;
-      if (el.parentElement) return el.parentElement;
-      const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
-      return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
-    };
     const queryAllDeep = (selector, root = document) => {
       const out = [];
       const qSeen = new Set();
@@ -2826,7 +2859,18 @@ async function probePixelBehindElements(page) {
     for (const t of targets) {
       const sel = `[data-uxs-pb-id="${t.token}"]`;
       await page.evaluate((s) => {
-        const el = document.querySelector(s);
+        const findDeep = (selStr, root = document) => {
+          const direct = root.querySelector(selStr);
+          if (direct) return direct;
+          for (const host of root.querySelectorAll("*")) {
+            if (host.shadowRoot) {
+              const hit = findDeep(selStr, host.shadowRoot);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+        const el = findDeep(s);
         if (!el) return;
         el.dataset.uxsPrevColor = el.style.getPropertyValue("color");
         el.dataset.uxsPrevColorPriority = el.style.getPropertyPriority("color");
@@ -2848,7 +2892,18 @@ async function probePixelBehindElements(page) {
         pngBuf = await page.screenshot({ clip: t.rect });
       } finally {
         await page.evaluate((s) => {
-          const el = document.querySelector(s);
+          const findDeep = (selStr, root = document) => {
+            const direct = root.querySelector(selStr);
+            if (direct) return direct;
+            for (const host of root.querySelectorAll("*")) {
+              if (host.shadowRoot) {
+                const hit = findDeep(selStr, host.shadowRoot);
+                if (hit) return hit;
+              }
+            }
+            return null;
+          };
+          const el = findDeep(s);
           if (!el) return;
           if (el.dataset.uxsPrevColor) {
             el.style.setProperty("color", el.dataset.uxsPrevColor, el.dataset.uxsPrevColorPriority || "");
@@ -2901,7 +2956,11 @@ async function probePixelBehindElements(page) {
     }
   } finally {
     await page.evaluate(() => {
-      document.querySelectorAll("[data-uxs-pb-id]").forEach((el) => el.removeAttribute("data-uxs-pb-id"));
+      const clearDeep = (root = document) => {
+        for (const el of root.querySelectorAll("[data-uxs-pb-id]")) el.removeAttribute("data-uxs-pb-id");
+        for (const host of root.querySelectorAll("*")) if (host.shadowRoot) clearDeep(host.shadowRoot);
+      };
+      clearDeep(document);
     }).catch(() => {});
   }
   return results;
@@ -4688,13 +4747,34 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
               }
             }
           }
-          return Array.from(node.childNodes || [])
+          if (tag === "SLOT" && typeof node.assignedNodes === "function") {
+            return Array.from(node.assignedNodes({ flatten: true }))
+              .map((ch) => collectAccText(ch, false, visited, excludeNode))
+              .filter(Boolean)
+              .join(" ");
+          }
+          const childParts = Array.from(node.childNodes || [])
             .map((ch) => collectAccText(ch, false, visited, excludeNode))
-            .filter(Boolean)
-            .join(" ");
+            .filter(Boolean);
+          if (node.shadowRoot) {
+            childParts.push(
+              ...Array.from(node.shadowRoot.childNodes || [])
+                .map((ch) => collectAccText(ch, false, visited, excludeNode))
+                .filter(Boolean)
+            );
+          }
+          return childParts.join(" ");
         } finally {
           visited.delete(node);
         }
+      };
+      const lookupByIdInRoot = (id) => {
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        if (rn && typeof rn.getElementById === "function") {
+          const hit = rn.getElementById(id);
+          if (hit) return hit;
+        }
+        return document.getElementById(id);
       };
       const aria = el.getAttribute("aria-label") || "";
       if (aria.trim()) return aria.trim();
@@ -4720,7 +4800,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
         };
         const t = labelledBy
           .split(/\s+/)
-          .map((id) => resolveRef(document.getElementById(id)))
+          .map((id) => resolveRef(lookupByIdInRoot(id)))
           .filter(Boolean)
           .join(" ")
           .trim();
@@ -4731,7 +4811,10 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
         ["SELECT", "TEXTAREA", "BUTTON", "METER", "OUTPUT", "PROGRESS"].includes(el.tagName);
       if (isLabelable) {
         if (el.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          const rn = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+          const escId = CSS.escape(el.id);
+          const scopeRoot = rn && typeof rn.querySelector === "function" ? rn : document;
+          const lbl = scopeRoot.querySelector(`label[for="${escId}"]`);
           if (lbl && lbl.control === el) {
             const lTxt = (lbl.getAttribute("aria-label") || "").trim() || collectAccText(lbl, true, new Set([el]), el).trim();
             if (lTxt) return lTxt;
@@ -7290,7 +7373,8 @@ export function evaluateDiacriticAndInputHealth(snap = {}, opts = {}) {
 
 export async function auditDiacriticsIosAndStates(page, opts = {}) {
   const mode = opts.mode || "desktop";
-  const snap = await page.evaluate((m) => {
+  const isReadOnly = Boolean(opts.readOnly);
+  const snap = await page.evaluate(({ m, readOnly }) => {
     const parseCol = (str) => {
       const mm = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
       return mm ? [Number(mm[1]), Number(mm[2]), Number(mm[3])] : null;
@@ -7456,7 +7540,7 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       const invalidEl = pairedInvDis[0]?.[0] || invalidEls[0] || null;
       const disabledEl = pairedInvDis[0]?.[1] || (invalidEl ? disabledEls.find((d) => d.tagName === invalidEl.tagName) : null) || disabledEls[0] || null;
       const enabledSameTagEl = findEnabledSameTag(invalidEl || disabledEl);
-      if (invalidEl) {
+      if (invalidEl && !readOnly) {
         invalidEl.setAttribute("data-dsaf-inv-hover", "1");
         const ics = getComputedStyle(invalidEl);
         const ecs = enabledSameTagEl ? getComputedStyle(enabledSameTagEl) : null;
@@ -7476,7 +7560,7 @@ export async function auditDiacriticsIosAndStates(page, opts = {}) {
       }
     }
     return { diacritics, iosInputs, statePairs, invMeta };
-  }, mode);
+  }, { m: mode, readOnly: isReadOnly });
 
   if (snap.invMeta && !opts.readOnly) {
     const ctx = typeof page?.context === "function" ? page.context() : null;
@@ -7612,8 +7696,9 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
     return { checked: false, skippedReason: "cdp_or_missing_url", findings: [], passed: true };
   }
   const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
-  const zPage = await ctx.newPage();
+  let zPage = null;
   try {
+    zPage = await ctx.newPage();
     const zNav = await installNavPolicy(zPage, targetUrl, { sameOriginOnly: opts.sameOriginOnly, notes: opts.navNotes });
     await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
     await zNav.arm();
@@ -7669,7 +7754,7 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
     }
     return evaluateZeroJsSnapshot(snap, { file: opts.file || targetUrl });
   } finally {
-    await zPage.close().catch(() => {});
+    if (zPage) await zPage.close().catch(() => {});
     await ctx.close().catch(() => {});
   }
 }
@@ -8475,17 +8560,41 @@ export async function auditFocusNotObscured(page, opts = {}) {
         walk(root);
         return out;
       };
+      const nextParent = (el) => {
+        if (!el) return null;
+        if (el.parentElement) return el.parentElement;
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+      };
+      const matchesDeepOrSelf = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          if (typeof cur.matches === "function" && cur.matches(sel)) return true;
+        }
+        return false;
+      };
       const isVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest('[inert], [hidden], [aria-hidden="true"], details:not([open])')) return false;
+        if (matchesDeepOrSelf(el, DEV_SEL) || matchesDeepOrSelf(el, '[inert], [hidden], [aria-hidden="true"], details:not([open])')) return false;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
+      const collectAllDeep = (root = document) => {
+        const all = [];
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll("*")) {
+            all.push(node);
+            if (node.shadowRoot) walk(node.shadowRoot);
+          }
+        };
+        walk(root);
+        return all;
+      };
       const getStickyLayers = () => {
         const layers = [];
-        for (const el of document.querySelectorAll("*")) {
+        for (const el of collectAllDeep(document)) {
           if (el === document.documentElement || el === document.body) continue;
           if (!isVisible(el)) continue;
           const cs = getComputedStyle(el);
@@ -8524,7 +8633,7 @@ export async function auditFocusNotObscured(page, opts = {}) {
       for (const el of queryAllDeep(sel)) {
         if (count >= 25) break;
         if (!isVisible(el)) continue;
-        if (el.getAttribute("aria-disabled") === "true" || el.closest("fieldset[disabled]")) continue;
+        if (el.getAttribute("aria-disabled") === "true" || matchesDeepOrSelf(el, "fieldset[disabled]")) continue;
         if (!readOnly && typeof el.focus === "function") {
           el.focus({ preventScroll: false });
         }
@@ -8541,8 +8650,9 @@ export async function auditFocusNotObscured(page, opts = {}) {
           if (cs.clipPath !== "none" || cs.isolation === "isolate" || cs.mixBlendMode !== "normal") return true;
           if (cs.contain && /(?:layout|paint|strict|content)/.test(cs.contain)) return true;
           if (cs.containerType && cs.containerType !== "normal") return true;
-          if (cs.zIndex !== "auto" && node.parentElement) {
-            const pcs = getComputedStyle(node.parentElement);
+          const par = nextParent(node);
+          if (cs.zIndex !== "auto" && par) {
+            const pcs = getComputedStyle(par);
             if (pcs.display.includes("flex") || pcs.display.includes("grid")) return true;
           }
           return false;
@@ -8552,7 +8662,8 @@ export async function auditFocusNotObscured(page, opts = {}) {
           let cur = node;
           while (cur && cur.nodeType === 1) {
             if (cur === node || isStackingCtx(cur)) chain.push(cur);
-            cur = cur.parentElement;
+            if (cur === document.documentElement) break;
+            cur = nextParent(cur);
           }
           return chain.reverse();
         };
@@ -8580,10 +8691,20 @@ export async function auditFocusNotObscured(page, opts = {}) {
         };
         const coveringNow = () => {
           const covering = [];
-          for (const sl of getStickyLayers()) {
-            if (sl.el === el || sl.el.contains(el) || el.contains(sl.el)) continue;
+          for (const sl of stickyLayers) {
+            if (!sl.el.isConnected || sl.el === el || sl.el.contains(el) || el.contains(sl.el)) continue;
             if (!canLayerCoverEl(sl.el)) continue;
-            covering.push(sl.rect);
+            const curR = sl.el.getBoundingClientRect();
+            if (curR.width < 8 || curR.height < 8) continue;
+            covering.push({
+              left: curR.left,
+              top: curR.top,
+              right: curR.right,
+              bottom: curR.bottom,
+              width: curR.width,
+              height: curR.height,
+              label: sl.rect.label,
+            });
           }
           return covering;
         };
@@ -8804,15 +8925,36 @@ export async function auditLabelInName(page) {
           }
           return "";
         }
-        return Array.from(node.childNodes || [])
+        if (tag === "SLOT" && typeof node.assignedNodes === "function") {
+          return Array.from(node.assignedNodes({ flatten: true }))
+            .map((ch) => collectAccText(ch, false, visited))
+            .filter(Boolean)
+            .join(" ");
+        }
+        const kids = Array.from(node.childNodes || [])
           .map((ch) => collectAccText(ch, false, visited))
-          .filter(Boolean)
-          .join(" ");
+          .filter(Boolean);
+        if (node.shadowRoot) {
+          kids.push(
+            ...Array.from(node.shadowRoot.childNodes || [])
+              .map((ch) => collectAccText(ch, false, visited))
+              .filter(Boolean)
+          );
+        }
+        return kids.join(" ");
       } finally {
         visited.delete(node);
       }
     };
     const getAccName = (el) => {
+      const lookupById = (id) => {
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        if (rn && typeof rn.getElementById === "function") {
+          const hit = rn.getElementById(id);
+          if (hit) return hit;
+        }
+        return document.getElementById(id);
+      };
       const aria = (el.getAttribute("aria-label") || "").trim();
       if (aria) return aria;
       const lb = (el.getAttribute("aria-labelledby") || "").trim();
@@ -8820,7 +8962,7 @@ export async function auditLabelInName(page) {
         const resolved = lb
           .split(/\s+/)
           .map((id) => {
-            const ref = document.getElementById(id);
+            const ref = lookupById(id);
             return ref ? (ref.getAttribute("aria-label") || "").trim() || collectAccText(ref, true).trim() : "";
           })
           .filter(Boolean)
@@ -9007,9 +9149,15 @@ export async function auditPointerCancellation(page, opts = {}) {
       const downCode =
         el.getAttribute("onmousedown") || el.getAttribute("onpointerdown") || el.getAttribute("ontouchstart") || "";
       const downHandlerMutates = Boolean(downCode && ACTION_RE.test(downCode));
-      const isSubmit = el.tagName === "BUTTON" && (el.getAttribute("type") || "").toLowerCase() === "submit";
+      const rawTypeAttr = (el.getAttribute("type") || "").toLowerCase();
+      const isSubmit =
+        el.tagName === "BUTTON" &&
+        (rawTypeAttr === "submit" || (Boolean(el.form) && (el.type || "").toLowerCase() === "submit"));
       const isLink = el.tagName === "A";
       const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const inViewport = cx >= 1 && cy >= 1 && cx <= window.innerWidth - 1 && cy <= window.innerHeight - 1;
       const tok = `dsaf-pc-${idx++}`;
       el.setAttribute("data-dsaf-pc", tok);
       list.push({
@@ -9018,9 +9166,9 @@ export async function auditPointerCancellation(page, opts = {}) {
         tag: el.tagName.toLowerCase(),
         label,
         downHandlerMutates,
-        safeToProbeDown: !isSubmit && !isLink && r.width >= 4 && r.height >= 4,
-        cx: r.left + r.width / 2,
-        cy: r.top + r.height / 2,
+        safeToProbeDown: !isSubmit && !isLink && r.width >= 4 && r.height >= 4 && inViewport,
+        cx,
+        cy,
       });
     }
     return list;
@@ -9032,16 +9180,39 @@ export async function auditPointerCancellation(page, opts = {}) {
   const pageSig = () =>
     page
       .evaluate(() => {
-        // Hash instead of shipping the markup; data-dsaf-* probe attributes are stable during the probe.
-        const src = `${window.location.href}\n${document.documentElement ? document.documentElement.outerHTML : ""}\n${Array.from(document.querySelectorAll("input, select, textarea")).slice(0, 80).map((f) => `${f.value}:${f.checked ? 1 : 0}`).join("|")}`;
         let h = 5381;
-        for (let i = 0; i < src.length; i++) h = ((h << 5) + h + src.charCodeAt(i)) | 0;
-        return `${src.length}:${h}:${window.location.href}`;
+        let totalLen = 0;
+        const mix = (str) => {
+          const s = String(str || "");
+          totalLen += s.length + 1;
+          for (let k = 0; k < s.length; k++) h = ((h << 5) + h + s.charCodeAt(k)) | 0;
+          h = ((h << 5) + h + 10) | 0;
+        };
+        mix(window.location.href);
+        mix(document.body ? document.body.innerText : "");
+        const nodes = document.body ? document.body.querySelectorAll("*") : [];
+        const cap = Math.min(nodes.length, 2000);
+        for (let i = 0; i < cap; i++) {
+          const n = nodes[i];
+          mix(`${n.tagName}:${n.childElementCount}`);
+          const attrs = n.attributes;
+          for (let ai = 0; ai < attrs.length; ai++) {
+            const a = attrs[ai];
+            if (a.name.startsWith("data-dsaf-")) continue;
+            mix(`${a.name}=${a.value}`);
+          }
+        }
+        const inputs = document.querySelectorAll("input, select, textarea");
+        for (let i = 0; i < Math.min(inputs.length, 150); i++) {
+          const f = inputs[i];
+          mix(`${f.value}:${f.checked ? 1 : 0}:${typeof f.selectedIndex === "number" ? f.selectedIndex : ""}`);
+        }
+        return `${nodes.length}:${totalLen}:${h}:${window.location.href}`;
       })
       .catch(() => null);
   const canPress = !opts.readOnly && Boolean(page.mouse);
   const eligible = inspected.filter((x) => x.downHandlerMutates || x.safeToProbeDown);
-  const toProbe = canPress ? [...eligible.filter((x) => x.downHandlerMutates), ...eligible.filter((x) => !x.downHandlerMutates)].slice(0, 6) : [];
+  const toProbe = canPress ? eligible.filter((x) => x.safeToProbeDown).sort((a, b) => Number(b.downHandlerMutates) - Number(a.downHandlerMutates)).slice(0, 6) : [];
   const probed = new Set();
 
   try {
@@ -9060,12 +9231,16 @@ export async function auditPointerCancellation(page, opts = {}) {
       await page.mouse.move(item.cx, item.cy).catch(() => {});
       await page.waitForTimeout(50).catch(() => {});
       const hovered = await pageSig();
-      await page.mouse.down().catch(() => {});
-      await page.waitForTimeout(25).catch(() => {});
-      const pressed = await pageSig();
-      // Release outside the target: a compliant control aborts (no click) and/or reverses its down-event effect.
-      await page.mouse.move(0, 0).catch(() => {});
-      await page.mouse.up().catch(() => {});
+      let pressed;
+      try {
+        await page.mouse.down().catch(() => {});
+        await page.waitForTimeout(25).catch(() => {});
+        pressed = await pageSig();
+        // Release outside the target: a compliant control aborts (no click) and/or reverses its down-event effect.
+        await page.mouse.move(0, 0).catch(() => {});
+      } finally {
+        await page.mouse.up().catch(() => {});
+      }
       await page.evaluate(() => document.activeElement && typeof document.activeElement.blur === "function" && document.activeElement.blur()).catch(() => {});
       await page.waitForTimeout(25).catch(() => {});
       const released = await pageSig();
@@ -9493,8 +9668,20 @@ export async function auditKeyboardTrap(page, opts = {}) {
         for (const host of scope.querySelectorAll("*")) if (host.shadowRoot) walk(host.shadowRoot);
       };
       walk(document);
+      const nextParent = (el) => {
+        if (!el) return null;
+        if (el.parentElement) return el.parentElement;
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+      };
+      const hasDeepClosest = (el, selector) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          if (typeof cur.matches === "function" && cur.matches(selector)) return true;
+        }
+        return false;
+      };
       const tabbable = all.filter((el) => {
-        if (el.tabIndex < 0 || el.disabled || el.closest("[inert]")) return false;
+        if (el.tabIndex < 0 || el.disabled || hasDeepClosest(el, "[inert]")) return false;
         const cs = getComputedStyle(el);
         const r = el.getBoundingClientRect();
         return cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
@@ -9511,7 +9698,22 @@ export async function auditKeyboardTrap(page, opts = {}) {
     res.eligibleCount = count;
     if (count > KEYBOARD_TRAP_MAX_TABBABLES) return { ...res, skippedReason: `more than ${KEYBOARD_TRAP_MAX_TABBABLES} tabbable elements (step cap)` };
 
-    await page.evaluate(() => document.querySelector('[data-dsaf-kt="0"]')?.focus({ preventScroll: true })).catch(() => {});
+    await page
+      .evaluate(() => {
+        const findDeep = (sel, root = document) => {
+          const direct = root.querySelector(sel);
+          if (direct) return direct;
+          for (const host of root.querySelectorAll("*")) {
+            if (host.shadowRoot) {
+              const hit = findDeep(sel, host.shadowRoot);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+        findDeep('[data-dsaf-kt="0"]')?.focus({ preventScroll: true });
+      })
+      .catch(() => {});
     const seq = [await readActive()];
     let cycle = null;
     for (let i = 0; i < count + 3 && !cycle; i++) {
@@ -9523,9 +9725,15 @@ export async function auditKeyboardTrap(page, opts = {}) {
     res.testedCount = count;
     const inCycle = new Set(cycle.filter((k) => k !== "body"));
     const info = await page.evaluate((keys) => {
+      const nextParent = (el) => {
+        if (!el) return null;
+        if (el.parentElement) return el.parentElement;
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+      };
       const selOf = (el) => {
         const parts = [];
-        for (let cur = el, depth = 0; cur && cur.nodeType === 1 && depth < 5; cur = cur.parentElement, depth++) {
+        for (let cur = el, depth = 0; cur && cur.nodeType === 1 && depth < 5; cur = nextParent(cur), depth++) {
           if (cur.id && document.querySelectorAll("#" + CSS.escape(cur.id)).length === 1) {
             parts.unshift("#" + CSS.escape(cur.id));
             break;
@@ -9802,7 +10010,19 @@ export function parseCssPatchDeclarations(patchStr = "") {
     if (!/^(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)$/.test(property)) {
       throw new Error(`Invalid CSS property name '${property}' in --patch.`);
     }
-    if (!value || /url\s*\(|expression\s*\(|@import/i.test(value)) {
+    const decodedValue = value.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([\s\S])/g, (_, hex, ch) => {
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      return ch || "";
+    });
+    if (
+      !value ||
+      value.includes("\\") ||
+      /url\s*\(|image-set\s*\(|cross-fade\s*\(|src\s*\(|expression\s*\(|@import|(?:https?:|data:|javascript:)/i.test(decodedValue) ||
+      /url\s*\(|image-set\s*\(|cross-fade\s*\(|src\s*\(|expression\s*\(|@import|(?:https?:|data:|javascript:)/i.test(value)
+    ) {
       throw new Error(`Invalid CSS property value '${value}' for '${property}' in --patch.`);
     }
     declarations.push({ property, value });
@@ -9907,7 +10127,7 @@ export function buildInspectReport(rawSample = {}, opts = {}) {
   const isLargeText = fs >= 24 || (fs >= 18.66 && Number(s.fontWeight || 400) >= 700);
   const hints = [];
   if (s.focusable && !String(s.accessibleName || "").trim()) {
-    hints.push("Interactive/focusable element lacks an accessible name (`dsaf/unnamed-control`).");
+    hints.push("Interactive/focusable element lacks an accessible name (WCAG 4.1.2 / `dsaf/a11y-button-name`, `dsaf/a11y-link-name`, `dsaf/a11y-label`).");
   }
   if (contrastRatio !== null && contrastRatio < (isLargeText ? 3.0 : 4.5)) {
     hints.push(`Text contrast ${contrastRatio}:1 is below WCAG 2.2 AA threshold (${isLargeText ? "3.0:1" : "4.5:1"}).`);
@@ -10167,7 +10387,10 @@ export async function auditWaiAriaBehaviors(page, opts = {}) {
       const lb = (el.getAttribute("aria-labelledby") || "").trim();
       if (lb && lb.split(/\s+/).some((id) => Boolean((findIdDeep(el, id)?.textContent || "").trim()))) return true;
       if ((el.textContent || "").trim()) return true;
-      if (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) return true;
+      if (el.id) {
+        const lbl = (el.getRootNode?.() || document)?.querySelector?.(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && lbl.control === el) return true;
+      }
       return Boolean((el.getAttribute("placeholder") || el.getAttribute("title") || "").trim());
     };
     const labelOf = (el, fallback) =>
@@ -12083,12 +12306,13 @@ async function main() {
   }
   if (args.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--same-origin-only] [--no-sandbox] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-runtime.mjs (<draft.html|draft-dir|url>... | --cdp <port|url> [--target <match>] | --storybook <url|index.json> | --wiring-before <a> --wiring-after <b>) [--routes /,/about] [--out <file>] [--theme-toggle <sel>] [--actions <states.json>] [--fail-on-unreachable-action] [--live] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--extended-viewports] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inspect [--selector <sel>] [--patch <css>] [--interactive]] [--no-hide-overlays] [--skip-interactions] [--read-only] [--same-origin-only] [--no-sandbox] [--no-target-peers] [--trust-target-peers] [--max-stories <n>] [--shard <i/n>] [--concurrency <n>] [--screenshot <out.png> [--pins]] [--screenshot-diff <baseline.png> [--diff-threshold 1.0]] [--axe <path>] [--executable-path <path>] [--skip-shell-check] [--shell] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--fail-on floor|reflex|finish|none] [--no-timestamp] [--json] [--self-test] [--help]\n" +
         EXIT_CODES_HELP + " (runtime: default --fail-on floor = any page failed; --no-timestamp or SOURCE_DATE_EPOCH omits volatile timings from the JSON; Chromium runs in its OS sandbox, --no-sandbox or DSAF_NO_SANDBOX=1 turns it off for containers/CI running as root; an audited page may not navigate to another scheme or, for file:, outside its directory, popups are closed, --same-origin-only also blocks leaving the starting origin)"
     ));
     process.exit(0);
   }
   if (args.selfTest) process.exit(await runSelfTest());
+  if (args.noTargetPeers) process.env.DSAF_NO_TARGET_PEERS = "1";
 
   if (Boolean(args.wiringBefore) !== Boolean(args.wiringAfter)) {
     console.error("Error: --wiring-before and --wiring-after must both be provided together.");
@@ -12377,7 +12601,7 @@ async function main() {
         validateOutputAgainstRoots(annCand, "--annotate-failures", outputGuardRoots);
       }
     }
-    const preSearchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+    const preSearchPaths = isCdpAttachedArg && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
@@ -12405,12 +12629,31 @@ async function main() {
     process.exit(2);
   }
 
-  const searchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+  const searchPaths = isCdpAttached && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
   const pw = loadPlaywright(searchPaths);
   const { chromium } = pw;
   const browser = isCdpAttached
     ? await chromium.connectOverCDP(normalizeCdpEndpoint(args.cdp))
     : await launchBrowser(pw, args.browser, args.executablePath, args.noSandbox);
+  const cleanupSignalHandlers = (() => {
+    let closed = false;
+    const onSignal = (sig) => {
+      if (closed) return;
+      closed = true;
+      void browser.close().catch(() => {}).finally(() => {
+        process.exit(sig === "SIGINT" ? 130 : 143);
+      });
+    };
+    const onSigInt = () => onSignal("SIGINT");
+    const onSigTerm = () => onSignal("SIGTERM");
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
+    return () => {
+      closed = true;
+      process.removeListener("SIGINT", onSigInt);
+      process.removeListener("SIGTERM", onSigTerm);
+    };
+  })();
 
   if (args.inspect) {
     let inspRes;
@@ -12419,12 +12662,13 @@ async function main() {
         ? await findCdpPage(browser, args.cdpTarget)
         : await browser.newPage({ acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
       const inspNavNotes = [];
-      const inspNav = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(urlsOrFiles[0] || "about:blank"), {
-        cdp: isCdpAttached,
-        sameOriginOnly: args.sameOriginOnly,
-        notes: inspNavNotes,
-      });
+      let inspNav = null;
       try {
+        inspNav = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(urlsOrFiles[0] || "about:blank"), {
+          cdp: isCdpAttached,
+          sameOriginOnly: args.sameOriginOnly,
+          notes: inspNavNotes,
+        });
         if (!isCdpAttached && urlsOrFiles.length > 0 && process.env.DSAF_BLOCK_PRIVATE_HOSTS === "1") {
           const inspUrl = toUrl(urlsOrFiles[0]);
           if (/^https?:/i.test(inspUrl)) {
@@ -12448,11 +12692,16 @@ async function main() {
           interactive: args.interactive,
         });
       } finally {
-        if (isCdpAttached) await inspNav.dispose();
-        else await page.close().catch(() => {});
+        if (isCdpAttached) {
+          if (inspNav) await inspNav.dispose().catch(() => {});
+        } else {
+          if (inspNav) await inspNav.dispose().catch(() => {});
+          await page.close().catch(() => {});
+        }
         for (const n of inspNavNotes) console.error(escCtl(n));
       }
     } finally {
+      cleanupSignalHandlers();
       await browser.close().catch(() => {});
     }
     const outStr = JSON.stringify(inspRes, null, 2) + "\n";
@@ -12500,6 +12749,7 @@ async function main() {
     // C7: one target = one page in its own browser context. --concurrency N runs N of them at a time; every result
     // is stored by input index, so the report is the same as a sequential run.
     const auditTarget = async (target, targetIndex) => {
+      const effReadOnly = Boolean(isCdpAttached || args.readOnly);
       const pageErrors = [];
       const consoleErrors = [];
       const page = isCdpAttached
@@ -12518,30 +12768,35 @@ async function main() {
       const onFrameNavigated = (frame) => {
         if (frame === page.mainFrame()) needsAxeInject = true;
       };
-      page.on("pageerror", onPageError);
-      page.on("console", onConsole);
-      page.on("framenavigated", onFrameNavigated);
-      // Blocked navigations and closed popups are reported as notes in consoleErrors (they do not gate).
-      const navPolicy = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(target), {
-        cdp: isCdpAttached,
-        sameOriginOnly: args.sameOriginOnly,
-        notes: consoleErrors,
-      });
-      if (isCdpAttached) await navPolicy.arm();
       const findVisibleEl = async (sel) => {
         for (const h of await page.$$(sel)) {
           if (await h.isVisible().catch(() => false)) return h;
         }
         return null;
       };
+      let navPolicy = null;
       let cdpThemeToggleClicked = false;
       let cdpShellThemeClicked = false;
       let cdpDomChangedOnClick = false;
       let cdpToggleClicks = 0;
-      const cdpBlockedBeforeProbe = isCdpAttached && navPolicy.hasCdpViolation();
-      const cdpInitialDomTheme = isCdpAttached && !cdpBlockedBeforeProbe
-        ? await page
-            .evaluate(() => {
+      let cdpInitialDomTheme = null;
+      let cdpInitialScroll = null;
+      let cdpInjectedAxe = false;
+      try {
+        page.on("pageerror", onPageError);
+        page.on("console", onConsole);
+        page.on("framenavigated", onFrameNavigated);
+        // Blocked navigations and closed popups are reported as notes in consoleErrors (they do not gate).
+        navPolicy = await installNavPolicy(page, isCdpAttached ? page.url() : toUrl(target), {
+          cdp: isCdpAttached,
+          sameOriginOnly: args.sameOriginOnly,
+          notes: consoleErrors,
+        });
+        if (isCdpAttached) await navPolicy.arm();
+        const cdpBlockedBeforeProbe = isCdpAttached && navPolicy.hasCdpViolation();
+        cdpInitialDomTheme = isCdpAttached && !cdpBlockedBeforeProbe
+          ? await page
+              .evaluate(() => {
               const root = document.documentElement;
               const body = document.body;
               const appShell = document.querySelector("#app, #root, #__next") || document.querySelector("main");
@@ -12585,13 +12840,11 @@ async function main() {
                   theme: b.getAttribute("data-theme"),
                   ariaPressed: b.getAttribute("aria-pressed"),
                 })),
-              };
-            })
-            .catch(() => null)
-        : null;
-      const cdpInitialScroll = isCdpAttached && !cdpBlockedBeforeProbe ? await captureScrollPosition(page) : null;
-      let cdpInjectedAxe = false;
-      try {
+                };
+              })
+              .catch(() => null)
+          : null;
+        cdpInitialScroll = isCdpAttached && !cdpBlockedBeforeProbe ? await captureScrollPosition(page) : null;
         let storyReadiness = null;
         if (!isCdpAttached) {
           const targetUrl = toUrl(target);
@@ -12682,7 +12935,7 @@ async function main() {
           }
         }
 
-        if (args.live && !args.skipInteractions && !fileRes.shell?.present && !isCdpAttached) {
+        if (args.live && !args.skipInteractions && !fileRes.shell?.present && !effReadOnly) {
           fileRes.interactions = await auditLiveInteractions(page, args.themeToggle);
           if (fileRes.interactions.failures.length > 0) {
             fileRes.passed = false;
@@ -13129,8 +13382,8 @@ async function main() {
           }
           await waitForSettled(page, 150);
 
-          const geom = await auditGeometryInventoryAndSlop(page, m.isMobile, isCdpAttached);
-          const hoverFails = m.isMobile || isCdpAttached || m.action ? [] : await auditFilledButtonHoverContrast(page);
+          const geom = await auditGeometryInventoryAndSlop(page, m.isMobile, effReadOnly);
+          const hoverFails = m.isMobile || effReadOnly || m.action ? [] : await auditFilledButtonHoverContrast(page);
           let axeViolations = [];
           let axeIncomplete = [];
           if (axePath) {
@@ -13202,7 +13455,7 @@ async function main() {
             fileRes.diacriticsAndStatesDark = await auditDiacriticsIosAndStates(page, {
               mode: "desktop",
               file: fileRes.file,
-              readOnly: isCdpAttached,
+              readOnly: effReadOnly,
             });
             if (!fileRes.diacriticsAndStatesDark.passed) {
               fileRes.passed = false;
@@ -13214,7 +13467,11 @@ async function main() {
             fileRes.darkLightPatches.findings = fileRes.darkLightPatches.findings.map((f) => ({ ...f, file: fileRes.file }));
           }
           if (m.isMobile && !fileRes.diacriticsAndStatesMobile) {
-            fileRes.diacriticsAndStatesMobile = await auditDiacriticsIosAndStates(page, { mode: "mobile", file: fileRes.file });
+            fileRes.diacriticsAndStatesMobile = await auditDiacriticsIosAndStates(page, {
+              mode: "mobile",
+              file: fileRes.file,
+              readOnly: effReadOnly,
+            });
             if (!fileRes.diacriticsAndStatesMobile.passed) {
               fileRes.passed = false;
               report.allPassed = false;
@@ -13242,7 +13499,7 @@ async function main() {
             ...(desktopCheck?.clippedTargets || []),
             ...(desktopCheck?.childOverflows || []),
           ],
-          pageErrors: [...pageErrors, ...consoleErrors],
+          pageErrors: pageErrors.filter((m) => !String(m).startsWith(NAV_POLICY_NOTE)),
         });
         fileRes.craftQuality = craftBrandRes.craftQuality;
         fileRes.slopScore = craftBrandRes.slopScore;
@@ -13280,11 +13537,11 @@ async function main() {
           report.allPassed = false;
         }
 
-        const focusObscuredRes = await auditFocusNotObscured(page, { readOnly: isCdpAttached });
+        const focusObscuredRes = await auditFocusNotObscured(page, { readOnly: effReadOnly });
         const labelInNameRes = await auditLabelInName(page);
-        const keyboardTrapRes = await auditKeyboardTrap(page, { readOnly: isCdpAttached });
-        const pointerCancelRes = await auditPointerCancellation(page, { readOnly: isCdpAttached });
-        const waiAriaRes = await auditWaiAriaBehaviors(page, { readOnly: isCdpAttached });
+        const keyboardTrapRes = await auditKeyboardTrap(page, { readOnly: effReadOnly });
+        const pointerCancelRes = await auditPointerCancellation(page, { readOnly: effReadOnly });
+        const waiAriaRes = await auditWaiAriaBehaviors(page, { readOnly: effReadOnly });
         fileRes.wcag22Probes = {
           focusNotObscured: focusObscuredRes,
           labelInName: labelInNameRes,
@@ -13310,14 +13567,14 @@ async function main() {
           report.allPassed = false;
         }
 
-        fileRes.forcedColors = await auditForcedColors(page, { readOnly: isCdpAttached });
+        fileRes.forcedColors = await auditForcedColors(page, { readOnly: effReadOnly });
         fileRes.forcedColors.findings = fileRes.forcedColors.findings.map((f) => ({ ...f, file: fileRes.file }));
         if (!fileRes.forcedColors.passed) {
           fileRes.passed = false;
           report.allPassed = false;
         }
 
-        fileRes.modalEscapeStack = await auditModalEscapeStack(page, { readOnly: isCdpAttached });
+        fileRes.modalEscapeStack = await auditModalEscapeStack(page, { readOnly: effReadOnly });
         fileRes.modalEscapeStack.findings = fileRes.modalEscapeStack.findings.map((f) => ({ ...f, file: fileRes.file }));
         if (!fileRes.modalEscapeStack.passed) {
           fileRes.passed = false;
@@ -13326,7 +13583,7 @@ async function main() {
 
         // Wave 6: Forensic Browser 2.0 resilience probes
         fileRes.focusPixelDiff = await auditFocusPixelAppearance(page, {
-          readOnly: isCdpAttached,
+          readOnly: effReadOnly,
           focusAaa: args.focusAaa,
           file: fileRes.file,
         });
@@ -13336,7 +13593,7 @@ async function main() {
         }
 
         fileRes.textSpacingTorture = await auditTextSpacingTorture(page, {
-          readOnly: isCdpAttached,
+          readOnly: effReadOnly,
           file: fileRes.file,
         });
         if (!fileRes.textSpacingTorture.passed) {
@@ -13345,7 +13602,7 @@ async function main() {
         }
 
         fileRes.zoom200Resilience = await auditZoom200Resilience(page, {
-          readOnly: isCdpAttached,
+          readOnly: effReadOnly,
           file: fileRes.file,
         });
         if (!fileRes.zoom200Resilience.passed) {
@@ -13361,7 +13618,7 @@ async function main() {
           }
         }
 
-        const diaDesktop = await auditDiacriticsIosAndStates(page, { mode: "desktop", file: fileRes.file, readOnly: isCdpAttached });
+        const diaDesktop = await auditDiacriticsIosAndStates(page, { mode: "desktop", file: fileRes.file, readOnly: effReadOnly });
         const diaDark = fileRes.diacriticsAndStatesDark;
         const diaMobile = fileRes.diacriticsAndStatesMobile;
         const seenDiaKeys = new Set();
@@ -13433,7 +13690,7 @@ async function main() {
 
         fileRes.needsReview = mergeStateFindings(stateNeedsReview).map((f) => ({ ...f, file: fileRes.file }));
         // B6: what every probe really exercised; "recognised but not tested" is surfaced for review, never as a pass.
-        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), readOnly: isCdpAttached });
+        fileRes.probeCoverage = buildProbeCoverage(fileRes, { axeAvailable: Boolean(axePath), readOnly: effReadOnly });
         fileRes.needsReview.push(
           ...probeCoverageNeedsReview(fileRes.probeCoverage, fileRes.file),
           ...keyboardTrapRes.needsReview.map((n) => ({ ...n, file: fileRes.file })),
@@ -13506,52 +13763,55 @@ async function main() {
         }
 
         if (args.storybook) {
-          await page.emulateMedia({ reducedMotion: "reduce" });
-          await waitForSettled(page, 100);
-          fileRes.reducedMotion = await page.evaluate(() => {
-            const matches = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-            const parseDurList = (val) =>
-              String(val || "0s")
-                .split(",")
-                .map((raw) => {
-                  const s = raw.trim().toLowerCase();
-                  const n = parseFloat(s) || 0;
-                  return s.endsWith("ms") ? n / 1000 : n;
-                });
-            const splitList = (val, fallback) => {
-              const parts = String(val || "")
-                .split(",")
-                .map((x) => x.trim().toLowerCase())
-                .filter(Boolean);
-              return parts.length > 0 ? parts : [fallback];
-            };
-            const unguarded = [];
-            for (const el of document.querySelectorAll("*")) {
-              const cs = getComputedStyle(el);
-              if (cs.display === "none") continue;
-              const transDurs = parseDurList(cs.transitionDuration);
-              const transProps = splitList(cs.transitionProperty, "all");
-              const maxTrans = Math.max(
-                0,
-                ...transProps.map((prop, idx) => (prop === "none" ? 0 : transDurs[idx % transDurs.length] || 0))
-              );
-              const animDurs = parseDurList(cs.animationDuration);
-              const animNames = splitList(cs.animationName, "none");
-              const animStates = splitList(cs.animationPlayState, "running");
-              const maxAnim = Math.max(
-                0,
-                ...animNames.map((name, idx) =>
-                  name === "none" || animStates[idx % animStates.length] === "paused" ? 0 : animDurs[idx % animDurs.length] || 0
-                )
-              );
-              const dur = Math.max(maxTrans, maxAnim);
-              if (dur > 0.25) {
-                unguarded.push({ tag: el.tagName.toLowerCase(), dur });
+          try {
+            await page.emulateMedia({ reducedMotion: "reduce" });
+            await waitForSettled(page, 100);
+            fileRes.reducedMotion = await page.evaluate(() => {
+              const matches = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+              const parseDurList = (val) =>
+                String(val || "0s")
+                  .split(",")
+                  .map((raw) => {
+                    const s = raw.trim().toLowerCase();
+                    const n = parseFloat(s) || 0;
+                    return s.endsWith("ms") ? n / 1000 : n;
+                  });
+              const splitList = (val, fallback) => {
+                const parts = String(val || "")
+                  .split(",")
+                  .map((x) => x.trim().toLowerCase())
+                  .filter(Boolean);
+                return parts.length > 0 ? parts : [fallback];
+              };
+              const unguarded = [];
+              for (const el of document.querySelectorAll("*")) {
+                const cs = getComputedStyle(el);
+                if (cs.display === "none") continue;
+                const transDurs = parseDurList(cs.transitionDuration);
+                const transProps = splitList(cs.transitionProperty, "all");
+                const maxTrans = Math.max(
+                  0,
+                  ...transProps.map((prop, idx) => (prop === "none" ? 0 : transDurs[idx % transDurs.length] || 0))
+                );
+                const animDurs = parseDurList(cs.animationDuration);
+                const animNames = splitList(cs.animationName, "none");
+                const animStates = splitList(cs.animationPlayState, "running");
+                const maxAnim = Math.max(
+                  0,
+                  ...animNames.map((name, idx) =>
+                    name === "none" || animStates[idx % animStates.length] === "paused" ? 0 : animDurs[idx % animDurs.length] || 0
+                  )
+                );
+                const dur = Math.max(maxTrans, maxAnim);
+                if (dur > 0.25) {
+                  unguarded.push({ tag: el.tagName.toLowerCase(), dur });
+                }
               }
-            }
-            return { mediaMatches: matches, unguardedAnimatedCount: unguarded.length };
-          });
-          await page.emulateMedia({ reducedMotion: "no-preference" });
+              return { mediaMatches: matches, unguardedAnimatedCount: unguarded.length };
+            });
+          } finally {
+            await page.emulateMedia({ reducedMotion: null }).catch(() => {});
+          }
         }
         }
 
@@ -13760,8 +14020,9 @@ async function main() {
               .catch(() => {});
           }
           if (cdpInitialScroll) await restoreScrollPosition(page, cdpInitialScroll);
-          await navPolicy.dispose();
+          if (navPolicy) await navPolicy.dispose().catch(() => {});
         } else {
+          if (navPolicy) await navPolicy.dispose().catch(() => {});
           await page.close().catch(() => {});
         }
       }
@@ -13790,6 +14051,7 @@ async function main() {
       }
     }
   } finally {
+    cleanupSignalHandlers();
     await browser.close().catch(() => {});
   }
 

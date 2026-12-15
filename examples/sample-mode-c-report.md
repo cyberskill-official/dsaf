@@ -76,7 +76,7 @@ This table shows the pre-computed `dsaf-scores/2` calibration scorecard in `fixt
 
 Each approved remediation track renders inside DSAF's single-file Comparison Shell (`Before · Track A · Track B · Compare`). Browser verification checks Chromium and WebKit for:
 
-- zero horizontal overflow, Accessible Perceptual Contrast Algorithm (`Lc`) compliance, and zero `axe-core` errors;
+- zero horizontal overflow, WCAG 2.2 contrast compliance, and zero `axe-core` errors;
 - `forced-colors: active` border retention and nested modal `Escape` dismissal stacks;
 - zero hover paint mutations or pointer cursors on disabled controls;
 - deterministic visual craft geometry and typography checks (`audit-craft-slop.mjs`) plus the advisory `0..100` AI-slop score, using `--mask` to stabilize dynamic regions between captures.

@@ -11,6 +11,9 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { findBalancedCssParenEnd, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cvdIndistinctMessage,
@@ -25,6 +28,7 @@ import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTok
 import { errorExitCode,
   applyFileKindDemotion,
   dropOgTemplateStyleFindings,
+  isOgTemplateFile,
   assertFailOn,
   assertGateProfile,
   applyCentralWaivers,
@@ -1048,7 +1052,7 @@ export function dtcgColorValueProblem(val) {
     }
     if (!parseCssColorToRgba(s)) return "not a parseable color";
     const fn = /^(rgba?|hsla?)\s*\(([^()]*)\)$/i.exec(s);
-    if (fn) {
+    if (fn && !/^from\s+/i.test(fn[2].trim())) {
       const parts = fn[2].split(/[\s,/]+/).filter(Boolean);
       const isRgb = fn[1].toLowerCase().startsWith("rgb");
       for (let i = 0; i < Math.min(parts.length, 4); i++) {
@@ -2067,7 +2071,7 @@ function hslToSrgb(hDeg, sPct, lPct) {
   return hslToSrgbFloat(hDeg, sPct, lPct).map((c) => Math.round(clamp01(c) * 255));
 }
 
-function parseCssAngleDeg(tok) {
+function parseCssAngleDeg(tok, vars = null) {
   const s = String(tok || "").trim();
   const nm = /^([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(s);
   if (nm) {
@@ -2078,13 +2082,13 @@ function parseCssAngleDeg(tok) {
     if (unit === "turn") return val * 360;
     return val;
   }
-  if (/^(?:calc|min|max|clamp)\s*\(/i.test(s)) {
-    return evalCssNumericExpr(s, null, "angle");
+  if (vars || /^(?:calc|min|max|clamp)\s*\(/i.test(s)) {
+    return evalCssNumericExpr(s, null, "angle", vars);
   }
   return null;
 }
 
-function parseCssAlpha(tok) {
+function parseCssAlpha(tok, vars = null) {
   const s = String(tok || "").trim();
   if (/^none$/i.test(s)) return NaN;
   const am = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(%?)$/.exec(s);
@@ -2093,8 +2097,8 @@ function parseCssAlpha(tok) {
     const n = Number.parseFloat(isPct ? s.slice(0, -1) : s);
     return Number.isFinite(n) ? (isPct ? n / 100 : n) : null;
   }
-  if (/^(?:calc|min|max|clamp)\s*\(/i.test(s)) {
-    return evalCssNumericExpr(s, 1, "scalar");
+  if (vars || /^(?:calc|min|max|clamp)\s*\(/i.test(s)) {
+    return evalCssNumericExpr(s, 1, "scalar", vars);
   }
   return null;
 }
@@ -2424,12 +2428,12 @@ export function splitCssTopLevelSpaces(str) {
   return parts;
 }
 
-export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
+export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar", vars = null) {
   const s = String(rawExpr || "").trim();
   if (!s || s.length > 4096) return null;
   const MAX_EXPR_DEPTH = 64;
   const angleMul = { deg: 1, rad: 180 / Math.PI, grad: 0.9, turn: 360 };
-  if (kind === "scalar" && !/[()+\-*/]|^(?:calc|min|max|clamp)\b/i.test(s)) {
+  if (!vars && kind === "scalar" && !/[()+\-*/]|^(?:calc|min|max|clamp)\b/i.test(s)) {
     const pm = /^([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(%?)$/.exec(s);
     if (!pm) return null;
     const n = Number.parseFloat(pm[1]);
@@ -2536,6 +2540,7 @@ export function evalCssNumericExpr(rawExpr, pctScale = 1, kind = "scalar") {
     }
     if (tk.type === "id") {
       const fn = consume().val;
+      if (vars && Object.hasOwn(vars, fn) && peek()?.val !== "(") return vars[fn];
       if (fn === "e" && peek()?.val !== "(") return Math.E;
       if (fn === "pi" && peek()?.val !== "(") return Math.PI;
       if (peek()?.type !== "sym" || peek().val !== "(") return null;
@@ -2896,22 +2901,66 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   if (!/^(?:oklch|oklab|rgba?|hsla?|hwb|lab|lch|color)$/.test(fn)) return null;
   const slashParts = splitCssTopLevel(body, "/");
   if (slashParts.length > 2) return null;
-  let mainStr = slashParts[0];
+  const mainStr = slashParts[0].trim();
+  let vars = null;
   let alpha = 1;
+  let effectiveParts = null;
+  let effectiveColorCs = null;
+  if (/^from\s+/i.test(mainStr)) {
+    const rcsToks = splitCssTopLevelSpaces(mainStr);
+    if (rcsToks.length < 4 || rcsToks[0].toLowerCase() !== "from") return null;
+    const originCol = parseCssColorToSpaceColor(rcsToks[1], normMode, depth + 1);
+    if (!originCol) return null;
+    const origAlpha = Number.isNaN(originCol.alpha) ? 0 : originCol.alpha;
+    alpha = originCol.alpha;
+    const targetCs =
+      fn === "color"
+        ? (rcsToks[2] || "").toLowerCase()
+        : fn === "rgb" || fn === "rgba"
+        ? "srgb"
+        : fn === "hsl" || fn === "hsla"
+        ? "hsl"
+        : fn;
+    const exprToks = fn === "color" ? rcsToks.slice(3) : rcsToks.slice(2);
+    if (exprToks.length !== 3) return null;
+    if (fn === "color" && !colorSpaceComponentsToLinSrgb(targetCs, 0, 0, 0)) return null;
+    const origComps = convertSpaceColor(originCol, targetCs);
+    if (!origComps) return null;
+    const z = (v) => (Number.isNaN(v) ? 0 : v);
+    const [o0, o1, o2] = [z(origComps[0]), z(origComps[1]), z(origComps[2])];
+    if (fn === "rgb" || fn === "rgba") {
+      vars = { r: o0 * 255, g: o1 * 255, b: o2 * 255, alpha: origAlpha };
+    } else if (fn === "hsl" || fn === "hsla") {
+      vars = { h: o0, s: o1, l: o2, alpha: origAlpha };
+    } else if (fn === "hwb") {
+      vars = { h: o0, w: o1, b: o2, alpha: origAlpha };
+    } else if (fn === "lab" || fn === "oklab") {
+      vars = { l: o0, a: o1, b: o2, alpha: origAlpha };
+    } else if (fn === "lch" || fn === "oklch") {
+      vars = { l: o0, c: o1, h: o2, alpha: origAlpha };
+    } else if (targetCs.startsWith("xyz")) {
+      vars = { x: o0, y: o1, z: o2, alpha: origAlpha };
+    } else {
+      vars = { r: o0, g: o1, b: o2, alpha: origAlpha };
+    }
+    effectiveColorCs = targetCs;
+    effectiveParts = exprToks;
+  }
   if (slashParts.length === 2) {
-    const aVal = parseCssAlpha(slashParts[1]);
+    const aVal = parseCssAlpha(slashParts[1], vars);
     if (aVal === null) return null;
     alpha = Number.isNaN(aVal) ? NaN : clamp01(aVal);
   }
-  const commaParts = splitCssTopLevel(mainStr, ",");
-  const hasCommas = commaParts.length > 1;
-  const parts = hasCommas ? commaParts : splitCssTopLevelSpaces(mainStr);
+  const commaParts = effectiveParts ? [] : splitCssTopLevel(mainStr, ",");
+  const hasCommas = !effectiveParts && commaParts.length > 1;
+  const parts = effectiveParts || (hasCommas ? commaParts : splitCssTopLevelSpaces(mainStr));
   if (fn === "color") {
-    if (parts.length !== 4) return null;
-    const cs = parts[0].toLowerCase();
-    const vals = parts.slice(1).map((p) => {
+    const cs = effectiveColorCs || (parts.length === 4 ? parts[0].toLowerCase() : "");
+    const cToks = effectiveColorCs ? parts : parts.slice(1);
+    if (!cs || cToks.length !== 3) return null;
+    const vals = cToks.map((p) => {
       if (/^none$/i.test(p)) return NaN;
-      const v = evalCssNumericExpr(p, 1, "scalar");
+      const v = evalCssNumericExpr(p, 1, "scalar", vars);
       return v !== null && Number.isFinite(v) ? v : null;
     });
     if (vals.some((v) => v === null)) return null;
@@ -2920,7 +2969,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   }
   if (fn === "rgb" || fn === "rgba" || fn === "hsl" || fn === "hsla" || fn === "hwb") {
     if (fn !== "hwb" && hasCommas && parts.length === 4 && slashParts.length === 1) {
-      const aVal = parseCssAlpha(parts[3]);
+      const aVal = parseCssAlpha(parts[3], vars);
       if (aVal === null) return null;
       alpha = Number.isNaN(aVal) ? NaN : clamp01(aVal);
     } else if (parts.length !== 3) {
@@ -2929,14 +2978,14 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
     if (fn === "rgb" || fn === "rgba") {
       const ch = parts.slice(0, 3).map((p) => {
         if (/^none$/i.test(p)) return NaN;
-        const v = evalCssNumericExpr(p, 255, "scalar");
+        const v = evalCssNumericExpr(p, 255, "scalar", vars);
         return v !== null && Number.isFinite(v) ? clamp01(v / 255) : null;
       });
       return ch.every((v) => v !== null) ? { cs: "srgb", comps: ch, alpha } : null;
     }
-    const h = /^none$/i.test(parts[0]) ? NaN : parseCssAngleDeg(parts[0]);
-    const p1v = /^none$/i.test(parts[1]) ? NaN : evalCssNumericExpr(parts[1], 100, "scalar");
-    const p2v = /^none$/i.test(parts[2]) ? NaN : evalCssNumericExpr(parts[2], 100, "scalar");
+    const h = /^none$/i.test(parts[0]) ? NaN : parseCssAngleDeg(parts[0], vars);
+    const p1v = /^none$/i.test(parts[1]) ? NaN : evalCssNumericExpr(parts[1], 100, "scalar", vars);
+    const p2v = /^none$/i.test(parts[2]) ? NaN : evalCssNumericExpr(parts[2], 100, "scalar", vars);
     if (h === null || p1v === null || p2v === null || (!Number.isNaN(p1v) && !Number.isFinite(p1v)) || (!Number.isNaN(p2v) && !Number.isFinite(p2v))) {
       return null;
     }
@@ -2945,7 +2994,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   if (parts.length !== 3) return null;
   const parseUnitOrPct = (p, pctScale) => {
     if (/^none$/i.test(p)) return NaN;
-    const n = evalCssNumericExpr(p, pctScale, "scalar");
+    const n = evalCssNumericExpr(p, pctScale, "scalar", vars);
     return n !== null && Number.isFinite(n) ? n : null;
   };
   if (fn === "lab" || fn === "lch") {
@@ -2958,7 +3007,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
       return { cs: "lab", comps: [L, a, b], alpha };
     }
     const rawC = parseUnitOrPct(parts[1], 150);
-    const h = /^none$/i.test(parts[2]) ? NaN : parseCssAngleDeg(parts[2]);
+    const h = /^none$/i.test(parts[2]) ? NaN : parseCssAngleDeg(parts[2], vars);
     if (rawC === null || h === null) return null;
     return { cs: "lch", comps: [L, Number.isNaN(rawC) ? NaN : Math.max(0, rawC), h], alpha };
   }
@@ -2971,7 +3020,7 @@ export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
     return { cs: "oklab", comps: [L, a, b], alpha };
   }
   const C = parseUnitOrPct(parts[1], 0.4);
-  const h = /^none$/i.test(parts[2]) ? NaN : parseCssAngleDeg(parts[2]);
+  const h = /^none$/i.test(parts[2]) ? NaN : parseCssAngleDeg(parts[2], vars);
   if (C === null || h === null) return null;
   return { cs: "oklch", comps: [L, Number.isNaN(C) ? NaN : Math.max(0, C), h], alpha };
 }
@@ -3272,11 +3321,30 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
     if (Array.isArray(val.components) && val.components.length >= 3) {
       const rawCs = String(val.colorSpace || "srgb").toLowerCase();
       const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
+      const resolveCompNum = (rawItem) => {
+        if (typeof rawItem === "number" && Number.isFinite(rawItem)) return rawItem;
+        if (typeof rawItem === "string") {
+          const at = aliasTarget(rawItem);
+          const pt = at ? pickModeTarget(at) : null;
+          if (pt) {
+            const s = resolveInlineRefScalarOrCssExpr(byPath.get(pt), [...stack, pt]);
+            if (s != null) {
+              const n = Number(s);
+              if (Number.isFinite(n)) return n;
+            }
+          }
+        }
+        return null;
+      };
       const hasNoneAlpha = typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim());
+      let resolvedAlphaNum = typeof val.alpha === "number" && Number.isFinite(val.alpha) ? val.alpha : null;
+      if (!hasNoneAlpha && resolvedAlphaNum === null && typeof val.alpha === "string") {
+        resolvedAlphaNum = resolveCompNum(val.alpha);
+      }
       const alphaStr = hasNoneAlpha
         ? "none"
-        : typeof val.alpha === "number" && Number.isFinite(val.alpha)
-        ? String(clamp01(val.alpha))
+        : resolvedAlphaNum !== null
+        ? String(clamp01(resolvedAlphaNum))
         : "1";
       const fmtNum = (v) => String(Object.is(v, -0) ? 0 : Number(v));
       const compStrs = [];
@@ -3285,11 +3353,14 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = nu
         if (typeof n === "string" && /^none$/i.test(n.trim())) {
           compStrs.push("none");
           rawNums.push(0);
-        } else if (typeof n === "number" && Number.isFinite(n)) {
-          compStrs.push(fmtNum(n));
-          rawNums.push(n);
         } else {
-          return null;
+          const numVal = resolveCompNum(n);
+          if (numVal !== null) {
+            compStrs.push(fmtNum(numVal));
+            rawNums.push(numVal);
+          } else {
+            return null;
+          }
         }
       }
       let expr = null;
@@ -4566,30 +4637,7 @@ export function evaluateTonalGradeScale(colorEntries = []) {
   return { familiesChecked, pairsChecked, violations };
 }
 
-function findBalancedCssParenEnd(str, openIdx) {
-  let depth = 0;
-  let quote = null;
-  for (let k = openIdx; k < str.length; k++) {
-    const ch = str[k];
-    if (quote) {
-      if (ch === "\\" && k + 1 < str.length) {
-        k += quotedEscLen(str, k, str.length) - 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      depth++;
-    } else if (ch === ")") {
-      depth--;
-      if (depth === 0) return k;
-    }
-  }
-  return -1;
-}
+const findBalancedCssParenEndLegacyUnused = null;
 
 const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_`])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const CSS_DECL_HEX_COLOR_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
@@ -7004,9 +7052,10 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssV
     fontSizes.splice(0, fontSizes.length, ...rootFontSizes);
   }
 
-  // Tailwind config theme scales (tailwindConfigScales): `theme.fontSize` / `theme.extend.fontSize`, `borderRadius`.
+  // Tailwind config theme scales (tailwindConfigScales): `theme.fontSize` / `theme.extend.fontSize`, `borderRadius`, `spacing`.
   for (const e of extra.fontSizes || []) addDimEntry(fontSizes, seenFontSizeKeys, e.name, e, e.source || "tailwind-config");
   for (const e of extra.radii || []) addDimEntry(radii, seenRadiiKeys, e.name, e, e.source || "tailwind-config");
+  for (const e of extra.spacing || []) addDimEntry(spacing, seenSpacingKeys, e.name, e, e.source || "tailwind-config");
 
   return { colors, spacing, radii, fontSizes, zIndex };
 }
@@ -7117,10 +7166,11 @@ function splitJsObjectEntries(body) {
  */
 export function tailwindConfigScales(text, file = "tailwind.config") {
   const src = String(text || "");
-  const out = { fontSizes: [], radii: [] };
+  const out = { fontSizes: [], radii: [], spacing: [] };
   for (const [key, bucket] of [
     ["fontSize", out.fontSizes],
     ["borderRadius", out.radii],
+    ["spacing", out.spacing],
   ]) {
     const re = new RegExp(String.raw`(?:^|[\s{,])["']?${key}["']?\s*:\s*\{`, "g");
     let m;
@@ -7586,9 +7636,32 @@ function collectCssTemplateDeclarations(src, ranges, rel, allowJsx, acc) {
 }
 
 const CENSUS_GLOBAL_KW_RE = /^(?:inherit|initial|unset|revert(?:-layer)?)$/i;
-// A value made only of literal lengths or percentages (`6px`, `0.875rem`, `4px 8px / 2px`, `50%`): no var(), no Sass or
-// Less variable, no function, no keyword.
-const CENSUS_RAW_LENGTHS_RE = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?(?:\s*\/?\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|ch|ex)?)*$/i;
+const CENSUS_SINGLE_LENGTH_RE =
+  /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|cqw|cqh|cqi|cqb|cqmin|cqmax|ch|ex|cap|ic|lh|rlh)?$/i;
+// Linear validator (avoids catastrophic regex backtracking): accepts space-separated literal lengths with at most one `/`.
+function isCensusRawLengths(rawVal) {
+  const s = String(rawVal || "").trim();
+  if (!s || s.length > 256) return false;
+  let sawSlash = false;
+  let sawToken = false;
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r" || s[i] === "\f")) i++;
+    if (i >= s.length) break;
+    if (s[i] === "/") {
+      if (!sawToken || sawSlash) return false;
+      sawSlash = true;
+      i++;
+      while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r" || s[i] === "\f")) i++;
+      if (i >= s.length) return false;
+    }
+    const start = i;
+    while (i < s.length && s[i] !== " " && s[i] !== "\t" && s[i] !== "\n" && s[i] !== "\r" && s[i] !== "\f" && s[i] !== "/") i++;
+    if (!CENSUS_SINGLE_LENGTH_RE.test(s.slice(start, i))) return false;
+    sawToken = true;
+  }
+  return sawToken;
+}
 const CENSUS_COLOR_EXACT_PROPS = new Set([
   "color",
   "background-color",
@@ -7672,31 +7745,6 @@ const CENSUS_RADIUS_PROPS = new Set([
   "border-end-end-radius",
 ]);
 
-function replaceCssVarCallsWithTokenMarker(valStr) {
-  const s = String(valStr || "");
-  let out = "";
-  let i = 0;
-  let hasVar = false;
-  while (i < s.length) {
-    if (
-      (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1])) &&
-      /^var\s*\(/i.test(s.slice(i))
-    ) {
-      const openIdx = s.indexOf("(", i);
-      const closeIdx = findBalancedCssParenEnd(s, openIdx);
-      if (closeIdx !== -1) {
-        hasVar = true;
-        out += " __TOKEN__ ";
-        i = closeIdx + 1;
-        continue;
-      }
-    }
-    out += s[i];
-    i++;
-  }
-  return { masked: out, hasVar };
-}
-
 function hasHardcodedCssColorOutsideVar(maskedVal) {
   const noUrl = maskCssUrlsPreservingLines(String(maskedVal || ""));
   if (/(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(noUrl)) {
@@ -7772,6 +7820,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         out += "_";
         continue;
       }
+      if (ch === "\\" && k + 1 < str.length) { out += "__"; k++; continue; }
       // Masked with `_`, not spaces: `.A[data-x]:not(...)` stays one compound.
       if (ch === '"' || ch === "'") { q = ch; out += "_"; continue; }
       if (ch === "[") { bDepth++; out += "_"; continue; }
@@ -7822,7 +7871,13 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     return lastEmit === 0 ? cur : parts.join("") + cur.slice(lastEmit);
   };
   const inspectSelectorHeader = (rawHeader, headerOffset, stack) => {
-    const parentRule = [...stack].reverse().find((fr) => fr.kind === "rule");
+    let parentRule = null;
+    for (let k = stack.length - 1; k >= 0; k--) {
+      if (stack[k].kind === "rule") {
+        parentRule = stack[k];
+        break;
+      }
+    }
     const parentDepth = parentRule ? parentRule.depth : 0;
     const sels = splitCssTopLevel(rawHeader, ",");
     let maxDepth = parentDepth || 1;
@@ -7833,7 +7888,7 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       const noAttr = maskAttrAndQuotes(sel);
       const noWhere = maskZeroSpecWhere(noAttr);
       const hasId = /#[a-zA-Z_-][a-zA-Z0-9_-]*/.test(noWhere);
-      const flat = maskParensForCombinators(noAttr);
+      const flat = maskParensForCombinators(noWhere);
       const allParts = flat.split(/(?:\s*[>+~]\s*|\s+)/).filter(Boolean);
       // SCSS/Less `&`: the compound holding it (`&`, `&-suffix`, `&:hover`, `&.x`, `&::after`) is the parent selector with
       // its last compound extended, so it adds the parent's depth and no compound of its own; the other compounds add one
@@ -7885,12 +7940,18 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       acc.declarations.push(declRec);
       // dsaf/off-scale-radius: the radius declarations of a rule get `boxMinPx`, the smallest literal width or height
       // the same rule sets (filled in when the rule closes), so a pill or circle radius can be told apart.
-      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      let ruleTop = null;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].kind === "rule") { ruleTop = stack[k]; break; }
+      }
       if (ruleTop && /^border-(?:[a-z]+-){0,2}radius$/.test(propLow)) (ruleTop.radiusDecls ||= []).push(declRec);
     }
     if (/^(?:width|height|inline-size|block-size)$/.test(propLow)) {
       const sizeM = /^(\d+(?:\.\d+)?|\.\d+)(px|rem)$/i.exec(val);
-      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      let ruleTop = null;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].kind === "rule") { ruleTop = stack[k]; break; }
+      }
       if (sizeM && ruleTop) (ruleTop.boxSizes ||= []).push(Number.parseFloat(sizeM[1]) * (sizeM[2].toLowerCase() === "rem" ? 16 : 1));
     }
 
@@ -7910,9 +7971,9 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
       if (!/^none$/i.test(val)) addRawCensusItem(acc.uniqueBoxShadows, val, rel, line);
     } else if (CENSUS_RADIUS_PROPS.has(propLow)) {
       // Raw literals only: a token reference (var(--radius-md), $radius) or a keyword is not proliferation.
-      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueBorderRadii, val, rel, line);
     } else if (propLow === "font-size") {
-      if (CENSUS_RAW_LENGTHS_RE.test(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
+      if (isCensusRawLengths(val)) addCensusItem(acc.uniqueFontSizes, val, rel, line);
     } else if (propLow === "font-family") {
       addRawCensusItem(acc.uniqueFontFamilies, val.replace(/'([^']+)'/g, '"$1"'), rel, line);
     } else if (propLow === "transition-duration" || propLow === "animation-duration") {
@@ -8189,7 +8250,8 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
   if (unread.length === 0) return;
   const prefixes = new Set();
   const helpers = new Set();
-  const texts = [];
+  // Keep file metadata instead of full file contents in RAM unless dynamic helper resolution needs a pass 2.
+  const scannedFiles = [];
   for (const file of [...codeFiles, ...scriptFiles]) {
     const isScript = SCRIPT_CONSUMER_EXT_RE.test(file.toLowerCase());
     if (isScript && TOOL_CONFIG_FILE_RE.test(file)) continue;
@@ -8201,11 +8263,10 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
     }
     if (typeof raw !== "string") continue;
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue; // minified bundle
-    if (!raw.includes("--")) {
-      texts.push(raw); // may call a helper defined in another file
-      continue;
-    }
-    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx: /\.[jt]sx$/i.test(file) });
+    const allowJsx = /\.[jt]sx$/i.test(file);
+    scannedFiles.push({ file, allowJsx });
+    if (!raw.includes("--")) continue;
+    const text = stripCommentsPreservingLines(raw, { filePath: file, allowJsx });
     if (isScript) {
       for (const re of [VAR_CALL_RE, TW_VAR_CALL_RE, GET_SET_PROP_VAR_RE, SCRIPT_READER_CALL_RE]) {
         for (const m of text.matchAll(re)) {
@@ -8214,7 +8275,6 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
         }
       }
     }
-    texts.push(text); // may call a helper defined in another file
     if (!/-\$\{|-["'`]\s*\+/.test(text)) continue;
     for (const re of [DYN_TEMPLATE_PREFIX_RE, DYN_CONCAT_PREFIX_RE]) for (const m of text.matchAll(re)) prefixes.add(m[1]);
     for (const m of text.matchAll(DYN_HELPER_TEMPLATE_RE)) {
@@ -8223,8 +8283,19 @@ function markRuntimeCssVarConsumers({ definedVars, usedVars, codeFiles, scriptFi
     }
   }
   if (helpers.size > 0) {
-    const callRe = new RegExp(`\\b(?:${[...helpers].map((h) => h.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
-    for (const text of texts) {
+    const helperList = [...helpers];
+    const callRe = new RegExp(`\\b(?:${helperList.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*\\(`, "g");
+    for (const { file, allowJsx } of scannedFiles) {
+      let raw;
+      try {
+        raw = readText(file, 2_000_000);
+      } catch {
+        continue;
+      }
+      if (typeof raw !== "string" || !helperList.some((h) => raw.includes(h))) continue;
+      const text = raw.includes("--") || raw.includes("/*") || raw.includes("//") || raw.includes("<!--")
+        ? stripCommentsPreservingLines(raw, { filePath: file, allowJsx })
+        : raw;
       for (const m of text.matchAll(callRe)) {
         // the argument list up to the balancing parenthesis (bounded)
         let depth = 0;
@@ -8266,21 +8337,9 @@ const TOKEN_BLOCK_HEADER_HINT_RE = /@(?:theme|property)\b|:(?:root|host)\b|\[dat
 
 function isHardcodedTwArbitraryColor(tok) {
   if (isTokenizedTwArbitraryColor(tok)) return false;
-  const tokStr = String(tok || "");
-  const openBr = tokStr.indexOf("[");
-  if (openBr === -1) return false;
-  let brDepth = 0;
-  let closeBr = -1;
-  for (let bi = openBr; bi < tokStr.length; bi++) {
-    if (tokStr[bi] === "[") brDepth++;
-    else if (tokStr[bi] === "]") {
-      brDepth--;
-      if (brDepth === 0) { closeBr = bi; break; }
-    }
-  }
-  if (closeBr === -1) return false;
-  const rawInner = tokStr
-    .slice(openBr + 1, closeBr)
+  const innerBracket = sharedExtractTwArbitraryBracket(tok);
+  if (!innerBracket) return false;
+  const rawInner = innerBracket
     .replace(
       /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
       ""
@@ -8305,73 +8364,7 @@ function isHardcodedTwArbitraryColor(tok) {
   return false;
 }
 
-function scanTwHashVariantSpans(src) {
-  const spans = [];
-  const str = String(src || "");
-  for (let i = 0; i < str.length; i++) {
-    if (i > 0 && !/[\s"'`:!]/.test(str[i - 1])) continue;
-    let p = i;
-    if (str[p] === "@") p++;
-    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
-    if (p >= str.length || str[p] !== "[") continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\n" || ch === "\r" || ch === "`") {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\n" || str[k + 1] === "\r") {
-          valid = false;
-          break;
-        }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        k++;
-        continue;
-      }
-      if (ch === " " || ch === "\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0 || !hasHash) continue;
-    let end = k + 1;
-    if (end < str.length && str[end] === "/") {
-      end++;
-      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
-    }
-    if (end < str.length && str[end] === ":") {
-      spans.push([i, end + 1]);
-      i = end;
-    }
-  }
-  return spans;
-}
+const TW_HASH_VARIANT_SCAN_LOADED = true;
 
 /**
  * C5 worker entry (worker-pool.mjs) for scanTarget's per-file drift loop. `boundedRead` mirrors the audit pipeline's
@@ -9358,6 +9351,7 @@ export function scanTarget(targetPath, options = {}) {
   let importantCount = 0;
   let twArbitraryColors = 0;
   let twArbitrarySpacing = 0;
+  let twArbitraryFontSizes = 0;
   let twPrimitiveColors = 0;
   const hardcodedHexSet = new Set();
   const serverImageFiles = [];
@@ -9563,11 +9557,11 @@ export function scanTarget(targetPath, options = {}) {
       extDeleted: [...externalOnlyDsCssVars],
       twCounts: [...twUtilityClassCounts],
       metas: fileRecords.length > 0 ? fileRecords[0].ciFindings.map((f) => driftMetaByFinding.get(f) || null) : [],
-      nums: [unresolvedDynamicCount, colorTokenRefs, hardcodedColorHits, svgPaletteHits, swatchPaletteHits, offGridSpacingHits, importantCount, twArbitraryColors, twArbitrarySpacing, twPrimitiveColors, ...c5CensusNums.map((k) => cssCensusAcc[k])],
+      nums: [unresolvedDynamicCount, colorTokenRefs, hardcodedColorHits, svgPaletteHits, swatchPaletteHits, offGridSpacingHits, importantCount, twArbitraryColors, twArbitrarySpacing, twPrimitiveColors, twArbitraryFontSizes, ...c5CensusNums.map((k) => cssCensusAcc[k])],
     };
     for (const c of [...c5Sets, ...c5FirstMaps, ...c5ListMaps, externalOnlyDsCssVars, twUtilityClassCounts]) c.clear();
     for (const l of c5Lists) l.length = 0;
-    unresolvedDynamicCount = colorTokenRefs = hardcodedColorHits = svgPaletteHits = swatchPaletteHits = offGridSpacingHits = importantCount = twArbitraryColors = twArbitrarySpacing = twPrimitiveColors = 0;
+    unresolvedDynamicCount = colorTokenRefs = hardcodedColorHits = svgPaletteHits = swatchPaletteHits = offGridSpacingHits = importantCount = twArbitraryColors = twArbitrarySpacing = twArbitraryFontSizes = twPrimitiveColors = 0;
     for (const k of c5CensusNums) cssCensusAcc[k] = 0;
     return d;
   };
@@ -9590,7 +9584,8 @@ export function scanTarget(targetPath, options = {}) {
     twArbitraryColors += n[7];
     twArbitrarySpacing += n[8];
     twPrimitiveColors += n[9];
-    c5CensusNums.forEach((k, j) => (cssCensusAcc[k] += n[10 + j]));
+    twArbitraryFontSizes += n[10];
+    c5CensusNums.forEach((k, j) => (cssCensusAcc[k] += n[11 + j]));
   };
   const c5Files = codeFiles.sort();
   const c5PartOut = [];
@@ -9652,9 +9647,12 @@ export function scanTarget(targetPath, options = {}) {
     // Skip single-line compiled/minified bundles even without .min. suffix
     if (raw.length > 100_000 && raw.split("\n").length < 5) continue;
     // Skip server-side raster OG/icon generators (e.g. next/og ImageResponse) that cannot read CSS var()
-    if (/\bImageResponse\b/.test(raw) && /next\/og|@vercel\/og|satori/i.test(raw)) {
-      serverImageFiles.push(rel);
-      continue;
+    if (raw.includes("ImageResponse")) {
+      const ogRaw = stripCommentsPreservingLines(raw, { filePath: cf, allowJsx: !STYLE_SHEET_FILE_RE.test(cf.toLowerCase()) });
+      if (/\bImageResponse\b/.test(ogRaw) && /next\/og|@vercel\/og|satori/i.test(ogRaw)) {
+        serverImageFiles.push(rel);
+        continue;
+      }
     }
     const lowerCf = cf.toLowerCase();
     const isStyle = STYLE_SHEET_FILE_RE.test(lowerCf);
@@ -11041,29 +11039,29 @@ export function scanTarget(targetPath, options = {}) {
       : [];
     const fileTwArbColors = fileTwArbColorHits.length;
     const fileTwArbSpacing = twHasBracket ? (twScanSurface.match(TW_ARB_SPACE_RE) || []).length : 0;
+    const fileTwArbFontSize = twHasBracket ? (twScanSurface.match(TW_ARB_FONT_SIZE_RE) || []).length : 0;
     const fileTwPrimColors = TW_PRIM_PREFIX_HINT_RE.test(twScanSurface)
       ? (twScanSurface.match(TW_PRIM_COLOR_RE) || []).length
       : 0;
     twArbitraryColors += fileTwArbColors;
     twArbitrarySpacing += fileTwArbSpacing;
+    twArbitraryFontSizes += fileTwArbFontSize;
     twPrimitiveColors += fileTwPrimColors;
 
     if (twHasBracket) {
       for (const m of twScanSurface.matchAll(TW_ARB_COLOR_RE)) {
         if (isTokenizedTwArbitraryColor(m[1]) && !isHardcodedTwArbitraryColor(m[1])) {
-          const innerBr = m[1].slice(m[1].indexOf("[") + 1, -1);
+          const innerBr = sharedExtractTwArbitraryBracket(m[1]) || "";
           if (/\b(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(innerBr)) {
             unresolvedDynamicCount++;
           }
         }
       }
       for (const m of fileTwArbColorHits) {
-        const openBr = m[1].indexOf("[");
-        const closeBr = m[1].lastIndexOf("]");
+        const extractedInner = sharedExtractTwArbitraryBracket(m[1]);
         const rawColorInner =
-          openBr !== -1 && closeBr > openBr
-            ? m[1]
-                .slice(openBr + 1, closeBr)
+          extractedInner !== null
+            ? extractedInner
                 .replace(
                   /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
                   ""
@@ -11115,15 +11113,15 @@ export function scanTarget(targetPath, options = {}) {
       }
     }
 
-    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") ? raw : "", ciFindings: fileCiFindings });
+    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") || isOgTemplateFile(rel) ? raw : "", ciFindings: fileCiFindings });
 
-    if ((fileColorDrift > 0 || fileImportantHits > 0 || fileOffGrid > 0 || fileTwArbColors > 0 || fileTwArbSpacing > 0) && sampleViolations.length < 25) {
+    if ((fileColorDrift > 0 || fileImportantHits > 0 || fileOffGrid > 0 || fileTwArbColors > 0 || fileTwArbSpacing > 0 || fileTwArbFontSize > 0) && sampleViolations.length < 25) {
       sampleViolations.push({
         file: rel,
         hardcodedColors: fileColorDrift,
         importantOverrides: fileImportantHits,
         offGridPx: fileOffGrid,
-        tailwindArbitrary: fileTwArbColors + fileTwArbSpacing,
+        tailwindArbitrary: fileTwArbColors + fileTwArbSpacing + fileTwArbFontSize,
       });
     }
     } catch (err) {
@@ -11356,11 +11354,12 @@ export function scanTarget(targetPath, options = {}) {
   const totalColorDecls = colorTokenRefs + hardcodedColorHits + twArbitraryColors;
   const tokenCompliancePct = totalColorDecls > 0 ? Number(((colorTokenRefs / totalColorDecls) * 100).toFixed(1)) : null;
 
-  const tailwindScaleExtra = { fontSizes: [], radii: [] };
+  const tailwindScaleExtra = { fontSizes: [], radii: [], spacing: [] };
   for (const [cfgFile, cfgText] of tailwindConfigTexts) {
     const sc = tailwindConfigScales(cfgText, basename(cfgFile));
     tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
     tailwindScaleExtra.radii.push(...sc.radii);
+    tailwindScaleExtra.spacing.push(...sc.spacing);
   }
   const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra, cssVarDefMeta, frameworkScaleDefs);
   const scaleClassification = {
@@ -11595,7 +11594,8 @@ export function scanTarget(targetPath, options = {}) {
   for (const rec of fileRecords) {
     if (rec.ciFindings.length === 0 && !rec.raw) continue;
     // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs).
-    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel);
+    const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? options.config.locked : undefined;
+    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel, lockedSet ? { lockedRules: lockedSet } : undefined);
     const ignored = applyIgnores(recFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
@@ -11668,7 +11668,7 @@ export function scanTarget(targetPath, options = {}) {
 
   return {
     schema: "dsaf-tokens/2",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: resolved,
     filesScanned: { tokenJson: tokenJsonFiles.length, uiAndStyle: codeFiles.length, invalidTokenJson: invalidTokenFiles.length },
     invalidTokenFiles,
@@ -11709,6 +11709,7 @@ export function scanTarget(targetPath, options = {}) {
       tailwind: {
         arbitraryColors: twArbitraryColors,
         arbitrarySpacing: twArbitrarySpacing,
+        arbitraryFontSizes: twArbitraryFontSizes,
         primitiveColors: twPrimitiveColors,
       },
       sampleViolations,
@@ -13338,7 +13339,7 @@ function main() {
       }
       const ogNote = d.serverImageFiles.length > 0 ? ` | serverImageSkipped=${d.serverImageFiles.length}` : "";
       const demoNote = d.demoFilesSkipped.length > 0 ? ` | demoSkipped=${d.demoFilesSkipped.length}` : "";
-      const scopeNote = d.recommendedScope ? ` | scopeHint=${d.recommendedScope}` : "";
+      const scopeNote = d.recommendedScope ? ` | scopeHint=${escCtl(d.recommendedScope)}` : "";
       console.log(
         `CSS Drift: compliance=${d.tokenCompliancePct == null ? "N/A" : `${d.tokenCompliancePct}%`} (varRefs=${d.colorTokenRefs} vs hardcoded=${d.hardcodedColorHits}; svgPalette=${d.svgPaletteHits}, swatchTables=${d.swatchPaletteHits}) | orphans=${d.orphanCssVariableCount} (semantic=${d.semanticOrphanCount}, scale=${d.paletteScaleUnusedCount}) | !important=${d.importantOverrides} | offGridPx=${d.offGridSpacingHits} | nearDupHexClusters=${d.nearDuplicateHexClusters.length} | twArbColor=${d.tailwind.arbitraryColors} twArbPx=${d.tailwind.arbitrarySpacing} twPrim=${d.tailwind.primitiveColors}${ogNote}${demoNote}${scopeNote}`
       );

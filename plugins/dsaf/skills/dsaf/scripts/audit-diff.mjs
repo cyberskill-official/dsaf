@@ -16,6 +16,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -296,7 +297,7 @@ export function renderDiffMarkdown(diff) {
     lines.push("");
   }
   if (diff.regressions.length > 0) {
-    const date = new Date().toISOString().slice(0, 10);
+    const date = deterministicNowIso().slice(0, 10);
     lines.push("## Regressions (Human Sign-Off Required)", "", "| Criterion | Pre | Post | Delta | Cause | Approver | Date | Tag | Notes |", "|---|---:|---:|---:|---|---|---|---|---|");
     for (const r of diff.regressions) {
       const note =
@@ -360,6 +361,17 @@ function normalizeRelPosixPath(rawFile, repoRoot) {
   const raw = typeof rawFile === "string" ? rawFile.trim() : "";
   if (!raw) return "unknown";
   const slashRaw = raw.replace(/\\/g, "/");
+  if (/^[A-Za-z]:\//.test(slashRaw) && process.platform !== "win32") {
+    if (repoRoot && typeof repoRoot === "string" && repoRoot.trim()) {
+      const normRootSlash = resolve(repoRoot).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      const idx = slashRaw.toLowerCase().indexOf(normRootSlash + "/");
+      if (idx !== -1) {
+        const sub = slashRaw.slice(idx + normRootSlash.length + 1);
+        return posix.normalize(sub).replace(/^(?:\.\/)+/, "") || ".";
+      }
+    }
+    return slashRaw.replace(/^[A-Za-z]:\/+/, "");
+  }
   if (repoRoot && typeof repoRoot === "string" && repoRoot.trim()) {
     const absRoot = resolve(repoRoot);
     const realRoot = safeResolveReal(absRoot);
@@ -829,7 +841,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     engine_version: DIFF_VERSION,
     profile,
     ruleSet: effectiveRuleSet(opts.ruleSet ?? (isPlainObject(findings) ? findings.ruleSet : undefined)),
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     totalEntries: entries.length,
     summary: countByTier(entries),
     entries,
@@ -1579,7 +1591,7 @@ async function main() {
     if (!values.baseline && !values.current && process.env.DSAF_CLI_COMMAND === "baseline") {
       const msg = "Baseline command requires a subcommand ('write' or 'prune') or '--write-baseline' / '--finding-baseline'. Usage: dsaf baseline write [dir] [--out <file>] | dsaf baseline prune [dir] --finding-baseline <file>.";
       if (values.json) {
-        console.log(JSON.stringify({ schema: "dsaf-error/1", error: { code: "invalid_args", message: msg, exitCode: 2 } }, null, 2));
+        console.log(JSON.stringify({ schema: "dsaf-error/1", error: { code: "usage_or_input_error", message: msg, exitCode: 2 } }, null, 2));
       }
       console.error(`Error: ${msg}`);
       process.exit(2);

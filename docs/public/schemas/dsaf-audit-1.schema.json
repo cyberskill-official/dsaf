@@ -134,7 +134,21 @@
           "minimum": 0
         },
         "preExistingByTier": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "floor": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reflex": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "finish": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },
@@ -297,7 +311,46 @@
         "waived": { "type": "integer", "minimum": 0 },
         "expired": { "type": "integer", "minimum": 0 },
         "expiringSoon": { "type": "integer", "minimum": 0 },
-        "findings": { "type": "array", "items": { "type": "object" } }
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "ruleId",
+              "tier",
+              "severity",
+              "file",
+              "message"
+            ],
+            "properties": {
+              "ruleId": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              },
+              "waiverReason": {
+                "type": "string"
+              },
+              "waiverSource": {
+                "type": "string"
+              }
+            }
+          }
+        }
       }
     },
     "files": {
@@ -630,7 +683,26 @@
               "type": "array"
             },
             "tailwind": {
-              "type": "object"
+              "type": "object",
+              "required": [
+                "arbitraryColors",
+                "arbitrarySpacing",
+                "primitiveColors"
+              ],
+              "properties": {
+                "arbitraryColors": {
+                  "type": "number"
+                },
+                "arbitrarySpacing": {
+                  "type": "number"
+                },
+                "primitiveColors": {
+                  "type": "number"
+                },
+                "arbitraryFontSizes": {
+                  "type": "number"
+                }
+              }
             },
             "sampleViolations": {
               "type": "array"
@@ -660,7 +732,43 @@
         "items": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "axis",
+              "viewport",
+              "source",
+              "impactedCount",
+              "findingRules"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "axis": {
+                "type": "string"
+              },
+              "viewport": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "impactedCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "findingRules": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

@@ -1501,14 +1501,20 @@ Table cell headers attribute refers to an id that is not another cell of the sam
 - **Configure:** `"rules": { "dsaf/a11y-td-headers-attr": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 
-Invalid (`tests/rules/a11y-td-headers-attr/invalid/other-table.html`):
+Invalid (`tests/rules/a11y-td-headers-attr/invalid/after-dynamic-cell.jsx`):
 
-```html
-<!doctype html>
-<html lang="en"><head><title>T</title></head><body><main>
-<table><tr><th id="h1">Projects</th></tr></table>
-<table><tr><td headers="h1">15%</td><td>x</td></tr></table>
-</main></body></html>
+```jsx
+// expect: 1
+export const T = ({ dyn }: { dyn: string }) => (
+  <table>
+    <tbody>
+      <tr>
+        <td headers={dyn}>A</td>
+        <td headers="nonexistent">B</td>
+      </tr>
+    </tbody>
+  </table>
+);
 ```
 
 Valid (`tests/rules/a11y-td-headers-attr/valid/dynamic-ids.jsx`):

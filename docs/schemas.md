@@ -15,7 +15,7 @@ Each schema's `$id` resolves to `https://cyberskill-official.github.io/dsaf/sche
 
 Output schemas validate the top three structural levels (required properties, types, and closed enums) across real command outputs tested by `npm run test:schemas`, leaving user-keyed maps (token names, rule identifiers, phase labels) open.
 
-Because output schemas use `$schema`, `$id`, `title`, and `description` metadata plus only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `anyOf`, `$ref`, and `$defs` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `minItems`, and `maximum`), any standard JSON Schema Draft 2020-12 validator can verify them. Because Ajv v8 enables strict union-type checks by default while union fields use `"type": [...]`, pass `--strict=false` (or `--allow-union-types`) with `ajv-cli`:
+Because output schemas use `$schema`, `$id`, `title`, and `description` metadata plus only `type`, `required`, `properties`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `anyOf`, `deprecated`, `$ref`, and `$defs` (while `dsaf-runtime-actions-1.schema.json` also uses `pattern`, `oneOf`, `minItems`, and `maximum`), any standard JSON Schema Draft 2020-12 validator can verify them. Because Ajv v8 enables strict union-type checks by default while union fields use `"type": [...]`, pass `--strict=false` (or `--allow-union-types`) with `ajv-cli`:
 
 ```sh
 npx @cyberskill/dsaf audit . --json > dsaf.json
@@ -75,3 +75,4 @@ When a `--json` invocation fails with exit code `2` or `3` prior to producing re
 - **Model Context Protocol tool results** return these JSON documents in `content[0].text` (`dsaf_audit`, `dsaf_tokens`, and `dsaf_hook_check` normalize `target` the same way as the command-line tool); `dsaf-design-md-export/1` appears inside Model Context Protocol responses only (`dsaf-pw/1` is a legacy runtime snapshot format accepted as input by `dsaf figma-diff`).
 - **Internal caches** (`dsaf-update-cache/1`, `dsaf-receipts-refresh/1`) are internal implementation details rather than public contracts.
 - **`dsaf config`** currently emits raw resolved JSON without a versioned schema identifier.
+- **`dsaf fix --json`** and **`dsaf version --json`** currently emit unversioned command result objects without a versioned `schema` field.

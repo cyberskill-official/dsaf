@@ -3333,6 +3333,29 @@ export async function runSelfTest({
       );
       assert.equal(actCli.status, 2, "R21-SEC-L1: >10 MB --actions file must exit 2 before reading");
     }
+
+    // Read-only flag, hardened CSS --patch validation, and valid buildInspectReport hint rule IDs
+    {
+      const roParsed = parseArgs(["--read-only", "https://example.com"]);
+      assert.equal(roParsed.readOnly, true);
+      assert.throws(() => parseArgs(["--inspect", "--patch", String.raw`background: \75rl(https://evil.example)`, "https://example.com"]), /Invalid CSS property value/i);
+      assert.throws(() => parseArgs(["--inspect", "--patch", 'background-image: image-set("https://evil.example/a.png" 1x)', "https://example.com"]), /Invalid CSS property value/i);
+      const unnamedInsp = buildInspectReport({
+        found: true,
+        tag: "button",
+        id: "x",
+        accessibleName: "",
+        bbox: { left: 0, top: 0, width: 44, height: 44 },
+        fontSizePx: 16,
+        lineHeightPx: 24,
+        fgRgb: [15, 23, 42],
+        bgRgb: [255, 255, 255],
+        isInteractive: true,
+        focusable: true,
+      }, { selector: "#x", url: "https://example.com" });
+      assert.ok(!unnamedInsp.hints.some((h) => h.includes("dsaf/unnamed-control")), "must not emit non-existent dsaf/unnamed-control rule ID");
+      assert.ok(unnamedInsp.hints.some((h) => h.includes("dsaf/a11y-button-name")), "must cite catalogued a11y name rule IDs");
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

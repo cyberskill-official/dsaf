@@ -18,6 +18,7 @@ import { assertWritableOutputFile, escMdProseCell, escMdProseInline, formatMdCod
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const PERSONAS_VERSION = DSAF_VERSION;
 
@@ -393,7 +394,8 @@ function loadCustomPersonas(absTarget, customPath) {
       }
       const realRoot = (realpathSync.native || realpathSync)(absTarget);
       const realCustom = (realpathSync.native || realpathSync)(defaultCustom);
-      const relCustom = relative(realRoot, realCustom);
+      const ciFs = process.platform === "darwin" || process.platform === "win32";
+      const relCustom = relative(ciFs ? realRoot.toLowerCase() : realRoot, ciFs ? realCustom.toLowerCase() : realCustom);
       if (relCustom === ".." || relCustom.startsWith(`..${sep}`) || isAbsolute(relCustom)) {
         throw new Error(`Custom personas symlink escapes target directory: ${defaultCustom}`);
       }
@@ -514,7 +516,7 @@ export function generatePersonas(targetDir = ".", options = {}) {
   return {
     schema: "dsaf-personas/1",
     version: PERSONAS_VERSION,
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: options.relativeTarget || absTarget,
     repository: repoName || "workspace",
     depth,

@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+/**
+ * Shared Action path & symlink containment validator (`scripts/action-validate-paths.mjs`).
+ * Repository-only CI helper (excluded from `npm pack` by `package.json#files`).
+ * Usage: node <action_path>/scripts/action-validate-paths.mjs [audit|doctor]
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+const mode = process.argv[2] === "doctor" ? "doctor" : "audit";
+const repoRoot = fs.realpathSync(process.cwd());
+const cwdAbs = path.resolve(process.cwd());
+
+const rawTarget = (process.env.DSAF_TARGET || ".").trim() || ".";
+const rawScope = (process.env.DSAF_SCOPE || "").trim();
+const rawOutDir = (process.env.DSAF_OUT_DIR || "").trim();
+const rawSarif = (process.env.DSAF_SARIF_FILE || "").trim();
+const rawVer = (process.env.DSAF_VERSION || "").trim();
+const rawConfig = (process.env.DSAF_CONFIG || "").trim();
+const rawFindingBaseline = (process.env.DSAF_FINDING_BASELINE || "").trim();
+
+const ci = process.platform === "darwin" || process.platform === "win32";
+const norm = (p) => (ci ? p.toLowerCase() : p);
+
+const isWithin = (root, child) => {
+  const r = path.relative(norm(root), norm(child));
+  return r === "" || (r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r));
+};
+
+const fail = (msg) => {
+  console.error(msg);
+  process.exit(2);
+};
+
+const assertRawPathNoSymlinks = (rawSpec, label) => {
+  let relRaw = rawSpec;
+  if (path.isAbsolute(rawSpec)) {
+    const lexAbs = path.resolve(rawSpec);
+    if (isWithin(repoRoot, lexAbs)) {
+      relRaw = path.relative(repoRoot, lexAbs);
+    } else if (isWithin(cwdAbs, lexAbs)) {
+      relRaw = path.relative(cwdAbs, lexAbs);
+    } else {
+      fail(`ERROR: Input '${label}' (${rawSpec}) escapes repository root.`);
+    }
+  } else {
+    const lexAbs = path.resolve(repoRoot, rawSpec);
+    if (!isWithin(repoRoot, lexAbs)) {
+      fail(`ERROR: Input '${label}' (${rawSpec}) escapes repository root.`);
+    }
+  }
+  const segs = String(relRaw).split(/[\\/]+/).filter(Boolean);
+  let cur = repoRoot;
+  for (let idx = 0; idx < segs.length; idx++) {
+    const s = segs[idx];
+    if (s === ".") continue;
+    if (s === "..") {
+      if (norm(cur) === norm(repoRoot)) {
+        fail(`ERROR: Input '${label}' (${rawSpec}) escapes repository root.`);
+      }
+      cur = path.dirname(cur);
+      continue;
+    }
+    cur = path.join(cur, s);
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {}
+    if (st && st.isSymbolicLink()) {
+      fail(`ERROR: Input '${label}' traverses symlink: ${cur}`);
+    }
+    if (idx < segs.length - 1 && st && !st.isDirectory()) {
+      fail(`ERROR: Parent path of '${label}' exists and is not a directory: ${cur}`);
+    }
+  }
+};
+
+const resolveNoCollapse = (baseDir, rawSpec, label) => {
+  let root;
+  let curSegs;
+  let queue;
+  if (path.isAbsolute(rawSpec)) {
+    root = path.parse(rawSpec).root;
+    curSegs = [];
+    queue = rawSpec.slice(root.length).split(/[\\/]+/).filter(Boolean);
+  } else {
+    const absBase = path.isAbsolute(baseDir) ? baseDir : path.resolve(baseDir);
+    root = path.parse(absBase).root;
+    curSegs = [];
+    queue = [
+      ...absBase.slice(root.length).split(/[\\/]+/).filter(Boolean),
+      ...rawSpec.split(/[\\/]+/).filter(Boolean),
+    ];
+  }
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (curSegs.length > 0) curSegs.pop();
+      continue;
+    }
+    const probe = curSegs.length > 0 ? path.join(root, ...curSegs, seg) : path.join(root, seg);
+    let lst = null;
+    try {
+      lst = fs.lstatSync(probe);
+    } catch {}
+    if (lst && lst.isSymbolicLink()) {
+      hops++;
+      if (hops > 40) {
+        fail(`ERROR: Too many symbolic link hops resolving ${label}: ${rawSpec}`);
+      }
+      const targetLink = fs.readlinkSync(probe);
+      if (path.isAbsolute(targetLink)) {
+        root = path.parse(targetLink).root;
+        curSegs = [];
+        queue = [...targetLink.slice(root.length).split(/[\\/]+/).filter(Boolean), ...queue];
+      } else {
+        queue = [...targetLink.split(/[\\/]+/).filter(Boolean), ...queue];
+      }
+      continue;
+    }
+    if (lst) {
+      const cp = fs.realpathSync(probe);
+      root = path.parse(cp).root;
+      curSegs = cp.slice(root.length).split(/[\\/]+/).filter(Boolean);
+    } else {
+      curSegs.push(seg);
+    }
+  }
+  return curSegs.length > 0 ? path.join(root, ...curSegs) : root;
+};
+
+const assertNotSymlink = (p, label) => {
+  try {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) {
+      fail(`ERROR: Refusing to overwrite symlinked ${label}: ${p}`);
+    }
+  } catch {}
+};
+
+const assertAncestorsValid = (resolvedAbs, label) => {
+  const relDir = path.relative(repoRoot, path.dirname(resolvedAbs));
+  if (!relDir || relDir === ".") return;
+  const segs = relDir.split(path.sep).filter(Boolean);
+  let cur = repoRoot;
+  for (const s of segs) {
+    cur = path.join(cur, s);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        fail(`ERROR: Parent directory of '${label}' is a symlink: ${cur}`);
+      }
+      if (!fs.statSync(cur).isDirectory()) {
+        fail(`ERROR: Parent path of '${label}' exists and is not a directory: ${cur}`);
+      }
+    } catch {}
+  }
+};
+
+const resolveExistingRepoFile = (rawSpec, label) => {
+  if (!rawSpec) return "";
+  assertRawPathNoSymlinks(rawSpec, label);
+  const resolved = resolveNoCollapse(repoRoot, rawSpec, label);
+  if (!isWithin(repoRoot, resolved)) {
+    fail(`ERROR: Input '${label}' (${rawSpec}) escapes repository root.`);
+  }
+  assertAncestorsValid(resolved, label);
+  assertNotSymlink(resolved, label);
+  assertNotSymlink(path.resolve(repoRoot, rawSpec), label);
+  if (!fs.existsSync(resolved)) {
+    fail(`ERROR: Input '${label}' file not found: ${rawSpec}`);
+  }
+  if (!fs.statSync(resolved).isFile()) {
+    fail(`ERROR: Input '${label}' must be a regular file: ${rawSpec}`);
+  }
+  return path.relative(repoRoot, resolved).replace(/\\/g, "/");
+};
+
+if (rawVer && rawVer !== "bundled" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawVer)) {
+  fail(`ERROR: Input 'dsaf-version' (${rawVer}) must be 'bundled' or a valid npm version/dist-tag.`);
+}
+if (!rawOutDir) {
+  fail("ERROR: Input 'out-dir' must be a non-empty path.");
+}
+
+assertRawPathNoSymlinks(rawOutDir, "out-dir");
+const resolvedOutDir = resolveNoCollapse(repoRoot, rawOutDir, "out-dir");
+if (!isWithin(repoRoot, resolvedOutDir)) {
+  fail(`ERROR: Input 'out-dir' (${rawOutDir}) escapes repository root.`);
+}
+assertAncestorsValid(resolvedOutDir, "out-dir");
+assertNotSymlink(resolvedOutDir, "out-dir");
+assertNotSymlink(path.resolve(repoRoot, rawOutDir), "out-dir");
+if (fs.existsSync(resolvedOutDir) && !fs.statSync(resolvedOutDir).isDirectory()) {
+  fail(`ERROR: Input 'out-dir' exists and is not a directory: ${rawOutDir}`);
+}
+const canonOutRel = path.relative(repoRoot, resolvedOutDir).replace(/\\/g, "/") || ".";
+
+const realTarget = resolveNoCollapse(repoRoot, rawTarget, "target");
+if (!isWithin(repoRoot, realTarget)) {
+  fail(`ERROR: Input 'target' (${rawTarget}) escapes repository root.`);
+}
+if (!fs.existsSync(realTarget)) {
+  fail(`ERROR: Input 'target' not found: ${rawTarget}`);
+}
+if (!fs.statSync(realTarget).isDirectory()) {
+  fail(`ERROR: Input 'target' must be a directory; got file '${rawTarget}'.`);
+}
+const relTarget = path.relative(repoRoot, realTarget).replace(/\\/g, "/");
+let cliScope = rawScope;
+if (rawScope) {
+  const effScope = resolveNoCollapse(realTarget, rawScope, "scope");
+  if (!isWithin(realTarget, effScope)) {
+    fail(`ERROR: Input 'scope' (${rawScope}) escapes target '${rawTarget}'.`);
+  }
+  if (!fs.existsSync(effScope) || !fs.statSync(effScope).isDirectory()) {
+    fail(`ERROR: Input 'scope' directory not found: ${rawScope}`);
+  }
+  cliScope = path.relative(repoRoot, effScope).replace(/\\/g, "/") || relTarget;
+} else if (relTarget !== "" && !relTarget.startsWith("..")) {
+  cliScope = relTarget;
+}
+if (cliScope && cliScope.toLowerCase() === "new") {
+  cliScope = `./${cliScope}`;
+}
+
+const canonConfigRel = resolveExistingRepoFile(rawConfig, "config");
+
+if (mode === "doctor") {
+  const docFile = path.join(resolvedOutDir, "doctor.json");
+  assertNotSymlink(docFile, "doctor.json");
+  if (fs.existsSync(docFile) && !fs.statSync(docFile).isFile()) {
+    fail(`ERROR: Output target is not a file: ${docFile}`);
+  }
+  if (rawSarif) {
+    assertRawPathNoSymlinks(rawSarif, "sarif-file");
+    const directSarif = resolveNoCollapse(repoRoot, rawSarif, "sarif-file");
+    if (!isWithin(repoRoot, directSarif)) {
+      fail(`ERROR: Input 'sarif-file' (${rawSarif}) escapes repository root.`);
+    }
+    if (norm(docFile) === norm(directSarif) || isWithin(docFile, directSarif) || isWithin(directSarif, docFile)) {
+      fail(`ERROR: Input 'sarif-file' (${rawSarif}) collides with doctor output path 'doctor.json'.`);
+    }
+  }
+  const docOutRel = canonOutRel === "." ? "doctor.json" : `${canonOutRel}/doctor.json`;
+  process.stdout.write(JSON.stringify([".", cliScope, docOutRel, canonConfigRel]));
+  process.exit(0);
+}
+
+const OUT_RESERVED = [
+  "audit-summary.json",
+  "audit-summary.md",
+  "recon.json",
+  "tokens.json",
+  "runtime.json",
+  "figma-diff.json",
+  "figma-diff.md",
+  "audit-diff.md",
+  ...(process.env.DSAF_RUN_DOCTOR === "true" ? ["doctor.json"] : []),
+  ...(process.env.DSAF_EXTRA_REPORTS === "true"
+    ? ["junit.xml", "gl-code-quality-report.json", "metrics.json", "wcag-summary.md"]
+    : []),
+];
+
+let canonSarifRel = "";
+if (rawSarif) {
+  assertRawPathNoSymlinks(rawSarif, "sarif-file");
+  const directSarif = resolveNoCollapse(repoRoot, rawSarif, "sarif-file");
+  if (!isWithin(repoRoot, directSarif)) {
+    fail(`ERROR: Input 'sarif-file' (${rawSarif}) escapes repository root.`);
+  }
+  assertAncestorsValid(directSarif, "sarif-file");
+  assertNotSymlink(directSarif, "sarif-file");
+  assertNotSymlink(path.resolve(repoRoot, rawSarif), "sarif-file");
+  if (fs.existsSync(directSarif) && !fs.statSync(directSarif).isFile()) {
+    fail(`ERROR: Input 'sarif-file' exists and is not a file: ${rawSarif}`);
+  }
+  if (norm(directSarif) === norm(resolvedOutDir) || isWithin(directSarif, resolvedOutDir)) {
+    fail(`ERROR: Input 'sarif-file' (${rawSarif}) collides with audit output directory.`);
+  }
+  for (const fname of OUT_RESERVED) {
+    const p = path.join(resolvedOutDir, fname);
+    if (norm(directSarif) === norm(p) || isWithin(p, directSarif) || isWithin(directSarif, p)) {
+      fail(`ERROR: Input 'sarif-file' (${rawSarif}) collides with reserved output path '${fname}'.`);
+    }
+  }
+  canonSarifRel = path.relative(repoRoot, directSarif).replace(/\\/g, "/");
+}
+
+for (const fname of OUT_RESERVED) {
+  const p = path.join(resolvedOutDir, fname);
+  assertNotSymlink(p, fname);
+  if (fs.existsSync(p) && !fs.statSync(p).isFile()) {
+    fail(`ERROR: Output target is not a file: ${p}`);
+  }
+}
+
+const canonBaselineRel = resolveExistingRepoFile(rawFindingBaseline, "finding-baseline");
+
+process.stdout.write(JSON.stringify([".", cliScope, canonOutRel, canonSarifRel, canonConfigRel, canonBaselineRel]));

@@ -20,6 +20,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   applyCentralWaivers,
   applyGateProfile,
+  applyVendoredDemotion,
   assertGateProfile,
   cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
@@ -43,6 +44,12 @@ import {
   writeValidatedOutputFile,
 } from "./ci-report.mjs";
 import {
+  collectTransientSurfaceTagStarts,
+  createHoverDisabledCoverage,
+  cssBlockIsViewportLayer,
+  cssMaxWidth100vwIsGutterCap,
+  cssTransitionNarrowedLater,
+  decodeSourceBytes,
   DATA_FOCUS_ATTR_GLOBAL_RE,
   DATA_FOCUS_ATTR_RE,
   analyzeTailwindOutline,
@@ -416,18 +423,21 @@ function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null)
 function applyReplacements(src, edits) {
   const sorted = [...edits].sort((a, b) => b.start - a.start || b.end - a.end);
   const nonOverlapping = [];
+  const droppedOverlap = [];
   let lastStart = Infinity;
   for (const ed of sorted) {
     if (ed.end <= lastStart) {
       nonOverlapping.push(ed);
       lastStart = ed.start;
+    } else {
+      droppedOverlap.push(ed);
     }
   }
   let out = src;
   for (const ed of nonOverlapping) {
     out = out.slice(0, ed.start) + ed.replacement + out.slice(ed.end);
   }
-  return { content: out, applied: nonOverlapping.reverse() };
+  return { content: out, applied: nonOverlapping.reverse(), droppedOverlap: droppedOverlap.reverse() };
 }
 
 function isSimpleFocusSelector(sel) {
@@ -1302,7 +1312,8 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const inSingleLineJsStr =
       Boolean(opts.isSingleLineJsString) ||
       (Array.isArray(opts.jsStringSpans) && opts.jsStringSpans.some(([s0, e0]) => localEnd >= s0 && localEnd <= e0));
-    const fvSep = inSingleLineJsStr ? " " : `\n${indent}`;
+    const fileEol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const fvSep = inSingleLineJsStr ? " " : `${fileEol}${indent}`;
     const fvRule = `${fvSep}${effectiveMissingFv.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
     if (canRewriteSelector) {
       edits.push({
@@ -1353,7 +1364,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
             } else {
               entry.selectors = keptSelectors;
               entry.normTargets = new Set(keptSelectors.flatMap((s) => entry.resolvedFor(s)));
-              entry.edit.replacement = `${entry.fvSep ?? `\n${entry.indent}`}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
+              entry.edit.replacement = `${entry.fvSep ?? `${raw.includes("\r\n") ? "\r\n" : "\n"}${entry.indent}`}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
               entry.edit.summary = `Insert visible :focus-visible fallback for ${keptSelectors.join(", ")}`;
             }
           }
@@ -1844,7 +1855,33 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const fileCap = typeof maxFileBytes === "number" && Number.isFinite(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : 10_000_000;
   const fileSt = statSync(absFile);
   if (!fileSt.isFile() || fileSt.size > fileCap) return null;
-  const raw = readFileSync(absFile, "utf8");
+  const wantedFindings = activeFindings.filter((f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
+  if (wantedFindings.length === 0) {
+    return null;
+  }
+  const rawBuf = readFileSync(absFile);
+  const hasUtf16Bom = rawBuf.length >= 2 && ((rawBuf[0] === 0xff && rawBuf[1] === 0xfe) || (rawBuf[0] === 0xfe && rawBuf[1] === 0xff));
+  const hasNulHead = rawBuf.subarray(0, 8192).includes(0);
+  const decodedRaw = decodeSourceBytes(rawBuf);
+  if (decodedRaw === null || hasUtf16Bom || hasNulHead) {
+    const skippedEnc = wantedFindings.map((f) => ({
+      line: f.line,
+      ruleId: f.ruleId,
+      reason: "binary or UTF-16 encoded file — review manually",
+    }));
+    return { file: absFile, rel: relDisplay, patchCount: 0, patches: [], skipped: skippedEnc, changed: false, newContent: null };
+  }
+  const hasUtf8Bom = rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf;
+  const rawNoBom = hasUtf8Bom ? rawBuf.subarray(3) : rawBuf;
+  if (Buffer.compare(Buffer.from(decodedRaw, "utf8"), rawNoBom) !== 0) {
+    const skippedEnc = wantedFindings.map((f) => ({
+      line: f.line,
+      ruleId: f.ruleId,
+      reason: "non-UTF-8 byte sequence — review manually",
+    }));
+    return { file: absFile, rel: relDisplay, patchCount: 0, patches: [], skipped: skippedEnc, changed: false, newContent: null };
+  }
+  const raw = decodedRaw;
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss" || ext === ".pcss" || ext === ".postcss";
   const markupOpts = isStyle
@@ -1858,10 +1895,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       };
   const cleanComments = maskCommentPositions(raw, isStyle ? { filePath: absFile, allowJsx: false, isCssOnly: true } : markupOpts || {});
 
-  const wantedFindings = activeFindings.filter((f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
-  if (wantedFindings.length === 0) {
-    return null;
-  }
   // Less and MDX are checked through a projection (Less as SCSS, MDX as Astro markup) but never edited.
   if (ext === ".less" || ext === ".mdx") {
     const reason = `dsaf fix does not edit ${ext} files; fix by hand`;
@@ -1947,9 +1980,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       isScoped: Boolean(slice.isScoped),
     })),
   }));
+  const allDocBlocks = parsedSlices.flatMap((p) => p.cssBlocks);
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
+  const hoverDisabledCoverage = docHasDisabledCss ? createHoverDisabledCoverage(allDocBlocks) : null;
   const hoverPointerOffSubjects = docHasDisabledCss
     ? collectCssDisabledPointerOffSubjects([...parsedSlices.flatMap((p) => p.cssBlocks), ...(externalCssBlocks || [])])
     : null;
@@ -2037,6 +2072,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       if (transLines.size > 0) {
         for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(transition(?:-property)?)\s*:\s*((?:[^#\n{};]|#\{[^{}\n]*\}|#(?!\{))*)/gi)) {
           if (!cssTransitionTargetsAll(m[2], m[1].toLowerCase() === "transition")) continue;
+          if (cssTransitionNarrowedLater(cssDeclBody, m.index)) continue;
           const [mAbsStart, mAbsEndFull] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].length);
           const [, mAbsTrimEnd] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].trimEnd().length);
           const ln = offsetToLine(cleanComments, mAbsStart);
@@ -2094,6 +2130,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
       if (vwLines.size > 0) {
         for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(((?:min-|max-)?(?:width|inline-size))\s*:\s*100vw\b)([^;{}]*)/gi)) {
+          if ((effSel && cssBlockIsViewportLayer(blk.body, effSel)) || cssMaxWidth100vwIsGutterCap(m[2], `100vw${m[3] || ""}`)) continue;
           const [mAbsStart, mAbsEndFull] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[0].length);
           const [, vwAbsEnd] = mapSliceRangeToRaw(slice, bodyRelBase + m.index, bodyRelBase + m.index + m[1].length);
           const ln = offsetToLine(cleanComments, mAbsStart);
@@ -2651,7 +2688,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       for (const blk of cssBlocks) {
         if (blk.inKeyframes || blk.inStartingStyle) continue;
         const effSel = blk.resolvedSelector || blk.selector || "";
-        if (!isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss, hoverPointerOffSubjects)) continue;
+        if (!isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss, hoverPointerOffSubjects) || hoverDisabledCoverage?.(blk, effSel)) continue;
         const cleanSpan = slice.text.slice(blk.selectorStart, blk.bodyStart - 1);
         const leadingWs = cleanSpan.length - cleanSpan.trimStart().length;
         const trailingWs = cleanSpan.length - cleanSpan.trimEnd().length;
@@ -3124,7 +3161,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
 
     if (videoLines.size > 0) {
-      const isJsxFile = ext === ".tsx" || ext === ".jsx" || ext === ".js";
+      const isJsxFile = ext === ".tsx" || ext === ".jsx" || ext === ".js" || ext === ".mdx" || ext === ".mjs";
       const playsAttr = isJsxFile ? "playsInline" : "playsinline";
       for (const vt of extractVideoTags(nonStyleClean, { ...markupOpts, caseSensitive: !/^\.html?$/i.test(ext) })) {
         const ln = offsetToLine(nonStyleClean, vt.start);
@@ -3158,12 +3195,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         (!markupOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
       const a11yMarkupCtx = scanMarkupContexts(nonStyleClean, markupOpts);
       const openTagsSorted = [...(a11yMarkupCtx?.openTags || [])].sort((a, b) => a.start - b.start);
+      const transientTagStarts =
+        autoFocusLines.size > 0 ? collectTransientSurfaceTagStarts(nonStyleClean, a11yMarkupCtx, absFile, allowJsxForFile) : null;
       const rawScriptRanges = [];
       for (const ot of openTagsSorted) {
         if (ot.tag === "script" && !ot.selfClosing && !/\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(nonStyleClean.slice(ot.start, ot.end))) {
-          const closeIdx = nonStyleClean.indexOf("</script", ot.end);
-          if (closeIdx !== -1) {
-            rawScriptRanges.push([ot.end, closeIdx]);
+          const closeRel = nonStyleClean.slice(ot.end).search(/<\/script\b/i);
+          if (closeRel !== -1) {
+            rawScriptRanges.push([ot.end, ot.end + closeRel]);
           }
         }
       }
@@ -3172,13 +3211,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         if (tagObj.tag === "" || inRawScript(tagObj.start)) continue;
         const parsed = parseMarkupTagAttrsForFix(nonStyleClean, tagObj, allowJsxForFile);
 
-        if (autoFocusLines.size > 0) {
+        if (autoFocusLines.size > 0 && !transientTagStarts?.has(tagObj.start)) {
           const autoFocusAttr = parsed.byBase.get("autofocus");
           if (autoFocusAttr) {
             const afLine = offsetToLine(nonStyleClean, autoFocusAttr.offset);
             if (autoFocusLines.has(afLine)) {
               const isExplicitlyFalse =
-                (autoFocusAttr.kind === "string" && /^(?:false|0)$/i.test(String(autoFocusAttr.staticVal).trim())) ||
+                (!(markupOpts.isMarkupSfc && autoFocusAttr.kind === "string") &&
+                  autoFocusAttr.kind === "string" &&
+                  /^(?:false|0)$/i.test(String(autoFocusAttr.staticVal).trim())) ||
                 (autoFocusAttr.isStatic &&
                   (autoFocusAttr.staticVal === false ||
                     autoFocusAttr.staticVal === 0 ||
@@ -3343,9 +3384,24 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   if (edits.length === 0 && skipped.length === 0 && tokenSkipped.length === 0) return null;
-  const { content: newContent, applied } = applyReplacements(raw, edits);
+  const { content: newContent, applied, droppedOverlap } = applyReplacements(raw, edits);
+  for (const dropEd of droppedOverlap) {
+    skipped.push({
+      line: dropEd.line,
+      ruleId: dropEd.ruleId,
+      reason: "overlapping edit in same span — re-run dsaf fix or review manually",
+    });
+  }
   if (newContent !== raw && skipped.length > 0) {
-    const remaining = scanUiContent(newContent, relDisplay, { tier: "all", externalCssBlocks }).active.filter(
+    const remaining = scanUiContent(newContent, relDisplay, {
+      tier: "all",
+      externalCssBlocks,
+      ...(fixOpts.companionIndex ? { companionIndex: fixOpts.companionIndex } : {}),
+      ...(fixOpts.config ? { config: fixOpts.config } : {}),
+      ...(fixOpts.profile !== undefined ? { profile: fixOpts.profile } : {}),
+      ...(fixOpts.ruleSet !== undefined ? { ruleSet: fixOpts.ruleSet } : {}),
+      ...(fixOpts.rtl ? { rtl: true } : {}),
+    }).active.filter(
       (f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId))
     );
     if (remaining.length === 0) {
@@ -3413,14 +3469,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
   }
   skipped.push(...tokenSkipped);
+  const changed = newContent !== raw;
   return {
     file: absFile,
     rel: relDisplay,
     patchCount: applied.length,
     patches: applied.map(({ ruleId, line, summary }) => ({ ruleId, line, summary })),
     skipped,
-    changed: newContent !== raw,
-    newContent,
+    changed,
+    newContent: changed && hasUtf8Bom ? "\ufeff" + newContent : newContent,
   };
 }
 
@@ -3513,6 +3570,8 @@ export function planFloorFixes(target = ".", options = {}) {
     profile: options.profile,
     defaultProfile: options.defaultProfile,
     ruleSet: options.ruleSet,
+    ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
+    ...(options.rtl ? { rtl: true } : {}),
     ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
   });
   const uiFiles = collectUiFiles(target);
@@ -3551,22 +3610,15 @@ export function planFloorFixes(target = ".", options = {}) {
       profile: options.profile,
       defaultProfile: options.defaultProfile,
       ruleSet: options.ruleSet,
+      applyGatePolicy: true,
+      ...(options.waivers ? { waivers: options.waivers } : {}),
+      ...(options.rtl ? { rtl: true } : {}),
       ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
     });
     let tokenFindings = (tokenScan?.ciFindings?.active || []).filter((f) => tokenRulesWanted.includes(f.ruleId));
-    if (options.waivers && tokenFindings.length > 0) {
-      const wvProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
-      const wvRuleSet =
-        options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
-      const wvRoot = existsSync(absTarget) && statSync(absTarget).isDirectory() ? absTarget : dirname(absTarget);
-      tokenFindings = applyCentralWaivers(tokenFindings, options.waivers, {
-        allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
-        profile: wvProfile,
-        ruleSet: wvRuleSet,
-        config: options.config,
-        reportRoot: wvRoot,
-        absPath: (f) => absByRel.get(f.file) || resolve(wvRoot, String(f.file || "")),
-      }).active;
+    const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
+    if (!effectiveGateVendored && baseline.vendoredFiles?.size > 0 && tokenFindings.length > 0) {
+      tokenFindings = applyVendoredDemotion(tokenFindings, baseline.vendoredFiles, { config: options.config || null }).findings;
     }
     for (const f of tokenFindings) {
       if (f.demotedBy || isCentralWaiverFile(f.file) || !absByRel.has(f.file)) continue;
@@ -3612,7 +3664,14 @@ export function planFloorFixes(target = ".", options = {}) {
       protectedSkipped.push({ file: relOrPath, findingsCount: findings.length, reason: "path escapes target root" });
       continue;
     }
-    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, { allowNear: Boolean(options.allowNear) });
+    const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks, reqMaxFileBytes, {
+      allowNear: Boolean(options.allowNear),
+      companionIndex: baseline.companionIndex,
+      config: options.config,
+      profile: options.profile,
+      ruleSet: options.ruleSet,
+      rtl: Boolean(options.rtl),
+    });
     if (!plan) continue;
     if (plan.skipped.length > 0) {
       const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
@@ -3772,8 +3831,12 @@ export function applyFloorFixes(target = ".", options = {}) {
   const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
   const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
   for (const fp of plan.files) {
-    if (lstatSync(fp.file).isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
+    const fpLst = lstatSync(fp.file);
+    if (fpLst.isSymbolicLink() || hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file)) {
       throw new Error(`Refusing to overwrite symlinked file: ${fp.file}`);
+    }
+    if (fpLst.nlink > 1) {
+      throw new Error(`Refusing to overwrite hardlinked file: ${fp.file}`);
     }
     if (options.backup) {
       let bakPath = `${fp.file}.dsaf.bak`;
@@ -3790,6 +3853,7 @@ export function applyFloorFixes(target = ".", options = {}) {
       try {
         const bSt = fstatSync(bFd);
         if (!bSt.isFile()) throw new Error(`Refusing non-regular file for backup: ${fp.file}`);
+        if (bSt.nlink > 1) throw new Error(`Refusing hardlinked file for backup: ${fp.file}`);
         origBuf = readFileSync(bFd);
       } finally {
         closeSync(bFd);
@@ -3808,17 +3872,56 @@ export function applyFloorFixes(target = ".", options = {}) {
     line: modifiedSet.has(m.file) ? m[postLineSym] ?? m.line : m.line,
   }));
 
+  const postRules = Array.isArray(options.rules) && options.rules.length > 0
+    ? new Set(
+        options.rules.map((r) => {
+          const s = String(r ?? "").trim().toLowerCase();
+          return s.includes("/") ? s : `dsaf/${s}`;
+        })
+      )
+    : null;
   const post = checkTarget(target, {
-    tier: "floor",
+    tier: postRules ? "all" : "floor",
     dsCss: options.dsCss,
     config: options.config,
     waivers: options.waivers,
     profile: options.profile,
     defaultProfile: options.defaultProfile,
     ruleSet: options.ruleSet,
+    ...(options.gateVendored !== undefined ? { gateVendored: options.gateVendored } : {}),
+    ...(options.rtl ? { rtl: true } : {}),
     ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
   });
-  return {
+  let requestedRemaining;
+  if (postRules) {
+    requestedRemaining = (post.active || []).filter((f) => {
+      if (!postRules.has(f.ruleId) || f.tier === "finish") return false;
+      if (f.tier === "floor") return true;
+      const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+      const namedDespiteProfile = isGateProfileDemotion(f.demotedBy);
+      return (!f.demotedBy || namedDespiteProfile) && !downgradedByConfig;
+    }).length;
+    if ([...postRules].some((r) => TOKEN_FIX_RULES.has(r))) {
+      const postTokScan = scanTarget(target, {
+        dsCss: options.dsCss === false ? [] : options.dsCss,
+        config: options.config || null,
+        profile: options.profile,
+        defaultProfile: options.defaultProfile,
+        ruleSet: options.ruleSet,
+        applyGatePolicy: true,
+        ...(options.waivers ? { waivers: options.waivers } : {}),
+        ...(options.rtl ? { rtl: true } : {}),
+        ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+      });
+      let tokRem = (postTokScan?.ciFindings?.active || []).filter((f) => postRules.has(f.ruleId) && !f.demotedBy);
+      const effectiveGateVendored = options.gateVendored !== undefined ? Boolean(options.gateVendored) : options.config?.gateVendored === true;
+      if (!effectiveGateVendored && post.vendoredFiles?.size > 0 && tokRem.length > 0) {
+        tokRem = applyVendoredDemotion(tokRem, post.vendoredFiles, { config: options.config || null }).findings.filter((f) => !f.demotedBy);
+      }
+      requestedRemaining += tokRem.length;
+    }
+  }
+  const resObj = {
     version: FIX_VERSION,
     target: plan.target,
     dryRun: false,
@@ -3831,6 +3934,10 @@ export function applyFloorFixes(target = ".", options = {}) {
     manualSkipped: postManualSkipped,
     files: modified,
   };
+  if (typeof requestedRemaining === "number") {
+    Object.defineProperty(resObj, "requestedRemaining", { value: requestedRemaining, enumerable: false });
+  }
+  return resObj;
 }
 
 // The self-test suite lives in fix-floor-selftest.mjs and is loaded only for --self-test, so normal fix runs never parse it.
@@ -3985,9 +4092,12 @@ async function runCli() {
         throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
       }
     }
+    if (values.apply && values["dry-run"]) {
+      throw new Error("Options '--apply' and '--dry-run' cannot be used together.");
+    }
     const waivers = loadWaivers(absCliTarget);
     const cliRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
-    const doApply = Boolean(values.apply) && !values["dry-run"];
+    const doApply = Boolean(values.apply);
 
     const out = doApply
       ? applyFloorFixes(target, {
@@ -4032,7 +4142,8 @@ async function runCli() {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
       printTokenFixSkips(out.manualSkipped);
     }
-    exitAfterStdoutFlush(out.dryRun || out.afterFloor === 0 ? 0 : 1);
+    const exitFailCount = values.rule?.length > 0 && typeof out.requestedRemaining === "number" ? out.requestedRemaining : out.afterFloor;
+    exitAfterStdoutFlush(out.dryRun || exitFailCount === 0 ? 0 : 1);
   } catch (err) {
     console.error(`ERROR: ${safeErr(err)}`);
     process.exit(errorExitCode(err));

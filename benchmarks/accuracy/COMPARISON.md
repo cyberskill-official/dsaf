@@ -28,7 +28,7 @@ Run of 2026-12-13 on darwin 27.2.0 (arm64, 12 cores, Apple M4 Pro), Node v26.14.
 | IBM accessibility-checker 4.0.35 | 24 | 23 | 0.522 |
 <!-- generated:topline:end -->
 
-The forensic defect pages decide overall rankings. Because they test defects requiring rendered browser verification (keyboard traps, zoom clipping, interactive WAI-ARIA behaviors) that DSAF specifically targets and DOM-only scanners omit, DSAF's first-place result reflects its broader verification scope. On the official W3C Accessibility Conformance Testing (ACT) pages — which isolate mainstream accessibility rules — DSAF detects every defect while ranking fourth because additional full-page rules trigger on minimal fragment HTML.
+The forensic defect pages decide overall rankings. Because they test defects requiring rendered browser verification (keyboard traps, zoom clipping, interactive WAI-ARIA behaviors) that DSAF specifically targets and DOM-only scanners omit, DSAF's first-place result reflects its broader verification scope. On the official W3C Accessibility Conformance Testing (ACT) pages — which isolate mainstream accessibility rules — DSAF detects every defect while ranking third because additional full-page rules trigger on minimal fragment HTML.
 
 ## Pages and scoring
 

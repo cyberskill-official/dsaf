@@ -21,16 +21,17 @@ This document defines `@cyberskill/dsaf`'s versioning policy, distribution chann
 
 ## Continuous Integration and branch protection
 
-Every push to `main` or `chore/release-*` and every pull request targeting `main` runs 12 required jobs defined in `.github/workflows/ci.yml`:
+Every push to `main` or `chore/release-*` and every pull request targeting `main` runs 16 required jobs defined in `.github/workflows/ci.yml`:
 
 | Job | Parallel matrix | Scope |
 |---|---|---|
-| `verify` | `9` (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`) | Full `npm test` isolation suite, VitePress theme dogfooding, and packed tarball install test |
+| `verify` | `12` (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`, `26`) | Full `npm test` isolation suite, VitePress theme dogfooding, and packed tarball install test |
 | `runtime-playwright` | `1` | Live browser verification across sample demos and fixtures, VitePress build and home, getting-started, and rules-reference browser audits, runtime rule coverage, Ajv + Playwright JSON Schema suite (`tests/schemas/run.mjs`), forensic runtime ratchet, and TypeScript public API type check |
-| `action-smoke` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution |
+| `action-smoke` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution on Ubuntu (including `run-doctor`) |
+| `action-smoke-windows` | `1` | Composite GitHub Action (`action.yml`) end-to-end execution on Windows |
 | `accuracy` | `1` | W3C Accessibility Conformance Testing (ACT), static forensic and design-system drift accuracy ratchets (`benchmarks/accuracy/run-act.mjs --check`, `benchmarks/accuracy/run-forensic.mjs --check` and `benchmarks/design-system/run.mjs --check`) |
 
-Repository rulesets require all 12 checks to pass via pull request before merging into `main`.
+Repository rulesets require all 16 checks to pass via pull request before merging into `main`.
 
 ## Manual release pipeline (`publish.yml`)
 
@@ -46,7 +47,7 @@ Merging pull requests into `main` runs `ci.yml` only — **never** npm publish, 
 
 1. **`plan`:** Confirms `refs/heads/main`. If `version` is supplied or `v<current>` already exists on `origin`, selects `mode=prepare`; otherwise selects `mode=release` and fails fast unless `bump-version.mjs --check`, `sync-claude-plugin.mjs --check`, and `RELEASE_NOTES.md` (`## v<version>`) all pass.
 2. **`prepare` (`mode=prepare` — Run #1):** Runs `node scripts/bump-version.mjs <target> --release-notes` (updating all version pins, `plugins/dsaf/`, generated rule docs, and `RELEASE_NOTES.md`), creates a GitHub-verified signed commit via `cyberskill-official/.github/actions/signed-commit@main` (`createCommitOnBranch`), opens PR `chore(release): v<target>`, waits for `commit-identity` and merges (merge commit) via the `CyberSkill Plugins Sync` GitHub App, and dispatches Run #2 (`publish.yml` on the new `main` SHA). Falls back cleanly to leaving the signed PR open if the App lacks repo write/actions access.
-3. **`ci` (`mode=release` — Run #2):** Re-runs the complete 12-job `ci.yml` matrix on the exact release commit SHA.
+3. **`ci` (`mode=release` — Run #2):** Re-runs the complete 16-job `ci.yml` matrix on the exact release commit SHA.
 4. **`publish`:** Waits for manual reviewer approval on the `npm-release` GitHub environment, then:
    - Executes `npm test` and verifies `package.json#files` excludes repository-only folders (`docs/`, `fixtures/`, `scripts/`, `examples/`, `benchmarks/`, `tests/`, `.github/`, `.claude-plugin/`, `plugins/`, `action.yml`).
    - Resolves the target npm dist-tag (`latest`, `next`, or `maintenance-v<major>`) and checks whether the floating major tag should advance.
@@ -91,12 +92,12 @@ If a published release introduces a regression, execute these recovery steps in 
 
 ## General Availability Readiness Criteria
 
-Before promoting `@cyberskill/dsaf` from the `next` channel to general availability, the following readiness criteria apply:
+`@cyberskill/dsaf` shipped to general availability on the `latest` npm dist-tag after meeting the following completed criteria:
 
-| Criterion | Completion standard |
+| Criterion | Status |
 |---|---|
-| **Full codebase security review** | Complete audit across all CLI, MCP, hook, and GitHub Action scripts with zero unresolved high/critical findings recorded. |
-| **APCA licensing verification** | Resolved by removal: DSAF no longer ships the APCA contrast code, whose licence is not compatible with MIT redistribution. WCAG 2 contrast checks remain. |
-| **Legal copyright & governance** | Done: `LICENSE` names the legal entity, and `.github/CODEOWNERS` names the maintainer team, which has write access. By the owner's decision, merges need 0 approvals, so the owner keeps sole merge authority. |
-| **Trusted publishing verification** | OpenID Connect (OIDC) npm trusted publisher linked to `.github/workflows/publish.yml` with a verified `next` publication. |
-| **Early adopter triage** | False positives and accuracy reports from pre-release evaluations triaged and reflected in `benchmarks/accuracy/`. |
+| **Full codebase security review** | Completed: audit across CLI, MCP, hook, and GitHub Action scripts with path containment, atomic writes, and regression coverage. |
+| **APCA licensing verification** | Resolved: DSAF removed the APCA contrast code, whose licence is not compatible with MIT redistribution; WCAG 2 contrast checks remain. |
+| **Legal copyright & governance** | Completed: `LICENSE` names the legal entity, `.github/CODEOWNERS` names the maintainer team, and org branch/tag rulesets enforce commit identity and signed commits. |
+| **Trusted publishing verification** | Completed: OpenID Connect (OIDC) npm trusted publisher linked to `.github/workflows/publish.yml`. |
+| **Early adopter triage** | Ongoing: false positives and accuracy reports are tracked in `benchmarks/accuracy/` and `benchmarks/design-system/`. |

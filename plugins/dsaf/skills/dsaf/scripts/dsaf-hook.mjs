@@ -22,6 +22,8 @@ import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.
 import { extractStylesheetDeclarations, onCustomRulesChange, syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import "./rules/index.mjs";
 import { extractJsStyleObjectDeclarations } from "./js-style-objects.mjs";
+import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
@@ -89,6 +91,7 @@ import {
   fileKindFilesSection,
   formatFileKindSummary,
   dropOgTemplateStyleFindings,
+  hasOgRasterizerEvidence,
   imageResponseSpans,
   isOgTemplateFile,
   assertGateProfile,
@@ -565,13 +568,14 @@ export function projectMdxAsAstro(raw) {
       const fence = /^(`{3,}|~{3,})/.exec(s.slice(j, j + 256));
       if (fence) {
         const mark = fence[1];
+        const closeRe = new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`);
         let k = lineEnd(j);
         let end = n;
         while (k < n) {
           const ls = k + 1;
           const le = lineEnd(ls);
           const line = s.slice(ls, le).replace(/\r$/, "");
-          if (new RegExp(`^[ \\t]*${mark[0] === "`" ? "`" : "~"}{${mark.length},}[ \\t]*$`).test(line)) {
+          if (closeRe.test(line)) {
             end = le;
             break;
           }
@@ -582,8 +586,66 @@ export function projectMdxAsAstro(raw) {
         continue;
       }
       if (depth === 0 && j === i && /^(?:import|export)[\s{*]/.test(s.slice(i, i + 7))) {
-        const blankLine = /\n[ \t]*\r?\n/.exec(s.slice(i));
-        const end = blankLine ? i + blankLine.index : n;
+        let brace = 0;
+        let paren = 0;
+        let brack = 0;
+        let q = null;
+        let end = n;
+        let p = i;
+        while (p < n) {
+          const c = s[p];
+          if (q) {
+            if (c === "\\" && p + 1 < n) {
+              p += 2;
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) q = null;
+            p++;
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "/") {
+            p = lineEnd(p);
+            continue;
+          }
+          if (c === "/" && s[p + 1] === "*") {
+            const ce = s.indexOf("*/", p + 2);
+            p = ce === -1 ? n : ce + 2;
+            continue;
+          }
+          if (c === '"' || c === "'" || c === "`") {
+            q = c;
+            p++;
+            continue;
+          }
+          if (c === "{") brace++;
+          else if (c === "}" && brace > 0) brace--;
+          else if (c === "(") paren++;
+          else if (c === ")" && paren > 0) paren--;
+          else if (c === "[") brack++;
+          else if (c === "]" && brack > 0) brack--;
+          else if (brace === 0 && paren === 0 && brack === 0) {
+            if (c === ";") {
+              end = lineEnd(p);
+              break;
+            }
+            if (c === "\n") {
+              const stmt = s.slice(i, p).trimEnd();
+              const nextLs = p + 1;
+              const nextLine = s.slice(nextLs, lineEnd(nextLs));
+              const nextTrim = nextLine.trimStart();
+              if (
+                nextTrim === "" ||
+                /^[<#*+>`~]/.test(nextTrim) ||
+                /^(?:import|export)[\s{*]/.test(nextTrim) ||
+                /^(?:import\s+(?:["']|[^;\n]*\bfrom\s+["'])|export\s+(?:\*|\{[^}]*\})\s+from\s+["'])/.test(stmt)
+              ) {
+                end = p;
+                break;
+              }
+            }
+          }
+          p++;
+        }
         fill(i, end);
         i = end;
         continue;
@@ -1464,7 +1526,7 @@ export function cssMaxWidth100vwIsGutterCap(prop, val) {
 }
 // dsaf/no-100vw: a `position: fixed` box (declared in the same rule) or a `<dialog>` in the top layer is laid out
 // against the viewport and does not add to the document's scrollable overflow.
-function cssBlockIsViewportLayer(body, selector) {
+export function cssBlockIsViewportLayer(body, selector) {
   if (/(?<![\w-])position\s*:\s*fixed\b/i.test(topLevelCssDeclText(body))) return true;
   return splitTopLevelCommas(String(selector || "")).every((b) => /^dialog(?![\w-])/i.test(stripNotPseudo(extractSubjectSelector(b.trim()))));
 }
@@ -1489,6 +1551,25 @@ export function cssTransitionTargetsAll(val, isShorthand = true) {
       toks.every((t) => CSS_TRANSITION_TIME_RE.test(t) || CSS_TRANSITION_NON_PROPERTY_RE.test(t))
     );
   });
+}
+
+/**
+ * `transition: 80ms ease` followed in the same rule by `transition-property: color, ...` transitions only the
+ * listed properties: the later longhand overrides the `all` the shorthand implied. An explicit `all` still fails.
+ */
+export function cssTransitionNarrowedLater(cssDeclBody, declStartOffset, precomputedDecls = null, declIndex = -1) {
+  const transDecls =
+    Array.isArray(precomputedDecls)
+      ? precomputedDecls
+      : [...String(cssDeclBody || "").matchAll(/(?<![a-zA-Z0-9_$@-])transition(?:-property)?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))*)/gi)];
+  const ti = declIndex >= 0 ? declIndex : transDecls.findIndex((d) => d.index === declStartOffset);
+  if (ti < 0 || ti >= transDecls.length) return false;
+  const m = transDecls[ti];
+  const isShorthand = /^transition\s*:/i.test(m[0]);
+  if (!isShorthand) return false;
+  const strippedTrans = stripCssParens(m[1]);
+  if (/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(strippedTrans)) return false;
+  return transDecls.slice(ti + 1).some((n) => /^transition-property\s*:/i.test(n[0]) && !cssTransitionTargetsAll(n[1], false));
 }
 
 function stripBalancedCssFns(src, fnNameRe) {
@@ -3128,74 +3209,7 @@ export const TW_ARB_FONT_SIZE_RE =
   /(?<=^|[\s"'`:!])(text-\[(?:length:)?(?:\d+(?:\.\d+)?|\.\d+)px\](?:\/[^\s"'`;\]]+\]?)?!?|\[font-size:[\s_]*(?:\d+(?:\.\d+)?|\.\d+)px\]!?)/gi;
 const REFLEX_HEX_RE = /(?<![&\\#.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 const REFLEX_IMP_RE = /!\s*important\b/gi;
-function scanTwHashVariantSpans(src) {
-  const spans = [];
-  const str = String(src || "");
-  if (!str.includes("#") || !str.includes("[")) return spans;
-  for (let i = 0; i < str.length; i++) {
-    if (i > 0 && !/[\s"'`:!]/.test(str[i - 1])) continue;
-    let p = i;
-    if (str[p] === "@") p++;
-    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
-    if (p >= str.length || str[p] !== "[") continue;
-    let depth = 1;
-    let k = p + 1;
-    let q = null;
-    let hasHash = false;
-    let valid = true;
-    while (k < str.length && depth > 0) {
-      const ch = str[k];
-      if (ch === "\n" || ch === "\r" || ch === "`") {
-        valid = false;
-        break;
-      }
-      if (ch === "#") hasHash = true;
-      if (q) {
-        if (ch === "\\" && k + 1 < str.length) {
-          k += 2;
-          continue;
-        }
-        if (ch === q) q = null;
-        k++;
-        continue;
-      }
-      if (ch === "\\" && k + 1 < str.length) {
-        if (str[k + 1] === "\n" || str[k + 1] === "\r") {
-          valid = false;
-          break;
-        }
-        k += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        q = ch;
-        k++;
-        continue;
-      }
-      if (ch === " " || ch === "\t") {
-        valid = false;
-        break;
-      }
-      if (ch === "[") depth++;
-      else if (ch === "]") {
-        depth--;
-        if (depth === 0) break;
-      }
-      k++;
-    }
-    if (!valid || depth !== 0 || !hasHash) continue;
-    let end = k + 1;
-    if (end < str.length && str[end] === "/") {
-      end++;
-      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
-    }
-    if (end < str.length && str[end] === ":") {
-      spans.push([i, end + 1]);
-      i = end;
-    }
-  }
-  return spans;
-}
+// Shared linear-time scanTwHashVariantSpans imported from ./lib/tailwind-core.mjs.
 // Legacy inline Floor rules of the file scan; module rules (rules/index.mjs) are added from the registry.
 const FLOOR_EVALUATED_RULES = [
   "dsaf/no-transition-all",
@@ -13920,6 +13934,11 @@ function scanClassNameClobberFindings(nonStyleClean, markupCtx, allowJsxForFile,
             if (!/^(?:"[^"\n]*"|'[^'\n]*'|`[^`$]*`)$/.test(inner)) return true;
           }
         }
+        for (const sm of tagSlice.matchAll(/\{\s*\.\.\./g)) {
+          const openB = t.start + sm.index;
+          const endB = findBal(nonStyleClean, openB, "{", "}");
+          if (endB !== -1 && endB < t.end && varRe.test(nonStyleClean.slice(openB + 1, endB))) return true;
+        }
         return false;
       });
       if (hasDynamicClassUsage && varRe.test(bodyStr)) return;
@@ -16314,7 +16333,8 @@ function a11yGuardsExclusive(g1, g2) {
     const eq = /^([A-Za-z_$][\w$.]*)\s*===?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?)$/;
     const a = eq.exec(g1.cond);
     const b = eq.exec(g2.cond);
-    return Boolean(a && b && a[1] === b[1] && a[2].slice(1, -1) !== b[2].slice(1, -1) && a[2] !== b[2]);
+    const unq = (v) => (v[0] === '"' || v[0] === "'" ? v.slice(1, -1) : v);
+    return Boolean(a && b && a[1] === b[1] && unq(a[2]) !== unq(b[2]) && a[2] !== b[2]);
   }
   return false;
 }
@@ -16609,23 +16629,27 @@ function checkA11yNodes(a11yScan) {
       }
     }
 
-    // 4 & 5. dsaf/a11y-label & dsaf/a11y-select-name & dsaf/a11y-autocomplete-valid
+    // 4 & 5. dsaf/a11y-label & dsaf/a11y-select-name & dsaf/a11y-autocomplete-valid (& <input type="button"> name)
     if ((tag === "input" || tag === "textarea" || tag === "select") && !hasSpread && !isAriaHidden && !isPresRole && !notRendered) {
       const typeAttr = byBase.get("type");
       const staticType = tag === "input" ? (getStaticStringAttr(typeAttr) || "").trim().toLowerCase() : "";
-      const isExemptInputType = tag === "input" && (typeUnknown || /^(?:hidden|submit|reset|button)$/.test(staticType));
-      if (!isExemptInputType) {
-        const hasAriaName =
-          hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
-          // placeholder is the last accessible-name fallback for text fields (HTML-AAM): weak, but a name.
-          (tag !== "select" && hasNonEmptyOrDynamicAttr(byBase.get("placeholder"))) ||
-          (tag === "input" && staticType === "image" && hasNonEmptyOrDynamicAttr(byBase.get("alt")));
-        const hasIdMatch =
-          (staticId !== null && staticId.trim() && labelForStaticIds.has(staticId.trim())) ||
-          (idAttr && idAttr.isDynamic && (labelForDynamicExprs.has(idAttr.expr.trim()) || hasAnyDynamicLabelFor));
-        if (!hasAriaName && !nd.inLabel && !hasIdMatch) {
+      const hasAriaName =
+        hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+        // placeholder is the last accessible-name fallback for text fields (HTML-AAM), not checkboxes/radios/selects/buttons.
+        (tag !== "select" && staticType !== "checkbox" && staticType !== "radio" && staticType !== "button" && hasNonEmptyOrDynamicAttr(byBase.get("placeholder"))) ||
+        (tag === "input" && staticType === "image" && hasNonEmptyOrDynamicAttr(byBase.get("alt")));
+      const hasIdMatch =
+        (staticId !== null && staticId.trim() && labelForStaticIds.has(staticId.trim())) ||
+        (idAttr && idAttr.isDynamic && (labelForDynamicExprs.has(idAttr.expr.trim()) || hasAnyDynamicLabelFor));
+      if (tag === "input" && !typeUnknown && staticType === "button") {
+        if (!hasAriaName && !hasNonEmptyOrDynamicAttr(byBase.get("value")) && !nd.inLabel && !hasIdMatch) {
+          pushA11y(nd, "dsaf/a11y-button-name", '`<input type="button">` element has no accessible name (add `value`, `aria-label`, or `aria-labelledby`).');
+        }
+      } else {
+        const isExemptInputType = tag === "input" && (typeUnknown || /^(?:hidden|submit|reset)$/.test(staticType));
+        if (!isExemptInputType && !hasAriaName && !nd.inLabel && !hasIdMatch) {
           if (tag === "select") {
             pushA11y(nd, "dsaf/a11y-select-name", "`<select>` element is missing an accessible label (`<label>`, `aria-label`, or `aria-labelledby`).");
           } else {
@@ -16661,7 +16685,7 @@ function checkA11yNodes(a11yScan) {
           nd,
           (ch) =>
             ch.isCustomComponent ||
-            (ch.isNative && (ch.tag === "input" || ch.tag === "select" || ch.tag === "textarea" || ch.tag === "meter" || ch.tag === "output" || ch.tag === "progress"))
+            (ch.isNative && (ch.tag === "input" || ch.tag === "select" || ch.tag === "textarea" || ch.tag === "meter" || ch.tag === "output" || ch.tag === "progress" || ch.tag === "slot"))
         );
         const innerSlice = getInnerRawSlice(nd);
         const hasDynamicChildren = (braceExprs || allowJsxForFile) && /\{[^}]*[A-Za-z0-9_$][^}]*\}/.test(innerSlice);
@@ -16825,8 +16849,17 @@ function checkA11yNodes(a11yScan) {
         hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("innerhtml")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("innertext")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("textcontent")) ||
         hasNonEmptyOrDynamicAttr(byBase.get("v-text")) ||
-        hasNonEmptyOrDynamicAttr(byBase.get("v-html"));
+        hasNonEmptyOrDynamicAttr(byBase.get("v-html")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("v-t")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("x-text")) ||
+        hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
+        byBase.has("ref");
       if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
         pushA11y(nd, "dsaf/a11y-button-name", "`<button>` element has no accessible name (add text, `aria-label`, or `aria-labelledby`).");
       }
@@ -16855,8 +16888,17 @@ function checkA11yNodes(a11yScan) {
           hasNonEmptyOrDynamicAttr(byBase.get("aria-label")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("aria-labelledby")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("title")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("children")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("dangerouslysetinnerhtml")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("innerhtml")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("innertext")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("textcontent")) ||
           hasNonEmptyOrDynamicAttr(byBase.get("v-text")) ||
-          hasNonEmptyOrDynamicAttr(byBase.get("v-html"));
+          hasNonEmptyOrDynamicAttr(byBase.get("v-html")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("v-t")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("x-text")) ||
+          hasNonEmptyOrDynamicAttr(byBase.get("x-html")) ||
+          byBase.has("ref");
         if (!hasAttrName && !hasNonEmptyTextOrExpr(nd) && !hasAccessibleChildName(nd)) {
           pushA11y(nd, "dsaf/a11y-link-name", "`<a>` element has no accessible link text (add text or `aria-label`).");
         }
@@ -17028,9 +17070,8 @@ function reportNavLandmarkNames(navNodes, pushA11y) {
   }
 }
 
-function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null }) {
+function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir = null, follow = true }) {
   const rawOpenTags = markupCtx?.openTags || [];
-  if (rawOpenTags.length === 0) return;
   let openTags = rawOpenTags;
   for (let i = 1; i < rawOpenTags.length; i++) {
     if (rawOpenTags[i].start < rawOpenTags[i - 1].start) {
@@ -17067,10 +17108,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     }
   }
 
-  // Build element nodes and parent-child relationships
   let headingCandidateCount = 0;
   const nodes = new Array(openTags.length);
-  let refResolver = null; // B7(b): built on the first followed attribute that holds a plain reference
+  let refResolver = null;
   for (let idx = 0; idx < openTags.length; idx++) {
     const t = openTags[idx];
     const isVoid = t.selfClosing || (t.rawTag.charCodeAt(0) >= 97 && t.rawTag.charCodeAt(0) <= 122 && A11Y_VOID_HTML_TAGS.has(t.tag));
@@ -17079,7 +17119,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     const parsed = t.tag === "" ? { attrs: [], byBase: new Map(), hasSpread: false } : parseA11yTagAttributes(nonStyleClean, t, allowJsxForFile);
     if (follow) {
       for (const attr of parsed.attrs) {
-        // `{alt}` shorthand (rawName === expr) has the shape of a destructuring pattern, so it is left unknown.
         if (!attr.isDynamic || attr.rawName === attr.expr || !A11Y_FOLLOWED_ATTRS.has(attr.baseName) || !A11Y_SIMPLE_REF_RE.test(attr.expr.trim())) continue;
         refResolver ||= makeStaticRefResolver({ src: nonStyleClean, tagSpans: openTags.map((o) => [o.start, o.end]), fileDir, isMarkupSfc });
         const lit = refResolver.resolve(attr.expr.trim());
@@ -17120,7 +17159,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     };
   }
 
-  // Event sweep: open-start (t.start), open-end (t.end for non-void), close (c.start)
   const events = [];
   for (const nd of nodes) {
     events.push({ pos: nd.start, kind: 1, nd });
@@ -17143,7 +17181,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (nd.isNative && nd.tag === "script" && !A11Y_RAW_SCRIPT_LANG_RE.test(nonStyleClean.slice(nd.start, nd.end))) {
         nd.isRawScriptTag = true;
       }
-      // If opening inside an enclosing openTag's own expression prop, it is not a DOM child of that enclosing tag
       const parentEl = top && nd.start >= top.end ? top : null;
       if (parentEl) {
         nd.parent = parentEl;
@@ -17156,7 +17193,6 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (top) {
         nd.inSvg = top.inSvg || (top.isNative && top.tag === "svg");
         nd.inLabel = top.inLabel || (top.isNative && top.tag === "label");
-        // An <a> without href has no link role, so it does not make its content "nested interactive".
         nd.inInteractiveAnchorOrButton =
           top.inInteractiveAnchorOrButton || (top.isNative && ((top.tag === "a" && top.byBase.has("href")) || top.tag === "button"));
         nd.hasHiddenAncestor = top.hasHiddenAncestor || isAttrAriaTrue(top.byBase.get("aria-hidden"));
@@ -17197,12 +17233,43 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
-  // Conditional mounting (`{cond && <x/>}`, `{cond ? <a/> : <b/>}`), in document order so an else arm can see its then arm.
   if (braceExprs || allowJsxForFile) {
     for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
   }
+  return { openTags, nodes, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
+}
+
+export function collectTransientSurfaceTagStarts(nonStyleClean, markupCtx, filePath, allowJsxForFile) {
+  const rawOpenTags = markupCtx?.openTags || [];
+  if (rawOpenTags.length === 0) return new Set();
+  const { nodes } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, follow: false });
+  const starts = new Set();
+  for (const nd of nodes) {
+    if (!nd.inRawScript && a11yInTransientSurface(nd)) starts.add(nd.start);
+  }
+  return starts;
+}
+
+function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, filePath, findings, fileDir = null, follow = true, unknown = null, mdxRaw = null, lockedRules = null }) {
+  const rawOpenTags = markupCtx?.openTags || [];
+  if (rawOpenTags.length === 0) return;
+  const {
+    openTags,
+    nodes,
+    headingCandidateCount,
+    isHtmlDocFile,
+    isMarkupSfc,
+    braceExprs,
+    mustacheExprs,
+    jsStringSpans,
+    attrValSpans,
+    refResolver,
+  } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir, follow });
   // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
-  if (isOgTemplateFile(filePath || "")) return false;
+  if (isOgTemplateFile(filePath || "")) {
+    const hasLockedA11y = Boolean(lockedRules && lockedRules.size > 0 && ([...lockedRules].some((r) => String(r).startsWith("dsaf/a11y-")) || lockedRules.has("profile") || lockedRules.has("ruleSet")));
+    if (!hasLockedA11y || hasOgRasterizerEvidence(nonStyleClean, filePath)) return false;
+  }
   if (allowJsxForFile && nonStyleClean.includes("ImageResponse")) {
     const ogSpans = imageResponseSpans(nonStyleClean);
     for (const nd of nodes) if (ogSpans.some(([a, b]) => nd.start > a && nd.start < b)) nd.inOgTemplate = true;
@@ -17290,7 +17357,18 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (
         hasNonEmptyOrDynamicAttr(ch.byBase.get("aria-label")) ||
         hasNonEmptyOrDynamicAttr(ch.byBase.get("aria-labelledby")) ||
-        hasNonEmptyOrDynamicAttr(ch.byBase.get("title"))
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("title")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("children")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("dangerouslysetinnerhtml")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("innerhtml")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("innertext")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("textcontent")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-text")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-html")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("v-t")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("x-text")) ||
+        hasNonEmptyOrDynamicAttr(ch.byBase.get("x-html")) ||
+        ch.byBase.has("ref")
       ) {
         return true;
       }
@@ -18325,10 +18403,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
       const isShorthand = /^transition\s*:/i.test(m[0]);
       // `transition: 80ms ease` followed in the same rule by `transition-property: color, ...` transitions only the
       // listed properties: the later longhand overrides the `all` the shorthand implied. An explicit `all` still fails.
-      const narrowedLater =
-        isShorthand &&
-        !/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(strippedTrans) &&
-        transDecls.slice(ti + 1).some((n) => /^transition-property\s*:/i.test(n[0]) && !cssTransitionTargetsAll(n[1], false));
+      const narrowedLater = cssTransitionNarrowedLater(cssDeclBody, m.index, transDecls, ti);
       if (!narrowedLater && cssTransitionTargetsAll(m[1], isShorthand)) {
         findings.push({
           file: filePath,
@@ -23432,12 +23507,9 @@ function scanReflexChecks(ctx) {
         );
   const isHardcodedTwArbitraryColor = (tok) => {
     if (isTokenizedTwArbitraryColor(tok)) return false;
-    const tokStr = String(tok || "");
-    const openBr = tokStr.indexOf("[");
-    const closeBr = openBr !== -1 ? findTwBalancedEnd(tokStr, openBr, "[", "]") : -1;
-    if (closeBr <= openBr) return false;
-    const rawInner = tokStr
-      .slice(openBr + 1, closeBr)
+    const rawBracket = sharedExtractTwArbitraryBracket(tok);
+    if (!rawBracket) return false;
+    const rawInner = rawBracket
       .replace(
         /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
         ""
@@ -23666,6 +23738,20 @@ function scanReflexChecks(ctx) {
     }
     return chars.join("");
   };
+  const hexSpansSorted = [...hexSpansInFile].sort((a, b) => a[0] - b[0]);
+  const hasContainedHexSpan = (a, b) => {
+    let lo = 0;
+    let hi = hexSpansSorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (hexSpansSorted[mid][0] < a) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let k = lo; k < hexSpansSorted.length && hexSpansSorted[k][0] < b; k++) {
+      if (hexSpansSorted[k][1] <= b) return true;
+    }
+    return false;
+  };
   const emitHardcodedColorFns = (sliceText, baseOff, depth = 0) => {
     if (depth > 16 || !sliceText) return;
     for (const m of findHardcodedColorFunctions(sliceText)) {
@@ -23678,7 +23764,7 @@ function scanReflexChecks(ctx) {
         allowJsx: allowJsxForFile,
       });
       if (dynColor.tokenized) continue;
-      if (hexSpansInFile.some(([hs, he]) => hs >= absIndex && he <= absEnd)) {
+      if (hasContainedHexSpan(absIndex, absEnd)) {
         const fnHeadM = /^([a-z-]+)\s*\(/i.exec(m.text);
         const fnName = fnHeadM ? fnHeadM[1].toLowerCase() : "";
         if (fnName === "color-mix" || fnName === "light-dark") {
@@ -23707,7 +23793,7 @@ function scanReflexChecks(ctx) {
     }
   };
   if (declColorSurface.includes("(")) emitHardcodedColorFns(declColorSurface, 0, 0);
-  if (nonVars.includes("important") || nonVars.includes("IMPORTANT")) {
+  if (/important/i.test(nonVars)) {
     const impSurface = maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(nonVars, isStyle, markupOpts || {}));
     REFLEX_IMP_RE.lastIndex = 0;
     for (const m of impSurface.matchAll(REFLEX_IMP_RE)) {
@@ -23860,14 +23946,12 @@ function scanCssMotionAndPartReflex(ctx) {
           const prop = m[1].toLowerCase();
           if (prop.startsWith("--")) continue;
           const val = m[2];
-          let valNoVars = val;
-          for (let i = 0; i < 4; i++) {
-            const next = valNoVars.replace(/\bvar\s*\(\s*--[a-zA-Z0-9_-]+\s*\)/gi, " ");
-            if (next === valNoVars) break;
-            valNoVars = next;
-          }
+          const { masked: valNoVars } = replaceCssVarCallsWithTokenMarker(val);
+          const valVarMarker = valNoVars.replace(/__TOKEN__/g, "var(--_)");
           const hasImp = /!\s*important\b/i.test(val);
-          const hasRawColor = /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch|color)\s*\(/i.test(valNoVars);
+          const hasRawColor =
+            /#[0-9a-fA-F]{3,8}\b/.test(valNoVars) ||
+            findHardcodedColorFunctions(valVarMarker).some((fn) => !isTokenizedColorFn(fn.text));
           const isSpacingOrRadius = /^(?:padding|margin|gap|row-gap|column-gap|border-radius|border-(?:top|right|bottom|left|start|end)-[a-z-]*radius|font-size)$/i.test(prop);
           const hasRawPx =
             hasSemanticTokens &&
@@ -23911,6 +23995,7 @@ function scanMarkupWave1AndA11y(ctx) {
     });
     if ((includeFloor || includeReflex) && markupCtx && markupCtx.openTags.length > 0) {
       const a11yFindings = columnTracked([]);
+      const lockedSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
       followedImports = scanStaticA11yFindings({
         nonStyleClean,
         markupCtx,
@@ -23921,6 +24006,7 @@ function scanMarkupWave1AndA11y(ctx) {
         follow: !options.litProjection, // a Lit projection has lost the script around the template
         unknown: unknownByRule,
         mdxRaw: typeof options.mdxRaw === "string" ? options.mdxRaw : null,
+        lockedRules: lockedSet,
       });
       colLastLine = 0;
       findings.push(...a11yFindings.filter((f) => (f.tier === "floor" ? includeFloor : includeReflex)));
@@ -23994,7 +24080,8 @@ function finalizeScanResult(ctx) {
   }
   // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs
   // dropOgTemplateStyleFindings).
-  const keptFindings = dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath);
+  const lockedRulesSet = Array.isArray(options.config?.locked) && options.config.locked.length > 0 ? new Set(options.config.locked) : null;
+  const keptFindings = dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath, lockedRulesSet ? { lockedRules: lockedRulesSet } : undefined);
   if (keptFindings !== findings) {
     findings.length = 0;
     for (const f of keptFindings) findings.push(f);
@@ -25882,7 +25969,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
       byRule: Object.fromEntries(Object.entries(unknownByRule).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     },
   };
-  if (options.vendoredDetectOnly) Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  Object.defineProperty(result, "vendoredFiles", { value: vendored, enumerable: false });
+  if (ctx.companionIndex) Object.defineProperty(result, "companionIndex", { value: ctx.companionIndex, enumerable: false });
   return result;
 }
 

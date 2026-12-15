@@ -9,10 +9,11 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { errorExitCode, assertWritableOutputFile, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
+import { deterministicNowIso } from "./lib/fs-safe.mjs";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -216,7 +217,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
       }
     }
     if (!isWithinRoot(real)) continue;
-    const realRel = relative(rootReal, real).replace(/\\/g, "/");
+    const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
     if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) continue;
     const realKey = normCmp(real);
     let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
@@ -301,7 +302,7 @@ function collectFiles(rootDir, maxFiles = 3500) {
           const st = statSync(full);
           isFile = st.isFile();
           isDir = st.isDirectory();
-          const realRel = relative(rootReal, symReal).replace(/\\/g, "/");
+          const realRel = relative(normCmp(rootReal), normCmp(symReal)).replace(/\\/g, "/");
           if (isExcludedRelPath(realRel, isDir, { isSymlinkTarget: true })) continue;
         } catch {
           continue;
@@ -682,42 +683,7 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
   return globs;
 }
 
-export function analyzeDirectory(inputDir, options = {}) {
-  const root = resolve(inputDir);
-  if (!existsSync(root) || !statSync(root).isDirectory()) {
-    throw new Error(`Target directory does not exist: ${root}`);
-  }
-
-  const readText = (filePath, maxBytes = 250_000) =>
-    typeof options.readText === "function" ? options.readText(filePath, maxBytes) : safeReadText(filePath, maxBytes);
-  const readJson = (filePath) => {
-    const txt = readText(filePath, 250_000);
-    if (!txt) return null;
-    try {
-      return JSON.parse(txt);
-    } catch {
-      return null;
-    }
-  };
-
-  const allFiles = Array.isArray(options.precollectedFiles)
-    ? filterPrecollectedFiles(root, options.precollectedFiles)
-    : collectFiles(root);
-  const relFiles = allFiles.map((f) => relative(root, f).replace(/\\/g, "/"));
-
-  const rootPkg = relFiles.includes("package.json") ? readJson(join(root, "package.json")) : null;
-  const pkgWsGlobs = Array.isArray(rootPkg?.workspaces)
-    ? rootPkg.workspaces
-    : Array.isArray(rootPkg?.workspaces?.packages)
-    ? rootPkg.workspaces.packages
-    : [];
-  const pnpmWsFile = relFiles.includes("pnpm-workspace.yaml")
-    ? "pnpm-workspace.yaml"
-    : relFiles.includes("pnpm-workspace.yml")
-    ? "pnpm-workspace.yml"
-    : null;
-  const pnpmWsGlobs = pnpmWsFile ? parsePnpmWorkspaceGlobs(readText(join(root, pnpmWsFile), 250_000)) : [];
-  const wsGlobs = pnpmWsGlobs.length > 0 ? pnpmWsGlobs : pkgWsGlobs;
+export function resolveWorkspacePackageRels(relFiles, wsGlobs = [], opts = {}) {
   const expandWorkspaceBraces = (pat, maxOut = 64) => {
     const s = String(pat || "");
     const step = (str) => {
@@ -793,7 +759,9 @@ export function analyzeDirectory(inputDir, options = {}) {
           (r) => r === "package.json" || /^[^/]+\/package\.json$/.test(r) || /^(apps|packages|libs|modules|sites|web|workspaces)\/[^/]+\/package\.json$/.test(r)
         )
   );
-  for (const rawGlob of [...positiveWs, ...negativeWs]) {
+  // PNPM evaluates workspace globs in declared order (allowing later re-inclusion); npm/yarn package.json workspaces apply negations last.
+  const orderedGlobs = opts.ordered ? wsGlobs : [...positiveWs, ...negativeWs];
+  for (const rawGlob of orderedGlobs) {
     const gStr = String(rawGlob || "").trim();
     if (!gStr) continue;
     const isNeg = gStr.startsWith("!");
@@ -810,6 +778,56 @@ export function analyzeDirectory(inputDir, options = {}) {
       }
     }
   }
+  return pkgPaths;
+}
+
+export function extractWorkspaceGlobsFromRoot(readFn) {
+  const pkgRaw = typeof readFn === "function" ? readFn("package.json") : null;
+  let rootPkg = null;
+  if (pkgRaw) {
+    try {
+      rootPkg = JSON.parse(pkgRaw);
+    } catch {}
+  }
+  const pkgWsGlobs = Array.isArray(rootPkg?.workspaces)
+    ? rootPkg.workspaces
+    : Array.isArray(rootPkg?.workspaces?.packages)
+    ? rootPkg.workspaces.packages
+    : [];
+  const pnpmRaw = (typeof readFn === "function" ? readFn("pnpm-workspace.yaml") || readFn("pnpm-workspace.yml") : null) || "";
+  const pnpmWsGlobs = pnpmRaw ? parsePnpmWorkspaceGlobs(pnpmRaw) : [];
+  if (pnpmWsGlobs.length > 0) return { globs: pnpmWsGlobs, ordered: true };
+  return { globs: pkgWsGlobs, ordered: false };
+}
+
+export function analyzeDirectory(inputDir, options = {}) {
+  const root = resolve(inputDir);
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    throw new Error(`Target directory does not exist: ${root}`);
+  }
+
+  const readText = (filePath, maxBytes = 250_000) =>
+    typeof options.readText === "function" ? options.readText(filePath, maxBytes) : safeReadText(filePath, maxBytes);
+  const readJson = (filePath) => {
+    const txt = readText(filePath, 250_000);
+    if (!txt) return null;
+    try {
+      return JSON.parse(txt);
+    } catch {
+      return null;
+    }
+  };
+
+  const allFiles = Array.isArray(options.precollectedFiles)
+    ? filterPrecollectedFiles(root, options.precollectedFiles)
+    : collectFiles(root);
+  const relFiles = allFiles.map((f) => relative(root, f).replace(/\\/g, "/"));
+
+  const rootPkg = relFiles.includes("package.json") ? readJson(join(root, "package.json")) : null;
+  const { globs: wsGlobs, ordered: wsOrdered } = extractWorkspaceGlobsFromRoot((rf) =>
+    relFiles.includes(rf) ? readText(join(root, rf), 250_000) : null
+  );
+  const pkgPaths = resolveWorkspacePackageRels(relFiles, wsGlobs, { ordered: wsOrdered });
   const pkgInfos = [...pkgPaths].sort().map((r) => ({ rel: r, data: readJson(join(root, r)) })).filter((p) => p.data);
 
   const deps = new Set();
@@ -863,7 +881,7 @@ export function analyzeDirectory(inputDir, options = {}) {
         }
       }
     }
-    if (rel === "package.json" || /^(?:packages|libs|modules)\/[^/]+\/package\.json$/i.test(rel)) {
+    if (rel === "package.json" || !/^(?:apps|sites|web|docs|examples?|demos?)\//i.test(rel)) {
       const hasPkgDsKeywords =
         Array.isArray(data.keywords) && data.keywords.some((kw) => /design[-_\s]?system|design[-_\s]?tokens/i.test(String(kw)));
       if (hasPkgDsKeywords) {
@@ -1091,7 +1109,7 @@ export function analyzeDirectory(inputDir, options = {}) {
 
   return {
     schema: "dsaf-recon/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: root,
     kind: "directory",
     filesScanned: allFiles.length,
@@ -1177,7 +1195,7 @@ export function analyzeUrlTarget(targetUrl) {
     /(?:^|\/)(?:dashboard|app|console|admin)(?:$|\/)/i.test(pathname);
   return {
     schema: "dsaf-recon/1",
-    generated: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
+    generated: deterministicNowIso(),
     target: safeTarget,
     kind: "url",
     hostname,
@@ -1297,7 +1315,11 @@ function main() {
   let outOpts = {};
   if (values.out !== undefined) {
     try {
-      outOpts = isUrlTarget ? {} : { rootDir: resolve(target) };
+      const cwdRoot = process.cwd();
+      const rootDirs = isUrlTarget
+        ? [cwdRoot, findGitRoot(cwdRoot)].filter(Boolean)
+        : [resolve(target), cwdRoot, findGitRoot(resolve(target)), findGitRoot(cwdRoot)].filter(Boolean);
+      outOpts = { rootDirs: [...new Set(rootDirs)] };
       assertWritableOutputFile(values.out, "--out", outOpts);
     } catch (err) {
       console.error(`Error: ${safeErr(err)}`);

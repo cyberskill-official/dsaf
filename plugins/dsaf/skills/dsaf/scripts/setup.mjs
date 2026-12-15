@@ -24,30 +24,48 @@ export const SETUP_VERSION = DSAF_VERSION;
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
-function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
+function matchesHookSlot(entries, expectedCmd, expectedMsg, isDsafCmd) {
+  const matchingEntries = Array.isArray(entries)
+    ? entries.filter((entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command)))
+    : [];
+  if (matchingEntries.length === 0) return { present: false, valid: false };
+  const firstEntry = matchingEntries[0];
+  const dsafHooks = firstEntry.hooks.filter((h) => isDsafCmd(h?.command));
+  if (dsafHooks.length !== 1) return { present: true, valid: false };
+  const h = dsafHooks[0];
+  const valid =
+    h?.type === "command" &&
+    h?.command === expectedCmd &&
+    h?.timeout === 5 &&
+    h?.statusMessage === expectedMsg &&
+    (dsafHooks.length !== firstEntry.hooks.length || firstEntry.matcher === "Edit|Write");
+  return { present: true, valid };
+}
+
+function inspectDsafHookState(filePath, agent, trackLatest = false) {
   let rawCfg;
   try {
     const st = statSync(filePath);
-    if (!st.isFile() || st.size > 2_000_000) return false;
+    if (!st.isFile() || st.size > 2_000_000) return { configured: false, hasPre: false, hasPost: false };
     rawCfg = readFileSync(filePath, "utf8").trim();
   } catch {
-    return false;
+    return { configured: false, hasPre: false, hasPost: false };
   }
-  if (!rawCfg) return false;
+  if (!rawCfg) return { configured: false, hasPre: false, hasPost: false };
   let cfg;
   try {
     cfg = JSON.parse(rawCfg);
   } catch {
-    return false;
+    return { configured: false, hasPre: false, hasPost: false };
   }
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return false;
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { configured: false, hasPre: false, hasPost: false };
+  const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"']+)? hook/.test(s));
   if (agent === "cursor") {
-    const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"']+)? hook/.test(s));
     const hasLegacyPostToolUse =
       Array.isArray(cfg?.hooks?.PostToolUse) &&
       cfg.hooks.PostToolUse.some((entry) => Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafCmd(h?.command)));
-    if (hasLegacyPostToolUse) return false;
-    return (
+    if (hasLegacyPostToolUse) return { configured: false, hasPre: false, hasPost: false };
+    const valid =
       typeof cfg.version === "number" &&
       Array.isArray(cfg?.hooks?.postToolUse) &&
       cfg.hooks.postToolUse.some(
@@ -56,28 +74,19 @@ function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
           entry?.command === agentHookCommand("cursor", { trackLatest }) &&
           entry?.matcher === "Write" &&
           entry?.timeout === 5
-      )
-    );
+      );
+    return { configured: valid, hasPre: false, hasPost: valid };
   }
-  const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"']+)? hook/.test(s));
-  const matchingEntries = Array.isArray(cfg?.hooks?.PostToolUse)
-    ? cfg.hooks.PostToolUse.filter((entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command)))
-    : [];
-  if (matchingEntries.length === 0) return false;
-  const firstEntry = matchingEntries[0];
-  const dsafHooks = firstEntry.hooks.filter((h) => isDsafCmd(h?.command));
-  if (dsafHooks.length !== 1) return false;
-  const h = dsafHooks[0];
-  if (
-    h?.type !== "command" ||
-    h?.command !== agentHookCommand(agent, { trackLatest }) ||
-    h?.timeout !== 5 ||
-    h?.statusMessage !== "DSAF edit-time Floor check"
-  ) {
-    return false;
-  }
-  if (dsafHooks.length === firstEntry.hooks.length && firstEntry.matcher !== "Edit|Write") return false;
-  return true;
+  const postCmd = agentHookCommand(agent, { trackLatest });
+  const preCmd = `${postCmd} --gate pre-edit`;
+  const post = matchesHookSlot(cfg?.hooks?.PostToolUse, postCmd, "DSAF edit-time Floor check", isDsafCmd);
+  const pre = matchesHookSlot(cfg?.hooks?.PreToolUse, preCmd, "DSAF pre-edit Floor blocking gate", isDsafCmd);
+  const configured = pre.present ? pre.valid && (!post.present || post.valid) : post.valid;
+  return { configured, hasPre: pre.present, hasPost: post.present };
+}
+
+function hasDsafHookConfigured(filePath, agent, trackLatest = false) {
+  return inspectDsafHookState(filePath, agent, trackLatest).configured;
 }
 
 function validateHookConfigFiles(absTarget, agents = []) {
@@ -335,6 +344,8 @@ export function runSetup(options = {}) {
       home,
       trackLatest,
       dryRun: true,
+      dsafBin: options.dsafBin,
+      tmpRoots: options.tmpRoots,
     });
   }
 
@@ -396,18 +407,27 @@ export function runSetup(options = {}) {
     const updated = [];
     const skipped = [];
 
+    const hookNotes = [];
     if (withHook) {
+      if (scope === "user" && hookAgents.length > 0) {
+        hookNotes.push(`Hook note: hooks are project-scoped and were written inside '${cwd}' even with --scope user.`);
+      }
+      if (agentList.includes("antigravity")) {
+        hookNotes.push("Hook note: antigravity has no edit-time hook support; skipped hook installation for antigravity.");
+      }
       for (const ha of hookAgents) {
         const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
         const absHook = join(cwd, previewPath);
         const existedBefore = existsSync(absHook);
-        const alreadyConfigured = existedBefore && hasDsafHookConfigured(absHook, ha, trackLatest);
+        const hookState = existedBefore ? inspectDsafHookState(absHook, ha, trackLatest) : null;
+        const alreadyConfigured = Boolean(hookState?.configured);
         if (dryRun) {
           (!existedBefore ? created : alreadyConfigured ? skipped : updated).push(previewPath);
         } else if (alreadyConfigured) {
           skipped.push(previewPath);
         } else {
-          const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest });
+          const gate = ha !== "cursor" && hookState?.hasPre ? (hookState.hasPost ? "both" : "pre-edit") : "post-edit";
+          const hr = installAgentHook({ agent: ha, dir: cwd, trackLatest, gate });
           const relHook = relative(cwd, hr.file).replace(/\\/g, "/");
           (!existedBefore ? created : updated).push(relHook);
         }
@@ -481,6 +501,7 @@ export function runSetup(options = {}) {
       skipped,
       workflowFile,
       autoUpdateWorkflowFile,
+      ...(hookNotes.length > 0 ? { notes: hookNotes } : {}),
     };
   }
 
@@ -604,6 +625,7 @@ async function runCli() {
           : "";
         const skipNote = res.ci.skipped.length > 0 ? `, ${res.ci.skipped.length} skipped` : "";
         console.log(`  CI & hooks: Mode ${res.ci.mode} (${res.ci.created.length} files ${res.dryRun ? "would be created" : "created"}${updateNote}${skipNote})`);
+        for (const n of res.ci.notes || []) console.log(`  ${n}`);
       }
       console.log("Next: run `npx @cyberskill/dsaf check` inside your project directory.");
     }

@@ -495,11 +495,40 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
   const src = String(raw);
   const out = [];
   if (styleBlocks) {
-    const re = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
-    for (const m of src.matchAll(re)) {
-      const bodyStart = m.index + m[0].indexOf(">") + 1;
+    let i = 0;
+    while (i < src.length) {
+      const cIdx = src.indexOf("<!--", i);
+      const sM = /<style(?=[\s>/])/gi;
+      sM.lastIndex = i;
+      const sm = sM.exec(src);
+      const sIdx = sm ? sm.index : -1;
+      if (cIdx === -1 && sIdx === -1) break;
+      if (cIdx !== -1 && (sIdx === -1 || cIdx < sIdx)) {
+        const endStd = src.indexOf("-->", cIdx + 4);
+        const endBang = src.indexOf("--!>", cIdx + 4);
+        const closeEnd =
+          endStd !== -1 && endBang !== -1
+            ? Math.min(endStd + 3, endBang + 4)
+            : endStd !== -1
+            ? endStd + 3
+            : endBang !== -1
+            ? endBang + 4
+            : src.length;
+        i = closeEnd;
+        continue;
+      }
+      const openEnd = src.indexOf(">", sIdx + 6);
+      if (openEnd === -1) break;
+      const closeRe = /<\/style\s*>/gi;
+      closeRe.lastIndex = openEnd + 1;
+      const cm = closeRe.exec(src);
+      const bodyEnd = cm ? cm.index : src.length;
+      const bodyStart = openEnd + 1;
       const lineOffset = src.slice(0, bodyStart).split("\n").length - 1;
-      for (const d of extractStylesheetDeclarations(m[1])) out.push({ ...d, line: d.line + lineOffset, source: "style-block" });
+      for (const d of extractStylesheetDeclarations(src.slice(bodyStart, bodyEnd))) {
+        out.push({ ...d, line: d.line + lineOffset, source: "style-block" });
+      }
+      i = cm ? cm.index + cm[0].length : src.length;
     }
     return out;
   }
@@ -546,7 +575,7 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     if (!/^-?[a-zA-Z][a-zA-Z-]*$/.test(prop)) return;
     const rawVal = decl.slice(colon + 1).trim();
     const val = rawVal.replace(/!\s*important\s*$/i, "").trim();
-    if (!val || /^(?:inherit|initial|unset|revert(?:-layer)?)$/i.test(val)) return;
+    if (!val) return;
     out.push({ property: prop.toLowerCase(), value: val.replace(/\s+/g, " "), important: val !== rawVal, line: declLine, source: "stylesheet" });
   };
   let interp = 0; // depth inside Sass `#{...}` / Less `@{...}` interpolation, whose braces neither open nor close a block
@@ -554,8 +583,14 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
     const ch = s[i];
     if (ch === "\n") line++;
     if (quote) {
-      if (ch === "\\") i++;
-      else if (ch === quote) quote = null;
+      if (ch === "\\") {
+        if (s[i + 1] === "\n") line++;
+        else if (s[i + 1] === "\r" && s[i + 2] === "\n") {
+          line++;
+          i++;
+        }
+        i++;
+      } else if (ch === quote) quote = null;
       continue;
     }
     if (ch === "{" && (interp > 0 || s[i - 1] === "#" || s[i - 1] === "@")) {

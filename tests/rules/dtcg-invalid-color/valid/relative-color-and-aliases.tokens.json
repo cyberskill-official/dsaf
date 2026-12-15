@@ -1,0 +1,20 @@
+{
+  "$description": "Relative color syntax and DTCG component aliases",
+  "channel": {
+    "red": { "$type": "number", "$value": 0.2 },
+    "half": { "$type": "number", "$value": 0.5 }
+  },
+  "color": {
+    "rcsRgb": { "$type": "color", "$value": "rgb(from #336699 r g b / 0.5)" },
+    "rcsHsl": { "$type": "color", "$value": "hsl(from #336699 h 50% 40%)" },
+    "rcsOklch": { "$type": "color", "$value": "oklch(from #336699 calc(l + 0.1) c h)" },
+    "aliasComp": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": ["{channel.red}", 0.4, 0.8],
+        "alpha": "{channel.half}"
+      }
+    }
+  }
+}
