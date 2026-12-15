@@ -97,6 +97,6 @@ Before promoting `@cyberskill/dsaf` from the `next` channel to general availabil
 |---|---|
 | **Full codebase security review** | Complete audit across all CLI, MCP, hook, and GitHub Action scripts with zero unresolved high/critical findings recorded. |
 | **APCA licensing verification** | Resolved by removal: DSAF no longer ships the APCA contrast code, whose licence is not compatible with MIT redistribution. WCAG 2 contrast checks remain. |
-| **Legal copyright & governance** | Verified legal entity listed in `LICENSE` and multi-maintainer team ownership configured in `.github/CODEOWNERS`. |
+| **Legal copyright & governance** | Done: `LICENSE` names the legal entity, and `.github/CODEOWNERS` names the maintainer team, which has write access. By the owner's decision, merges need 0 approvals, so the owner keeps sole merge authority. |
 | **Trusted publishing verification** | OpenID Connect (OIDC) npm trusted publisher linked to `.github/workflows/publish.yml` with a verified `next` publication. |
 | **Early adopter triage** | False positives and accuracy reports from pre-release evaluations triaged and reflected in `benchmarks/accuracy/`. |
