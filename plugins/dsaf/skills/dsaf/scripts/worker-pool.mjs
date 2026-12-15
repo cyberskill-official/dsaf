@@ -34,17 +34,23 @@ const WORKER_DISALLOWED_BOOL_FLAGS = new Set([
   "--abort-on-uncaught-exception",
   "--bench",
   "--build-sea",
+  "--cpu-prof",
   "--disallow-code-generation-from-strings",
   "--enable-etw-stack-walking",
   "--enable-fips",
   "--enable-fips-indicator-events",
   "--expose-gc",
   "--force-fips",
+  "--heap-prof",
   "--interpreted-frames-native-stack",
   "--jitless",
   "--node-memory-debug",
   "--openssl-legacy-provider",
   "--openssl-shared-config",
+  "--perf-basic-prof",
+  "--perf-basic-prof-only-functions",
+  "--perf-prof",
+  "--perf-prof-unwinding-info",
   "--predictable",
   "--prof",
   "--report-compact",
@@ -73,6 +79,7 @@ const WORKER_DISALLOWED_VALUE_FLAGS = new Set([
   "--disable-proto",
   "--disable-wasm-trap-handler",
   "--experimental-config-file",
+  "--experimental-default-type",
   "--experimental-loader",
   "--experimental-sea-config",
   "--experimental-test-isolation",
@@ -423,6 +430,24 @@ function runSelfTest() {
   assert.deepEqual(workerExecArgv(["-ep", "1+1", "--max-old-space-size", "512", "--expose-gc", "--prof", "--title=dsaf", "--stack-trace-limit=20", "--max-semi-space-size=16", "--enable-source-maps"]), ["--enable-source-maps"]);
   assert.deepEqual(workerExecArgv(["--max_old_space_size=512", "--expose_gc", "--no-warnings"]), ["--no-warnings"]);
   assert.deepEqual(workerExecArgv(["--eval=code", "--enable-source-maps"]), ["--enable-source-maps"]);
+  assert.deepEqual(
+    workerExecArgv([
+      "--cpu-prof",
+      "--cpu-prof-dir=/tmp/prof",
+      "--heap-prof",
+      "--heap-prof-dir=/tmp/prof",
+      "--perf-basic-prof",
+      "--perf-basic-prof-only-functions",
+      "--perf-prof",
+      "--perf-prof-unwinding-info",
+      "--experimental-default-type=module",
+      "--experimental-default-type",
+      "commonjs",
+      "--enable-source-maps",
+    ]),
+    ["--enable-source-maps"],
+    "C2-05: workerExecArgv strips cpu/heap/perf profiling and --experimental-default-type flags"
+  );
   assert.deepEqual(workerExecArgv([]), []);
   // End to end: a caller with inline-script + Worker-forbidden V8/process flags gets its results instead of failing.
   const inline = spawnSync(
@@ -479,6 +504,20 @@ console.log("INLINE_WORKERS_OK " + out.length);`,
     ["--allow-env=FOO"],
     "workerExecArgv keeps args after -c while dropping --run's value"
   );
+  const workerFilteredRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { Worker } from "node:worker_threads";
+const { workerExecArgv } = await import(${JSON.stringify(import.meta.url)});
+const filtered = workerExecArgv(["--cpu-prof", "--heap-prof", "--perf-basic-prof", "--experimental-default-type=module", "--enable-source-maps"]);
+const w = new Worker(";", { eval: true, execArgv: filtered });
+w.on("exit", (code) => process.exit(code));`,
+    ],
+    { encoding: "utf8", timeout: 15_000 }
+  );
+  assert.equal(workerFilteredRun.status, 0, `C2-05: Worker must accept filtered execArgv: ${workerFilteredRun.stderr}`);
   assert.ok(!ids(3).collect().some((id) => idsA.includes(id)), "a later batch gets fresh threads");
   console.log("WORKER_POOL_SELF_TEST_PASSED");
   return 0;

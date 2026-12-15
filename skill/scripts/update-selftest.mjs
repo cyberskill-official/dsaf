@@ -848,6 +848,77 @@ export async function runSelfTest({
       assert.equal(bomCheck.outdatedCount, 0, "R-37: commented BOM line must not be flagged outdated");
     }
 
+    // R2-11, R2-18 & R2-19: npx-prefix pre-flight in dryRun/apply, SemVer +build hook pin, and FIFO/ENOTDIR writable checks
+    {
+      const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
+      mkdirSync(r211NpxDir, { recursive: true });
+      const r211NpxBin = join(r211NpxDir, "dsaf.mjs");
+      writeFileSync(r211NpxBin, "#!/usr/bin/env node\n");
+      const r211BadHome = join(scratch, "r211-upd-bad-home");
+      mkdirSync(join(r211BadHome, ".dsaf"), { recursive: true });
+      mkdirSync(join(r211BadHome, ".claude/skills/dsaf"), { recursive: true });
+      writeFileSync(join(r211BadHome, ".dsaf", "npx"), "not-a-dir");
+      writeFileSync(join(r211BadHome, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      writeFileSync(join(r211BadHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }));
+      const r211UpRepo = join(scratch, "r211-upd-repo");
+      mkdirSync(r211UpRepo, { recursive: true });
+      for (const dr of [true, false]) {
+        await assert.rejects(
+          () => runUpdate(r211UpRepo, { offline: true, allAgents: true, home: r211BadHome, dryRun: dr, dsafBin: r211NpxBin, cachePath: selfTestCache }),
+          /Refusing unsafe npx --prefix directory/i,
+          `R2-11: runUpdate must validate npx-prefix in dryRun=${dr}`
+        );
+      }
+      assert.match(readFileSync(join(r211BadHome, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.9\.1/, "R2-11: user skill must not mutate before npx-prefix pre-flight fails");
+
+      const r211GoodHome = join(scratch, "r211-upd-good-home");
+      mkdirSync(join(r211GoodHome, ".claude/skills/dsaf"), { recursive: true });
+      writeFileSync(join(r211GoodHome, ".claude/skills/dsaf/SKILL.md"), "---\nname: dsaf\n---\n# DSAF v0.9.1\n");
+      writeFileSync(join(r211GoodHome, ".claude.json"), JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf@0.9.1", "mcp"] } } }));
+      const r211GoodDry = await runUpdate(r211UpRepo, { offline: true, allAgents: true, home: r211GoodHome, dryRun: true, dsafBin: r211NpxBin, cachePath: selfTestCache });
+      assert.ok(r211GoodDry.updated.some((u) => u.startsWith("mcp:claude:user")));
+
+      // R2-18: +build metadata in hook pin
+      const r218Repo = join(scratch, "r218-build-meta");
+      mkdirSync(join(r218Repo, ".claude"), { recursive: true });
+      writeFileSync(
+        join(r218Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1+build.1 hook stdin" }] }] } })
+      );
+      const r218Inspect = await inspectProjectUpdates(r218Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Inspect.hooks.length, 1, "R2-18: hook pin with +build metadata must be detected");
+      assert.equal(r218Inspect.hooks[0].status, "outdated");
+      const r218Up = await runUpdate(r218Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Up.outdatedCount, 0);
+      assert.ok(readFileSync(join(r218Repo, ".claude/settings.json"), "utf8").includes(`@cyberskill/dsaf@${UPDATE_VERSION} hook stdin`));
+
+      // R2-18 clean control: current version with +build metadata is not outdated
+      writeFileSync(
+        join(r218Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${UPDATE_VERSION}+build.2 hook stdin` }] }] } })
+      );
+      const r218Clean = await inspectProjectUpdates(r218Repo, { offline: true, home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r218Clean.hooks[0].status, "up_to_date", "R2-18 control: current version with +build metadata must be up_to_date");
+
+      // R2-19: non-regular FIFO file rejected in dry-run & apply
+      if (process.platform !== "win32") {
+        const r219Repo = join(scratch, "r219-fifo");
+        mkdirSync(join(r219Repo, ".dsaf-guardrails"), { recursive: true });
+        writeFileSync(join(r219Repo, ".dsaf-guardrails/check-design-discipline.mjs"), "// DSAF v0.9.1\n");
+        const fifoPath = join(r219Repo, ".dsaf-guardrails/dsaf-regression-gate.yml");
+        const mk = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+        if (mk.status === 0) {
+          for (const dr of [true, false]) {
+            await assert.rejects(
+              () => runUpdate(r219Repo, { offline: true, scope: "project", home: fakeHome, dryRun: dr, cachePath: selfTestCache }),
+              /not a regular file/i,
+              `R2-19: FIFO target must fail pre-flight in dryRun=${dr}`
+            );
+          }
+        }
+      }
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

@@ -864,6 +864,24 @@ export function decodeSourceBytes(buf) {
   return null;
 }
 
+function readDecodedFileHead(absPath, maxBytes = 8192) {
+  let fd;
+  try {
+    fd = openSync(absPath, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const len = readSync(fd, buf, 0, buf.length, 0);
+    return decodeSourceBytes(buf.subarray(0, len));
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 /** Run a synchronous function under a wall-clock budget (0 = no budget). Throws ERR_SCRIPT_EXECUTION_TIMEOUT. */
 function runWithBudget(fn, ms) {
   if (!(ms > 0)) return fn();
@@ -1013,6 +1031,131 @@ function selectorListLevel(rawSelector) {
 // Hand-written CSS and Sass rarely nest past a handful of levels.
 export const CSS_RULE_MAX_NESTING = 32;
 
+function findCssUrlParenClose(str, openP, cache) {
+  if (cache.map) return openP >= cache.from ? (cache.map.get(openP) ?? -1) : -1;
+  let uj = openP + 1;
+  let ud = 1;
+  let uq = null;
+  while (uj < str.length && ud > 0) {
+    const uc = str[uj];
+    if (uq) {
+      if (uc === "\\" && uj + 1 < str.length) {
+        uj += 2;
+        continue;
+      }
+      if (uc === uq || uc === "\n") uq = null;
+      uj++;
+      continue;
+    }
+    if (uc === "\\" && uj + 1 < str.length) {
+      uj += 2;
+      continue;
+    }
+    if (uc === '"' || uc === "'") {
+      uq = uc;
+      uj++;
+      continue;
+    }
+    if (uc === "(") ud++;
+    else if (uc === ")") ud--;
+    uj++;
+  }
+  if (ud === 0) return uj;
+  const map = new Map();
+  const stack = [openP];
+  let q = null;
+  for (let j = openP + 1; j < str.length; j++) {
+    const uc = str[j];
+    if (q) {
+      if (uc === "\\" && j + 1 < str.length) {
+        j++;
+        continue;
+      }
+      if (uc === q || uc === "\n") q = null;
+      continue;
+    }
+    if (uc === "\\" && j + 1 < str.length) {
+      j++;
+      continue;
+    }
+    if (uc === '"' || uc === "'") {
+      q = uc;
+      continue;
+    }
+    if (uc === "(") stack.push(j);
+    else if (uc === ")" && stack.length > 0) map.set(stack.pop(), j + 1);
+  }
+  cache.from = openP;
+  cache.map = map;
+  return -1;
+}
+
+function buildCssDelimCloseMap(str, urlCache) {
+  const map = new Map();
+  const stack = [];
+  let q = null;
+  let interp = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < str.length) i++;
+      else if (ch === q || ch === "\n") q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < str.length) {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      continue;
+    }
+    if (interp === 0 && (ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(str[i - 1])) && /^url\s*\(/i.test(str.slice(i, i + 16))) {
+      const openP = str.indexOf("(", i + 3);
+      const urlEnd = findCssUrlParenClose(str, openP, urlCache);
+      if (urlEnd !== -1) {
+        i = urlEnd - 1;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      if (interp > 0) {
+        interp++;
+        continue;
+      }
+      if (i > 0 && (str[i - 1] === "#" || str[i - 1] === "@" || str[i - 1] === "$")) {
+        let bs = 0;
+        for (let k = i - 2; k >= 0 && str[k] === "\\"; k--) bs++;
+        if (bs % 2 === 0) {
+          interp = 1;
+          continue;
+        }
+      }
+      stack.push({ ch: "{", pos: i });
+    } else if (ch === "}") {
+      if (interp > 0) {
+        interp--;
+        continue;
+      }
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].ch === "{") {
+          const popped = stack.splice(k);
+          map.set(popped[0].pos, i);
+          break;
+        }
+      }
+    } else if (interp === 0 && (ch === "(" || ch === "[")) {
+      stack.push({ ch, pos: i });
+    } else if (interp === 0 && (ch === ")" || ch === "]")) {
+      const want = ch === ")" ? "(" : "[";
+      if (stack.length > 0 && stack[stack.length - 1].ch === want) {
+        map.set(stack.pop().pos, i);
+      }
+    }
+  }
+  return map;
+}
+
 export function extractCssRuleBlocks(cleanedCss) {
   const blocks = [];
   let overflowDepth = 0;
@@ -1023,11 +1166,14 @@ export function extractCssRuleBlocks(cleanedCss) {
   let parenDepth = 0;
   let bracketDepth = 0;
   let exprBraceDepth = 0;
+  const openDelimStack = [];
+  let delimCloseMap = null;
+  const urlCache = { from: Infinity, map: null };
   const stack = [];
   const hasUnescapedInterpSigil = () => {
     if (idx === 0) return false;
     const sig = cleanedCss[idx - 1];
-    if (sig !== "#" && sig !== "@") return false;
+    if (sig !== "#" && sig !== "@" && sig !== "$") return false;
     let bs = 0;
     for (let k = idx - 2; k >= 0 && cleanedCss[k] === "\\"; k--) bs++;
     return bs % 2 === 0;
@@ -1073,56 +1219,45 @@ export function extractCssRuleBlocks(cleanedCss) {
     }
     if (interpDepth === 0 && (ch === "u" || ch === "U") && (idx === 0 || !/[A-Za-z0-9_$-]/.test(cleanedCss[idx - 1])) && /^url\s*\(/i.test(cleanedCss.slice(idx, idx + 16))) {
       const openP = cleanedCss.indexOf("(", idx + 3);
-      let uj = openP + 1;
-      let ud = 1;
-      let uq = null;
-      while (uj < cleanedCss.length && ud > 0) {
-        const uc = cleanedCss[uj];
-        if (uq) {
-          if (uc === "\\" && uj + 1 < cleanedCss.length) {
-            uj += 2;
-            continue;
-          }
-          if (uc === uq || uc === "\n") uq = null;
-          uj++;
-          continue;
-        }
-        if (uc === "\\" && uj + 1 < cleanedCss.length) {
-          uj += 2;
-          continue;
-        }
-        if (uc === '"' || uc === "'") {
-          uq = uc;
-          uj++;
-          continue;
-        }
-        if (uc === "(") ud++;
-        else if (uc === ")") ud--;
-        uj++;
-      }
-      if (ud === 0) {
-        idx = uj;
+      const urlEnd = findCssUrlParenClose(cleanedCss, openP, urlCache);
+      if (urlEnd !== -1) {
+        idx = urlEnd;
         continue;
       }
     }
     if (ch === "(" && interpDepth === 0) {
       parenDepth++;
+      openDelimStack.push({ ch: "(", pos: idx });
     } else if (ch === ")" && interpDepth === 0) {
       parenDepth = Math.max(0, parenDepth - 1);
+      if (openDelimStack.length > 0 && openDelimStack[openDelimStack.length - 1].ch === "(") openDelimStack.pop();
     } else if (ch === "[" && interpDepth === 0) {
       bracketDepth++;
+      openDelimStack.push({ ch: "[", pos: idx });
     } else if (ch === "]" && interpDepth === 0) {
       bracketDepth = Math.max(0, bracketDepth - 1);
+      if (openDelimStack.length > 0 && openDelimStack[openDelimStack.length - 1].ch === "[") openDelimStack.pop();
     } else if (ch === "{") {
       if (interpDepth > 0 || hasUnescapedInterpSigil()) {
         interpDepth++;
         idx++;
         continue;
       }
-      if (parenDepth > 0 || bracketDepth > 0) {
+      if (exprBraceDepth > 0) {
         exprBraceDepth++;
         idx++;
         continue;
+      }
+      if (openDelimStack.length > 0) {
+        delimCloseMap ??= buildCssDelimCloseMap(cleanedCss, urlCache);
+        const topDelim = openDelimStack[openDelimStack.length - 1];
+        const delimClose = delimCloseMap.get(topDelim.pos);
+        const braceClose = delimCloseMap.get(idx);
+        if (delimClose !== undefined && braceClose !== undefined && braceClose < delimClose) {
+          exprBraceDepth++;
+          idx++;
+          continue;
+        }
       }
       if (overflowDepth > 0 || stack.length >= CSS_RULE_MAX_NESTING) {
         overflowDepth++;
@@ -1132,6 +1267,7 @@ export function extractCssRuleBlocks(cleanedCss) {
       parenDepth = 0;
       bracketDepth = 0;
       exprBraceDepth = 0;
+      openDelimStack.length = 0;
       const header = cleanedCss.slice(headerStart, idx);
       const selector = header.trim();
       const parent = stack.length > 0 ? stack[stack.length - 1] : null;
@@ -1188,6 +1324,7 @@ export function extractCssRuleBlocks(cleanedCss) {
         headerStart = idx + 1;
         parenDepth = 0;
         bracketDepth = 0;
+        openDelimStack.length = 0;
         idx++;
         continue;
       }
@@ -1227,6 +1364,7 @@ export function extractCssRuleBlocks(cleanedCss) {
       parenDepth = 0;
       bracketDepth = 0;
       exprBraceDepth = 0;
+      openDelimStack.length = 0;
     } else if (ch === ";") {
       if (interpDepth === 0 && exprBraceDepth === 0) {
         if (parenDepth === 0 && bracketDepth === 0) {
@@ -1248,6 +1386,7 @@ export function extractCssRuleBlocks(cleanedCss) {
         headerStart = idx + 1;
         parenDepth = 0;
         bracketDepth = 0;
+        openDelimStack.length = 0;
       }
     }
     idx++;
@@ -1383,37 +1522,29 @@ export function stripQuotedAttrValues(attrs) {
 }
 
 const FALSY_ATTR_LITERAL_RE = "(?:false|0|null|undefined|''|\"\"|``)";
+function hasActiveBooleanAttr(cleanAttrs, attrName) {
+  const presentRe = new RegExp(`(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?${attrName}(?=\\s|=|/|$)|\\{\\s*${attrName}\\s*\\})`, "i");
+  if (!presentRe.test(cleanAttrs)) return false;
+  const falsyRe = new RegExp(
+    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?${attrName}\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:${attrName}\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
+    "i"
+  );
+  return !falsyRe.test(cleanAttrs);
+}
+
 export function isUnmutedAutoplayVideo(attrs) {
   const cleanAttrs = stripQuotedAttrValues(attrs);
-  const autoFalsyRe = new RegExp(
-    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?autoplay\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:autoplay\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
-    "i"
-  );
-  const mutedFalsyRe = new RegExp(
-    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?muted\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:muted\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
-    "i"
-  );
-  const hasAuto =
-    /(?:^|\s)(?:(?:v-bind|bind)?:)?autoplay(?=\s|=|\/|$)|\{\s*autoplay\s*\}/i.test(cleanAttrs) &&
-    !autoFalsyRe.test(cleanAttrs);
-  if (!hasAuto) return false;
-  if (mutedFalsyRe.test(cleanAttrs)) return true;
-  return !/(?:^|\s)(?:(?:(?:v-bind|bind)?:)?muted(?=\s|=|\/|$)|\{\s*muted\s*\})/i.test(cleanAttrs);
+  if (!hasActiveBooleanAttr(cleanAttrs, "autoplay")) return false;
+  return !hasActiveBooleanAttr(cleanAttrs, "muted");
 }
 
 // B2: autoplaying sound is acceptable (WCAG 1.4.2) when the user can stop it with native `controls`,
-// or when every source is capped at 3 s by a media fragment (`video.mp4#t=8,10`).
+// or when every unlooped source is capped at 3 s by a media fragment (`video.mp4#t=8,10`).
 // Not decidable here, so still reported: custom script-driven controls, and files with no audio track.
 function isAutoplayControlledOrShort(source, vt) {
   const cleanAttrs = stripQuotedAttrValues(vt.attrs);
-  const ctrlFalsyRe = new RegExp(
-    `(?:^|\\s)(?:(?:(?:v-bind|bind)?:)?controls\\s*=\\s*\\{\\s*${FALSY_ATTR_LITERAL_RE}\\s*\\}|(?:v-bind|bind)?:controls\\s*=\\s*["']\\s*(?:false|0|null|undefined|''|"")\\s*["'])`,
-    "i"
-  );
-  const hasCtrl =
-    /(?:^|\s)(?:(?:v-bind|bind)?:)?controls(?=\s|=|\/|$)|\{\s*controls\s*\}/i.test(cleanAttrs) &&
-    !ctrlFalsyRe.test(cleanAttrs);
-  if (hasCtrl) return true;
+  if (hasActiveBooleanAttr(cleanAttrs, "controls")) return true;
+  if (hasActiveBooleanAttr(cleanAttrs, "loop")) return false;
   let close = -1;
   if (source[vt.end - 2] !== "/") {
     const closeRe = /<\/video(?=[\s/>]|$)/gi;
@@ -1496,7 +1627,7 @@ function isAutoplayControlledOrShort(source, vt) {
   return (
     srcs.length > 0 &&
     srcs.every((u) => {
-      const m = /#t=(?:npt:)?(\d*\.?\d*),(\d+\.?\d*)$/.exec(u.trim());
+      const m = /#t=(?:npt:)?(\d*\.?\d*),((?:\d+\.?\d*|\.\d+))$/.exec(u.trim());
       if (!m) return false;
       const startSec = Number(m[1] || 0);
       const endSec = Number(m[2]);
@@ -2330,6 +2461,7 @@ export function extractAtApplyStatements(cssStr) {
   const s = String(cssStr || "");
   if (!/@apply\b/i.test(s)) return [];
   const out = [];
+  const urlCache = { from: Infinity, map: null };
   let i = 0;
   let quote = null;
   let interpDepth = 0;
@@ -2380,35 +2512,9 @@ export function extractAtApplyStatements(cssStr) {
     }
     if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\s*\(/i.test(s.slice(i, i + 16))) {
       const openP = s.indexOf("(", i + 3);
-      let uj = openP + 1;
-      let ud = 1;
-      let uq = null;
-      while (uj < s.length && ud > 0) {
-        const uc = s[uj];
-        if (uq) {
-          if (uc === "\\" && uj + 1 < s.length) {
-            uj += 2;
-            continue;
-          }
-          if (uc === uq || uc === "\n") uq = null;
-          uj++;
-          continue;
-        }
-        if (uc === "\\" && uj + 1 < s.length) {
-          uj += 2;
-          continue;
-        }
-        if (uc === '"' || uc === "'") {
-          uq = uc;
-          uj++;
-          continue;
-        }
-        if (uc === "(") ud++;
-        else if (uc === ")") ud--;
-        uj++;
-      }
-      if (ud === 0) {
-        i = uj;
+      const urlEnd = findCssUrlParenClose(s, openP, urlCache);
+      if (urlEnd !== -1) {
+        i = urlEnd;
         continue;
       }
     }
@@ -2491,35 +2597,9 @@ export function extractAtApplyStatements(cssStr) {
           }
           if ((kc === "u" || kc === "U") && (k === 0 || !/[A-Za-z0-9_$-]/.test(s[k - 1])) && /^url\s*\(/i.test(s.slice(k, k + 16))) {
             const openP = s.indexOf("(", k + 3);
-            let uj = openP + 1;
-            let ud = 1;
-            let uq = null;
-            while (uj < s.length && ud > 0) {
-              const uc = s[uj];
-              if (uq) {
-                if (uc === "\\" && uj + 1 < s.length) {
-                  uj += 2;
-                  continue;
-                }
-                if (uc === uq || uc === "\n") uq = null;
-                uj++;
-                continue;
-              }
-              if (uc === "\\" && uj + 1 < s.length) {
-                uj += 2;
-                continue;
-              }
-              if (uc === '"' || uc === "'") {
-                uq = uc;
-                uj++;
-                continue;
-              }
-              if (uc === "(") ud++;
-              else if (uc === ")") ud--;
-              uj++;
-            }
-            if (ud === 0) {
-              k = uj;
+            const urlEnd = findCssUrlParenClose(s, openP, urlCache);
+            if (urlEnd !== -1) {
+              k = urlEnd;
               continue;
             }
           }
@@ -13798,7 +13878,7 @@ const TW_PHYSICAL_RULES = [
   { re: /^text-left$/i, map: () => "text-start" },
   { re: /^text-right$/i, map: () => "text-end" },
 ];
-const CSS_PHYSICAL_LOGICAL_MAP = {
+const CSS_PHYSICAL_LOGICAL_MAP = Object.assign(Object.create(null), {
   "margin-left": "margin-inline-start",
   "margin-right": "margin-inline-end",
   "padding-left": "padding-inline-start",
@@ -13811,8 +13891,8 @@ const CSS_PHYSICAL_LOGICAL_MAP = {
   "border-right-width": "border-inline-end-width",
   "border-right-style": "border-inline-end-style",
   "border-right-color": "border-inline-end-color",
-};
-const JS_PHYSICAL_LOGICAL_MAP = {
+});
+const JS_PHYSICAL_LOGICAL_MAP = Object.assign(Object.create(null), {
   marginLeft: "marginInlineStart",
   marginRight: "marginInlineEnd",
   paddingLeft: "paddingInlineStart",
@@ -13825,7 +13905,7 @@ const JS_PHYSICAL_LOGICAL_MAP = {
   borderRightWidth: "borderInlineEndWidth",
   borderRightStyle: "borderInlineEndStyle",
   borderRightColor: "borderInlineEndColor",
-};
+});
 const DS_OVERRIDE_STYLE_COLOR_KEYS = new Set([
   "color",
   "background",
@@ -14937,7 +15017,7 @@ function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, fil
     const valueOf = new Map(physDecls.map((d) => [d[1].toLowerCase(), d[2].replace(/\s+/g, " ").trim().toLowerCase()]));
     for (const m of physDecls) {
       const propLow = m[1].toLowerCase();
-      const rep = CSS_PHYSICAL_LOGICAL_MAP[propLow];
+      const rep = Object.hasOwn(CSS_PHYSICAL_LOGICAL_MAP, propLow) ? CSS_PHYSICAL_LOGICAL_MAP[propLow] : null;
       if (!rep) continue;
       // `margin-left: auto; margin-right: auto` (same value on both sides) is direction-neutral.
       if (valueOf.get(oppositeSideProp(propLow)) === valueOf.get(propLow)) continue;
@@ -14982,8 +15062,9 @@ function scanPhysicalStylePropsForRtl(srcSlice, baseOff, isCssDecl, lineSrc, fil
     const rawKey = ent.rawKey || "";
     const absOff = baseOff + ent.keyOff;
     if (seenOffsets.has(absOff)) continue;
-    const cssLogical = CSS_PHYSICAL_LOGICAL_MAP[rawKey.toLowerCase()];
-    const jsLogical = JS_PHYSICAL_LOGICAL_MAP[rawKey];
+    const rawLow = rawKey.toLowerCase();
+    const cssLogical = Object.hasOwn(CSS_PHYSICAL_LOGICAL_MAP, rawLow) ? CSS_PHYSICAL_LOGICAL_MAP[rawLow] : null;
+    const jsLogical = Object.hasOwn(JS_PHYSICAL_LOGICAL_MAP, rawKey) ? JS_PHYSICAL_LOGICAL_MAP[rawKey] : null;
     if (cssLogical || jsLogical) {
       seenOffsets.add(absOff);
       findings.push({
@@ -16887,12 +16968,33 @@ const A11Y_AUTOFOCUS_PROP_RE = /^\s*(?:(?:props|\$props|this\.props)\.[A-Za-z_$]
 const A11Y_TRANSIENT_COMPONENT_RE = /(?:Dialog|Modal|Popover|Popup|Dropdown|Drawer|Sheet|Slideover|Menu|Palette|Combobox)$/;
 const A11Y_TRANSIENT_GUARD_RE = /(?:^|[^A-Za-z])(?:is|show|set)?(?:edit|editing|open|opened|show|showing|visible|expanded|renaming|adding|creating)(?:$|[^a-z])/i;
 
-/** The conditional that mounts `nd`, when `nd` is the root element of a `{cond && ...}` or `{cond ? ... : ...}` branch. */
-function a11yBranchGuard(nd, src) {
-  if (!nd.parent) return null;
-  const siblings = nd.parent.children;
-  const k = siblings.indexOf(nd);
+/** The conditional that mounts `nd`, when `nd` is the root element of a JSX `{cond && ...}` / `{cond ? ... : ...}` or Vue `v-if`/`v-else-if`/`v-else` branch. */
+function a11yBranchGuard(nd, src, { allowJsxBrace = true, isVue = false, rootSiblings = null } = {}) {
+  const siblings = nd.parent ? nd.parent.children : rootSiblings;
+  const k = siblings ? siblings.indexOf(nd) : -1;
   const prev = k > 0 ? siblings[k - 1] : null;
+  if (isVue) {
+    const vIf = nd.byBase.get("v-if");
+    if (vIf) {
+      return { kind: "then", cond: String(getStaticStringAttr(vIf) ?? vIf.expr ?? "").trim(), at: nd.start, chainIdx: 0, isVue: true };
+    }
+    const vElseIf = nd.byBase.get("v-else-if");
+    if (vElseIf && prev?.branchGuard?.isVue && prev.branchGuard.kind !== "else" && /^\s*$/.test(src.slice(Math.max(prev.closeEnd, prev.end), nd.start))) {
+      const idx = prev.branchGuard.chainIdx + 1;
+      return {
+        kind: `else-if-${idx}`,
+        cond: String(getStaticStringAttr(vElseIf) ?? vElseIf.expr ?? "").trim(),
+        at: prev.branchGuard.at,
+        chainIdx: idx,
+        isVue: true,
+      };
+    }
+    const vElse = nd.byBase.get("v-else");
+    if (vElse && prev?.branchGuard?.isVue && prev.branchGuard.kind !== "else" && /^\s*$/.test(src.slice(Math.max(prev.closeEnd, prev.end), nd.start))) {
+      return { kind: "else", cond: prev.branchGuard.cond, at: prev.branchGuard.at, isVue: true };
+    }
+  }
+  if (!allowJsxBrace || !nd.parent) return null;
   const from = prev ? Math.max(prev.closeEnd, prev.end) : nd.parent.end;
   const pre = src.slice(Math.max(from, nd.start - 400), nd.start);
   const and = /\{\s*([^{}]*?)\s*&&\s*\(?\s*$/.exec(pre);
@@ -16905,7 +17007,7 @@ function a11yBranchGuard(nd, src) {
   return null;
 }
 
-/** Two branch guards that can never both hold: the arms of one ternary, or `x === "a" &&` next to `x === "b" &&`. */
+/** Two branch guards that can never both hold: the arms of one ternary/if-else, or `x === "a" &&` next to `x === "b" &&`. */
 function a11yGuardsExclusive(g1, g2) {
   if (!g1 || !g2) return false;
   if (g1.kind !== "and" && g2.kind !== "and") return g1.at === g2.at && g1.kind !== g2.kind;
@@ -16922,7 +17024,13 @@ function a11yGuardsExclusive(g1, g2) {
 /** Branch guards of `nd` and its ancestors (nearest first). */
 function a11yGuardChain(nd) {
   const out = [];
-  for (let cur = nd; cur; cur = cur.parent) if (cur.branchGuard) out.push(cur.branchGuard);
+  for (let cur = nd; cur; cur = cur.parent) {
+    if (Array.isArray(cur.branchGuards)) {
+      for (let i = cur.branchGuards.length - 1; i >= 0; i--) out.push(cur.branchGuards[i]);
+    } else if (cur.branchGuard) {
+      out.push(cur.branchGuard);
+    }
+  }
   return out;
 }
 
@@ -17040,6 +17148,7 @@ function checkA11yNodes(a11yScan) {
       const prevIdNodes = seenIds.get(idKey) || [];
       const guards = a11yGuardChain(nd);
       const prevIdNode = prevIdNodes.find((p) => !a11yGuardChain(p).some((g1) => guards.some((g2) => a11yGuardsExclusive(g1, g2))));
+      nd.idForward = idForward;
       if (prevIdNode) {
         const unresolved = [nd, prevIdNode].find((x) => isA11yFrameworkComponent(x) && x.idForward === null);
         pushA11y(
@@ -17050,7 +17159,6 @@ function checkA11yNodes(a11yScan) {
           idAttr.offset
         );
       } else {
-        nd.idForward = idForward;
         prevIdNodes.push(nd);
         seenIds.set(idKey, prevIdNodes);
       }
@@ -17813,8 +17921,82 @@ function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
-  if (braceExprs || allowJsxForFile) {
-    for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
+  if (/\.svelte$/i.test(filePath || "") && nonStyleClean.includes("{")) {
+    const openTagSpans = openTags.map((t) => [t.start, t.end]);
+    const rawScriptSpans = nodes.filter((n) => n.isRawScriptTag).map((n) => [n.start, n.closeEnd]);
+    const blkTokens = [];
+    const blkRe = /\{([#:/])(if|else\s+if|else|each|await|then|catch|key|snippet)(?=[\s}])/g;
+    let bm;
+    while ((bm = blkRe.exec(nonStyleClean)) !== null) {
+      const pos = bm.index;
+      if (
+        isOffsetInSortedSpans(pos, openTagSpans) ||
+        isOffsetInSortedSpans(pos, rawScriptSpans) ||
+        isOffsetInSortedSpans(pos, jsStringSpans) ||
+        isOffsetInSortedSpans(pos, attrValSpans)
+      ) {
+        continue;
+      }
+      const closeB = findBalancedDelimEndSimple(nonStyleClean, pos, "{", "}", false);
+      if (closeB === -1) continue;
+      blkTokens.push({
+        pos,
+        prefix: bm[1],
+        kw: bm[2].replace(/\s+/g, " ").toLowerCase(),
+        cond: nonStyleClean.slice(pos + bm[0].length, closeB).trim(),
+      });
+      blkRe.lastIndex = closeB + 1;
+    }
+    const blockStack = [];
+    let ti = 0;
+    for (const nd of nodes) {
+      while (ti < blkTokens.length && blkTokens[ti].pos < nd.start) {
+        const tok = blkTokens[ti++];
+        if (tok.prefix === "#") {
+          blockStack.push({ type: tok.kw, at: tok.pos, kind: "then", cond: tok.cond, branchIdx: 0 });
+        } else if (tok.prefix === ":") {
+          const top = blockStack[blockStack.length - 1];
+          if (tok.kw === "else if" && top?.type === "if") {
+            top.branchIdx++;
+            top.kind = `else-if-${top.branchIdx}`;
+            top.cond = tok.cond;
+          } else if (tok.kw === "else" && top) {
+            top.kind = "else";
+          } else if ((tok.kw === "then" || tok.kw === "catch") && top?.type === "await") {
+            top.branchIdx++;
+            top.kind = tok.kw;
+          }
+        } else if (tok.prefix === "/") {
+          for (let k = blockStack.length - 1; k >= 0; k--) {
+            if (blockStack[k].type === tok.kw) {
+              blockStack.splice(k);
+              break;
+            }
+          }
+        }
+      }
+      if (nd.inRawScript || nd.tag === "") continue;
+      const parentBodyStart = nd.parent ? nd.parent.end : -1;
+      const directGuards = blockStack
+        .filter((f) => f.type === "if" && f.at >= parentBodyStart)
+        .map((f) => ({ kind: f.kind, cond: f.cond, at: f.at }));
+      if (directGuards.length > 0) {
+        nd.branchGuards = directGuards;
+        nd.branchGuard = directGuards[directGuards.length - 1];
+      }
+    }
+  }
+  if (braceExprs || allowJsxForFile || mustacheExprs) {
+    const rootSiblings = mustacheExprs ? nodes.filter((n) => !n.parent && !n.inRawScript && n.tag !== "") : null;
+    for (const nd of nodes) {
+      if (!nd.inRawScript && nd.tag !== "" && !nd.branchGuard) {
+        nd.branchGuard = a11yBranchGuard(nd, nonStyleClean, {
+          allowJsxBrace: braceExprs || allowJsxForFile,
+          isVue: mustacheExprs,
+          rootSiblings,
+        });
+      }
+    }
   }
   return { openTags, nodes, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
 }
@@ -18296,7 +18478,8 @@ function scanDialectContent(raw, filePath, options, ext) {
   const text = less ? less.text : ext === ".mdx" ? projectMdxAsAstro(raw) : String(raw || "");
   const alias = `${filePath}${DIALECT_SCAN_EXT.get(ext)}`;
   // MDX: the projection blanks the ESM lines, so the a11y component resolver gets the original text for its `import`s.
-  const res = scanUiContent(text, alias, ext === ".mdx" ? { ...options, mdxRaw: String(raw || "") } : options);
+  const innerOpts = ext === ".mdx" ? { ...options, mdxRaw: String(raw || ""), _dialectSynced: true } : { ...options, _dialectSynced: true };
+  const res = scanUiContent(text, alias, innerOpts);
   for (const key of ["active", "waived", "unusedIgnores"]) {
     for (const f of Array.isArray(res[key]) ? res[key] : []) {
       if (!f || typeof f !== "object") continue;
@@ -19226,6 +19409,9 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
 // scanTwFloorSpan, extractedAttrs). A phase that changes shared state writes it back to ctx explicitly.
 // A new inline check goes into the phase that already scans the same surface and tier; see docs/writing-a-rule.md.
 export function scanUiContent(raw, filePath, options = {}) {
+  if (options.config !== undefined && !options.litProjection && !options._dialectSynced) {
+    syncCustomRules(options.config);
+  }
   const dialectExt = extname(String(filePath || "")).toLowerCase();
   if (DIALECT_SCAN_EXT.has(dialectExt)) return scanDialectContent(raw, filePath, options, dialectExt);
   const tier = String(options.tier || "floor").toLowerCase();
@@ -24153,14 +24339,68 @@ function scanReflexChecks(ctx) {
     }
     nonTwHex = nonTwChars.join("");
   }
-  const maskCssUrlsAndHeaders = (cssStr, maskHeaders = true) => {
+  const collectCssInterpSpans = (rawStr, allowJsx = false) => {
+    const spans = [];
+    const s = String(rawStr || "");
+    let q = null;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (q) {
+        if (c === "\\" && i + 1 < s.length) {
+          i += quotedEscLen(s, i, s.length) - 1;
+          continue;
+        }
+        if (c === "$" && s[i + 1] === "{") {
+          const endI = findBalancedDelimEndSimple(s, i + 1, "{", "}", allowJsx, false, false);
+          if (endI !== -1) {
+            spans.push([i, endI]);
+            i = endI;
+            continue;
+          }
+        }
+        if (c === q || c === "\n") q = null;
+        continue;
+      }
+      if (c === "\\" && i + 1 < s.length) {
+        i += quotedEscLen(s, i, s.length) - 1;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        q = c;
+        continue;
+      }
+      if ((c === "$" || c === "#") && s[i + 1] === "{") {
+        const isJs = c === "$";
+        const endI = findBalancedDelimEndSimple(s, i + 1, "{", "}", isJs ? allowJsx : false, false, !isJs);
+        if (endI !== -1) {
+          spans.push([i, endI]);
+          i = endI;
+        }
+      }
+    }
+    return spans;
+  };
+  const maskCssUrlsAndHeaders = (cssStr, maskHeaders = true, { extraInterpSpans = null, allowJsx = false } = {}) => {
     const noUrlCss = maskCssUrlsPreservingLines(cssStr);
     const chars = noUrlCss.split("");
     if (maskHeaders) {
+      const extraSpans = Array.isArray(extraInterpSpans) ? extraInterpSpans : [];
       let hStart = 0;
       let q = null;
-      let interpDepth = 0;
       let parenDepth = 0;
+      let interpSpans = [];
+      const inInterp = (pos) => interpSpans.some(([a, b]) => pos >= a && pos <= b) || extraSpans.some(([a, b]) => pos >= a && pos <= b);
+      const maskHdrOutsideInterp = (from, to) => {
+        for (let k = from; k < to; k++) {
+          if (chars[k] !== "\n" && !inInterp(k)) chars[k] = " ";
+        }
+      };
+      const hasHashOutsideInterp = (from, to) => {
+        for (let k = from; k < to; k++) {
+          if (noUrlCss[k] === "#" && !inInterp(k)) return true;
+        }
+        return false;
+      };
       for (let i = 0; i < noUrlCss.length; i++) {
         const c = noUrlCss[i];
         if (q) {
@@ -24180,41 +24420,44 @@ function scanReflexChecks(ctx) {
           continue;
         }
         if (c === "{") {
-          if (interpDepth > 0 || (i > 0 && noUrlCss[i - 1] === "#")) {
-            interpDepth++;
-          } else {
-            const hdr = noUrlCss.slice(hStart, i);
-            const hdrTrim = hdr.trimStart();
-            if (/^@supports\b/i.test(hdrTrim)) {
-              maskRangePreservingLines(chars, hStart, i);
-            } else if (/^@container\b/i.test(hdrTrim)) {
-              if (hdr.includes("#") && !/\bstyle\s*\(/i.test(hdrTrim)) {
-                maskRangePreservingLines(chars, hStart, i);
-              }
-            } else if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for)\b/i.test(hdrTrim) && hdr.includes("#")) {
-              maskRangePreservingLines(chars, hStart, i);
+          if (i > 0 && (noUrlCss[i - 1] === "#" || noUrlCss[i - 1] === "$")) {
+            const isJs = noUrlCss[i - 1] === "$";
+            const endI = findBalancedDelimEndSimple(noUrlCss, i, "{", "}", isJs ? allowJsx : false, false, !isJs);
+            if (endI !== -1) {
+              interpSpans.push([i - 1, endI]);
+              i = endI;
+              continue;
             }
-            hStart = i + 1;
-            parenDepth = 0;
           }
+          const hdr = noUrlCss.slice(hStart, i);
+          const hdrTrim = hdr.trimStart();
+          if (/^@supports\b/i.test(hdrTrim)) {
+            maskHdrOutsideInterp(hStart, i);
+          } else if (/^@container\b/i.test(hdrTrim)) {
+            if (!/\bstyle\s*\(/i.test(hdrTrim) && hasHashOutsideInterp(hStart, i)) {
+              maskHdrOutsideInterp(hStart, i);
+            }
+          } else if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for)\b/i.test(hdrTrim) && hasHashOutsideInterp(hStart, i)) {
+            maskHdrOutsideInterp(hStart, i);
+          }
+          hStart = i + 1;
+          parenDepth = 0;
+          interpSpans = [];
         } else if (c === "(") {
-          if (interpDepth === 0) parenDepth++;
+          parenDepth++;
         } else if (c === ")") {
-          if (interpDepth === 0 && parenDepth > 0) parenDepth--;
-        } else if (c === ";") {
-          if (interpDepth === 0 && parenDepth === 0) {
-            const hdrTrim = noUrlCss.slice(hStart, i).trimStart();
-            if (/^@(?:import|charset|namespace)\b/i.test(hdrTrim)) {
-              maskRangePreservingLines(chars, hStart, i);
-            }
-            hStart = i + 1;
+          if (parenDepth > 0) parenDepth--;
+        } else if (c === ";" && parenDepth === 0) {
+          const hdrTrim = noUrlCss.slice(hStart, i).trimStart();
+          if (/^@(?:import|charset|namespace)\b/i.test(hdrTrim)) {
+            maskHdrOutsideInterp(hStart, i);
           }
+          hStart = i + 1;
+          interpSpans = [];
         } else if (c === "}") {
-          if (interpDepth > 0) interpDepth--;
-          else {
-            hStart = i + 1;
-            parenDepth = 0;
-          }
+          hStart = i + 1;
+          parenDepth = 0;
+          interpSpans = [];
         }
       }
     }
@@ -24240,25 +24483,29 @@ function scanReflexChecks(ctx) {
     const impStyleOnly = extractImportantStyleSurfacePreservingLines(nonTwHex, false, { ...(markupOpts || {}), markupCtx: nonTwCtx });
     const impChars = maskCssUrlsAndHeaders(impStyleOnly, false).split("");
     for (const sb of extractRealStyleBlocks(nonTwHex, nonTwCtx, markupOpts || {})) {
-      const maskedHdrSlice = maskCssUrlsAndHeaders(impStyleOnly.slice(sb.bodyStart, sb.bodyEnd), true);
+      const maskedHdrSlice = maskCssUrlsAndHeaders(impStyleOnly.slice(sb.bodyStart, sb.bodyEnd), true, { allowJsx: allowJsxForFile });
       for (let k = 0; k < maskedHdrSlice.length && sb.bodyStart + k < sb.bodyEnd; k++) {
         impChars[sb.bodyStart + k] = maskedHdrSlice[k];
       }
     }
     for (const tr of findCssInJsTemplateRanges(nonTwHex, nonTwCtx, markupOpts || {})) {
-      const maskedTplHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(tr.contentStart, tr.contentEnd), true);
+      const extraInterpSpans = collectCssInterpSpans(nonTwHex.slice(tr.contentStart, tr.contentEnd), allowJsxForFile);
+      const maskedTplHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(tr.contentStart, tr.contentEnd), true, {
+        extraInterpSpans,
+        allowJsx: allowJsxForFile,
+      });
       for (let k = 0; k < maskedTplHdr.length && tr.contentStart + k < tr.contentEnd; k++) {
         impChars[tr.contentStart + k] = maskedTplHdr[k];
       }
     }
     for (const ar of collectReflexRawCssAttrRanges(nonTwHex, nonTwCtx)) {
-      const maskedAttrHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(ar.start, ar.end), true);
+      const maskedAttrHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(ar.start, ar.end), true, { allowJsx: allowJsxForFile });
       for (let k = 0; k < maskedAttrHdr.length && ar.start + k < ar.end; k++) {
         impChars[ar.start + k] = maskedAttrHdr[k];
       }
     }
     for (const cr of collectReflexCssInJsCallRanges(nonTwHex, nonTwCtx)) {
-      const maskedCallHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(cr.start, cr.end), true);
+      const maskedCallHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(cr.start, cr.end), true, { allowJsx: allowJsxForFile });
       for (let k = 0; k < maskedCallHdr.length && cr.start + k < cr.end; k++) {
         impChars[cr.start + k] = maskedCallHdr[k];
       }
@@ -24855,7 +25102,24 @@ function appendCustomStylesheetFindings(res, raw, rel, options) {
   const visit = declarationVisitor({ filePath: rel, findings: found, lineOf: () => 1, sources: isSheet ? ["stylesheet"] : ["style-block"], ruleFilter: (r) => r.meta.source === "custom" });
   if (visit.ruleIds.length === 0) return res;
   const declSrc = isMdx ? projectMdxAsAstro(raw) : raw;
-  for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: !isSheet })) visit(d);
+  if (isSheet) {
+    for (const d of extractStylesheetDeclarations(declSrc, { styleBlocks: false })) visit(d);
+  } else {
+    const markupOpts = {
+      filePath: isMdx ? `${rel}.astro` : rel,
+      isMarkupSfc: true,
+      braceExprs: !/\.(?:html?|vue)$/i.test(rel),
+      mustacheExprs: /\.vue$/i.test(rel),
+      isAstro: isMdx || /\.astro$/i.test(rel),
+    };
+    const cleanSrc = stripCommentsPreservingLines(declSrc, markupOpts);
+    for (const blk of extractRealStyleBlocks(cleanSrc, null, markupOpts)) {
+      const lineOffset = declSrc.slice(0, blk.bodyStart).split("\n").length - 1;
+      for (const d of extractStylesheetDeclarations(declSrc.slice(blk.bodyStart, blk.bodyEnd))) {
+        visit({ ...d, line: d.line + lineOffset, source: "style-block" });
+      }
+    }
+  }
   if (found.length === 0) return res;
   const applied = applyIgnores(found, raw, rel, { reportUnusedIgnores: false, evaluatedRules: [], profile: options.profile, ruleSet: options.ruleSet, config: options.config });
   const own = new Set(visit.ruleIds);
@@ -25397,6 +25661,9 @@ export function runHookStdin(rawStdin, options = {}) {
   if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
     throw new Error(`--max-file-size ${options.maxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
   }
+  if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
+    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
+  }
   if (parseErr) {
     return isPreEdit ? emitHookAnalysisError(parseErr, "stdin") : {};
   }
@@ -25422,10 +25689,32 @@ export function runHookStdin(rawStdin, options = {}) {
       return emitHookAnalysisError(err);
     }
   }
-  if (cfg && cfg.ignores && cfg.ignores.length > 0) {
-    const cfgDir = cfg.path ? dirname(cfg.path) : (payloadCwd || cfgLookupDir);
-    const relFromCfg = relative(cfgDir, filePath).replace(/\\/g, "/");
-    if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && ignoreMatcher(cfg)(relFromCfg)) {
+  const canonicalizePathWithAncestor = (targetP) => {
+    const abs = resolve(targetP);
+    const realOf = (x) => (realpathSync.native || realpathSync)(x);
+    try {
+      return realOf(abs);
+    } catch {
+      const tail = [];
+      let cur = abs;
+      for (;;) {
+        const par = dirname(cur);
+        if (!par || par === cur) return abs;
+        tail.unshift(basename(cur));
+        cur = par;
+        try {
+          return join(realOf(cur), ...tail);
+        } catch {}
+      }
+    }
+  };
+  const canonFilePath = canonicalizePathWithAncestor(filePath);
+  const canonCfgBaseDir = canonicalizePathWithAncestor(options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir));
+  const canonCfg = cfg?.path ? { ...cfg, path: canonicalizePathWithAncestor(cfg.path) } : cfg;
+  if (canonCfg && canonCfg.ignores && canonCfg.ignores.length > 0) {
+    const cfgDir = canonCfg.path ? dirname(canonCfg.path) : canonCfgBaseDir;
+    const relFromCfg = relative(cfgDir, canonFilePath).replace(/\\/g, "/");
+    if (relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && ignoreMatcher(canonCfg)(relFromCfg)) {
       return {};
     }
   }
@@ -25441,8 +25730,8 @@ export function runHookStdin(rawStdin, options = {}) {
   // Story and example files (applyFileKindDemotion) are classified by the file's path in its repository.
   const stdinKindPath = (() => {
     if (!filePath) return "";
-    const root = findGitRoot(dirname(filePath)) || payloadCwd;
-    const rel = root ? relative(root, filePath).replace(/\\/g, "/") : "";
+    const root = findGitRoot(dirname(canonFilePath)) || (payloadCwd ? canonicalizePathWithAncestor(payloadCwd) : null);
+    const rel = root ? relative(root, canonFilePath).replace(/\\/g, "/") : "";
     return rel && !rel.startsWith("../") && !isAbsolute(rel) ? rel : basename(filePath);
   })();
   const stdinFileKind = fileKindOf(stdinKindPath);
@@ -25590,7 +25879,7 @@ export function runHookStdin(rawStdin, options = {}) {
         companionIndexLoader: () => loadProjectStylesheets().rows,
         ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
       };
-      res = withCustomRuleFile(filePath, () =>
+      res = withCustomRuleFile(canonFilePath, () =>
         appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
       );
     } catch (err) {
@@ -25661,23 +25950,23 @@ export function runHookStdin(rawStdin, options = {}) {
     const vendored =
       options.gateVendored === true || (options.gateVendored === undefined && cfg?.gateVendored === true)
         ? new Map()
-        : detectVendoredFiles([{ rel: stdinVendoredKey, full: filePath }], {
-            config: cfg,
-            configBaseDir: options.configBaseDir || (cfg?.path ? dirname(cfg.path) : payloadCwd || cfgLookupDir),
-            ...(proposedContent !== null ? { readHead: () => proposedContent.slice(0, 8192) } : {}),
+        : detectVendoredFiles([{ rel: stdinVendoredKey, full: canonFilePath }], {
+            config: canonCfg,
+            configBaseDir: canonCfgBaseDir,
+            readHead: proposedContent !== null ? () => proposedContent.slice(0, 8192) : (absPath) => readDecodedFileHead(absPath, 8192),
           });
     if (vendored.size > 0) {
-      gatedActive = applyVendoredDemotion(gatedActive, vendored, { fileOf: () => stdinVendoredKey, config: cfg }).findings;
+      gatedActive = applyVendoredDemotion(gatedActive, vendored, { fileOf: () => stdinVendoredKey, config: canonCfg }).findings;
     }
-    if (stdinFileKind) gatedActive = applyFileKindDemotion(gatedActive, { fileOf: () => stdinKindPath, config: cfg || null }).findings;
+    if (stdinFileKind) gatedActive = applyFileKindDemotion(gatedActive, { fileOf: () => stdinKindPath, config: canonCfg || null }).findings;
     if (waivers) {
       gatedActive = applyCentralWaivers(gatedActive, waivers, {
         allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
-        config: cfg,
-        absPath: () => filePath,
-        readText: (abs) => (proposedContent !== null && abs === filePath ? proposedContent : undefined),
+        config: canonCfg,
+        absPath: () => canonFilePath,
+        readText: (abs) => (proposedContent !== null && (abs === filePath || abs === canonFilePath) ? proposedContent : undefined),
       }).active;
     }
   } catch (err) {
@@ -25756,7 +26045,9 @@ export function runHookStdin(rawStdin, options = {}) {
 }
 
 // F5: generated hook commands pin the installed version; `trackLatest` keeps the unpinned `npx -y @cyberskill/dsaf` form.
-const DSAF_NPX_HOOK_RE = /@cyberskill\/dsaf(?:@[^\s"']+)? hook/;
+const DSAF_NPX_HOOK_RE = /@cyberskill\/dsaf(?:@[^\s"']+)?["']?\s+hook\b/;
+const isDsafHookCmd = (command) =>
+  typeof command === "string" && (command.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(command));
 export function agentHookCommand(agent = "claude", { trackLatest = false } = {}) {
   const spec = trackLatest ? "@cyberskill/dsaf" : `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
   return `npx -y ${spec} hook stdin${agent === "cursor" ? " --format cursor" : ""}`;
@@ -25816,14 +26107,12 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
     if (typeof cfg.version !== "number") cfg.version = 1;
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
-    const isDsafCursorCmd = (str) =>
-      typeof str === "string" && (str.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(str));
-    const isDsafCursorEntry = (entry) => isDsafCursorCmd(entry?.command);
+    const isDsafCursorEntry = (entry) => isDsafHookCmd(entry?.command);
 
     for (const legacyKey of ["PostToolUse", "PreToolUse"]) {
       if (Array.isArray(cfg.hooks[legacyKey])) {
         const remaining = cfg.hooks[legacyKey].filter(
-          (entry) => !(Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafCursorCmd(h?.command)))
+          (entry) => !(Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafHookCmd(h?.command)))
         );
         if (remaining.length === 0) delete cfg.hooks[legacyKey];
         else cfg.hooks[legacyKey] = remaining;
@@ -25838,9 +26127,20 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
         matcher: "Write",
         timeout: 5,
       };
-      const existingIdx = cfg.hooks[slotKey].findIndex(isDsafCursorEntry);
-      if (existingIdx >= 0) cfg.hooks[slotKey][existingIdx] = newCursorEntry;
-      else cfg.hooks[slotKey].push(newCursorEntry);
+      let replaced = false;
+      const nextEntries = [];
+      for (const entry of cfg.hooks[slotKey]) {
+        if (isDsafCursorEntry(entry)) {
+          if (!replaced) {
+            nextEntries.push(newCursorEntry);
+            replaced = true;
+          }
+        } else {
+          nextEntries.push(entry);
+        }
+      }
+      if (!replaced) nextEntries.push(newCursorEntry);
+      cfg.hooks[slotKey] = nextEntries;
     };
     const removeCursorDsafSlot = (slotKey) => {
       if (!Array.isArray(cfg.hooks[slotKey])) return;
@@ -25857,10 +26157,8 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
   } else {
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
 
-    const isDsafCmd = (command) =>
-      typeof command === "string" && (command.includes("dsaf-hook.mjs") || DSAF_NPX_HOOK_RE.test(command));
     const isDsafMatcher = (entry) =>
-      Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command));
+      Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafHookCmd(h?.command));
 
     const upsertSlot = (slotKey, slotCmd, statusMessage) => {
       if (!Array.isArray(cfg.hooks[slotKey])) cfg.hooks[slotKey] = [];
@@ -25874,29 +26172,39 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
         matcher: "Edit|Write",
         hooks: [newDsafHook],
       };
-      const existingIdx = cfg.hooks[slotKey].findIndex(isDsafMatcher);
-      if (existingIdx >= 0) {
-        const existingEntry = cfg.hooks[slotKey][existingIdx];
-        if (existingEntry.hooks.every((h) => isDsafCmd(h?.command))) {
-          cfg.hooks[slotKey][existingIdx] = newEntry;
-        } else {
-          let replaced = false;
-          const nextHooks = [];
-          for (const h of existingEntry.hooks) {
-            if (isDsafCmd(h?.command)) {
-              if (!replaced) {
-                nextHooks.push(newDsafHook);
-                replaced = true;
-              }
-            } else {
-              nextHooks.push(h);
-            }
-          }
-          cfg.hooks[slotKey][existingIdx] = { ...existingEntry, hooks: nextHooks };
+      let replaced = false;
+      const nextEntries = [];
+      for (const entry of cfg.hooks[slotKey]) {
+        if (!isDsafMatcher(entry)) {
+          nextEntries.push(entry);
+          continue;
         }
-      } else {
-        cfg.hooks[slotKey].push(newEntry);
+        if (!replaced) {
+          replaced = true;
+          if (entry.hooks.every((h) => isDsafHookCmd(h?.command))) {
+            nextEntries.push(newEntry);
+          } else {
+            let hookReplaced = false;
+            const nextHooks = [];
+            for (const h of entry.hooks) {
+              if (isDsafHookCmd(h?.command)) {
+                if (!hookReplaced) {
+                  nextHooks.push(newDsafHook);
+                  hookReplaced = true;
+                }
+              } else {
+                nextHooks.push(h);
+              }
+            }
+            nextEntries.push({ ...entry, hooks: nextHooks });
+          }
+        } else {
+          const kept = entry.hooks.filter((h) => !isDsafHookCmd(h?.command));
+          if (kept.length > 0) nextEntries.push({ ...entry, hooks: kept });
+        }
       }
+      if (!replaced) nextEntries.push(newEntry);
+      cfg.hooks[slotKey] = nextEntries;
     };
     const removeDsafSlot = (slotKey) => {
       if (!Array.isArray(cfg.hooks[slotKey])) return;
@@ -25906,7 +26214,7 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false, g
           nextEntries.push(entry);
           continue;
         }
-        const kept = entry.hooks.filter((h) => !isDsafCmd(h?.command));
+        const kept = entry.hooks.filter((h) => !isDsafHookCmd(h?.command));
         if (kept.length > 0) nextEntries.push({ ...entry, hooks: kept });
       }
       if (nextEntries.length === 0) delete cfg.hooks[slotKey];
@@ -25957,6 +26265,7 @@ async function runSelfTest() {
     DSAF_NPX_HOOK_RE,
     evalConstCssLengthExpr,
     expandTopLevelIsWhereBranches,
+    extractAtApplyStatements,
     extractClassAttributes,
     extractCssRuleBlocks,
     findAtApplyOutlineRemovals,
@@ -26397,6 +26706,9 @@ export function startCheckTarget(target, options = {}) {
   if (cfg?.locked?.includes("maxFileSize") && options.maxFileBytes !== undefined && options.maxFileBytes !== null && options.maxFileBytes !== cfg.maxFileSize) {
     throw new Error(`maxFileSize '${options.maxFileBytes}' conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
   }
+  if (cfg?.locked?.includes("gateVendored") && options.gateVendored !== undefined && options.gateVendored !== null && Boolean(options.gateVendored) !== Boolean(cfg.gateVendored)) {
+    throw new Error(`gateVendored '${Boolean(options.gateVendored)}' conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || cfg.lockedBy || "config"}`);
+  }
   const maxFileBytes = options.maxFileBytes ?? cfg?.maxFileSize ?? envNum("DSAF_MAX_FILE_BYTES", 1_000_000);
   const fileTimeoutMs = options.fileTimeoutMs ?? envNum("DSAF_FILE_TIMEOUT_MS", 10_000);
   // Project stylesheets for the companion-class index: every analysed stylesheet of the target, also under --changed.
@@ -26530,10 +26842,22 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   // Vendored and generated files (ci-report.mjs detectVendoredFiles): their findings stay listed, at Finish, unless
   // `gateVendored`. After the profile and config levels, so a config "error" level does not raise them again. With
   // `vendoredDetectOnly` (audit-pipeline.mjs) the files are only detected; the caller demotes the merged findings.
+  const readCheckTargetHead = (absPath) => {
+    if (typeof options.readText === "function") {
+      const cached = options.readText(absPath, 8192);
+      if (typeof cached === "string") return cached.slice(0, 8192);
+    }
+    return readDecodedFileHead(absPath, 8192);
+  };
   const vendored =
     options.gateVendored === true || (options.gateVendored === undefined && cfg?.gateVendored === true)
       ? new Map()
-      : detectVendoredFiles(files, { config: cfg, configBaseDir: options.configBaseDir || startDir, changedLines: options.vendoredChangedLines || null });
+      : detectVendoredFiles(files, {
+          config: cfg,
+          configBaseDir: options.configBaseDir || startDir,
+          changedLines: options.vendoredChangedLines || null,
+          readHead: readCheckTargetHead,
+        });
   for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
   let vendoredMoved = 0;
   if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored, { config: cfg }));

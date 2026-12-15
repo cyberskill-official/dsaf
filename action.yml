@@ -256,14 +256,14 @@ runs:
           if [ "$CLI_READY" -eq 1 ] && { [ "$FAIL_ON_NEW_NORM" = "true" ] || [ "$SCOPE_NEW_NORM" = "true" ] || [ "$SCOPE_LOWER" = "new" ]; }; then
             if printf '%s' "$AUDIT_HELP" | grep -q -- "--scope-new"; then
               ARGS+=(--scope-new)
-            elif [ "$SCOPE_LOWER" = "new" ] || { [ "$SCOPE_NEW_NORM" = "true" ] && { [ -z "$EFFECTIVE_SCOPE" ] || [ "$EFFECTIVE_SCOPE" = "new" ]; }; }; then
+            elif { [ "$SCOPE_LOWER" = "new" ] || [ "$SCOPE_NEW_NORM" = "true" ]; } && { [ -z "$EFFECTIVE_SCOPE" ] || [ "$EFFECTIVE_SCOPE" = "new" ]; }; then
               if printf '%s' "$AUDIT_HELP" | grep -q -- "--scope new"; then
                 ARGS+=(--scope new)
               else
                 echo "::notice::The scope-new / scope=new option is not supported by this dsaf-version; ignoring."
               fi
-            elif [ "$SCOPE_NEW_NORM" = "true" ]; then
-              echo "::notice::The scope-new input is not supported alongside a subdirectory target/scope on this dsaf-version; ignoring --scope-new."
+            elif [ "$SCOPE_LOWER" = "new" ] || [ "$SCOPE_NEW_NORM" = "true" ]; then
+              echo "::warning::The scope-new / scope=new option is not supported alongside a subdirectory target/scope on this dsaf-version; keeping subdirectory scope and ignoring unbaselined-only scoping."
             elif [ "$FAIL_ON_NEW_NORM" = "true" ] && [ -z "$EFFECTIVE_SCOPE" ] && printf '%s' "$AUDIT_HELP" | grep -q -- "--scope new"; then
               ARGS+=(--scope new)
             fi

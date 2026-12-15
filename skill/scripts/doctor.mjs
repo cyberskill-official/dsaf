@@ -369,24 +369,9 @@ function extractEvidenceContainers(parsed, displayRel, isWaiversFile) {
   return { containers, parseErrors };
 }
 
-function collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot) {
+function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot) {
   const candidates = [];
   const seen = new Set();
-  const addCandidate = (absPath, displayRel, isWaiversFile) => {
-    const key = process.platform === "darwin" || process.platform === "win32" ? resolve(absPath).toLowerCase() : resolve(absPath);
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push({ absPath, displayRel, isWaiversFile });
-  };
-
-  addCandidate(join(root, ".dsaf/waivers.json"), ".dsaf/waivers.json", true);
-  if (cleanScope) {
-    addCandidate(join(scopedRoot, ".dsaf/waivers.json"), `${cleanScope}/.dsaf/waivers.json`, true);
-  }
-  addCandidate(join(root, "scores.json"), "scores.json", false);
-  if (cleanScope) {
-    addCandidate(join(scopedRoot, "scores.json"), `${cleanScope}/scores.json`, false);
-  }
   const canonPendingPath = (p) => {
     const resolved = resolve(p);
     const tail = [];
@@ -403,15 +388,41 @@ function collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithi
       }
     }
   };
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const addCandidate = (absPath, displayRel, isWaiversFile) => {
+    const canon = canonPendingPath(absPath);
+    const key = ci ? canon.toLowerCase() : canon;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ absPath, displayRel, isWaiversFile });
+  };
+  const displayRelFor = (absPath, canonPath, fallbackName) => {
+    const rawRel = relative(root, absPath).replace(/\\/g, "/");
+    if (rawRel && rawRel !== ".." && !rawRel.startsWith("../") && !isAbsolute(rawRel)) return rawRel;
+    const realRel = relative(rootReal, canonPath).replace(/\\/g, "/");
+    if (realRel && realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel)) return realRel;
+    return rawRel || fallbackName;
+  };
+
+  addCandidate(join(root, ".dsaf/waivers.json"), ".dsaf/waivers.json", true);
+  if (cleanScope) {
+    addCandidate(join(scopedRoot, ".dsaf/waivers.json"), `${cleanScope}/.dsaf/waivers.json`, true);
+  }
+  addCandidate(join(root, "scores.json"), "scores.json", false);
+  if (cleanScope) {
+    addCandidate(join(scopedRoot, "scores.json"), `${cleanScope}/scores.json`, false);
+  }
   if (typeof options.waiversPath === "string" && options.waiversPath.trim()) {
     const absW = resolve(root, options.waiversPath.trim());
-    if (!isWithinRoot(canonPendingPath(absW))) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
-    addCandidate(absW, relative(root, absW).replace(/\\/g, "/") || "waivers.json", true);
+    const canonW = canonPendingPath(absW);
+    if (!isWithinRoot(canonW)) throw new Error(`Waivers path escapes target root: ${options.waiversPath}`);
+    addCandidate(absW, displayRelFor(absW, canonW, "waivers.json"), true);
   }
   if (typeof options.scoresPath === "string" && options.scoresPath.trim()) {
     const absS = resolve(root, options.scoresPath.trim());
-    if (!isWithinRoot(canonPendingPath(absS))) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
-    addCandidate(absS, relative(root, absS).replace(/\\/g, "/") || "scores.json", false);
+    const canonS = canonPendingPath(absS);
+    if (!isWithinRoot(canonS)) throw new Error(`Scores path escapes target root: ${options.scoresPath}`);
+    addCandidate(absS, displayRelFor(absS, canonS, "scores.json"), false);
   }
   return candidates;
 }
@@ -441,7 +452,7 @@ function inspectEvidenceReceipts(root, scopedRoot, cleanScope, options, rootReal
     }
   }
 
-  const candidates = collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot);
+  const candidates = collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot);
   for (const cand of candidates) {
     if (cand.displayRel === ".dsaf/waivers.json" && dsafDirUnsafe) continue;
     const parentCheck = isSymlinkContained(rootReal, dirname(cand.absPath), isWithinRoot);
@@ -536,7 +547,7 @@ export function refreshReceipts(targetDir = ".", options = {}) {
     }
   }
 
-  const candidates = collectReceiptCandidates(root, scopedRoot, cleanScope, options, isWithinRoot);
+  const candidates = collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, options, isWithinRoot);
   let refreshedCount = 0;
   let unchangedCount = 0;
   const missingFiles = [];
@@ -1010,7 +1021,20 @@ export function runDoctor(targetDir = ".", options = {}) {
   } else {
     let curWaiverDir = scopedRoot;
     try {
-      const waiverOpts = cfg?.customRules ? { customRules: cfg.customRules } : undefined;
+      const waiverCustomRules = cfg?.customRules ? [...cfg.customRules] : [];
+      if (scopedRoot !== root && options.config === undefined) {
+        const fbCfg = loadConfig(root);
+        if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
+          const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
+          for (const r of fbCfg.customRules) {
+            if (r?.id && !seenCr.has(r.id)) {
+              seenCr.add(r.id);
+              waiverCustomRules.push(r);
+            }
+          }
+        }
+      }
+      const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : undefined;
       waivers = loadWaivers(scopedRoot, waiverOpts);
       if (!waivers && scopedRoot !== root) {
         curWaiverDir = root;
@@ -1480,6 +1504,8 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
       } finally {
         closeSync(fd);
       }
+      const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
+      if (!hmStart) continue;
       if (firstLine.length > 16_384) {
         malformed.push({
           artifact: withBase(bundleRel),
@@ -1488,8 +1514,6 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         });
         continue;
       }
-      const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
-      if (!hmStart) continue;
       const closeIdx = firstLine.indexOf("*/", hmStart.index + hmStart[0].length);
       if (closeIdx === -1) continue;
       const bodyStr = firstLine.slice(hmStart.index + hmStart[0].length, closeIdx).trim();

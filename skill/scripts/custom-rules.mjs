@@ -13,7 +13,8 @@
  * whatever custom rules were active before. Scanners call it with the config they were given, so worker threads,
  * which receive the config as plain JSON, compile their own copy.
  */
-import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { attrValue, defineRule, registerRule, unregisterRule } from "./rule-api.mjs";
 import { setCustomCatalogRules } from "./rule-registry.mjs";
@@ -273,11 +274,31 @@ export function tokenRefs(value, sassToo) {
 
 const FILE_KIND_BY_EXT = { ".jsx": "jsx", ".tsx": "jsx", ".js": "jsx", ".ts": "jsx", ".mjs": "jsx", ".cjs": "jsx", ".html": "html", ".htm": "html", ".vue": "vue", ".svelte": "svelte", ".astro": "astro", ".mdx": "mdx" };
 
+function canonicalizePathWithAncestor(p) {
+  const abs = resolve(p);
+  const realOf = (x) => (realpathSync.native || realpathSync)(x);
+  try {
+    return realOf(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    for (;;) {
+      const par = dirname(cur);
+      if (!par || par === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = par;
+      try {
+        return join(realOf(cur), ...tail);
+      } catch {}
+    }
+  }
+}
+
 // The absolute path of the file being scanned, set by the scanners around one file (scanning is synchronous per thread).
 let CURRENT_FILE = null;
 export function withCustomRuleFile(absPath, fn) {
   const prev = CURRENT_FILE;
-  CURRENT_FILE = absPath ? resolve(absPath) : null;
+  CURRENT_FILE = absPath ? canonicalizePathWithAncestor(absPath) : null;
   try {
     return fn();
   } finally {
@@ -307,6 +328,7 @@ const declDomains = (sources = SOURCES) => {
 
 /** Compile one validated rule into a defineRule() object. `baseDir`: where `files` / `ignores` are relative to. */
 export function compileCustomRule(def, { baseDir = null } = {}) {
+  const canonBaseDir = baseDir ? canonicalizePathWithAncestor(baseDir) : null;
   const [tier, defaultLevel] = LEVELS[def.level];
   const kind = MATCHERS.find((m) => def[m] !== undefined);
   const includeFiles = def.files ? def.files.map((g) => compileLinearGlob(g, { dirPrefix: true })) : null;
@@ -314,8 +336,8 @@ export function compileCustomRule(def, { baseDir = null } = {}) {
   const inScope = (displayPath) => {
     if (!includeFiles && !excludeFiles) return true;
     let rel = stripDialectSuffix(displayPath).replace(/\\/g, "/");
-    if (CURRENT_FILE && baseDir) {
-      const r = relative(baseDir, CURRENT_FILE);
+    if (CURRENT_FILE && canonBaseDir) {
+      const r = relative(canonBaseDir, CURRENT_FILE);
       rel = r && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? stripDialectSuffix(r).split(sep).join("/") : null;
     }
     if (rel === null) return !includeFiles;
@@ -476,7 +498,7 @@ export function activeCustomRules() {
 export function syncCustomRules(config) {
   if (config === undefined) return ACTIVE;
   const raw = config && Array.isArray(config.customRules) ? config.customRules : [];
-  const baseDir = config && typeof config.path === "string" && config.path ? dirname(config.path) : null;
+  const baseDir = config && typeof config.path === "string" && config.path ? canonicalizePathWithAncestor(dirname(config.path)) : null;
   const key = raw.length === 0 ? "" : JSON.stringify([baseDir, raw]);
   if (key === ACTIVE_KEY) return ACTIVE;
   const defs = raw.length === 0 ? [] : validateCustomRules(raw, (msg) => { throw new Error(`${config.path || "config"}: ${msg}`); });
@@ -520,25 +542,40 @@ export function extractStylesheetDeclarations(raw, { styleBlocks = false } = {})
   const out = [];
   if (styleBlocks) {
     let i = 0;
+    const jsxCommentRe = /\{\s*\/\*/g;
+    const styleTagRe = /<style(?=[\s>/])/gi;
     while (i < src.length) {
       const cIdx = src.indexOf("<!--", i);
-      const sM = /<style(?=[\s>/])/gi;
-      sM.lastIndex = i;
-      const sm = sM.exec(src);
+      jsxCommentRe.lastIndex = i;
+      const jm = jsxCommentRe.exec(src);
+      const jIdx = jm ? jm.index : -1;
+      styleTagRe.lastIndex = i;
+      const sm = styleTagRe.exec(src);
       const sIdx = sm ? sm.index : -1;
-      if (cIdx === -1 && sIdx === -1) break;
-      if (cIdx !== -1 && (sIdx === -1 || cIdx < sIdx)) {
-        const endStd = src.indexOf("-->", cIdx + 4);
-        const endBang = src.indexOf("--!>", cIdx + 4);
-        const closeEnd =
-          endStd !== -1 && endBang !== -1
-            ? Math.min(endStd + 3, endBang + 4)
-            : endStd !== -1
-            ? endStd + 3
-            : endBang !== -1
-            ? endBang + 4
-            : src.length;
-        i = closeEnd;
+      const firstComment =
+        cIdx !== -1 && (jIdx === -1 || cIdx <= jIdx)
+          ? { kind: "html", idx: cIdx }
+          : jIdx !== -1
+          ? { kind: "jsx", idx: jIdx, endHead: jIdx + jm[0].length }
+          : null;
+      if (!firstComment && sIdx === -1) break;
+      if (firstComment && (sIdx === -1 || firstComment.idx < sIdx)) {
+        if (firstComment.kind === "html") {
+          const endStd = src.indexOf("-->", firstComment.idx + 4);
+          const endBang = src.indexOf("--!>", firstComment.idx + 4);
+          const closeEnd =
+            endStd !== -1 && endBang !== -1
+              ? Math.min(endStd + 3, endBang + 4)
+              : endStd !== -1
+              ? endStd + 3
+              : endBang !== -1
+              ? endBang + 4
+              : src.length;
+          i = closeEnd;
+        } else {
+          const endJsx = src.indexOf("*/", firstComment.endHead);
+          i = endJsx === -1 ? src.length : endJsx + 2;
+        }
         continue;
       }
       const openEnd = src.indexOf(">", sIdx + 6);
@@ -701,6 +738,8 @@ async function runSelfTest() {
   assert.deepEqual(extractStylesheetDeclarations(css).map((d) => `${d.line}:${d.property}:${d.value}:${d.important}`), ["3:margin-left:4px:false", "5:background:url(data:a;b):true", "6:color:red:false"]);
   const vue = "<template><p/></template>\n<style scoped>\n.a { z-index: 10; }\n</style>\n";
   assert.deepEqual(extractStylesheetDeclarations(vue, { styleBlocks: true }).map((d) => `${d.line}:${d.property}:${d.source}`), ["3:z-index:style-block"]);
+  const jsxCommentStyle = "{/* <style>.fake { color: magenta; }</style> */}\n<style>\n.real { color: blue; }\n</style>\n";
+  assert.deepEqual(extractStylesheetDeclarations(jsxCommentStyle, { styleBlocks: true }).map((d) => `${d.line}:${d.value}`), ["3:blue"]);
   // Interpolation braces (Sass `#{...}`, Less `@{...}`, nested, inside parentheses) never open or close a block.
   const ml = (src) => extractStylesheetDeclarations(src).filter((d) => d.property === "margin-left").map((d) => d.line);
   assert.deepEqual(ml(".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n"), [5, 9, 12]);

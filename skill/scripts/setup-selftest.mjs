@@ -555,6 +555,95 @@ export function runSelfTest({
       );
       const qHookState = hasDsafHookConfigured(join(qRepo, ".claude/settings.json"), "claude");
       assert.equal(qHookState, false);
+
+      // R2-10: runSetup deduplicates quoted "@cyberskill/dsaf@..." & duplicate slot entries in Claude and Cursor
+      const claudeQuoted = JSON.stringify({
+        hooks: {
+          PostToolUse: [
+            {
+              matcher: "Edit|Write",
+              hooks: [{ type: "command", command: 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin', timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+            },
+          ],
+        },
+      });
+      writeFileSync(join(qRepo, ".claude/settings.json"), claudeQuoted);
+      const qUp1 = runSetup({ targetDir: qRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(qUp1.ci.updated, [".claude/settings.json"]);
+      const qCfg1 = JSON.parse(readFileSync(join(qRepo, ".claude/settings.json"), "utf8"));
+      assert.equal(qCfg1.hooks.PostToolUse.length, 1, "R2-10: quoted hook command must update in-place without duplicating entry");
+      const qUp2 = runSetup({ targetDir: qRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(qUp2.ci.skipped, [".claude/settings.json"], "R2-10: second runSetup must be idempotent");
+
+      writeFileSync(
+        join(qRepo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${SETUP_VERSION} hook stdin`, timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+              {
+                matcher: "Edit|Write",
+                hooks: [{ type: "command", command: "npx -y @cyberskill/dsaf@0.9.1 hook stdin", timeout: 5, statusMessage: "DSAF edit-time Floor check" }],
+              },
+            ],
+          },
+        })
+      );
+      const qDupUp = runSetup({ targetDir: qRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(qDupUp.ci.updated, [".claude/settings.json"]);
+      const qDupCfg = JSON.parse(readFileSync(join(qRepo, ".claude/settings.json"), "utf8"));
+      assert.equal(qDupCfg.hooks.PostToolUse.length, 1, "R2-10: duplicate Claude hook entries must be deduplicated");
+      const qDupSkip = runSetup({ targetDir: qRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(qDupSkip.ci.skipped, [".claude/settings.json"]);
+
+      mkdirSync(join(qRepo, ".cursor"), { recursive: true });
+      writeFileSync(
+        join(qRepo, ".cursor/hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            postToolUse: [
+              { type: "command", command: 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin --format cursor', matcher: "Write", timeout: 5 },
+              { type: "command", command: "npx -y @cyberskill/dsaf@0.9.2 hook stdin --format cursor", matcher: "Write", timeout: 5 },
+            ],
+          },
+        })
+      );
+      const curQUp = runSetup({ targetDir: qRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(curQUp.ci.updated, [".cursor/hooks.json"]);
+      const curQCfg = JSON.parse(readFileSync(join(qRepo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(curQCfg.hooks.postToolUse.length, 1, "R2-10: quoted/duplicate Cursor hook entries must collapse to 1");
+      const curQSkip = runSetup({ targetDir: qRepo, home: fakeHome, agent: "cursor", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(curQSkip.ci.skipped, [".cursor/hooks.json"]);
+    }
+
+    // R2-11: setup --scope user must validate npx-prefix dir in dry-run & pre-flight before writing skills
+    {
+      const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
+      mkdirSync(r211NpxDir, { recursive: true });
+      const r211NpxBin = join(r211NpxDir, "dsaf.mjs");
+      writeFileSync(r211NpxBin, "#!/usr/bin/env node\n");
+      const r211BadHome = join(scratch, "r211-setup-bad-home");
+      mkdirSync(join(r211BadHome, ".dsaf"), { recursive: true });
+      writeFileSync(join(r211BadHome, ".dsaf", "npx"), "blocked-file");
+      const r211Repo = join(scratch, "r211-setup-repo");
+      mkdirSync(r211Repo, { recursive: true });
+      writeFileSync(join(r211Repo, "package.json"), '{"name":"r211-setup"}\n');
+      for (const dr of [true, false]) {
+        assert.throws(
+          () => runSetup({ targetDir: r211Repo, home: r211BadHome, agent: "claude", scope: "user", dryRun: dr, dsafBin: r211NpxBin }),
+          /Refusing unsafe npx --prefix directory/i,
+          `R2-11: setup must reject unsafe npx-prefix dir in dryRun=${dr}`
+        );
+      }
+      assert.equal(existsSync(join(r211BadHome, ".claude/skills/dsaf/SKILL.md")), false, "R2-11: skill must not be written when npx-prefix pre-flight fails");
+      const r211GoodHome = join(scratch, "r211-setup-good-home");
+      mkdirSync(r211GoodHome, { recursive: true });
+      const okDry = runSetup({ targetDir: r211Repo, home: r211GoodHome, agent: "claude", scope: "user", dryRun: true, dsafBin: r211NpxBin });
+      assert.equal(okDry.mcp[0].launch, "npx-prefix");
     }
 
     // R-22: Hardlink pre-flight rejection in --dry-run and apply before mutating earlier targets

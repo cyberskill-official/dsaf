@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, errorExitCode, findGitRoot, formatMdCodeSpan, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { AGENT_CONFIG_DIRS, agentConfigDirIn, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -8325,6 +8325,132 @@ export function runSelfTest({
       assert.match(ghCol, /,line=2,col=7,title=/, "C-29: formatGithubAnnotations reads f.col when f.column is absent");
       const nulErr = Object.assign(new TypeError("The argument 'path' must be a string or Uint8Array without null bytes"), { code: "ERR_INVALID_ARG_VALUE" });
       assert.equal(errorExitCode(nulErr), 2, "C-29: ERR_INVALID_ARG_VALUE maps to exit 2");
+    }
+
+    // Round 2 regressions (C2-06, C2-07, C2-08, C2-21, S2-02, #97 maskCssUrlsPreservingLines)
+    {
+      // C2-06: runSafeGit strips --textconv/--ext-diff and submodule filters on diff-files and diff-index
+      const gitFxRoot = join(scratch, "c2-06-hostile-git");
+      mkdirSync(gitFxRoot, { recursive: true });
+      const fx = buildHostileGitFixtures(gitFxRoot);
+      if (fx) {
+        fx.reset();
+        runSafeGit(fx.normal, ["diff-files", "--textconv", "-p", "--", "src/a.css"]);
+        runSafeGit(fx.normal, ["diff-index", "--ext-diff", "-p", "HEAD", "--", "src/a.css"]);
+        runSafeGit(fx.superproject, ["diff-files", "-p"]);
+        runSafeGit(fx.superproject, ["diff-index", "-p", "HEAD"]);
+        assert.deepEqual(fx.markers(), [], "C2-06: diff-files and diff-index must never invoke repo textconv/ext-diff/submodule filters");
+        const cleanDiffIdx = runSafeGit(fx.normal, ["diff-index", "--name-only", "HEAD"]);
+        assert.equal(cleanDiffIdx.status, 0, `C2-06 clean control: diff-index --name-only HEAD failed: ${cleanDiffIdx.stderr}`);
+      }
+
+      // S2-02: readVendoredHead & detectVendoredFiles decode UTF-16 LE/BE BOM vendored headers
+      const utf16Dir = join(scratch, "s2-02-utf16-vendored");
+      mkdirSync(utf16Dir, { recursive: true });
+      const lePath = join(utf16Dir, "le.tsx");
+      const bePath = join(utf16Dir, "be.css");
+      const plainUtf16Path = join(utf16Dir, "plain.tsx");
+      const genText = '/* @generated */\nexport const U = () => <img src="/a.png" />;\n';
+      const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(genText, "utf16le")]);
+      const beBody = Buffer.from("/* @generated */\n.a { color: #ff00aa; }\n", "utf16le").swap16();
+      const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+      const plainLeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("export const Ok = () => <main />;\n", "utf16le")]);
+      writeFileSync(lePath, leBuf);
+      writeFileSync(bePath, beBuf);
+      writeFileSync(plainUtf16Path, plainLeBuf);
+      assert.match(readVendoredHead(lePath) || "", /@generated/, "S2-02: readVendoredHead must decode UTF-16 LE BOM");
+      assert.match(readVendoredHead(bePath) || "", /@generated/, "S2-02: readVendoredHead must decode UTF-16 BE BOM");
+      const vendUtf16 = detectVendoredFiles([
+        { rel: "le.tsx", full: lePath },
+        { rel: "be.css", full: bePath },
+        { rel: "plain.tsx", full: plainUtf16Path },
+      ]);
+      assert.equal(vendUtf16.get("le.tsx")?.marker, "@generated", "S2-02: UTF-16 LE BOM @generated file detected");
+      assert.equal(vendUtf16.get("be.css")?.marker, "@generated", "S2-02: UTF-16 BE BOM @generated file detected");
+      assert.equal(vendUtf16.has("plain.tsx"), false, "S2-02 clean control: non-vendored UTF-16 LE BOM file not marked vendored");
+
+      // C2-07: case-insensitive tier/ruleId normalization in vendored & file-kind demotion and lock checks
+      const vUpperMap = new Map([["vendor/a.css", { path: "vendor/a.css", marker: "do-not-edit" }]]);
+      const vUpperRes = applyVendoredDemotion(
+        [{ file: "vendor/a.css", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        vUpperMap,
+        { config: { trustVendoredMarkers: false } }
+      );
+      assert.equal(vUpperRes.moved, 0, "C2-07: uppercase FLOOR must not demote without trustVendoredMarkers");
+      assert.equal(vUpperMap.get("vendor/a.css").floorKept, 1);
+
+      const fkUpperKept = applyFileKindDemotion(
+        [{ file: "Button.stories.tsx", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        { config: { lowerStoryFloor: false } }
+      );
+      assert.equal(fkUpperKept.floorKept, 1, "C2-07: uppercase FLOOR in story must count floorKept when lowerStoryFloor=false");
+      assert.equal(
+        fileKindHeldByLock(
+          { file: "Button.stories.tsx", ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR" },
+          { lowerStoryFloor: false, locked: ["dsaf/no-transition-all", "lowerStoryFloor"] }
+        ),
+        false,
+        "C2-07: fileKindHeldByLock must normalize FLOOR and DSAF/* when lowerStoryFloor is locked alongside rule"
+      );
+      const fkUpperLowered = applyFileKindDemotion(
+        [{ file: "Button.stories.tsx", line: 1, ruleId: "DSAF/NO-TRANSITION-ALL", tier: "FLOOR", severity: "error", message: "m" }],
+        { config: { lowerStoryFloor: true } }
+      );
+      assert.equal(fkUpperLowered.moved, 1, "C2-07 clean control: uppercase FLOOR lowers to reflex when lowerStoryFloor=true");
+      assert.equal(fkUpperLowered.findings[0].tier, "reflex");
+
+      // C2-08: locked allowFloorWaivers keeps dsaf/floor-waiver-rejected at Floor across ruleSet and inline ignores; meta rules refuse inline waivers
+      const c208Dir = join(scratch, "c2-08-locked-waiver");
+      mkdirSync(join(c208Dir, ".dsaf"), { recursive: true });
+      writeFileSync(join(c208Dir, "a.css"), ".a { transition: all 0.2s; }\n");
+      const c208Waivers = {
+        dir: c208Dir,
+        entries: [{ rule: "dsaf/no-transition-all", files: ["a.css"], owner: "ui", reason: "Attempt floor waiver under ruleSet" }],
+      };
+      const c208Central = applyCentralWaivers(
+        [{ file: "a.css", line: 1, ruleId: "dsaf/no-transition-all", tier: "floor", severity: "error" }],
+        c208Waivers,
+        {
+          reportRoot: c208Dir,
+          absPath: (f) => join(c208Dir, f.file),
+          allowFloorWaivers: false,
+          ruleSet: "2020.1",
+          config: { allowFloorWaivers: false, locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } },
+        }
+      );
+      const c208Rej = c208Central.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected");
+      assert.equal(c208Rej?.tier, "floor", "C2-08: locked allowFloorWaivers must keep dsaf/floor-waiver-rejected at floor even under ruleSet 2020.1");
+
+      const c208InlineRej = applyIgnores(
+        [{ file: "a.css", line: 2, ruleId: "dsaf/floor-waiver-rejected", tier: "floor", severity: "error" }],
+        "/* dsaf-ignore dsaf/floor-waiver-rejected -- attempt to silence locked rejection */\n.a {}\n",
+        "a.css",
+        { config: { locked: ["allowFloorWaivers"], rules: { "dsaf/floor-waiver-rejected": "off" } } }
+      );
+      assert.equal(c208InlineRej.waived.length, 0, "C2-08: inline dsaf-ignore must not waive locked dsaf/floor-waiver-rejected");
+      assert.equal(c208InlineRej.active.find((f) => f.ruleId === "dsaf/floor-waiver-rejected")?.tier, "floor");
+
+      const c208MetaInline = applyIgnores(
+        [{ file: ".dsaf/waivers.json", line: 2, ruleId: "dsaf/waiver-expired", tier: "reflex", severity: "warning" }],
+        "/* dsaf-ignore dsaf/waiver-expired -- attempt to hide expired waiver notice */\n{}\n",
+        ".dsaf/waivers.json",
+        {}
+      );
+      assert.equal(c208MetaInline.waived.length, 0, "C2-08: basis=meta rules must never be inline-waived");
+      assert.equal(c208MetaInline.active.length, 1);
+
+      // C2-21: astral UTF-8 chars in data: URIs encode cleanly without lone-surrogate %EF%BF%BD corruption
+      const astralSarif = formatSarif([{ ruleId: "dsaf/a11y-image-alt", file: "data:text/html,😀", line: 1 }]);
+      assert.equal(
+        astralSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+        "data:text/html,%F0%9F%98%80",
+        "C2-21: astral emoji in data: URI must percent-encode cleanly"
+      );
+
+      // #97: maskCssUrlsPreservingLines stays O(N) linear on repeated unclosed url(
+      const tUrl0 = performance.now();
+      maskCssUrlsPreservingLines("url(".repeat(15_000));
+      assert.ok(performance.now() - tUrl0 < 1000, "#97: unclosed url( must scan in linear time (<1000ms)");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + dense format + 3-tier waiver & unused-ignore gate)");

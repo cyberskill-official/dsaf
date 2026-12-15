@@ -580,6 +580,26 @@ export function runSelfTest({
       assert.deepEqual(classifyFilePath("src/styles/button.pcss"), { path: "src/styles/button.pcss", domain: "css", subKind: "pcss" });
     }
 
+    // 11. S2-27: auditBilingualParity must strip UTF-8 BOM from locale JSON files
+    {
+      const bomRepo = join(scratch, "s227-bom-locales");
+      mkdirSync(join(bomRepo, "locales/en"), { recursive: true });
+      mkdirSync(join(bomRepo, "locales/zh"), { recursive: true });
+      writeFileSync(join(bomRepo, "locales/en/common.json"), "\uFEFF" + JSON.stringify({ a: "One", b: "Two" }));
+      writeFileSync(join(bomRepo, "locales/zh/common.json"), JSON.stringify({ a: "一" }));
+      const bomFail = auditBilingualParity(bomRepo);
+      assert.equal(bomFail.applicable, true, "S2-27: BOM-prefixed en locale must not be silently dropped");
+      assert.deepEqual(bomFail.locales.sort(), ["en", "zh"]);
+      assert.deepEqual(bomFail.missingKeys.zh, ["common.b"]);
+      assert.equal(bomFail.findings.some((f) => f.ruleId === "dsaf/bilingual-parity-gap"), true);
+
+      writeFileSync(join(bomRepo, "locales/zh/common.json"), "\uFEFF" + JSON.stringify({ a: "一", b: "二" }));
+      const bomClean = auditBilingualParity(bomRepo);
+      assert.equal(bomClean.applicable, true, "S2-27 control: matching BOM-prefixed locales must pass");
+      assert.equal(bomClean.passed, true);
+      assert.equal(bomClean.findings.length, 0);
+    }
+
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);
     return 0;
   } finally {

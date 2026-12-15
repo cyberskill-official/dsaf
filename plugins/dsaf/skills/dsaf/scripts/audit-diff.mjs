@@ -853,6 +853,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
   writeValidatedOutputFile(absOut, JSON.stringify(doc, null, 2) + "\n", {
     label: opts.outLabel || "--write-baseline",
     rootDir: opts.rootDir || opts.repoRoot,
+    ...(guardRoots.length > 0 ? { rootDirs: guardRoots } : {}),
   });
   return doc;
 }

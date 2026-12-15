@@ -128,6 +128,66 @@ function skipString(text, i, end) {
   return Math.min(end, k + 1);
 }
 
+const SCSS_URL_SCHEME_RE =
+  /(?:^|[^a-zA-Z0-9_$-])(?:https?|ftp|sftp|ftps|file|ws|wss|mailto|data|blob|chrome(?:-extension)?|moz-extension|edge|safari|about|app|vscode|capacitor|tauri|ionic|s3|gs|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|ssh|git|npm|yarn|pnpm|docker|oci|ircs?|ldaps?):$/i;
+
+function isScssLineCommentStart(text, idx, endLimit = text.length) {
+  if (idx + 1 >= endLimit || text[idx] !== "/" || text[idx + 1] !== "/") return false;
+  if (idx > 0 && text[idx - 1] === ":") {
+    const beforeColon = text.slice(Math.max(0, idx - 32), idx);
+    if (SCSS_URL_SCHEME_RE.test(beforeColon) && idx + 2 < endLimit && /[A-Za-z0-9/[._~$-]/.test(text[idx + 2])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripCssOrScssFragment(str, dialect = "css", { maskStrings = false } = {}) {
+  const out = [];
+  for (let i = 0; i < str.length; ) {
+    const c = str[i];
+    if (c === '"' || c === "'") {
+      const e = skipString(str, i, str.length);
+      out.push(maskStrings ? " " : str.slice(i, e));
+      i = e;
+      continue;
+    }
+    if (c === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      const e = ce === -1 ? str.length : ce + 2;
+      out.push(" ");
+      i = e;
+      continue;
+    }
+    if (dialect === "scss" && isScssLineCommentStart(str, i, str.length)) {
+      const nl = str.indexOf("\n", i);
+      const e = nl === -1 ? str.length : nl;
+      out.push(" ");
+      i = e;
+      continue;
+    }
+    if (
+      maskStrings &&
+      (c === "u" || c === "U") &&
+      (str[i + 1] === "r" || str[i + 1] === "R") &&
+      (str[i + 2] === "l" || str[i + 2] === "L") &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(str[i - 1]))
+    ) {
+      let k = i + 3;
+      while (k < str.length && (str[k] === " " || str[k] === "\t")) k++;
+      if (str[k] === "(") {
+        const e = skipBalanced(str, k, str.length, "css");
+        out.push(" ");
+        i = e;
+        continue;
+      }
+    }
+    out.push(c);
+    i++;
+  }
+  return out.join("");
+}
+
 function skipBalanced(text, open, end, dialect) {
   let depth = 0;
   for (let k = open; k < end; k++) {
@@ -137,7 +197,7 @@ function skipBalanced(text, open, end, dialect) {
     } else if (c === "/" && text[k + 1] === "*") {
       const ce = text.indexOf("*/", k + 2);
       k = ce === -1 || ce >= end ? end : ce + 1;
-    } else if (dialect === "scss" && c === "/" && text[k + 1] === "/" && text[k - 1] !== ":") {
+    } else if (dialect === "scss" && isScssLineCommentStart(text, k, end)) {
       const nl = text.indexOf("\n", k);
       k = nl === -1 || nl >= end ? end : nl;
     } else if (c === "(") depth++;
@@ -192,7 +252,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         j = e;
         continue;
       }
-      if (dialect === "scss" && c === "/" && text[j + 1] === "/" && text[j - 1] !== ":") {
+      if (dialect === "scss" && isScssLineCommentStart(text, j, ve)) {
         const nl = text.indexOf("\n", j);
         const e = nl === -1 || nl >= ve ? ve : nl;
         ignored.push([j, e]);
@@ -278,7 +338,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
         k = ce === -1 || ce >= e ? e : ce + 1;
         continue;
       }
-      if (dialect === "scss" && c === "/" && text[k + 1] === "/" && text[k - 1] !== ":") {
+      if (dialect === "scss" && isScssLineCommentStart(text, k, e)) {
         const nl = text.indexOf("\n", k);
         k = nl === -1 || nl >= e ? e : nl;
         continue;
@@ -301,8 +361,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       if (text[i] === "@") analyzeValue(i, e, "", `inside ${text.slice(i).split(/[\s(;{]/)[0]} arguments`, block);
       return;
     }
-    const rawName = text.slice(i, colon).replace(/\/\*[\s\S]*?\*\//g, " ");
-    const name = (dialect === "scss" ? rawName.replace(/(^|[^:])\/\/[^\n]*/g, "$1 ") : rawName).trim();
+    const name = stripCssOrScssFragment(text.slice(i, colon), dialect).trim();
     if (name.startsWith("--") || name.startsWith("$") || name.startsWith("@")) {
       if (name.startsWith("--") && block) block.definesCustomProps = true;
       ignored.push([colon + 1, e]);
@@ -312,8 +371,10 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
     let ctxReason = contextReason();
     if (!ctxReason && !/^-?[a-z][a-z0-9-]*$/.test(property)) ctxReason = "not a plain property declaration";
     const value = text.slice(colon + 1, e);
-    if (!ctxReason && value.includes("#{")) ctxReason = "Sass interpolation in the value";
-    if (!ctxReason && dialect === "scss" && (/\$/.test(value) || /\s[+*%]\s/.test(value))) ctxReason = "value is a Sass expression";
+    const valueNoComments = stripCssOrScssFragment(value, dialect);
+    const valueCodeOnly = stripCssOrScssFragment(value, dialect, { maskStrings: true });
+    if (!ctxReason && valueNoComments.includes("#{")) ctxReason = "Sass interpolation in the value";
+    if (!ctxReason && dialect === "scss" && (/\$/.test(valueCodeOnly) || /\s[+*%]\s/.test(valueCodeOnly))) ctxReason = "value is a Sass expression";
     analyzeValue(colon + 1, e, property, ctxReason, block);
   };
 
@@ -326,7 +387,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       i = e;
       continue;
     }
-    if (dialect === "scss" && c === "/" && text[i + 1] === "/" && text[i - 1] !== ":") {
+    if (dialect === "scss" && isScssLineCommentStart(text, i, end)) {
       const nl = text.indexOf("\n", i);
       const e = nl === -1 || nl >= end ? end : nl;
       ignored.push([i, e]);
@@ -369,8 +430,7 @@ export function collectColorLiteralSites(text, start = 0, end = text.length, dia
       continue;
     }
     if (depth === 0 && c === "{") {
-      const rawPrelude = text.slice(stmtStart, i).replace(/\/\*[\s\S]*?\*\//g, " ");
-      const b = { prelude: (dialect === "scss" ? rawPrelude.replace(/(^|[^:])\/\/[^\n]*/g, "$1 ") : rawPrelude).trim(), definesCustomProps: false };
+      const b = { prelude: stripCssOrScssFragment(text.slice(stmtStart, i), dialect).trim(), definesCustomProps: false };
       blocks.push(b);
       stack.push(b);
       stmtStart = i + 1;

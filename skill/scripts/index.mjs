@@ -119,7 +119,7 @@ export function audit(target = ".", options = {}) {
   if (effectiveCandidateConfig === undefined) {
     config = loadEffectiveConfig(cfgLookupDir, { configPath: opts.configPath, fallbackDir: absTarget });
   } else {
-    const wsCfg = loadConfig(cfgLookupDir) || (cfgLookupDir !== absTarget ? loadConfig(absTarget) : null);
+    const wsCfg = loadEffectiveConfig(cfgLookupDir, cfgLookupDir !== absTarget ? { fallbackDir: absTarget } : undefined);
     if (wsCfg?.locked?.length) {
       if (effectiveCandidateConfig === null) {
         throw new Error(`Cannot bypass locked workspace config (${wsCfg.path || "dsaf.config.json"}) with config: null.`);
@@ -132,7 +132,9 @@ export function audit(target = ".", options = {}) {
           (k) =>
             (k === "ignores" && Array.isArray(wsCfg.ignores) && wsCfg.ignores.length > 0) ||
             (k === "vendored" && Array.isArray(wsCfg.vendored) && wsCfg.vendored.length > 0) ||
-            ((k === "customRules" || k.startsWith("custom/")) && Array.isArray(wsCfg.customRules) && wsCfg.customRules.length > 0)
+            ((k === "customRules" || k.startsWith("custom/") || wsCfg.customRules?.some((r) => k === r?.id)) &&
+              Array.isArray(wsCfg.customRules) &&
+              wsCfg.customRules.length > 0)
         );
       let candForLocks = effectiveCandidateConfig;
       if (!Array.isArray(effectiveCandidateConfig.locked)) {
@@ -207,11 +209,26 @@ export function audit(target = ".", options = {}) {
     }
   }
   syncCustomRules(config ?? null);
-  const waiverOpts = config?.customRules ? { customRules: config.customRules } : {};
-  const waivers =
-    opts.waivers === undefined
-      ? loadWaivers(cfgLookupDir, waiverOpts) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget, waiverOpts) : null)
-      : opts.waivers;
+  let waivers;
+  if (opts.waivers === undefined) {
+    let waiverCustomRules = config?.customRules ? [...config.customRules] : [];
+    if (cfgLookupDir !== absTarget) {
+      const fbCfg = loadConfig(absTarget);
+      if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
+        const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
+        for (const r of fbCfg.customRules) {
+          if (r?.id && !seenCr.has(r.id)) {
+            seenCr.add(r.id);
+            waiverCustomRules.push(r);
+          }
+        }
+      }
+    }
+    const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
+    waivers = loadWaivers(cfgLookupDir, waiverOpts) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget, waiverOpts) : null);
+  } else {
+    waivers = opts.waivers;
+  }
   return runAuditPipeline({
     ...opts,
     ...(failOn !== undefined ? { failOn } : {}),

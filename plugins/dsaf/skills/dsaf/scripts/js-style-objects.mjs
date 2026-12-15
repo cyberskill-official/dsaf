@@ -73,12 +73,37 @@ function isCssPropertyKey(key, quoted) {
 
 const isNestedSelectorKey = (key) => /^\s*(?:[&:@>+~*[.#]|.*&)/.test(key);
 
-/** Spans of string, template and regex literals, and every balanced `{}` pair in code (not inside a literal). */
+function isCtrlParenOpen(src, openIdx) {
+  let p = openIdx - 1;
+  while (p >= 0 && /\s/.test(src[p])) p--;
+  if (p < 0 || !/[A-Za-z0-9_$]/.test(src[p])) return false;
+  let ks = p;
+  while (ks > 0 && /[A-Za-z0-9_$]/.test(src[ks - 1])) ks--;
+  const kw = src.slice(ks, p + 1);
+  const hasDotOrHash = (start) => {
+    let d = start - 1;
+    while (d >= 0 && /\s/.test(src[d])) d--;
+    return d >= 0 && (src[d] === "." || src[d] === "#");
+  };
+  if (kw === "if" || kw === "while" || kw === "with" || kw === "for") return !hasDotOrHash(ks);
+  if (kw === "await") {
+    let pe = ks - 1;
+    while (pe >= 0 && /\s/.test(src[pe])) pe--;
+    if (pe < 0 || !/[A-Za-z0-9_$]/.test(src[pe])) return false;
+    let ps = pe;
+    while (ps > 0 && /[A-Za-z0-9_$]/.test(src[ps - 1])) ps--;
+    return src.slice(ps, pe + 1) === "for" && !hasDotOrHash(ps);
+  }
+  return false;
+}
+
+/** Spans of string, template and regex literals, and every balanced `{}` pair in code with depth-0 entry spans. */
 function scanJs(src) {
   const braces = [];
-  const stack = []; // { kind: "brace", open } | { kind: "tpl-expr" }
+  const stack = []; // { kind: "brace", open, commas } | { kind: "tpl-expr" }
   const modes = ["code"];
-  const brackets = []; // open ( [ { in code, to tell a parameter default `(o = { ... })` from an assignment
+  const brackets = []; // open ( [ { in code, to tell parameter defaults and depth-0 commas
+  const parenCtrlStack = [];
   let lastSig = "";
   let lastWord = "";
   let i = 0;
@@ -115,12 +140,23 @@ function scanJs(src) {
     }
     if (ch === '"' || ch === "'") { i = strEnd(i, ch) + 1; lastSig = ch; lastWord = ""; continue; }
     if (ch === "`") { modes.push("tpl"); i++; continue; }
-    if (ch === "/" && src[i - 1] !== "<" && src[i + 1] !== ">" && (lastSig === "" || lastSig === "=>" || /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) || /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(lastWord))) {
+    if (
+      ch === "/" &&
+      src[i - 1] !== "<" &&
+      src[i + 1] !== ">" &&
+      src[i + 1] !== "/" &&
+      src[i + 1] !== "*" &&
+      (lastSig === "" ||
+        lastSig === "=>" ||
+        lastSig === "control)" ||
+        /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) ||
+        /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(lastWord))
+    ) {
       const e = regexEnd(i);
       if (e !== -1) { i = e + 1; lastSig = "/"; lastWord = ""; continue; }
     }
     if (ch === "{") {
-      stack.push({ kind: "brace", open: i, prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=" });
+      stack.push({ kind: "brace", open: i, commas: [], prevSig: lastSig, prevWord: lastWord, inParen: brackets[brackets.length - 1] === "(", jsxAttr: lastSig === "{" && stack[stack.length - 1]?.prevSig === "=" });
       brackets.push("{");
       lastSig = "{";
       lastWord = "";
@@ -129,13 +165,22 @@ function scanJs(src) {
     }
     if (ch === "}") {
       const top = stack.pop();
-      brackets.pop();
+      while (brackets.length > 0 && brackets.pop() !== "{") {}
       if (top && top.kind === "tpl-expr") {
         modes.pop();
         i++;
         continue;
       }
-      if (top) braces.push({ open: top.open, close: i, prevSig: top.prevSig, prevWord: top.prevWord, inParen: top.inParen, jsxAttr: top.jsxAttr });
+      if (top) {
+        const entries = [];
+        let start = top.open + 1;
+        for (const c of top.commas) {
+          entries.push({ start, end: c });
+          start = c + 1;
+        }
+        entries.push({ start, end: i });
+        braces.push({ open: top.open, close: i, prevSig: top.prevSig, prevWord: top.prevWord, inParen: top.inParen, jsxAttr: top.jsxAttr, entries });
+      }
       lastSig = "}";
       lastWord = "";
       i++;
@@ -149,8 +194,39 @@ function scanJs(src) {
       i = k;
       continue;
     }
-    if (ch === "(" || ch === "[") brackets.push(ch);
-    else if ((ch === ")" || ch === "]") && brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
+    if (ch === "(") {
+      parenCtrlStack.push(isCtrlParenOpen(src, i));
+      brackets.push("(");
+      lastSig = "(";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      brackets.push("[");
+      lastSig = "[";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
+      lastSig = parenCtrlStack.length > 0 && parenCtrlStack.pop() ? "control)" : ")";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      if (brackets.length > 0 && brackets[brackets.length - 1] !== "{") brackets.pop();
+      lastSig = "]";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "," && brackets[brackets.length - 1] === "{") {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "brace") top.commas.push(i);
+    }
     if (!/\s/.test(ch)) {
       if (ch === "=" && src[i + 1] === ">") {
         lastSig = "=>";
@@ -163,34 +239,6 @@ function scanJs(src) {
     i++;
   }
   return braces;
-}
-
-/** Top-level entries of an object body: [{ start, end }] split at depth-0 commas. */
-function splitEntries(src, from, to) {
-  const out = [];
-  let depth = 0;
-  let start = from;
-  for (let k = from; k < to; k++) {
-    const c = src[k];
-    if (c === '"' || c === "'") {
-      for (k++; k < to && src[k] !== c && src[k] !== "\n"; k++) if (src[k] === "\\") k++;
-    } else if (c === "`") {
-      let d = 0;
-      for (k++; k < to; k++) {
-        if (src[k] === "\\") k++;
-        else if (src[k] === "$" && src[k + 1] === "{") { d++; k++; }
-        else if (src[k] === "}" && d > 0) d--;
-        else if (src[k] === "`" && d === 0) break;
-      }
-    } else if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") depth--;
-    else if (c === "," && depth === 0) {
-      out.push({ start, end: k });
-      start = k + 1;
-    }
-  }
-  out.push({ start, end: to });
-  return out;
 }
 
 function consumeOptionalAndColon(entry, startPos) {
@@ -261,14 +309,14 @@ export function extractJsStyleObjectDeclarations(src) {
     if (b.jsxAttr) continue;
     // `expect(el).toHaveStyle({ ... })`: the expected value of an assertion, not a style applied to UI (any file name).
     if (/\.\s*toHaveStyle(?:Rule)?\s*\(\s*(?:[^(){};]*,\s*)?$/.test(text.slice(Math.max(0, b.open - 300), b.open))) continue;
-    if (b.prevSig === ")" || b.prevSig === ">" || b.prevSig === "=>" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
+    if (b.prevSig === ")" || b.prevSig === "control)" || b.prevSig === ">" || b.prevSig === "=>" || (b.prevSig === "=" && b.inParen) || (b.prevSig === "w" && !/^(?:return|default|of|in|yield|await|as|satisfies)$/.test(b.prevWord))) {
       continue;
     }
     let cssKeys = 0;
     let nestedKeys = 0;
     let ok = true;
     const emitted = [];
-    for (const e of splitEntries(text, b.open + 1, b.close)) {
+    for (const e of b.entries) {
       const entry = text.slice(e.start, e.end);
       if (!entry.trim()) continue;
       if (/^\s*\.\.\./.test(entry)) continue;
@@ -357,6 +405,21 @@ async function runSelfTest() {
     ["-webkit-text-fill-color=#000", "-webkit-text-stroke-color=#111"]
   );
   assert.deepEqual(props('const s = { "-webkit-bogus-prop": "#000", color: "#fff" };'), []);
+  // S2-03: regex literals inside object entries and after control) parens
+  assert.deepEqual(
+    props('const s = { color: /"/.test(x) ? "#ff0000" : "#000000", paddingLeft: "13px", backgroundColor: "#112233" };'),
+    ["padding-left=13px", "background-color=#112233"]
+  );
+  assert.deepEqual(
+    props('const s = { color: /[,}]/.test(x) ? "#ff0000" : "#000000", backgroundColor: "#112233" };'),
+    ["background-color=#112233"]
+  );
+  assert.deepEqual(
+    props('<div style={(() => { if (c) /"/; return { paddingLeft: "13px", color: "#000" }; })()} />'),
+    ["padding-left=13px", "color=#000"]
+  );
+  assert.deepEqual(props('if (c) { color: "#ff0000", margin: 0 }'), [], "control statement block stays rejected");
+  assert.deepEqual(props('const s = { background: `${/"/}`, color: "#ff0000", margin: 0 };'), ["color=#ff0000"]);
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }
 

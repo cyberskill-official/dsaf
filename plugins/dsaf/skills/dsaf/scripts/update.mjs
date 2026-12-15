@@ -402,7 +402,7 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=(?:\\?["'`])?\s+hook\b)/g;
+const HOOK_PIN_RE = /(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:\\?["'`])?\s+hook\b)/g;
 function collectHookTargets(absTarget) {
   const items = [];
   for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
@@ -718,8 +718,9 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
   if (stopDir) {
     assertPathWithinRoot(stopDir, absPath, label, { allowEqual: false });
   }
+  const stopKey = stopDir ? canonicalCompareKey(stopDir) : null;
   let cur = dirname(absPath);
-  while (stopDir && cur && cur !== stopDir && cur.startsWith(stopDir)) {
+  while (cur && (!stopKey || canonicalCompareKey(cur) !== stopKey)) {
     let lst = null;
     try {
       lst = lstatSync(cur);
@@ -743,7 +744,10 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
   try {
     targetLst = lstatSync(absPath);
   } catch (err) {
-    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+    if (err?.code === "ENOTDIR") {
+      throw new Error(`Destination parent for '${label}' is not a directory: ${dirname(absPath)}`);
+    }
+    if (err?.code !== "ENOENT") throw err;
   }
   if (targetLst) {
     if (targetLst.isSymbolicLink()) {
@@ -753,8 +757,8 @@ function assertWritableTargetType(absPath, expectDir, label, stopDir) {
     if (expectDir && !st.isDirectory()) {
       throw new Error(`Destination directory '${label}' is blocked by an existing file: ${absPath}`);
     }
-    if (!expectDir && st.isDirectory()) {
-      throw new Error(`Destination file '${label}' is a directory: ${absPath}`);
+    if (!expectDir && !st.isFile()) {
+      throw new Error(`Destination file '${label}' is not a regular file: ${absPath}`);
     }
     if (!expectDir && targetLst.isFile() && targetLst.nlink > 1) {
       throw new Error(`Refusing hardlinked output path '${label}': ${absPath}`);

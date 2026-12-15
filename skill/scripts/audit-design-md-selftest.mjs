@@ -1099,6 +1099,47 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(s76MixedDtcg.color.scrim.$extensions.mode.dark, "#000000cc");
     }
 
+    // Round 2 Audit Fixes: S2-20 (.mdown external ref validation) & S2-25 (CLI stderr escaping)
+    {
+      const dmCliPath = fileURLToPath(DESIGN_MD_MODULE_URL);
+      const s220Dir = join(scratch, "s220-mdown");
+      mkdirSync(s220Dir, { recursive: true });
+      writeFileSync(join(s220Dir, "guide.mdown"), "# Guide Section\n\nSee [Broken](nope.md).\n");
+      writeFileSync(
+        join(s220Dir, "DESIGN.md"),
+        '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# S2-20\n\nRead [Guide](guide.mdown#missing-anchor).\n'
+      );
+      const s220Fail = auditDesignMd(s220Dir, { rootDir: s220Dir });
+      assert.equal(s220Fail.externalRefs.brokenCount, 2, `S2-20: must catch missing .mdown anchor and transitive broken link inside .mdown: ${JSON.stringify(s220Fail.externalRefs.errors)}`);
+
+      const s220CleanDir = join(scratch, "s220-mdown-clean");
+      mkdirSync(s220CleanDir, { recursive: true });
+      writeFileSync(join(s220CleanDir, "ok.md"), "# OK\n");
+      writeFileSync(join(s220CleanDir, "guide.mdown"), "# Guide Section\n\nSee [Ok](ok.md).\n");
+      writeFileSync(
+        join(s220CleanDir, "DESIGN.md"),
+        '---\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n---\n# S2-20 Clean\n\nRead [Guide](guide.mdown#guide-section).\n'
+      );
+      const s220Clean = auditDesignMd(s220CleanDir, { rootDir: s220CleanDir });
+      assert.equal(s220Clean.externalRefs.brokenCount, 0, `S2-20 control: valid .mdown anchor and transitive link must pass: ${JSON.stringify(s220Clean.externalRefs.errors)}`);
+
+      const inj = "bad\x1b[31mRED\n::error::pwn";
+      const validDm = join(s220CleanDir, "DESIGN.md");
+      for (const args of [
+        [validDm, "extra-" + inj],
+        [validDm, "--out=--" + inj],
+        [join(scratch, "missing-" + inj + ".md")],
+      ]) {
+        const r = spawnSync(process.execPath, [dmCliPath, ...args], { encoding: "utf8" });
+        assert.equal(r.status, 2, `S2-25: expected exit 2 for ${JSON.stringify(args)}, got ${r.status}`);
+        assert.equal(r.stderr.includes("\x1b"), false, `S2-25: raw ESC in stderr: ${r.stderr}`);
+        assert.equal(r.stderr.includes("\n::error::"), false, `S2-25: raw newline injection in stderr: ${r.stderr}`);
+        assert.match(r.stderr, /\\x1b\[31m/);
+      }
+      const s225Ok = spawnSync(process.execPath, [dmCliPath, validDm, "--spec-only", "--json"], { encoding: "utf8" });
+      assert.equal(s225Ok.status, 0, `S2-25 control: valid CLI invocation must succeed: ${s225Ok.stderr}`);
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {

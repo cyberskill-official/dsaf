@@ -28,6 +28,7 @@ export const NAMED_COLORS = new Set(
 // Functions whose arguments are colors written in place; every other function (var, env, url, theme, map-get, darken,
 // calc ...) is skipped whole, so `var(--red)` and `map-get($c, red)` are not read as literals.
 const COLOR_ARG_FUNCTIONS = /^(?:-webkit-|-moz-)?(?:repeating-)?(?:linear|radial|conic)-gradient$|^(?:color-mix|light-dark|drop-shadow)$/i;
+const REL_COLOR_FUNCTIONS = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)$/i;
 
 /** Bare named colors in a CSS value, in order. Exported for the self-test in rule-api consumers. */
 export function namedColorsInValue(value) {
@@ -70,7 +71,13 @@ export function namedColorsInValue(value) {
       let next = k;
       while (next < s.length && s[next] === " ") next++;
       if (s[next] === "(") {
-        i = COLOR_ARG_FUNCTIONS.test(word) ? next + 1 : skipBalanced(next);
+        let enter = COLOR_ARG_FUNCTIONS.test(word);
+        if (!enter && REL_COLOR_FUNCTIONS.test(word)) {
+          let p = next + 1;
+          while (p < s.length && /\s/.test(s[p])) p++;
+          enter = /^from(?=\s)/i.test(s.slice(p, p + 5));
+        }
+        i = enter ? next + 1 : skipBalanced(next);
         continue;
       }
       // `$red` (Sass), `@red` (Less), `.red`, `#red` and `theme.red` are names, not color literals

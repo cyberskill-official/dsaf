@@ -63,7 +63,7 @@ const GIT_SAFE_CONFIG = [
 ];
 // Subcommands that read work-tree files (or may invoke filters/textconv), which runs `filter=<driver>` or `diff.<driver>`.
 const GIT_WORKTREE_READERS = new Set(["diff", "diff-files", "diff-index", "status", "show"]);
-const GIT_DIFF_READERS = new Set(["diff", "diff-tree", "show", "log", "whatchanged"]);
+const GIT_DIFF_READERS = new Set(["diff", "diff-files", "diff-index", "diff-tree", "show", "log", "whatchanged"]);
 
 const gitSafeDirCache = new Map();
 /**
@@ -114,7 +114,7 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
     if (!args.includes("--no-ext-diff")) inject.push("--no-ext-diff");
     if (!args.includes("--no-textconv")) inject.push("--no-textconv");
   }
-  if ((subCmd === "diff" || subCmd === "status") && !args.some((a) => String(a).startsWith("--ignore-submodules"))) inject.push("--ignore-submodules=all");
+  if ((subCmd === "diff" || subCmd === "diff-files" || subCmd === "diff-index" || subCmd === "status") && !args.some((a) => String(a).startsWith("--ignore-submodules"))) inject.push("--ignore-submodules=all");
   if (inject.length > 0) args.splice(subIdx + 1, 0, ...inject);
   const callerEnv = opts.env || process.env;
   const childEnv = { ...callerEnv };
@@ -1712,7 +1712,25 @@ export function readVendoredHead(absPath) {
     fd = openSync(absPath, "r");
     const buf = Buffer.alloc(VENDORED_HEAD_MAX_BYTES);
     const len = readSync(fd, buf, 0, buf.length, 0);
-    return buf.subarray(0, len).toString("utf8");
+    const raw = buf.subarray(0, len);
+    if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+      return raw.subarray(3).toString("utf8");
+    }
+    const decodeUtf16Be = (b) => Buffer.from(b).swap16().toString("utf16le");
+    if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+      return raw.subarray(2, raw.length - (raw.length % 2)).toString("utf16le");
+    }
+    if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+      return decodeUtf16Be(raw.subarray(2, raw.length - (raw.length % 2)));
+    }
+    if (!raw.includes(0)) return raw.toString("utf8");
+    let evenNul = 0;
+    let oddNul = 0;
+    for (let i = 0; i < raw.length; i++) if (raw[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+    const half = raw.length / 2;
+    if (oddNul > half * 0.6 && evenNul < half * 0.1) return raw.subarray(0, raw.length - (raw.length % 2)).toString("utf16le");
+    if (evenNul > half * 0.6 && oddNul < half * 0.1) return decodeUtf16Be(raw.subarray(0, raw.length - (raw.length % 2)));
+    return null;
   } catch {
     return null;
   } finally {
@@ -1819,7 +1837,8 @@ export function vendoredHeldByLock(finding, entry, config) {
   if (locked.length === 0) return false;
   const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
-  const decision = entry?.marker === "config" ? "vendored" : finding?.tier === "floor" ? "trustVendoredMarkers" : "gateVendored";
+  const tierLow = String(finding?.tier || "").trim().toLowerCase();
+  const decision = entry?.marker === "config" ? "vendored" : tierLow === "floor" ? "trustVendoredMarkers" : "gateVendored";
   if (!locked.includes(decision)) return true;
   const sources = lockSourcesOf(config);
   if (!sources) return true;
@@ -1842,11 +1861,16 @@ export function applyVendoredDemotion(findings, vendored, { fileOf = (f) => f.fi
   let moved = 0;
   const out = findings.map((f) => {
     const v = f && typeof f.file === "string" ? vendored.get(fileOf(f)) : undefined;
-    if (!v || v.gated || f.tier === "finish") return f;
-    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    const normRule = normalizeRuleId(typeof f?.ruleId === "string" ? f.ruleId : "");
+    const normTier = String(f?.tier || "").trim().toLowerCase();
+    if (!v || v.gated || normTier === "finish") return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const isEslintFloorRejection = normRule === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
     if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, f.ruleId] } : f;
+    const lockProbe =
+      isEslintFloorRejection && f.targetRuleId
+        ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, normRule] }
+        : { ...f, ruleId: normRule, tier: normTier };
     if (lockProbe.tier === "floor" && v.marker !== "config" && config?.trustVendoredMarkers !== true) {
       v.floorKept = (v.floorKept || 0) + 1;
       return f;
@@ -1923,7 +1947,8 @@ export function fileKindHeldByLock(finding, config) {
   if (locked.length === 0) return false;
   const covering = lockCoveringNames(finding, locked);
   if (covering.length === 0) return false;
-  if (finding?.tier !== "floor" || !locked.includes("lowerStoryFloor")) return true;
+  const tierLow = String(finding?.tier || "").trim().toLowerCase();
+  if (tierLow !== "floor" || !locked.includes("lowerStoryFloor")) return true;
   const sources = lockSourcesOf(config);
   if (!sources) return true;
   const decisionSources = new Set(sources.lowerStoryFloor || []);
@@ -1950,23 +1975,28 @@ export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file, confi
     if (!f || typeof f !== "object" || f.fileKind) return f;
     const kind = fileKindOf(fileOf(f));
     if (!kind) return f;
-    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
-    const isEslintFloorRejection = f.ruleId === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
+    const normRule = normalizeRuleId(typeof f.ruleId === "string" ? f.ruleId : "");
+    const normTier = String(f.tier || "").trim().toLowerCase();
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, normRule) ? RULE_CATALOG[normRule] : null;
+    const isEslintFloorRejection = normRule === "dsaf/floor-waiver-rejected" && f.waiverSource === "eslint-disable";
     if (cat?.basis === "meta" && !isEslintFloorRejection) return f;
-    if (f.tier === "finish") return { ...f, fileKind: kind };
-    if (f.tier === "floor" && config?.lowerStoryFloor !== true) {
+    if (normTier === "finish") return { ...f, fileKind: kind };
+    if (normTier === "floor" && config?.lowerStoryFloor !== true) {
       floorKept++;
       return { ...f, fileKind: kind };
     }
-    const lockProbe = isEslintFloorRejection && f.targetRuleId ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, f.ruleId] } : f;
+    const lockProbe =
+      isEslintFloorRejection && f.targetRuleId
+        ? { ...f, ruleId: f.targetRuleId, tier: "floor", lockedRuleIds: [f.targetRuleId, normRule] }
+        : { ...f, ruleId: normRule, tier: normTier };
     if (fileKindHeldByLock(lockProbe, config)) {
       heldByLock++;
       return { ...f, fileKind: kind };
     }
-    const lowered = lowerFindingLevel(f.tier, f.severity);
-    if (lowered.tier === f.tier) return { ...f, fileKind: kind };
+    const lowered = lowerFindingLevel(normTier, f.severity);
+    if (lowered.tier === normTier) return { ...f, fileKind: kind };
     moved++;
-    return { ...f, ...lowered, fileKind: kind, fileKindFrom: f.tier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
+    return { ...f, ...lowered, fileKind: kind, fileKindFrom: normTier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
   });
   return { findings: out, moved, floorKept, heldByLock };
 }
@@ -9581,9 +9611,9 @@ export function maskCssUrlsPreservingLines(src, options = {}) {
         if (!onlyWithHash || s.slice(i, j).includes("#")) {
           maskRangePreservingLines(chars, i, j);
         }
-        i = j;
-        continue;
       }
+      i = j;
+      continue;
     }
     i++;
   }
@@ -15109,6 +15139,12 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
   const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
   const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  const lockedList = Array.isArray(effectiveConfig?.locked) ? effectiveConfig.locked : [];
+  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
+  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off" && !floorRejectedLocked;
+  const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
+  const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
+
   // Story and example files (applyFileKindDemotion): a Reflex finding there is judged at Finish. A Floor finding is judged
   // at Floor whatever the file kind: a file's name or place never makes a Floor finding waivable inline.
   const fileKind = fileKindOf(options.fileKindPath ?? filePath);
@@ -15119,6 +15155,9 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
   };
   const resolveBasePolicy = (finding) => {
+    if (finding.ruleId === "dsaf/floor-waiver-rejected" && floorRejectedLocked) {
+      return { tier: "floor", severity: "error" };
+    }
     const lvl = cfgRuleLevel(finding.ruleId);
     if (lvl === "off") return { tier: "finish", severity: "note" };
     const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
@@ -15146,12 +15185,6 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
   const waived = [];
   const extraFindings = [];
   const rejectedDirs = new Set();
-
-  const lockedList = Array.isArray(effectiveConfig?.locked) ? effectiveConfig.locked : [];
-  const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
-  const floorRejectedOff = cfgRuleLevel("dsaf/floor-waiver-rejected") === "off" && !floorRejectedLocked;
-  const reasonWeakOff = cfgRuleLevel("dsaf/waiver-reason-weak") === "off";
-  const malformedOff = cfgRuleLevel("dsaf/waiver-malformed") === "off";
 
   const dirOrder = new Map();
   const dirByRuleLine = new Map();
@@ -15224,12 +15257,12 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       continue;
     }
 
-    if (effectiveTier === "floor") {
+    if (effectiveTier === "floor" || meta?.basis === "meta") {
       active.push(norm);
       if (!rejectedDirs.has(matchingDir)) {
         rejectedDirs.add(matchingDir);
         matchingDir.rejected = true;
-        if (!floorRejectedOff) {
+        if (effectiveTier === "floor" && !floorRejectedOff) {
           extraFindings.push({
             file: filePath,
             line: matchingDir.line,
@@ -15435,7 +15468,7 @@ export function parseWaivers(json, label = WAIVERS_FILE, opts = {}) {
     if (!str("rule")) fail(`"rule" is required (a rule id such as "dsaf/hardcoded-color")`);
     const rule = normalizeRuleId(e.rule);
     const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, rule) ? RULE_CATALOG[rule] : null;
-    const isDeclaredCustom = !cat && rule.startsWith("custom/") && customIds.has(rule);
+    const isDeclaredCustom = !cat && customIds.has(rule);
     if (!cat && !isDeclaredCustom && !rule.startsWith("axe/")) fail(`unknown rule id "${e.rule}"`);
     if (cat?.basis === "meta") fail(`rule "${rule}" reports on the tool or on waivers themselves and cannot be waived`);
     const files = typeof e.files === "string" ? [e.files] : e.files;
@@ -15681,10 +15714,14 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
   }
   let gatedExtra = extra;
   if (gatedExtra.length > 0) {
+    const lockedList = Array.isArray(opts.config?.locked) ? opts.config.locked : [];
+    const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
     const effProfile = opts.profile || opts.config?.profile || "strict";
     const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
     if (effProfile !== "strict" || effRuleSet) {
-      gatedExtra = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+      const keepLocked = (f) => floorRejectedLocked && f?.ruleId === "dsaf/floor-waiver-rejected";
+      const profiled = applyGateProfile(gatedExtra, effProfile, { ruleSet: effRuleSet });
+      gatedExtra = gatedExtra.map((orig, idx) => (keepLocked(orig) ? orig : profiled[idx]));
     }
     if (opts.config) {
       gatedExtra = applyConfigRules(gatedExtra, opts.config);
@@ -15750,7 +15787,7 @@ function toPosixUri(filePath, repoRoot) {
     try { return new URL(raw).href; } catch { return raw; }
   }
   if (/^data:/i.test(raw)) {
-    return raw.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]/g, (m) => {
+    return raw.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]/gu, (m) => {
       if (m.length === 3 && m[0] === "%") return m;
       try {
         return encodeURIComponent(m);

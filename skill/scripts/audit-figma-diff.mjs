@@ -3778,6 +3778,70 @@ function findSymlinkRoot(dirPath) {
   return root;
 }
 
+function assertContainedTargetPath(absPath, label, { allowFileSymlink = false, allowDir = true, allowFile = true, extraAllowedRoots = [] } = {}) {
+  const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+  let lst;
+  try {
+    lst = lstatSync(absPath);
+  } catch {
+    throw new Error(`${capLabel} target not found: ${absPath}`);
+  }
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+    throw new Error(`${capLabel} target not found: ${absPath}`);
+  }
+  if (st.isDirectory() && !allowDir) throw new Error(`${capLabel} directory not found: ${absPath}`);
+  if (st.isFile() && !allowFile) throw new Error(`${capLabel} target is not a directory: ${absPath}`);
+  if (!st.isDirectory() && !st.isFile()) throw new Error(`${capLabel} target is not a file or directory: ${absPath}`);
+  if (lst.isSymbolicLink() && !st.isDirectory() && !allowFileSymlink) {
+    throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+  }
+  const absDir = st.isDirectory() ? absPath : dirname(absPath);
+  const symRoot = findSymlinkRoot(absDir);
+  if (lst.isSymbolicLink() || symRoot) {
+    const baseRoot = findGitRoot(symRoot || absDir) || (symRoot || absDir);
+    const candidates = [baseRoot, ...extraAllowedRoots.filter(Boolean)];
+    let realAbs = null;
+    try {
+      realAbs = (realpathSync.native || realpathSync)(absPath);
+    } catch {
+      realAbs = null;
+    }
+    const contained =
+      Boolean(realAbs) &&
+      candidates.some((base) => {
+        try {
+          const realBase = (realpathSync.native || realpathSync)(base);
+          return isWithinRoot(realAbs, realBase);
+        } catch {
+          return false;
+        }
+      });
+    if (!contained) {
+      throw new Error(`Refusing symlink ${label} target: ${absPath}`);
+    }
+  }
+  return { lst, st };
+}
+
+function resolveTokensProjectRoot(tokensArg, targetAbs) {
+  if (!tokensArg) return null;
+  try {
+    const tokensAbs = resolve(tokensArg);
+    const tokensDir = existsSync(tokensAbs) && statSync(tokensAbs).isDirectory() ? tokensAbs : dirname(tokensAbs);
+    const tokensSymRoot = findSymlinkRoot(tokensDir);
+    const tokensRoot = tokensSymRoot ? findGitRoot(tokensSymRoot) || tokensSymRoot : findGitRoot(tokensDir) || tokensDir;
+    const relTok = relative(tokensRoot, targetAbs);
+    if (relTok !== ".." && !relTok.startsWith(`..${sep}`) && !isAbsolute(relTok)) {
+      return tokensRoot;
+    }
+  } catch {}
+  return null;
+}
+
 export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options = {}) {
   const abs = resolve(tokensArg);
   if (!existsSync(abs)) throw new Error(`Tokens target not found: ${abs}`);
@@ -3787,38 +3851,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
   const aliases = new Map();
   const fallbacks = new Map();
   const composites = new Map();
-  let lst;
-  try {
-    lst = lstatSync(abs);
-  } catch {
-    throw new Error(`Tokens target not found: ${abs}`);
-  }
-  let st;
-  try {
-    st = statSync(abs);
-  } catch {
-    if (lst.isSymbolicLink()) throw new Error(`Refusing symlink tokens target: ${abs}`);
-    throw new Error(`Tokens target not found: ${abs}`);
-  }
-  if (lst.isSymbolicLink() && !st.isDirectory()) {
-    throw new Error(`Refusing symlink tokens target: ${abs}`);
-  }
-  const absDir = st.isDirectory() ? abs : dirname(abs);
-  const symRoot = findSymlinkRoot(absDir);
-  if (lst.isSymbolicLink() || symRoot) {
-    const allowedRoot = findGitRoot(symRoot || dirname(abs)) || (symRoot || dirname(abs));
-    let realAbs = null;
-    let realAllowed = null;
-    try {
-      realAbs = (realpathSync.native || realpathSync)(abs);
-      realAllowed = (realpathSync.native || realpathSync)(allowedRoot);
-    } catch {
-      realAbs = null;
-    }
-    if (!realAbs || !realAllowed || !isWithinRoot(realAbs, realAllowed)) {
-      throw new Error(`Refusing symlink tokens target: ${abs}`);
-    }
-  }
+  const { st } = assertContainedTargetPath(abs, "tokens", { allowFileSymlink: false });
 
   const rawJsonEntries = [];
   const seenJsonFiles = new Set();
@@ -4077,12 +4110,22 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set(), options =
     scanDir(abs);
     if (rawJsonEntries.length === 0 && options?.fallbackTokenRoot) {
       const fbRoot = resolve(options.fallbackTokenRoot);
-      if (fbRoot !== abs && existsSync(fbRoot) && statSync(fbRoot).isDirectory()) {
-        scanDir(fbRoot, { jsonOnly: true });
-        if (rawJsonEntries.length === 0 && cssTexts.length === 0) {
-          for (const sub of ["tokens", "design-tokens"]) {
-            const subDir = join(fbRoot, sub);
-            if (existsSync(subDir) && statSync(subDir).isDirectory()) scanDir(subDir);
+      if (fbRoot !== abs) {
+        let fbOk = false;
+        try {
+          assertContainedTargetPath(fbRoot, "fallback tokens", { allowFile: false, extraAllowedRoots: [abs] });
+          fbOk = true;
+        } catch {}
+        if (fbOk) {
+          scanDir(fbRoot, { jsonOnly: true });
+          if (rawJsonEntries.length === 0 && cssTexts.length === 0) {
+            for (const sub of ["tokens", "design-tokens"]) {
+              const subDir = join(fbRoot, sub);
+              try {
+                assertContainedTargetPath(subDir, "fallback tokens", { allowFile: false, extraAllowedRoots: [fbRoot] });
+                scanDir(subDir);
+              } catch {}
+            }
           }
         }
       }
@@ -4613,10 +4656,15 @@ function isWithinRoot(candReal, baseReal) {
   return normC === normB || normC.startsWith(baseWithSep);
 }
 
-export function scanCodeConnect(codeConnectDir) {
+export function scanCodeConnect(codeConnectDir, options = {}) {
   if (!codeConnectDir) return null;
   const abs = resolve(codeConnectDir);
-  if (!existsSync(abs)) throw new Error(`Code Connect directory not found: ${abs}`);
+  let existsTarget = false;
+  try {
+    lstatSync(abs);
+    existsTarget = true;
+  } catch {}
+  if (!existsTarget) throw new Error(`Code Connect directory not found: ${abs}`);
   const skip = new Set([
     ".git",
     "node_modules",
@@ -4641,10 +4689,15 @@ export function scanCodeConnect(codeConnectDir) {
   const mappedComponents = new Set();
   let batchEntriesCount = 0;
 
-  let rootSt;
+  const extraAllowedRoots = [];
+  const tokRoot = resolveTokensProjectRoot(options?.tokensArg, abs);
+  if (tokRoot) extraAllowedRoots.push(tokRoot);
+  const { st: rootSt } = assertContainedTargetPath(abs, "Code Connect", {
+    allowFileSymlink: false,
+    extraAllowedRoots,
+  });
   let rootReal;
   try {
-    rootSt = statSync(abs);
     rootReal = realpathSync(abs);
   } catch {
     return {
@@ -5601,7 +5654,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const absFigma = resolve(figmaPath);
   const figma = loadFigmaVariables(absFigma);
   const defined = loadDefinedTokens(tokensArg, new Set([canonFsPath(absFigma)]), { fallbackTokenRoot });
-  const codeConnect = scanCodeConnect(codeConnectDir);
+  const codeConnect = scanCodeConnect(codeConnectDir, { tokensArg });
 
   let shippedSummary = null;
   const shippedVarsRaw = new Map();
@@ -6303,7 +6356,7 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     throw new Error("runtimePath is required for 2-vertex Defined <-> Shipped comparison.");
   }
   const defined = loadDefinedTokens(tokensArg, new Set(), { fallbackTokenRoot });
-  const codeConnect = scanCodeConnect(codeConnectDir);
+  const codeConnect = scanCodeConnect(codeConnectDir, { tokensArg });
   const rt = loadRuntimeReport(runtimePath);
   const { shippedVarsRaw, firstCheck } = buildShippedLookup(rt);
 
@@ -6957,9 +7010,18 @@ function main() {
       process.exit(2);
     }
   }
-  if (values["code-connect"] && (!existsSync(resolve(values["code-connect"])) || !statSync(resolve(values["code-connect"])).isDirectory())) {
-    console.error(`Error: Code Connect directory not found: ${escCtl(resolve(values["code-connect"]))}`);
-    process.exit(2);
+  if (values["code-connect"]) {
+    try {
+      const ccAbs = resolve(values["code-connect"]);
+      const tokRoot = resolveTokensProjectRoot(values.tokens, ccAbs);
+      assertContainedTargetPath(ccAbs, "Code Connect", {
+        allowFile: false,
+        extraAllowedRoots: tokRoot ? [tokRoot] : [],
+      });
+    } catch (err) {
+      console.error(`Error: ${safeErr(err)}`);
+      process.exit(2);
+    }
   }
   let outRootDirs = null;
   if (values.out !== undefined) {

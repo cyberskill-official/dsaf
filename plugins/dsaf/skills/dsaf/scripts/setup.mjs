@@ -60,11 +60,11 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
     return { configured: false, hasPre: false, hasPost: false };
   }
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { configured: false, hasPre: false, hasPost: false };
-  const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"']+)?["']?\s+hook\b/.test(s));
+  const isDsafCmd = (s) => typeof s === "string" && (s.includes("dsaf-hook.mjs") || /@cyberskill\/dsaf(?:@[^\s"'`]+)?["'`]?\s+hook\b/.test(s));
   if (agent === "cursor") {
     const hasLegacyMatch = (slotKey) =>
       Array.isArray(cfg?.hooks?.[slotKey]) &&
-      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.every((h) => isDsafCmd(h?.command)));
+      cfg.hooks[slotKey].some((entry) => Array.isArray(entry?.hooks) && entry.hooks.length > 0 && entry.hooks.every((h) => isDsafCmd(h?.command)));
     const hasLegacyPost = hasLegacyMatch("PostToolUse");
     const hasLegacyPre = hasLegacyMatch("PreToolUse");
     const postCmd = agentHookCommand("cursor", { trackLatest });

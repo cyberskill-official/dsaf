@@ -528,6 +528,208 @@ export function runSelfTest({
     assert.ok(performance.now() - tR41 < 500, "R-41: deeply nested cn(...) calls must scan linearly");
     assert.equal(r41Res.bucket, "interaction-affecting", "R-41: outer cn(...) must still extract inner 'flex' token");
 
+    // R2-03: Multi-line className={cn(...)} continuation lines extract quoted & conditional Tailwind utilities
+    {
+      const r203Diff = [
+        "diff --git a/src/Modal.tsx b/src/Modal.tsx",
+        "+++ b/src/Modal.tsx",
+        "@@ -1,4 +1,6 @@",
+        " export const Modal = ({ active }: { active: boolean }) => (",
+        "   <div className={cn(",
+        '     "px-4 py-2",',
+        '+    "fixed",',
+        '+    active && "hidden z-50",',
+        "   )} />",
+        " );",
+      ].join("\n");
+      const r203Res = classifyVisualDiff(r203Diff);
+      assert.equal(r203Res.bucket, "interaction-affecting", "R2-03: multi-line cn() quoted & conditional utilities must classify as interaction-affecting");
+      const twProps = r203Res.evidence.interactionProperties.map((p) => p.property);
+      assert.ok(twProps.includes("position") && twProps.includes("display") && twProps.includes("z-index"), `R2-03: missing expected properties: ${JSON.stringify(twProps)}`);
+
+      const r203Clean = [
+        "diff --git a/src/Modal.tsx b/src/Modal.tsx",
+        "+++ b/src/Modal.tsx",
+        "@@ -1,4 +1,5 @@",
+        " export const Modal = () => (",
+        "   <div className={cn(",
+        '     "px-4 py-2",',
+        '+    "text-sm bg-white",',
+        "   )} />",
+        " );",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r203Clean).bucket, "appearance-only", "R2-03 control: appearance-only multi-line cn() stays appearance-only");
+    }
+
+    // R2-12: JSX open-tag tracking across closing }, multi-line string/template props, and generic JSX tags
+    {
+      const r212CloseBrace = [
+        "diff --git a/src/Btn.tsx b/src/Btn.tsx",
+        "+++ b/src/Btn.tsx",
+        "@@ -1,5 +1,5 @@",
+        " <button",
+        "   style={{",
+        '     color: "red",',
+        "-  }}",
+        "+  }} disabled",
+        " />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r212CloseBrace).bucket, "interaction-affecting", "R2-12a: attr on closing }} line must be detected");
+
+      const r212TplProp = [
+        "diff --git a/src/Btn.tsx b/src/Btn.tsx",
+        "+++ b/src/Btn.tsx",
+        "@@ -1,5 +1,6 @@",
+        " <Button",
+        "   title={`multi",
+        "   line`}",
+        "+  disabled",
+        " />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r212TplProp).bucket, "interaction-affecting", "R2-12b: multi-line template prop must not trap braceDepth");
+
+      const r212QuotedFalsePos = [
+        "diff --git a/src/Btn.tsx b/src/Btn.tsx",
+        "+++ b/src/Btn.tsx",
+        "@@ -1,4 +1,4 @@",
+        " <Button",
+        '   title="This action is',
+        '-  enabled for now"',
+        '+  disabled for now"',
+        " />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r212QuotedFalsePos).bucket, "logic-only", "R2-12b control: word 'disabled' inside multi-line string prop must not false-positive");
+
+      const r212Generic = [
+        "diff --git a/src/Select.tsx b/src/Select.tsx",
+        "+++ b/src/Select.tsx",
+        "@@ -1 +1 @@",
+        "+<Select<User> disabled />",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r212Generic).bucket, "interaction-affecting", "R2-12c: generic JSX tag <Select<User> disabled /> must be detected");
+    }
+
+    // R2-13: StyleX CSS-property-named subblocks, Vanilla Extract style(...), css={{...}}, makeStyles(t => ({...}))
+    {
+      const r213Stylex = [
+        "diff --git a/src/sx.ts b/src/sx.ts",
+        "+++ b/src/sx.ts",
+        "@@ -1 +1 @@",
+        '+const s = stylex.create({ content: { pointerEvents: "none", cursor: "not-allowed" } });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r213Stylex).bucket, "interaction-affecting", "R2-13: stylex content subblock must recurse to extract pointer-events & cursor");
+
+      const r213Ve = [
+        "diff --git a/src/btn.css.ts b/src/btn.css.ts",
+        "+++ b/src/btn.css.ts",
+        "@@ -1 +1 @@",
+        '+export const btn = style({ pointerEvents: "none", cursor: "not-allowed" });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r213Ve).bucket, "interaction-affecting", "R2-13: single-line Vanilla Extract style({...}) must classify as interaction-affecting");
+
+      const r213CssProp = [
+        "diff --git a/src/Box.tsx b/src/Box.tsx",
+        "+++ b/src/Box.tsx",
+        "@@ -1 +1 @@",
+        '+export const B = () => <div css={{ pointerEvents: "none" }} />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r213CssProp).bucket, "interaction-affecting", "R2-13: css={{...}} prop must classify as interaction-affecting");
+
+      const r213MakeStyles = [
+        "diff --git a/src/hook.ts b/src/hook.ts",
+        "+++ b/src/hook.ts",
+        "@@ -1 +1 @@",
+        '+const useStyles = makeStyles((t) => ({ root: { pointerEvents: "none" } }));',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r213MakeStyles).bucket, "interaction-affecting", "R2-13: makeStyles((t) => ({...})) must classify as interaction-affecting");
+
+      const r213Control = [
+        "diff --git a/src/sx.ts b/src/sx.ts",
+        "+++ b/src/sx.ts",
+        "@@ -1 +1 @@",
+        '+const s = stylex.create({ root: { color: { default: "#111", ":hover": "#222" } } });',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r213Control).bucket, "appearance-only", "R2-13 control: StyleX conditional color remains appearance-only");
+    }
+
+    // R2-14: Nested css`...` inside multi-line styled.* must not clear outer styledTplStack
+    {
+      const r214Diff = [
+        "diff --git a/src/Card.tsx b/src/Card.tsx",
+        "+++ b/src/Card.tsx",
+        "@@ -1,6 +1,7 @@",
+        " const Card = styled.div`",
+        "   color: red;",
+        "   ${(p) => css`",
+        "     font-size: 14px;",
+        "   `}",
+        "+  .overlay { pointer-events: none; }",
+        " `;",
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r214Diff).bucket, "interaction-affecting", "R2-14: nested css`...` inside styled.div`...` must preserve CSS mode");
+    }
+
+    // R2-15: Linear O(N) scanning for deeply nested styled(...) and <A className={...}/>
+    {
+      const r215Styled = [
+        "diff --git a/src/Bomb.tsx b/src/Bomb.tsx",
+        "+++ b/src/Bomb.tsx",
+        "@@ -1 +1 @@",
+        `+export const X = ${"styled(".repeat(5000)}div${")".repeat(5000)};`,
+      ].join("\n");
+      const tSt = performance.now();
+      classifyVisualDiff(r215Styled);
+      assert.ok(performance.now() - tSt < 500, "R2-15: nested styled(...) calls must scan linearly");
+
+      const r215Attr = [
+        "diff --git a/src/AttrBomb.tsx b/src/AttrBomb.tsx",
+        "+++ b/src/AttrBomb.tsx",
+        "@@ -1 +1 @@",
+        `+export const A = ${"<A className={".repeat(3000)}"flex"${"}/>".repeat(3000)};`,
+      ].join("\n");
+      const tAt = performance.now();
+      const attrRes = classifyVisualDiff(r215Attr);
+      assert.ok(performance.now() - tAt < 500, "R2-15: nested className={...} must scan linearly");
+      assert.equal(attrRes.bucket, "interaction-affecting");
+    }
+
+    // R2-20, R2-21, R2-22: Tailwind [prop:val], Webkit*/Moz*/O* camelCase props, and escaped --target error
+    {
+      const r220Diff = [
+        "diff --git a/src/Tw.tsx b/src/Tw.tsx",
+        "+++ b/src/Tw.tsx",
+        "@@ -1 +1 @@",
+        '+export const T = () => <div className="[pointer-events:none] hover:[position:fixed]" />;',
+      ].join("\n");
+      const r220Res = classifyVisualDiff(r220Diff);
+      assert.equal(r220Res.bucket, "interaction-affecting", "R2-20: Tailwind arbitrary [prop:val] utilities must classify as interaction-affecting");
+      assert.ok(r220Res.evidence.interactionProperties.some((p) => p.property === "pointer-events"));
+      assert.ok(r220Res.evidence.interactionProperties.some((p) => p.property === "position"));
+
+      const r220Control = [
+        "diff --git a/src/Tw.tsx b/src/Tw.tsx",
+        "+++ b/src/Tw.tsx",
+        "@@ -1 +1 @@",
+        '+export const T = () => <div className="md:[color:#ff0000]" />;',
+      ].join("\n");
+      assert.equal(classifyVisualDiff(r220Control).bucket, "appearance-only", "R2-20 control: [color:#ff0000] remains appearance-only");
+
+      const r221Diff = [
+        "diff --git a/src/Pref.tsx b/src/Pref.tsx",
+        "+++ b/src/Pref.tsx",
+        "@@ -1 +1 @@",
+        '+export const P = () => <div style={{ WebkitUserSelect: "none", MozUserSelect: "none", OTransition: "none" }} />;',
+      ].join("\n");
+      const r221Res = classifyVisualDiff(r221Diff);
+      assert.equal(r221Res.bucket, "appearance-only", "R2-21: Webkit*/Moz*/O* JS style properties must be recognized");
+      assert.ok(r221Res.evidence.cssPropertyHits.some((h) => h.properties.includes("-webkit-user-select")));
+
+      const r222Res = spawnSync(process.execPath, [selfScript, "--target", join(scratch, "nope\n::error::pwn")], { encoding: "utf8" });
+      assert.equal(r222Res.status, 2);
+      assert.equal(r222Res.stderr.includes("\n::error::pwn"), false, "R2-22: --target error must escape newlines");
+      assert.ok(r222Res.stderr.includes("\\x0a::error::pwn"));
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

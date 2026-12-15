@@ -1992,7 +1992,7 @@ function main() {
 
   let snap;
   try {
-    snap = JSON.parse(readFileSync(snapPath, "utf8"));
+    snap = JSON.parse(readFileSync(snapPath, "utf8").replace(/^\uFEFF/, ""));
   } catch (err) {
     console.error(`Error: Invalid JSON in ${escCtl(snapPath)}: ${safeErr(err)}`);
     process.exit(2);

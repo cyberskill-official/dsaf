@@ -454,7 +454,24 @@ export function loadConfig(startDir, opts = {}) {
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
 export function loadEffectiveConfig(startDir, opts = {}) {
   const { configPath = null, containInRepo = false, fallbackDir = null } = opts ?? {};
-  const workspaceCfg = loadConfig(startDir) || (fallbackDir && fallbackDir !== startDir ? loadConfig(fallbackDir) : null);
+  const startCfg = loadConfig(startDir);
+  const fallbackCfg =
+    fallbackDir && !sameCanonPath(canonClosestRealpath(fallbackDir), canonClosestRealpath(startDir))
+      ? loadConfig(fallbackDir)
+      : null;
+  let workspaceCfg = startCfg || fallbackCfg;
+  if (
+    startCfg &&
+    fallbackCfg &&
+    !sameCanonPath(canonClosestRealpath(startCfg.path), canonClosestRealpath(fallbackCfg.path)) &&
+    Array.isArray(fallbackCfg.locked) &&
+    fallbackCfg.locked.length > 0
+  ) {
+    assertConfigRespectsLocks(startCfg, fallbackCfg, startCfg.path || "config");
+    const mergedLocked = [...new Set([...(startCfg.locked || []), ...fallbackCfg.locked])].sort();
+    const effWs = mergedLocked.length > (startCfg.locked?.length || 0) ? { ...startCfg, locked: mergedLocked } : startCfg;
+    workspaceCfg = withLockSources(effWs, startCfg, fallbackCfg);
+  }
   if (configPath !== undefined && configPath !== null) {
     if (typeof configPath !== "string" || !configPath.trim()) {
       throw new Error("Config path must be a non-empty string.");
@@ -1165,6 +1182,25 @@ function runSelfTest() {
     w("repo/vend-p2/dsaf.config.json", { vendored: ["extra/**"] });
     w("repo/vend-child/dsaf.config.json", { extends: ["../vend-p1", "../vend-p2"] });
     assert.throws(() => loadConfig(join(root, "repo/vend-child")), /"vendored" is locked/, "sibling parent cannot add vendored globs when locked by earlier parent");
+
+    // S2-18: scoped config under fallbackDir must enforce fallbackDir's locks and merge locked + lockSources
+    mkdirSync(join(root, "repo/s2-scope/sub"), { recursive: true });
+    w("repo/s2-scope/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
+    w("repo/s2-scope/sub/dsaf.config.json", { gateVendored: false });
+    assert.throws(
+      () => loadEffectiveConfig(join(root, "repo/s2-scope/sub"), { fallbackDir: join(root, "repo/s2-scope") }),
+      /"gateVendored" is locked/,
+      "S2-18: scoped sub-config bypassing root locked gateVendored must fail"
+    );
+    w("repo/s2-scope/sub/dsaf.config.json", { gateVendored: true, profile: "strict", locked: ["profile"] });
+    {
+      const rootCfg = loadConfig(join(root, "repo/s2-scope"));
+      const subEff = loadEffectiveConfig(join(root, "repo/s2-scope/sub"), { fallbackDir: join(root, "repo/s2-scope") });
+      assert.deepEqual(subEff.locked, ["gateVendored", "profile"], "S2-18: merged locked preserves both root and sub locks");
+      const subSources = lockSourcesOf(subEff);
+      assert.ok(subSources?.gateVendored?.includes(rootCfg.path), "S2-18: lockSources preserves fallbackDir lock source");
+      assert.ok(subSources?.profile?.includes(subEff.path), "S2-18: lockSources preserves scoped config lock source");
+    }
 
     if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
       const eaccesDir = join(root, "repo", "eacces-cfg");

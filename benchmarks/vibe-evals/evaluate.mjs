@@ -19,6 +19,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,6 +88,14 @@ function isWithinRoot(rootDir, candidatePath) {
   const ci = process.platform === "darwin" || process.platform === "win32";
   const rel = relative(ci ? realRoot.toLowerCase() : realRoot, ci ? realCand.toLowerCase() : realCand);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function readContainedJsonIfRegularFile(rootDir, filePath, label) {
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
+  if (!isWithinRoot(rootDir, filePath)) {
+    throw new Error(`Refusing ${label} symlink escaping root: ${filePath}`);
+  }
+  return JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
 }
 
 function roundTo(n, decimals = 1) {
@@ -945,8 +954,9 @@ function resolveCraftSnapshotForDir(variant, evalDir) {
   }
   for (const name of ["craft-snapshot.json", "snapshot.json"]) {
     const cand = join(evalDir, name);
-    if (existsSync(cand) && statSync(cand).isFile()) {
-      return { snapshot: JSON.parse(readFileSync(cand, "utf8")), source: "file" };
+    const snap = readContainedJsonIfRegularFile(evalDir, cand, "craft snapshot");
+    if (snap !== null) {
+      return { snapshot: snap, source: "file" };
     }
   }
   return { snapshot: deriveStaticCraftSnapshot(evalDir), source: "static-derived" };
@@ -1228,8 +1238,8 @@ function loadSuiteFromDir(suiteDir, promptsMap) {
   }
   for (const manifestName of ["suite.json", "pairs.json"]) {
     const mPath = join(absSuite, manifestName);
-    if (existsSync(mPath) && statSync(mPath).isFile()) {
-      const raw = JSON.parse(readFileSync(mPath, "utf8"));
+    const raw = readContainedJsonIfRegularFile(absSuite, mPath, "suite manifest");
+    if (raw !== null) {
       const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.pairs) ? raw.pairs : null;
       if (!arr || arr.length === 0) {
         throw new Error(`Invalid suite manifest in ${mPath}: expected non-empty array or { pairs: [] }.`);
@@ -1269,7 +1279,7 @@ function loadSuiteFromDir(suiteDir, promptsMap) {
       throw new Error(`Suite case symlink escapes suite root: ${ent.name}`);
     }
     const metaPath = join(caseDir, "meta.json");
-    const caseMeta = existsSync(metaPath) && statSync(metaPath).isFile() ? JSON.parse(readFileSync(metaPath, "utf8")) : {};
+    const caseMeta = readContainedJsonIfRegularFile(absSuite, metaPath, "suite metadata") || {};
     const promptMeta = promptsMap.get(ent.name) || {};
     pairs.push({
       id: ent.name,
@@ -1659,6 +1669,66 @@ function runSelfTest() {
     assert.equal(s98BadSuite.status, 2);
     assert.equal(s98BadSuite.stderr.includes("\x1b"), false, "S-98: stderr must escape ANSI in --suite error");
     assert.match(s98BadSuite.stderr, /\\x1b\[31m/);
+
+    // 8. S2-22: --suite must refuse symlinks escaping suite/variant root for suite.json, meta.json, and craft-snapshot.json
+    const s222Root = join(scratch, "s222-symlinks");
+    const s222Outside = join(s222Root, "outside");
+    mkdirSync(s222Outside, { recursive: true });
+    writeFileSync(
+      join(s222Outside, "leak-suite.json"),
+      JSON.stringify({ pairs: [{ id: "c-ext", baseline: { dir: "c1/baseline" }, hardened: { dir: "c1/hardened" } }] }),
+      "utf8"
+    );
+    writeFileSync(join(s222Outside, "leak-meta.json"), JSON.stringify({ rtl: true }), "utf8");
+    writeFileSync(
+      join(s222Outside, "leak-snap.json"),
+      JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] }),
+      "utf8"
+    );
+    const makePairDir = (suitePath) => {
+      mkdirSync(join(suitePath, "c1/baseline/src"), { recursive: true });
+      mkdirSync(join(suitePath, "c1/hardened/src"), { recursive: true });
+      writeFileSync(join(suitePath, "c1/baseline/src/card.css"), ".card { width: 100vw; color: #334155; }\n.card:focus { outline: none; }\n", "utf8");
+      writeFileSync(join(suitePath, "c1/hardened/tokens.css"), buildSemanticTokensCss(), "utf8");
+      writeFileSync(
+        join(suitePath, "c1/hardened/src/card.css"),
+        ".card { width: 100%; background: var(--color-canvas); color: var(--color-ink); border: 1px solid var(--color-border); padding: var(--space-md); }\n.card-sub { background: var(--color-surface); color: var(--color-ink-muted); }\n.card-btn { background: var(--color-primary); color: var(--color-on-primary); }\n.card-btn:not(:disabled):hover { background: var(--color-primary-hover); }\n.card-btn:disabled { background: var(--color-primary-disabled); }\n.card-btn:focus-visible { outline: 2px solid var(--color-focus-ring); }\n.card-err { color: var(--color-error); }\n",
+        "utf8"
+      );
+    };
+    let s222SymMade = false;
+    const s222ManifestSuite = join(s222Root, "suite-manifest-link");
+    const s222MetaSuite = join(s222Root, "suite-meta-link");
+    const s222SnapSuite = join(s222Root, "suite-snap-link");
+    makePairDir(s222ManifestSuite);
+    makePairDir(s222MetaSuite);
+    makePairDir(s222SnapSuite);
+    try {
+      symlinkSync(join(s222Outside, "leak-suite.json"), join(s222ManifestSuite, "suite.json"));
+      symlinkSync(join(s222Outside, "leak-meta.json"), join(s222MetaSuite, "c1/meta.json"));
+      symlinkSync(join(s222Outside, "leak-snap.json"), join(s222SnapSuite, "c1/baseline/craft-snapshot.json"));
+      s222SymMade = true;
+    } catch {}
+    if (s222SymMade) {
+      for (const badSuite of [s222ManifestSuite, s222MetaSuite, s222SnapSuite]) {
+        const res = spawnSync(process.execPath, [selfScript, "--suite", badSuite, "--json"], { encoding: "utf8" });
+        assert.equal(res.status, 2, `S2-22: escaping symlink in ${badSuite} must exit 2, got ${res.status}`);
+        assert.match(res.stderr, /Refusing .* symlink escaping/i);
+      }
+
+      const s222CleanSuite = join(s222Root, "suite-clean-inroot");
+      makePairDir(s222CleanSuite);
+      mkdirSync(join(s222CleanSuite, "shared"), { recursive: true });
+      mkdirSync(join(s222CleanSuite, "c1/baseline/snaps"), { recursive: true });
+      writeFileSync(join(s222CleanSuite, "shared/meta.json"), JSON.stringify({ surfaceMode: "Operate" }), "utf8");
+      writeFileSync(join(s222CleanSuite, "c1/baseline/snaps/snap.json"), JSON.stringify({ colors: [] }), "utf8");
+      symlinkSync(join(s222CleanSuite, "shared/meta.json"), join(s222CleanSuite, "c1/meta.json"));
+      symlinkSync(join(s222CleanSuite, "c1/baseline/snaps/snap.json"), join(s222CleanSuite, "c1/baseline/craft-snapshot.json"));
+      const cleanRes = spawnSync(process.execPath, [selfScript, "--suite", s222CleanSuite, "--json"], { encoding: "utf8" });
+      assert.equal(cleanRes.status, 0, `S2-22 control: in-suite symlinks must succeed: ${cleanRes.stderr}`);
+      const cleanParsed = JSON.parse(cleanRes.stdout);
+      assert.equal(cleanParsed.pairs[0].baseline.craft.snapshotSource, "file");
+    }
 
     console.log(
       `VIBE_EVALS_SELF_TEST_PASSED (v${VIBE_EVALS_VERSION}: ${report.summary.totalPairs} pairs, hardenedFloor=0, baselineFloor=${report.summary.baseline.floor}, baselineReflex=${report.summary.baseline.reflex}, slopDelta=-${report.summary.deltas.slopScoreReduction})`

@@ -5878,6 +5878,59 @@ spacing:
         assert.equal(s94Ok.status, 0, `S-94 control: valid CLI invocation must succeed, stderr=${s94Ok.stderr}`);
         assert.equal(JSON.parse(s94Ok.stdout).summary.matchedCount, 1);
       }
+
+      // Round 2 Audit Fix S2-21: scanCodeConnect, CLI --code-connect, and fallbackTokenRoot symlink containment
+      {
+        const s221Self = fileURLToPath(FIGMA_DIFF_MODULE_URL);
+        const s221Root = join(scratch, "s221-symlinks");
+        const s221Out = join(s221Root, "outside");
+        const s221Proj = join(s221Root, "proj");
+        const s221Repo = join(s221Root, "repo");
+        mkdirSync(s221Out, { recursive: true });
+        mkdirSync(s221Proj, { recursive: true });
+        mkdirSync(join(s221Repo, ".git"), { recursive: true });
+        mkdirSync(join(s221Repo, "sub"), { recursive: true });
+        mkdirSync(join(s221Repo, "shared-cc"), { recursive: true });
+        mkdirSync(join(s221Repo, "tok-sub"), { recursive: true });
+
+        writeFileSync(join(s221Out, "Secret.figma.tsx"), 'figma.connect(SecretComp, "https://figma.com/file/abc", {});\n');
+        writeFileSync(join(s221Out, "leak.tokens.json"), JSON.stringify({ color: { leak: { $type: "color", $value: "#ff0000" } } }));
+        writeFileSync(join(s221Repo, "shared-cc/InRepo.figma.tsx"), 'figma.connect(InRepoComp, "https://figma.com/file/abc", {});\n');
+        writeFileSync(join(s221Repo, "tokens.json"), JSON.stringify({ color: { ok: { $type: "color", $value: "#1d4ed8" } } }));
+        writeFileSync(join(s221Repo, "figma.json"), JSON.stringify({ "color.ok": "#1d4ed8" }));
+
+        let s221SymMade = false;
+        try {
+          symlinkSync(s221Out, join(s221Proj, "cc-link"));
+          symlinkSync(s221Out, join(s221Repo, "sub/cc-out"));
+          symlinkSync(join(s221Out, "Secret.figma.tsx"), join(s221Repo, "sub/Alias.figma.tsx"));
+          symlinkSync(join(s221Repo, "shared-cc"), join(s221Repo, "sub/cc-in"));
+          symlinkSync(s221Out, join(s221Proj, "fb-link"));
+          s221SymMade = true;
+        } catch {}
+        if (s221SymMade) {
+          assert.throws(() => scanCodeConnect(join(s221Proj, "cc-link")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside proj must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/cc-out")), /Refusing symlink Code Connect target/, "S2-21: escaping dir symlink outside git root must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/Alias.figma.tsx")), /Refusing symlink Code Connect target/, "S2-21: single-file symlink must be refused");
+          assert.throws(() => scanCodeConnect(join(s221Repo, "sub/cc-out/Secret.figma.tsx")), /Refusing symlink Code Connect target/, "S2-21: nested ancestor symlink outside git root must be refused");
+
+          const cliEsc = spawnSync(
+            process.execPath,
+            [s221Self, "--tokens", join(s221Repo, "tokens.json"), "--figma", join(s221Repo, "figma.json"), "--code-connect", join(s221Proj, "cc-link"), "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(cliEsc.status, 2, `S2-21: CLI --code-connect escaping symlink must exit 2: ${cliEsc.stderr}`);
+
+          const inRepoRes = scanCodeConnect(join(s221Repo, "sub/cc-in"));
+          assert.deepEqual(inRepoRes.mappedComponents, ["InRepoComp"], "S2-21 control: in-repo symlink inside git root must succeed");
+
+          const fbEsc = loadDefinedTokens(join(s221Repo, "tok-sub"), new Set(), { fallbackTokenRoot: join(s221Proj, "fb-link") });
+          assert.equal(fbEsc.has("color.leak"), false, "S2-21: escaping fallbackTokenRoot symlink must not leak out-of-root tokens");
+
+          const fbClean = loadDefinedTokens(join(s221Repo, "tok-sub"), new Set(), { fallbackTokenRoot: s221Repo });
+          assert.equal(fbClean.get("color.ok"), "#1d4ed8", "S2-21 control: real fallbackTokenRoot must still load tokens");
+        }
+      }
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3/4-vertex shipped + Code Connect v2 + DESIGN.md)");

@@ -1641,6 +1641,18 @@ export async function runMcpSelfTest({
       const r07WithScopeJson = JSON.parse(r07WithScope.result.content[0].text);
       assert.equal(r07WithScopeJson.ciFindings.counts.reflex, 0, "R-07: scoped dsaf_tokens must demote vendored files without double-prefixing scope");
       assert.ok(r07WithScopeJson.ciFindings.active.every((f) => f.tier === "finish"));
+
+      // R2-09: dsaf_tokens must respect gateVendored: true and keep vendored findings at Reflex
+      const r209Gated = await dispatch({
+        jsonrpc: "2.0",
+        id: 8003,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: vendRepo, profile: "strict", gateVendored: true } },
+      });
+      assert.equal(r209Gated.result.isError, false);
+      const r209GatedJson = JSON.parse(r209Gated.result.content[0].text);
+      assert.ok(r209GatedJson.ciFindings.counts.reflex >= 1, "R2-09: gateVendored:true must keep vendored finding at reflex");
+      assert.equal(r209GatedJson.ciFindings.counts.finish, 0, "R2-09: gateVendored:true must not demote vendored finding to finish");
     }
 
     // R-08 & R-31: stdio EPIPE does not crash, and stdin EOF flushes trailing NDJSON or reports truncated Content-Length
@@ -1817,6 +1829,102 @@ export async function runMcpSelfTest({
       });
       assert.equal(r30Res.result.isError, true, "R-30: internal symlink under realRoot must be caught even when target is symlinked workspace root");
       assert.match(r30Res.result.content[0].text, /symlink/i);
+    }
+
+    // R2-02: resolveMcpGatePolicy syncs customRules for loadWaivers across all 6 gate-policy tools and isolates repos
+    {
+      const r202A = join(scratch, "r202-repo-a");
+      const r202B = join(scratch, "r202-repo-b");
+      mkdirSync(join(r202A, ".dsaf"), { recursive: true });
+      mkdirSync(join(r202A, "src"), { recursive: true });
+      mkdirSync(join(r202B, ".dsaf"), { recursive: true });
+      mkdirSync(join(r202B, "src"), { recursive: true });
+      writeFileSync(join(r202A, "package.json"), '{"name":"r202-a"}\n', "utf8");
+      writeFileSync(join(r202B, "package.json"), '{"name":"r202-b"}\n', "utf8");
+      writeFileSync(
+        join(r202A, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            {
+              id: "custom/no-red-color",
+              message: "Literal red is banned.",
+              level: "warn",
+              declaration: { property: "color", value: "red" },
+            },
+          ],
+        }),
+        "utf8"
+      );
+      const waiverDoc = JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/no-red-color",
+            files: ["src/**"],
+            owner: "@design-sys",
+            reason: "Legacy gradient migration scheduled in Q3 cleanup",
+          },
+        ],
+      });
+      writeFileSync(join(r202A, ".dsaf/waivers.json"), waiverDoc, "utf8");
+      writeFileSync(join(r202B, ".dsaf/waivers.json"), waiverDoc, "utf8");
+      writeFileSync(join(r202A, "src/card.css"), ".card { color: red; }\n", "utf8");
+      writeFileSync(join(r202B, "src/card.css"), ".card { color: red; }\n", "utf8");
+
+      for (const [toolName, extraArgs] of [
+        ["dsaf_hook_check", { tier: "all" }],
+        ["dsaf_tokens", {}],
+        ["dsaf_doctor", { offline: true }],
+        ["dsaf_audit", {}],
+        ["dsaf_fix_preview", {}],
+        ["dsaf_adoption", {}],
+      ]) {
+        const resA = await dispatch({
+          jsonrpc: "2.0",
+          id: 8040,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: r202A, ...extraArgs } },
+        });
+        assert.equal(resA.result.isError, false, `R2-02: ${toolName} on repoA with custom rule waiver must succeed: ${resA.result.content[0].text}`);
+      }
+
+      const resB = await dispatch({
+        jsonrpc: "2.0",
+        id: 8041,
+        method: "tools/call",
+        params: { name: "dsaf_hook_check", arguments: { target: r202B } },
+      });
+      assert.equal(resB.result.isError, true, "R2-02: repoB without customRules must not accept repoA's stale custom/no-red-color");
+      assert.match(resB.result.content[0].text, /unknown rule id "custom\/no-red-color"/i);
+    }
+
+    // R2-11 & R2-17: installMcpConfig validates npx-prefix dir in dryRun and CLI install escapes control chars
+    {
+      const r211NpxDir = join(scratch, "_npx", "pkg", "bin");
+      mkdirSync(r211NpxDir, { recursive: true });
+      const r211NpxBin = join(r211NpxDir, "dsaf.mjs");
+      writeFileSync(r211NpxBin, "#!/usr/bin/env node\n", "utf8");
+
+      const r211BadHome = join(scratch, "r211-bad-home");
+      mkdirSync(join(r211BadHome, ".dsaf"), { recursive: true });
+      writeFileSync(join(r211BadHome, ".dsaf", "npx"), "not-a-dir", "utf8");
+      assert.throws(
+        () => installMcpConfig({ agent: "claude", scope: "user", home: r211BadHome, dryRun: true, dsafBin: r211NpxBin }),
+        /Refusing unsafe npx --prefix directory/i,
+        "R2-11: dryRun installMcpConfig must still validate npx --prefix directory"
+      );
+
+      const r211GoodHome = join(scratch, "r211-good-home");
+      mkdirSync(r211GoodHome, { recursive: true });
+      const dryGood = installMcpConfig({ agent: "claude", scope: "user", home: r211GoodHome, dryRun: true, dsafBin: r211NpxBin });
+      assert.equal(dryGood[0].launch, "npx-prefix");
+      assert.equal(existsSync(join(r211GoodHome, ".dsaf", "npx")), false, "R2-11 control: dryRun must not create .dsaf/npx");
+
+      const r217Dir = join(scratch, "r217-bad\x1b[31m\n::error::pwn");
+      const r217Res = spawnSync(process.execPath, [mcpServerFile, "install", "--dir", r217Dir, "--dry-run"], { encoding: "utf8" });
+      assert.equal(r217Res.status, 0, `R2-17: install --dry-run failed: ${r217Res.stderr}`);
+      assert.equal(r217Res.stdout.includes("\x1b["), false, "R2-17: stdout must escape ANSI ESC sequences");
+      assert.equal(r217Res.stdout.includes("\n::error::pwn"), false, "R2-17: stdout must escape embedded newlines");
+      assert.ok(r217Res.stdout.includes("\\x1b[31m\\x0a::error::pwn"), `R2-17: expected escaped path in stdout: ${r217Res.stdout}`);
     }
 
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");

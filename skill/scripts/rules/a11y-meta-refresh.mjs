@@ -38,7 +38,11 @@ export default defineRule({
     const guardChain = (node) => {
       const out = [];
       for (let cur = node; cur; cur = cur.parent) {
-        if (cur.branchGuard) out.push(cur.branchGuard);
+        if (Array.isArray(cur.branchGuards)) {
+          for (let i = cur.branchGuards.length - 1; i >= 0; i--) out.push(cur.branchGuards[i]);
+        } else if (cur.branchGuard) {
+          out.push(cur.branchGuard);
+        }
       }
       return out;
     };

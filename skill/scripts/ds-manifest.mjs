@@ -300,7 +300,7 @@ function safeReadJsonWithinRoot(rootAbs, rootReal, relOrAbs) {
   const txt = safeReadTextWithinRoot(rootAbs, rootReal, relOrAbs);
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    return JSON.parse(txt.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
@@ -1487,7 +1487,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 5_000_000) return null;
           const fpReal = (realpathSync.native || realpathSync)(fp);
           if (!isWithinRootDir(rootReal, fpReal)) return null;
-          return JSON.parse(readFileSync(fpReal, "utf8"));
+          return JSON.parse(readFileSync(fpReal, "utf8").replace(/^\uFEFF/, ""));
         } catch {
           return null;
         }

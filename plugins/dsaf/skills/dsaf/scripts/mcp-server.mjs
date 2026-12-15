@@ -363,9 +363,10 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }] = await Promise.all([
+  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { loadEffectiveConfig }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
+    import("./custom-rules.mjs"),
   ]);
   if (rawProfile !== undefined) assertGateProfile(rawProfile);
   let cfg = null;
@@ -385,7 +386,11 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
       containInRepo: true,
       fallbackDir: cfgDir,
     });
-    waivers = loadWaivers(lookupDir) || (lookupDir !== cfgDir ? loadWaivers(cfgDir) : null);
+    syncCustomRules(cfg ?? null);
+    const waiverOpts = cfg ? { config: cfg } : undefined;
+    waivers = loadWaivers(lookupDir, waiverOpts) || (lookupDir !== cfgDir ? loadWaivers(cfgDir, waiverOpts) : null);
+  } else {
+    syncCustomRules(null);
   }
   if (cfg?.locked?.includes("profile") && rawProfile !== undefined && rawProfile !== cfg.profile) {
     throw new Error(`'profile' is locked to '${cfg.profile ?? "unset"}' by ${cfg.path || "config"}`);
@@ -431,17 +436,14 @@ async function executeTool(name, args = {}) {
       const reportUnusedIgnores = optBool(args, "reportUnusedIgnores");
       const { cfg, waivers, profile, ruleSet, maxFileSize, reqGateVendored } = await resolveMcpGatePolicy(absTarget, args, { allowNonDir: true, scope: rawScope });
       let normScope;
-      let scopedTarget = absTarget;
       if (rawScope !== undefined) {
         if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
           throw new Error(`Target must be a directory when 'scope' is specified: ${absTarget}`);
         }
         const { resolveScopedDir } = await import("./audit-pipeline.mjs");
-        const scRes = resolveScopedDir(absTarget, rawScope);
-        normScope = scRes.normScope;
-        scopedTarget = scRes.scopedDir;
+        normScope = resolveScopedDir(absTarget, rawScope).normScope;
       }
-      const [{ scanTarget }, { applyVendoredDemotion, portableTargetPath }] = await Promise.all([
+      const [{ scanTarget }, { portableTargetPath }] = await Promise.all([
         import("./audit-tokens.mjs"),
         import("./ci-report.mjs"),
       ]);
@@ -454,36 +456,9 @@ async function executeTool(name, args = {}) {
         waivers,
         profile,
         ruleSet,
+        ...(reqGateVendored !== undefined ? { gateVendored: reqGateVendored } : {}),
         ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
       });
-      const gateVendored = reqGateVendored !== undefined ? reqGateVendored : cfg?.gateVendored === true;
-      if (!gateVendored && tokRes?.ciFindings?.active?.length > 0 && existsSync(scopedTarget)) {
-        const { checkTarget } = await import("./dsaf-hook.mjs");
-        const vendDetect = checkTarget(scopedTarget, {
-          tier: "all",
-          vendoredDetectOnly: true,
-          gateVendored: false,
-          config: cfg,
-          configBaseDir: absTarget,
-          ...(maxFileSize !== undefined ? { maxFileBytes: maxFileSize } : {}),
-        });
-        if (vendDetect?.vendoredFiles?.size > 0) {
-          const vendMap = new Map();
-          for (const [k, v] of vendDetect.vendoredFiles) {
-            vendMap.set(k, { ...v, path: k });
-          }
-          const demoted = applyVendoredDemotion(tokRes.ciFindings.active, vendMap, { config: cfg }).findings;
-          tokRes.ciFindings.active = demoted;
-          if (tokRes.ciFindings.counts) {
-            tokRes.ciFindings.counts = {
-              ...tokRes.ciFindings.counts,
-              floor: demoted.filter((f) => f.tier === "floor").length,
-              reflex: demoted.filter((f) => f.tier === "reflex").length,
-              finish: demoted.filter((f) => f.tier === "finish").length,
-            };
-          }
-        }
-      }
       return { ...tokRes, target: portableTargetPath(tokRes.target) };
     }
     case "dsaf_doctor": {
@@ -3200,36 +3175,42 @@ export function installMcpConfig(opts = {}) {
     planned.push({ t, merged });
   }
   const results = [];
-  const ensureSafePrefixDir = (dirPath) => {
+  const ensureSafePrefixDir = (dirPath, create = true) => {
     try {
       const st = lstatSync(dirPath);
       if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
       }
     } catch (err) {
+      if (err?.code === "ENOTDIR") {
+        throw new Error(`Refusing unsafe npx --prefix directory: ${dirPath}`);
+      }
       if (err?.code !== "ENOENT") throw err;
       const parent = dirname(dirPath);
       if (parent !== dirPath) {
         try {
           const pSt = lstatSync(parent);
           if (pSt.isSymbolicLink()) throw new Error(`Refusing symlinked parent for npx --prefix directory: ${parent}`);
+          if (!pSt.isDirectory()) throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
         } catch (pErr) {
+          if (pErr?.code === "ENOTDIR") throw new Error(`Refusing unsafe npx --prefix parent directory: ${parent}`);
           if (pErr?.code !== "ENOENT") throw pErr;
         }
       }
     }
-    mkdirSync(dirPath, { recursive: true });
+    if (create) mkdirSync(dirPath, { recursive: true });
   };
+  if (prefixDir && planned.some(({ t }) => t.scope === "user" && userLaunch === "npx-prefix")) {
+    ensureSafePrefixDir(prefixDir, !opts.dryRun);
+  }
   for (const { t, merged, toml } of planned) {
     const launch = t.scope === "user" ? userLaunch : null;
     if (!opts.dryRun && toml) {
-      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir);
       if (toml.changed) {
         mkdirSync(dirname(t.path), { recursive: true });
         writeConfigTextAtomic(t.path, toml.text, t.scope === "project" ? projectRoot : null);
       }
     } else if (!opts.dryRun) {
-      if (launch === "npx-prefix") ensureSafePrefixDir(prefixDir); // npx fails with ENOENT when the --prefix directory is missing
       mkdirSync(dirname(t.path), { recursive: true });
       writeConfigTextAtomic(t.path, JSON.stringify(merged, null, 2) + "\n", t.scope === "project" ? projectRoot : null, 0o666);
     }
@@ -3476,9 +3457,10 @@ if (isEntrypoint) {
         if (values.json) {
           process.stdout.write(JSON.stringify({ schema: "dsaf-mcp-install/1", results }, null, 2) + "\n");
         } else {
+          const { escCtl } = await import("./term-safe.mjs");
           for (const r of results) {
-            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${r.agent}/${r.scope}) -> ${r.path}${r.unchanged ? " (already up to date)" : ""}`);
-            for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${st.path}. ${st.fix}`);
+            console.log(`${r.dryRun ? "[DRY-RUN] " : ""}Configured DSAF MCP (${escCtl(r.agent)}/${escCtl(r.scope)}) -> ${escCtl(r.path)}${r.unchanged ? " (already up to date)" : ""}`);
+            for (const st of r.stale || []) console.log(`Note: stale DSAF MCP entry in ${escCtl(st.path)}. ${escCtl(st.fix)}`);
           }
           if (results.some((r) => r.launch === "npx-prefix")) {
             console.log("Note: dsaf is running from npx or a temp directory, so the user-scope entry starts it through npx. Install it (`npm i -g @cyberskill/dsaf`, or as a devDependency), then re-run this command to get an entry that starts the installed copy by path.");

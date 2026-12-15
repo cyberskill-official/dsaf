@@ -547,6 +547,27 @@ colors:
       assert.equal(s96LargeCli.status, 0);
       assert.ok(s96LargeCli.stdout.length > 65536, "S-96: large JSON output fixture must exceed pipe buffer");
       assert.equal(JSON.parse(s96LargeCli.stdout).typographyCraft?.counts?.tightLeading, 450, "S-96: stdout must flush completely");
+
+      // S2-27: CLI accepts UTF-8 BOM-prefixed snapshot JSON
+      const s227BomFailSnap = join(scratch, "s227-bom-fail.json");
+      writeFileSync(
+        s227BomFailSnap,
+        "\uFEFF" + JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] }),
+        "utf8"
+      );
+      const s227FailCli = spawnSync(process.execPath, [selfScript, s227BomFailSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s227FailCli.status, 0, `S2-27: BOM snapshot CLI must succeed: ${s227FailCli.stderr}`);
+      assert.equal(JSON.parse(s227FailCli.stdout).grayOnColor.violations.length, 1, "S2-27: BOM snapshot must still detect gray-on-color violation");
+
+      const s227BomCleanSnap = join(scratch, "s227-bom-clean.json");
+      writeFileSync(
+        s227BomCleanSnap,
+        "\uFEFF" + JSON.stringify({ colors: [{ label: "ok", fg: "#ffffff", bg: "#1d4ed8" }] }),
+        "utf8"
+      );
+      const s227CleanCli = spawnSync(process.execPath, [selfScript, s227BomCleanSnap, "--json"], { encoding: "utf8" });
+      assert.equal(s227CleanCli.status, 0, `S2-27 control: clean BOM snapshot CLI must succeed: ${s227CleanCli.stderr}`);
+      assert.equal(JSON.parse(s227CleanCli.stdout).grayOnColor.violations.length, 0);
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

@@ -6003,7 +6003,7 @@ export const Logo = () => (
       const cssStackRun = runGate(cssStackChecker, r1CssStackDir);
       assert.equal(cssStackRun.status, 0, `#19-11d: @apply arbitrary color must be masked from styleColors under --stack css: ${cssStackRun.stdout}`);
 
-      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+      if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
         const r1Unreadable = join(scratch, "r1-eacces");
         mkdirSync(r1Unreadable, { recursive: true });
         const unrdFile = join(r1Unreadable, "locked.css");
@@ -6016,6 +6016,110 @@ export const Logo = () => (
         } finally {
           chmodSync(unrdFile, 0o644);
         }
+
+        // C2-14: unreadable subdirectory must fail closed with exit 2 (not exit 0)
+        const r2UnreadableDir = join(scratch, "r2-eacces-dir");
+        const r2LockedSub = join(r2UnreadableDir, "locked-sub");
+        mkdirSync(r2LockedSub, { recursive: true });
+        writeFileSync(join(r2LockedSub, "bad.css"), ".a { color: #ff00aa; }\n");
+        chmodSync(r2LockedSub, 0o000);
+        try {
+          const dirErrRun = runGate(checker, r2UnreadableDir);
+          assert.equal(dirErrRun.status, 2, `C2-14: unreadable directory must exit 2: ${dirErrRun.stdout}\n${dirErrRun.stderr}`);
+          assert.match(dirErrRun.stderr, /Failed to read directory/);
+        } finally {
+          chmodSync(r2LockedSub, 0o755);
+        }
+        const dirOkRun = runGate(checker, r2UnreadableDir);
+        assert.equal(dirOkRun.status, 1, "C2-14 control: restored readable subdir reveals bad.css");
+      }
+
+      // C2-01: .mdx regex-literal skipping & template ${...} nesting in projectMdxAsAstro
+      {
+        const r2MdxDir = join(scratch, "r2-mdx-regex");
+        const r2MdxOut = join(scratch, "r2-mdx-out");
+        mkdirSync(r2MdxDir, { recursive: true });
+        mkdirSync(r2MdxOut, { recursive: true });
+        const [mdxChecker] = generateGuardrails({ targetDir: r2MdxDir, outDir: r2MdxOut, stack: "react" });
+        writeFileSync(join(r2MdxDir, "Doc.mdx"), 'export const re = /`/;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r2MdxDir, "Cmt.mdx"), 'export const x = `a ${/* ` */ 1}`;\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(r2MdxDir, "Doc3.mdx"), '<Widget re={/["}]/} style={{ color: "#ff00aa" }} />\n<div style={{ color: "#123456" }} />\n');
+        const r2MdxFail = runGate(mdxChecker, r2MdxDir);
+        assert.equal(r2MdxFail.status, 1, `C2-01: .mdx files with regex/template traps must fail: ${r2MdxFail.stdout}`);
+        assert.match(r2MdxFail.stdout, /styleColors=4 \(max 0\)/, `C2-01: expected all 4 style colors across Doc/Cmt/Doc3: ${r2MdxFail.stdout}`);
+        const r2MdxClean = join(scratch, "r2-mdx-clean");
+        mkdirSync(r2MdxClean, { recursive: true });
+        writeFileSync(join(r2MdxClean, "Clean.mdx"), 'export const re = /`/;\nexport const x = `a ${/* ` */ 1}`;\n\n<div className="text-fg" />\n');
+        assert.equal(runGate(mdxChecker, r2MdxClean).status, 0, "C2-01 clean control: clean .mdx with regex/template must pass");
+      }
+
+      // C2-02: --plugin normalizes case-variant & mode-prefixed DESIGN.md palette keys before contrast check
+      {
+        for (const [tag, yamlColors] of [
+          ["case", '  Canvas: "#000000"\n  Ink: "#000000"'],
+          ["light-prefix", '  light-ink: "#ffffff"\n  light-canvas: "#ffffff"'],
+          ["dark-case", '  dark:\n    Canvas: "#ffffff"\n    Ink: "#ffffff"'],
+        ]) {
+          const r2PlugRepo = join(scratch, `r2-plug-${tag}`);
+          const r2PlugOut = join(scratch, `r2-plug-out-${tag}`);
+          mkdirSync(r2PlugRepo, { recursive: true });
+          writeFileSync(join(r2PlugRepo, "DESIGN.md"), `---\nname: Demo\ncolors:\n${yamlColors}\n---\n\n# Demo\n`);
+          const plugFiles = generateGuardrails({ targetDir: r2PlugRepo, outDir: r2PlugOut, plugin: true });
+          const dmOut = plugFiles.find((p) => p.endsWith("DESIGN.md"));
+          assert.ok(dmOut, `C2-02 (${tag}): plugin must emit DESIGN.md`);
+          const dmRes = auditDesignMd(dmOut, { skipExternalRefs: true });
+          assert.equal(dmRes.summary.contrastFailures, 0, `C2-02 (${tag}): emitted DESIGN.md must have 0 contrastFailures, got ${dmRes.summary.contrastFailures}: ${JSON.stringify(dmRes.findings)}`);
+        }
+        const r2PlugGood = join(scratch, "r2-plug-good");
+        const r2PlugGoodOut = join(scratch, "r2-plug-good-out");
+        mkdirSync(r2PlugGood, { recursive: true });
+        writeFileSync(join(r2PlugGood, "DESIGN.md"), '---\nname: Good\ncolors:\n  Canvas: "#ffffff"\n  Ink: "#0f172a"\n  light-primary: "#1e40af"\n---\n\n# Good\n');
+        const goodFiles = generateGuardrails({ targetDir: r2PlugGood, outDir: r2PlugGoodOut, plugin: true });
+        const goodDm = goodFiles.find((p) => p.endsWith("DESIGN.md"));
+        const goodDmRes = auditDesignMd(goodDm, { skipExternalRefs: true });
+        assert.equal(goodDmRes.summary.contrastFailures, 0, "C2-02 clean control: valid case/light-prefixed palette emits 0 contrastFailures");
+        assert.match(readFileSync(goodDm, "utf8"), /primary:\s*"#1e40af"/i, "C2-02 clean control: valid light-primary is preserved");
+      }
+
+      // C2-13: .mjs and .cjs files participate in markup/style/waiver scanning under react/tailwind
+      {
+        const r2MjsDir = join(scratch, "r2-mjs-cjs");
+        const r2MjsOut = join(scratch, "r2-mjs-cjs-out");
+        mkdirSync(r2MjsDir, { recursive: true });
+        mkdirSync(r2MjsOut, { recursive: true });
+        const [reactChecker] = generateGuardrails({ targetDir: r2MjsDir, outDir: r2MjsOut, stack: "react" });
+        writeFileSync(join(r2MjsDir, "Card.mjs"), 'export const Card = () => <div className="bg-[#123456]" style={{ color: "#ff00aa" }} />;\n');
+        writeFileSync(join(r2MjsDir, "Box.cjs"), 'module.exports = () => <div className="bg-[#123456]" style={{ color: "#ff00aa" }} />;\n');
+        const mjsFail = runGate(reactChecker, r2MjsDir);
+        assert.equal(mjsFail.status, 1, `C2-13: .mjs and .cjs JSX drift must fail: ${mjsFail.stdout}`);
+        assert.match(mjsFail.stdout, /styleColors=2 \(max 0\).*twArbitrary=2 \(max 0\)/, `C2-13: expected 2 styleColors & 2 twArbitrary: ${mjsFail.stdout}`);
+        const r2MjsClean = join(scratch, "r2-mjs-clean");
+        mkdirSync(r2MjsClean, { recursive: true });
+        writeFileSync(join(r2MjsClean, "Clean.mjs"), "export const Clean = () => <div title=\"don't\" className=\"text-fg\" />;\n");
+        assert.equal(runGate(reactChecker, r2MjsClean).status, 0, "C2-13 clean control: .mjs apostrophe & tokenized classes must pass");
+      }
+
+      // C2-23 & C2-24: CRLF DESIGN.md in llms-full.txt has no \x0d, and case-colliding --llms-txt --llms-full --out rejects on darwin/win32
+      {
+        const r2LlmsDir = join(scratch, "r2-llms-crlf");
+        mkdirSync(r2LlmsDir, { recursive: true });
+        writeFileSync(join(r2LlmsDir, "DESIGN.md"), "---\r\nname: Demo\r\n---\r\n\r\n# Demo\r\n\r\nBody line\r\n");
+        const crlfFullOut = join(scratch, "r2-llms-full-crlf.txt");
+        const crlfRes = spawnSync(process.execPath, [r1SelfFile, r2LlmsDir, "--llms-full", "--out", crlfFullOut], { encoding: "utf8" });
+        assert.equal(crlfRes.status, 0, `C2-23: --llms-full failed: ${crlfRes.stderr}`);
+        const crlfText = readFileSync(crlfFullOut, "utf8");
+        assert.equal(crlfText.includes("\\x0d"), false, "C2-23: CRLF DESIGN.md must not emit literal \\x0d in llms-full.txt");
+        assert.match(crlfText, /name: Demo\n/);
+
+        const colOutDir = join(scratch, "r2-llms-col");
+        mkdirSync(colOutDir, { recursive: true });
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const colRun = spawnSync(process.execPath, [r1SelfFile, r2LlmsDir, "--llms-txt", "--llms-full", "--out", join(colOutDir, "LLMS-FULL.TXT")], { encoding: "utf8" });
+          assert.equal(colRun.status, 2, `C2-24: case-colliding --llms-txt --llms-full --out must exit 2: ${colRun.stdout}\n${colRun.stderr}`);
+          assert.match(colRun.stderr, /collide/i);
+        }
+        const okLlmsRun = spawnSync(process.execPath, [r1SelfFile, r2LlmsDir, "--llms-txt", "--llms-full", "--out", join(colOutDir, "custom-llms.txt")], { encoding: "utf8" });
+        assert.equal(okLlmsRun.status, 0, `C2-24 clean control: distinct --out must exit 0: ${okLlmsRun.stderr}`);
       }
     }
 

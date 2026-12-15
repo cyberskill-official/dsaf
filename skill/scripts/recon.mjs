@@ -997,7 +997,7 @@ export function analyzeDirectory(inputDir, options = {}) {
   const externalDsDeps = [...deps].filter((d) => DS_DEPENDENCY_RE.test(d) || WELL_KNOWN_DS_PACKAGE_RE.test(d));
   const nonHeadlessDsDeps = externalDsDeps.filter(
     (d) =>
-      !/^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui|headlessui|react-aria|ark-ui|floating-ui)\/)/i.test(
+      !/^(?:radix-ui|radix-vue|reka-ui|bits-ui|react-aria-components|react-aria|ariakit|@(?:ariakit|base-ui(?:-components)?|radix-ui(?!\/themes(?:\/|$))|headlessui|react-aria|ark-ui|floating-ui)\/)/i.test(
         d
       )
   );
@@ -1279,7 +1279,7 @@ function main() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 

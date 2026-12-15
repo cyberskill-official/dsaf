@@ -1354,13 +1354,42 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
       assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "../outside.json" }), /escapes target root/i);
       assert.throws(() => runDoctor(r1SymRoot, { offline: true, waiversPath: "link-esc.json" }), /escapes target root/i);
 
-      // C-04: custom/* rule waivers in .dsaf/waivers.json must not fail with unknown rule id
+      // C-04 / C2-17: custom/* rule waivers in .dsaf/waivers.json with customRules in dsaf.config.json pass cleanly
       const r1CustomDir = join(scratch, "r1-custom-waiver");
       mkdirSync(join(r1CustomDir, ".dsaf"), { recursive: true });
       writeFileSync(join(r1CustomDir, "app.css"), ".x { opacity: 0.9; }\n");
-      writeFileSync(join(r1CustomDir, ".dsaf/rules.json"), JSON.stringify({ rules: [{ id: "custom/no-opacity", pattern: "opacity:", message: "No opacity", tier: "reflex" }] }));
+      writeFileSync(
+        join(r1CustomDir, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-opacity", message: "No opacity", level: "warn", declaration: { property: "opacity" } }] })
+      );
       writeFileSync(join(r1CustomDir, ".dsaf/waivers.json"), JSON.stringify({ waivers: [{ rule: "custom/no-opacity", files: ["app.css"], owner: "eng", reason: "Allowed alpha test" }] }));
-      assert.doesNotThrow(() => runDoctor(r1CustomDir, { offline: true }), "C-04: doctor must support custom/* rule waivers");
+      const r1CustomDoc = runDoctor(r1CustomDir, { offline: true });
+      assert.equal(r1CustomDoc.passed, true, `C2-17: doctor with valid customRules waiver must pass: ${JSON.stringify(r1CustomDoc.checks)}`);
+      assert.equal(r1CustomDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C2-17: waiver_and_floor_hygiene must be OK");
+
+      // C2-10: minified >16KB dist/tokens.css without provenance header must not false-positive dsaf/provenance-stale
+      const r2MinBundle = join(scratch, "r2-min-bundle");
+      mkdirSync(join(r2MinBundle, "dist"), { recursive: true });
+      writeFileSync(join(r2MinBundle, "dist/tokens.css"), `:root{${"--c:#fff;".repeat(2500)}}\n`);
+      const r2MinDoc = runDoctor(r2MinBundle, { offline: true });
+      assert.equal(r2MinDoc.checks.find((c) => c.id === "artifact_provenance")?.status, "OK", "C2-10: plain minified dist/tokens.css must be OK");
+      assert.equal(integrityFindings(r2MinBundle).some((f) => f.ruleId === "dsaf/provenance-stale"), false);
+      writeFileSync(join(r2MinBundle, "dist/tokens.css"), `/* @dsaf-provenance: ${"a".repeat(16_450)} */\n`);
+      const r2OversizeProv = runDoctor(r2MinBundle, { offline: true });
+      assert.equal(r2OversizeProv.checks.find((c) => c.id === "artifact_provenance")?.status, "WARN", "C2-10 control: >16KB provenance header still warns");
+
+      // C2-19: symlinked root deduplicates canonical receipt paths and avoids ../ display paths
+      const r2SymRecReal = join(scratch, "r2-sym-rec-real");
+      const r2SymRecLink = join(scratch, "r2-sym-rec-link");
+      mkdirSync(r2SymRecReal, { recursive: true });
+      writeFileSync(join(r2SymRecReal, "ok.css"), ".ok { color: inherit; }\n");
+      writeFileSync(join(r2SymRecReal, "scores.json"), JSON.stringify({ evidence: { "ok.css": computeFileReceipt(r2SymRecReal, "ok.css") } }));
+      symlinkSync(r2SymRecReal, r2SymRecLink);
+      const r2SymRecDoc = runDoctor(r2SymRecLink, { offline: true, scoresPath: join(r2SymRecReal, "scores.json") });
+      const r2SymRecChk = r2SymRecDoc.checks.find((c) => c.id === "receipt_drift");
+      assert.equal(r2SymRecChk?.checked, 1, `C2-19: symlinked root must not double-count scores.json: ${JSON.stringify(r2SymRecChk)}`);
+      assert.match(r2SymRecChk?.detail || "", /across scores\.json:/, "C2-19: receipt display path must normalize to scores.json");
+      assert.equal((r2SymRecChk?.detail || "").includes(".."), false);
 
       // C-36 / #23-13: findTokenFiles ignores symlinked targets under tests/ or dist/, and receipt_drift recomputes checked after scope filtering
       const r1ScopeDoc = join(scratch, "r1-scope-receipt");

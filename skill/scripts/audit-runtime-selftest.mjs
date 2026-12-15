@@ -6,7 +6,7 @@
  * audit-runtime.mjs's own `import.meta.url`, so every re-spawn below still runs audit-runtime.mjs, not this file.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3564,6 +3564,212 @@ export async function runSelfTest({
           assert.equal(r29DiffJson.screenshotDiff?.baseline, "shot.png", "R-29: screenshotDiff.baseline must be relative");
           assert.equal(r29DiffJson.screenshotDiff?.passed, true);
           assert.ok(!JSON.stringify(r29DiffJson).includes(r29Dir), "R-29: diff report JSON must not contain absolute directory paths");
+
+          // R2-07: collectAncestorDirs([]) must not walk process.cwd() unless explicitly requested
+          assert.deepEqual(collectAncestorDirs([]), [], "R2-07: collectAncestorDirs([]) must not walk process.cwd()");
+          assert.ok(
+            collectAncestorDirs([], { includeCwd: true }).includes(resolve(process.cwd())),
+            "R2-07: collectAncestorDirs([], { includeCwd: true }) must walk process.cwd()"
+          );
+
+          // R2-01 & R2-08: live HTTP server tests for --read-only zero UI clicks and --zero-js blocked redirect
+          {
+            const mutHits = [];
+            let zjsReqCount = 0;
+            const r2Srv = http.createServer((req, res) => {
+              const reqUrl = String(req.url || "/");
+              if (reqUrl.startsWith("/mut")) {
+                mutHits.push(`${req.method} ${reqUrl}`);
+                res.writeHead(204);
+                res.end();
+                return;
+              }
+              if (reqUrl.startsWith("/zjs-redir")) {
+                zjsReqCount++;
+                if (zjsReqCount >= 2) {
+                  res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                  res.end();
+                  return;
+                }
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                res.end(
+                  rtPageWrap(`<h1>Initial Ok</h1><p>This initial page loads normally before zero-JS redirect test.</p><button type="button" style="padding:12px 16px">Ok</button>`)
+                );
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                rtPageWrap(
+                  `<div data-ux-shell-toolbar>` +
+                    `<div data-uxs-group="view"><button data-view="before">B</button><button data-view="track-a">A</button><button data-view="track-b">B2</button><button data-view="compare">C</button></div>` +
+                    `<div data-uxs-group="viewport"><button data-vp-btn="desktop">D</button><button data-vp-btn="tablet">T</button><button data-vp-btn="mobile">M</button></div>` +
+                    `<div data-uxs-group="theme"><button data-theme="light">L</button><button data-theme="dark">Dk</button></div>` +
+                    `<div data-uxs-group="state"><select id="uxs-state-select"><option value="default">default</option><option value="empty">empty</option><option value="stress">stress</option><option value="error">error</option></select></div>` +
+                    `<div data-uxs-group="pins"><button id="uxs-pins-btn">Pins</button></div>` +
+                  `</div>` +
+                  `<div data-pane="before"></div><div data-pane="track-a"></div><div data-pane="track-b"></div>` +
+                  `<h1>Read Only Probe</h1><button id="theme-toggle-btn" type="button" style="padding:12px 16px">Theme</button><button id="ro-act-btn" type="button" style="padding:12px 16px">Act</button>` +
+                  `<script>
+                    for (const [sel, src] of [["#uxs-pins-btn","pins"],["[data-theme='dark']","theme-btn"],["#theme-toggle-btn","theme-toggle"],["#ro-act-btn","act"]]) {
+                      const el = document.querySelector(sel);
+                      if (el) el.addEventListener("click", () => fetch("/mut?src=" + src, { method: "POST" }).catch(() => {}));
+                    }
+                  </script>`
+                )
+              );
+            });
+            await new Promise((resListen) => r2Srv.listen(0, "127.0.0.1", resListen));
+            try {
+              const port = r2Srv.address().port;
+              const roActionsPath = join(scratch, "r2-01-actions.json");
+              writeFileSync(roActionsPath, JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "click-act", steps: [{ click: "#ro-act-btn" }] }] }));
+              const runChildAsync = (cmdArgs, envOverride = process.env) =>
+                new Promise((resolveRun, rejectRun) => {
+                  const child = spawn(process.execPath, cmdArgs, { encoding: "utf8", env: envOverride, stdio: ["ignore", "pipe", "pipe"] });
+                  let stdout = "";
+                  let stderr = "";
+                  child.stdout.on("data", (d) => { stdout += d; });
+                  child.stderr.on("data", (d) => { stderr += d; });
+                  child.on("error", rejectRun);
+                  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+                });
+              const roRes = await runChildAsync([
+                rtSelfPath,
+                `http://127.0.0.1:${port}/`,
+                "--read-only",
+                "--actions",
+                roActionsPath,
+                "--theme-toggle",
+                "#theme-toggle-btn",
+                "--pins",
+                "--screenshot",
+                join(scratch, "r2-01-shot.png"),
+                "--json",
+                "--no-timestamp",
+              ]);
+              assert.equal(roRes.status === 0 || roRes.status === 1, true, `R2-01: read-only run crashed: ${roRes.stderr}`);
+              assert.deepEqual(mutHits, [], `R2-01: --read-only must not trigger UI click mutations (got ${JSON.stringify(mutHits)})`);
+
+              // Clean control: without --read-only, interactive triggers fire
+              const rwRes = await runChildAsync([
+                rtSelfPath,
+                `http://127.0.0.1:${port}/`,
+                "--skip-shell-check",
+                "--actions",
+                roActionsPath,
+                "--theme-toggle",
+                "#theme-toggle-btn",
+                "--pins",
+                "--screenshot",
+                join(scratch, "r2-01-rw-shot.png"),
+                "--json",
+                "--no-timestamp",
+              ]);
+              assert.equal(rwRes.status === 0 || rwRes.status === 1, true, `R2-01 control crashed: ${rwRes.stderr}`);
+              assert.ok(mutHits.some((h) => h.includes("src=act")) && mutHits.some((h) => h.includes("src=pins")), `R2-01 control: expected interactive hits, got ${JSON.stringify(mutHits)}`);
+
+              const zjsRes = await runChildAsync(
+                [rtSelfPath, `http://127.0.0.1:${port}/zjs-redir`, "--skip-shell-check", "--zero-js", "--json", "--no-timestamp"],
+                { ...process.env, DSAF_BLOCK_PRIVATE_HOSTS: "1" }
+              );
+              assert.equal(zjsRes.status, 1, `R2-08: blocked zero-JS redirect must exit 1: ${zjsRes.stderr}`);
+              const zjsJson = JSON.parse(zjsRes.stdout);
+              assert.equal(zjsJson.files[0].zeroJsResilience?.checked, false, "R2-08: blocked zero-JS redirect must report checked=false");
+              assert.equal(zjsJson.files[0].zeroJsResilience?.passed, false);
+              assert.ok(zjsJson.findings.some((f) => f.ruleId === "dsaf/runtime-check-failed"), "R2-08: must attribute blocked zero-JS redirect to dsaf/runtime-check-failed");
+              assert.ok(!zjsJson.findings.some((f) => f.ruleId === "dsaf/runtime-zero-js-fail"), "R2-08: must not misattribute blocked redirect to dsaf/runtime-zero-js-fail");
+            } finally {
+              await new Promise((resClose) => r2Srv.close(resClose));
+            }
+          }
+
+          // R2-04: unslotted light DOM inside shadow host button must not pollute label-in-name
+          {
+            const r204Pass = join(scratch, "r2-04-pass.html");
+            writeFileSync(
+              r204Pass,
+              rtPageWrap(
+                `<h1>Unslotted Light Fallback</h1><button type="button" aria-label="Save" style="padding:12px 16px"><x-badge-ok>HiddenLightFallback</x-badge-ok></button>` +
+                  `<script>customElements.define("x-badge-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<span>Save</span>";}});</script>`
+              )
+            );
+            const { json: r204PassJson } = runRtJson(r204Pass);
+            assert.ok(!r204PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), `R2-04: unslotted light DOM must not cause label-in-name mismatch: ${JSON.stringify(r204PassJson.findings)}`);
+
+            const r204Fail = join(scratch, "r2-04-fail.html");
+            writeFileSync(
+              r204Fail,
+              rtPageWrap(
+                `<h1>Shadow Mismatch</h1><button type="button" aria-label="Save" style="padding:12px 16px"><x-badge-bad>Save</x-badge-bad></button>` +
+                  `<script>customElements.define("x-badge-bad", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<span>Discard</span>";}});</script>`
+              )
+            );
+            const { json: r204FailJson } = runRtJson(r204Fail);
+            assert.ok(r204FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-label-in-name"), "R2-04: visible shadow text mismatch must still trigger label-in-name");
+          }
+
+          // R2-05: assignedSlot checked before parentElement for inert shadow wrappers
+          {
+            const r205Pass = join(scratch, "r2-05-inert-slot.html");
+            writeFileSync(
+              r205Pass,
+              rtPageWrap(
+                `<h1>Inert Slot</h1><x-inert-slot><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">1</button><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">2</button></x-inert-slot><a href="#ok" style="display:inline-block;padding:12px 16px">Ok</a>` +
+                  `<script>customElements.define("x-inert-slot", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div inert><slot></slot></div>';}});</script>`
+              )
+            );
+            const { json: r205PassJson } = runRtJson(r205Pass);
+            assert.ok(!r205PassJson.findings.some((f) => f.ruleId === "dsaf/runtime-target-size" || f.ruleId === "dsaf/runtime-target-spacing"), `R2-05: slotted controls inside shadow [inert] must be skipped: ${JSON.stringify(r205PassJson.findings)}`);
+
+            const r205Fail = join(scratch, "r2-05-active-slot.html");
+            writeFileSync(
+              r205Fail,
+              rtPageWrap(
+                `<h1>Active Slot</h1><x-active-slot><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">1</button><button type="button" style="width:12px;height:12px;padding:0;font-size:8px">2</button></x-active-slot>` +
+                  `<script>customElements.define("x-active-slot", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML='<div><slot></slot></div>';}});</script>`
+              )
+            );
+            const { json: r205FailJson } = runRtJson(r205Fail);
+            assert.ok(r205FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-target-size"), "R2-05 control: non-inert slotted tiny buttons must still trigger runtime-target-size");
+          }
+
+          // R2-06: Shadow DOM disabled hover/cursor & forced-colors checks
+          {
+            const r206Fail = join(scratch, "r2-06-shadow-fail.html");
+            writeFileSync(
+              r206Fail,
+              rtPageWrap(
+                `<h1>Shadow Probes</h1><x-shadow-probes></x-shadow-probes>` +
+                  `<script>customElements.define("x-shadow-probes", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML=` +
+                  `'<style>button{padding:12px 16px} #dis:disabled{background:#eee;color:#111;border:1px solid #111;cursor:pointer} #dis:disabled:hover{background:#ff0000} #fc{background:#1d4ed8;color:#fff;border:0;outline:0}</style>' + ` +
+                  `'<button id="dis" disabled>Shadow Disabled</button><button id="fc" type="button">Shadow FC</button>';}});</script>`
+              )
+            );
+            const { json: r206FailJson } = runRtJson(r206Fail);
+            assert.ok(r206FailJson.files[0].disabledAudit?.hoverViaCdp?.testedCount >= 1, "R2-06: shadow disabled button must be tested by CDP hover probe");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-disabled-hover"), "R2-06: shadow disabled hover paint change must be caught");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-disabled-cursor"), "R2-06: shadow disabled cursor:pointer must be caught");
+            assert.ok(r206FailJson.files[0].forcedColors?.controlsChecked >= 1 && r206FailJson.files[0].forcedColors?.focusChecked >= 1, "R2-06: shadow button must be checked by forced-colors probe");
+            assert.ok(r206FailJson.findings.some((f) => f.ruleId === "dsaf/runtime-forced-colors"), "R2-06: shadow button lacking border/outline under forced-colors must be caught");
+
+            const r206Pass = join(scratch, "r2-06-shadow-pass.html");
+            writeFileSync(
+              r206Pass,
+              rtPageWrap(
+                `<h1>Shadow Probes Pass</h1><x-shadow-ok></x-shadow-ok>` +
+                  `<script>customElements.define("x-shadow-ok", class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML=` +
+                  `'<style>button{padding:12px 16px} #dis:disabled{background:#e5e7eb;color:#111827;border:1px solid #6b7280;cursor:default} #fc{background:#1d4ed8;color:#fff;border:1px solid transparent} #fc:focus-visible{outline:2px solid #111827;outline-offset:2px}</style>' + ` +
+                  `'<button id="dis" disabled>Shadow Disabled Ok</button><button id="fc" type="button">Shadow FC Ok</button>';}});</script>`
+              )
+            );
+            const { json: r206PassJson } = runRtJson(r206Pass);
+            assert.ok(r206PassJson.files[0].disabledAudit?.hoverViaCdp?.testedCount >= 1);
+            assert.ok(r206PassJson.files[0].forcedColors?.controlsChecked >= 1);
+            assert.ok(
+              !r206PassJson.findings.some((f) => ["dsaf/runtime-disabled-hover", "dsaf/runtime-disabled-cursor", "dsaf/runtime-forced-colors"].includes(f.ruleId)),
+              `R2-06 control: compliant shadow controls must pass: ${JSON.stringify(r206PassJson.findings)}`
+            );
+          }
         }
       }
     }

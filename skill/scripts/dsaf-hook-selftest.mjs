@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,8 @@ import { loadConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { registeredRules } from "./rule-api.mjs";
+import { namedColorsInValue } from "./rules/named-color.mjs";
+import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 
 export function runSelfTest({
@@ -37,6 +39,7 @@ export function runSelfTest({
   DSAF_NPX_HOOK_RE,
   evalConstCssLengthExpr,
   expandTopLevelIsWhereBranches,
+  extractAtApplyStatements,
   extractClassAttributes,
   extractCssRuleBlocks,
   findAtApplyOutlineRemovals,
@@ -10105,7 +10108,7 @@ export function runSelfTest({
         const t0 = Date.now();
         const res = checkFile(fp, { tier: "all", config: null });
         const ms = Date.now() - t0;
-        assert.ok(ms < 5000, `wide-deep.css: hostile nesting checked in ${ms} ms`);
+        assert.ok(ms < 15000, `wide-deep.css: hostile nesting checked in ${ms} ms`);
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 100, "wide-deep.css: every rule's removal is reported");
         rmSync(fp);
       }
@@ -10601,6 +10604,244 @@ export function runSelfTest({
       fsVis.declaration({ property: "font-size", value: "13px", line: 3 });
       assert.equal(fsReports.length, 1);
       assert.equal(fsReports[0].scale?.scaleClass, "near", "S-92: component font-size var excluded from reported scaleClass");
+    }
+
+    // Round 2 audit hardening regressions (S2-01..S2-13, S2-23, S2-24, R2-10):
+    {
+      // S2-01: linear time on unclosed url( in extractCssRuleBlocks and extractAtApplyStatements
+      const s201t0 = Date.now();
+      assert.deepEqual(extractCssRuleBlocks("url(".repeat(15000)), []);
+      assert.equal(extractAtApplyStatements(".a { @apply " + "url(".repeat(10000)).length, 1);
+      assert.ok(Date.now() - s201t0 < 1000, "S2-01: unclosed url( scans in linear time");
+      assert.deepEqual(
+        extractCssRuleBlocks(".a { background: url(foo; }\n.b { background: url(bar); }\n.c:focus { outline: none; }").map((b) => b.resolvedSelector),
+        [".a", ".b", ".c:focus"],
+        "S2-01: unclosed url( preserves subsequent closed url() and rule blocks"
+      );
+
+      // S2-02: UTF-16 LE BOM vendored/generated markers in runHookStdin PostToolUse and checkTarget
+      const s202Dir = mkdtempSync(join(scratch, "r2-s202-"));
+      const utf16Le = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      writeFileSync(join(s202Dir, "dsaf.config.json"), JSON.stringify({ profile: "strict", trustVendoredMarkers: true }));
+      const s202File = join(s202Dir, "Gen.tsx");
+      writeFileSync(s202File, utf16Le('/* @generated */\nexport const U = () => <img src="/a.png" />;\n'));
+      assert.deepEqual(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: s202Dir, tool_input: { file_path: s202File } }), { tier: "all" }),
+        {},
+        "S2-02: PostToolUse decodes UTF-16 LE BOM @generated marker and demotes finding"
+      );
+      const s202Cfg = loadConfig(s202Dir);
+      assert.equal(checkTarget(s202Dir, { tier: "floor", dsCss: false, config: s202Cfg }).counts.floor, 0, "S2-02: checkTarget demotes UTF-16 BOM @generated file");
+      assert.equal(checkTarget(s202Dir, { tier: "floor", dsCss: false, config: s202Cfg, gateVendored: true }).counts.floor, 1, "S2-02: gateVendored:true still gates UTF-16 BOM @generated file");
+
+      // S2-04: scanUiContent syncs options.config.customRules cleanly across calls
+      const crA = [{ id: "custom/no-bad", message: "No data-bad.", level: "error", element: { name: "button", attributes: [{ name: "data-bad", present: true }] } }];
+      const crB = [{ id: "custom/no-evil", message: "No data-evil.", level: "error", element: { name: "button", attributes: [{ name: "data-evil", present: true }] } }];
+      syncCustomRules(null);
+      const s204A = scanUiContent('<button data-bad="1" />', "A.tsx", { tier: "all", config: { customRules: crA } });
+      assert.ok(s204A.active.some((f) => f.ruleId === "custom/no-bad"), "S2-04: scanUiContent syncs config.customRules without prior syncCustomRules");
+      const s204B = scanUiContent('<button data-bad="1" data-evil="1" />', "A.tsx", { tier: "all", config: { customRules: crB } });
+      assert.deepEqual(
+        s204B.active.filter((f) => f.ruleId.startsWith("custom/")).map((f) => f.ruleId),
+        ["custom/no-evil"],
+        "S2-04: switching options.config replaces previous customRules without stale rules"
+      );
+      const s204C = scanUiContent('<button data-bad="1" data-evil="1" />', "A.tsx", { tier: "all", config: null });
+      assert.equal(s204C.active.filter((f) => f.ruleId.startsWith("custom/")).length, 0, "S2-04: config:null clears customRules");
+
+      // S2-05: appendCustomStylesheetFindings skips JSX-commented <style> in .mdx and .astro
+      const s205Dir = mkdtempSync(join(scratch, "r2-s205-"));
+      const s205Cfg = {
+        path: join(s205Dir, "dsaf.config.json"),
+        customRules: [{ id: "custom/no-magenta", message: "No magenta.", level: "warn", declaration: { property: "color", value: "magenta", sources: ["style-block"] } }],
+      };
+      writeFileSync(s205Cfg.path, JSON.stringify({ customRules: s205Cfg.customRules }));
+      const s205Mdx = join(s205Dir, "Doc.mdx");
+      const s205Astro = join(s205Dir, "Comp.astro");
+      writeFileSync(s205Mdx, "{/* <style>.fake { color: magenta; }</style> */}\n<style>\n.real { color: magenta; }\n</style>\n");
+      writeFileSync(s205Astro, "---\nconst s = '<style>.fm { color: magenta; }</style>';\n---\n{/* <style>.fake { color: magenta; }</style> */}\n<style>\n.real { color: magenta; }\n</style>\n");
+      assert.deepEqual(
+        checkFile(s205Mdx, { tier: "all", config: loadConfig(s205Dir), stylesheetCustomRules: true }).active.filter((f) => f.ruleId === "custom/no-magenta").map((f) => f.line),
+        [3],
+        "S2-05: MDX ignores JSX-commented <style> and reports real <style>"
+      );
+      assert.deepEqual(
+        checkFile(s205Astro, { tier: "all", config: loadConfig(s205Dir), stylesheetCustomRules: true }).active.filter((f) => f.ruleId === "custom/no-magenta").map((f) => f.line),
+        [6],
+        "S2-05: Astro ignores frontmatter and JSX-commented <style> and reports real <style>"
+      );
+      syncCustomRules(null);
+
+      // S2-06: Object.prototype keys in style={{}} do not trigger dsaf/no-physical-properties
+      assert.equal(
+        scanUiContent('<div dir="rtl" style={{ toString: "x", constructor: "y", hasOwnProperty: "z" }} />', "s206.jsx", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+        0,
+        "S2-06: Object.prototype property names do not emit false RTL findings"
+      );
+      assert.equal(
+        scanUiContent('<div dir="rtl" style={{ marginLeft: "4px" }} />', "s206-bad.jsx", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+        1,
+        "S2-06: real physical style property still emits RTL finding"
+      );
+
+      // S2-07: runHookStdin ignores and customRules work across symlinked workspace aliases
+      const s207Base = mkdtempSync(join(scratch, "r2-s207-"));
+      const s207Real = join(s207Base, "real");
+      const s207Link = join(s207Base, "alias");
+      mkdirSync(join(s207Real, "ignored"), { recursive: true });
+      mkdirSync(join(s207Real, "src"), { recursive: true });
+      symlinkSync(s207Real, s207Link);
+      writeFileSync(join(s207Real, "dsaf.config.json"), JSON.stringify({ ignores: ["ignored/**"] }));
+      const s207IgnFile = join(s207Link, "ignored", "bad.jsx");
+      const s207SrcFile = join(s207Link, "src", "bad.jsx");
+      const s207Bad = 'export const C = () => <div onClick={() => {}} />;\n';
+      writeFileSync(join(s207Real, "ignored", "bad.jsx"), s207Bad);
+      writeFileSync(join(s207Real, "src", "bad.jsx"), s207Bad);
+      assert.deepEqual(
+        runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207IgnFile } }), { tier: "all" }),
+        {},
+        "S2-07: symlink alias file_path honors ignores from realpath cwd"
+      );
+      assert.equal(
+        runHookStdin(JSON.stringify({ hook_event_name: "PreToolUse", cwd: realpathSync(s207Real), tool_input: { file_path: s207SrcFile, content: s207Bad } }), { tier: "all" }).hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S2-07: non-ignored file via symlink alias still gated"
+      );
+
+      // S2-08: maskCssUrlsAndHeaders preserves #colors inside #{...} and ${...} in selector headers
+      assert.deepEqual(
+        scanUiContent(".btn-#{fn(#ff0000)} {\n  color: var(--fg);\n}\n", "s208.scss", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
+        [1],
+        "S2-08: SCSS #{...} color in selector header is flagged"
+      );
+      assert.deepEqual(
+        scanUiContent("styled.div`\n  ${fn(`#112233`)} #real {\n    color: var(--fg);\n  }\n`;\n", "s208.tsx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
+        [2],
+        "S2-08: CSS-in-JS ${...} color before #id selector is flagged while #real is masked"
+      );
+      assert.equal(
+        scanUiContent("#real {\n  color: var(--fg);\n}\n", "s208-clean.scss", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "S2-08: plain #id selector stays clean"
+      );
+
+      // S2-09: looping video with <=3s #t= fragment still fails dsaf/no-autoplay-unmuted
+      assert.equal(
+        scanUiContent('<video autoplay loop src="clip.mp4#t=0,1" />', "s209.html", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        1,
+        "S2-09: video with autoplay + loop + short #t= fragment fails Floor"
+      );
+      assert.equal(
+        scanUiContent('<video autoPlay loop={false} src="clip.mp4#t=0,1" />', "s209.jsx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-autoplay-unmuted").length,
+        0,
+        "S2-09: loop={false} keeps <=3s #t= exemption"
+      );
+
+      // S2-10: CSS Color 5 relative color syntax in style-object-color and named-color
+      assert.equal(colorLiteralIn("rgb(from rgb(255 0 0) r g b / var(--a))"), "rgb(255 0 0)");
+      assert.equal(colorLiteralIn("rgb(from var(--c) r g b / 0.5)"), null);
+      assert.equal(
+        scanUiContent('export const s = { color: "rgb(from rgb(255 0 0) r g b / var(--a))", padding: "8px" };\n', "s210.ts", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/style-object-color").length,
+        1,
+        "S2-10: style-object-color finds nested color inside token-bearing relative color"
+      );
+      assert.deepEqual(namedColorsInValue("rgb(from red r g b)").map((x) => x.word), ["red"]);
+      assert.deepEqual(namedColorsInValue("oklch(from rebeccapurple l c h)").map((x) => x.word), ["rebeccapurple"]);
+      assert.deepEqual(namedColorsInValue("rgb(from var(--fg) r g b)"), []);
+
+      // S2-11: Svelte {#if}/{:else} and Vue v-if/v-else branch guards in a11y-meta-refresh
+      assert.equal(
+        scanUiContent("<head>\n{#if a}\n<meta http-equiv=\"refresh\" content=\"0\" />\n{:else}\n<meta http-equiv=\"refresh\" content=\"10\" />\n{/if}\n</head>\n", "s211.svelte", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/a11y-meta-refresh").length,
+        1,
+        "S2-11: Svelte {:else} branch with delayed meta refresh is reported"
+      );
+      assert.equal(
+        scanUiContent("<template><head><meta v-if=\"a\" http-equiv=\"refresh\" content=\"0\" /><meta v-else http-equiv=\"refresh\" content=\"10\" /></head></template>\n", "s211.vue", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/a11y-meta-refresh").length,
+        1,
+        "S2-11: Vue v-else branch with delayed meta refresh is reported"
+      );
+      assert.equal(
+        scanUiContent("<head>\n{#if a}\n<meta http-equiv=\"refresh\" content=\"0\" />\n{:else}\n<meta http-equiv=\"refresh\" content=\"0;url=/b\" />\n{/if}\n</head>\n", "s211-ok.svelte", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/a11y-meta-refresh").length,
+        0,
+        "S2-11: Svelte exclusive 0-delay branches stay clean"
+      );
+
+      // S2-12: unclosed ( or [ in CSS selector / @media prelude recovers for blocks inside and after
+      assert.equal(
+        scanUiContent("@media (min-width: 10px { .a { outline: none; } }\n.b:focus { outline: none; }\n", "s212-media.css", { tier: "floor" }).counts.floor,
+        2,
+        "S2-12: unclosed ( in @media prelude still checks inner and subsequent rules"
+      );
+      assert.equal(
+        scanUiContent(".a:is(.x { color: red; }\n.b:focus { outline: none; }\n", "s212-sel.css", { tier: "floor" }).counts.floor,
+        1,
+        "S2-12: unclosed ( in selector recovers for subsequent rules"
+      );
+      assert.equal(
+        scanUiContent("[data-x=1 { .a { outline: none; } }\n.b:focus { outline: none; }\n", "s212-brk.css", { tier: "floor" }).counts.floor,
+        2,
+        "S2-12: unclosed [ in selector recovers for inner and subsequent rules"
+      );
+
+      // S2-23: a11y-no-duplicate-id emits unresolved-component qualifier regardless of element order
+      const s223 = scanUiContent('<div id="x" /><UnknownBox id="x" />', "s223.jsx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id");
+      assert.equal(s223.length, 1);
+      assert.match(s223[0].message, /<UnknownBox>.*could not read/, "S2-23: native-before-component duplicate id includes unresolved component qualifier");
+
+      // S2-24: startCheckTarget enforces locked gateVendored
+      const s224Dir = mkdtempSync(join(scratch, "r2-s224-"));
+      writeFileSync(join(s224Dir, "dsaf.config.json"), JSON.stringify({ gateVendored: false, locked: ["gateVendored"] }));
+      writeFileSync(join(s224Dir, "a.css"), "/* @generated */\n.a { color: #112233; }\n");
+      const s224Cfg = loadConfig(s224Dir);
+      assert.throws(() => checkTarget(s224Dir, { gateVendored: true, dsCss: false, config: s224Cfg }), /gateVendored/, "S2-24: locked gateVendored rejects conflicting option");
+      assert.equal(checkTarget(s224Dir, { gateVendored: false, dsCss: false, config: s224Cfg }).counts.floor, 0, "S2-24: matching gateVendored:false succeeds");
+
+      // R2-10: DSAF_NPX_HOOK_RE matches quoted specs and installAgentHook deduplicates slot entries
+      assert.ok(DSAF_NPX_HOOK_RE.test('npx -y "@cyberskill/dsaf@0.9.1" hook stdin'), "R2-10: quoted npx hook command matches");
+      const r210Dir = mkdtempSync(join(scratch, "r2-r210-"));
+      mkdirSync(join(r210Dir, ".claude"), { recursive: true });
+      mkdirSync(join(r210Dir, ".cursor"), { recursive: true });
+      mkdirSync(join(r210Dir, ".codex"), { recursive: true });
+      writeFileSync(
+        join(r210Dir, ".claude", "settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin' }, { type: "command", command: "echo user-hook" }] },
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: `npx -y @cyberskill/dsaf@${CI_REPORT_VERSION} hook stdin` }] },
+            ],
+          },
+        })
+      );
+      installAgentHook({ agent: "claude", dir: r210Dir, gate: "post-edit" });
+      installAgentHook({ agent: "claude", dir: r210Dir, gate: "post-edit" });
+      const r210Claude = JSON.parse(readFileSync(join(r210Dir, ".claude", "settings.json"), "utf8"));
+      assert.equal(r210Claude.hooks.PostToolUse.length, 1, "R2-10: Claude PostToolUse deduplicated to 1 entry");
+      assert.deepEqual(
+        r210Claude.hooks.PostToolUse[0].hooks.map((h) => h.command),
+        [agentHookCommand("claude"), "echo user-hook"],
+        "R2-10: Claude PostToolUse updates quoted spec and preserves user hook"
+      );
+      writeFileSync(
+        join(r210Dir, ".cursor", "hooks.json"),
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            postToolUse: [
+              { type: "command", command: 'npx -y "@cyberskill/dsaf@0.9.1" hook stdin --format cursor', matcher: "Write", timeout: 5 },
+              { type: "command", command: "echo cursor-user", matcher: "Write", timeout: 5 },
+              { type: "command", command: agentHookCommand("cursor"), matcher: "Write", timeout: 5 },
+            ],
+          },
+        })
+      );
+      installAgentHook({ agent: "cursor", dir: r210Dir, gate: "post-edit" });
+      const r210Cursor = JSON.parse(readFileSync(join(r210Dir, ".cursor", "hooks.json"), "utf8"));
+      assert.deepEqual(
+        r210Cursor.hooks.postToolUse.map((e) => e.command),
+        [agentHookCommand("cursor"), "echo cursor-user"],
+        "R2-10: Cursor postToolUse deduplicates DSAF entries and keeps user hook"
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

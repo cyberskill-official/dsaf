@@ -1,0 +1,1 @@
+.a { color: rgb(from var(--fg) r g b); background-color: oklch(from var(--bg) l c h); }

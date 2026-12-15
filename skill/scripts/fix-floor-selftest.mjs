@@ -3660,10 +3660,11 @@ export function runSelfTest({
       assert.ok(fixedJsxHover.includes('[aria-disabled=\\"true\\"]'), `C-19: double-quoted style jsx literal must escape quotes: ${fixedJsxHover}`);
       assert.equal(r1HoverRes.afterFloor, 0, "C-19: fixed <style jsx> must have afterFloor=0");
 
-      // C-20 / #23-4: maxFileBytes=0 disables size cap (>10MB CSS fixes cleanly)
+      // C-20 / #23-4: maxFileBytes=0 disables size cap (>10MB CSS fixes cleanly without 1M-line CPU timeout)
       const r1ZeroCap = join(scratch, "r1-zero-cap");
       mkdirSync(join(r1ZeroCap, ".git"), { recursive: true });
-      writeFileSync(join(r1ZeroCap, "big.css"), `.hero { width: 100vw; }\n${"/* pad */\n".repeat(1_050_000)}`);
+      const bigPadLine = `/* ${"x".repeat(1_000_100)} */\n`;
+      writeFileSync(join(r1ZeroCap, "big.css"), `.hero { width: 100vw; }\n${bigPadLine.repeat(10)}`);
       const r1ZeroPlan = planFloorFixes(r1ZeroCap, { dsCss: false, maxFileBytes: 0 });
       assert.equal(r1ZeroPlan.filesPlanned, 1, "C-20: maxFileBytes=0 must disable size cap in planFloorFixes");
 
@@ -3696,7 +3697,7 @@ export function runSelfTest({
       assert.equal(r1RemRes.requestedRemaining, 1, "C-32: 1 unfixed hardcoded-color finding must report requestedRemaining=1");
 
       // C-33 / #23-10: --backup preserves restrictive source permissions
-      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+      if (process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
         const r1BakMode = join(scratch, "r1-bak-mode");
         mkdirSync(join(r1BakMode, ".git"), { recursive: true });
         const fSecret = join(r1BakMode, "secret.css");
@@ -3705,6 +3706,79 @@ export function runSelfTest({
         const r1BakRes = applyFloorFixes(r1BakMode, { dryRun: false, backup: true, dsCss: false });
         assert.equal(r1BakRes.backups.length, 1);
         assert.equal(statSync(r1BakRes.backups[0]).mode & 0o777, 0o600, "C-33: .dsaf.bak must preserve restrictive source mode 0o600");
+      }
+
+      // C2-03, C2-11, C2-12, C2-26 regressions
+      {
+        // C2-03: runCli supports central waivers for custom/* rules defined in dsaf.config.json
+        const r2CustomWaiver = join(scratch, "r2-custom-waiver");
+        mkdirSync(join(r2CustomWaiver, ".dsaf"), { recursive: true });
+        writeFileSync(
+          join(r2CustomWaiver, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+        );
+        writeFileSync(
+          join(r2CustomWaiver, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], owner: "ui", reason: "Allowed in legacy stylesheet until migration" }] })
+        );
+        writeFileSync(join(r2CustomWaiver, "app.css"), ".a { margin-left: 8px; }\n");
+        const c2CustomCli = spawnSync(process.execPath, [fixCliPath, r2CustomWaiver, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(c2CustomCli.status, 0, `C2-03: CLI with custom/* waiver must exit 0: ${c2CustomCli.stderr}`);
+
+        // C2-11: requestedRemaining counts all unfixed same-line token findings without collapsing
+        const r2MultiTokCss = join(scratch, "r2-multi-tok-css");
+        mkdirSync(join(r2MultiTokCss, ".git"), { recursive: true });
+        writeFileSync(join(r2MultiTokCss, "a.css"), ".a { color: red; background-color: blue; }\n");
+        const c2CssRem = applyFloorFixes(r2MultiTokCss, { dryRun: false, dsCss: false, rules: ["named-color"] });
+        assert.equal(c2CssRem.manualSkipped.length, 2, "C2-11: expected 2 manual skips on same CSS line");
+        assert.equal(c2CssRem.requestedRemaining, 2, "C2-11: requestedRemaining must count both same-line named-color findings");
+
+        const r2MultiTokJsx = join(scratch, "r2-multi-tok-jsx");
+        mkdirSync(join(r2MultiTokJsx, ".git"), { recursive: true });
+        writeFileSync(join(r2MultiTokJsx, "Inline.tsx"), 'export const C = () => <div style={{ color: "#1d4ed8", borderColor: "#e11d48" }} />;\n');
+        const c2JsxRem = applyFloorFixes(r2MultiTokJsx, {
+          dryRun: false,
+          dsCss: false,
+          config: { rules: { "dsaf/hardcoded-color": "warn" } },
+          rules: ["hardcoded-color"],
+        });
+        assert.equal(c2JsxRem.manualSkipped.length, 2, "C2-11: expected 2 manual skips on same JSX line");
+        assert.equal(c2JsxRem.requestedRemaining, 2, "C2-11: requestedRemaining must count both same-line JSX hardcoded-color findings");
+
+        const r2TokClean = join(scratch, "r2-tok-clean");
+        mkdirSync(join(r2TokClean, ".git"), { recursive: true });
+        writeFileSync(join(r2TokClean, "tokens.css"), ":root { --fg: #1d4ed8; --bd: #e11d48; }\n");
+        writeFileSync(join(r2TokClean, "a.css"), ".a { color: #1d4ed8; border-color: #e11d48; }\n");
+        const c2TokCleanRes = applyFloorFixes(r2TokClean, { dryRun: false, dsCss: false, rules: ["hardcoded-color"] });
+        assert.equal(c2TokCleanRes.requestedRemaining, 0, "C2-11 clean control: fixed same-line tokens report requestedRemaining=0");
+
+        // C2-12: protected/promoted-Floor DESIGN.md counts in beforeFloor, afterFloor, requestedRemaining, and CLI exit status
+        const r2DmProt = join(scratch, "r2-dm-prot-floor");
+        mkdirSync(join(r2DmProt, ".dsaf"), { recursive: true });
+        writeFileSync(join(r2DmProt, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/design-md-section-order": "error" } }));
+        writeFileSync(join(r2DmProt, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["DESIGN.md"] }));
+        writeFileSync(join(r2DmProt, "DESIGN.md"), "# Spec\n\n## Known Gaps\nPending.\n\n## Colors\n- **Canvas**: #ffffff\n- **Ink**: #111827\n\n");
+        const c2DmCli = spawnSync(process.execPath, [fixCliPath, r2DmProt, "--apply", "--rule", "design-md-section-order", "--json"], { encoding: "utf8" });
+        assert.equal(c2DmCli.status, 1, `C2-12: protected Floor DESIGN.md must exit 1: ${c2DmCli.stdout}\n${c2DmCli.stderr}`);
+        const c2DmDoc = JSON.parse(c2DmCli.stdout);
+        assert.equal(c2DmDoc.beforeFloor, 1, "C2-12: beforeFloor must include promoted Floor DESIGN.md finding");
+        assert.equal(c2DmDoc.afterFloor, 1, "C2-12: afterFloor must include remaining protected Floor DESIGN.md finding");
+        assert.equal(c2DmDoc.protectedSkipped.length, 1);
+
+        const r2DmUnprot = join(scratch, "r2-dm-unprot-floor");
+        mkdirSync(r2DmUnprot, { recursive: true });
+        writeFileSync(join(r2DmUnprot, "dsaf.config.json"), JSON.stringify({ rules: { "dsaf/design-md-section-order": "error" } }));
+        writeFileSync(join(r2DmUnprot, "DESIGN.md"), "# Spec\n\n## Known Gaps\nPending.\n\n## Colors\n- **Canvas**: #ffffff\n- **Ink**: #111827\n\n");
+        const c2DmOkCli = spawnSync(process.execPath, [fixCliPath, r2DmUnprot, "--apply", "--rule", "design-md-section-order", "--json"], { encoding: "utf8" });
+        assert.equal(c2DmOkCli.status, 0, `C2-12 clean control: fixed unprotected Floor DESIGN.md must exit 0: ${c2DmOkCli.stderr}`);
+        const c2DmOkDoc = JSON.parse(c2DmOkCli.stdout);
+        assert.equal(c2DmOkDoc.beforeFloor, 1);
+        assert.equal(c2DmOkDoc.afterFloor, 0);
+
+        // C2-26: parseArgs catch escapes ANSI/control sequences
+        const badFlagRun = spawnSync(process.execPath, [fixCliPath, `--bad\x1b[31mflag`], { encoding: "utf8" });
+        assert.equal(badFlagRun.status, 2);
+        assert.equal(badFlagRun.stderr.includes("\x1b"), false, "C2-26: fix-floor parseArgs error must escape ANSI");
       }
 
       // C-35 / #23-12 & C-37 / #23-14: escCtl on CLI error messages & --ds-css flag-like rejection

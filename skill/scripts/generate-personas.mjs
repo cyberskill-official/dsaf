@@ -876,6 +876,14 @@ function runSelfTest() {
       const hlRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), r1NullProtoDir, "--out", hlOut, "--markdown", hlMd], { encoding: "utf8" });
       assert.equal(hlRun.status, 2, "#19-14: hardlinked --markdown must reject with exit 2");
       assert.equal(existsSync(hlOut), false, "#19-14: --out must not be written when --markdown fails hardlink preflight");
+
+      // C2-25: invalid --max must escape ANSI/control characters on stderr
+      const badMaxRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), appDir, "--max", "bad\x1b[31m\n::error::pwn"], { encoding: "utf8" });
+      assert.equal(badMaxRun.status, 2, "C2-25: invalid --max must exit 2");
+      assert.equal(badMaxRun.stderr.includes("\x1b"), false, "C2-25: invalid --max stderr must escape ANSI");
+      assert.doesNotMatch(badMaxRun.stderr, /^::error::/m, "C2-25: invalid --max stderr must escape newlines");
+      const okMaxRun = spawnSync(process.execPath, [fileURLToPath(import.meta.url), appDir, "--max", "5", "--json"], { encoding: "utf8" });
+      assert.equal(okMaxRun.status, 0, "C2-25 clean control: valid --max 5 must exit 0");
     }
 
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
@@ -929,7 +937,7 @@ if (isDirectCliEntry(import.meta.url)) {
       const cleanMax = values.max.trim();
       const parsedMax = /^\d+$/.test(cleanMax) ? Number(cleanMax) : Number.NaN;
       if (!Number.isSafeInteger(parsedMax) || parsedMax < 1) {
-        console.error(`ERROR: Invalid --max '${values.max}'. Expected a finite integer >= 1.`);
+        console.error(`ERROR: Invalid --max '${escCtl(values.max)}'. Expected a finite integer >= 1.`);
         process.exit(2);
       }
       maxCapArg = parsedMax;

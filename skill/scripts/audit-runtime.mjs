@@ -1087,6 +1087,7 @@ export function splitMaskSelectors(rawMask) {
 export const SHADOW_DOM_HELPER_SOURCE = `
 const nextShadowOrParent = (el) => {
   if (!el) return null;
+  if (el.assignedSlot) return el.assignedSlot;
   if (el.parentElement) return el.parentElement;
   const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
   return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -1379,7 +1380,7 @@ function isRealSubpath(parentDir, childPath, allowEqual = false) {
 }
 
 /** Directories whose node_modules may hold a peer: from the cwd, then each target, up to the first project root. */
-export function collectAncestorDirs(targetPaths = []) {
+export function collectAncestorDirs(targetPaths = [], opts = {}) {
   if (process.env.DSAF_NO_TARGET_PEERS === "1") return [];
   const dirs = [];
   const seen = new Set();
@@ -1394,7 +1395,8 @@ export function collectAncestorDirs(targetPaths = []) {
       cur = parent;
     }
   };
-  pushAncestors(process.cwd());
+  const includeCwd = opts.includeCwd !== undefined ? Boolean(opts.includeCwd) : targetPaths.length > 0;
+  if (includeCwd) pushAncestors(process.cwd());
   for (const t of targetPaths) {
     if (!t || /^(?:https?|data):/i.test(t)) continue;
     let p = t;
@@ -2637,6 +2639,7 @@ async function probePixelBehindElements(page) {
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const nextParent = (el) => {
       if (!el) return null;
+      if (el.assignedSlot) return el.assignedSlot;
       if (el.parentElement) return el.parentElement;
       const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
       return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -3391,18 +3394,7 @@ export function validateShellStateSnapshot(stateName, snap) {
   return failures;
 }
 
-async function auditShellContract(page) {
-  const savedScroll = await captureScrollPosition(page);
-  const initialAttrs = await page.evaluate(() => ({
-    view: document.documentElement.getAttribute("data-uxs-view"),
-    viewport: document.documentElement.getAttribute("data-uxs-viewport"),
-    pins: document.documentElement.getAttribute("data-uxs-pins"),
-    theme: document.documentElement.getAttribute("data-theme"),
-    uxsTheme: document.documentElement.getAttribute("data-uxs-theme"),
-    state: document.documentElement.getAttribute("data-uxs-state"),
-    selectState: document.getElementById("uxs-state-select")?.value ?? null,
-  }));
-  try {
+async function auditShellContract(page, opts = {}) {
   const check = await page.evaluate(() => {
     const toolbar = document.querySelector("[data-ux-shell-toolbar]");
     if (!toolbar) return { present: false, failures: ["Missing [data-ux-shell-toolbar] canonical preview toolbar"] };
@@ -3429,6 +3421,18 @@ async function auditShellContract(page) {
   });
 
   if (!check.present || check.failures.length > 0) return check;
+  if (opts.readOnly) return { ...check, readOnlySkipped: true };
+  const savedScroll = await captureScrollPosition(page);
+  const initialAttrs = await page.evaluate(() => ({
+    view: document.documentElement.getAttribute("data-uxs-view"),
+    viewport: document.documentElement.getAttribute("data-uxs-viewport"),
+    pins: document.documentElement.getAttribute("data-uxs-pins"),
+    theme: document.documentElement.getAttribute("data-theme"),
+    uxsTheme: document.documentElement.getAttribute("data-uxs-theme"),
+    state: document.documentElement.getAttribute("data-uxs-state"),
+    selectState: document.getElementById("uxs-state-select")?.value ?? null,
+  }));
+  try {
   const measureCanvasSnapshot = () =>
     page.evaluate(() => {
       const canvas = document.querySelector(".uxs-canvas");
@@ -4047,6 +4051,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const nextParent = (el) => {
       if (!el) return null;
+      if (el.assignedSlot) return el.assignedSlot;
       if (el.parentElement) return el.parentElement;
       const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
       return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -4801,21 +4806,17 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
             }
           }
           if (tag === "SLOT" && typeof node.assignedNodes === "function") {
-            return Array.from(node.assignedNodes({ flatten: true }))
+            const assigned = node.assignedNodes({ flatten: true });
+            const slotNodes = assigned && assigned.length > 0 ? assigned : Array.from(node.childNodes || []);
+            return slotNodes
               .map((ch) => collectAccText(ch, false, visited, excludeNode))
               .filter(Boolean)
               .join(" ");
           }
-          const childParts = Array.from(node.childNodes || [])
+          const sourceNodes = node.shadowRoot ? node.shadowRoot.childNodes || [] : node.childNodes || [];
+          const childParts = Array.from(sourceNodes)
             .map((ch) => collectAccText(ch, false, visited, excludeNode))
             .filter(Boolean);
-          if (node.shadowRoot) {
-            childParts.push(
-              ...Array.from(node.shadowRoot.childNodes || [])
-                .map((ch) => collectAccText(ch, false, visited, excludeNode))
-                .filter(Boolean)
-            );
-          }
           return childParts.join(" ");
         } finally {
           visited.delete(node);
@@ -5485,6 +5486,7 @@ async function auditGeometryInventoryAndSlop(page, isMobile, readOnly = false) {
       .evaluate((sels) => {
         const nextParent = (el) => {
           if (!el) return null;
+          if (el.assignedSlot) return el.assignedSlot;
           if (el.parentElement) return el.parentElement;
           const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
           return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -5705,9 +5707,41 @@ export async function auditDisabledHoverViaCdp(page) {
     const prep = await page.evaluate(() => {
       const DEV_SEL =
         "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+      const nextParent = (el) => {
+        if (!el) return null;
+        if (el.assignedSlot) return el.assignedSlot;
+        if (el.parentElement) return el.parentElement;
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+      };
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          if (typeof cur.matches === "function" && cur.matches(sel)) return true;
+        }
+        return false;
+      };
+      const queryAllDeep = (sel, root = document) => {
+        const out = [];
+        const qSeen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(sel)) {
+            if (!qSeen.has(node)) {
+              qSeen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        if (root && root.shadowRoot) walk(root.shadowRoot);
+        walk(root);
+        return out;
+      };
       const isVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+        if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden], details:not([open])")) return false;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
         const r = el.getBoundingClientRect();
@@ -5715,7 +5749,7 @@ export async function auditDisabledHoverViaCdp(page) {
       };
       const isWholeSubtreePeNone = (el) => {
         if (getComputedStyle(el).pointerEvents !== "none") return false;
-        for (const desc of el.querySelectorAll("*")) {
+        for (const desc of queryAllDeep("*", el)) {
           if (!isVisible(desc)) continue;
           if (getComputedStyle(desc).pointerEvents !== "none") return false;
         }
@@ -5725,7 +5759,7 @@ export async function auditDisabledHoverViaCdp(page) {
       const candidates = [];
       let skippedPe = 0;
       const seen = new Set();
-      for (const el of document.querySelectorAll(':disabled, [aria-disabled="true"]')) {
+      for (const el of queryAllDeep(':disabled, [aria-disabled="true"]')) {
         if (seen.has(el)) continue;
         seen.add(el);
         const tagUpper = String(el.tagName || "").toUpperCase();
@@ -5750,11 +5784,50 @@ export async function auditDisabledHoverViaCdp(page) {
       await client.send("CSS.enable");
       const doc = await client.send("DOM.getDocument", { depth: 0 });
       const rootNodeId = doc?.root?.nodeId;
+      const findDeepScript = `(sel) => {
+        const find = (root) => {
+          const hit = root.querySelector(sel);
+          if (hit) return hit;
+          for (const h of root.querySelectorAll("*")) {
+            if (h.shadowRoot) {
+              const r = find(h.shadowRoot);
+              if (r) return r;
+            }
+          }
+          return null;
+        };
+        return find(document);
+      }`;
 
       const snapPaint = (sel, props) =>
         page.evaluate(
           ({ s, propList }) => {
-            const root = document.querySelector(s);
+            const findDeep = (selector, root = document) => {
+              const direct = root.querySelector(selector);
+              if (direct) return direct;
+              for (const host of root.querySelectorAll("*")) {
+                if (host.shadowRoot) {
+                  const hit = findDeep(selector, host.shadowRoot);
+                  if (hit) return hit;
+                }
+              }
+              return null;
+            };
+            const collectDescs = (rootEl) => {
+              const out = [];
+              const walk = (scope) => {
+                if (!scope || out.length >= 30) return;
+                for (const d of scope.querySelectorAll("*")) {
+                  if (out.length >= 30) break;
+                  out.push(d);
+                  if (d.shadowRoot) walk(d.shadowRoot);
+                }
+              };
+              if (rootEl.shadowRoot) walk(rootEl.shadowRoot);
+              walk(rootEl);
+              return out;
+            };
+            const root = findDeep(s);
             if (!root) return null;
             void root.offsetHeight;
             const readStyle = (cs) => {
@@ -5767,7 +5840,7 @@ export async function auditDisabledHoverViaCdp(page) {
               "self::before": readStyle(getComputedStyle(root, "::before")),
               "self::after": readStyle(getComputedStyle(root, "::after")),
             };
-            const descs = Array.from(root.querySelectorAll("*")).slice(0, 30);
+            const descs = collectDescs(root);
             descs.forEach((d, i) => {
               const key = `desc[${i}]:${String(d.tagName || "").toLowerCase()}`;
               snap[key] = readStyle(getComputedStyle(d));
@@ -5786,6 +5859,24 @@ export async function auditDisabledHoverViaCdp(page) {
           nodeId = qRes?.nodeId || 0;
         } catch {
           nodeId = 0;
+        }
+        if (!nodeId) {
+          let objectId = null;
+          try {
+            const evRes = await client.send("Runtime.evaluate", {
+              expression: `(${findDeepScript})(${JSON.stringify(cand.selector)})`,
+              returnByValue: false,
+            });
+            objectId = evRes?.result?.objectId || null;
+            if (objectId) {
+              const reqRes = await client.send("DOM.requestNode", { objectId });
+              nodeId = reqRes?.nodeId || 0;
+            }
+          } catch {
+            nodeId = 0;
+          } finally {
+            if (objectId) await client.send("Runtime.releaseObject", { objectId }).catch(() => {});
+          }
         }
         if (!nodeId) continue;
 
@@ -5833,7 +5924,11 @@ export async function auditDisabledHoverViaCdp(page) {
   } finally {
     await page
       .evaluate(() => {
-        document.querySelectorAll("[data-dsaf-dh]").forEach((el) => el.removeAttribute("data-dsaf-dh"));
+        const rmDeep = (root) => {
+          for (const el of root.querySelectorAll("[data-dsaf-dh]")) el.removeAttribute("data-dsaf-dh");
+          for (const h of root.querySelectorAll("*")) if (h.shadowRoot) rmDeep(h.shadowRoot);
+        };
+        rmDeep(document);
         const st = document.getElementById("dsaf-dh-freeze");
         if (st) st.remove();
         void document.documentElement.offsetHeight;
@@ -5863,9 +5958,57 @@ export async function auditDisabledCursorHitTest(page) {
       "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const nextParent = (el) => {
+      if (!el) return null;
+      if (el.assignedSlot) return el.assignedSlot;
+      if (el.parentElement) return el.parentElement;
+      const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+    };
+    const hasDeepClosest = (el, sel) => {
+      for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+        if (typeof cur.matches === "function" && cur.matches(sel)) return true;
+      }
+      return false;
+    };
+    const containsDeep = (anc, desc) => {
+      for (let cur = desc; cur; cur = nextParent(cur)) {
+        if (cur === anc) return true;
+      }
+      return false;
+    };
+    const queryAllDeep = (sel, root = document) => {
+      const out = [];
+      const qSeen = new Set();
+      const walk = (scope) => {
+        if (!scope || typeof scope.querySelectorAll !== "function") return;
+        for (const node of scope.querySelectorAll(sel)) {
+          if (!qSeen.has(node)) {
+            qSeen.add(node);
+            out.push(node);
+          }
+        }
+        for (const host of scope.querySelectorAll("*")) {
+          if (host.shadowRoot) walk(host.shadowRoot);
+        }
+      };
+      if (root && root.shadowRoot) walk(root.shadowRoot);
+      walk(root);
+      return out;
+    };
+    const deepElementFromPoint = (x, y) => {
+      let hit = document.elementFromPoint(x, y);
+      let guard = 0;
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && guard++ < 16) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      return hit;
+    };
     const isVisible = (el) => {
       if (!el || el.nodeType !== 1) return false;
-      if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+      if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden], details:not([open])")) return false;
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
       const r = el.getBoundingClientRect();
@@ -5873,7 +6016,7 @@ export async function auditDisabledCursorHitTest(page) {
     };
     const isWholeSubtreePeNone = (el) => {
       if (getComputedStyle(el).pointerEvents !== "none") return false;
-      for (const desc of el.querySelectorAll("*")) {
+      for (const desc of queryAllDeep("*", el)) {
         if (!isVisible(desc)) continue;
         if (getComputedStyle(desc).pointerEvents !== "none") return false;
       }
@@ -5888,7 +6031,7 @@ export async function auditDisabledCursorHitTest(page) {
     const violations = [];
     const seen = new Set();
 
-    for (const el of document.querySelectorAll(':disabled, [aria-disabled="true"]')) {
+    for (const el of queryAllDeep(':disabled, [aria-disabled="true"]')) {
       if (seen.has(el)) continue;
       seen.add(el);
       const tagUpper = String(el.tagName || "").toUpperCase();
@@ -5920,7 +6063,7 @@ export async function auditDisabledCursorHitTest(page) {
         sealedControls.push({ tag: tagUpper.toLowerCase(), label });
         let leakedCursor = null;
         for (const [px, py] of points) {
-          const hit = document.elementFromPoint(px, py);
+          const hit = deepElementFromPoint(px, py);
           if (!hit) continue;
           const cur = String(getComputedStyle(hit).cursor || "").toLowerCase();
           if (LEAKED_CURSORS.has(cur)) {
@@ -5944,9 +6087,9 @@ export async function auditDisabledCursorHitTest(page) {
       let badCursor = null;
       let hitTarget = null;
       for (const [px, py] of points) {
-        const hit = document.elementFromPoint(px, py);
+        const hit = deepElementFromPoint(px, py);
         if (!hit) continue;
-        if (hit === el || el.contains(hit)) {
+        if (hit === el || containsDeep(el, hit)) {
           const cur = String(getComputedStyle(hit).cursor || "").toLowerCase();
           if (!ALLOWED_DISABLED_CURSORS.has(cur)) {
             badCursor = cur;
@@ -7792,11 +7935,30 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
   }
   const ctx = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   let zPage = null;
+  let zNav = null;
   try {
     zPage = await ctx.newPage();
-    const zNav = await installNavPolicy(zPage, targetUrl, { sameOriginOnly: opts.sameOriginOnly, notes: opts.navNotes });
-    await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+    zNav = await installNavPolicy(zPage, targetUrl, { sameOriginOnly: opts.sameOriginOnly, notes: opts.navNotes });
+    await zPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => null);
     await zNav.arm();
+    if (zNav.hasBlockedInitial()) {
+      return {
+        checked: false,
+        skippedReason: "disallowed_navigation",
+        findings: [
+          {
+            ruleId: "dsaf/runtime-check-failed",
+            tier: "floor",
+            severity: "error",
+            engine: "dsaf",
+            file: opts.file || targetUrl,
+            line: 1,
+            message: "dsaf navigation policy: disallowed initial navigation; zero-JS probing skipped.",
+          },
+        ],
+        passed: false,
+      };
+    }
     const snap = await zPage.evaluate(() => {
       const txt = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
       const bodyHeight = document.body ? document.body.getBoundingClientRect().height : 0;
@@ -7849,6 +8011,7 @@ export async function auditZeroJsResilience(browser, targetUrl, opts = {}) {
     }
     return evaluateZeroJsSnapshot(snap, { file: opts.file || targetUrl });
   } finally {
+    if (zNav) await zNav.dispose().catch(() => {});
     if (zPage) await zPage.close().catch(() => {});
     await ctx.close().catch(() => {});
   }
@@ -8092,12 +8255,43 @@ export async function auditForcedColors(page, opts = {}) {
     // Outside forced colors: the background fill of each control, what is behind it, and its box-shadow.
     const normalRaw = await page
       .evaluate(() => {
+        const nextParent = (el) => {
+          if (!el) return null;
+          if (el.assignedSlot) return el.assignedSlot;
+          if (el.parentElement) return el.parentElement;
+          const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+          return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+        };
+        const hasDeepClosest = (el, sel) => {
+          for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+            if (typeof cur.matches === "function" && cur.matches(sel)) return true;
+          }
+          return false;
+        };
+        const queryAllDeep = (sel, root = document) => {
+          const out = [];
+          const qSeen = new Set();
+          const walk = (scope) => {
+            if (!scope || typeof scope.querySelectorAll !== "function") return;
+            for (const node of scope.querySelectorAll(sel)) {
+              if (!qSeen.has(node)) {
+                qSeen.add(node);
+                out.push(node);
+              }
+            }
+            for (const host of scope.querySelectorAll("*")) {
+              if (host.shadowRoot) walk(host.shadowRoot);
+            }
+          };
+          walk(root);
+          return out;
+        };
         const visibleBg = (el) => {
           const v = getComputedStyle(el).backgroundColor;
           return /^rgba\([^)]*,\s*0\)$/.test(v) || /\/\s*0(?:\.0+)?%?\s*\)$/.test(v) || v === "transparent" ? "" : v;
         };
         const behind = (el) => {
-          for (let n = el.parentElement; n; n = n.parentElement) {
+          for (let n = nextParent(el); n; n = nextParent(n)) {
             const v = visibleBg(n);
             if (v) return v;
           }
@@ -8108,19 +8302,19 @@ export async function auditForcedColors(page, opts = {}) {
         const DEV_SEL =
           "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
         const isVisible = (el) => {
-          if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+          if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden], details:not([open])")) return false;
           const cs = getComputedStyle(el);
           if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
           const r = el.getBoundingClientRect();
           return r.width > 1 && r.height > 1;
         };
         const isDisabled = (el) =>
-          Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || Boolean(el.closest("fieldset[disabled], [aria-disabled='true']"));
+          Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || hasDeepClosest(el, "fieldset[disabled], [aria-disabled='true']");
         const sel =
           'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="combobox"], [role="textbox"], [role="tab"]';
         const out = {};
         let idx = 0;
-        for (const el of document.querySelectorAll(sel)) {
+        for (const el of queryAllDeep(sel)) {
           if (idx >= 25) break;
           if (!isVisible(el) || isDisabled(el)) continue;
           const tok = `dsaf-fc-${idx++}`;
@@ -8139,16 +8333,47 @@ export async function auditForcedColors(page, opts = {}) {
     const restSnap = await page.evaluate(() => {
       const DEV_SEL =
         "nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator";
+      const nextParent = (el) => {
+        if (!el) return null;
+        if (el.assignedSlot) return el.assignedSlot;
+        if (el.parentElement) return el.parentElement;
+        const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
+      };
+      const hasDeepClosest = (el, sel) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = nextParent(cur)) {
+          if (typeof cur.matches === "function" && cur.matches(sel)) return true;
+        }
+        return false;
+      };
+      const queryAllDeep = (sel, root = document) => {
+        const out = [];
+        const qSeen = new Set();
+        const walk = (scope) => {
+          if (!scope || typeof scope.querySelectorAll !== "function") return;
+          for (const node of scope.querySelectorAll(sel)) {
+            if (!qSeen.has(node)) {
+              qSeen.add(node);
+              out.push(node);
+            }
+          }
+          for (const host of scope.querySelectorAll("*")) {
+            if (host.shadowRoot) walk(host.shadowRoot);
+          }
+        };
+        walk(root);
+        return out;
+      };
       const isVisible = (el) => {
         if (!el || el.nodeType !== 1) return false;
-        if (el.matches(DEV_SEL) || el.closest(DEV_SEL) || el.closest("[inert], [hidden], details:not([open])")) return false;
+        if (hasDeepClosest(el, DEV_SEL) || hasDeepClosest(el, "[inert], [hidden], details:not([open])")) return false;
         const cs = getComputedStyle(el);
         if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
         const r = el.getBoundingClientRect();
         return r.width > 1 && r.height > 1;
       };
       const isDisabled = (el) =>
-        Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || Boolean(el.closest("fieldset[disabled], [aria-disabled='true']"));
+        Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || hasDeepClosest(el, "fieldset[disabled], [aria-disabled='true']");
       const readBorderAndOutline = (cs) => {
         const bSides = ["Top", "Right", "Bottom", "Left"].map((side) => ({
           w: parseFloat(cs[`border${side}Width`]) || 0,
@@ -8173,7 +8398,7 @@ export async function auditForcedColors(page, opts = {}) {
         'button, input:not([type="hidden"]), select, textarea, a[href], [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="combobox"], [role="textbox"], [role="tab"]';
       const controls = [];
       let idx = 0;
-      for (const el of document.querySelectorAll(sel)) {
+      for (const el of queryAllDeep(sel)) {
         if (controls.length >= 25) break;
         if (!isVisible(el) || isDisabled(el)) continue;
         const tag = el.tagName.toLowerCase();
@@ -8219,7 +8444,23 @@ export async function auditForcedColors(page, opts = {}) {
       for (const c of restSnap.slice(0, 12)) {
         const focusSnap = await page
           .evaluate((sel) => {
-            const el = document.querySelector(sel);
+            const findDeep = (selector, root = document) => {
+              const direct = root.querySelector(selector);
+              if (direct) return direct;
+              for (const host of root.querySelectorAll("*")) {
+                if (host.shadowRoot) {
+                  const hit = findDeep(selector, host.shadowRoot);
+                  if (hit) return hit;
+                }
+              }
+              return null;
+            };
+            const deepActive = () => {
+              let a = document.activeElement;
+              while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+              return a;
+            };
+            const el = findDeep(sel);
             if (!el || typeof el.focus !== "function") return null;
             el.focus({ preventScroll: true });
             const cs = getComputedStyle(el);
@@ -8232,7 +8473,7 @@ export async function auditForcedColors(page, opts = {}) {
             const ow = parseFloat(cs.outlineWidth) || 0;
             const os = String(cs.outlineStyle || "none").toLowerCase();
             return {
-              focused: document.activeElement === el,
+              focused: deepActive() === el,
               hasOutline: ow > 0 && os !== "none",
               hasBorder,
               maxBorderW: Math.max(...bSides.map((b) => b.w)),
@@ -8255,15 +8496,21 @@ export async function auditForcedColors(page, opts = {}) {
         }
       }
       await page.evaluate(() => {
-        if (document.activeElement && typeof document.activeElement.blur === "function") {
-          document.activeElement.blur();
+        let act = document.activeElement;
+        while (act && act.shadowRoot && act.shadowRoot.activeElement) act = act.shadowRoot.activeElement;
+        if (act && typeof act.blur === "function") {
+          act.blur();
         }
       }).catch(() => {});
     }
   } finally {
     await page
       .evaluate(() => {
-        document.querySelectorAll("[data-dsaf-fc]").forEach((el) => el.removeAttribute("data-dsaf-fc"));
+        const rmDeep = (root) => {
+          for (const el of root.querySelectorAll("[data-dsaf-fc]")) el.removeAttribute("data-dsaf-fc");
+          for (const h of root.querySelectorAll("*")) if (h.shadowRoot) rmDeep(h.shadowRoot);
+        };
+        rmDeep(document);
       })
       .catch(() => {});
     await page.emulateMedia({ forcedColors: null }).catch(() => {});
@@ -8657,6 +8904,7 @@ export async function auditFocusNotObscured(page, opts = {}) {
       };
       const nextParent = (el) => {
         if (!el) return null;
+        if (el.assignedSlot) return el.assignedSlot;
         if (el.parentElement) return el.parentElement;
         const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
         return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -9074,16 +9322,15 @@ export async function auditLabelInName(page) {
       if (["SCRIPT", "STYLE", "TEMPLATE", "SVG"].includes(tag)) return "";
       if (node.getAttribute("aria-hidden") === "true" || isVisuallyHidden(node)) return "";
       if (tag === "BR") return " ";
-      let rawNodes = Array.from(node.childNodes || []);
-      if (tag === "SLOT" && typeof node.assignedNodes === "function") {
+      let rawNodes = node.shadowRoot
+        ? Array.from(node.shadowRoot.childNodes || [])
+        : Array.from(node.childNodes || []);
+      if (!node.shadowRoot && tag === "SLOT" && typeof node.assignedNodes === "function") {
         const assigned = node.assignedNodes({ flatten: true });
         if (assigned && assigned.length > 0) rawNodes = assigned;
       }
-      const shadowPart = node.shadowRoot
-        ? Array.from(node.shadowRoot.childNodes || []).map((c) => collectVisibleText(c, seen)).join("")
-        : "";
       // B4 (ACT 2ee8b8): adjacent inline boxes render as one word ("A""C""T" reads ACT); only other boxes separate words.
-      const kids = shadowPart + rawNodes.map((c) => collectVisibleText(c, seen)).join("");
+      const kids = rawNodes.map((c) => collectVisibleText(c, seen)).join("");
       return /^(inline|contents)/.test(getComputedStyle(node).display) ? kids : ` ${kids} `;
     };
     const collectAccText = (node, isRoot, visited = new Set()) => {
@@ -9109,21 +9356,17 @@ export async function auditLabelInName(page) {
           return "";
         }
         if (tag === "SLOT" && typeof node.assignedNodes === "function") {
-          return Array.from(node.assignedNodes({ flatten: true }))
+          const assigned = node.assignedNodes({ flatten: true });
+          const slotNodes = assigned && assigned.length > 0 ? assigned : Array.from(node.childNodes || []);
+          return slotNodes
             .map((ch) => collectAccText(ch, false, visited))
             .filter(Boolean)
             .join(" ");
         }
-        const kids = Array.from(node.childNodes || [])
+        const sourceNodes = node.shadowRoot ? node.shadowRoot.childNodes || [] : node.childNodes || [];
+        const kids = Array.from(sourceNodes)
           .map((ch) => collectAccText(ch, false, visited))
           .filter(Boolean);
-        if (node.shadowRoot) {
-          kids.push(
-            ...Array.from(node.shadowRoot.childNodes || [])
-              .map((ch) => collectAccText(ch, false, visited))
-              .filter(Boolean)
-          );
-        }
         return kids.join(" ");
       } finally {
         visited.delete(node);
@@ -9872,6 +10115,7 @@ export async function auditKeyboardTrap(page, opts = {}) {
       walk(document);
       const nextParent = (el) => {
         if (!el) return null;
+        if (el.assignedSlot) return el.assignedSlot;
         if (el.parentElement) return el.parentElement;
         const rn = typeof el.getRootNode === "function" ? el.getRootNode() : null;
         return rn && typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot ? rn.host : null;
@@ -13133,7 +13377,7 @@ async function main() {
         validateOutputAgainstRoots(annCand, "--annotate-failures", outputGuardRoots);
       }
     }
-    const preSearchPaths = isCdpAttachedArg && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+    const preSearchPaths = isCdpAttachedArg ? (args.trustTargetPeers ? [process.cwd()] : []) : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
     axePath = findAxe(args.axePath, preSearchPaths);
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
@@ -13161,7 +13405,7 @@ async function main() {
     process.exit(2);
   }
 
-  const searchPaths = isCdpAttached && !args.trustTargetPeers ? [] : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
+  const searchPaths = isCdpAttached ? (args.trustTargetPeers ? [process.cwd()] : []) : [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
   const pw = loadPlaywright(searchPaths);
   const { chromium } = pw;
   const browser = isCdpAttached
@@ -13461,7 +13705,7 @@ async function main() {
         if (!navBlocked) {
         const isIndexHtml = !/^data:/i.test(target) && basename(target.split(/[?#]/)[0]).toLowerCase() === "index.html";
         if (!args.skipShellCheck && !isIndexHtml) {
-          fileRes.shell = await auditShellContract(page);
+          fileRes.shell = await auditShellContract(page, { readOnly: effReadOnly });
           // A3 (0.19): only a Preview Shell is held to the shell contract. A page is expected to be one when it
           // carries the toolbar, lives under draft/ (the skill's preview convention), or --shell says so.
           const shellExpected = args.shell || /(^|[\\/])draft[\\/]/.test(target);
@@ -13484,7 +13728,7 @@ async function main() {
 
         if (args.screenshot && !screenshotSaved) {
           if (!isCdpAttached) await page.setViewportSize({ width: 1440, height: 900 });
-          const pinsBtn = args.pins ? await page.$('#uxs-pins-btn, [data-uxs-group="pins"] button') : null;
+          const pinsBtn = !effReadOnly && args.pins ? await page.$('#uxs-pins-btn, [data-uxs-group="pins"] button') : null;
           let toggledPins = false;
           if (pinsBtn) {
             const curPins = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-pins"));
@@ -13505,7 +13749,7 @@ async function main() {
 
         if (args.screenshotDiff && !screenshotDiffDone) {
           if (!isCdpAttached) await page.setViewportSize({ width: 1440, height: 900 });
-          const pinsBtn = args.pins ? await page.$('#uxs-pins-btn, [data-uxs-group="pins"] button') : null;
+          const pinsBtn = !effReadOnly && args.pins ? await page.$('#uxs-pins-btn, [data-uxs-group="pins"] button') : null;
           let toggledPins = false;
           if (pinsBtn) {
             const curPins = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-pins"));
@@ -13563,7 +13807,7 @@ async function main() {
         // ponytail: action states are audited at desktop 1440 light only, and without the hover-contrast probe (it moves
         // the pointer, which can undo a state reached by `hover`); add a viewport/theme key per state if that is needed.
         const loadedUrl = page.url();
-        const pageActions = actionStates.filter((st) => !st.match || fileRes.file.includes(st.match) || loadedUrl.includes(st.match));
+        const pageActions = effReadOnly ? [] : actionStates.filter((st) => !st.match || fileRes.file.includes(st.match) || loadedUrl.includes(st.match));
         const actionFailures = [];
         const reloadLoaded = async () => {
           await page.goto(loadedUrl, { waitUntil: "load", timeout: 30000 });
@@ -13896,7 +14140,7 @@ async function main() {
               return "light";
             });
             if (curTheme !== m.theme) {
-              const tog = await findVisibleEl(args.themeToggle);
+              const tog = !effReadOnly ? await findVisibleEl(args.themeToggle) : null;
               const res = tog ? await safeThemeClick(tog) : { ok: false, domChanged: false };
               if (res.ok && isCdpAttached) {
                 cdpThemeToggleClicked = true;
@@ -13906,7 +14150,7 @@ async function main() {
               if (!res.ok) await applyDomThemeFallback(m.theme);
             }
           } else {
-            const themeBtn = await findVisibleEl(`[data-ux-shell-toolbar] [data-theme="${m.theme}"], button[data-theme="${m.theme}"]`);
+            const themeBtn = !effReadOnly ? await findVisibleEl(`[data-ux-shell-toolbar] [data-theme="${m.theme}"], button[data-theme="${m.theme}"]`) : null;
             if (themeBtn) {
               const res = await safeThemeClick(themeBtn);
               if (res.ok && isCdpAttached) {
@@ -14185,6 +14429,10 @@ async function main() {
 
         if (args.zeroJs && !isCdpAttached) {
           fileRes.zeroJsResilience = await auditZeroJsResilience(browser, page.url(), { file: fileRes.file, sameOriginOnly: args.sameOriginOnly, navNotes: consoleErrors });
+          if (fileRes.zeroJsResilience && !fileRes.zeroJsResilience.passed && fileRes.zeroJsResilience.findings?.some((f) => f.tier === "floor")) {
+            fileRes.passed = false;
+            report.allPassed = false;
+          }
         }
 
         const accentPalette = [

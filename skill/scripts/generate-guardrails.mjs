@@ -232,7 +232,9 @@ function projectMdxAsAstro(raw) {
   const exprEnd = (open) => {
     let d = 0;
     const stack = [];
+    const parenStack = [];
     let q = null;
+    let lastSig = "";
     for (let k = open; k < n; k++) {
       if (--exprBudget < 0) return -1;
       const ch = s[k];
@@ -242,8 +244,12 @@ function projectMdxAsAstro(raw) {
           stack.push(d);
           d++;
           q = null;
+          lastSig = "{";
           k++;
-        } else if (ch === q) q = null;
+        } else if (ch === q) {
+          q = null;
+          lastSig = ch;
+        }
         continue;
       }
       if (ch === "/" && s[k + 1] === "*") {
@@ -256,14 +262,34 @@ function projectMdxAsAstro(raw) {
         k = lineEnd(k) - 1;
         continue;
       }
+      const reEnd = skipJsRegexLiteral(s, k, lastSig, open, true);
+      if (reEnd !== -1 && reEnd <= n) {
+        exprBudget -= Math.max(0, reEnd - k - 1);
+        lastSig = "/";
+        k = reEnd - 1;
+        continue;
+      }
       if (ch === '"' || ch === "'" || ch === "`") q = ch;
-      else if (ch === "{") d++;
-      else if (ch === "}") {
+      else if (ch === "{") {
+        d++;
+        lastSig = "{";
+      } else if (ch === "}") {
         d--;
         if (stack.length > 0 && d === stack[stack.length - 1]) {
           stack.pop();
           q = "`";
         } else if (d === 0) return k + 1;
+        lastSig = "}";
+      } else if (ch === "(") {
+        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(open, k - 16), k)));
+        lastSig = "(";
+      } else if (ch === ")") {
+        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      } else if (ch === "=" && s[k + 1] === ">") {
+        lastSig = "=>";
+        k++;
+      } else if (!/\s/.test(ch)) {
+        lastSig = ch;
       }
     }
     return -1;
@@ -348,7 +374,10 @@ function projectMdxAsAstro(raw) {
         let brace = 0;
         let paren = 0;
         let brack = 0;
+        const tplStack = [];
+        const parenStack = [];
         let q = null;
+        let lastSig = "";
         let end = n;
         let p = i;
         while (p < n) {
@@ -358,7 +387,18 @@ function projectMdxAsAstro(raw) {
               p += 2;
               continue;
             }
-            if (c === q || (q !== "`" && c === "\n")) q = null;
+            if (q === "`" && c === "$" && s[p + 1] === "{") {
+              tplStack.push(brace);
+              brace++;
+              q = null;
+              lastSig = "{";
+              p += 2;
+              continue;
+            }
+            if (c === q || (q !== "`" && c === "\n")) {
+              q = null;
+              lastSig = c;
+            }
             p++;
             continue;
           }
@@ -371,18 +411,44 @@ function projectMdxAsAstro(raw) {
             p = ce === -1 ? n : ce + 2;
             continue;
           }
+          const reEnd = skipJsRegexLiteral(s, p, lastSig, i, true);
+          if (reEnd !== -1 && reEnd <= n) {
+            lastSig = "/";
+            p = reEnd;
+            continue;
+          }
           if (c === '"' || c === "'" || c === "`") {
             q = c;
             p++;
             continue;
           }
-          if (c === "{") brace++;
-          else if (c === "}" && brace > 0) brace--;
-          else if (c === "(") paren++;
-          else if (c === ")" && paren > 0) paren--;
-          else if (c === "[") brack++;
-          else if (c === "]" && brack > 0) brack--;
-          else if (brace === 0 && paren === 0 && brack === 0) {
+          if (c === "{") {
+            brace++;
+            lastSig = "{";
+          } else if (c === "}") {
+            if (tplStack.length > 0 && brace - 1 === tplStack[tplStack.length - 1]) {
+              brace--;
+              tplStack.pop();
+              q = "`";
+              p++;
+              continue;
+            }
+            if (brace > 0) brace--;
+            lastSig = "}";
+          } else if (c === "(") {
+            parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(i, p - 16), p)));
+            paren++;
+            lastSig = "(";
+          } else if (c === ")") {
+            if (paren > 0) paren--;
+            lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+          } else if (c === "[") {
+            brack++;
+            lastSig = "[";
+          } else if (c === "]") {
+            if (brack > 0) brack--;
+            lastSig = "]";
+          } else if (brace === 0 && paren === 0 && brack === 0 && tplStack.length === 0) {
             if (c === ";") {
               end = lineEnd(p);
               break;
@@ -402,6 +468,17 @@ function projectMdxAsAstro(raw) {
                 break;
               }
             }
+            if (c === "=" && s[p + 1] === ">") {
+              lastSig = "=>";
+              p++;
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          } else if (c === "=" && s[p + 1] === ">") {
+            lastSig = "=>";
+            p++;
+          } else if (!/\s/.test(c)) {
+            lastSig = c;
           }
           p++;
         }
@@ -7556,7 +7633,7 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
     }
     if (proseStart !== -1 && s.length > proseStart) flushProse(s.length);
   } else {
-    scanRange(0, s.length, "", !ext || ext === ".tsx" || ext === ".jsx" || ext === ".js");
+    scanRange(0, s.length, "", !ext || ext === ".tsx" || ext === ".jsx" || ext === ".js" || ext === ".mjs" || ext === ".cjs");
   }
   return { strSpans: spans, openTags, proseSpans };
 }
@@ -7841,7 +7918,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     }
     return null;
   };
-  const allowJsxInFile = !isMarkupSfc && (!lowerExt || lowerExt === ".tsx" || lowerExt === ".jsx" || lowerExt === ".js");
+  const allowJsxInFile = !isMarkupSfc && (!lowerExt || lowerExt === ".tsx" || lowerExt === ".jsx" || lowerExt === ".js" || lowerExt === ".mjs" || lowerExt === ".cjs");
   const pushStyleTagCss = (cssText, isScssTag, fromTpl, baseLine = 1, collectCssWaivers = false) => {
     if (!cssText) return;
     const workCss = fromTpl ? decodeJsCssTemplateEscapes(cssText, allowJsxInFile) : cssText;
@@ -9007,8 +9084,11 @@ function walk(dir, root, out = [], seenDirs = new Set(), realRootDir = safeReal(
       entries = readdirSync(curDir, { withFileTypes: true }).sort(
         (a, b) => Number(a.isSymbolicLink()) - Number(b.isSymbolicLink()) || a.name.localeCompare(b.name, "en")
       );
-    } catch {
-      continue;
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) continue;
+      const relDir = relative(root, curDir).replace(/\\\\/g, "/") || ".";
+      console.error("ERROR: Failed to read directory " + escLog(relDir) + ": " + escLog(err && err.message ? err.message : String(err)));
+      process.exit(2);
     }
     for (const e of entries) {
       if (SKIP.has(e.name)) continue;
@@ -11145,11 +11225,11 @@ if (isStyle) {
     const onRawCmt = (kind, s0, e0, text0) => rawComments.push({ kind, start: s0, end: e0, text: text0 });
     const cleanRaw = isMarkupSfc
       ? stripHtmlSource(raw, lowerRel.endsWith(".svelte"), lowerRel.endsWith(".vue"), lowerRel.endsWith(".astro"), onRawCmt)
-      : stripComments(raw, false, true, true, fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js", onRawCmt, 0);
+      : stripComments(raw, false, true, true, fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".mjs" || fileExt === ".cjs", onRawCmt, 0);
     const waivedByRule = collectWaivedReflexLines(
       raw,
       rawComments,
-      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".astro" || fileExt === ".svelte",
+      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".mjs" || fileExt === ".cjs" || fileExt === ".astro" || fileExt === ".svelte",
       fileExt === ".astro"
     );
     // Open Graph image templates: the whole file, or in a script file the lines of each \`new ImageResponse(...)\` call,
@@ -11664,12 +11744,47 @@ function hasMergedPaletteContrastIssues(pal) {
 function selectContrastSafePalette(targetColorsObj, isDark) {
   if (!targetColorsObj || typeof targetColorsObj !== "object") return {};
   const slotDefaults = isDark ? DESIGN_MD_DARK_DEFAULTS : DESIGN_MD_LIGHT_DEFAULTS;
-  const provided = {};
+  const canonicalKeys = new Set(Object.keys(DESIGN_MD_LIGHT_DEFAULTS));
+  const dangerousKeys = new Set(["__proto__", "constructor", "prototype"]);
+  const provided = Object.create(null);
+  const modePrefixed = new Set();
+  const addEntry = (rawKey, rawVal, forcePrefixed = false) => {
+    if (typeof rawVal !== "string") return;
+    const trimmed = rawVal.trim();
+    if (!parseHexToRgbForContrast(trimmed)) return;
+    let k = String(rawKey || "").trim().toLowerCase();
+    if (!k || k === "dark" || k === "light") return;
+    let prefixed = forcePrefixed;
+    if (!isDark) {
+      if (k.startsWith("dark.") || k.startsWith("dark-")) return;
+      if (k.startsWith("light.") || k.startsWith("light-")) {
+        k = k.slice(6);
+        prefixed = true;
+      }
+    } else {
+      if (k.startsWith("light.") || k.startsWith("light-")) return;
+      if (k.startsWith("dark.") || k.startsWith("dark-")) {
+        k = k.slice(5);
+        prefixed = true;
+      }
+    }
+    const dashed = k.replace(/\./g, "-");
+    if (canonicalKeys.has(dashed)) k = dashed;
+    if (!k || dangerousKeys.has(k)) return;
+    if (prefixed || !modePrefixed.has(k)) {
+      provided[k] = trimmed;
+      if (prefixed) modePrefixed.add(k);
+    }
+  };
   for (const [k, raw] of Object.entries(targetColorsObj)) {
-    if (k === "dark" || k === "light" || typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (!parseHexToRgbForContrast(trimmed)) continue;
-    provided[k] = trimmed;
+    if (k === "dark") continue;
+    if (k === "light") {
+      if (!isDark && raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const [lk, lv] of Object.entries(raw)) addEntry(lk, lv, true);
+      }
+      continue;
+    }
+    addEntry(k, raw, false);
   }
   if (Object.keys(provided).length === 0) return {};
 
@@ -12146,7 +12261,7 @@ export function compileLlmsFullTxt(opts = {}) {
               if (n <= 0) break;
               off += n;
             }
-            inlineDesignMd = escCtlKeepNewlines(buf.toString("utf8", 0, off).replace(/\uFFFD+$/, "").slice(0, 24_000).trim());
+            inlineDesignMd = escCtlKeepNewlines(buf.toString("utf8", 0, off).replace(/\uFFFD+$/, "").replace(/\r\n?/g, "\n").slice(0, 24_000).trim());
           } finally {
             closeSync(dmFd);
           }
@@ -12283,7 +12398,26 @@ export function generateGuardrails(arg1 = {}, arg2 = {}) {
       const { content } = compileLlmsFullTxt({ targetDir: targetDir || ".", write: false });
       plans.push({ dest, content, label: writeOpts.label, writeOpts });
     }
-    if (plans.length === 2 && resolve(plans[0].dest) === resolve(plans[1].dest)) {
+    const normOutDest = (p) => {
+      const resolved = resolve(p);
+      const tail = [];
+      let cur = resolved;
+      let canon = resolved;
+      while (true) {
+        try {
+          const real = (realpathSync.native || realpathSync)(cur);
+          canon = tail.length ? join(real, ...tail.reverse()) : real;
+          break;
+        } catch {
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          tail.push(basename(cur));
+          cur = parent;
+        }
+      }
+      return process.platform === "darwin" || process.platform === "win32" ? canon.toLowerCase() : canon;
+    };
+    if (plans.length === 2 && normOutDest(plans[0].dest) === normOutDest(plans[1].dest)) {
       throw new Error(`Output paths for --llms-txt and --llms-full collide: ${plans[0].dest}`);
     }
     for (const p of plans) {

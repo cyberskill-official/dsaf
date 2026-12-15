@@ -1346,6 +1346,25 @@ export function runSelfTest({
       const reconEscRun = spawnSync(process.execPath, [reconCli, join(scratch, `missing\x1b[31mdir`)], { encoding: "utf8" });
       assert.equal(reconEscRun.status, 2);
       assert.equal(reconEscRun.stderr.includes("\x1b"), false, "C-35: recon CLI error must escape control characters");
+
+      // C2-18: @radix-ui/themes product app classifies as Mode C (not Mode S), while @radix-ui/react-dialog stays headless
+      const radixThemesApp = mk("r2-radix-themes", {
+        "package.json": JSON.stringify({ name: "themes-app", exports: "./src/index.ts", dependencies: { "@radix-ui/themes": "^3.0.0", react: "^19.0.0" } }),
+        "tokens/colors.tokens.json": JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }),
+        "src/components/Btn.tsx": "export const Btn = () => <button>Ok</button>;\n",
+      });
+      assert.equal(radixThemesApp.recommendedMode, "C", "C2-18: @radix-ui/themes must classify product app with exports/tokens as Mode C");
+      const radixHeadlessLib = mk("r2-radix-headless", {
+        "package.json": JSON.stringify({ name: "ds-lib", exports: "./src/index.ts", dependencies: { "@radix-ui/react-dialog": "^1.0.0", react: "^19.0.0" } }),
+        "tokens/colors.tokens.json": JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }),
+        "src/components/Btn.tsx": "export const Btn = () => <button>Ok</button>;\n",
+      });
+      assert.equal(radixHeadlessLib.recommendedMode, "S", "C2-18 clean control: @radix-ui/react-dialog remains headless so DS library stays Mode S");
+
+      // C2-26: recon parseArgs catch escapes ANSI/control sequences
+      const reconBadFlag = spawnSync(process.execPath, [reconCli, `--bad\x1b[31mflag`], { encoding: "utf8" });
+      assert.equal(reconBadFlag.status, 2);
+      assert.equal(reconBadFlag.stderr.includes("\x1b"), false, "C2-26: recon parseArgs error must escape ANSI");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

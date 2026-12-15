@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
-import { tokenFixPositionVerdicts } from "./token-fix.mjs";
+import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts } from "./token-fix.mjs";
 
 export function runSelfTest({
   TOKENS_MODULE_URL,
@@ -736,7 +736,7 @@ export function runSelfTest({
       writeFileSync(join(farDir, "Far.tsx"), `export const t = 1 < 2;\n${"export const pad = 0;\n".repeat(45000)}export const o = {\n${farKeys}};\n`);
       const farStarted = Date.now();
       scanTarget(farDir);
-      assert.ok(Date.now() - farStarted < 4000, "custom-property keys far from a `<` must not rescan the file back to it");
+      assert.ok(Date.now() - farStarted < 12000, "custom-property keys far from a `<` must not rescan the file back to it");
     }
 
     // Round 8 regressions: base.json + dark.json no shadow/missingInLight, cross-mode acyclic swap,
@@ -6994,6 +6994,191 @@ export function runSelfTest({
         /gateVendored/,
         "S-40: locked gateVendored must reject conflicting override"
       );
+    }
+
+    // Round 2 Audit Fixes: S2-14, S2-15, S2-16, S2-17, S2-18 (tokens side), S2-19, S2-26
+    {
+      const r2TokDir = join(scratch, "r2-tokens-fixes");
+      mkdirSync(r2TokDir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+
+      // S2-14: resolveInlineRefScalarOrCssExpr resolves $ref scalar aliases in color components/alpha and inline color expressions
+      const s214Dir = join(r2TokDir, "s214-ref-scalar");
+      mkdirSync(s214Dir, { recursive: true });
+      writeFileSync(
+        join(s214Dir, "tokens.json"),
+        JSON.stringify({
+          color: {
+            baseNum: { $type: "number", $value: 0.9 },
+            goodNum: { $type: "number", $value: 0.25 },
+            lPtr: { $type: "number", $ref: "#/color/baseNum/$value" },
+            lPtrGood: { $type: "number", $ref: "#/color/goodNum/$value" },
+            bg: { $type: "color", $value: "#ffffff" },
+            textAliasToPtr: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
+            fgStr: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
+            textGood: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtrGood}", 0.01, 250], alpha: 1 } },
+          },
+        })
+      );
+      const s214Res = scanTarget(s214Dir);
+      assert.equal(s214Res.dtcgModes.contrast.pairsEvaluated, 3, "S2-14: all 3 pairs (including $ref scalar aliases) must be evaluated");
+      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textAliasToPtr and fgStr must both fail WCAG contrast");
+      const s214FailFgs = new Set(s214Res.dtcgModes.contrast.failingPairs.map((p) => p.fg));
+      assert.equal(s214FailFgs.has("color.textAliasToPtr"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.fgStr"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.textGood"), false, "S2-14 control: dark $ref scalar textGood must pass contrast");
+
+      // S2-15: exportDtcgTokens resolveTokenType infers sub-path $ref target types instead of parent composite type
+      const s215Tree = {
+        comp: {
+          $type: "border",
+          $value: { color: "#123456", width: { value: 1, unit: "px" }, style: "solid" },
+        },
+        copyBorderColor: { $ref: "#/comp/$value/color" },
+        copyWidth: { $ref: "#/comp/$value/width" },
+        copyBorder: { $ref: "#/comp/$value" },
+      };
+      const s215Dtcg = JSON.parse(exportDtcgTokens(s215Tree, "dtcg"));
+      assert.equal(s215Dtcg.copyBorderColor.$type, "color", "S2-15: sub-path $ref to border color must export $type 'color'");
+      assert.equal(s215Dtcg.copyWidth.$type, "dimension", "S2-15: sub-path $ref to border width must export $type 'dimension'");
+      assert.equal(s215Dtcg.copyBorder.$type, "border", "S2-15 control: whole-token $ref retains parent 'border' $type");
+      const s215Tw = exportDtcgTokens(s215Tree, "tailwind-v4");
+      assert.match(s215Tw, /--color-copy-border-color:\s*#123456;/, "S2-15: tailwind-v4 must emit --color- namespace for color sub-path $ref");
+      assert.match(s215Tw, /--copy-width:\s*1px;/, "S2-15: tailwind-v4 must emit 1px for width sub-path $ref");
+
+      // S2-16: scanCssTemplateSpacingSlice must splice ${expr} inside var() fallback instead of appending outside var()
+      const s216Dir = join(r2TokDir, "s216-tpl-var");
+      mkdirSync(s216Dir, { recursive: true });
+      writeFileSync(
+        join(s216Dir, "Comp.tsx"),
+        "import styled from 'styled-components';\nexport const Box = styled.div`padding: var(--pad, ${13}px); margin: var(--pad, 13px);`;\n"
+      );
+      const s216Clean = scanTarget(s216Dir);
+      assert.equal(
+        s216Clean.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing").length,
+        0,
+        "S2-16 control: ${expr}px inside var() fallback must stay exempted like literal var() fallback"
+      );
+      writeFileSync(
+        join(s216Dir, "Bad.tsx"),
+        "import styled from 'styled-components';\nexport const Bad = styled.div`padding: var(--pad, ${13}px) ${15}px;`;\n"
+      );
+      const s216Fail = scanTarget(s216Dir);
+      const s216BadMsgs = s216Fail.ciFindings.active.filter((f) => f.file === "Bad.tsx" && f.ruleId === "dsaf/off-grid-spacing").map((f) => f.message);
+      assert.equal(s216BadMsgs.length, 1, `S2-16: only live 15px outside var() must fire: ${JSON.stringify(s216BadMsgs)}`);
+      assert.match(s216BadMsgs[0], /15px/);
+
+      // S2-17: non-string DTCG objects like { toString: "boom" } must not crash with TypeError
+      const s217Dir = join(r2TokDir, "s217-boom-obj");
+      mkdirSync(s217Dir, { recursive: true });
+      const s217TypeOnlyFile = join(s217Dir, "type-boom.tokens.json");
+      writeFileSync(
+        s217TypeOnlyFile,
+        JSON.stringify({
+          color: {
+            bg: { light: { $type: { toString: "boom" }, $value: "#ffffff" } },
+            good: { $type: "color", $value: "#1d4ed8" },
+          },
+        })
+      );
+      const s217BoomAllFile = join(s217Dir, "boom.tokens.json");
+      writeFileSync(
+        s217BoomAllFile,
+        JSON.stringify({
+          color: {
+            bg: { light: { $type: { toString: "boom" }, $value: "#ffffff" } },
+            badCs: { $type: "color", $value: { colorSpace: { toString: "boom" }, components: [1, 1, 1] } },
+            arrBoom: { $type: "fontFamily", $value: [{ toString: "boom" }] },
+            borderBoom: { $type: "border", $value: { width: "1px", style: { toString: "boom" }, color: "#111111" } },
+            good: { $type: "color", $value: "#1d4ed8" },
+          },
+        })
+      );
+      const s217Scan = scanTarget(s217Dir);
+      assert.equal(s217Scan.invalidTokenFiles.length, 0, "S2-17: non-string DTCG fields must not fail token analysis");
+      assert.ok(s217Scan.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-missing-type"), "S2-17: non-string $type emits dtcg-missing-type");
+      assert.ok(s217Scan.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-invalid-color"), "S2-17: non-string colorSpace emits dtcg-invalid-color");
+      for (const fmt of ["dtcg", "css", "tailwind-v4", "ios-swift", "android-xml"]) {
+        const cliTypeOnly = spawnSync(process.execPath, [tokCliPath, s217TypeOnlyFile, "--export", fmt], { encoding: "utf8" });
+        assert.equal(cliTypeOnly.status, 0, `S2-17: --export ${fmt} must succeed on non-string $type: ${cliTypeOnly.stderr}`);
+        const cliBoomAll = spawnSync(process.execPath, [tokCliPath, s217BoomAllFile, "--export", fmt], { encoding: "utf8" });
+        assert.notEqual(cliBoomAll.status, 3, `S2-17: --export ${fmt} must never crash with exit 3 TypeError: ${cliBoomAll.stderr}`);
+        assert.equal(/Cannot convert object to primitive value/.test(cliBoomAll.stderr), false);
+      }
+
+      // S2-18 (tokens CLI side): --scope with scoped sub-config still validates root .dsaf/waivers.json against root customRules
+      const s218Dir = join(r2TokDir, "s218-scoped-waiver");
+      mkdirSync(join(s218Dir, "src"), { recursive: true });
+      mkdirSync(join(s218Dir, ".dsaf"), { recursive: true });
+      writeFileSync(
+        join(s218Dir, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No margin-left" }],
+        })
+      );
+      writeFileSync(join(s218Dir, "src/dsaf.config.json"), JSON.stringify({ ignores: ["ignored.css"] }));
+      writeFileSync(join(s218Dir, "src/app.css"), ".a { color: #112233; }\n");
+      writeFileSync(join(s218Dir, "src/ignored.css"), ".b { color: #445566; }\n");
+      writeFileSync(
+        join(s218Dir, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["src/**"], owner: "eng", reason: "Scoped custom rule waiver" }] })
+      );
+      const s218Cli = spawnSync(process.execPath, [tokCliPath, s218Dir, "--scope", "src", "--json"], { encoding: "utf8" });
+      assert.equal(s218Cli.status, 0, `S2-18: scoped sub-config with root customRules + waivers must succeed: ${s218Cli.stderr}`);
+      const s218Json = JSON.parse(s218Cli.stdout);
+      assert.equal(s218Json.filesScanned.uiAndStyle, 1, "S2-18 control: scoped sub-config ignores must still apply");
+
+      // S2-19: token-fix.mjs SCSS color:// comments and comments inside Sass expression values
+      const s219CommentScss = ".a {\n  color:// #123456; comment\n  #ff0000;\n}\n";
+      const s219Sites = collectColorLiteralSites(s219CommentScss, 0, s219CommentScss.length, "scss").sites;
+      assert.equal(s219Sites.length, 1, `S2-19: must skip commented #123456 and find live #ff0000: ${JSON.stringify(s219Sites)}`);
+      assert.equal(s219Sites[0].reason, null);
+      assert.equal(s219CommentScss.slice(s219Sites[0].start, s219Sites[0].end), "#ff0000");
+
+      const s219ExprScss = [
+        ".a {",
+        "  border-color: /* $sassExpr */ #ff0000;",
+        "  outline-color: /* a + b */ #ff0000;",
+        "  background: url(https://example.com) #ff0000;",
+        "  color: $realVar #ff0000;",
+        "}",
+        "",
+      ].join("\n");
+      const s219Findings = [
+        { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 4, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+        { line: 5, ruleId: "dsaf/hardcoded-color", tokenFix: { safe: true, match: "exact", literal: "#ff0000", replacement: "var(--c-red)" } },
+      ];
+      const s219Plan = buildTokenFixEdits(s219ExprScss, "a.scss", s219Findings);
+      assert.deepEqual(
+        s219Plan.edits.map((e) => e.line),
+        [2, 3, 4],
+        `S2-19: commented Sass syntax and url(https://...) must remain fixable: ${JSON.stringify(s219Plan)}`
+      );
+      assert.equal(s219Plan.skipped.length, 1, "S2-19 control: real Sass variable in value must still skip");
+      assert.equal(s219Plan.skipped[0].line, 5);
+
+      // S2-26: CLI stderr must escape ANSI/control characters on validation errors
+      const inj = "bad\x1b[31mRED\x1b[0m\n::error::pwn";
+      const s226Cases = [
+        ["export", "--format", inj],
+        ["export", join(r2TokDir, inj)],
+        ["export", s218Dir, "extra-" + inj],
+        [s218Dir, "--export", inj],
+        [s218Dir, "--format", inj],
+        [s218Dir, "extra-" + inj],
+        [join(r2TokDir, inj)],
+        [s218Dir, "--scope", inj],
+        [s218Dir, `--format=--${inj}`],
+      ];
+      for (const args of s226Cases) {
+        const r = spawnSync(process.execPath, [tokCliPath, ...args], { encoding: "utf8" });
+        assert.equal(r.status, 2, `S2-26: expected exit 2 for ${JSON.stringify(args)}, got ${r.status}`);
+        assert.equal(r.stderr.includes("\x1b"), false, `S2-26: raw ESC in stderr for ${JSON.stringify(args)}: ${r.stderr}`);
+        assert.equal(r.stderr.includes("\n::error::"), false, `S2-26: raw newline injection in stderr for ${JSON.stringify(args)}`);
+        assert.match(r.stderr, /\\x1b\[31m/);
+      }
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

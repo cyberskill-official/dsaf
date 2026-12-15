@@ -16,6 +16,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve, relative } from 
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   applyCentralWaivers,
@@ -3543,6 +3544,85 @@ function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
   return false;
 }
 
+function resolveFloorMaxFileBytes(options = {}) {
+  const rawEnvMax = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
+  const envMax = rawEnvMax !== "" && Number.isFinite(Number(rawEnvMax)) && Number(rawEnvMax) >= 0 ? Number(rawEnvMax) : undefined;
+  const maxSizeLockedUnset =
+    Boolean(options.config?.locked?.includes("maxFileSize")) &&
+    (options.config?.maxFileSize === undefined || options.config?.maxFileSize === null);
+  return options.maxFileBytes !== undefined && options.maxFileBytes !== null
+    ? options.maxFileBytes
+    : options.config?.maxFileSize ?? (maxSizeLockedUnset ? undefined : envMax);
+}
+
+function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options) {
+  if (options.config?.rules?.["dsaf/design-md-section-order"] === "off") return null;
+  const dmIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
+  const dmCfgDir = options.config?.path ? dirname(options.config.path) : startDir;
+  const dmCandidates = targetIsDir
+    ? [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")]
+    : /(?:^|[\\/])design\.md$/i.test(absTarget)
+    ? [absTarget]
+    : [];
+  const seenDmCanon = new Set();
+  const dmCi = process.platform === "darwin" || process.platform === "win32";
+  for (const dmAbs of dmCandidates) {
+    if (!existsSync(dmAbs) || !statSync(dmAbs).isFile()) continue;
+    const dmKey = dmCi ? canonPathSimple(dmAbs).toLowerCase() : canonPathSimple(dmAbs);
+    if (seenDmCanon.has(dmKey)) continue;
+    seenDmCanon.add(dmKey);
+    if (dmIgnorePred) {
+      const relCfg = relative(dmCfgDir, dmAbs).replace(/\\/g, "/");
+      if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && dmIgnorePred(relCfg)) continue;
+    }
+    const dmLst = lstatSync(dmAbs);
+    const dmReal = canonPathSimple(dmAbs);
+    const dmRel = targetIsDir ? relative(absTarget, dmAbs).replace(/\\/g, "/") : basename(dmAbs);
+    const escapes = targetIsDir && !isWithinRootDir(rootCheckBase, dmReal);
+    const sym = dmLst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, dmAbs));
+    if (escapes || sym) {
+      return { dmAbs, dmRel, unsafe: true, isProtected: false, oversized: false, orderFindings: [], origDm: null };
+    }
+    const checkDmProt = (c) =>
+      !options.ignoreProtected &&
+      [...rootContexts, ...getRulesContextsForDir(dirname(c))].some((ctx) => isProtectedPath(c, ctx));
+    const isProtected = checkDmProt(dmAbs) || checkDmProt(dmReal);
+    const dmMaxCap =
+      reqMaxFileBytes === 0 ? Infinity : typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000;
+    if (dmLst.size > dmMaxCap) {
+      return { dmAbs, dmRel, unsafe: false, isProtected, oversized: true, dmMaxCap, orderFindings: [], origDm: null };
+    }
+    const origDm = readFileSync(dmAbs, "utf8");
+    let dmReport = null;
+    try {
+      dmReport = auditDesignMd(dmAbs, { ...(targetIsDir ? { rootDir: absTarget } : {}), skipExternalRefs: true });
+    } catch {}
+    let orderFindings = (dmReport?.findings || []).filter((f) => f.ruleId === "dsaf/design-md-section-order");
+    const dmProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
+    const dmRuleSet =
+      options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
+    if (dmProfile !== "strict" || dmRuleSet) {
+      orderFindings = applyGateProfile(orderFindings, dmProfile, { ruleSet: dmRuleSet });
+    }
+    if (options.config) {
+      orderFindings = applyConfigRules(orderFindings, options.config);
+    }
+    if (options.waivers) {
+      orderFindings = applyCentralWaivers(orderFindings, options.waivers, {
+        allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
+        profile: dmProfile,
+        ruleSet: dmRuleSet,
+        config: options.config,
+        reportRoot: dmCfgDir,
+        absPath: () => dmAbs,
+      }).active;
+    }
+    orderFindings = orderFindings.filter((f) => f.ruleId === "dsaf/design-md-section-order");
+    return { dmAbs, dmRel, unsafe: false, isProtected, oversized: false, orderFindings, origDm };
+  }
+  return null;
+}
+
 export function planFloorFixes(target = ".", options = {}) {
   const absTarget = resolve(target);
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
@@ -3577,15 +3657,7 @@ export function planFloorFixes(target = ".", options = {}) {
     maxFiles = options.maxFiles;
   }
 
-  const rawEnvMax = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
-  const envMax = rawEnvMax !== "" && Number.isFinite(Number(rawEnvMax)) && Number(rawEnvMax) >= 0 ? Number(rawEnvMax) : undefined;
-  const maxSizeLockedUnset =
-    Boolean(options.config?.locked?.includes("maxFileSize")) &&
-    (options.config?.maxFileSize === undefined || options.config?.maxFileSize === null);
-  const reqMaxFileBytes =
-    options.maxFileBytes !== undefined && options.maxFileBytes !== null
-      ? options.maxFileBytes
-      : options.config?.maxFileSize ?? (maxSizeLockedUnset ? undefined : envMax);
+  const reqMaxFileBytes = resolveFloorMaxFileBytes(options);
   const externalCssBlocks = options.dsCss === false ? [] : discoverExternalDsCss(startDir, options.dsCss ?? []);
   const baseline = checkTarget(target, {
     tier: "all",
@@ -3722,106 +3794,55 @@ export function planFloorFixes(target = ".", options = {}) {
     }
   }
 
-  // Optional DESIGN.md section-order deterministic auto-fix
-  const dmRuleOff = options.config?.rules?.["dsaf/design-md-section-order"] === "off";
-  const dmIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
-  const dmCfgDir = options.config?.path ? dirname(options.config.path) : startDir;
-  if (!dmRuleOff && (!ruleFilter || ruleFilter.has("dsaf/design-md-section-order"))) {
-    const dmCandidates = targetIsDir
-      ? [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")]
-      : /(?:^|[\\/])design\.md$/i.test(absTarget)
-      ? [absTarget]
-      : [];
-    const seenDmCanon = new Set();
-    const dmCi = process.platform === "darwin" || process.platform === "win32";
-    for (const dmAbs of dmCandidates) {
-      if (!existsSync(dmAbs) || !statSync(dmAbs).isFile()) continue;
-      const dmKey = dmCi ? canonPathSimple(dmAbs).toLowerCase() : canonPathSimple(dmAbs);
-      if (seenDmCanon.has(dmKey)) continue;
-      seenDmCanon.add(dmKey);
-      if (dmIgnorePred) {
-        const relCfg = relative(dmCfgDir, dmAbs).replace(/\\/g, "/");
-        if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && dmIgnorePred(relCfg)) continue;
+  // Optional DESIGN.md section-order deterministic auto-fix & Floor/requested accounting
+  const dmState = evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options);
+  const dmFloorFindings = dmState ? dmState.orderFindings.filter((f) => f.tier === "floor") : [];
+  if (dmFloorFindings.length > 0 && dmState) {
+    floorFiles.add(dmState.dmRel);
+  }
+  if (dmState && (!ruleFilter || ruleFilter.has("dsaf/design-md-section-order"))) {
+    const plannableOrder = dmState.orderFindings.filter((f) => {
+      const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+      const namedDespiteProfile = Boolean(ruleFilter?.has(f.ruleId) && isGateProfileDemotion(f.demotedBy));
+      return (
+        f.tier === "floor" ||
+        ((!f.demotedBy || namedDespiteProfile) && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)))
+      );
+    });
+    if (dmState.unsafe) {
+      protectedSkipped.push({ file: dmState.dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
+    } else if (dmState.isProtected) {
+      if (plannableOrder.length > 0 || dmState.oversized) {
+        protectedSkipped.push({ file: dmState.dmRel, findingsCount: plannableOrder.length || 1, reason: "protectedFiles match in .dsaf/rules.json" });
       }
-      const dmLst = lstatSync(dmAbs);
-      const dmReal = canonPathSimple(dmAbs);
-      const dmRel = targetIsDir ? relative(absTarget, dmAbs).replace(/\\/g, "/") : basename(dmAbs);
-      const escapes = targetIsDir && !isWithinRootDir(rootCheckBase, dmReal);
-      const sym = dmLst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, dmAbs));
-      const checkDmProt = (c) =>
-        !options.ignoreProtected &&
-        [...rootContexts, ...getRulesContextsForDir(dirname(c))].some((ctx) => isProtectedPath(c, ctx));
-      if (checkDmProt(dmAbs) || checkDmProt(dmReal) || escapes || sym) {
-        protectedSkipped.push({ file: dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
-        break;
-      }
-      const dmMaxCap = reqMaxFileBytes === 0 ? Infinity : typeof reqMaxFileBytes === "number" && Number.isFinite(reqMaxFileBytes) && reqMaxFileBytes > 0 ? reqMaxFileBytes : 10_000_000;
-      if (dmLst.size > dmMaxCap) {
-        manualSkipped.push({
-          file: dmRel,
-          ruleId: "size",
-          line: 0,
-          reason: `exceeded maxFileBytes=${dmMaxCap}`,
-        });
-        continue;
-      }
-      const origDm = readFileSync(dmAbs, "utf8");
-      let dmReport = null;
-      try {
-        dmReport = auditDesignMd(dmAbs, { ...(targetIsDir ? { rootDir: absTarget } : {}), skipExternalRefs: true });
-      } catch {}
-      let orderFindings = (dmReport?.findings || []).filter((f) => f.ruleId === "dsaf/design-md-section-order");
-      const dmProfile = options.profile || options.config?.profile || options.defaultProfile || DEFAULT_GATE_PROFILE;
-      const dmRuleSet =
-        options.ruleSet !== undefined && options.ruleSet !== null ? parseRuleSet(options.ruleSet) : parseRuleSet(options.config?.ruleSet);
-      if (dmProfile !== "strict" || dmRuleSet) {
-        orderFindings = applyGateProfile(orderFindings, dmProfile, { ruleSet: dmRuleSet });
-      }
-      if (options.config) {
-        orderFindings = applyConfigRules(orderFindings, options.config);
-      }
-      if (options.waivers) {
-        orderFindings = applyCentralWaivers(orderFindings, options.waivers, {
-          allowFloorWaivers: Boolean(options.config?.allowFloorWaivers),
-          profile: dmProfile,
-          ruleSet: dmRuleSet,
-          config: options.config,
-          reportRoot: dmCfgDir,
-          absPath: () => dmAbs,
-        }).active;
-      }
-      orderFindings = orderFindings.filter((f) => {
-        if (f.ruleId !== "dsaf/design-md-section-order") return false;
-        const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
-        const namedDespiteProfile = Boolean(ruleFilter?.has(f.ruleId) && isGateProfileDemotion(f.demotedBy));
-        return (
-          f.tier === "floor" ||
-          ((!f.demotedBy || namedDespiteProfile) && !downgradedByConfig && ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)))
-        );
+    } else if (dmState.oversized) {
+      manualSkipped.push({
+        file: dmState.dmRel,
+        ruleId: "size",
+        line: 0,
+        reason: `exceeded maxFileBytes=${dmState.dmMaxCap}`,
       });
-      if (orderFindings.length > 0) {
-        const fixedDm = fixSectionOrder(origDm);
-        if (fixedDm !== origDm) {
-          if (filePlans.length < maxFiles) {
-            filePlans.push({
-              file: dmAbs,
-              rel: dmRel,
-              changed: true,
-              patchCount: orderFindings.length,
-              patches: orderFindings.map((of) => ({
-                ruleId: "dsaf/design-md-section-order",
-                line: of.line || 1,
-                summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
-              })),
-              skipped: [],
-              newContent: fixedDm,
-            });
-          } else {
-            manualSkipped.push({ file: dmRel, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
-          }
+    } else if (plannableOrder.length > 0) {
+      const fixedDm = fixSectionOrder(dmState.origDm);
+      if (fixedDm !== dmState.origDm) {
+        if (filePlans.length < maxFiles) {
+          filePlans.push({
+            file: dmState.dmAbs,
+            rel: dmState.dmRel,
+            changed: true,
+            patchCount: plannableOrder.length,
+            patches: plannableOrder.map((of) => ({
+              ruleId: "dsaf/design-md-section-order",
+              line: of.line || 1,
+              summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
+            })),
+            skipped: [],
+            newContent: fixedDm,
+          });
+        } else {
+          manualSkipped.push({ file: dmState.dmRel, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
         }
       }
-      break;
     }
   }
 
@@ -3829,7 +3850,7 @@ export function planFloorFixes(target = ".", options = {}) {
     version: FIX_VERSION,
     target: absTarget,
     dryRun: true,
-    beforeFloor: baseline.counts.floor,
+    beforeFloor: baseline.counts.floor + dmFloorFindings.length,
     filesWithFloor: floorFiles.size,
     filesPlanned: filePlans.length,
     patchesPlanned: filePlans.reduce((n, f) => n + f.patchCount, 0),
@@ -3923,17 +3944,29 @@ export function applyFloorFixes(target = ".", options = {}) {
     ...(options.rtl ? { rtl: true } : {}),
     ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
   });
+  const reqMaxFileBytes = resolveFloorMaxFileBytes(options);
+  const startDir = existsSync(plan.target) && statSync(plan.target).isFile() ? dirname(plan.target) : plan.target;
+  const rootContexts = options.ignoreProtected ? [] : findRulesContexts(startDir, startDir);
+  const dirRulesCache = new Map();
+  const getRulesContextsForDir = (dir) => {
+    if (dirRulesCache.has(dir)) return dirRulesCache.get(dir);
+    const ctxs = findRulesContexts(dir, startDir);
+    dirRulesCache.set(dir, ctxs);
+    return ctxs;
+  };
+  const postDmState = evaluateDesignMdOrderState(plan.target, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options);
+  const postDmFloor = postDmState ? postDmState.orderFindings.filter((f) => f.tier === "floor").length : 0;
+
   let requestedRemaining;
   if (postRules) {
     const hookRemList = (post.active || []).filter((f) => {
       if (!postRules.has(f.ruleId) || f.tier === "finish") return false;
+      if (TOKEN_FIX_RULES.has(f.ruleId)) return false;
       if (f.tier === "floor") return true;
       const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
       const namedDespiteProfile = isGateProfileDemotion(f.demotedBy);
       return (!f.demotedBy || namedDespiteProfile) && !downgradedByConfig;
     });
-    const remKey = (f) => `${String(f.file || "").replace(/\\/g, "/")}\0${Number(f.line || 0)}\0${String(f.ruleId || "")}`;
-    const seenRemKeys = new Set(hookRemList.map(remKey));
     requestedRemaining = hookRemList.length;
     if ([...postRules].some((r) => TOKEN_FIX_RULES.has(r))) {
       const postTokScan = scanTarget(target, {
@@ -3952,12 +3985,17 @@ export function applyFloorFixes(target = ".", options = {}) {
       if (!effectiveGateVendored && post.vendoredFiles?.size > 0 && tokRem.length > 0) {
         tokRem = applyVendoredDemotion(tokRem, post.vendoredFiles, { config: options.config || null }).findings.filter((f) => !f.demotedBy);
       }
-      for (const f of tokRem) {
-        const k = remKey(f);
-        if (seenRemKeys.has(k)) continue;
-        seenRemKeys.add(k);
-        requestedRemaining++;
-      }
+      requestedRemaining += tokRem.length;
+    }
+    if (postRules.has("dsaf/design-md-section-order") && postDmState) {
+      const dmRem = postDmState.orderFindings.filter((f) => {
+        if (f.tier === "finish") return false;
+        if (f.tier === "floor") return true;
+        const downgradedByConfig = options.config?.rules?.[f.ruleId] === "warn";
+        const namedDespiteProfile = isGateProfileDemotion(f.demotedBy);
+        return (!f.demotedBy || namedDespiteProfile) && !downgradedByConfig;
+      });
+      requestedRemaining += dmRem.length;
     }
   }
   const resObj = {
@@ -3965,7 +4003,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     target: plan.target,
     dryRun: false,
     beforeFloor: plan.beforeFloor,
-    afterFloor: post.counts.floor,
+    afterFloor: post.counts.floor + postDmFloor,
     filesModified: modified.length,
     patchesApplied: modified.reduce((n, f) => n + f.patchesApplied, 0),
     backups,
@@ -4026,7 +4064,7 @@ async function runCli() {
       },
     }));
   } catch (err) {
-    console.error(`ERROR: ${err.message || err}`);
+    console.error(`ERROR: ${safeErr(err)}`);
     process.exit(2);
   }
 
@@ -4139,7 +4177,8 @@ async function runCli() {
     if (values.apply && values["dry-run"]) {
       throw new Error("Options '--apply' and '--dry-run' cannot be used together.");
     }
-    const waivers = loadWaivers(absCliTarget);
+    syncCustomRules(cfg ?? null);
+    const waivers = loadWaivers(absCliTarget, cfg?.customRules ? { customRules: cfg.customRules } : undefined);
     const cliRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     const doApply = Boolean(values.apply);
 

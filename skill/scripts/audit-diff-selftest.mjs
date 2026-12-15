@@ -1187,6 +1187,22 @@ export function runSelfTest({
         { encoding: "utf8" }
       );
       assert.equal(r20BadRepoRes.status, 2, "R20-ENG-L2: invalid --repo-root must exit 2 before running pipeline");
+
+      // C2-20: writeFindingBaseline forwards guardRoots (rootDirs + outGitRoot) to writeValidatedOutputFile
+      const c20GuardDir = join(d6Tmp, "c20-guard-root");
+      const c20Out = join(d6Tmp, "c20-outside");
+      mkdirSync(c20GuardDir, { recursive: true });
+      mkdirSync(c20Out, { recursive: true });
+      symlinkSync(c20Out, join(c20GuardDir, "esc"));
+      assert.throws(
+        () => writeFindingBaseline({ findings: [] }, join(c20GuardDir, "esc/baseline.json"), { rootDirs: [c20GuardDir] }),
+        /escapes|symlink/i,
+        "C2-20: writeFindingBaseline must reject symlink escaping opts.rootDirs even when rootDir/repoRoot omitted"
+      );
+      assert.equal(existsSync(join(c20Out, "baseline.json")), false);
+      const c20SafePath = join(c20GuardDir, "sub/baseline.json");
+      writeFindingBaseline({ findings: [] }, c20SafePath, { rootDirs: [c20GuardDir] });
+      assert.equal(existsSync(c20SafePath), true, "C2-20 clean control: in-root writeFindingBaseline with rootDirs succeeds");
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

@@ -70,7 +70,7 @@ export function colorLiteralIn(value) {
     if (closeIdx === undefined) continue;
     const inner = s.slice(openIdx + 1, closeIdx);
     if (!/\bvar\s*\(|__TOKEN__|--/.test(inner) && /\d/.test(inner)) return s.slice(m.index, closeIdx + 1);
-    COLOR_FN_START_RE.lastIndex = closeIdx + 1;
+    COLOR_FN_START_RE.lastIndex = openIdx + 1;
   }
   return null;
 }

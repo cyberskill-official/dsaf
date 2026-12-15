@@ -2200,7 +2200,7 @@ function validateExternalRefs(fileAbs, rawText, opts = {}) {
         errors.push({ file: curRel, line: lnk.line, href, reason: `Cannot stat referenced file '${rawTarget}'.` });
         continue;
       }
-      if (targetStat.isFile() && /\.(?:md|mdx|markdown|html?)$/i.test(targetReal)) {
+      if (targetStat.isFile() && /\.(?:md|mdx|mdown|markdown|html?)$/i.test(targetReal)) {
         if (targetStat.size > 5_000_000) {
           errors.push({ file: curRel, line: lnk.line, href, reason: `Referenced file '${rawTarget}' exceeds 5 MB limit.` });
           continue;
@@ -3440,13 +3440,13 @@ function main() {
     process.exit(2);
   }
   if (positionals.length > 1) {
-    console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <file-or-dir>.`);
+    console.error(`Error: unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single <file-or-dir>.`);
     process.exit(2);
   }
   const assertNotFlagValue = (val, flagName) => {
     const trimmed = String(val ?? "").trim();
     if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
-      console.error(`Error: invalid value '${val}' for ${flagName}.`);
+      console.error(`Error: invalid value '${escCtl(val)}' for ${escCtl(flagName)}.`);
       process.exit(2);
     }
   };
@@ -3457,7 +3457,7 @@ function main() {
 
   const targetAbs = resolve(positionals[0]);
   if (!existsSync(targetAbs)) {
-    console.error(`Error: Target not found: ${targetAbs}`);
+    console.error(`Error: Target not found: ${escCtl(targetAbs)}`);
     process.exit(2);
   }
   const rootDir = statSync(targetAbs).isDirectory() ? targetAbs : dirname(targetAbs);
