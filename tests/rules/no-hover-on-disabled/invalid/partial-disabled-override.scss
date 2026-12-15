@@ -1,0 +1,22 @@
+// expect: 2
+// .disabled overrides only the border, and the disabled block of .send-button only changes opacity and cursor.
+.switch {
+  background: var(--track);
+  &:hover {
+    background: var(--hover-bg);
+    border: 1px solid var(--hover);
+  }
+  &.disabled {
+    border: 1px solid var(--disabled-border);
+  }
+}
+.send-button {
+  background: var(--primary);
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  &:hover {
+    background-color: var(--primary-darker);
+  }
+}

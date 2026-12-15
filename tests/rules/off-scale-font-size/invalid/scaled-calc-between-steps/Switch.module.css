@@ -1,0 +1,6 @@
+.root {
+  --switch-label-font-size-xs: 5px;
+  --switch-label-font-size-sm: 6px;
+  --switch-label-font-size-md: 7px;
+  --switch-label-font-size-lg: 9px;
+}

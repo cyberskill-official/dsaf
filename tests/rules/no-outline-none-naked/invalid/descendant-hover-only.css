@@ -1,0 +1,18 @@
+/* expect: 2 */
+/* The child and the ::after change only on hover, never on focus. */
+.node {
+  outline: 0;
+  &:hover > .label {
+    outline: 2px solid var(--primary);
+  }
+}
+.resize {
+  outline: none;
+  &::after {
+    content: "";
+    background-color: transparent;
+  }
+  &:where(:hover)::after {
+    background-color: var(--primary);
+  }
+}

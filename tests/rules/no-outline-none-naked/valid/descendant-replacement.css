@@ -1,0 +1,28 @@
+/* The indicator is drawn on a child of the focused element, from either side of the nesting. */
+.node {
+  outline: 0;
+  &:focus-visible > .label {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+}
+.handle {
+  outline: none;
+}
+.thumb {
+  .handle:focus-visible & {
+    box-shadow: 0 0 0 2px var(--primary);
+  }
+}
+.resize {
+  position: absolute;
+  outline: none;
+  &::after {
+    content: "";
+    position: absolute;
+    background-color: transparent;
+  }
+  &:where(:focus-visible)::after {
+    background-color: var(--primary);
+  }
+}

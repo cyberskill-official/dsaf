@@ -6697,7 +6697,7 @@ function resolveDtcgDimensionPx(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null) {
+function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDefs, cssVarDefMeta = null, frameworkScaleDefs = null) {
   const s = stripRawCssCommentsPreservingLines(String(rawCssText || ""));
   let i = 0;
   let quote = null;
@@ -6712,7 +6712,17 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
       const colonIdx = stmt.indexOf(":");
       if (colonIdx === -1) return;
       const name = stmt.slice(0, colonIdx).trim();
-      if (!/^--[a-zA-Z0-9_-]+$/.test(name) || isFrameworkInternalVar(name)) return;
+      if (!/^--[a-zA-Z0-9_-]+$/.test(name)) return;
+      if (isFrameworkInternalVar(name)) {
+        // The type scale a framework declares at the root (`--mantine-font-size-sm`, `--mantine-scale`) is kept apart
+        // for dsaf/off-scale-font-size only: in the framework's own repo it is the project's type scale.
+        const fwVal = stmt.slice(colonIdx + 1).replace(/!\s*(?:important|default|global)\s*$/i, "").trim();
+        if (frameworkScaleDefs && fwVal && /(?:^|-)(?:font-size|scale)(?:$|-)/i.test(name) && isRootLikeVarScope(preludeStack.join("\u0001"))) {
+          if (!frameworkScaleDefs.has(name)) frameworkScaleDefs.set(name, []);
+          frameworkScaleDefs.get(name).push(fwVal);
+        }
+        return;
+      }
       const val = stmt.slice(colonIdx + 1).replace(/!\s*(?:important|default|global)\s*$/i, "").trim();
       if (!val) return;
       if (!cssVarDefs.has(name)) cssVarDefs.set(name, []);
@@ -6769,7 +6779,31 @@ function extractCssAndScssTokenValues(rawCssText, isScss, cssVarDefs, scssVarDef
   recordStmt(s.slice(stmtStart));
 }
 
-function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
+// A type scale written as `calc(0.75rem * var(--app-scale))` (or `calc(var(--app-scale) * 0.75rem)`), where the scale
+// factor is a plain number defined once (mantine `--mantine-scale: 1`): the px value of the step at that factor.
+function parseScaledCalcLengthToPx(expr, cssVarDefs) {
+  const m =
+    /^calc\(\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem))\s*\*\s*var\(\s*(--[\w-]+)\s*\)\s*\)$/i.exec(String(expr || "").trim()) ||
+    /^calc\(\s*var\(\s*(--[\w-]+)\s*\)\s*\*\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem))\s*\)$/i.exec(String(expr || "").trim());
+  if (!m) return null;
+  const [len, varName] = /^var|^--/.test(m[1]) ? [m[2], m[1]] : [m[1], m[2]];
+  const defs = [...new Set((cssVarDefs.get(varName) || []).map((v) => String(v).trim()))];
+  if (defs.length !== 1 || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(defs[0])) return null;
+  const factor = Number.parseFloat(defs[0]);
+  const dim = parseCssLengthToPx(len);
+  if (!dim || !(factor > 0)) return null;
+  return { px: dim.px * factor, rem: dim.rem !== null ? dim.rem * factor : null };
+}
+// Enclosing preludes (joined by \u0001) of a custom-property definition that sits at the document root: every selector
+// prelude is root-like (`:root`, `html`, `body`, `:host`, `*`, an attribute selector, a theme class such as `.dark`),
+// at-rules (@media, @layer, @supports, @theme) are transparent.
+const ROOT_LIKE_BRANCH_RE = /^(?::root|html|body|:host(?:\([^)]*\))?|\*|\.(?:dark|light|theme[\w-]*)|\[[^\]]+\])(?:\[[^\]]+\]|\.(?:dark|light|theme[\w-]*)|:[\w-]+(?:\([^)]*\))?)*$/i;
+function isRootLikeVarScope(scope) {
+  const preludes = String(scope || "").split("\u0001").map((p) => p.trim()).filter(Boolean);
+  return preludes.every((p) => p.startsWith("@") || p.split(",").every((b) => ROOT_LIKE_BRANCH_RE.test(b.trim())));
+}
+
+function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}, cssVarDefMeta = null, frameworkScaleDefs = null) {
   const colors = [];
   const spacing = [];
   const radii = [];
@@ -6780,6 +6814,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
   const seenRadiiKeys = new Set();
   const seenFontSizeKeys = new Set();
   const seenZIndexKeys = new Set();
+  const fontSizeScopes = new Map(); // font-size entry -> enclosing block preludes of its CSS definition
   // Layer tokens: --z-modal, --z-index-toast, --zindex-popover, $z-dropdown, DTCG z.modal / zIndex.modal, holding an integer.
   const Z_TOKEN_NAME_RE = /(?:^|[-_$.])(?:z|zindex|z-index|zIndex)(?:$|[-_.])/;
   const addZIndexEntry = (name, raw, source) => {
@@ -6892,7 +6927,7 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
     [scssVarDefs, "scss"],
   ]) {
     for (const [name, rawVals] of varMap.entries()) {
-      for (const rawVal of rawVals) {
+      for (const [defIdx, rawVal] of rawVals.entries()) {
         const resolvedExpr = resolveVarExpr(rawVal, [name]);
         if (!resolvedExpr) continue;
         if (addZIndexEntry(name, resolvedExpr, source)) continue;
@@ -6914,22 +6949,55 @@ function buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, extra = {}) {
           addColorEntry(name, sp, rgba, source);
           continue;
         }
-        const dim = parseCssLengthToPx(resolvedExpr);
+        const isFontSizeName =
+          /(?:^|[-_$])(?:font-size|text-size|fs|type-size)(?:$|[-_])/i.test(name) ||
+          (/^--text-(?!color|ink|fg|bg|surface|muted|subtle|primary|secondary|accent|shadow)[a-z0-9-]+$/i.test(name) &&
+            !/--(?:line-height|letter-spacing)$/i.test(name));
+        const dim =
+          parseCssLengthToPx(resolvedExpr) ||
+          (isFontSizeName && !/(?:^|[-_$])(?:radius|radii|rounded)(?:$|[-_])/i.test(name) ? parseScaledCalcLengthToPx(resolvedExpr, cssVarDefs) : null);
         if (dim) {
           if (/(?:^|[-_$])(?:radius|radii|rounded)(?:$|[-_])/i.test(name)) {
             addDimEntry(radii, seenRadiiKeys, name, dim, source);
-          } else if (
-            /(?:^|[-_$])(?:font-size|text-size|fs|type-size)(?:$|[-_])/i.test(name) ||
-            (/^--text-(?!color|ink|fg|bg|surface|muted|subtle|primary|secondary|accent|shadow)[a-z0-9-]+$/i.test(name) &&
-              !/--(?:line-height|letter-spacing)$/i.test(name))
-          ) {
-            addDimEntry(fontSizes, seenFontSizeKeys, name, dim, source);
+          } else if (isFontSizeName) {
+            const scope = source === "css" ? cssVarDefMeta?.get(name)?.[defIdx]?.scope : undefined;
+            const entry = { name, source, px: dim.px, ...(dim.rem !== null ? { rem: dim.rem } : {}) };
+            if (scope !== undefined) fontSizeScopes.set(entry, scope);
+            const key = `${name}\0${dim.px}`;
+            if (!seenFontSizeKeys.has(key)) {
+              seenFontSizeKeys.add(key);
+              fontSizes.push(entry);
+            }
           } else if (/(?:^|[-_$])(?:space|spacing|gap|pad|padding|margin|gutter|inset)(?:$|[-_])/i.test(name)) {
             addDimEntry(spacing, seenSpacingKeys, name, dim, source);
           }
         }
       }
     }
+  }
+
+  // dsaf/off-scale-font-size: when the custom properties declared at the root (`:root`, `html`, `:host`, theme
+  // attribute or class selectors, at-rules only around them) already form a type scale, the font-size variables a
+  // component declares for itself (`.root { --switch-label-font-size-xs: 5px }`) are private sizes, not steps of the
+  // project's scale. Without such a root scale every entry is kept, as before.
+  if (frameworkScaleDefs && frameworkScaleDefs.size > 0) {
+    const factorDefs = new Map([...cssVarDefs, ...frameworkScaleDefs]);
+    for (const [name, vals] of frameworkScaleDefs) {
+      if (!/(?:^|-)font-size(?:$|-)/i.test(name)) continue;
+      const v = String(vals[0] || "").trim();
+      const dim = parseCssLengthToPx(v) || parseScaledCalcLengthToPx(v, factorDefs);
+      if (!dim) continue;
+      const entry = { name, source: "css", px: dim.px, ...(dim.rem !== null ? { rem: dim.rem } : {}) };
+      const key = `${name}\0${dim.px}`;
+      if (seenFontSizeKeys.has(key)) continue;
+      seenFontSizeKeys.add(key);
+      fontSizeScopes.set(entry, ":root");
+      fontSizes.push(entry);
+    }
+  }
+  const rootFontSizes = fontSizes.filter((e) => !fontSizeScopes.has(e) || isRootLikeVarScope(fontSizeScopes.get(e)));
+  if (new Set(rootFontSizes.map((e) => e.px)).size >= 3 && rootFontSizes.length < fontSizes.length) {
+    fontSizes.splice(0, fontSizes.length, ...rootFontSizes);
   }
 
   // Tailwind config theme scales (tailwindConfigScales): `theme.fontSize` / `theme.extend.fontSize`, `borderRadius`.
@@ -7748,14 +7816,24 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
     const propLow = prop.toLowerCase();
     const line = lineOffset + offsetToLine(cleaned, declOffset);
     if (acc.declarations && (acc.declFilter === null || acc.declFilter?.has(propLow))) {
-      acc.declarations.push({
+      const declRec = {
         file: rel,
         line,
         property: propLow,
         value: val.replace(/\s+/g, " "),
         important: val !== rawVal,
         source: declSource,
-      });
+      };
+      acc.declarations.push(declRec);
+      // dsaf/off-scale-radius: the radius declarations of a rule get `boxMinPx`, the smallest literal width or height
+      // the same rule sets (filled in when the rule closes), so a pill or circle radius can be told apart.
+      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (ruleTop && /^border-(?:[a-z]+-){0,2}radius$/.test(propLow)) (ruleTop.radiusDecls ||= []).push(declRec);
+    }
+    if (/^(?:width|height|inline-size|block-size)$/.test(propLow)) {
+      const sizeM = /^(\d+(?:\.\d+)?|\.\d+)(px|rem)$/i.exec(val);
+      const ruleTop = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (sizeM && ruleTop) (ruleTop.boxSizes ||= []).push(Number.parseFloat(sizeM[1]) * (sizeM[2].toLowerCase() === "rem" ? 16 : 1));
     }
 
     if (propLow === "z-index") {
@@ -7953,7 +8031,11 @@ function analyzeCssCensusChunk(rawCssText, rel, lineOffset, isScss, acc, declSou
         const dStart = skipHeaderWs(stmtStart);
         inspectDeclaration(cleaned.slice(dStart, i), dStart);
       }
-      stack.pop();
+      const closed = stack.pop();
+      if (closed?.radiusDecls && closed.boxSizes) {
+        const boxMinPx = Math.min(...closed.boxSizes);
+        for (const d of closed.radiusDecls) d.boxMinPx = boxMinPx;
+      }
       stmtStart = i + 1;
     }
     i++;
@@ -9071,6 +9153,7 @@ export function scanTarget(targetPath, options = {}) {
   const scssVarDefs = new Map();
   // Token fix (token-fix.mjs): scope of every custom-property definition, and definitions set from markup or script.
   const cssVarDefMeta = new Map();
+  const frameworkScaleDefs = new Map(); // root-scoped framework font-size steps and scale factors (buildRepoScales)
   const scriptVarDefs = new Map();
   const cssCensusAcc = createCssCensusAccumulator();
   const driftMetaByFinding = new WeakMap();
@@ -9099,7 +9182,8 @@ export function scanTarget(targetPath, options = {}) {
           /\.(?:scss|less)$/i.test(chosen),
           cssVarDefs,
           scssVarDefs,
-          cssVarDefMeta
+          cssVarDefMeta,
+          frameworkScaleDefs
         );
         const maskedDs = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanDs), new Set());
         for (const m of maskedDs.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
@@ -9316,7 +9400,7 @@ export function scanTarget(targetPath, options = {}) {
   // here in file order: same insertion order, same counts, same findings as the sequential loop.
   const c5Sets = [definedVars, usedVars, themeVars, seenUtilityClasses, primitiveVarsUsed, hardcodedHexSet, themeFacts, externalComponentTags, componentVarInputs];
   const c5FirstMaps = [varDefLocations, cssCensusAcc.uniqueZIndexes, cssCensusAcc.uniqueBoxShadows, cssCensusAcc.uniqueBorderRadii, cssCensusAcc.uniqueFontSizes, cssCensusAcc.uniqueFontFamilies, cssCensusAcc.uniqueDurations, cssCensusAcc.uniqueTimingFunctions];
-  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs];
+  const c5ListMaps = [cssVarDefs, scssVarDefs, cssVarDefMeta, scriptVarDefs, frameworkScaleDefs];
   const c5Lists = [serverImageFiles, sampleViolations, fileRecords, cssCensusAcc.zIndexSpikes, cssCensusAcc.specificitySpikes, cssCensusAcc.declarations];
   const c5CensusNums = ["tokenizableDeclarations", "tokenizedDeclarations", "unresolvedDynamicDecls"];
   const c5TakeDelta = () => {
@@ -9492,7 +9576,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       if (hasCssCustomPropHint || hasScssVarHint) {
-        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta);
+        extractCssAndScssTokenValues(commentFreeRaw, isScssFile, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
       }
       analyzeCssCensusChunk(commentFreeRaw, rel, 0, isScssFile, cssCensusAcc);
       if (hasCssCustomPropHint || AT_STYLE_QUERY_HINT_RE.test(commentFreeRaw)) {
@@ -9565,7 +9649,7 @@ export function scanTarget(targetPath, options = {}) {
           rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
           if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
           const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta);
+          extractCssAndScssTokenValues(cleanBlkTxt, false, cssVarDefs, scssVarDefs, cssVarDefMeta, frameworkScaleDefs);
           if (!blk.isJsxStyle && !blk.isDangerousHtml) {
             analyzeCssCensusChunk(
               cleanBlkTxt,
@@ -11123,7 +11207,7 @@ export function scanTarget(targetPath, options = {}) {
     tailwindScaleExtra.fontSizes.push(...sc.fontSizes);
     tailwindScaleExtra.radii.push(...sc.radii);
   }
-  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra);
+  const repoScales = buildRepoScales(mergedTokens, cssVarDefs, scssVarDefs, tailwindScaleExtra, cssVarDefMeta, frameworkScaleDefs);
   const scaleClassification = {
     exact: 0,
     near: 0,

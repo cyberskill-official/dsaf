@@ -1,0 +1,13 @@
+// The disabled state carries its own :hover that resets every property the hover rule changes.
+.panel-button {
+  background-color: var(--primary);
+  &:hover {
+    background-color: var(--primary-darker);
+  }
+  &:disabled {
+    opacity: 0.5;
+    &:hover {
+      background-color: var(--primary);
+    }
+  }
+}

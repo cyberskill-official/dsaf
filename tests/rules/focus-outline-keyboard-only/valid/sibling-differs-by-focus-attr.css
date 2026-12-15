@@ -1,0 +1,12 @@
+/* A :focus-visible twin exists for the same target: in the same selector list, or differing only by the focus
+   opt-in attribute that chooses the policy. */
+.slider:where([data-focus-ring='auto']):focus:focus-visible .thumb {
+  outline: 2px solid var(--primary);
+}
+.slider:where([data-focus-ring='always']):focus .thumb {
+  outline: 2px solid var(--primary);
+}
+.node:focus-visible > .label,
+.node[data-focus-ring]:focus > .label {
+  outline: 2px solid var(--primary);
+}

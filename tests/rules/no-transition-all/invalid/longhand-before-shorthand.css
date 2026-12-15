@@ -1,0 +1,6 @@
+/* expect: 1 */
+/* The shorthand written after the longhand resets transition-property to all. */
+.other {
+  transition-property: color;
+  transition: 80ms ease-out;
+}

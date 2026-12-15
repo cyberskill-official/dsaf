@@ -9203,7 +9203,7 @@ export function runSelfTest({
         assert.ok(performance.now() - tIme0 < 5000, "R15-SEC-M1: 8k onKeyDown={guardedKey} refs must scan linearly (<5000ms)");
         assert.equal(imeBombRes.active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"), false, "R15-SEC-M1: guarded handler should pass");
         const imeUnguardedTsx =
-          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <a onKeyDown={badKey} />; }\n`;
+          `const badKey = (e: any) => { if (e.key === "Enter") submit(); };\nexport function One() { return <div onKeyDown={badKey} />; }\n`;
         assert.equal(
           scanUiContent(imeUnguardedTsx, "One.tsx", { tier: "all", dsCss: false }).active.some((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
           true,

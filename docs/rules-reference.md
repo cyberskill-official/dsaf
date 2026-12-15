@@ -153,7 +153,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **War
 | [`dsaf/no-useless-hover`](#no-useless-hover) | `warning` | `jsx`, `html` | `always` | hover:* utility applied to non-interactive element. **Fix:** Remove hover:* from static elements or use an interactive element/group trigger. |
 | [`dsaf/off-grid-spacing`](#off-grid-spacing) | `warning` | `css`, `jsx`, `html` | `always` | Off-grid px spacing outside 4px/8px rhythm. **Fix:** Use spacing scale tokens or add explicit reflex optical-nudge reason. |
 | [`dsaf/off-scale-font-size`](#off-scale-font-size) | `warning` | `css`, `html` | `always` | Raw font-size literal that is not on the project's type scale. **Fix:** Use a font-size token (var(--font-size-*) or the theme's text scale). Reported only when the project defines a type scale of at least 3 distinct sizes (named steps such as --font-size-sm, --fs-12, $font-size-lg or Tailwind v4 --text-*, DTCG fontSize tokens, or the fontSize scale of a Tailwind config theme, string and [size, { lineHeight }] forms) and the px or rem value matches none of them; a component variable such as --card-font-size is not a scale step. Relative sizes (em, %, keywords), var(), calc() and clamp() are not reported. |
-| [`dsaf/off-scale-radius`](#off-scale-radius) | `warning` | `css`, `html` | `always` | Border radius literal that is not on the project's radius scale. **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step. |
+| [`dsaf/off-scale-radius`](#off-scale-radius) | `warning` | `css`, `html` | `always` | Border radius literal that is not on the project's radius scale. **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, a radius of at least half the smaller literal width or height set in the same rule (a circle or pill), radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step. |
 | [`dsaf/off-scale-spacing`](#off-scale-spacing) | `warning` | `css`, `html` | `always` | Spacing literal that is on the 4px grid but not on the project's own spacing scale. **Fix:** Use a spacing token (var(--space-*)). Reported only when the project defines a spacing scale of at least 3 named steps (--space-*, --spacing-*, $spacer-*, --gap-*, --gutter-*, DTCG spacing.*) and a px or rem padding, margin or gap value matches none of them, naming the neighbouring steps. Not reported: values on the scale, 0, auto, percentages and other relative units, values built from var(), calc() or other functions, values below the smallest step (hairline nudges such as margin-top: -3px with a 4px base) or above the largest step (the scale makes no claim there), and declarations that dsaf/off-grid-spacing already reports. |
 | [`dsaf/off-scale-z-index`](#off-scale-z-index) | `warning` | `css`, `html` | `always` | Raw z-index literal that is not on the project's z-index scale. **Fix:** Use a z-index token (var(--z-*)). Reported only when the project defines z-index tokens and the integer matches none of them; -1, 0, 1 and auto are local stacking and are not reported. Values of 9999 or more are reported here too, and then replace the dsaf/css-proliferation z-index spike note for that line; without a z-index scale only that note remains. |
 | [`dsaf/optional-peer-leak`](#optional-peer-leak) | `warning` | `jsx` | `modeS` | Core DS entrypoint statically imports a peerDependenciesMeta optional package without isolation. **Fix:** Lazy-import or isolate optional peer dependencies in dedicated sub-path adapters so core consumers never bundle unused peers. |
@@ -4178,10 +4178,27 @@ Invalid (`tests/rules/no-outline-none-naked/invalid/background-hover-only.css`):
 .btn:hover { outline: none; background: #1d4ed8; }
 ```
 
-Valid (`tests/rules/no-outline-none-naked/valid/background-color-hex.css`):
+Valid (`tests/rules/no-outline-none-naked/valid/ancestor-focus-within.scss`):
 
-```css
-.menu-item:focus { outline: none; background-color: #1d4ed8; color: #fff; }
+```scss
+// The wrapper draws the indicator when the input inside it (or the wrapper itself) has focus.
+.TextField__input {
+  border: 1px solid var(--border);
+  &:focus-within {
+    border: 1px solid var(--accent);
+  }
+  & input {
+    border: none;
+    outline: none;
+  }
+}
+.Wrapper {
+  border: 1px solid var(--border);
+  outline: none;
+  &:where([data-no-trailing-action]:focus-within) {
+    outline: 2px solid var(--accent);
+  }
+}
 ```
 
 <a id="no-physical-properties"></a>
@@ -4378,7 +4395,7 @@ Border radius literal that is not on the project's radius scale.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** experimental · **Since:** 2026.12.6 · **Auto-fix (`dsaf fix`):** no
 - **Why:** A corner radius between the steps of the radius scale (6px between 4px and 8px) makes neighbouring surfaces look almost but not quite alike and does not follow scale changes.
-- **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.
+- **Fix:** Use a radius token (var(--radius-*) or the theme's borderRadius scale). Reported only when the project defines a radius scale of at least 2 distinct sizes (named steps such as --radius-sm, --rounded-lg or $radius-md, DTCG radius tokens, or the borderRadius scale of a Tailwind config theme) and a px or rem component of border-radius or one of its corner longhands (physical or logical) matches none of them, naming the neighbouring steps. Not reported: 0, percentages, em, keywords (inherit, initial, unset), values built from var(), calc() or other functions, pill caps of 999px or more, values of 100px or more when the scale has a pill token, a radius of at least half the smaller literal width or height set in the same rule (a circle or pill), radii off the 4px grid (dsaf/off-grid-spacing reports those), and the token definitions themselves; a component variable such as --card-radius is not a scale step.
 - **Configure:** `"rules": { "dsaf/off-scale-radius": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** inline `dsaf-ignore dsaf/off-scale-radius -- <reason>` or a central waiver.
 
