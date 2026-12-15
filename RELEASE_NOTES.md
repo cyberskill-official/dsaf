@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.12 (2026-12-15)
+
 ### Behaviour change
 
 - `dsaf/a11y-button-name` now also checks `<input type="button">` without an accessible name, and `dsaf/a11y-label` no longer exempts `checkbox` or `radio` inputs via `placeholder`.
