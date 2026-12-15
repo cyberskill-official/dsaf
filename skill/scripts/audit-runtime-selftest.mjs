@@ -3296,6 +3296,21 @@ export async function runSelfTest({
         );
         const stkJson = e2Json(e2Run([stkHtml, "--live"]), "stacking focus-obscured");
         assert.ok(!stkJson.files[0].findings.some((f) => f.ruleId === "dsaf/runtime-focus-obscured"), "higher-z navbar link is not obscured by lower-z sidebar");
+
+        // 4) Hover-menu CSS visibility fade-out transition on prior button must NOT trigger false pointer-cancellation on next button.
+        const hoverPcHtml = join(scratch, "rt-pointer-hover-menu.html");
+        writeFileSync(
+          hoverPcHtml,
+          e2Page(
+            ".nav{display:flex;gap:12px}.flyout{position:relative}.menu{position:absolute;top:100%;left:0;opacity:0;visibility:hidden;transition:opacity 0.25s,visibility 0.25s;background:#fff;border:1px solid #cbd5e1;padding:8px}.flyout:hover .menu,.flyout:focus-within .menu{opacity:1;visibility:visible}",
+            '<nav class="nav"><div class="flyout"><button type="button">Demos</button><div class="menu"><a href="#a">Alpha</a></div></div><div class="flyout"><button type="button">Project</button><div class="menu"><a href="#b">Beta</a></div></div><button type="button" onclick="this.dataset.ok=1">Action</button></nav>'
+          )
+        );
+        const hoverPcJson = e2Json(e2Run([hoverPcHtml, "--live"]), "hover menu pointer-cancellation");
+        assert.ok(
+          !hoverPcJson.files[0].findings.some((f) => f.ruleId === "dsaf/runtime-pointer-cancellation"),
+          "delayed visibility fade-out from hovered dropdown must not trigger false runtime-pointer-cancellation"
+        );
       }
     }
 

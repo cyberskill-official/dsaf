@@ -9189,7 +9189,8 @@ export async function auditPointerCancellation(page, opts = {}) {
           h = ((h << 5) + h + 10) | 0;
         };
         mix(window.location.href);
-        mix(document.body ? document.body.innerText : "");
+        // Use DOM textContent (not layout-dependent innerText) so CSS visibility fade-out transitions from a prior hover menu cannot shift pageSig() mid-probe.
+        mix(document.body ? document.body.textContent : "");
         const nodes = document.body ? document.body.querySelectorAll("*") : [];
         const cap = Math.min(nodes.length, 2000);
         for (let i = 0; i < cap; i++) {
