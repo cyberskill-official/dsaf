@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, HARDCODED_COLOR_EXEMPTION_SRC, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertPathWithinRoot, assertWritableOutputDir, assertWritableOutputFile, findGitRoot, HARDCODED_COLOR_EXEMPTION_SRC, isBoilerplateReason, BOILERPLATE_REASON_RE, FILLER_REASON_WORD_RE, isDirectCliEntry, OG_TEMPLATE_FILE_RE, RULE_CATALOG, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { generateContrastVerifiedDesignMd, parseDesignMd } from "./audit-design-md.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
 import { escCtl, escCtlKeepNewlines, safeErr } from "./term-safe.mjs";
@@ -8889,6 +8889,9 @@ const maxTwArbitrary = parseNumCap("DSAF_MAX_TW_ARBITRARY", 0);
 const maxSvgColors = parseNumCap("DSAF_MAX_SVG_COLORS", null);
 const maxSwatchColors = parseNumCap("DSAF_MAX_SWATCH_COLORS", null);
 
+// Open Graph image templates (ci-report.mjs OG_TEMPLATE_FILE_RE): satori or takumi rasterise them to a PNG, so their
+// colors and arbitrary Tailwind values are out of scope, as in dsaf-hook.mjs.
+const OG_TEMPLATE_FILE_RE = ${OG_TEMPLATE_FILE_RE};
 let styleColors = 0;
 let important = 0;
 let twArbitrary = 0;
@@ -10780,6 +10783,34 @@ if (isStyle) {
       fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".astro" || fileExt === ".svelte",
       fileExt === ".astro"
     );
+    // Open Graph image templates: the whole file, or in a script file the lines of each \`new ImageResponse(...)\` call,
+    // are out of scope for colors and arbitrary Tailwind values (ci-report.mjs dropOgTemplateStyleFindings).
+    {
+      const ogLines = [];
+      if (OG_TEMPLATE_FILE_RE.test(rel)) {
+        const n = raw.split("\\n").length;
+        for (let k = 1; k <= n; k++) ogLines.push(k);
+      } else if (/\\.[cm]?[jt]sx?$/i.test(rel) && raw.includes("ImageResponse")) {
+        const ogRe = /\\bnew\\s+ImageResponse\\s*\\(/g;
+        let om;
+        while ((om = ogRe.exec(raw)) !== null) {
+          const open = om.index + om[0].length - 1;
+          const close = findBalancedDelimEnd(raw, open, "(", ")", true);
+          const b = lineAtOff(raw, close === -1 ? raw.length : close);
+          for (let k = lineAtOff(raw, open); k <= b; k++) ogLines.push(k);
+        }
+      }
+      if (ogLines.length > 0) {
+        for (const rid of ["dsaf/hardcoded-color", "dsaf/tailwind-arbitrary"]) {
+          let tgt = waivedByRule.get(rid);
+          if (!tgt) {
+            tgt = new Set();
+            waivedByRule.set(rid, tgt);
+          }
+          for (const k of ogLines) tgt.add(k);
+        }
+      }
+    }
     const preSvgRanges = findSvgBlockRanges(cleanRaw, isMarkupSfc, fileExt);
     const { styleSurface, styleChunks, importantChunks, deferredCssWaivers, extraTwSlices, extraSvgSlices, remainder } = extractStyleRegions(
       cleanRaw,

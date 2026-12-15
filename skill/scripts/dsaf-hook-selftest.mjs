@@ -419,6 +419,54 @@ export function runSelfTest({
     assert.equal(r3HookTsxRes.active.find((f) => f.ruleId === "dsaf/no-outline-none-naked")?.line, 4);
     assert.equal(checkTarget(join(scratch, "r3-hook")).filesScanned, 2, "Must skip dsaf-audit-output");
     {
+      // Story and example files stay in scope one level lower (Floor to Reflex, Reflex to Finish): the Floor gate passes
+      // on them, every output carries fileKind / fileKindFrom, and the same holds for a single-file target classified by
+      // its path in the repository, and for the edit-time stdin hook.
+      const sDir = join(scratch, "story-kind");
+      mkdirSync(join(sDir, "src/stories"), { recursive: true });
+      mkdirSync(join(sDir, ".git"), { recursive: true });
+      writeFileSync(join(sDir, "src/Button.stories.tsx"), 'export const A = () => <img src="a.png" />;\nexport const B = () => <div style={{ color: "#ff0000" }}>x</div>;\n');
+      writeFileSync(join(sDir, "src/stories/Plain.tsx"), 'export const A = () => <img src="a.png" />;\n');
+      writeFileSync(join(sDir, "src/App.tsx"), 'export const A = () => <img src="a.png" />;\n');
+      const sAll = checkTarget(sDir, { tier: "all" });
+      const byFile = (res, file) => res.active.filter((f) => f.file === file).map((f) => [f.ruleId, f.tier, f.severity, f.fileKind, f.fileKindFrom]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      assert.deepEqual(byFile(sAll, "src/Button.stories.tsx"), [
+        ["dsaf/a11y-image-alt", "reflex", "warning", "story", "floor"],
+        ["dsaf/hardcoded-color", "finish", "note", "story", "reflex"],
+      ]);
+      assert.deepEqual(byFile(sAll, "src/stories/Plain.tsx"), [["dsaf/a11y-image-alt", "reflex", "warning", "story", "floor"]]);
+      assert.deepEqual(byFile(sAll, "src/App.tsx"), [["dsaf/a11y-image-alt", "floor", "error", undefined, undefined]]);
+      assert.equal(sAll.files.fileKindLoweredCount, 3);
+      const sFloor = checkTarget(sDir);
+      assert.deepEqual([sFloor.counts.floor, sFloor.active.length], [1, 1], "the default Floor scan lists the authored file only");
+      const sReflex = checkTarget(sDir, { tier: "reflex" });
+      assert.deepEqual(sReflex.active.map((f) => f.file).sort(), ["src/Button.stories.tsx", "src/stories/Plain.tsx"], "a Floor finding lowered to Reflex is listed at Reflex");
+      // A config level is applied before the lowering, so "error" does not lift a story finding back to Floor.
+      const sCfg = checkTarget(sDir, { tier: "all", config: { rules: { "dsaf/hardcoded-color": "error" }, ignores: [], locked: [] } });
+      assert.deepEqual(byFile(sCfg, "src/Button.stories.tsx").map((x) => x[1]), ["reflex", "reflex"]);
+      // A dsaf-ignore is judged at the lowered level: a Floor a11y finding of a story file is a Reflex waiver there.
+      writeFileSync(join(sDir, "src/Waived.stories.tsx"), '// dsaf-ignore dsaf/a11y-image-alt -- decorative sample image in the story\nexport const A = () => <img src="a.png" />;\n');
+      const sWaive = checkTarget(sDir, { tier: "all" });
+      assert.deepEqual(sWaive.waived.filter((f) => f.file === "src/Waived.stories.tsx").map((f) => [f.tier, f.fileKind]), [["reflex", "story"]]);
+      assert.equal(sWaive.active.filter((f) => f.ruleId === "dsaf/floor-waiver-rejected").length, 0);
+      const single = checkTarget(join(sDir, "src/stories/Plain.tsx"), { tier: "all" });
+      assert.deepEqual(single.active.map((f) => [f.file, f.tier, f.fileKind]), [["Plain.tsx", "reflex", "story"]], "a single file is classified by its path in the repository");
+      const sCli = spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir], { encoding: "utf8" });
+      assert.equal(sCli.status, 1, "the authored App.tsx still fails the Floor gate");
+      assert.match(sCli.stdout, /^DSAF_HOOK_STORY_EXAMPLE: 3 finding\(s\) reported one level lower/m);
+      rmSync(join(sDir, "src/App.tsx"));
+      assert.equal(spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir], { encoding: "utf8" }).status, 0, "story findings alone do not fail the Floor gate");
+      assert.equal(spawnSync(process.execPath, [fileURLToPath(HOOK_MODULE_URL), "check", sDir, "--fail-on", "reflex"], { encoding: "utf8" }).status, 1, "they still fail a Reflex gate");
+      assert.deepEqual(runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: sDir, tool_input: { file_path: "src/stories/Plain.tsx" } })), {}, "the stdin hook lowers by the repository path too");
+      writeFileSync(join(sDir, "src/App.tsx"), 'export const A = () => <img src="a.png" />;\n');
+      assert.match(runHookStdin(JSON.stringify({ hook_event_name: "PostToolUse", cwd: sDir, tool_input: { file_path: "src/App.tsx" } })).hookSpecificOutput.additionalContext, /a11y-image-alt/);
+      // eslint-disable comments that name the equivalent rule are listed as waivers, like dsaf-ignore ones.
+      writeFileSync(join(sDir, "src/Row.tsx"), "// eslint-disable-next-line jsx-a11y/click-events-have-key-events -- Enter on the list\nexport const R = ({ go }) => <div onClick={go}>x</div>;\n// eslint-disable-next-line jsx-a11y/no-static-element-interactions\nexport const S = ({ go }) => <div onClick={go}>y</div>;\n");
+      const eslintRes = checkFile(join(sDir, "src/Row.tsx"), { tier: "all", displayPath: "src/Row.tsx" });
+      assert.deepEqual(eslintRes.waived.map((f) => [f.ruleId, f.line, f.waiverLine, f.waiverSource, f.waiverReason]), [["dsaf/a11y-click-events-have-key-events", 2, 1, "eslint-disable", "eslint-disable-next-line jsx-a11y/click-events-have-key-events"]]);
+      assert.deepEqual([eslintRes.counts.floor, eslintRes.counts.waived, eslintRes.active[0].line], [1, 1, 4], "a disable of another rule waives nothing");
+    }
+    {
       // Vendored and generated files: analysed, listed in files.vendored, findings at Finish unless gateVendored. A marker
       // in the file lowers Reflex findings only; its Floor findings move when the config vouches for the file
       // (trustVendoredMarkers, or a vendored glob).
@@ -2522,7 +2570,8 @@ export function runSelfTest({
     mkdirSync(join(r43DemoDir, "demos"), { recursive: true });
     writeFileSync(join(r43DemoDir, "demos/card.css"), ".card:focus { outline: none; }\n");
     assert.equal(checkTarget(r43DemoDir).counts.floor, 0, "R43 A3-M12: default checkTarget must skip demos/");
-    assert.equal(checkTarget(r43DemoDir, { includeDemos: true }).counts.floor, 1, "R43 A3-M12: includeDemos: true must scan demos/");
+    const r43Demos = checkTarget(r43DemoDir, { includeDemos: true, tier: "all" });
+    assert.deepEqual([r43Demos.counts.floor, r43Demos.counts.reflex], [0, 1], "R43 A3-M12: includeDemos: true must scan demos/ (an example directory: one level lower)");
 
     // Round 44 (R43-A2-H5 shadow vs ring, R43-A2-H6 @apply border/shadow suppression, R43-A2-H7 [outline:...], R43-A2-M8 focus-visible:[border:...]):
     assert.equal(analyzeTailwindOutline("shadow-none outline-none focus-visible:ring-2").naked, false, "R44 A2-H5: base shadow-none overridden by focus-visible:ring-2 must remain valid");

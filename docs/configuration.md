@@ -124,6 +124,25 @@ A marker is a self-declaration, so a contributor could add one to a hand-written
 
 Scope: the move applies to `dsaf check`, `dsaf audit`, `dsaf hook check`, the Node API and the MCP tools `dsaf_audit` and `dsaf_hook_check`, which all take the opt-out. `dsaf doctor` counts Floor findings the same way, and `dsaf fix` (and the MCP `dsaf_fix_preview`) does not plan Floor fixes for findings that were moved (files under a `vendored` glob, or marked files with `trustVendoredMarkers`), since regenerating the file would drop them (token replacements come from the separate token scan and are still offered); both follow `"gateVendored"` in the config. `dsaf hook stdin` (the edit-time hook) checks the one file being edited as authored code, and the standalone `dsaf tokens` and `dsaf adoption` commands do not read markers. Files left out of analysis (by `ignores`, the default patterns such as `vendor/`, or a size limit) are not listed.
 
+## Story and example files
+
+Storybook stories and usage examples stay in scope, but they are scaffolding around a component, not the product, so every finding in them is reported one level lower than it would be elsewhere: `Floor` (severity `error`) becomes `Reflex` (`warning`), and `Reflex` becomes `Finish` (`note`). `Finish` is the lowest level, so a `Finish` finding stays there. Since the gate counts tiers, the lowered level is what gates: under the default `--fail-on floor` a story file's accessibility findings are listed but no longer fail the build, while `--fail-on reflex` still fails on them.
+
+A file is a story file when its name has a `.stories.` or `.story.` part (`Button.stories.tsx`, `Button.story.svelte`, `Intro.stories.mdx`) or it sits under a `stories/` or `__stories__/` directory. It is an example file when its name has an `.example.` or `.examples.` part (`Button.examples.tsx`) or it sits under an `examples/`, `demo/` or `demos/` directory. Directory names are whole path segments and are matched without regard to case; the path is the one the finding reports, relative to the scanned directory (a single-file target such as `dsaf hook check src/stories/Card.tsx`, and the file an agent edits under `dsaf hook stdin`, are classified by their path in their repository). Nothing else counts: `*.demo.tsx`, `sample/`, `playground/`, `my-stories/` and `examples.ts` are authored code. The `examples/` and `demo(s)/` directories are left out of the scan by the default ignore patterns, so the lowering applies to them only with `--include-demos`.
+
+The lowering happens after the gate profile, the `rules` levels of the config and the vendored move, and before central waivers, so a `"error"` level in `rules` makes a story finding `Reflex`, not `Floor`. A `dsaf-ignore` comment in a story file is judged at the lowered level: a `Floor` accessibility rule there is a `Reflex` finding, and a waiver with a concrete reason applies to it. Findings of rules about DSAF itself or about waivers (basis `meta`) keep their tier.
+
+Outputs:
+
+- Each lowered finding carries `fileKind` (`"story"` or `"example"`) and `fileKindFrom` (its tier before, `"floor"` or `"reflex"`), and `demotedBy: "file-kind:story"` or `"file-kind:example"` when no earlier step (a profile, a vendored file) already set `demotedBy`. A finding already at `Finish` carries `fileKind` only. This holds in `check --json`, `audit --json`, `audit-summary.json`, `--findings-ndjson`, `hook check --json`, the MCP results and the Node API; SARIF (level from the lowered tier, `demotedBy` in the result properties), JUnit and GitLab Code Quality show the lowered level.
+- `files.fileKindLoweredCount` counts the lowered findings. The text summary of `dsaf check` prints one `Story and example files: ...` line, `audit-summary.md` one bullet, and `dsaf hook check` one `DSAF_HOOK_STORY_EXAMPLE:` line; the `hook check` text listing adds `(story file: lowered from floor)` to each lowered finding.
+
+Scope: `dsaf check`, `dsaf audit`, `dsaf hook check`, `dsaf hook stdin`, `dsaf tokens`, `dsaf adoption`, the Node API and the MCP tools `dsaf_audit` and `dsaf_hook_check`. Page URLs and routes of the runtime audit are not files and are not classified.
+
+## Open Graph image templates
+
+An Open Graph image template is markup that satori or takumi rasterise to a fixed-size PNG: the argument of `new ImageResponse(...)`, Next.js `opengraph-image` and `twitter-image` modules, `og-image` and `open-graph-image` modules, `*.satori.*` and `*.takumi.*` files, and Nuxt OG Image components under an `OgImage/` directory. The renderer has no access to the page's stylesheets or design tokens, so the literals in it are the template's own. The DOM accessibility rules skip these templates, and so do the token, spacing, typography and scale rules: `dsaf/hardcoded-color`, `dsaf/named-color`, `dsaf/style-object-color`, `dsaf/no-spectral-tailwind-color`, `dsaf/tailwind-arbitrary`, `dsaf/off-grid-spacing`, `dsaf/off-scale-spacing`, `dsaf/off-scale-font-size`, `dsaf/off-scale-radius` and `dsaf/off-scale-z-index`. In a template file every finding of those rules is left out; in any other script file only the lines of the `new ImageResponse(...)` call are, so a page element next to the call is still checked. Other rules still apply. The values still count in the `dsaf/css-proliferation` census and in the token compliance percentage.
+
 ## Configuration hash
 
 `hash` is the first 12 hexadecimal characters of the SHA-256 digest of the resolved effective policy. Because it depends strictly on resolved content, identical configurations in different paths share the same hash. `check --json`, `audit --json`, and `hook check --json` attach `config: { path, hash }`, and findings modified by `rules` include `raisedBy` or `demotedBy` referencing that hash.
@@ -134,6 +153,32 @@ Waivers are stored outside `dsaf.config.json` so policy changes and temporary ex
 
 - **Inline waivers:** Place `dsaf-ignore <rule-id> -- <concrete reason, at least 12 characters>` in a comment adjacent to the code. Valid for `Reflex` and `Finish` findings; rejected on `Floor` findings (`dsaf/floor-waiver-rejected`). Unused inline waivers are listed with `--report-unused-ignores` and fail with exit `1` under `--fail-on-unused-ignores`.
 - **Central waivers (`.dsaf/waivers.json`):** Discovered upward from the target like `dsaf.config.json`. Inspect status via `dsaf waivers list [dir] [--expiring] [--days <n>] [--json]` (`active`, `expiring` within `--days` default `30`, or `expired`).
+- **ESLint disable comments for accessibility rules:** An `eslint-disable-next-line`, `eslint-disable-line`, or block `/* eslint-disable ... */ ... /* eslint-enable */` comment (also `<!-- eslint-disable... -->` in Vue templates) waives a DSAF accessibility finding when it names the ESLint rule that makes the same check, listed below. A bare `eslint-disable` with no rule list, and a disable of any other rule, waive nothing. The finding is listed with the other waived findings (counted in `waived`), with `waiverSource: "eslint-disable"`, `waiverReason` holding the directive and `waiverLine` its line. Because the team already made that call in its linter, this also applies to `Floor` findings, which a `dsaf-ignore` comment cannot waive. A block disable runs to the next `eslint-enable` that names the rule or names no rule, or to the end of the file.
+
+| DSAF rule | ESLint rules that waive it |
+|---|---|
+| `dsaf/a11y-click-events-have-key-events` | `jsx-a11y/click-events-have-key-events`, `vuejs-accessibility/click-events-have-key-events` |
+| `dsaf/a11y-mouse-events-have-key-events` | `jsx-a11y/mouse-events-have-key-events`, `vuejs-accessibility/mouse-events-have-key-events` |
+| `dsaf/a11y-interactive-supports-focus` | `jsx-a11y/interactive-supports-focus`, `vuejs-accessibility/interactive-supports-focus` |
+| `dsaf/a11y-no-autofocus` | `jsx-a11y/no-autofocus`, `vuejs-accessibility/no-autofocus` |
+| `dsaf/a11y-no-distracting-elements` | `jsx-a11y/no-distracting-elements`, `vuejs-accessibility/no-distracting-elements` |
+| `dsaf/a11y-heading-has-content` | `jsx-a11y/heading-has-content`, `vuejs-accessibility/heading-has-content` |
+| `dsaf/a11y-media-has-caption` | `jsx-a11y/media-has-caption`, `vuejs-accessibility/media-has-caption` |
+| `dsaf/a11y-aria-props` | `jsx-a11y/aria-props`, `vuejs-accessibility/aria-props` |
+| `dsaf/a11y-aria-roles` | `jsx-a11y/aria-role`, `vuejs-accessibility/aria-role` |
+| `dsaf/a11y-aria-required-attr` | `jsx-a11y/role-has-required-aria-props`, `vuejs-accessibility/role-has-required-aria-props` |
+| `dsaf/a11y-positive-tabindex` | `jsx-a11y/tabindex-no-positive`, `vuejs-accessibility/tabindex-no-positive` |
+| `dsaf/a11y-frame-title` | `jsx-a11y/iframe-has-title`, `vuejs-accessibility/iframe-has-title` |
+| `dsaf/a11y-image-alt`, `dsaf/a11y-area-alt`, `dsaf/a11y-object-alt` | `jsx-a11y/alt-text`, `vuejs-accessibility/alt-text` |
+| `dsaf/a11y-link-name` | `jsx-a11y/anchor-has-content`, `vuejs-accessibility/anchor-has-content` |
+| `dsaf/a11y-anchor-is-valid` | `jsx-a11y/anchor-is-valid` |
+| `dsaf/a11y-aria-valid-attr-value` | `jsx-a11y/aria-proptypes` |
+| `dsaf/a11y-aria-allowed-attr` | `jsx-a11y/role-supports-aria-props` |
+| `dsaf/a11y-autocomplete-valid` | `jsx-a11y/autocomplete-valid` |
+| `dsaf/a11y-html-has-lang` | `jsx-a11y/html-has-lang` |
+| `dsaf/a11y-html-lang-valid` | `jsx-a11y/lang` |
+
+Rules with no exact ESLint equivalent are not waived by any ESLint comment, for example `dsaf/a11y-label` (`jsx-a11y/label-has-associated-control` checks the `<label>`, not the control), `dsaf/a11y-button-name` (`control-has-associated-label` covers more elements), `dsaf/a11y-aria-hidden-focus` (`no-aria-hidden-on-focusable` checks the element itself, DSAF its focusable descendants) and `dsaf/a11y-no-duplicate-id`.
 
 ```json
 {

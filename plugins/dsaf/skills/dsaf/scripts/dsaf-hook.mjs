@@ -84,6 +84,12 @@ import {
   detectVendoredFiles,
   formatVendoredSummary,
   vendoredFilesSection,
+  applyFileKindDemotion,
+  fileKindOf,
+  formatFileKindSummary,
+  dropOgTemplateStyleFindings,
+  imageResponseSpans,
+  isOgTemplateFile,
   assertGateProfile,
   parseRuleSet,
   DEFAULT_GATE_PROFILE,
@@ -16353,23 +16359,8 @@ function a11yClickOnlyCancels(attr) {
   return /^[\s{};]*$/.test(body) && new RegExp(`(?<![\\w$.])${p}\\s*\\.`).test(m[3]);
 }
 
-// Open Graph image templates: markup handed to satori / takumi (`new ImageResponse(...)`, Next.js `opengraph-image.tsx` /
-// `twitter-image.tsx`, `*.satori.*` / `*.takumi.*`, Nuxt OG Image `OgImage/` components) is rasterised to a PNG and never
-// reaches a browser DOM, so DOM accessibility rules do not apply to it.
-const A11Y_OG_TEMPLATE_FILE_RE = /(?:^|[\\/])(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^\\/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|[\\/])OgImage[\\/][^\\/]+\.vue$/i;
-
-/** [start, end) spans of `new ImageResponse(...)` argument lists. */
-function a11yImageResponseSpans(src) {
-  const spans = [];
-  const re = /\bnew\s+ImageResponse\s*\(/g;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const open = m.index + m[0].length - 1;
-    const close = findBalancedDelimEndSimple(src, open, "(", ")", true);
-    spans.push([open, close === -1 ? src.length : close]);
-  }
-  return spans;
-}
+// Open Graph image templates (ci-report.mjs isOgTemplateFile, imageResponseSpans) are rasterised to a PNG and never
+// reach a browser DOM, so DOM accessibility rules do not apply to them.
 
 // dsaf/a11y-landmark-main: an SPA shell (`<div id="root"></div>` plus scripts, `%sveltekit.body%`) is a mount point, not
 // the page: the app mounted into it decides whether a `<main>` exists, so the shell alone is not judged.
@@ -17209,10 +17200,10 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   if (braceExprs || allowJsxForFile) {
     for (const nd of nodes) if (!nd.inRawScript && nd.tag !== "") nd.branchGuard = a11yBranchGuard(nd, nonStyleClean);
   }
-  // Open Graph image templates are rasterised, never rendered as DOM (see A11Y_OG_TEMPLATE_FILE_RE).
-  if (A11Y_OG_TEMPLATE_FILE_RE.test(filePath || "")) return false;
+  // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
+  if (isOgTemplateFile(filePath || "")) return false;
   if (allowJsxForFile && nonStyleClean.includes("ImageResponse")) {
-    const ogSpans = a11yImageResponseSpans(nonStyleClean);
+    const ogSpans = imageResponseSpans(nonStyleClean);
     for (const nd of nodes) if (ogSpans.some(([a, b]) => nd.start > a && nd.start < b)) nd.inOgTemplate = true;
   }
 
@@ -23972,6 +23963,125 @@ function scanJsObjectDeclarationsReflex(ctx) {
   }
 }
 
+// eslint-disable comments for the DSAF a11y rules that have an exact ESLint equivalent: a disable names the plugin rule
+// whose check is the same one DSAF makes (eslint-plugin-jsx-a11y, eslint-plugin-vuejs-accessibility). Only these pairs
+// count; a bare `eslint-disable...` with no rule list, or a disable of any other rule, suppresses nothing.
+export const ESLINT_A11Y_EQUIVALENTS = Object.freeze({
+  "dsaf/a11y-click-events-have-key-events": ["jsx-a11y/click-events-have-key-events", "vuejs-accessibility/click-events-have-key-events"],
+  "dsaf/a11y-mouse-events-have-key-events": ["jsx-a11y/mouse-events-have-key-events", "vuejs-accessibility/mouse-events-have-key-events"],
+  "dsaf/a11y-interactive-supports-focus": ["jsx-a11y/interactive-supports-focus", "vuejs-accessibility/interactive-supports-focus"],
+  "dsaf/a11y-no-autofocus": ["jsx-a11y/no-autofocus", "vuejs-accessibility/no-autofocus"],
+  "dsaf/a11y-no-distracting-elements": ["jsx-a11y/no-distracting-elements", "vuejs-accessibility/no-distracting-elements"],
+  "dsaf/a11y-heading-has-content": ["jsx-a11y/heading-has-content", "vuejs-accessibility/heading-has-content"],
+  "dsaf/a11y-media-has-caption": ["jsx-a11y/media-has-caption", "vuejs-accessibility/media-has-caption"],
+  "dsaf/a11y-aria-props": ["jsx-a11y/aria-props", "vuejs-accessibility/aria-props"],
+  "dsaf/a11y-aria-roles": ["jsx-a11y/aria-role", "vuejs-accessibility/aria-role"],
+  "dsaf/a11y-aria-required-attr": ["jsx-a11y/role-has-required-aria-props", "vuejs-accessibility/role-has-required-aria-props"],
+  "dsaf/a11y-positive-tabindex": ["jsx-a11y/tabindex-no-positive", "vuejs-accessibility/tabindex-no-positive"],
+  "dsaf/a11y-frame-title": ["jsx-a11y/iframe-has-title", "vuejs-accessibility/iframe-has-title"],
+  "dsaf/a11y-image-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-area-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-object-alt": ["jsx-a11y/alt-text", "vuejs-accessibility/alt-text"],
+  "dsaf/a11y-link-name": ["jsx-a11y/anchor-has-content", "vuejs-accessibility/anchor-has-content"],
+  "dsaf/a11y-anchor-is-valid": ["jsx-a11y/anchor-is-valid"],
+  "dsaf/a11y-aria-valid-attr-value": ["jsx-a11y/aria-proptypes"],
+  "dsaf/a11y-aria-allowed-attr": ["jsx-a11y/role-supports-aria-props"],
+  "dsaf/a11y-autocomplete-valid": ["jsx-a11y/autocomplete-valid"],
+  "dsaf/a11y-html-has-lang": ["jsx-a11y/html-has-lang"],
+  "dsaf/a11y-html-lang-valid": ["jsx-a11y/lang"],
+});
+const ESLINT_TO_DSAF_A11Y = new Map();
+for (const [dsafId, eslintIds] of Object.entries(ESLINT_A11Y_EQUIVALENTS)) {
+  for (const id of eslintIds) {
+    if (!ESLINT_TO_DSAF_A11Y.has(id)) ESLINT_TO_DSAF_A11Y.set(id, new Set());
+    ESLINT_TO_DSAF_A11Y.get(id).add(dsafId);
+  }
+}
+
+/**
+ * The eslint-disable directives of `raw` that name an equivalent of a DSAF a11y rule: [{ ruleId (DSAF), from, to,
+ * line, text }], where the directive covers lines from..to (inclusive). `// eslint-disable-next-line r`,
+ * `/* eslint-disable-next-line r *\/` and `<!-- eslint-disable-next-line r -->` cover the line after the comment;
+ * `eslint-disable-line r` the comment's own line; a block or HTML comment `eslint-disable r` covers the lines from it to
+ * the next `eslint-enable` that names r or names no rule (or to the end of the file).
+ */
+export function eslintA11yDisables(raw) {
+  const src = typeof raw === "string" ? raw : "";
+  const out = [];
+  if (!src.includes("eslint-")) return out;
+  const lineStarts = [0];
+  for (let i = src.indexOf("\n"); i !== -1; i = src.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+  const lineOf = (offset) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const open = new Map(); // DSAF rule id -> { from, line, text } of an open `eslint-disable` block
+  const re = /\/\/([^\n]*)|\/\*([\s\S]*?)\*\/|<!--([\s\S]*?)-->/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const isLine = m[1] !== undefined;
+    const body = (m[1] ?? m[2] ?? m[3] ?? "").replace(/^[\s*]+/, "");
+    const d = /^eslint-(disable-next-line|disable-line|disable|enable)(?=\s|$)([\s\S]*)$/.exec(body);
+    if (!d) continue;
+    const kind = d[1];
+    // A block `eslint-disable` / `eslint-enable` must be a block or HTML comment, as in ESLint.
+    if (isLine && (kind === "disable" || kind === "enable")) continue;
+    const list = d[2].split(/\s--\s|\s--$/)[0];
+    const eslintIds = list.split(",").map((x) => x.trim()).filter(Boolean);
+    const startLine = lineOf(m.index);
+    const endLine = lineOf(m.index + m[0].length - 1);
+    const text = `eslint-${kind}${eslintIds.length > 0 ? ` ${eslintIds.join(", ")}` : ""}`;
+    if (kind === "enable") {
+      const closing = eslintIds.length === 0 ? [...open.keys()] : eslintIds.flatMap((id) => [...(ESLINT_TO_DSAF_A11Y.get(id) || [])]);
+      for (const ruleId of closing) {
+        const o = open.get(ruleId);
+        if (!o) continue;
+        out.push({ ruleId, from: o.from, to: Math.max(o.from, startLine - 1), line: o.line, text: o.text });
+        open.delete(ruleId);
+      }
+      continue;
+    }
+    for (const id of eslintIds) {
+      for (const ruleId of ESLINT_TO_DSAF_A11Y.get(id) || []) {
+        if (kind === "disable-next-line") out.push({ ruleId, from: endLine + 1, to: endLine + 1, line: startLine, text });
+        else if (kind === "disable-line") out.push({ ruleId, from: startLine, to: startLine, line: startLine, text });
+        else if (!open.has(ruleId)) open.set(ruleId, { from: startLine, line: startLine, text });
+      }
+    }
+  }
+  for (const [ruleId, o] of open) out.push({ ruleId, from: o.from, to: lineStarts.length, line: o.line, text: o.text });
+  return out;
+}
+
+/**
+ * Move the findings of `findings` that an equivalent eslint-disable covers (eslintA11yDisables) into `waivedOut`, the way
+ * a dsaf-ignore waiver lists them (`waiverReason`, `waiverLine`), with `waiverSource: "eslint-disable"`. Returns the
+ * findings that stay (the same array when none moved).
+ */
+function applyEslintA11yDisables(findings, raw, waivedOut) {
+  if (!Array.isArray(findings) || findings.length === 0 || typeof raw !== "string" || !raw.includes("eslint-")) return findings;
+  if (!findings.some((f) => f && Object.prototype.hasOwnProperty.call(ESLINT_A11Y_EQUIVALENTS, f.ruleId))) return findings;
+  const disables = eslintA11yDisables(raw);
+  if (disables.length === 0) return findings;
+  const kept = [];
+  for (const f of findings) {
+    const d = f && Number.isInteger(f.line) ? disables.find((x) => x.ruleId === f.ruleId && f.line >= x.from && f.line <= x.to) : undefined;
+    if (!d) {
+      kept.push(f);
+      continue;
+    }
+    const tier = f.tier || "floor";
+    waivedOut.push({ ...f, tier, severity: tier === "floor" ? "error" : tier === "reflex" ? "warning" : "note", waiverReason: d.text, waiverLine: d.line, waiverSource: "eslint-disable" });
+  }
+  return kept.length === findings.length ? findings : kept;
+}
+
 // Epilogue: merges the findings of Lit html`` template projections, applies dsaf-ignore waivers (applyIgnores), the
 // gate profile / rule set / config overrides and the tier filter, fills columns and builds the result object.
 function finalizeScanResult(ctx) {
@@ -24000,10 +24110,18 @@ function finalizeScanResult(ctx) {
       for (const [rid, n] of Object.entries(inner.unknownValues || {})) unknownByRule[rid] = (unknownByRule[rid] || 0) + n;
     }
   }
+  // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs
+  // dropOgTemplateStyleFindings). eslint-disable comments that name an equivalent of a DSAF a11y rule waive its findings.
+  const eslintWaived = [];
+  const keptFindings = applyEslintA11yDisables(dropOgTemplateStyleFindings(findings, raw, options.fileKindPath || filePath), raw, eslintWaived);
+  if (keptFindings !== findings) {
+    findings.length = 0;
+    for (const f of keptFindings) findings.push(f);
+  }
   // B7(b): present only when something was left unjudged, so results of files without such values keep their shape.
   const unknownExtra = { ...(Object.keys(unknownByRule).length > 0 ? { unknownValues: unknownByRule } : {}), ...(followedImports ? { followedImports: true } : {}) };
 
-  if (findings.length === 0 && litMetaActive.length === 0 && litWaived.length === 0 && litUnused.length === 0 && !raw.includes("dsaf-ignore")) {
+  if (findings.length === 0 && eslintWaived.length === 0 && litMetaActive.length === 0 && litWaived.length === 0 && litUnused.length === 0 && !raw.includes("dsaf-ignore")) {
     return {
       file: filePath,
       active: [],
@@ -24030,7 +24148,9 @@ function finalizeScanResult(ctx) {
     profile: effectiveProfile,
     ruleSet: effectiveRuleSet,
     config: options.config,
+    ...(options.fileKindPath ? { fileKindPath: options.fileKindPath } : {}),
   });
+  for (const w of eslintWaived) applied.waived.push(w);
   if (litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
     const metaKey = (x) => `${x.line}:${x.ruleId}:${x.targetRuleId || ""}`;
     const seenAct = new Set(applied.active.filter((x) => LIT_WAIVER_META.has(x.ruleId)).map(metaKey));
@@ -24080,7 +24200,7 @@ function finalizeScanResult(ctx) {
     });
     applied.waived = applied.waived.filter((x) => (tier === "reflex" ? x.tier === "reflex" : x.tier === "floor"));
   }
-  if (applyTierFilter || hasPolicyTransform || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
+  if (applyTierFilter || hasPolicyTransform || eslintWaived.length > 0 || litMetaActive.length > 0 || litWaived.length > 0 || litUnused.length > 0) {
     applied.counts = {
       ...applied.counts,
       floor: applied.active.filter((f) => f.tier === "floor").length,
@@ -24215,7 +24335,11 @@ export function collectUiFiles(targetPath, options = {}) {
       noteSkipped(relFile, "unsupported-extension");
       return [];
     }
-    return [{ full: abs, rel: relFile }];
+    // A single file is listed by its name; its path in the repository says whether it is a story or example file.
+    const gitRoot = findGitRoot(dirname(abs));
+    const repoRel = gitRoot ? relative(gitRoot, abs).replace(/\\/g, "/") : "";
+    const kindPath = repoRel && !repoRel.startsWith("../") && !isAbsolute(repoRel) && repoRel !== relFile && fileKindOf(repoRel) ? repoRel : null;
+    return [{ full: abs, rel: relFile, ...(kindPath ? { kindPath } : {}) }];
   }
   if (!st.isDirectory()) throw new Error(`Target is not a regular file or directory: ${abs}`);
   const includeDemos = Boolean(options.includeDemos);
@@ -24726,8 +24850,16 @@ export function runHookStdin(rawStdin, options = {}) {
   const stdinProfile = options.profile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const stdinRuleSet = reqStdinRuleSet || parseRuleSet(cfg?.ruleSet);
   const stdinHasRuleOverrides = Boolean(cfg?.rules && Object.keys(cfg.rules).length > 0);
+  // Story and example files (applyFileKindDemotion) are classified by the file's path in its repository.
+  const stdinKindPath = (() => {
+    if (!filePath) return "";
+    const root = findGitRoot(dirname(filePath)) || payloadCwd;
+    const rel = root ? relative(root, filePath).replace(/\\/g, "/") : "";
+    return rel && !rel.startsWith("../") && !isAbsolute(rel) ? rel : basename(filePath);
+  })();
+  const stdinFileKind = fileKindOf(stdinKindPath);
   const stdinHasTierTransform =
-    stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores);
+    stdinHasRuleOverrides || stdinProfile !== "strict" || Boolean(stdinRuleSet) || Boolean(options.reportUnusedIgnores) || Boolean(stdinFileKind);
   const stdinScanTier = stdinHasTierTransform ? "all" : (options.tier || "floor");
 
   const applySingleEdit = (baseStr, oldS, newS, replaceAll = false) => {
@@ -24859,6 +24991,7 @@ export function runHookStdin(rawStdin, options = {}) {
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
         companionIndexLoader: () => loadProjectStylesheets().rows,
+        ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
       };
       res = withCustomRuleFile(filePath, () =>
         appendCustomStylesheetFindings(scanUiContent(proposedContent, basename(filePath), preOpts), proposedContent, basename(filePath), preOpts)
@@ -24910,6 +25043,7 @@ export function runHookStdin(rawStdin, options = {}) {
         profile: stdinProfile,
         ruleSet: stdinRuleSet,
         companionIndexLoader: () => loadProjectStylesheets().rows,
+        ...(stdinKindPath ? { fileKindPath: stdinKindPath } : {}),
         ...(postExternalCss !== undefined
           ? { externalCssBlocks: postExternalCss, dsCssBaseDirs: postDsDirs }
           : { dsCss: options.dsCss, dsCssBaseDir: payloadCwd || undefined }),
@@ -24926,6 +25060,7 @@ export function runHookStdin(rawStdin, options = {}) {
       gatedActive = applyGateProfile(gatedActive, stdinProfile, { ruleSet: stdinRuleSet });
     }
     if (cfg) gatedActive = applyConfigRules(gatedActive, cfg);
+    if (stdinFileKind) gatedActive = applyFileKindDemotion(gatedActive, { fileOf: () => stdinKindPath }).findings;
     if (waivers) {
       gatedActive = applyCentralWaivers(gatedActive, waivers, {
         allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
@@ -25434,6 +25569,7 @@ function scanOneTargetFile(f, ctx, state) {
         checkFile(f.full, {
           tier: ctx.tier,
           displayPath: f.rel,
+          ...(f.kindPath ? { fileKindPath: f.kindPath } : {}),
           reportUnusedIgnores: ctx.reportUnusedIgnores,
           externalCssBlocks: ctx.externalCssBlocks,
           companionIndex: ctx.companionIndex,
@@ -25674,8 +25810,9 @@ export function startCheckTarget(target, options = {}) {
   }
   const effectiveRuleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const hasRuleOverrides = Boolean((cfg?.rules && Object.keys(cfg.rules).length > 0) || cfg?.customRules?.length > 0);
+  // Story and example files lower their findings one level (applyFileKindDemotion), so their files are scanned at every tier.
   const hasTierTransform =
-    hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores;
+    hasRuleOverrides || effectiveProfile !== "strict" || Boolean(effectiveRuleSet) || reportUnusedIgnores || files.some((f) => fileKindOf(f.kindPath || f.rel));
   const scanTier = hasTierTransform ? "all" : tier;
   // dsaf/no-outline-none-naked: companion classes defined in the project's own stylesheets (buildProjectCompanionIndex).
   // A single-file target reads the stylesheets of its project root (buildFileProjectCompanionIndex), so that it sees
@@ -25791,6 +25928,15 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
   for (const x of [...skipped, ...failed]) vendored.delete(String(x?.path ?? "")); // listed files are analysed files
   let vendoredMoved = 0;
   if (vendored.size > 0 && !options.vendoredDetectOnly) ({ findings: allActive, moved: vendoredMoved } = applyVendoredDemotion(allActive, vendored, { config: cfg }));
+  // Story and example files: every finding one level lower, after the profile, config and vendored levels. With
+  // `vendoredDetectOnly` (audit-pipeline.mjs) the caller lowers the merged findings of every scanner instead.
+  let fileKindMoved = 0;
+  if (!options.vendoredDetectOnly) {
+    const kindPathOf = new Map(files.filter((f) => f.kindPath).map((f) => [f.rel, f.kindPath]));
+    const fileOf = (f) => kindPathOf.get(f?.file) || f?.file;
+    ({ findings: allActive, moved: fileKindMoved } = applyFileKindDemotion(allActive, { fileOf }));
+    allWaived = applyFileKindDemotion(allWaived, { fileOf }).findings;
+  }
   // D5: central .dsaf/waivers.json, applied last so it sees each finding's final tier (Floor needs policy + approvedBy + expires).
   const fullByRel = new Map(files.map((f) => [f.rel, f.full]));
   const central = applyCentralWaivers(allActive, options.waivers || null, {
@@ -25833,6 +25979,8 @@ function finishCheckTarget({ options, tier, startDir, cfg, effectiveProfile, eff
     ...(generated.length > 0 ? { generatedCount: generated.length, generated: generated.sort(cmpPath).slice(0, CAP) } : {}),
     // Files that declare themselves vendored or generated, analysed as usual (present only when there are some).
     ...(options.vendoredDetectOnly ? {} : vendoredFilesSection(vendored, vendoredMoved)),
+    // Findings reported one level lower because they are in a story or example file (present only when there are some).
+    ...(fileKindMoved > 0 ? { fileKindLoweredCount: fileKindMoved } : {}),
     // Single-file target: whether the stylesheets of its project root were read for companion classes (present only then).
     ...(projectStylesheets ? { projectStylesheets } : {}),
   };
@@ -26375,6 +26523,7 @@ function main() {
     process.stdout.write(formatDenseOutput(densePayload, { repoRoot }));
     if (projectStylesheetsNote) console.error(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.vendoredCount > 0) console.error(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (coverage.fileKindLoweredCount > 0) console.error(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage.fileKindLoweredCount).replace(/^Story and example files: /, ""))}`);
     if (coverageStatus !== "complete") console.error(`DSAF_HOOK_COVERAGE: status=${coverageStatus} analysed=${coverage.analysed} skipped=${coverage.skippedCount} failed=${coverage.failedCount}`);
   } else if (flags.json) {
     console.log(JSON.stringify({ schema: "dsaf-hook/1", target: portableTargetPath(absTarget), tier: listTier, ...(flags.changed !== undefined ? { changed: { ref: flags.changed, files: filesScanned } } : {}), ...(flags.failOn !== undefined ? { failOn: flags.failOn } : {}), passed, profile: flags.profile, ...(cfg ? { config: { path: cfg.path, hash: cfg.hash } } : {}), coverageStatus, files: coverage, counts: displayCounts, waivers: displayWaivers, unknownValues: checkRes.unknownValues, active: allActive, findings: allActive, waived: displayWaived, unusedIgnores: allUnused, ...(changedLinesSummary ? { changedLines: changedLinesSummary } : {}) }, null, 2));
@@ -26388,10 +26537,11 @@ function main() {
     // --changed-lines: gating findings first (stable sort), pre-existing ones after them.
     const textList = changedLinesSummary ? [...allActive].sort((a, b) => (a.scope === "pre-existing") - (b.scope === "pre-existing")) : allActive;
     for (const f of textList.slice(0, 30)) {
-      console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
+      console.log(`  [${escCtl(f.tier).toUpperCase()}] ${escCtl(f.file)}:${escCtl(f.line)} ${escCtl(f.ruleId)} — ${escCtl(f.message)}${f.fileKindFrom ? ` (${escCtl(f.fileKind)} file: lowered from ${escCtl(f.fileKindFrom)})` : ""}${f.scope === "pre-existing" ? " (pre-existing)" : ""}`);
     }
     if (coverage.excludedCount > 0) console.log(`DSAF_HOOK_EXCLUDED: ${coverage.excludedCount} path(s) left out by the default ignore patterns (tests, fixtures, vendor, build output) or config "ignores"; list in --json files.excluded`);
     if (coverage.vendoredCount > 0) console.log(`DSAF_HOOK_VENDORED: ${escCtl(formatVendoredSummary(coverage).replace(/^Vendored: /, ""))}`);
+    if (coverage.fileKindLoweredCount > 0) console.log(`DSAF_HOOK_STORY_EXAMPLE: ${escCtl(formatFileKindSummary(coverage.fileKindLoweredCount).replace(/^Story and example files: /, ""))}`);
     if (projectStylesheetsNote) console.log(`DSAF_HOOK_PROJECT_STYLESHEETS: file-only (${escCtl(coverage.projectStylesheets.reason)}); companion classes were read from this file and --ds-css only`);
     if (coverage.generatedCount > 0) console.log(`DSAF_HOOK_GENERATED: ${coverage.generatedCount} DSAF report file(s) left out (generator marker plus DSAF output layout; counted as not analysed); list in --json files.generated`);
     if (allActive.length > 30) console.log(`  … ${allActive.length - 30} more (use --json, --sarif or --format dense for the full list)`);

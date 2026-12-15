@@ -1513,9 +1513,10 @@ export function ruleIsNewerThan(ruleId, ruleSet) {
 export function applyGateProfile(findings, profile = "strict", { ruleSet = null } = {}) {
   if (!Array.isArray(findings)) return findings;
   const parsedRuleSet = parseRuleSet(ruleSet);
+  // A finding lowered for its file kind (applyFileKindDemotion) already went through the profile: leave it as it is.
   if (parsedRuleSet) {
     findings = findings.map((f) =>
-      f && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
+      f && !f.fileKind && f.tier !== "finish" && ruleIsNewerThan(f.ruleId, parsedRuleSet)
         ? { ...f, tier: "finish", severity: "note", demotedBy: `rule-set:${parsedRuleSet.join(".")}` }
         : f
     );
@@ -1523,11 +1524,11 @@ export function applyGateProfile(findings, profile = "strict", { ruleSet = null 
   if (profile === "strict") {
     // strict: axe best-practice rules block the gate too.
     return findings.map((f) =>
-      f && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
+      f && !f.fileKind && f.engine === "axe" && f.tier === "reflex" && (f.tags || []).includes("best-practice") ? { ...f, tier: "floor", severity: "error" } : f
     );
   }
   return findings.map((f) =>
-    f && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
+    f && !f.fileKind && f.tier === "floor" && !ruleGatesInProfile(f.ruleId, profile, f) ? { ...f, tier: "reflex", severity: "warning", demotedBy: `profile:${profile}` } : f
   );
 }
 
@@ -1816,6 +1817,132 @@ export function formatVendoredSummary(files) {
     (held > 0 ? `; ${held} finding(s) keep their tier under a locked config setting` : "") +
     " (pass --gate-vendored to gate them; list in --json files.vendored)"
   );
+}
+
+/**
+ * Story and example files. A file is a story file when its name has a `.stories.` or `.story.` part
+ * (`Button.stories.tsx`, `Button.story.svelte`) or it sits under a `stories/` or `__stories__/` directory; it is an
+ * example file when its name has an `.example.` or `.examples.` part (`Button.examples.tsx`) or it sits under an
+ * `examples/`, `demo/` or `demos/` directory. Directory names are whole path segments, matched without regard to case,
+ * in the path as the finding reports it (relative to the scanned directory; a single-file target by its path in its
+ * repository). Page URLs and routes of the runtime audit are not files. Nothing else counts: not `*.demo.*`, not
+ * `sample/`, not `playground/`.
+ */
+const STORY_FILE_KIND_RE = /\.(?:stories|story)\.[^\\/]+$|(?:^|[\\/])(?:stories|__stories__)[\\/]/i;
+const EXAMPLE_FILE_KIND_RE = /\.examples?\.[^\\/]+$|(?:^|[\\/])(?:examples|demos?)[\\/]/i;
+
+/** "story", "example" or null for a file path (see STORY_FILE_KIND_RE and EXAMPLE_FILE_KIND_RE). */
+export function fileKindOf(filePath) {
+  const p = typeof filePath === "string" ? filePath : "";
+  // Only source files: not a page URL or route of the runtime audit.
+  if (!p || p === "." || p.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(p)) return null;
+  if (STORY_FILE_KIND_RE.test(p)) return "story";
+  if (EXAMPLE_FILE_KIND_RE.test(p)) return "example";
+  return null;
+}
+
+/** One level lower: Floor (error) to Reflex (warning), Reflex (warning) to Finish (note); Finish is the lowest level. */
+export function lowerFindingLevel(tier, severity) {
+  if (tier === "floor") return { tier: "reflex", severity: "warning" };
+  if (tier === "reflex") return { tier: "finish", severity: "note" };
+  return { tier, severity };
+}
+
+/**
+ * Story and example files stay in scope, but every finding in them is reported one level lower (lowerFindingLevel),
+ * after the gate profile, the config levels and the vendored demotion, and before central waivers. A lowered finding
+ * gains `fileKind` ("story" or "example") and `fileKindFrom` (its tier before), and `demotedBy: "file-kind:<kind>"`
+ * when no earlier step set `demotedBy`; a finding already at Finish only gains `fileKind`. Rules about the tool or
+ * waivers themselves (basis "meta") keep their level. A finding that carries `fileKind` has had the whole policy
+ * applied: applyGateProfile and applyConfigRules leave it as it is, and this function does not lower it twice.
+ * `fileOf(f)` gives the path to classify. Returns `{ findings, moved }` (moved: findings whose tier changed).
+ */
+export function applyFileKindDemotion(findings, { fileOf = (f) => f?.file } = {}) {
+  if (!Array.isArray(findings)) return { findings, moved: 0 };
+  let moved = 0;
+  const out = findings.map((f) => {
+    if (!f || typeof f !== "object" || f.fileKind) return f;
+    const kind = fileKindOf(fileOf(f));
+    if (!kind) return f;
+    const cat = Object.prototype.hasOwnProperty.call(RULE_CATALOG, f.ruleId) ? RULE_CATALOG[f.ruleId] : null;
+    if (cat?.basis === "meta") return f;
+    const lowered = lowerFindingLevel(f.tier, f.severity);
+    if (lowered.tier === f.tier) return { ...f, fileKind: kind };
+    moved++;
+    return { ...f, ...lowered, fileKind: kind, fileKindFrom: f.tier, ...(f.demotedBy ? {} : { demotedBy: `file-kind:${kind}` }) };
+  });
+  return { findings: out, moved };
+}
+
+/** The one summary line for findings lowered in story and example files, or "" when there are none. */
+export function formatFileKindSummary(moved) {
+  if (!(moved > 0)) return "";
+  return `Story and example files: ${moved} finding(s) reported one level lower (Floor to Reflex, Reflex to Finish); see fileKind in --json.`;
+}
+
+/**
+ * Open Graph image templates: markup handed to satori / takumi (`new ImageResponse(...)`, Next.js `opengraph-image.tsx`
+ * / `twitter-image.tsx`, `og-image.*`, `open-graph-image.*`, `*.satori.*` / `*.takumi.*`, Nuxt OG Image `OgImage/*.vue`
+ * components) is rasterised to a fixed-size PNG and never reaches a browser DOM. DOM accessibility rules do not apply to
+ * it (dsaf-hook.mjs), and neither do the token, spacing, typography and scale rules (OG_TEMPLATE_STYLE_RULES): the
+ * renderer has no access to the page's design tokens, so the literals are the template's own.
+ */
+export const OG_TEMPLATE_FILE_RE = /(?:^|[\\/])(?:(?:opengraph|twitter|open-graph|og)-image(?:\.[\w-]+)*\.[cm]?[jt]sx?|[^\\/]+\.(?:satori|takumi)\.(?:vue|[cm]?[jt]sx?))$|(?:^|[\\/])OgImage[\\/][^\\/]+\.vue$/i;
+
+export function isOgTemplateFile(filePath) {
+  return OG_TEMPLATE_FILE_RE.test(typeof filePath === "string" ? filePath : "");
+}
+
+/** [start, end) spans of the argument lists of `new ImageResponse(...)` in `src`. */
+export function imageResponseSpans(src) {
+  const spans = [];
+  const s = typeof src === "string" ? src : "";
+  if (!s.includes("ImageResponse")) return spans;
+  const re = /\bnew\s+ImageResponse\s*\(/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = findBalancedDelimEndSimple(s, open, "(", ")", true);
+    spans.push([open, close === -1 ? s.length : close]);
+  }
+  return spans;
+}
+
+// Rules whose fix is "use a design token or a scale value": out of scope in Open Graph image templates.
+export const OG_TEMPLATE_STYLE_RULES = new Set([
+  "dsaf/hardcoded-color",
+  "dsaf/named-color",
+  "dsaf/style-object-color",
+  "dsaf/no-spectral-tailwind-color",
+  "dsaf/tailwind-arbitrary",
+  "dsaf/off-grid-spacing",
+  "dsaf/off-scale-spacing",
+  "dsaf/off-scale-font-size",
+  "dsaf/off-scale-radius",
+  "dsaf/off-scale-z-index",
+  "dsaf/css-proliferation",
+]);
+
+/**
+ * Drop findings of OG_TEMPLATE_STYLE_RULES that sit in an Open Graph image template: every such finding of a template
+ * file (isOgTemplateFile), and in other script files the ones on the lines of a `new ImageResponse(...)` call. `raw` is
+ * the file's text (for the ImageResponse lines). Returns the kept findings (the same array when nothing was dropped).
+ */
+export function dropOgTemplateStyleFindings(findings, raw, filePath) {
+  if (!Array.isArray(findings) || findings.length === 0) return findings;
+  if (!findings.some((f) => f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId))) return findings;
+  if (isOgTemplateFile(filePath)) return findings.filter((f) => !(f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId)));
+  if (!/\.[cm]?[jt]sx?$/i.test(String(filePath || ""))) return findings;
+  const spans = imageResponseSpans(raw);
+  if (spans.length === 0) return findings;
+  const lineAt = (offset) => {
+    let line = 1;
+    for (let i = raw.indexOf("\n"); i !== -1 && i < offset; i = raw.indexOf("\n", i + 1)) line++;
+    return line;
+  };
+  const ranges = spans.map(([a, b]) => [lineAt(a), lineAt(b)]);
+  const kept = findings.filter((f) => !(f && OG_TEMPLATE_STYLE_RULES.has(f.ruleId) && ranges.some(([a, b]) => f.line >= a && f.line <= b)));
+  return kept.length === findings.length ? findings : kept;
 }
 
 /**
@@ -14883,7 +15010,14 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     options.ruleSet !== undefined && options.ruleSet !== null ? options.ruleSet : effectiveConfig?.ruleSet || null;
   const cfgRules = effectiveConfig?.rules && typeof effectiveConfig.rules === "object" ? effectiveConfig.rules : null;
   const cfgRuleLevel = (id) => (cfgRules && Object.prototype.hasOwnProperty.call(cfgRules, id) ? cfgRules[id] : undefined);
+  // Story and example files (applyFileKindDemotion): a waiver is judged at the level the finding is reported at.
+  const fileKind = fileKindOf(options.fileKindPath ?? filePath);
   const resolveEffectivePolicy = (finding) => {
+    const pol = resolveBasePolicy(finding);
+    if (!fileKind || pol.tier === "finish" || (Object.prototype.hasOwnProperty.call(RULE_CATALOG, finding.ruleId) && RULE_CATALOG[finding.ruleId].basis === "meta")) return pol;
+    return { ...pol, ...lowerFindingLevel(pol.tier, pol.severity), fileKind, fileKindFrom: pol.tier, ...(pol.demotedBy ? {} : { demotedBy: `file-kind:${fileKind}` }) };
+  };
+  const resolveBasePolicy = (finding) => {
     const lvl = cfgRuleLevel(finding.ruleId);
     if (lvl === "off") return { tier: "finish", severity: "note" };
     const profiled = applyGateProfile([finding], effectiveProfile, { ruleSet: effectiveRuleSet })[0];
@@ -15024,6 +15158,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       severity: effPol.severity,
       ...(effPol.demotedBy ? { demotedBy: effPol.demotedBy } : {}),
       ...(effPol.raisedBy ? { raisedBy: effPol.raisedBy } : {}),
+      ...(effPol.fileKind ? { fileKind: effPol.fileKind, fileKindFrom: effPol.fileKindFrom } : {}),
       waiverReason: matchingDir.reason,
       waiverLine: matchingDir.line,
     });
@@ -15541,9 +15676,10 @@ function resolveCatalogRule(rawRuleId) {
 function resolveFindingTier(f, cat = null) {
   const rawTier = typeof f?.tier === "string" ? f.tier.trim().toLowerCase() : "";
   const validCallerTier = rawTier === "floor" || rawTier === "reflex" || rawTier === "finish" ? rawTier : "";
-  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile) or it
-  // sits in a vendored file (applyVendoredDemotion).
-  const demotedByProfile = typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored):/.test(f.demotedBy);
+  // A catalog Floor rule is Floor whatever the caller says, unless a gate profile demoted it (applyGateProfile), it
+  // sits in a vendored file (applyVendoredDemotion) or in a story or example file (applyFileKindDemotion).
+  const demotedByProfile =
+    (typeof f?.demotedBy === "string" && /^(?:profile|rule-set|vendored|file-kind):/.test(f.demotedBy)) || typeof f?.fileKindFrom === "string";
   return cat?.tier === "floor" && !demotedByProfile ? "floor" : validCallerTier || cat?.tier || "reflex";
 }
 
@@ -16380,6 +16516,9 @@ async function runSelfTest() {
     applyCentralWaivers,
     applyGateProfile,
     applyVendoredDemotion,
+    applyFileKindDemotion,
+    fileKindOf,
+    dropOgTemplateStyleFindings,
     detectVendoredFiles,
     detectVendoredMarker,
     formatVendoredSummary,

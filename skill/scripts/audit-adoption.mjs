@@ -14,6 +14,7 @@ import { safeErr } from "./term-safe.mjs";
 import { gzipSync } from "node:zlib";
 import {
   applyCentralWaivers,
+  applyFileKindDemotion,
   applyGateProfile,
   applyIgnores,
   assertGateProfile,
@@ -2511,6 +2512,9 @@ export function scanAdoption(targetPath, opts = {}) {
       gated = applyConfigRules(gated, opts.config);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
+    // Story and example files: one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    gated = applyFileKindDemotion(gated).findings;
+    gatedWaived = applyFileKindDemotion(gatedWaived).findings;
     if (opts.waivers) {
       const waiverReportBase = isSingleFile ? dirname(scanRoot) : scanRoot;
       const cw = applyCentralWaivers(gated, opts.waivers, {

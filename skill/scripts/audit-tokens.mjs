@@ -23,6 +23,8 @@ import { declarationPropertyFilter, declarationVisitor } from "./rule-api.mjs";
 import { syncCustomRules, withCustomRuleFile } from "./custom-rules.mjs";
 import { TOKEN_FIX_RULES, tokenFixLiteral, tokenFixPositionVerdicts, tokenFixTokenVerdict } from "./token-fix.mjs";
 import { errorExitCode,
+  applyFileKindDemotion,
+  dropOgTemplateStyleFindings,
   assertFailOn,
   assertGateProfile,
   applyCentralWaivers,
@@ -11081,7 +11083,7 @@ export function scanTarget(targetPath, options = {}) {
       }
     }
 
-    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") ? raw : "", ciFindings: fileCiFindings });
+    fileRecords.push({ rel, raw: raw.includes("dsaf-ignore") || raw.includes("ImageResponse") ? raw : "", ciFindings: fileCiFindings });
 
     if ((fileColorDrift > 0 || fileImportantHits > 0 || fileOffGrid > 0 || fileTwArbColors > 0 || fileTwArbSpacing > 0) && sampleViolations.length < 25) {
       sampleViolations.push({
@@ -11560,7 +11562,9 @@ export function scanTarget(targetPath, options = {}) {
     options.profile || options.config?.profile || options.defaultProfile || (options.applyGatePolicy ? DEFAULT_GATE_PROFILE : undefined);
   for (const rec of fileRecords) {
     if (rec.ciFindings.length === 0 && !rec.raw) continue;
-    const ignored = applyIgnores(rec.ciFindings, rec.raw, rec.rel, {
+    // Open Graph image templates: the token, spacing, typography and scale rules do not apply (ci-report.mjs).
+    const recFindings = dropOgTemplateStyleFindings(rec.ciFindings, typeof rec.raw === "string" ? rec.raw : "", rec.rel);
+    const ignored = applyIgnores(recFindings, rec.raw, rec.rel, {
       reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
       evaluatedRules: tokensEvaluatedRules,
       profile: effectivePolicyProfile,
@@ -11598,6 +11602,9 @@ export function scanTarget(targetPath, options = {}) {
       finalCiActive = applyConfigRules(finalCiActive, options.config);
       finalCiWaived = applyConfigRules(finalCiWaived, options.config);
     }
+    // Story and example files: one level lower, after the profile and config levels (ci-report.mjs applyFileKindDemotion).
+    finalCiActive = applyFileKindDemotion(finalCiActive).findings;
+    finalCiWaived = applyFileKindDemotion(finalCiWaived).findings;
     if (options.waivers) {
       const baseForRel = st.isDirectory() ? resolved : dirname(resolved);
       const tokCentral = applyCentralWaivers(finalCiActive, options.waivers, {

@@ -748,7 +748,10 @@ export function applyConfigRules(findings, config) {
         ? config.rules[f.ruleId]
         : undefined;
     if (lvl === "off") continue;
-    if (lvl === "warn" && f.tier !== "reflex") out.push({ ...f, tier: "reflex", severity: "warning", demotedBy: `profile:config ${config.hash || "inline"}` });
+    // A finding lowered for its story or example file (ci-report.mjs applyFileKindDemotion) had its config level applied
+    // before it was lowered: applying it again would undo the lowering.
+    if (f?.fileKind) out.push(f);
+    else if (lvl === "warn" && f.tier !== "reflex") out.push({ ...f, tier: "reflex", severity: "warning", demotedBy: `profile:config ${config.hash || "inline"}` });
     else if (lvl === "error" && f.tier !== "floor") {
       const { demotedBy: _dropped, ...rest } = f;
       out.push({ ...rest, tier: "floor", severity: "error", raisedBy: `config ${config.hash || "inline"}` });

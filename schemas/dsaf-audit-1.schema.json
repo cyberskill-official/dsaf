@@ -357,6 +357,11 @@
           "items": { "type": "string" },
           "description": "Optional. Paths of those files relative to the scanned directory (first 200)."
         },
+        "fileKindLoweredCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional. Findings reported one level lower because they are in a story or example file (see fileKind on each finding). Present only when there are some."
+        },
         "vendoredCount": {
           "type": "integer",
           "minimum": 1,
@@ -971,9 +976,24 @@
           "personaIds": {
             "type": "array"
           },
+          "fileKind": {
+            "type": "string",
+            "enum": ["story", "example"],
+            "description": "Optional. The finding is in a story file (*.stories.*, *.story.*, under stories/ or __stories__/) or an example file (*.example.*, *.examples.*, under examples/, demo/ or demos/). Such findings are reported one level lower than they would be elsewhere."
+          },
+          "fileKindFrom": {
+            "type": "string",
+            "enum": ["floor", "reflex"],
+            "description": "Optional. The tier the finding had before it was lowered for its file kind (Floor to Reflex, Reflex to Finish). Absent when the finding was already at Finish."
+          },
+          "waiverSource": {
+            "type": "string",
+            "enum": ["eslint-disable"],
+            "description": "Optional, waived findings. The waiver is an eslint-disable comment naming the ESLint rule that makes the same check (jsx-a11y, vuejs-accessibility); waiverReason holds the directive. Absent for dsaf-ignore waivers."
+          },
           "demotedBy": {
             "type": "string",
-            "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored)."
+            "description": "Why the finding is at a lower tier than its rule's: profile:<name> or profile:config <hash> (gate profile or config level), rule-set:<version> (rule newer than the --rule-set pin), vendored:<marker> (the file declares itself vendored or generated, see files.vendored), file-kind:story or file-kind:example (the file is a story or example file, see fileKind)."
           },
           "scope": {
             "description": "Present only with --changed-lines. changed: on an added or modified line (or a file-level finding in a new or edited file); pre-existing: elsewhere, reported but not gated; project: not tied to a source line, gates as without the flag.",
