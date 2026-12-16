@@ -2515,12 +2515,77 @@ const CSS_NAMED_COLORS = Object.freeze({
   whitesmoke: "f5f5f5", yellow: "ffff00", yellowgreen: "9acd32",
 });
 
+function stripCssComments(str) {
+  const s = String(str || "");
+  if (!s.includes("/*")) return s;
+  let out = "";
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      out += s.slice(start, i) + " ";
+      const ce = s.indexOf("*/", i + 2);
+      if (ce === -1) {
+        start = s.length;
+        break;
+      }
+      i = ce + 1;
+      start = i + 1;
+    }
+  }
+  return start < s.length ? out + s.slice(start) : out;
+}
+
+function findBalancedCssParenEndSkippingComments(str, openIdx) {
+  if (openIdx < 0 || str[openIdx] !== "(") return -1;
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i += i + 2 < str.length && str[i + 1] === "\r" && str[i + 2] === "\n" ? 2 : 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < str.length) {
+      i += i + 2 < str.length && str[i + 1] === "\r" && str[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      if (ce === -1) return -1;
+      i = ce + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
 function parseOuterCssCall(str) {
   const s = String(str || "").trim();
   const m = /^([a-z-]+)\s*\(/i.exec(s);
   if (!m) return null;
   const openIdx = s.indexOf("(");
-  const closeIdx = findBalancedCssParenEnd(s, openIdx);
+  const closeIdx = s.includes("/*") ? findBalancedCssParenEndSkippingComments(s, openIdx) : findBalancedCssParenEnd(s, openIdx);
   if (closeIdx !== s.length - 1) return null;
   return { fn: m[1].toLowerCase(), body: s.slice(openIdx + 1, closeIdx).trim() };
 }
@@ -2541,6 +2606,11 @@ export function splitCssTopLevel(str, sep = ",") {
     }
     if (ch === "\\" && i + 1 < s.length) {
       i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length - 1 : ce + 1;
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;
@@ -2573,6 +2643,15 @@ export function splitCssTopLevelSpaces(str) {
     if (ch === "\\" && i + 1 < s.length) {
       if (start === -1) start = i;
       i += i + 2 < s.length && s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      if (depth === 0 && start !== -1) {
+        parts.push(s.slice(start, i));
+        start = -1;
+      }
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length - 1 : ce + 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -2965,8 +3044,10 @@ const COLOR_RGBA_MEMO = new WeakMap();
 
 export function parseCssColorToSpaceColor(trimmed, mode = null, depth = 0) {
   if (depth > MAX_COLOR_RESOLVE_DEPTH) return null;
-  const s = String(trimmed || "").trim();
-  if (!s || s.length > MAX_COLOR_EXPR_LEN) return null;
+  const rawTrim = String(trimmed || "").trim();
+  if (!rawTrim || rawTrim.length > MAX_COLOR_EXPR_LEN) return null;
+  const s = rawTrim.includes("/*") ? stripCssComments(rawTrim).trim() : rawTrim;
+  if (!s) return null;
   const normMode = typeof mode === "string" && mode.trim() ? mode.trim().toLowerCase() : null;
   const low = s.toLowerCase();
   if (low === "transparent") return { cs: "srgb", comps: [0, 0, 0], alpha: 0 };
@@ -14062,6 +14143,7 @@ async function runSelfTest() {
     resolveColorRgba,
     resolveDtcgExtends,
     scanTarget,
+    splitCssTopLevel,
     splitCssTopLevelSpaces,
     tailwindConfigScales,
     tailwindConfigVarUses,

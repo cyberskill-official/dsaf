@@ -530,16 +530,381 @@ export function describeCustomRules(defs = []) {
 }
 
 const STYLE_SKIP_BLOCK_RE = /^@(?:-[a-z]+-)?(?:keyframes|font-face|property|theme)\b/i;
+const MASK_JS_QUOTE_KEYWORDS = new Set([
+  "return", "case", "default", "throw", "typeof", "void", "delete",
+  "in", "of", "instanceof", "new", "yield", "await", "else", "do",
+  "export", "import", "from", "extends", "is", "infer", "as", "satisfies", "keyof",
+]);
+const MASK_JS_REGEX_KEYWORDS = new Set([
+  "return", "case", "default", "throw", "typeof", "void", "delete",
+  "in", "of", "instanceof", "new", "yield", "await", "else", "do",
+]);
+const MASK_CTRL_PAREN_WORDS = new Set(["if", "while", "for", "with"]);
+const MASK_JS_VAL_SIGS = new Set([
+  "", "=>", "control)", "=", "(", "[", ",", ":", ";", "?", "+", "&", "|", "!", "{", "}", "~", "*", "%", "^", "-", "<", ">",
+]);
+const MASK_URL_SCHEME_RE =
+  /(?:^|[^a-zA-Z0-9_$-])(?:https?|ftp|sftp|ftps|file|ws|wss|mailto|data|blob|chrome(?:-extension)?|moz-extension|edge|safari|about|app|vscode|capacitor|tauri|ionic):$/i;
+
+function isUrlSchemeSlash(src, idx) {
+  if (idx <= 0 || src[idx - 1] !== ":") return false;
+  return MASK_URL_SCHEME_RE.test(src.slice(Math.max(0, idx - 32), idx));
+}
+
+function canStartJsRegex(lastSig, lastWord) {
+  return (
+    lastSig === "" ||
+    lastSig === "=>" ||
+    lastSig === "control)" ||
+    MASK_JS_VAL_SIGS.has(lastSig) ||
+    MASK_JS_REGEX_KEYWORDS.has(lastWord)
+  );
+}
+
+function canStartJsQuote(src, idx, q, lastSig, lastWord, inBrace) {
+  if (q === "'" && idx > 0 && /[A-Za-z0-9]/.test(src[idx - 1]) && !MASK_JS_QUOTE_KEYWORDS.has(lastWord)) {
+    return false;
+  }
+  if (inBrace) return true;
+  return MASK_JS_VAL_SIGS.has(lastSig) || MASK_JS_QUOTE_KEYWORDS.has(lastWord);
+}
+
+function canStartJsTemplate(src, idx, lastSig, lastWord, inBrace) {
+  if (inBrace) return true;
+  if (MASK_JS_VAL_SIGS.has(lastSig) || MASK_JS_QUOTE_KEYWORDS.has(lastWord)) return true;
+  return idx > 0 && /[A-Za-z0-9_$)\]]/.test(src[idx - 1]);
+}
+
+function scanJsStringEnd(src, startIdx) {
+  const n = src.length;
+  const q = src[startIdx];
+  let p = startIdx + 1;
+  while (p < n) {
+    const ch = src[p];
+    if (ch === "\\" && p + 1 < n) {
+      p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
+      continue;
+    }
+    if (ch === q) return p + 1;
+    if (ch === "\n") return p;
+    p++;
+  }
+  return n;
+}
+
+function scanJsRegexEnd(src, startIdx) {
+  const n = src.length;
+  let j = startIdx + 1;
+  let inClass = false;
+  while (j < n && src[j] !== "\n") {
+    const ch = src[j];
+    if (ch === "\\" && j + 1 < n && src[j + 1] !== "\n") {
+      j += 2;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]" && inClass) inClass = false;
+    else if (!inClass && ch === "<" && src[j + 1] === "/" && /^<\/(?:[A-Za-z][A-Za-z0-9_.:-]*\s*>|>)/.test(src.slice(j, j + 48))) {
+      return { end: -1, failUntil: -1 };
+    } else if (ch === "/" && !inClass) {
+      if (src[j + 1] === "*" || src[j + 1] === "/") return { end: -1, failUntil: -1 };
+      j++;
+      const seen = new Set();
+      while (j < n && /[A-Za-z0-9_$]/.test(src[j])) {
+        if (!/[dgimsuvy]/.test(src[j]) || seen.has(src[j])) return { end: -1, failUntil: -1 };
+        seen.add(src[j]);
+        j++;
+      }
+      if (j < n && (/["'`>]/.test(src[j]) || src.startsWith("/>", j))) return { end: -1, failUntil: -1 };
+      return { end: j, failUntil: -1 };
+    }
+    j++;
+  }
+  return { end: -1, failUntil: j };
+}
+
+function scanAttrBraceExpr(src, openIdx, braceCloseCache) {
+  if (braceCloseCache.has(openIdx)) return braceCloseCache.get(openIdx);
+  const n = src.length;
+  let braceDepth = 1;
+  let inTpl = false;
+  const tplReturnDepths = [];
+  const openStack = [openIdx];
+  let lastSig = "{";
+  let lastWord = "";
+  const parenStack = [];
+  let noRegexBefore = -1;
+  let p = openIdx + 1;
+  while (p < n) {
+    const ch = src[p];
+    if (inTpl) {
+      if (ch === "\\" && p + 1 < n) {
+        p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === "$" && src[p + 1] === "{") {
+        tplReturnDepths.push(braceDepth);
+        openStack.push(-1);
+        braceDepth++;
+        inTpl = false;
+        lastSig = "{";
+        lastWord = "";
+        p += 2;
+        continue;
+      }
+      if (ch === "`") {
+        inTpl = false;
+        lastSig = "`";
+        lastWord = "";
+      }
+      p++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      p++;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "*") {
+      const ce = src.indexOf("*/", p + 2);
+      if (ce === -1) return -1;
+      p = ce + 2;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "/" && !isUrlSchemeSlash(src, p)) {
+      const nl = src.indexOf("\n", p + 2);
+      if (nl === -1) return -1;
+      p = nl + 1;
+      continue;
+    }
+    if (ch === "/") {
+      if (p >= noRegexBefore && canStartJsRegex(lastSig, lastWord)) {
+        const r = scanJsRegexEnd(src, p);
+        if (r.end !== -1) {
+          lastSig = "/";
+          lastWord = "";
+          p = r.end;
+          continue;
+        }
+        if (r.failUntil !== -1) noRegexBefore = r.failUntil;
+      }
+      lastSig = "/";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (ch === "'" && p > 0 && /[A-Za-z0-9]/.test(src[p - 1]) && !MASK_JS_QUOTE_KEYWORDS.has(lastWord)) {
+        lastSig = ch;
+        lastWord = "";
+        p++;
+        continue;
+      }
+      p = scanJsStringEnd(src, p);
+      lastSig = ch;
+      lastWord = "";
+      continue;
+    }
+    if (ch === "`") {
+      inTpl = true;
+      lastSig = "`";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = p + 1;
+      while (wEnd < n && /[A-Za-z0-9_$]/.test(src[wEnd])) wEnd++;
+      lastWord = src.slice(p, wEnd);
+      lastSig = "id";
+      p = wEnd;
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(MASK_CTRL_PAREN_WORDS.has(lastWord));
+      lastSig = "(";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    if (ch === ")") {
+      const isCtrl = parenStack.length > 0 ? parenStack.pop() : false;
+      lastSig = isCtrl ? "control)" : ")";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      openStack.push(p);
+      lastSig = "{";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth--;
+      const poppedOpen = openStack.length > 0 ? openStack.pop() : -1;
+      if (poppedOpen >= 0) braceCloseCache.set(poppedOpen, p + 1);
+      if (tplReturnDepths.length > 0 && braceDepth === tplReturnDepths[tplReturnDepths.length - 1]) {
+        tplReturnDepths.pop();
+        inTpl = true;
+        lastSig = "}";
+        lastWord = "";
+        p++;
+        continue;
+      }
+      if (braceDepth === 0) return p + 1;
+      lastSig = "}";
+      lastWord = "";
+      p++;
+      continue;
+    }
+    lastWord = "";
+    if (ch === ">" && p > openIdx && src[p - 1] === "=") lastSig = "=>";
+    else if ((ch === "+" || ch === "-") && p > openIdx && src[p - 1] === ch) lastSig = ch + ch;
+    else lastSig = ch;
+    p++;
+  }
+  return -1;
+}
+
+function scanOpenTagForMask(src, startIdx, nameLen, braceCloseCache) {
+  const n = src.length;
+  let p = startIdx + nameLen;
+  const quoteSpans = [];
+  const braceSpans = [];
+  let awaitingAttrVal = false;
+  let inUnquotedAttrVal = false;
+  let lastNonWs = "";
+  while (p < n) {
+    const ch = src[p];
+    if (ch === '"' || ch === "'") {
+      awaitingAttrVal = false;
+      inUnquotedAttrVal = false;
+      const qStart = p;
+      const closeIdx = src.indexOf(ch, p + 1);
+      if (closeIdx === -1) return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
+      quoteSpans.push([qStart, closeIdx + 1]);
+      lastNonWs = ch;
+      p = closeIdx + 1;
+      continue;
+    }
+    if (ch === "{") {
+      awaitingAttrVal = false;
+      inUnquotedAttrVal = false;
+      const braceEnd = scanAttrBraceExpr(src, p, braceCloseCache);
+      if (braceEnd === -1) return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
+      braceSpans.push([p, braceEnd]);
+      lastNonWs = "}";
+      p = braceEnd;
+      continue;
+    }
+    if (inUnquotedAttrVal) {
+      if (/\s/.test(ch)) {
+        inUnquotedAttrVal = false;
+        p++;
+        continue;
+      }
+      if (ch === "<" || ch === "`") return { openEnd: -1, eof: false, aborted: true, quoteSpans, braceSpans };
+      if (ch === ">") {
+        return { openEnd: p, eof: false, aborted: false, quoteSpans, braceSpans };
+      }
+      lastNonWs = ch;
+      p++;
+      continue;
+    }
+    if (awaitingAttrVal) {
+      if (/\s/.test(ch)) {
+        p++;
+        continue;
+      }
+      if (ch === "<" || ch === ";" || ch === "`") return { openEnd: -1, eof: false, aborted: true, quoteSpans, braceSpans };
+      if (ch === ">") {
+        return { openEnd: p, eof: false, aborted: false, quoteSpans, braceSpans };
+      }
+      awaitingAttrVal = false;
+      inUnquotedAttrVal = true;
+      lastNonWs = ch;
+      p++;
+      continue;
+    }
+    if (ch === ">") {
+      return { openEnd: p, eof: false, aborted: false, quoteSpans, braceSpans };
+    }
+    if (
+      ch === "<" ||
+      ch === ";" ||
+      ch === "`" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "," ||
+      ch === "&" ||
+      ch === "?" ||
+      (ch === "=" && src[p + 1] === ">")
+    ) {
+      return { openEnd: -1, eof: false, aborted: true, quoteSpans, braceSpans };
+    }
+    if (ch === "=" && /[A-Za-z0-9_:-]/.test(lastNonWs) && src[p + 1] !== "=") {
+      awaitingAttrVal = true;
+    }
+    if (!/\s/.test(ch)) lastNonWs = ch;
+    p++;
+  }
+  return { openEnd: -1, eof: true, aborted: false, quoteSpans, braceSpans };
+}
 
 function maskStyleBlockNonTargets(src) {
   const chars = src.split("");
+  const n = src.length;
   const maskSpan = (a, b) => {
-    for (let k = a; k < b && k < chars.length; k++) if (chars[k] !== "\n") chars[k] = " ";
+    for (let k = a; k < b && k < n; k++) if (chars[k] !== "\n") chars[k] = " ";
   };
   let i = 0;
-  const n = src.length;
+  let braceDepth = 0;
+  let inTpl = false;
+  let inProseBacktick = false;
+  let tplStart = -1;
+  const tplReturnDepths = [];
+  let lastSig = "";
+  let lastWord = "";
+  const parenStack = [];
+  let noRegexBefore = -1;
+  const braceCloseCache = new Map();
+  const scriptCloseRe = /<\/script\s*>/gi;
+  const styleCloseRe = /<\/style\s*>/gi;
+
   while (i < n) {
-    if (src.startsWith("<!--", i)) {
+    const ch = src[i];
+    if (inTpl) {
+      if (ch === "\\" && i + 1 < n) {
+        i += src[i + 1] === "\r" && src[i + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === "$" && src[i + 1] === "{") {
+        maskSpan(tplStart, i);
+        tplReturnDepths.push(braceDepth);
+        braceDepth++;
+        inTpl = false;
+        lastSig = "{";
+        lastWord = "";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        maskSpan(tplStart, i + 1);
+        inTpl = false;
+        lastSig = "`";
+        lastWord = "";
+      }
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (ch === "\n") inProseBacktick = false;
+      i++;
+      continue;
+    }
+    if (ch === "<" && src.startsWith("<!--", i)) {
       const endStd = src.indexOf("-->", i + 4);
       const endBang = src.indexOf("--!>", i + 4);
       const closeEnd =
@@ -554,125 +919,161 @@ function maskStyleBlockNonTargets(src) {
       i = closeEnd;
       continue;
     }
-    if (src[i] === "{") {
-      let j = i + 1;
-      while (j < n && /\s/.test(src[j])) j++;
-      if (src[j] === "/" && src[j + 1] === "*") {
-        const endJsx = src.indexOf("*/", j + 2);
-        const closeEnd = endJsx === -1 ? n : endJsx + 2;
-        maskSpan(i, closeEnd);
-        i = closeEnd;
-        continue;
+    if (ch === "/" && src[i + 1] === "*") {
+      const ce = src.indexOf("*/", i + 2);
+      const closeEnd = ce === -1 ? n : ce + 2;
+      maskSpan(i, closeEnd);
+      i = closeEnd;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/" && !isUrlSchemeSlash(src, i)) {
+      const nl = src.indexOf("\n", i + 2);
+      const closeEnd = nl === -1 ? n : nl + 1;
+      maskSpan(i, closeEnd);
+      i = closeEnd;
+      continue;
+    }
+    if (ch === "/") {
+      if (i >= noRegexBefore && canStartJsRegex(lastSig, lastWord)) {
+        const r = scanJsRegexEnd(src, i);
+        if (r.end !== -1) {
+          maskSpan(i, r.end);
+          lastSig = "/";
+          lastWord = "";
+          i = r.end;
+          continue;
+        }
+        if (r.failUntil !== -1) noRegexBefore = r.failUntil;
       }
+      lastSig = "/";
+      lastWord = "";
       i++;
       continue;
     }
-    if (src[i] === "<" && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+    if (ch === '"' || ch === "'") {
+      if (canStartJsQuote(src, i, ch, lastSig, lastWord, braceDepth > 0)) {
+        const end = scanJsStringEnd(src, i);
+        maskSpan(i, end);
+        lastSig = ch;
+        lastWord = "";
+        i = end;
+        continue;
+      }
+      lastSig = ch;
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      if (inProseBacktick) {
+        inProseBacktick = false;
+        lastSig = ch;
+        lastWord = "";
+        i++;
+        continue;
+      }
+      if (canStartJsTemplate(src, i, lastSig, lastWord, braceDepth > 0)) {
+        inTpl = true;
+        tplStart = i;
+        i++;
+        continue;
+      }
+      inProseBacktick = true;
+      lastSig = ch;
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "<" && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+      inProseBacktick = false;
       const tagM = /^<(script|style|[A-Za-z][A-Za-z0-9:._-]*)(?=[\s>/])/i.exec(src.slice(i, i + 128));
       if (tagM) {
         const tagLow = tagM[1].toLowerCase();
-        let p = i + tagM[0].length;
-        let openEnd = -1;
-        let q = null;
-        let braceDepth = 0;
-        const quoteSpans = [];
-        let qStart = -1;
-        let aborted = false;
-        while (p < n) {
-          const ch = src[p];
-          if (q) {
-            if (ch === "\\" && p + 1 < n && (braceDepth > 0 || q === "`")) {
-              p += src[p + 1] === "\r" && src[p + 2] === "\n" ? 3 : 2;
-              continue;
-            }
-            if (braceDepth > 0 && q === "`" && ch === "$" && src[p + 1] === "{") {
-              braceDepth++;
-              p += 2;
-              continue;
-            }
-            if (ch === q) {
-              quoteSpans.push([qStart, p + 1]);
-              q = null;
-            }
-            p++;
-            continue;
-          }
-          if (braceDepth > 0) {
-            if (ch === "/" && src[p + 1] === "*") {
-              const ce = src.indexOf("*/", p + 2);
-              p = ce === -1 ? n : ce + 2;
-              continue;
-            }
-            if (ch === "/" && src[p + 1] === "/") {
-              const nl = src.indexOf("\n", p + 2);
-              p = nl === -1 ? n : nl + 1;
-              continue;
-            }
-            if (ch === '"' || ch === "'" || ch === "`") {
-              q = ch;
-              qStart = p;
-              p++;
-              continue;
-            }
-            if (ch === "{") braceDepth++;
-            else if (ch === "}") braceDepth--;
-            p++;
-            continue;
-          }
-          if (ch === '"' || ch === "'") {
-            q = ch;
-            qStart = p;
-            p++;
-            continue;
-          }
-          if (ch === "{") {
-            braceDepth = 1;
-            p++;
-            continue;
-          }
-          if (ch === "<") {
-            aborted = true;
-            break;
-          }
-          if (ch === ">") {
-            openEnd = p;
-            break;
-          }
-          p++;
+        const res = scanOpenTagForMask(src, i, tagM[0].length, braceCloseCache);
+        if (res.eof) {
+          i = n;
+          break;
         }
-        if (aborted) {
+        if (res.aborted) {
           i += tagM[0].length;
+          lastSig = "<";
+          lastWord = "";
           continue;
         }
-        if (openEnd === -1) {
-          if (!q && braceDepth === 0) break;
-          i += tagM[0].length;
-          continue;
-        }
-        for (const [qs, qe] of quoteSpans) maskSpan(qs + 1, qe - 1);
-        const selfClosing = src.slice(i + tagM[0].length, openEnd).trimEnd().endsWith("/");
+        for (const [qs, qe] of res.quoteSpans) maskSpan(qs + 1, qe - 1);
+        for (const [bs, be] of res.braceSpans) maskSpan(bs + 1, be - 1);
+        lastSig = "tag>";
+        lastWord = "";
+        const selfClosing = src.slice(i + tagM[0].length, res.openEnd).trimEnd().endsWith("/");
         if (tagLow === "script" && !selfClosing) {
-          const closeRe = /<\/script\s*>/gi;
-          closeRe.lastIndex = openEnd + 1;
-          const cm = closeRe.exec(src);
+          scriptCloseRe.lastIndex = res.openEnd + 1;
+          const cm = scriptCloseRe.exec(src);
           const bodyEnd = cm ? cm.index : n;
-          maskSpan(openEnd + 1, bodyEnd);
+          maskSpan(res.openEnd + 1, bodyEnd);
           i = cm ? cm.index + cm[0].length : n;
           continue;
         }
         if (tagLow === "style" && !selfClosing) {
-          const closeRe = /<\/style\s*>/gi;
-          closeRe.lastIndex = openEnd + 1;
-          const cm = closeRe.exec(src);
+          styleCloseRe.lastIndex = res.openEnd + 1;
+          const cm = styleCloseRe.exec(src);
           i = cm ? cm.index + cm[0].length : n;
           continue;
         }
-        i = openEnd + 1;
+        i = res.openEnd + 1;
         continue;
       }
     }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < n && /[A-Za-z0-9_$]/.test(src[wEnd])) wEnd++;
+      lastWord = src.slice(i, wEnd);
+      lastSig = "id";
+      i = wEnd;
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(MASK_CTRL_PAREN_WORDS.has(lastWord));
+      lastSig = "(";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      const isCtrl = parenStack.length > 0 ? parenStack.pop() : false;
+      lastSig = isCtrl ? "control)" : ")";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      lastSig = "{";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (tplReturnDepths.length > 0 && braceDepth - 1 === tplReturnDepths[tplReturnDepths.length - 1]) {
+        braceDepth--;
+        tplReturnDepths.pop();
+        inTpl = true;
+        tplStart = i + 1;
+        i++;
+        continue;
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+      lastSig = "}";
+      lastWord = "";
+      i++;
+      continue;
+    }
+    lastWord = "";
+    if (ch === ">" && i > 0 && src[i - 1] === "=") lastSig = "=>";
+    else if ((ch === "+" || ch === "-") && i > 0 && src[i - 1] === ch) lastSig = ch + ch;
+    else lastSig = ch;
     i++;
   }
+  if (inTpl && tplStart !== -1) maskSpan(tplStart, n);
   return chars.join("");
 }
 
@@ -882,6 +1283,42 @@ async function runSelfTest() {
     [],
     "S9-15: markup with only <script> and quoted attribute fake <style> blocks emits 0 declarations"
   );
+  // S10-09: linear O(N) maskStyleBlockNonTargets covers JSX exprs, top-level JS strings, regexes, nested template literals & unclosed EOF
+  const s1009Repros = [
+    '<div>{"<style>.fake1 { color: red; }</style>"}</div>',
+    'const s = "<style>.fake2 { color: red; }</style>";',
+    '<div re={/"/} data-y="<style>.fake3 { color: red; }</style>" />',
+    '<div data-x={`a ${x} b`} data-y="<style>.fake4 { color: red; }</style>" />',
+    '<div data-x={`a ${`b`} <style>.fake5 { color: red; }</style>"`} />',
+  ];
+  for (let ri = 0; ri < s1009Repros.length; ri++) {
+    assert.deepEqual(
+      extractStylesheetDeclarations(s1009Repros[ri], { styleBlocks: true }),
+      [],
+      `S10-09 repro ${ri + 1} must emit 0 bogus style-block declarations`
+    );
+  }
+  assert.deepEqual(
+    extractStylesheetDeclarations([...s1009Repros, "<style>", ".real { color: blue; }", "</style>"].join("\n"), { styleBlocks: true }).map(
+      (d) => `${d.line}:${d.property}:${d.value}:${d.source}`
+    ),
+    ["7:color:blue:style-block"],
+    "S10-09 control: real <style> after all 5 repros still extracts cleanly"
+  );
+  assert.deepEqual(
+    extractStylesheetDeclarations("<template><p>Don't use `code` or https://example.com</p></template>\n<style>.real { color: blue; }</style>", { styleBlocks: true }).map(
+      (d) => `${d.line}:${d.property}:${d.value}:${d.source}`
+    ),
+    ["2:color:blue:style-block"],
+    "S10-09 control: HTML prose apostrophe/backtick/URL does not swallow following <style>"
+  );
+  const tS1009 = performance.now();
+  assert.deepEqual(
+    extractStylesheetDeclarations("<div a={".repeat(8000), { styleBlocks: true }),
+    [],
+    "S10-09 perf: 8k unclosed <div a={ emits 0 declarations"
+  );
+  assert.ok(performance.now() - tS1009 < 5000, "S10-09 perf: 8k unclosed <div a={ must finish <= 5000ms without O(N^2) rescan");
   // Interpolation braces (Sass `#{...}`, Less `@{...}`, nested, inside parentheses) never open or close a block.
   const ml = (src) => extractStylesheetDeclarations(src).filter((d) => d.property === "margin-left").map((d) => d.line);
   assert.deepEqual(ml(".a {\n  .b-#{$n} {\n    color: var(--x);\n  }\n  margin-left: 1px;\n}\n.c {\n  #{$prop}: 3px;\n  margin-left: 2px;\n}\n.d {\n  margin-left: 3px;\n}\n"), [5, 9, 12]);

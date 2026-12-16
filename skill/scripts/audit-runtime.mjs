@@ -30,6 +30,7 @@ import {
 } from "./audit-craft-slop.mjs";
 import { applyGateProfile, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, failOnBlockingCount, findGitRoot, parseRuleSet, DEFAULT_GATE_PROFILE, assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -2619,7 +2620,11 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     if (jsonSt.size > 20_000_000) {
       throw new Error(`Storybook index JSON exceeds 20 MB limit (${jsonSt.size} bytes): ${absJson}`);
     }
-    const parsedJson = JSON.parse(readFileSync(absJson, "utf8").replace(/^\uFEFF/, ""));
+    const decodedIndex = decodeSourceBytes(readFileSync(absJson));
+    if (decodedIndex === null) {
+      throw new Error(`Storybook index JSON contains binary NUL or undecodable bytes: ${absJson}`);
+    }
+    const parsedJson = JSON.parse(decodedIndex.replace(/^\uFEFF/, ""));
     if (!isPlainObj(parsedJson)) {
       throw new Error(`Invalid Storybook index JSON in ${absJson}: expected a JSON object.`);
     }
@@ -13654,7 +13659,11 @@ async function main() {
         if (actionsFstat.size > 10_000_000) {
           throw new Error(`--actions file exceeds 10 MB limit (${actionsFstat.size} bytes): ${absActions}`);
         }
-        rawActions = JSON.parse(readFileSync(actionsFd, "utf8").replace(/^\uFEFF/, ""));
+        const decodedActions = decodeSourceBytes(readFileSync(actionsFd));
+        if (decodedActions === null) {
+          throw new Error(`--actions file contains binary NUL or undecodable bytes: ${absActions}`);
+        }
+        rawActions = JSON.parse(decodedActions.replace(/^\uFEFF/, ""));
       } catch (e) {
         if (e?.message?.startsWith("--actions")) throw e;
         throw new Error(`--actions file could not be loaded as valid JSON: ${e?.message || String(e)}`);

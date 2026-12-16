@@ -1477,6 +1477,110 @@ export async function runSelfTest({
       assert.match(actBadRes.stderr, /could not be loaded as valid JSON/, "R5-18 control: malformed BOM --actions JSON must still fail JSON validation");
     }
 
+    // R10-11: decodeSourceBytes handles UTF-16LE/BE BOM and rejects binary/NUL bytes for --storybook index.json & --actions JSON
+    {
+      const toUtf16LeBom = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+      const toUtf16BeBom = (s) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(s, "utf16le").swap16()]);
+
+      for (const [label, encodeFn] of [["utf16le", toUtf16LeBom], ["utf16be", toUtf16BeBom]]) {
+        const sbDir = join(scratch, `r10-11-sb-${label}`);
+        mkdirSync(sbDir, { recursive: true });
+        writeFileSync(
+          join(sbDir, "index.json"),
+          encodeFn(JSON.stringify({
+            entries: {
+              "btn--primary": { id: "btn--primary", type: "story" },
+              "btn--secondary": { id: "btn--secondary", type: "story" },
+            },
+          }))
+        );
+        writeFileSync(join(sbDir, "iframe.html"), "<html><body></body></html>\n");
+        const sbUrls = await resolveStorybookUrls(join(sbDir, "index.json"), 4);
+        assert.equal(sbUrls.length, 2, `R10-11 (${label}): local --storybook index.json with BOM must decode cleanly`);
+        assert.match(sbUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
+
+        const sbCliRes = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--storybook", join(sbDir, "index.json"), "--screenshot", join(scratch, `r10-11-sb-${label}.png`)],
+          { encoding: "utf8" }
+        );
+        assert.equal(sbCliRes.status, 2);
+        assert.match(
+          sbCliRes.stderr,
+          /require a single resolved target/,
+          `R10-11 (${label}): CLI --storybook must decode BOM index.json cleanly before target count check (stderr=${sbCliRes.stderr})`
+        );
+
+        const actPath = join(scratch, `r10-11-actions-${label}.json`);
+        writeFileSync(
+          actPath,
+          encodeFn(JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] }))
+        );
+        const actCliRes = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--actions", actPath, "--cdp", "9222"],
+          { encoding: "utf8" }
+        );
+        assert.equal(actCliRes.status, 2);
+        assert.match(
+          actCliRes.stderr,
+          /Cannot combine '--cdp' with '--actions'/,
+          `R10-11 (${label}): CLI --actions must decode BOM JSON cleanly before --cdp conflict check (stderr=${actCliRes.stderr})`
+        );
+      }
+
+      const nulPayloads = [
+        ["trailing-nul", Buffer.from(`${JSON.stringify({ entries: { "a--b": { id: "a--b", type: "story" } } })}\0`, "utf8")],
+        ["png-binary-nul", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03])],
+      ];
+      for (const [kind, buf] of nulPayloads) {
+        const sbNulDir = join(scratch, `r10-11-sb-nul-${kind}`);
+        mkdirSync(sbNulDir, { recursive: true });
+        writeFileSync(join(sbNulDir, "index.json"), buf);
+        writeFileSync(join(sbNulDir, "iframe.html"), "<html><body></body></html>\n");
+        await assert.rejects(
+          () => resolveStorybookUrls(join(sbNulDir, "index.json"), 4),
+          /binary.*NUL/i,
+          `R10-11 (${kind}): resolveStorybookUrls must reject binary/NUL bytes explicitly`
+        );
+        const sbNulCli = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--storybook", join(sbNulDir, "index.json")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(sbNulCli.status, 0, `R10-11 (${kind}): CLI --storybook binary-NUL index.json must exit non-zero`);
+        assert.match(sbNulCli.stderr, /binary.*NUL/i, `R10-11 (${kind}): CLI --storybook must emit explicit binary-NUL error`);
+
+        const actNulPath = join(scratch, `r10-11-actions-nul-${kind}.json`);
+        writeFileSync(
+          actNulPath,
+          kind === "trailing-nul"
+            ? Buffer.from(`${JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] })}\0`, "utf8")
+            : buf
+        );
+        const actNulCli = spawnSync(
+          process.execPath,
+          [r42RtSelfPath, "--actions", actNulPath, "--cdp", "9222"],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(actNulCli.status, 0, `R10-11 (${kind}): CLI --actions binary-NUL JSON must exit non-zero`);
+        assert.match(actNulCli.stderr, /--actions.*binary.*NUL/i, `R10-11 (${kind}): CLI --actions must emit explicit binary-NUL error`);
+      }
+
+      // Clean control: valid plain UTF-8 local Storybook index.json and --actions JSON continue to succeed
+      const ctrlSbDir = join(scratch, "r10-11-sb-ctrl");
+      mkdirSync(ctrlSbDir, { recursive: true });
+      writeFileSync(join(ctrlSbDir, "index.json"), JSON.stringify({ entries: { "btn--ctrl": { id: "btn--ctrl", type: "story" } } }));
+      writeFileSync(join(ctrlSbDir, "iframe.html"), "<html><body></body></html>\n");
+      const ctrlSbUrls = await resolveStorybookUrls(join(ctrlSbDir, "index.json"), 4);
+      assert.equal(ctrlSbUrls.length, 1, "R10-11 clean control: UTF-8 index.json resolves cleanly");
+      const ctrlActPath = join(scratch, "r10-11-actions-ctrl.json");
+      writeFileSync(ctrlActPath, JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] }));
+      const ctrlActRes = spawnSync(process.execPath, [r42RtSelfPath, "--actions", ctrlActPath, "--cdp", "9222"], { encoding: "utf8" });
+      assert.equal(ctrlActRes.status, 2);
+      assert.match(ctrlActRes.stderr, /Cannot combine '--cdp' with '--actions'/, "R10-11 clean control: UTF-8 --actions JSON parses cleanly");
+    }
+
     // Issue 6: every runtime output file (--out, --screenshot, --annotate-failures, --inspect) is written by
     // writeValidatedBinaryFile: never through a symlink at the final name, never out of a guard root through a
     // symlinked parent directory, and never into the inode behind a hard link (temp file + rename).

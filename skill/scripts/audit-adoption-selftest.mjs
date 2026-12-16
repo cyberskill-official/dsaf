@@ -210,6 +210,7 @@ export function runSelfTest({
   ADOPTION_VERSION,
   auditModeSEngineeringDiscipline,
   collectWorkspaceFiles,
+  extractStringLiteralsFromExpr,
   parseScriptImports,
   renderAdoptionMarkdown,
   safeReadText,
@@ -916,6 +917,7 @@ export function runSelfTest({
     runHardeningR1SelfTest(scratch, {
       ADOPTION_MODULE_URL,
       auditModeSEngineeringDiscipline,
+      extractStringLiteralsFromExpr,
       renderAdoptionMarkdown,
       scanAdoption,
     });
@@ -933,6 +935,7 @@ export function runSelfTest({
 function runHardeningR1SelfTest(scratch, {
   ADOPTION_MODULE_URL,
   auditModeSEngineeringDiscipline,
+  extractStringLiteralsFromExpr,
   renderAdoptionMarkdown,
   scanAdoption,
 }) {
@@ -1797,5 +1800,139 @@ function runHardeningR1SelfTest(scratch, {
     assert.ok(s827Exported.includes("WrapBtn"), `S8-27: Mode S exports must include WrapBtn: ${JSON.stringify(s827Exported)}`);
     assert.ok(s827Exported.includes("WrapCard"), `S8-27: Mode S exports must include WrapCard: ${JSON.stringify(s827Exported)}`);
     assert.equal(s827Exported.includes("WrapToken"), false, "S8-27 control: cva() initializer still excluded");
+  }
+
+  // Round 10 Audit Fixes: S10-01 (iterative extractStringLiteralsFromExpr), S10-02 (O(N) wrapperMatchDelim / wrapperTopLevelReturns), S10-15 (Mode S class index)
+  {
+    // S10-01: depth-6000 nested `${`...`}` in extractStringLiteralsFromExpr + Vue :class (<= 5000ms) + normal controls
+    const depth6000 = 6000;
+    const expr6000 = "`a ${".repeat(depth6000) + "'p-4 bg-red-500'" + "}`".repeat(depth6000);
+    const t01a = performance.now();
+    const lits6000 = extractStringLiteralsFromExpr(expr6000);
+    const ms01a = performance.now() - t01a;
+    assert.ok(ms01a <= 5000, `S10-01: direct depth-6000 extractStringLiteralsFromExpr must finish in <= 5000ms (got ${ms01a.toFixed(1)}ms)`);
+    assert.ok(lits6000.includes("p-4 bg-red-500"), "S10-01: direct depth-6000 must extract inner literal");
+
+    const vueDeepDir = join(scratch, "r10-s1001-vue");
+    write(vueDeepDir, "package.json", JSON.stringify({ name: "s1001-vue", dependencies: { vue: "^3.4.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      vueDeepDir,
+      "src/Panel.vue",
+      `<script setup lang="ts">\nimport { DsButton } from "@acme/ui";\n</script>\n<template>\n  <DsButton :class="${"`${".repeat(depth6000) + "'p-4'" + "}`".repeat(depth6000)}">Go</DsButton>\n</template>\n`
+    );
+    const t01b = performance.now();
+    const s01Vue = scanAdoption(vueDeepDir, { maxFileBytes: 5_000_000 });
+    const ms01b = performance.now() - t01b;
+    assert.ok(ms01b <= 5000, `S10-01: Vue :class depth-6000 must finish in <= 5000ms (got ${ms01b.toFixed(1)}ms)`);
+    assert.equal(s01Vue.dsInstances, 1);
+    assert.equal(s01Vue.classNameColorSpacingOverrides, 1, "S10-01: Vue :class depth-6000 must detect 'p-4' override");
+    assert.deepEqual(s01Vue.propCensus.overrideDetails[0]?.tokens, ["p-4"]);
+
+    const s01CtrlLits = extractStringLiteralsFromExpr("ok ? /skip'quote/.test(s) && 'mt-2' : `lead ${v ? \"bg-blue-600\" : 'text-xs'}` // 'ignored'");
+    assert.deepEqual(s01CtrlLits, ["mt-2", "lead ", "bg-blue-600", "text-xs", ""]);
+    const tsxCtrlDir = join(scratch, "r10-s1001-tsx-ctrl");
+    write(tsxCtrlDir, "package.json", JSON.stringify({ name: "s1001-tsx", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      tsxCtrlDir,
+      "src/App.tsx",
+      `import { DsButton } from "@acme/ui";\nexport const App = ({ ok }: { ok: boolean }) => (\n  <>\n    <DsButton className={\`base \${ok ? 'bg-red-500' : 'p-2'}\`}>A</DsButton>\n    <DsButton className={\`base \${ok ? 'font-bold' : 'uppercase'}\`}>B</DsButton>\n  </>\n);\n`
+    );
+    const s01TsxCtrl = scanAdoption(tsxCtrlDir);
+    assert.equal(s01TsxCtrl.dsInstances, 2);
+    assert.equal(s01TsxCtrl.classNameColorSpacingOverrides, 1, "S10-01 control: TSX dynamic className override detected cleanly");
+
+    // S10-02: n=8000 unclosed `export const A = () => {\n` and `export const A = (\n` perf regressions + balanced nested wrapper control
+    const unclosedBraceDir = join(scratch, "r10-s1002-brace");
+    write(unclosedBraceDir, "package.json", JSON.stringify({ name: "s1002-brace", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      unclosedBraceDir,
+      "src/pages/UnclosedBrace.tsx",
+      Array.from({ length: 8000 }, (_, i) => `export const A${i} = () => {\n`).join("")
+    );
+    const t02a = performance.now();
+    const r02Brace = scanAdoption(unclosedBraceDir, { maxFileBytes: 5_000_000 });
+    const ms02a = performance.now() - t02a;
+    assert.ok(ms02a <= 5000, `S10-02: n=8000 unclosed '=> {' must finish in <= 5000ms (got ${ms02a.toFixed(1)}ms)`);
+    assert.equal(r02Brace.indirect.wrappers.length, 0);
+
+    const unclosedParenDir = join(scratch, "r10-s1002-paren");
+    write(unclosedParenDir, "package.json", JSON.stringify({ name: "s1002-paren", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    write(
+      unclosedParenDir,
+      "src/pages/UnclosedParen.tsx",
+      Array.from({ length: 8000 }, (_, i) => `export const A${i} = (\n`).join("")
+    );
+    const t02b = performance.now();
+    const r02Paren = scanAdoption(unclosedParenDir, { maxFileBytes: 5_000_000 });
+    const ms02b = performance.now() - t02b;
+    assert.ok(ms02b <= 5000, `S10-02: n=8000 unclosed '(' must finish in <= 5000ms (got ${ms02b.toFixed(1)}ms)`);
+    assert.equal(r02Paren.indirect.wrappers.length, 0);
+
+    const nestedBalancedDir = join(scratch, "r10-s1002-nested-ctrl");
+    write(nestedBalancedDir, "package.json", JSON.stringify({ name: "s1002-nested", dependencies: { react: "^19.0.0", "@acme/ui": "^1.0.0" } }));
+    const nestedHelperDefs = Array.from({ length: 4000 }, (_, i) => `const H${i} = () => { return <span />; };`).join("\n");
+    write(
+      nestedBalancedDir,
+      "src/wrappers/Nested.tsx",
+      [
+        'import { DsButton, DsCard } from "@acme/ui";',
+        "export const DeepWrap = (p: any) => {",
+        nestedHelperDefs,
+        "  const obj = { render: () => { return <button />; }, re: /}/ };",
+        "  if (p.ok) {",
+        "    for (const x of [1]) {",
+        "      return <DsButton {...p} />;",
+        "    }",
+        "  }",
+        "  return null;",
+        "};",
+        "export const CardWrap = (p: any) => <DsCard {...p} />;",
+        "",
+      ].join("\n")
+    );
+    write(
+      nestedBalancedDir,
+      "src/pages/App.tsx",
+      'import { DeepWrap, CardWrap } from "../wrappers/Nested";\nexport const App = () => <><DeepWrap ok /><CardWrap /></>;\n'
+    );
+    const t02c = performance.now();
+    const r02Nested = scanAdoption(nestedBalancedDir, { maxFileBytes: 5_000_000 });
+    const ms02c = performance.now() - t02c;
+    assert.ok(ms02c <= 5000, `S10-02 control: 4000 nested balanced wrappers must finish in <= 5000ms (got ${ms02c.toFixed(1)}ms)`);
+    assert.ok(
+      r02Nested.indirect.wrappers.some((w) => w.name === "DeepWrap" && w.component === "DsButton" && w.instances === 1),
+      `S10-02 control: DeepWrap must classify as DsButton wrapper ignoring inner returns/regex: ${JSON.stringify(r02Nested.indirect.wrappers)}`
+    );
+    assert.ok(
+      r02Nested.indirect.wrappers.some((w) => w.name === "CardWrap" && w.component === "DsCard" && w.instances === 1),
+      `S10-02 control: CardWrap must classify as DsCard wrapper: ${JSON.stringify(r02Nested.indirect.wrappers)}`
+    );
+
+    // S10-15: Mode S file with 16k components runs in O(N) (<= 5000ms) + class-component control
+    const s1015Dir = join(scratch, "r10-s1015-16k");
+    write(s1015Dir, "package.json", JSON.stringify({ name: "@acme/s1015-ui", keywords: ["design-system"], dependencies: { react: "^19.0.0" } }));
+    const sixteenK = Array.from({ length: 16000 }, (_, i) => `export const Comp${i} = () => <button />;`).join("\n");
+    write(
+      s1015Dir,
+      "src/components/Many.tsx",
+      [
+        'import React from "react";',
+        "export class ClassComp extends React.Component { render() { return <div />; } }",
+        "export class ApiHelper { fetch() { return null; } }",
+        "export const AuthContext = React.createContext(null);",
+        sixteenK,
+        "",
+      ].join("\n")
+    );
+    const t15 = performance.now();
+    const r15 = scanAdoption(s1015Dir, { mode: "S", maxFileBytes: 5_000_000 });
+    const ms15 = performance.now() - t15;
+    assert.ok(ms15 <= 5000, `S10-15: Mode S 16k components must finish in <= 5000ms (got ${ms15.toFixed(1)}ms)`);
+    const expNames15 = new Set(r15.storyCoverage.components.map((c) => c.name));
+    assert.equal(expNames15.has("Comp0"), true);
+    assert.equal(expNames15.has("Comp15999"), true);
+    assert.equal(expNames15.has("ClassComp"), true, "S10-15 control: React.Component subclass counts as component");
+    assert.equal(expNames15.has("ApiHelper"), false, "S10-15 control: plain class excluded from components");
+    assert.equal(expNames15.has("AuthContext"), false, "S10-15 control: Context excluded from components");
   }
 }

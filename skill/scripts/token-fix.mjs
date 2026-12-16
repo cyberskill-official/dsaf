@@ -19,7 +19,7 @@
  * Zero external dependencies.
  */
 
-import { extractRealStyleBlocks, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, mergeSortedSpans, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
 import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
 
@@ -87,7 +87,99 @@ export function tokenFixLiteral(finding) {
   return m ? m[1] : null;
 }
 
-function extractStyleOpenTagLang(openTag) {
+function skipBraceExprInTag(s, openIdx) {
+  let depth = 0;
+  let q = null;
+  let lastSig = "{";
+  const tplStack = [];
+  for (let i = openIdx; i < s.length; ) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += s[i + 1] === "\r" && s[i + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (q === "`" && ch === "$" && s[i + 1] === "{") {
+        tplStack.push(depth);
+        q = null;
+        depth++;
+        lastSig = "{";
+        i += 2;
+        continue;
+      }
+      if (ch === q || (q !== "`" && ch === "\n")) {
+        q = null;
+        lastSig = ch === "\n" ? lastSig : ch;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      q = ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length : ce + 2;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "/") {
+      const nl = s.indexOf("\n", i + 2);
+      i = nl === -1 ? s.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && /^[=([,:;!&|?{}~+\-*%^<>]$/.test(lastSig)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < s.length && s[j] !== "\n") {
+        const rc = s[j];
+        if (rc === "\\" && j + 1 < s.length && s[j + 1] !== "\n") {
+          j += 2;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]" && inClass) inClass = false;
+        else if (rc === "/" && !inClass) {
+          if (s[j + 1] !== "*" && s[j + 1] !== "/") {
+            closed = true;
+            j++;
+            while (j < s.length && /[dgimsuvy]/.test(s[j])) j++;
+          }
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        lastSig = "/";
+        i = j;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      depth++;
+      lastSig = "{";
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+      if (tplStack.length > 0 && depth === tplStack[tplStack.length - 1]) {
+        tplStack.pop();
+        q = "`";
+        lastSig = "`";
+        i++;
+        continue;
+      }
+      lastSig = "}";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch;
+    }
+    i++;
+  }
+  return s.length;
+}
+
+function extractStyleOpenTagLang(openTag, { braceExprs = false, mustacheExprs = false } = {}) {
   const s = String(openTag || "");
   let i = 0;
   while (i < s.length && s[i] !== "<") i++;
@@ -101,8 +193,12 @@ function extractStyleOpenTagLang(openTag) {
       i++;
       continue;
     }
+    if ((braceExprs && s[i] === "{") || (mustacheExprs && s[i] === "{" && s[i + 1] === "{")) {
+      i = skipBraceExprInTag(s, i);
+      continue;
+    }
     const nameStart = i;
-    while (i < s.length && !/[\s=/>"']/.test(s[i])) i++;
+    while (i < s.length && !/[\s=/>"']/.test(s[i]) && !((braceExprs || mustacheExprs) && s[i] === "{")) i++;
     if (i === nameStart) {
       i++;
       continue;
@@ -119,6 +215,10 @@ function extractStyleOpenTagLang(openTag) {
         while (i < s.length && s[i] !== q) i++;
         attrVal = s.slice(valStart, i);
         if (i < s.length && s[i] === q) i++;
+      } else if ((braceExprs && s[i] === "{") || (mustacheExprs && s[i] === "{" && s[i + 1] === "{")) {
+        const exprEnd = skipBraceExprInTag(s, i);
+        attrVal = s.slice(i, exprEnd);
+        i = exprEnd;
       } else {
         const valStart = i;
         while (i < s.length && !/[\s>]/.test(s[i])) i++;
@@ -158,7 +258,7 @@ export function tokenFixStyleRegions(raw, filePath) {
   for (const blk of extractRealStyleBlocks(clean, null, markupOpts)) {
     if (blk.isJsxStyle || blk.isDangerousHtml) continue;
     const openTag = raw.slice(blk.openStart, blk.openEnd);
-    const lang = extractStyleOpenTagLang(openTag);
+    const lang = extractStyleOpenTagLang(openTag, markupOpts);
     if (!["css", "scss", "postcss", "pcss"].includes(lang)) continue;
     regions.push({ start: blk.bodyStart, end: blk.bodyEnd, dialect: lang === "scss" ? "scss" : "css" });
   }
@@ -653,19 +753,139 @@ function lineStartOffsets(raw) {
   return starts;
 }
 
-function literalOccurrences(raw, lineStart, lineEnd, literal) {
+function literalOccurrencesOnHay(hay, lineStart, needle) {
   const out = [];
-  const hay = raw.slice(lineStart, lineEnd).toLowerCase();
-  const needle = literal.toLowerCase();
   if (!needle) return out;
+  const isHex = needle.startsWith("#");
+  const checkAfter = !needle.endsWith(")");
   for (let k = hay.indexOf(needle); k !== -1; k = hay.indexOf(needle, k + 1)) {
     const before = k > 0 ? hay[k - 1] : " ";
     const after = hay[k + needle.length] ?? " ";
-    if (needle.startsWith("#") ? /[\w&]/.test(before) : /[\w$@.#-]/.test(before)) continue;
-    if (!needle.endsWith(")") && /[\w-]/.test(after)) continue;
+    if (isHex ? /[\w&]/.test(before) : /[\w$@.#-]/.test(before)) continue;
+    if (checkAfter && /[\w-]/.test(after)) continue;
     out.push(lineStart + k);
   }
   return out;
+}
+
+function findSingleBalancedParenTailEnd(needle, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < needle.length; i++) {
+    if (needle[i] === "(") depth++;
+    else if (needle[i] === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function indexLineLiteralOccurrences(hay, lineStart, lineGroups) {
+  const wantedHex = new Set();
+  const wantedWord = new Set();
+  const wantedFnByPrefix = new Map();
+  const fallbackNeedles = new Set();
+  for (const g of lineGroups) {
+    const needle = String(g.literal || "").toLowerCase();
+    if (!needle) continue;
+    if (/^#[\w-]+$/.test(needle)) {
+      wantedHex.add(needle);
+    } else if (/^[\w-]+$/.test(needle)) {
+      wantedWord.add(needle);
+    } else {
+      const fm = /^([\w-]+)\s*\(/.exec(needle);
+      if (fm && findSingleBalancedParenTailEnd(needle, fm[0].length - 1) === needle.length - 1) {
+        let info = wantedFnByPrefix.get(fm[1]);
+        if (!info) {
+          info = { set: new Set(), lengths: new Set() };
+          wantedFnByPrefix.set(fm[1], info);
+        }
+        info.set.add(needle);
+        info.lengths.add(needle.length);
+      } else {
+        fallbackNeedles.add(needle);
+      }
+    }
+  }
+  const occByNeedle = new Map();
+  const pushOcc = (needle, pos) => {
+    let arr = occByNeedle.get(needle);
+    if (!arr) {
+      arr = [];
+      occByNeedle.set(needle, arr);
+    }
+    arr.push(pos);
+  };
+  let parenClose = null;
+  const getParenClose = () => {
+    if (parenClose) return parenClose;
+    parenClose = new Int32Array(hay.length).fill(-1);
+    const st = [];
+    for (let p = 0; p < hay.length; p++) {
+      if (hay[p] === "(") st.push(p);
+      else if (hay[p] === ")" && st.length > 0) parenClose[st.pop()] = p;
+    }
+    return parenClose;
+  };
+  const scanWords = wantedWord.size > 0 || wantedFnByPrefix.size > 0;
+  for (let k = 0; k < hay.length; ) {
+    const ch = hay[k];
+    if (ch === "#") {
+      if (wantedHex.size > 0) {
+        const before = k > 0 ? hay[k - 1] : " ";
+        if (!/[\w&]/.test(before)) {
+          let end = k + 1;
+          while (end < hay.length && /[\w-]/.test(hay[end])) end++;
+          const cand = hay.slice(k, end);
+          if (wantedHex.has(cand)) pushOcc(cand, lineStart + k);
+          k = end;
+          continue;
+        }
+      }
+      k++;
+      continue;
+    }
+    if (scanWords && /[\w-]/.test(ch)) {
+      const before = k > 0 ? hay[k - 1] : " ";
+      let wordEnd = k + 1;
+      while (wordEnd < hay.length && /[\w-]/.test(hay[wordEnd])) wordEnd++;
+      if (!/[\w$@.#-]/.test(before)) {
+        const word = hay.slice(k, wordEnd);
+        if (wantedWord.has(word)) pushOcc(word, lineStart + k);
+        const fnInfo = wantedFnByPrefix.get(word);
+        if (fnInfo) {
+          let sp = wordEnd;
+          while (sp < hay.length && /\s/.test(hay[sp])) sp++;
+          if (hay[sp] === "(") {
+            if (fnInfo.lengths.size <= 64) {
+              for (const len of fnInfo.lengths) {
+                if (k + len <= hay.length && hay[k + len - 1] === ")") {
+                  const cand = hay.slice(k, k + len);
+                  if (fnInfo.set.has(cand)) {
+                    pushOcc(cand, lineStart + k);
+                    break;
+                  }
+                }
+              }
+            } else {
+              const closeIdx = getParenClose()[sp];
+              if (closeIdx !== -1) {
+                const cand = hay.slice(k, closeIdx + 1);
+                if (fnInfo.set.has(cand)) pushOcc(cand, lineStart + k);
+              }
+            }
+          }
+        }
+      }
+      k = wordEnd;
+      continue;
+    }
+    k++;
+  }
+  for (const needle of fallbackNeedles) {
+    occByNeedle.set(needle, literalOccurrencesOnHay(hay, lineStart, needle));
+  }
+  return occByNeedle;
 }
 
 /**
@@ -688,8 +908,10 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
     ignored.push(...res.ignored);
   }
   const siteByStart = new Map(sites.map((s) => [s.start, s]));
-  const inIgnored = (pos) => ignored.some(([a, b]) => pos >= a && pos < b);
-  const inRegion = (pos) => regions.some((r) => pos >= r.start && pos < r.end);
+  const mergedIgnored = mergeSortedSpans(ignored);
+  const inIgnored = (pos) => hasSortedSpanAt(mergedIgnored, pos);
+  const regionSpans = mergeSortedSpans(regions.map((r) => [r.start, r.end]));
+  const inRegion = (pos) => hasSortedSpanAt(regionSpans, pos);
   const starts = lineStartOffsets(raw);
   const groups = new Map();
   for (const f of findings) {
@@ -698,34 +920,60 @@ export function tokenFixPositionVerdicts(raw, filePath, findings) {
     if (!groups.has(key)) groups.set(key, { line: f.line, literal, findings: [] });
     groups.get(key).findings.push(f);
   }
+  const groupsByLine = new Map();
   for (const g of groups.values()) {
     const lineIdx = (Number(g.line) || 1) - 1;
     if (!g.literal || lineIdx < 0 || lineIdx >= starts.length) {
       for (const f of g.findings) out.set(f, { safe: false, reason: "could not locate the literal" });
       continue;
     }
-    const lineStart = starts[lineIdx];
-    const lineEnd = lineIdx + 1 < starts.length ? starts[lineIdx + 1] - 1 : raw.length;
-    const allOcc = literalOccurrences(raw, lineStart, lineEnd, g.literal).filter((p) => !inIgnored(p));
-    const occ =
-      allOcc.length === g.findings.length
-        ? allOcc
-        : allOcc.filter((p) => siteByStart.get(p)?.reason !== "fallback of var()");
-    if (occ.length !== g.findings.length) {
-      for (const f of g.findings) out.set(f, { safe: false, reason: "could not pinpoint the literal on its line" });
-      continue;
+    let list = groupsByLine.get(lineIdx);
+    if (!list) {
+      list = [];
+      groupsByLine.set(lineIdx, list);
     }
-    g.findings.forEach((f, idx) => {
-      const pos = occ[idx];
-      const site = siteByStart.get(pos);
-      if (!site || site.end - site.start !== g.literal.length) {
-        out.set(f, { safe: false, reason: inRegion(pos) ? "not a property value" : "not inside a stylesheet or <style> block (inline style, markup or script)" });
-      } else if (site.reason) {
-        out.set(f, { safe: false, reason: site.reason });
-      } else {
-        out.set(f, { safe: true, start: site.start, end: site.end });
+    list.push(g);
+  }
+  const lowerLineCache = new Map();
+  const getLowerLine = (lineIdx) => {
+    let hay = lowerLineCache.get(lineIdx);
+    if (hay === undefined) {
+      const lineStart = starts[lineIdx];
+      const lineEnd = lineIdx + 1 < starts.length ? starts[lineIdx + 1] - 1 : raw.length;
+      hay = raw.slice(lineStart, lineEnd).toLowerCase();
+      lowerLineCache.set(lineIdx, hay);
+    }
+    return hay;
+  };
+  for (const [lineIdx, lineGroups] of groupsByLine) {
+    const lineStart = starts[lineIdx];
+    const hay = getLowerLine(lineIdx);
+    const occByNeedle = lineGroups.length > 1 ? indexLineLiteralOccurrences(hay, lineStart, lineGroups) : null;
+    for (const g of lineGroups) {
+      const rawOcc = occByNeedle
+        ? occByNeedle.get(String(g.literal).toLowerCase()) || []
+        : literalOccurrencesOnHay(hay, lineStart, String(g.literal).toLowerCase());
+      const allOcc = rawOcc.filter((p) => !inIgnored(p));
+      const occ =
+        allOcc.length === g.findings.length
+          ? allOcc
+          : allOcc.filter((p) => siteByStart.get(p)?.reason !== "fallback of var()");
+      if (occ.length !== g.findings.length) {
+        for (const f of g.findings) out.set(f, { safe: false, reason: "could not pinpoint the literal on its line" });
+        continue;
       }
-    });
+      g.findings.forEach((f, idx) => {
+        const pos = occ[idx];
+        const site = siteByStart.get(pos);
+        if (!site || site.end - site.start !== g.literal.length) {
+          out.set(f, { safe: false, reason: inRegion(pos) ? "not a property value" : "not inside a stylesheet or <style> block (inline style, markup or script)" });
+        } else if (site.reason) {
+          out.set(f, { safe: false, reason: site.reason });
+        } else {
+          out.set(f, { safe: true, start: site.start, end: site.end });
+        }
+      });
+    }
   }
   return out;
 }

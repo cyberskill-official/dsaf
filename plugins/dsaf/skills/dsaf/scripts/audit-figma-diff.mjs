@@ -3349,11 +3349,18 @@ function expandSelectorPseudoBranches(selStr, maxBranches = 1024, maxDepth = 32)
         const rawArgs = splitTopLevelCommas(innerStr).map((a) => a.trim()).filter(Boolean);
         if (rawArgs.length === 0) return [];
         const suffixBranches = expandSelectorPseudoBranches(suffix, maxBranches, maxDepth - 1);
-        if (suffixBranches === null || suffixBranches.length === 0) return suffixBranches;
-        const out = [];
+        if (suffixBranches !== null && suffixBranches.length === 0) return [];
+        const argBranchLists = [];
         for (const arg of rawArgs) {
           const argBranches = expandSelectorPseudoBranches(arg, maxBranches, maxDepth - 1);
           if (argBranches === null) return null;
+          if (argBranches.length > 0 && suffixBranches === null) return null;
+          if (argBranches.length > 0) argBranchLists.push(argBranches);
+        }
+        if (argBranchLists.length === 0) return [];
+        if (suffixBranches === null) return null;
+        const out = [];
+        for (const argBranches of argBranchLists) {
           for (const ab of argBranches) {
             for (const sb of suffixBranches) {
               out.push(`${prefix}${ab}${sb}`);
@@ -3589,14 +3596,36 @@ function selectorMatchesAllBranches(hdr, pred, onLimitFallback = null) {
   if (!raw) return false;
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
+  let hasNonEmptyBranch = false;
   for (const rb of rawBranches) {
     const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
     if (expanded === null) {
+      hasNonEmptyBranch = true;
       if (!(onLimitFallback && onLimitFallback(rb))) return false;
       continue;
     }
-    if (expanded.length === 0) return false;
+    if (expanded.length === 0) continue;
+    hasNonEmptyBranch = true;
     if (!expanded.every(pred)) return false;
+  }
+  return hasNonEmptyBranch;
+}
+
+function isNonEmptySelectorBranch(branch) {
+  if (!/:(?:where|is)\(/i.test(branch)) return true;
+  const exp = expandSelectorPseudoBranches(branch, 1024, 32);
+  return exp === null || exp.length > 0;
+}
+
+function isEmptySelectorHeader(hdr) {
+  const raw = String(hdr || "").trim();
+  if (!raw || /^@/.test(raw)) return false;
+  const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
+  if (rawBranches.length === 0) return false;
+  for (const rb of rawBranches) {
+    if (!/:(?:where|is)\(/i.test(rb)) return false;
+    const expanded = expandSelectorPseudoBranches(rb, 1024, 32);
+    if (expanded === null || expanded.length > 0) return false;
   }
   return true;
 }
@@ -3642,7 +3671,49 @@ function isExplicitLightSelectorHeader(hdr) {
   return selectorMatchesAllBranches(raw, isExplicitLightSingleBranch);
 }
 
-function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejectGroupInner = null) {
+function stripSelectorAttrBrackets(sel) {
+  const s = String(sel || "");
+  if (!s.includes("[")) return s;
+  let out = "";
+  let q = null;
+  let brack = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length) - 1;
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      const el = quotedEscLen(s, i, s.length);
+      if (brack === 0) out += s.slice(i, i + el);
+      i += el - 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      continue;
+    }
+    if (ch === "[") {
+      if (brack === 0) out += "[]";
+      brack++;
+      continue;
+    }
+    if (ch === "]" && brack > 0) {
+      brack--;
+      continue;
+    }
+    if (brack === 0) out += ch;
+  }
+  return out;
+}
+
+function negatesRootElement(inner) {
+  const clean = stripSelectorAttrBrackets(maskSelectorQuotedStrings(inner));
+  return /(?:(?<!(?:^|[^\\])(?:\\\\)*\\)(?<!:):(?:root|host)|(?:^|[\s,>+~()])(?:html|body))(?![\\a-zA-Z0-9_-])/i.test(clean);
+}
+
+function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejectGroupInner = null, onNotInner = null) {
   const isNotPseudo = /^:not\(/i.test(rest);
   const open = p + rest.indexOf("(");
   const end = findBalancedSelectorParenEnd(t, open);
@@ -3650,6 +3721,7 @@ function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejec
   const inner = t.slice(open + 1, end - 1);
   if (isNotPseudo) {
     if (!inner.trim() || rejectNotInner(inner)) return -1;
+    if (onNotInner) onNotInner(inner);
     return end;
   }
   if (rejectGroupInner && rejectGroupInner(inner)) return -1;
@@ -3658,7 +3730,9 @@ function isValidRootTrailingPseudo(t, p, rest, rejectNotInner, branchPred, rejec
   const ok = innerBranches.every((ib) => {
     if (/^:not\(/i.test(ib) && findBalancedSelectorParenEnd(ib, 4) === ib.length) {
       const notInner = ib.slice(5, -1);
-      return Boolean(notInner.trim()) && !rejectNotInner(notInner);
+      if (!notInner.trim() || rejectNotInner(notInner)) return false;
+      if (onNotInner) onNotInner(notInner);
+      return true;
     }
     return branchPred(ib);
   });
@@ -3676,23 +3750,33 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`
     : `:root|:host|html|body|(?:${lightAttrReStr}|\\.(?:light|uxs-light)(?![\\\\a-zA-Z0-9_-]))`;
   const baseRe = new RegExp(`^(?:${rootBases})`, "i");
-  const isSingleRootBranch = (branch, depth = 0) => {
-    if (depth > 32) return false;
+  const evalSingleRootBranch = (branch, depth = 0, outerHasRoot = false) => {
+    if (depth > 32) return { ok: false, hasRoot: false };
     const t = branch.trim();
-    if (!t) return false;
-    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return false;
+    if (!t) return { ok: false, hasRoot: false };
+    if (depth === 0 && isNonDefaultThemeSelectorHeader(t)) return { ok: false, hasRoot: false };
     let p = 0;
+    let hasRoot = outerHasRoot;
+    const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
       const end = findBalancedSelectorParenEnd(t, open);
-      if (end === -1) return false;
+      if (end === -1) return { ok: false, hasRoot: false };
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
-      if (inner.length === 0 || !inner.every((b) => isSingleRootBranch(b, depth + 1))) return false;
+      if (inner.length === 0) return { ok: false, hasRoot: false };
+      let allInnerRoot = true;
+      for (const b of inner) {
+        const res = evalSingleRootBranch(b, depth + 1, outerHasRoot);
+        if (!res.ok) return { ok: false, hasRoot: false };
+        if (!res.hasRoot) allInnerRoot = false;
+      }
+      if (allInnerRoot) hasRoot = true;
       p = end;
     } else {
       const baseM = baseRe.exec(t);
-      if (!baseM) return false;
+      if (!baseM) return { ok: false, hasRoot: false };
+      if (/^(?::root|:host|html|body)$/i.test(baseM[0])) hasRoot = true;
       p = baseM[0].length;
     }
     while (p < t.length) {
@@ -3709,6 +3793,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
       }
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
+        hasRoot = true;
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3717,27 +3802,42 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
+        let groupAllHaveRoot = true;
         const nextP = isValidRootTrailingPseudo(
           t,
           p,
           rest,
           (inner) => NEGATED_LIGHT_RE.test(maskSelectorQuotedStrings(inner)),
-          (ib) => isSingleRootBranch(ib, depth + 1),
-          (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner)
+          (ib) => {
+            const res = evalSingleRootBranch(ib, depth + 1, hasRoot);
+            if (!res.ok) return false;
+            if (!res.hasRoot) groupAllHaveRoot = false;
+            return true;
+          },
+          (inner) => containsNegatedLightPseudo(inner) || isNonDefaultSingleBranch(inner),
+          (notInner) => {
+            groupAllHaveRoot = false;
+            deferredNotInners.push(notInner);
+          }
         );
-        if (nextP === -1) return false;
+        if (nextP === -1) return { ok: false, hasRoot: false };
+        if (/^:(?:where|is)\(/i.test(rest) && groupAllHaveRoot) hasRoot = true;
         p = nextP;
         continue;
       }
-      return false;
+      return { ok: false, hasRoot: false };
     }
-    return true;
+    if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
+      return { ok: false, hasRoot: false };
+    }
+    return { ok: true, hasRoot };
   };
-  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
+  const isSingleRootBranch = (branch) => evalSingleRootBranch(branch, 0, false).ok;
+  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
   return (
     branches.length > 0 &&
-    branches.some((b) => isSingleRootBranch(b, 0)) &&
-    branches.every((b) => isSingleRootBranch(b, 0) || isNonDefaultThemeSelectorHeader(b))
+    branches.some((b) => isSingleRootBranch(b)) &&
+    branches.every((b) => isSingleRootBranch(b) || isNonDefaultThemeSelectorHeader(b))
   );
 }
 
@@ -3750,25 +3850,35 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
     ? `:root|:host|html|body|&(?![a-zA-Z0-9_-]|::)|(?:${darkBaseTokens})`
     : `:root|:host|html|body|(?:${darkBaseTokens})`;
   const baseRe = new RegExp(`^(?:${rootDarkBases})`, "i");
-  const isSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false) => {
-    if (depth > 32) return false;
+  const evalSingleDarkRoot = (branch, depth = 0, outerDarkVerified = false, outerHasRoot = false) => {
+    if (depth > 32) return { ok: false, hasRoot: false };
     const t = branch.trim();
-    if (!t) return false;
+    if (!t) return { ok: false, hasRoot: false };
     const isDarkVerified = outerDarkVerified || (depth === 0 && isDarkSelectorHeader(t));
-    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return false;
+    if (!outerDarkVerified && depth === 0 && !isDarkVerified) return { ok: false, hasRoot: false };
     let p = 0;
+    let hasRoot = outerHasRoot;
+    const deferredNotInners = [];
     const leadingFn = /^:(?:where|is)\(/i.exec(t);
     if (leadingFn) {
       const open = t.indexOf("(");
       const end = findBalancedSelectorParenEnd(t, open);
-      if (end === -1) return false;
+      if (end === -1) return { ok: false, hasRoot: false };
       const inner = splitTopLevelCommas(t.slice(open + 1, end - 1)).map((s) => s.trim()).filter(Boolean);
+      if (inner.length === 0) return { ok: false, hasRoot: false };
       const allowRootBaseInner = outerDarkVerified || (end < t.length && isDarkVerified);
-      if (inner.length === 0 || !inner.every((b) => isSingleDarkRoot(b, depth + 1, allowRootBaseInner))) return false;
+      let allInnerRoot = true;
+      for (const b of inner) {
+        const res = evalSingleDarkRoot(b, depth + 1, allowRootBaseInner, outerHasRoot);
+        if (!res.ok) return { ok: false, hasRoot: false };
+        if (!res.hasRoot) allInnerRoot = false;
+      }
+      if (allInnerRoot) hasRoot = true;
       p = end;
     } else {
       const bm = baseRe.exec(t);
-      if (!bm) return false;
+      if (!bm) return { ok: false, hasRoot: false };
+      if (/^(?::root|:host|html|body)$/i.test(bm[0])) hasRoot = true;
       p = bm[0].length;
     }
     while (p < t.length) {
@@ -3785,6 +3895,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
       }
       const rootPseudoM = /^:(?:root|host)(?![a-zA-Z0-9_-])/i.exec(rest);
       if (rootPseudoM) {
+        hasRoot = true;
         p += rootPseudoM[0].length;
         continue;
       }
@@ -3793,23 +3904,38 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
         continue;
       }
       if (/^:(?:where|is|not)\(/i.exec(rest)) {
+        let groupAllHaveRoot = true;
         const nextP = isValidRootTrailingPseudo(
           t,
           p,
           rest,
           (inner) => DARK_SELECTOR_RE.test(maskSelectorQuotedStrings(inner)),
-          (ib) => isSingleDarkRoot(ib, depth + 1, true)
+          (ib) => {
+            const res = evalSingleDarkRoot(ib, depth + 1, true, hasRoot);
+            if (!res.ok) return false;
+            if (!res.hasRoot) groupAllHaveRoot = false;
+            return true;
+          },
+          null,
+          (notInner) => {
+            groupAllHaveRoot = false;
+            deferredNotInners.push(notInner);
+          }
         );
-        if (nextP === -1) return false;
+        if (nextP === -1) return { ok: false, hasRoot: false };
+        if (/^:(?:where|is)\(/i.test(rest) && groupAllHaveRoot) hasRoot = true;
         p = nextP;
         continue;
       }
-      return false;
+      return { ok: false, hasRoot: false };
     }
-    return true;
+    if (!hasRoot && deferredNotInners.some(negatesRootElement)) {
+      return { ok: false, hasRoot: false };
+    }
+    return { ok: true, hasRoot };
   };
-  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean);
-  return branches.length > 0 && branches.every((b) => isSingleDarkRoot(b, 0));
+  const branches = splitTopLevelCommas(clean).map((b) => b.trim()).filter(Boolean).filter(isNonEmptySelectorBranch);
+  return branches.length > 0 && branches.every((b) => evalSingleDarkRoot(b, 0, false, false).ok);
 }
 
 function extractSplitCssText(cssText) {
@@ -3907,11 +4033,14 @@ function extractSplitCssText(cssText) {
       const isLightMedia =
         /(?:@media[^{]*prefers-color-scheme\s*:\s*light)/i.test(hdr) &&
         !/\bnot\s*(?:\(|(?:all|screen|print)\s+and\s+\()\s*prefers-color-scheme\s*:\s*light\b/i.test(hdr);
-      const isDarkSel = isDarkSelectorHeader(hdr);
-      const isExplicitLightSel = isExplicitLightSelectorHeader(hdr);
-      const isNonDefaultAlt = isNonDefaultThemeSelectorHeader(hdr) && !isDarkSel;
+      const isEmptySel = isEmptySelectorHeader(hdr);
+      const isDarkSel = !isEmptySel && isDarkSelectorHeader(hdr);
+      const isExplicitLightSel = !isEmptySel && isExplicitLightSelectorHeader(hdr);
+      const isNonDefaultAlt = !isEmptySel && isNonDefaultThemeSelectorHeader(hdr) && !isDarkSel;
       if (skipDepth === null) {
-        if (darkDepth === null && (isDarkMedia || isDarkSel)) {
+        if (isEmptySel) {
+          skipDepth = depth;
+        } else if (darkDepth === null && (isDarkMedia || isDarkSel)) {
           darkDepth = depth;
         } else if (isNonDefaultAlt || (darkDepth !== null && (isLightMedia || isExplicitLightSel))) {
           skipDepth = depth;
@@ -3919,9 +4048,9 @@ function extractSplitCssText(cssText) {
       }
       const parentIsRoot = scopeStack.some((k) => k === "root") && !scopeStack.includes("scoped");
       let nextKind = "scoped";
-      if (isRootTokenSelectorHeader(hdr, parentIsRoot)) nextKind = "root";
+      if (!isEmptySel && isRootTokenSelectorHeader(hdr, parentIsRoot)) nextKind = "root";
       else if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(hdr)) nextKind = "container";
-      else if (darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
+      else if (!isEmptySel && darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
       scopeStack.push(nextKind);
       if (skipDepth === null) targetBuf().push(" { ");
     } else if (ch === "}") {

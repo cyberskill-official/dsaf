@@ -28,6 +28,7 @@ export function runSelfTest({
   analyzeTailwindOutline,
   buildFileProjectCompanionIndex,
   buildProjectCompanionIndex,
+  buildTailwindScanSurfaceWithMapPreservingLines,
   checkFile,
   checkTarget,
   collectTwThemeColorNames,
@@ -44,6 +45,7 @@ export function runSelfTest({
   extractAtApplyStatements,
   extractClassAttributes,
   extractCssRuleBlocks,
+  findDsafHookPinMatches,
   findAtApplyOutlineRemovals,
   findTwBalancedEnd,
   formatUnknownValues,
@@ -67,6 +69,7 @@ export function runSelfTest({
   runHookStdin,
   scanTwTokensWithOffsets,
   scanUiContent,
+  splitShellCommandsAndWords,
   splitTailwindVariants,
   splitTwColonSegmentsRaw,
   splitTwTokenParts,
@@ -12605,6 +12608,281 @@ export function runSelfTest({
       const s916TokRaw = `rgb(\${${s916TokExpr}})`;
       const s916TokMatch = { index: 0, text: `rgb(\${${" ".repeat(s916TokExpr.length)}})` };
       assert.equal(isDynamicColorFnMatchTokenized(s916TokMatch, s916TokRaw).tokenized, true, "S9-16 clean control: 2000 chained var() ternaries remain tokenized");
+
+      // S10-10: Svelte/JSX inline style="..." sanitizes comments and string/template literals inside {...} for RTL physical prop checks
+      for (const safeSvelte of [
+        '<div dir="rtl" style="color: {x ? /* margin-left: 4px; */ 1 : 2}">ok</div>\n',
+        '<div dir="rtl" style="color: {x ? `margin-left: 4px;` : `0px`}">ok</div>\n',
+        '<div dir="rtl" style="color: {x ? \'margin-left: 4px;\' : \\"0px\\"}">ok</div>\n',
+        '<div dir="rtl" style="color: {`a ${x ? /* margin-left: 4px; */ \'padding-left: 4px;\' : `0px`} margin-right: 4px;`}">ok</div>\n',
+      ]) {
+        assert.deepEqual(
+          scanUiContent(safeSvelte, "s1010-safe.svelte", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties"),
+          [],
+          `S10-10 safe Svelte style brace expression must produce 0 RTL findings: ${safeSvelte.trim()}`
+        );
+      }
+      assert.equal(
+        scanUiContent('<div dir="rtl" style="color: {x ? /* margin-left: 4px; */ 1 : 2}; margin-left: 4px;">bad</div>\n', "s1010-live.svelte", { tier: "reflex", rtl: true }).active.filter((f) => f.ruleId === "dsaf/no-physical-properties").length,
+        1,
+        "S10-10 clean control: live physical property outside {...} must still fire"
+      );
+
+      // S10-12: maskJsQuotedLiteralsPreservingLines restores template quote state after ${...} so trailing isComposing stays masked
+      assert.equal(
+        scanUiContent(
+          'export const A = () => <input onKeyDown={(e) => { const msg = `a ${1} isComposing`; if (e.key === "Enter") submit(); }} />;\n',
+          "s1012-bad.tsx",
+          { tier: "reflex" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+        1,
+        "S10-12: trailing template text after ${1} containing isComposing must stay masked and fire dsaf/no-unguarded-ime-keydown"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const B = () => <input onKeyDown={(e) => { const msg = `a ${ { x: `b ${2} c` } } isComposing`; if (e.key === "Enter") submit(); }} />;\n',
+          "s1012-nested.tsx",
+          { tier: "reflex" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+        1,
+        "S10-12: nested template/object inside ${...} restores outer backtick quote for trailing isComposing"
+      );
+      assert.deepEqual(
+        scanUiContent(
+          'export const C = () => <input onKeyDown={(e) => { const msg = `a ${1} b`; if (e.isComposing || e.key !== "Enter") return; submit(); }} />;\n',
+          "s1012-ok.tsx",
+          { tier: "reflex" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown"),
+        [],
+        "S10-12 clean control: real e.isComposing guard outside template stays clean"
+      );
+
+      // S10-11: quotedEscLen across all 9 JS/dialect quote scanners so LF and CRLF \\\r\n match identically
+      {
+        const s1011Repros = [
+          [
+            "less",
+            (nl) => `.a {\n  @r: "x\\${nl}; transition: all 200ms;";\n}\n`,
+            (src) => scanUiContent(src, "s1011.less", { tier: "floor" }).active.map((f) => f.ruleId),
+            [],
+            () => assert.deepEqual(
+              scanUiContent('.a {\n  transition: all 200ms;\n}\n', "s1011-ctrl.less", { tier: "floor" }).active.map((f) => f.ruleId),
+              ["dsaf/no-transition-all"]
+            ),
+          ],
+          [
+            "mdx-import",
+            (nl) => `import Foo from "a\\${nl};\n<video autoplay />\n";\n<main><p>ok</p></main>\n`,
+            (src) => scanUiContent(src, "s1011.mdx", { tier: "floor" }).active.map((f) => f.ruleId),
+            [],
+            () => assert.deepEqual(
+              scanUiContent('import Foo from "./Foo";\n<video autoplay />\n', "s1011-ctrl.mdx", { tier: "floor" }).active.map((f) => f.ruleId),
+              ["dsaf/no-autoplay-unmuted"]
+            ),
+          ],
+          [
+            "video-attrs",
+            (nl) => `<video autoplay muted={fn("x\\${nl}") && true} />\n`,
+            (src) => scanUiContent(src, "s1011-video.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+            [],
+            () => assert.deepEqual(
+              scanUiContent('<video autoplay muted={false} />\n', "s1011-video-ctrl.tsx", { tier: "floor" }).active.map((f) => f.ruleId),
+              ["dsaf/no-autoplay-unmuted"]
+            ),
+          ],
+          [
+            "tw-apply-tpl",
+            (nl) => `@apply w-[calc(1px\\${nl}+\${x})] before:content-["a\\${nl}\${y}"] outline-none;`,
+            (src) => {
+              const fullSrc = `const B = styled.div\`${src}\`;`;
+              const startIdx = fullSrc.indexOf("`") + 1;
+              const endIdx = fullSrc.lastIndexOf("`");
+              const surf = buildTailwindScanSurfaceWithMapPreservingLines(
+                fullSrc,
+                false,
+                { filePath: "s1011.tsx", braceExprs: true },
+                [[startIdx, endIdx, false, true, true]]
+              );
+              return surf.text.trim().replace(/\r/g, "").replace(/ +/g, " ");
+            },
+            "@apply w-[calc(1px\\\n+____)] before: \n outline-none",
+            () => {
+              const lfSrc = 'const B = styled.div`@apply w-[calc(1px\\\n+${x})] before:content-["a\\\n${y} outline-none"] outline-none;`;\n';
+              const crlfSrc = 'const B = styled.div`@apply w-[calc(1px\\\r\n+${x})] before:content-["a\\\r\n${y} outline-none"] outline-none;`;\n';
+              assert.equal(
+                scanUiContent(crlfSrc, "s1011-tw.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+                1
+              );
+              assert.equal(
+                scanUiContent(crlfSrc, "s1011-tw.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+                scanUiContent(lfSrc, "s1011-tw.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length
+              );
+              assert.equal(
+                scanUiContent('const B = styled.div`@apply before:content-["a\\\r\n${y} outline-none"];`;\n', "s1011-tw-ok.tsx", { tier: "floor" }).counts.floor,
+                0
+              );
+            },
+          ],
+          [
+            "ime-mask-quoted",
+            (nl) => `export const A = () => <input onKeyDown={(e) => { const s = "a\\${nl}isComposing"; if (e.key === "Enter") submit(); }} />;\n`,
+            (src) => scanUiContent(src, "s1011-ime1.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+            1,
+            () => assert.equal(
+              scanUiContent('export const A = () => <input onKeyDown={(e) => { if (e.isComposing) return; if (e.key === "Enter") submit(); }} />;\n', "s1011-ime1-ok.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+              0
+            ),
+          ],
+          [
+            "ime-fn-return-type",
+            (nl) => `const onKey = (e: KeyboardEvent): "a\\${nl};" => { if (e.key === "Enter") submit(); };\nexport const A = () => <input onKeyDown={onKey} />;\n`,
+            (src) => scanUiContent(src, "s1011-ime2.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+            1,
+            () => assert.equal(
+              scanUiContent('const onKey = (e: KeyboardEvent): "a" => { if (e.isComposing) return; if (e.key === "Enter") submit(); };\nexport const A = () => <input onKeyDown={onKey} />;\n', "s1011-ime2-ok.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+              0
+            ),
+          ],
+          [
+            "ime-obj-onkeydown",
+            (nl) => `export const p = { onKeyDown: (e) => { const s = "a\\${nl},"; if (e.key === "Enter") submit(); } };\n`,
+            (src) => scanUiContent(src, "s1011-ime3.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+            1,
+            () => assert.equal(
+              scanUiContent('export const p = { onKeyDown: (e) => { if (e.isComposing) return; if (e.key === "Enter") submit(); } };\n', "s1011-ime3-ok.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+              0
+            ),
+          ],
+          [
+            "ime-add-event-listener",
+            (nl) => `el.addEventListener("keydown", (e) => { const s = "a\\${nl},"; if (e.key === "Enter") submit(); });\n`,
+            (src) => scanUiContent(src, "s1011-ime4.ts", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+            1,
+            () => assert.equal(
+              scanUiContent('el.addEventListener("keydown", (e) => { if (e.isComposing) return; if (e.key === "Enter") submit(); });\n', "s1011-ime4-ok.ts", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/no-unguarded-ime-keydown").length,
+              0
+            ),
+          ],
+          [
+            "lit-templates",
+            (nl) => `const v1 = (x) => html\`<div class=\${x ? "a\\${nl}}" : "b"}><img src="a.png"></div>\`;\nconst v2 = (x) => html\`<div>\${html\`<div>\${html\`<div>\${html\`<div>\${x ? "a\\${nl}}" : "b"}</div>\`}</div>\`}</div>\`}</div><img src="b.png">\`;\n`,
+            (src) => scanUiContent(src, "s1011-lit.ts", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/a11y-image-alt").length,
+            2,
+            () => assert.deepEqual(
+              scanUiContent('const v = (x) => html`<div class=${x ? "a" : "b"}><img alt="ok" src="a.png"></div>`;\n', "s1011-lit-ok.ts", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/a11y-image-alt"),
+              []
+            ),
+          ],
+          [
+            "custom-prop-blanking",
+            (nl) => `export const A = () => <div style={{ "--c": "a\\${nl}, #ff0000", color: "var(--fg)" }} />;\n`,
+            (src) => scanUiContent(src, "s1011-cust.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+            0,
+            () => assert.equal(
+              scanUiContent('export const A = () => <div style={{ "--c": "var(--a)", color: "#ff0000" }} />;\n', "s1011-cust-ctrl.tsx", { tier: "reflex" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+              1
+            ),
+          ],
+        ];
+        for (const [label, buildSrc, runCheck, expected, runCtrl] of s1011Repros) {
+          const lfOut = runCheck(buildSrc("\n"));
+          const crlfOut = runCheck(buildSrc("\r\n"));
+          assert.deepEqual(crlfOut, expected, `S10-11 (${label}) CRLF must match expected`);
+          assert.deepEqual(crlfOut, lfOut, `S10-11 (${label}) CRLF and LF must match identically`);
+          runCtrl();
+        }
+      }
+
+      // S10-13: extractDefaultExportDef resolves CRLF `export default Comp;\r\n` identically to LF
+      {
+        const s1013Dir = join(scratch, "s1013-crlf-default");
+        mkdirSync(join(s1013Dir, "src"), { recursive: true });
+        writeFileSync(join(s1013Dir, "package.json"), JSON.stringify({ name: "s1013-proj" }));
+        writeFileSync(join(s1013Dir, "src/NoFwdCrlf.jsx"), "const NoFwdCrlf = () => <div />;\r\nexport default NoFwdCrlf;\r\n");
+        writeFileSync(join(s1013Dir, "src/NoFwdLf.jsx"), "const NoFwdLf = () => <div />;\nexport default NoFwdLf;\n");
+        writeFileSync(join(s1013Dir, "src/FwdCrlf.jsx"), "const FwdCrlf = (props) => <div {...props} />;\r\nexport default FwdCrlf;\r\n");
+        const pCrlf = join(s1013Dir, "src/PageCrlf.jsx");
+        const pLf = join(s1013Dir, "src/PageLf.jsx");
+        const pFwd = join(s1013Dir, "src/PageFwd.jsx");
+        writeFileSync(pCrlf, 'import NoFwdCrlf from "./NoFwdCrlf";\nexport const P = () => <><NoFwdCrlf id="dup" /><NoFwdCrlf id="dup" /></>;\n');
+        writeFileSync(pLf, 'import NoFwdLf from "./NoFwdLf";\nexport const P = () => <><NoFwdLf id="dup" /><NoFwdLf id="dup" /></>;\n');
+        writeFileSync(pFwd, 'import FwdCrlf from "./FwdCrlf";\nexport const P = () => <><FwdCrlf id="dup" /><FwdCrlf id="dup" /></>;\n');
+        const crlfFindings = checkFile(pCrlf, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id");
+        const lfFindings = checkFile(pLf, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id");
+        assert.deepEqual(
+          crlfFindings.map((f) => [f.ruleId, f.line]),
+          lfFindings.map((f) => [f.ruleId, f.line]),
+          "S10-13: CRLF export default Comp;\\r\\n resolves identically to LF"
+        );
+        assert.equal(crlfFindings.length, 0);
+        assert.equal(
+          checkFile(pFwd, { tier: "all", dsCss: false }).active.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").length,
+          1,
+          "S10-13 clean control: CRLF forwarding default export still catches duplicate id"
+        );
+      }
+
+      // S10-14: splitShellCommandsAndWords (# comments) & isDsafHookCmd (env options + bash -c --) & findDsafHookPinMatches
+      {
+        assert.deepEqual(
+          splitShellCommandsAndWords('echo hi # @cyberskill/dsaf@0.9.1 hook\nnpx -y @cyberskill/dsaf@0.9.1 hook stdin # tail').map((cmd) => cmd.map((w) => w.val)),
+          [["echo", "hi"], ["npx", "-y", "@cyberskill/dsaf@0.9.1", "hook", "stdin"]],
+          "S10-14: unquoted # comments after word boundaries skipped to EOL"
+        );
+        assert.deepEqual(
+          splitShellCommandsAndWords('echo foo#bar "#keep"').map((cmd) => cmd.map((w) => w.val)),
+          [["echo", "foo#bar", "#keep"]],
+          "S10-14 control: mid-word and quoted # are preserved"
+        );
+        for (const envGood of [
+          "env -i -u FOO --unset=BAR -C /tmp --chdir=/tmp -0 -v --debug -P /bin -- BAZ=1 npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          'env -i -S "FOO" FOO=1 bash -c -- "npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+          'env --ignore-environment --null --split-string=foo A=1 sh -c -- "node ./skill/scripts/dsaf-hook.mjs stdin"',
+          "npx -y @cyberskill/dsaf@0.9.1 hook stdin # @cyberskill/dsaf@0.9.0 check",
+        ]) {
+          assert.equal(isDsafHookCmd(envGood), true, `S10-14 positive: ${envGood}`);
+        }
+        for (const envBad of [
+          "echo hi # npx -y @cyberskill/dsaf@0.9.1 hook stdin",
+          "echo @cyberskill/dsaf@0.9.1 hook stdin",
+          'printf "%s" @cyberskill/dsaf@0.9.1 hook stdin',
+          "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin",
+          'env -i bash -c -- "echo noop # npx -y @cyberskill/dsaf@0.9.1 hook stdin"',
+        ]) {
+          assert.equal(isDsafHookCmd(envBad), false, `S10-14 negative control: ${envBad}`);
+        }
+        const pinMatches = findDsafHookPinMatches('env -i FOO=1 bash -c -- "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin" # @cyberskill/dsaf@0.9.0 hook');
+        assert.deepEqual(pinMatches.map((m) => m.version), ["0.9.1"], "S10-14: findDsafHookPinMatches extracts real pin and ignores # comment tail");
+      }
+
+      // S10-20: collectUiFiles precollectedFiles detects ancestor directory symlinks and matches walk order
+      {
+        const s1020Dir = join(scratch, "s1020-sym-ancestor");
+        mkdirSync(join(s1020Dir, "z-src/sub"), { recursive: true });
+        const realCss = join(s1020Dir, "z-src/a.css");
+        const realSubCss = join(s1020Dir, "z-src/sub/b.css");
+        writeFileSync(realCss, ".a { width: 100vw; }\n");
+        writeFileSync(realSubCss, ".b { outline: none; }\n");
+        if (trySymlink(join(s1020Dir, "z-src"), join(s1020Dir, "a-alias"), "dir")) {
+          const walkRels = collectUiFiles(s1020Dir).map((f) => f.rel);
+          const preRels = collectUiFiles(s1020Dir, {
+            precollectedFiles: [
+              join(s1020Dir, "a-alias/a.css"),
+              join(s1020Dir, "a-alias/sub/b.css"),
+              realCss,
+              realSubCss,
+            ],
+          }).map((f) => f.rel);
+          assert.deepEqual(walkRels, ["z-src/a.css", "z-src/sub/b.css"], "S10-20 walk baseline");
+          assert.deepEqual(preRels, walkRels, "S10-20: precollectedFiles must route ancestor dir symlinks to symFiles and match walk order");
+
+          // Control: when ONLY symlinked alias exists and real dir is not in precollectedFiles (e.g. non-excluded real target), still resolves cleanly without dropping
+          const preAliasOnly = collectUiFiles(s1020Dir, {
+            precollectedFiles: [join(s1020Dir, "a-alias/a.css")],
+          }).map((f) => f.rel);
+          assert.deepEqual(preAliasOnly, ["a-alias/a.css"], "S10-20 control: sole symlinked ancestor path still included when real path absent");
+        }
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");

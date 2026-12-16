@@ -25,7 +25,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, decodeSourceBytes, discoverExternalDsCss } from "./dsaf-hook.mjs";
+import { checkTarget, decodeSourceBytes, discoverExternalDsCss, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -784,7 +784,6 @@ const CMD_SEP_ESC_SRC = String.raw`(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+`;
 const CMD_TAIL_ESC_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_ESC_SRC}(?:--${CMD_SEP_ESC_SRC})?`;
 const CMD_SEP_PLAIN_SRC = String.raw`(?:\\\r?\n|\s)+`;
 const CMD_TAIL_PLAIN_SRC = String.raw`(?:(?:\\*"){1,2}|''|\\*['` + "`" + String.raw`]|\\(?=\r?\n))?${CMD_SEP_PLAIN_SRC}(?:--${CMD_SEP_PLAIN_SRC})?`;
-const HOOK_CMD_RE = new RegExp(`${CMD_TARGET_SRC}${CMD_TAIL_ESC_SRC}hook\\b`, "gi");
 const CI_GATE_CMD_ESC_RE = new RegExp(
   `${CMD_TARGET_SRC}${CMD_TAIL_ESC_SRC}(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\\b`,
   "gi"
@@ -803,7 +802,7 @@ function isOddBackslashControlBoundary(text, idx) {
   return bs % 2 === 1;
 }
 
-function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true) {
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
   if (isPkgSpec) {
@@ -917,7 +916,14 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
   }
 
   const lastLow = norm.length > 0 ? norm[norm.length - 1].toLowerCase() : "";
-  const trimmed = lastLow === "bin" || lastLow === ".bin" ? norm.slice(0, -1) : norm;
+  let trimmed = lastLow === "bin" || lastLow === ".bin" ? norm.slice(0, -1) : norm;
+  if (isHookScript) {
+    if (norm.length >= 2 && norm[norm.length - 2].toLowerCase() === "skill" && lastLow === "scripts") {
+      trimmed = norm.slice(0, -2);
+    } else if (lastLow === "scripts") {
+      trimmed = norm.slice(0, -1);
+    }
+  }
   if (trimmed.length === 0) return true;
   const parentLow = trimmed[trimmed.length - 1].toLowerCase();
   if (parentLow === "@cyberskill") {
@@ -926,15 +932,86 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
   if (parentLow === "dsaf") {
     const hasAt = trimmed.some((s) => s.startsWith("@") || s.includes("@"));
     if (hasAt) {
-      return (
-        trimmed.length >= 2 &&
-        trimmed[trimmed.length - 2].toLowerCase() === "@cyberskill" &&
-        !trimmed.slice(0, -2).some((s) => s.startsWith("@") || s.includes("@"))
-      );
+      return trimmed.length === 2 && trimmed[0].toLowerCase() === "@cyberskill";
     }
     return trimmed.length === 1 && parentLow === "dsaf";
   }
   return false;
+}
+
+const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const DOCTOR_HOOK_PKG_RUNNERS = new Set([
+  "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
+  "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
+  "nice", "timeout", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+const DOCTOR_HOOK_SCRIPT_RUNNERS = new Set([
+  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
+  "pnpx", "bunx", "command", "exec", "nohup", "nice", "timeout", "time",
+  "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+
+function extractHookCommandStrings(parsed) {
+  const cmds = [];
+  const seen = new Set();
+  const stack = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
+      }
+      continue;
+    }
+    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
+      cmds.push(node.command);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  return cmds;
+}
+
+function isValidDoctorHookCommand(command) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  return walkParsedDsafHookCommands(command, (words, ci) => {
+    const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+    for (let wi = ci; wi < words.length; wi++) {
+      const w = words[wi];
+      const next1 = words[wi + 1];
+      const next2 = words[wi + 2];
+      const hasHookArg =
+        (next1 && !next1.unquotedBackslash && /^hook$/i.test(next1.val)) ||
+        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && /^hook$/i.test(next2.val));
+      if (!w.unquotedBackslash && /^@cyberskill\/dsaf(?:@[^\s"'`\\/]+)?$/i.test(w.val)) {
+        if (hasHookArg && (wi === ci || DOCTOR_HOOK_PKG_RUNNERS.has(headBase))) return true;
+        continue;
+      }
+      const candidate = w.unquotedBackslash ? w.raw : w.val;
+      if (!candidate || /[\s\r\n]/.test(candidate)) continue;
+      const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
+      if (hookScriptM) {
+        if (
+          (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase)) &&
+          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true)
+        ) {
+          return true;
+        }
+        continue;
+      }
+      const binM = /(?:^|[\\/])(dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)$/i.exec(candidate);
+      if (binM && hasHookArg && (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase))) {
+        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
 }
 
 function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
@@ -1007,7 +1084,7 @@ function splitYamlDoubleQuotedScalars(raw) {
     let inPlainOnLine = activeQuote === null && plainParentIndent !== null;
     let seenMappingColon = false;
     let justClosedQuote = false;
-    let lineNodeIndent = leadingIndent;
+    let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
     let plainSegStart = leadingIndent;
     let outLine = "";
 
@@ -1095,7 +1172,7 @@ function splitYamlDoubleQuotedScalars(raw) {
           nextCh === " " ||
           nextCh === "\t" ||
           nextCh === "\r" ||
-          (flowDepth > 0 && justClosedQuote);
+          justClosedQuote;
         if (isMapSep) {
           outLine += ch;
           if (inPlainOnLine) lineNodeIndent = plainSegStart;
@@ -1358,7 +1435,11 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(abs)) continue;
     try {
       const raw = readBoundedUtf8(abs);
-      if (raw !== null && (/dsaf-hook/i.test(raw) || hasMatchingDsafCommand(raw, HOOK_CMD_RE))) {
+      if (raw === null || !raw.trim()) continue;
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const cmds = extractHookCommandStrings(parsed);
+      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd))) {
         installedHooks.push(hc);
       }
     } catch {}

@@ -20,6 +20,7 @@ import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
 import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
+import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -218,9 +219,21 @@ function splitYamlCodeAndComment(line, state = null) {
       : state && typeof state === "object" && (state.quote === "'" || state.quote === '"')
       ? state.quote
       : null;
+  let flowDepth = state && typeof state === "object" && Number.isFinite(state.flowDepth) ? state.flowDepth : 0;
+  const plainParentIndent = state && typeof state === "object" && state.plainParentIndent !== undefined ? state.plainParentIndent : null;
+  const leadingIndent =
+    state && typeof state === "object" && Number.isFinite(state.leadingIndent)
+      ? state.leadingIndent
+      : (/^ */.exec(line)?.[0] || "").length;
   let quoteIsYamlScalar = quote !== null && !inBlockScalar;
-  let canStartYamlScalar = quote === null && !inBlockScalar;
+  let canStartYamlScalar = quote === null && !inBlockScalar && plainParentIndent === null;
+  let inPlainOnLine = quote === null && !inBlockScalar && plainParentIndent !== null;
+  let seenMappingColon = false;
   let justClosedQuote = false;
+  let lineNodeIndent = plainParentIndent !== null ? plainParentIndent : leadingIndent;
+  let plainSegStart = leadingIndent;
+  let firstShellHash = -1;
+
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote === "'") {
@@ -231,7 +244,12 @@ function splitYamlCodeAndComment(line, state = null) {
         }
         quote = null;
         quoteIsYamlScalar = false;
+        firstShellHash = -1;
         justClosedQuote = true;
+        continue;
+      }
+      if (!quoteIsYamlScalar && firstShellHash === -1 && ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+        firstShellHash = i;
       }
       continue;
     }
@@ -243,7 +261,12 @@ function splitYamlCodeAndComment(line, state = null) {
       if (ch === '"') {
         quote = null;
         quoteIsYamlScalar = false;
+        firstShellHash = -1;
         justClosedQuote = true;
+        continue;
+      }
+      if (!quoteIsYamlScalar && firstShellHash === -1 && ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
+        firstShellHash = i;
       }
       continue;
     }
@@ -254,32 +277,59 @@ function splitYamlCodeAndComment(line, state = null) {
     if (ch === " " || ch === "\t" || ch === "\r" || (i === 0 && ch === "\uFEFF")) {
       continue;
     }
-    const canOpenQuote = (ch === "'" || ch === '"') && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[\s:\-[{,=(]/.test(line[i - 1]));
-    if (canOpenQuote) {
-      quote = ch;
-      quoteIsYamlScalar = canStartYamlScalar;
-      canStartYamlScalar = false;
-      justClosedQuote = false;
-      continue;
-    }
     if (ch === "#" && (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[ \t]/.test(line[i - 1]))) {
-      return { code: line.slice(0, i), comment: line.slice(i), quote: null };
+      return {
+        code: line.slice(0, i),
+        comment: line.slice(i),
+        quote: null,
+        flowDepth,
+        inPlainOnLine,
+        lineNodeIndent,
+      };
     }
     if (!inBlockScalar) {
-      if (ch === "[" || ch === "{" || ch === ",") {
+      if ((ch === "[" || ch === "{") && canStartYamlScalar) {
+        flowDepth++;
         canStartYamlScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if ((ch === "]" || ch === "}") && flowDepth > 0) {
+        flowDepth--;
+        canStartYamlScalar = false;
+        inPlainOnLine = false;
         justClosedQuote = false;
         continue;
       }
-      if (ch === "-" && canStartYamlScalar && (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t" || line[i + 1] === "\r")) {
+      if (ch === "," && flowDepth > 0) {
         canStartYamlScalar = true;
+        inPlainOnLine = false;
         justClosedQuote = false;
+        seenMappingColon = false;
         continue;
       }
-      if (ch === ":") {
+      if (
+        ch === "-" &&
+        canStartYamlScalar &&
+        flowDepth === 0 &&
+        (i + 1 >= line.length || line[i + 1] === " " || line[i + 1] === "\t" || line[i + 1] === "\r")
+      ) {
+        lineNodeIndent = i;
+        canStartYamlScalar = true;
+        inPlainOnLine = false;
+        justClosedQuote = false;
+        seenMappingColon = false;
+        continue;
+      }
+      if (ch === ":" && !seenMappingColon) {
         const nextCh = line[i + 1];
         if (nextCh === undefined || nextCh === " " || nextCh === "\t" || nextCh === "\r" || justClosedQuote) {
+          if (inPlainOnLine) lineNodeIndent = plainSegStart;
+          seenMappingColon = true;
           canStartYamlScalar = true;
+          inPlainOnLine = false;
           justClosedQuote = false;
           continue;
         }
@@ -289,11 +339,50 @@ function splitYamlCodeAndComment(line, state = null) {
         justClosedQuote = false;
         continue;
       }
+      if (canStartYamlScalar && (ch === "'" || ch === '"')) {
+        quote = ch;
+        quoteIsYamlScalar = true;
+        canStartYamlScalar = false;
+        justClosedQuote = false;
+        continue;
+      }
+    }
+    const canOpenShellQuote =
+      (ch === "'" || ch === '"') &&
+      (i === 0 || (i === 1 && line[0] === "\uFEFF") || /[\s:\-[{,=(]/.test(line[i - 1]));
+    if (canOpenShellQuote) {
+      quote = ch;
+      quoteIsYamlScalar = false;
+      firstShellHash = -1;
       canStartYamlScalar = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (!inBlockScalar) {
+      if (!inPlainOnLine) plainSegStart = i;
+      canStartYamlScalar = false;
+      inPlainOnLine = true;
       justClosedQuote = false;
     }
   }
-  return { code: line, comment: "", quote: quoteIsYamlScalar ? quote : null };
+  if (quote !== null && !quoteIsYamlScalar && firstShellHash !== -1) {
+    return {
+      code: line.slice(0, firstShellHash),
+      comment: line.slice(firstShellHash),
+      quote: null,
+      flowDepth,
+      inPlainOnLine,
+      lineNodeIndent,
+    };
+  }
+  return {
+    code: line,
+    comment: "",
+    quote: quoteIsYamlScalar ? quote : null,
+    flowDepth,
+    inPlainOnLine,
+    lineNodeIndent,
+  };
 }
 
 function parseYamlBlockScalarHeader(code) {
@@ -396,6 +485,8 @@ export function splitYamlDocumentLines(raw) {
   let blockParentIndent = null;
   let blockContentIndent = null;
   let activeQuote = null;
+  let flowDepth = 0;
+  let plainParentIndent = null;
   const blockState = { inBlockScalar: false };
 
   for (let idx = 0; idx < parts.length; idx += 2) {
@@ -404,7 +495,7 @@ export function splitYamlDocumentLines(raw) {
     const line = bom ? rawLine.slice(1) : rawLine;
     const eol = parts[idx + 1] || "";
     const leadingIndent = (/^ */.exec(line)?.[0] || "").length;
-    const isBlank = /^[ \t]*$/.test(line);
+    const isBlank = /^[ \t\r]*$/.test(line);
 
     if (blockParentIndent !== null) {
       const exitsByIndent =
@@ -415,6 +506,7 @@ export function splitYamlDocumentLines(raw) {
           blockContentIndent = leadingIndent;
         }
         blockState.inBlockScalar = true;
+        plainParentIndent = null;
         const { code, comment } = isBlank ? { code: line, comment: "" } : splitYamlCodeAndComment(line, blockState);
         out.push({ code: bom + code, comment, eol, inBlockScalar: true });
         continue;
@@ -423,23 +515,55 @@ export function splitYamlDocumentLines(raw) {
       blockContentIndent = null;
       blockState.inBlockScalar = false;
       activeQuote = null;
+      plainParentIndent = null;
     }
 
-    if (leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(line)) {
+    if (isBlank) {
+      out.push({ code: bom + line, comment: "", eol, inBlockScalar: false });
+      continue;
+    }
+
+    const isDocMarker = leadingIndent === 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(line);
+    if (isDocMarker) {
       activeQuote = null;
+      flowDepth = 0;
+      plainParentIndent = null;
+      out.push({ code: bom + line, comment: "", eol, inBlockScalar: false });
+      continue;
     }
 
-    const { code, comment, quote } = splitYamlCodeAndComment(line, activeQuote);
-    activeQuote = quote;
-    out.push({ code: bom + code, comment, eol, inBlockScalar: false });
+    if (activeQuote === null && flowDepth === 0 && plainParentIndent !== null) {
+      if (leadingIndent <= plainParentIndent) {
+        plainParentIndent = null;
+      }
+    }
+
+    const res = splitYamlCodeAndComment(line, {
+      quote: activeQuote,
+      flowDepth,
+      plainParentIndent,
+      leadingIndent,
+      inBlockScalar: false,
+    });
+    activeQuote = res.quote;
+    flowDepth = res.flowDepth;
+    if (!/^[ \t\r]*$/.test(res.code)) {
+      if (activeQuote === null && flowDepth === 0) {
+        plainParentIndent = res.inPlainOnLine ? res.lineNodeIndent : null;
+      } else {
+        plainParentIndent = null;
+      }
+    }
+    out.push({ code: bom + res.code, comment: res.comment, eol, inBlockScalar: false });
 
     if (activeQuote === null) {
-      const blockHdr = parseYamlBlockScalarHeader(code);
+      const blockHdr = parseYamlBlockScalarHeader(res.code);
       if (blockHdr) {
         blockParentIndent = blockHdr.seqMapLen !== null ? blockHdr.seqMapLen : leadingIndent;
         blockContentIndent = blockHdr.expIndentStr ? blockParentIndent + Number.parseInt(blockHdr.expIndentStr, 10) : null;
         blockState.inBlockScalar = true;
         activeQuote = null;
+        plainParentIndent = null;
       }
     }
   }
@@ -471,10 +595,35 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(?:(?<![A-Za-z0-9_@./\\-])|(?<=(?:^|[^\\])(?:\\\\)*\\[nrt]))(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+(?:--(?:\\\\(?:\\r)?\\n|\\[nrt]|\\\r?\n|\s)+)?hook\b)/g;
+const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HOOK_CONFIG_REL_PATHS = [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"];
+
+function walkHookCommandSlots(parsed, onSlot) {
+  const seen = new Set();
+  const stack = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
+      }
+      continue;
+    }
+    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
+      onSlot(node, "command", node.command);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+}
+
 function collectHookTargets(absTarget) {
   const items = [];
-  for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
+  for (const rel of HOOK_CONFIG_REL_PATHS) {
     const full = join(absTarget, rel);
     if (!assertContainedProjectReadPath(absTarget, full, rel)) continue;
     let lst = null;
@@ -496,8 +645,13 @@ function collectHookTargets(absTarget) {
     if (!st.isFile() || st.size > 2_000_000) continue;
     const raw = readBoundedUtf8(full, rel);
     if (!raw.trim()) continue;
-    readJsonObjectStrict(full, rel);
-    const pins = [...raw.matchAll(HOOK_PIN_RE)].map((m) => m[2].replace(/^v/i, ""));
+    const parsed = readJsonObjectStrict(full, rel);
+    const pins = [];
+    walkHookCommandSlots(parsed, (_obj, _key, cmdStr) => {
+      for (const m of findDsafHookPinMatches(cmdStr)) {
+        pins.push(m.version);
+      }
+    });
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
     items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
@@ -1104,7 +1258,23 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
       const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
-      const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver.replace(/^v/i, ""), UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
+      const hasUtf8Bom = raw.startsWith("\uFEFF");
+      const parsed = readJsonObjectStrict(hk.fullPath, hk.file);
+      let changed = false;
+      walkHookCommandSlots(parsed, (obj, key, cmdStr) => {
+        const matches = findDsafHookPinMatches(cmdStr).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
+        if (matches.length === 0) return;
+        let nextCmd = cmdStr;
+        for (const m of [...matches].sort((a, b) => b.start - a.start)) {
+          nextCmd = nextCmd.slice(0, m.start) + UPDATE_VERSION + nextCmd.slice(m.end);
+        }
+        if (nextCmd !== cmdStr) {
+          obj[key] = nextCmd;
+          changed = true;
+        }
+      });
+      if (!changed) continue;
+      const nextRaw = `${hasUtf8Bom ? "\uFEFF" : ""}${JSON.stringify(parsed, null, 2)}\n`;
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
         writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });

@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1587,6 +1587,78 @@ export function runSelfTest({
           });
           assert.equal(storeOnlyRes.counts.components, 1, "C9-18 clean control: symlinked .pnpm-store dir without canonical sibling still counts via symFiles");
         }
+      }
+
+      // C10-12: filterPrecollectedFiles resolves case-mismatched / symlinked rootDir prefix BEFORE falling back to rootReal
+      {
+        const c1012Real = join(scratch, "C10-12-CaseRoot");
+        const c1012Sym = join(scratch, "c10-12-sym-root");
+        const c1012Outside = join(scratch, "c10-12-outside");
+        mkdirSync(join(c1012Real, ".pnpm-store/shared/components"), { recursive: true });
+        mkdirSync(join(c1012Real, "z-store"), { recursive: true });
+        mkdirSync(join(c1012Real, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c1012Outside, "components"), { recursive: true });
+        writeFileSync(join(c1012Real, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c1012Real, ".pnpm-store/shared/components/Badge.tsx"), "export const Badge = () => null;\n");
+        writeFileSync(join(c1012Outside, "components/Evil.tsx"), "export const Evil = () => null;\n");
+        const storeSymOk = trySymlink("../.pnpm-store/shared/components", join(c1012Real, "z-store/components"), "dir");
+        const nmSymOk = trySymlink("../../.pnpm-store/shared/components", join(c1012Real, "node_modules/pkg/components"), "dir");
+        const rootSymOk = trySymlink(c1012Real, c1012Sym, "dir");
+        if (storeSymOk) {
+          const baseRes = analyzeDirectory(c1012Real);
+          assert.equal(baseRes.counts.components, 1, "C10-12 baseline: analyzeDirectory counts z-store/components/Badge.tsx");
+          if (rootSymOk) {
+            const preRealOnSym = analyzeDirectory(c1012Sym, {
+              precollectedFiles: [join(c1012Real, "package.json"), join(c1012Real, "z-store/components/Badge.tsx")],
+            });
+            assert.equal(preRealOnSym.counts.components, 1, "C10-12: symlinked rootDir with canonical prefix must keep z-store/components");
+            assert.equal(preRealOnSym.filesScanned, baseRes.filesScanned);
+            const preSymOnReal = analyzeDirectory(c1012Real, {
+              precollectedFiles: [join(c1012Sym, "package.json"), join(c1012Sym, "z-store/components/Badge.tsx")],
+            });
+            assert.equal(preSymOnReal.counts.components, 1, "C10-12: canonical rootDir with symlinked prefix must keep z-store/components");
+            assert.equal(preSymOnReal.filesScanned, baseRes.filesScanned);
+            if (nmSymOk) {
+              const excludedRes = analyzeDirectory(c1012Real, {
+                precollectedFiles: [join(c1012Sym, "node_modules/pkg/components/Badge.tsx"), join(c1012Outside, "components/Evil.tsx")],
+              });
+              assert.equal(excludedRes.counts.components, 0, "C10-12 clean control: excluded node_modules symlink and outside path remain rejected");
+              assert.equal(excludedRes.filesScanned, 0);
+            }
+          }
+          if (process.platform === "darwin" || process.platform === "win32") {
+            const caseLowerDir = c1012Real.toLowerCase();
+            const preCaseFiles = [join(caseLowerDir, "package.json"), join(caseLowerDir, "z-store/components/Badge.tsx")];
+            const caseRes = analyzeDirectory(c1012Real, { precollectedFiles: preCaseFiles });
+            assert.equal(caseRes.counts.components, 1, "C10-12: case-mismatched rootDir prefix must keep z-store/components");
+            assert.equal(caseRes.filesScanned, baseRes.filesScanned);
+            const canonRealRoot = (realpathSync.native || realpathSync)(c1012Real);
+            const canonCaseRes = analyzeDirectory(canonRealRoot, { precollectedFiles: preCaseFiles });
+            assert.equal(canonCaseRes.counts.components, 1, "C10-12: case-mismatched + symlinked ancestor prefix against realpath rootDir must keep z-store/components");
+            assert.equal(canonCaseRes.filesScanned, baseRes.filesScanned);
+          }
+        }
+      }
+
+      // C10-13: collectFiles has no dead dirSymCache / isDirSym / hasSymAncestor declarations
+      {
+        const reconSrc = readFileSync(fileURLToPath(RECON_MODULE_URL), "utf8");
+        const filterStart = reconSrc.indexOf("function filterPrecollectedFiles(");
+        const collectStart = reconSrc.indexOf("function collectFiles(");
+        const collectEnd = reconSrc.indexOf("function inspectEnvKeysOnly(");
+        assert.ok(filterStart > 0 && collectStart > filterStart && collectEnd > collectStart);
+        const collectSrc = reconSrc.slice(collectStart, collectEnd);
+        const filterSrc = reconSrc.slice(filterStart, collectStart);
+        assert.equal(
+          /\b(?:dirSymCache|isDirSym|hasSymAncestor)\b/.test(collectSrc),
+          false,
+          "C10-13: collectFiles must not contain dead dirSymCache/isDirSym/hasSymAncestor declarations"
+        );
+        assert.equal(
+          /\bhasSymAncestor\b/.test(filterSrc),
+          true,
+          "C10-13 clean control: filterPrecollectedFiles retains active hasSymAncestor helper"
+        );
       }
     }
 

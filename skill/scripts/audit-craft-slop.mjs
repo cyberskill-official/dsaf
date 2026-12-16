@@ -1694,9 +1694,25 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
 
   const expectedFonts = new Set();
   const nonFontTypoKeyRe =
-    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|font[-_]?(?:size|weight|style|display|feature[-_]?settings|variation[-_]?settings|optical[-_]?sizing|synthesis|kerning|variant|stretch)/i;
+    /(?:^|[._-])(?:scale|size|weight|leading|tracking|line-?height|letter-?spacing)(?:$|[._-]|[A-Z])|font[-_]?(?:size|weight|style|display|feature[-_]?settings|variation[-_]?settings|optical[-_]?sizing|synthesis|kerning|variant|stretch)|(?:^|[._-])(?:display|style|variant|stretch|kerning|optical[-_]?sizing|synthesis|feature[-_]?settings|variation[-_]?settings)$/i;
   const typoMetaKeyRe = /^\$?(?:type|description|desc|notes?|comment|usage|label|name|title|role|deprecated|extensions|aliases?)$/i;
   const numericOrDimValRe = /^-?\d+(?:\.\d+)?(?:px|rem|em|ex|ch|vw|vh|vmin|vmax|pt|pc|%)?$/i;
+  const cssMathOrVarFnRe = /^(?:clamp|calc|min|max|var)\(/i;
+  const cssFontDescriptorKwSet = new Set([
+    "swap",
+    "block",
+    "fallback",
+    "optional",
+    "auto",
+    "italic",
+    "oblique",
+    "normal",
+    "small-caps",
+    "all-small-caps",
+    "petite-caps",
+    "unicase",
+    "titling-caps",
+  ]);
   for (const { key, value: val } of [...flattenTokenLeaves(parsed.typography), ...flattenTokenLeaves(parsed.components)]) {
     const items = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
     if (items.length === 0) continue;
@@ -1706,8 +1722,11 @@ export function evaluateBrandAgainstDesignMd(snapshot, designMdPathOrText, opts 
     for (const item of items) {
       if (typeof item !== "string") continue;
       const trimmedVal = item.trim();
-      if (!trimmedVal || numericOrDimValRe.test(trimmedVal)) continue;
-      for (const tok of splitFontStackTokens(trimmedVal)) expectedFonts.add(tok);
+      if (!trimmedVal || numericOrDimValRe.test(trimmedVal) || cssMathOrVarFnRe.test(trimmedVal)) continue;
+      for (const tok of splitFontStackTokens(trimmedVal)) {
+        if (cssFontDescriptorKwSet.has(tok)) continue;
+        expectedFonts.add(tok);
+      }
     }
   }
 

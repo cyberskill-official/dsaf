@@ -7,7 +7,7 @@
  */
 
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { errorExitCode, assertWritableOutputFile, findGitRoot, isDirectCliEntry, scanStaticImportsLinear, stripCommentsPreservingLines, writeValidatedOutputFile } from "./ci-report.mjs";
 import { compileLinearGlob, isDsafGeneratedFile } from "./config.mjs";
@@ -201,6 +201,23 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
   const visitedFiles = new Set();
   const symFiles = [];
   const dirSymCache = new Map();
+  const dirRealCache = new Map();
+  const cachedReal = (dirPath) => {
+    const key = normCmp(dirPath);
+    if (dirRealCache.has(key)) return dirRealCache.get(key);
+    let resolvedReal = null;
+    try {
+      resolvedReal = safeReal(dirPath);
+    } catch {
+      resolvedReal = null;
+    }
+    dirRealCache.set(key, resolvedReal);
+    return resolvedReal;
+  };
+  const rootDirAbs = resolve(rootDir);
+  const rootDirPref = rootDirAbs.endsWith(sep) ? rootDirAbs : rootDirAbs + sep;
+  const rootRealPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+  const rootRealCmp = normCmp(rootReal);
   const isDirSym = (dirPath) => {
     const key = normCmp(dirPath);
     if (dirSymCache.has(key)) return dirSymCache.get(key);
@@ -226,7 +243,7 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     if (files.length >= maxFiles) break;
     const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
     if (!rawPath) continue;
-    let full = isAbsolute(rawPath) ? rawPath : resolve(rootDir, rawPath);
+    let full = isAbsolute(rawPath) ? resolve(rawPath) : resolve(rootDir, rawPath);
     let rel = relative(rootDir, full).replace(/\\/g, "/");
     let real = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : null;
     const ensureReal = () => {
@@ -240,11 +257,33 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     };
     if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
       if (!ensureReal() || !isWithinRoot(real)) continue;
-      let fbRel = relative(rootReal, real).replace(/\\/g, "/");
-      if (ciFs && (fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel))) {
-        const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
-        if (normCmp(real).startsWith(normCmp(rootPref))) {
-          fbRel = real.slice(rootPref.length).replace(/\\/g, "/");
+      let fbRel = null;
+      if (ciFs && normCmp(full).startsWith(normCmp(rootDirPref))) {
+        fbRel = full.slice(rootDirPref.length).replace(/\\/g, "/");
+      } else if (normCmp(full).startsWith(normCmp(rootRealPref))) {
+        fbRel = full.slice(rootRealPref.length).replace(/\\/g, "/");
+      } else {
+        const parsedFull = parse(full);
+        const segs = full.slice(parsedFull.root.length).split(sep).filter(Boolean);
+        let cur = parsedFull.root;
+        if (normCmp(cachedReal(cur) || "") === rootRealCmp) {
+          fbRel = segs.join("/");
+        } else {
+          for (let i = 0; i < segs.length - 1; i++) {
+            cur = join(cur, segs[i]);
+            if (normCmp(cachedReal(cur) || "") === rootRealCmp) {
+              fbRel = segs.slice(i + 1).join("/");
+              break;
+            }
+          }
+        }
+      }
+      if (!fbRel) {
+        fbRel = relative(rootReal, real).replace(/\\/g, "/");
+        if (ciFs && (fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel))) {
+          if (normCmp(real).startsWith(normCmp(rootRealPref))) {
+            fbRel = real.slice(rootRealPref.length).replace(/\\/g, "/");
+          }
         }
       }
       if (!fbRel || fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel)) continue;
@@ -316,28 +355,6 @@ function collectFiles(rootDir, maxFiles = 3500) {
   const visitedDirs = new Set([normCmp(rootReal)]);
   const visitedFiles = new Set();
   const symFiles = [];
-  const dirSymCache = new Map();
-  const isDirSym = (dirPath) => {
-    const key = normCmp(dirPath);
-    if (dirSymCache.has(key)) return dirSymCache.get(key);
-    let sym = false;
-    try {
-      sym = lstatSync(dirPath).isSymbolicLink();
-    } catch {
-      sym = false;
-    }
-    dirSymCache.set(key, sym);
-    return sym;
-  };
-  const hasSymAncestor = (relPosix) => {
-    const segs = relPosix.split("/").filter(Boolean);
-    let cur = rootDir;
-    for (let i = 0; i < segs.length - 1; i++) {
-      cur = join(cur, segs[i]);
-      if (isDirSym(cur)) return true;
-    }
-    return false;
-  };
   while ((queue.length > 0 || symQueue.length > 0) && files.length < maxFiles) {
     let dir;
     let dirReal;

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseCssColorToRgba } from "./audit-tokens.mjs";
 import { trySymlink } from "./lib/fs-safe.mjs";
 
 export function runSelfTest({
@@ -19,9 +20,11 @@ export function runSelfTest({
   checkSectionOrder,
   DESIGN_MD_VERSION,
   diffDesignMd,
+  dtcgColorObjectToCssString,
   exportDesignMd,
   fixSectionOrder,
   generateContrastVerifiedDesignMd,
+  isDtcgLeaf,
   parseDesignMd,
   readDesignMdBounded,
   renderDesignMdMarkdown,
@@ -1648,6 +1651,164 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       });
       assert.equal(s920DefaultCli.status, 0, `S9-20 control: omitted --format defaults to dtcg: ${s920DefaultCli.stderr}`);
       assert.ok(JSON.parse(s920DefaultCli.stdout).color);
+
+      // Round 10 Audit Fixes: S10-03 (hsl/hwb none%), S10-05 (unprefixed value metadata allowlist), S10-06 (fixSectionOrder inline backtick guard), S10-07 (YAML scalar-start quote boundaries)
+      // S10-03: dtcgColorObjectToCssString formats 'none' in hsl/hwb without '%'
+      const hslNoneCss = dtcgColorObjectToCssString({ colorSpace: "hsl", components: [220, "none", 45] });
+      assert.equal(hslNoneCss, "hsl(220 none 45%)", `S10-03: hsl with none must not emit none%: ${hslNoneCss}`);
+      assert.ok(parseCssColorToRgba(hslNoneCss), "S10-03: hsl(220 none 45%) must parse via parseCssColorToRgba");
+      const hwbNoneCss = dtcgColorObjectToCssString({ colorSpace: "hwb", components: [120, 10, "none"] });
+      assert.equal(hwbNoneCss, "hwb(120 10% none)", `S10-03: hwb with none must not emit none%: ${hwbNoneCss}`);
+      assert.ok(parseCssColorToRgba(hwbNoneCss), "S10-03: hwb(120 10% none) must parse via parseCssColorToRgba");
+      assert.equal(dtcgColorObjectToCssString({ colorSpace: "hsl", components: [220, 80, 45] }), "hsl(220 80% 45%)", "S10-03 control: numeric hsl still emits %");
+      const s1003Path = join(scratch, "s1003-hsl-hwb-none-DESIGN.md");
+      writeFileSync(
+        s1003Path,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          "  primary:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "hsl"',
+          '      components: [220, "none", 45]',
+          "  accent:",
+          '    $type: "color"',
+          "    $value:",
+          '      colorSpace: "hwb"',
+          '      components: [120, 10, "none"]',
+          "---",
+          "# S10-03 Color 4 None",
+          "",
+        ].join("\n")
+      );
+      const s1003Export = exportDesignMd(s1003Path, "css");
+      assert.match(s1003Export, /--color-primary:\s*hsl\(220 none 45%\);/, `S10-03 CSS export:\n${s1003Export}`);
+      assert.match(s1003Export, /--color-accent:\s*hwb\(120 10% none\);/, `S10-03 CSS export:\n${s1003Export}`);
+      const s1003Audit = auditDesignMd(s1003Path);
+      assert.equal(s1003Audit.findings.some((f) => f.ruleId === "dsaf/design-md-invalid-color"), false);
+
+      // S10-05: unprefixed `value` object is only a DTCG leaf when dimension or metadata-only allowlist
+      assert.equal(isDtcgLeaf({ value: "#0b1120", canvas: "#0b1120", ink: "#000000" }), false, "S10-05: object with non-meta keys is a group, not a leaf");
+      assert.equal(isDtcgLeaf({ value: "#0b1120", description: "Dark surface" }), true, "S10-05 control: unprefixed value + metadata is a leaf");
+      const s1005GroupPath = join(scratch, "s1005-dark-group-DESIGN.md");
+      writeFileSync(
+        s1005GroupPath,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "  dark:",
+          '    value: "#0b1120"',
+          '    canvas: "#0b1120"',
+          '    ink: "#000000"',
+          "---",
+          "# S10-05 Unprefixed Value Group",
+          "",
+        ].join("\n")
+      );
+      const s1005Audit = auditDesignMd(s1005GroupPath);
+      assert.equal(s1005Audit.completeness.checks.lightDarkParity.passed, false, "S10-05: dark group missing primary must fail light-dark parity");
+      assert.ok(
+        s1005Audit.contrast.failingPairs.some((p) => p.mode === "dark" && p.pair === "body-ink-on-canvas"),
+        `S10-05: dark.ink on dark.canvas must fail WCAG contrast: ${JSON.stringify(s1005Audit.contrast)}`
+      );
+      const s1005Css = exportDesignMd(s1005GroupPath, "css");
+      assert.match(s1005Css, /--color-canvas:\s*#0b1120;/, `S10-05: CSS export must preserve dark.canvas:\n${s1005Css}`);
+      assert.match(s1005Css, /--color-ink:\s*#000000;/, `S10-05: CSS export must preserve dark.ink:\n${s1005Css}`);
+
+      const s1005LeafPath = join(scratch, "s1005-dark-leaf-DESIGN.md");
+      writeFileSync(
+        s1005LeafPath,
+        [
+          "---",
+          "colors:",
+          '  canvas: "#ffffff"',
+          '  ink: "#0f172a"',
+          '  primary: "#1d4ed8"',
+          "  dark:",
+          '    value: "#0b1120"',
+          '    description: "Dark backdrop color"',
+          "---",
+          "# S10-05 Valid Leaf Control",
+          "",
+        ].join("\n")
+      );
+      const s1005LeafAudit = auditDesignMd(s1005LeafPath);
+      assert.equal(s1005LeafAudit.completeness.checks.lightDarkParity.passed, true, "S10-05 control: valid { value, description } leaf passes parity");
+
+      // S10-06: fixSectionOrder CommonMark inline backtick guard
+      const s1006Md = [
+        "# S10-06 Inline Fence",
+        "",
+        "```inline` code",
+        "",
+        "## Known Gaps",
+        "- Documented gap",
+        "",
+        "## Colors",
+        "- primary: #1d4ed8",
+        "",
+      ].join("\n");
+      const s1006Fixed = fixSectionOrder(s1006Md);
+      assert.ok(
+        s1006Fixed.indexOf("## Colors") < s1006Fixed.indexOf("## Known Gaps"),
+        `S10-06: fixSectionOrder must reorder Colors before Known Gaps past inline backtick span:\n${s1006Fixed}`
+      );
+      assert.equal(checkSectionOrder(parseDesignMd(s1006Fixed)).length, 0);
+
+      const s1006RealFenceMd = [
+        "# S10-06 Real Fence Control",
+        "",
+        "## Known Gaps",
+        "```markdown",
+        "## Colors",
+        "```",
+        "",
+      ].join("\n");
+      assert.equal(
+        fixSectionOrder(s1006RealFenceMd),
+        s1006RealFenceMd,
+        "S10-06 control: real fenced markdown block must not be split or reordered"
+      );
+
+      // S10-07: YAML quotes only open at true scalar start boundaries
+      const s1007Md = [
+        "---",
+        "description: rock 'n roll # trailing",
+        "colonNote: see: 'unclosed # trailing",
+        "dashNote: rock - 'n roll # trailing",
+        'quoted: "rock \'n roll # kept" # trailing',
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "notes: [",
+        "  rock 'n roll,",
+        '  "ok"',
+        "]",
+        "wrappedNotes: [",
+        "  rock",
+        "  'n roll,",
+        '  "ok"',
+        "]",
+        "after: 123",
+        "---",
+        "# S10-07 YAML Quote Start",
+        "",
+      ].join("\n");
+      const s1007Parsed = parseDesignMd(s1007Md);
+      assert.equal(s1007Parsed.description, "rock 'n roll", "S10-07: rock 'n roll must not swallow # trailing");
+      assert.equal(s1007Parsed.frontmatter.colonNote, "see: 'unclosed", "S10-07: mid-scalar colon must not open quote");
+      assert.equal(s1007Parsed.frontmatter.dashNote, "rock - 'n roll", "S10-07: mid-scalar dash must not open quote");
+      assert.equal(s1007Parsed.frontmatter.quoted, "rock 'n roll # kept", "S10-07 control: true scalar-start quote preserves inner #");
+      assert.deepEqual(s1007Parsed.frontmatter.notes, ["rock 'n roll", "ok"], "S10-07: flow array rock 'n roll must not break subsequent \"ok\"");
+      assert.deepEqual(s1007Parsed.frontmatter.wrappedNotes, ["rock 'n roll", "ok"], "S10-07: wrapped plain scalar in flow must not open quote");
+      assert.equal(s1007Parsed.frontmatter.after, 123, "S10-07: key after flow array must parse intact");
     }
 
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);

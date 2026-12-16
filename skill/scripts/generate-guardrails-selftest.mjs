@@ -7129,7 +7129,7 @@ export const Logo = () => (
         r9CheckerSrc.slice(0, preHelperEnd) +
         "\nconst weakWaivers = new Map();\nlet scanRel = \"\";\n" +
         r9CheckerSrc.slice(midHelperStart, midHelperEnd) +
-        "\nexport { GUARDRAIL_DELIM_CACHE, findBalancedDelimEnd, extractJsStringChunks, extractJsValueBranches, isTokenizedColorFnExpr, hasUntokenizedColorFnExpr, findSvgBlockRanges, stripComments, maskCssNonColorHashes, extractTailwindClassAnalysis, countStyleColorsUnwaived, collectWaivedReflexLines };\n";
+        "\nexport { GUARDRAIL_DELIM_CACHE, findBalancedDelimEnd, extractJsStringChunks, extractJsValueBranches, isTokenizedColorFnExpr, hasUntokenizedColorFnExpr, findSvgBlockRanges, stripComments, getJsNonCodeSpans, maskCssNonColorHashes, extractTailwindClassAnalysis, countStyleColorsUnwaived, collectWaivedReflexLines };\n";
       writeFileSync(r9LibPath, r9LibSrc);
       const r9Lib = await import(pathToFileURL(r9LibPath).href);
 
@@ -7360,6 +7360,316 @@ export const Logo = () => (
         const r914CtrlBad = runR9File("c914-ctrl-bad", "RealLinkBad.tsx", 'export const C = () => (<Link>(a): bar<span style={{ color: "#ff00aa" }} /></Link>);\n');
         assert.equal(r914CtrlBad.status, 1, "C9-14 control: live violation inside real <Link> still flags");
         assert.match(r914CtrlBad.stdout, /styleColors=1\b/);
+      }
+
+      // Round 10 regressions, clean controls & performance assertions (C10-01..C10-06, C10-09, C10-10)
+      {
+        const bt = String.fromCharCode(96);
+
+        // C10-01: O(N) iterative workstack for nested color-mix / color fns (depth 65 & 3000, fail-closed, CSS + Tailwind)
+        {
+          const mix65Bad = "color-mix(in oklch, var(--a), ".repeat(65) + "rgb(255, 0, 0)" + ")".repeat(65);
+          const mix3kBad = "color-mix(in oklch, var(--a), ".repeat(3000) + "rgb(255, 0, 0)" + ")".repeat(3000);
+          const mix3kOk = "color-mix(in oklch, var(--a), ".repeat(3000) + "var(--b)" + ")".repeat(3000);
+          const twMix65Bad = mix65Bad.replace(/ /g, "_");
+          const twMix3kBad = mix3kBad.replace(/ /g, "_");
+          const twMix3kOk = mix3kOk.replace(/ /g, "_");
+
+          const t01 = performance.now();
+          assert.equal(r9Lib.isTokenizedColorFnExpr(mix65Bad), false, "C10-01: depth-65 untokenized color-mix must return false");
+          assert.equal(r9Lib.hasUntokenizedColorFnExpr(mix65Bad), true, "C10-01: depth-65 untokenized color-mix must flag untokenized");
+          assert.equal(r9Lib.isTokenizedColorFnExpr(mix3kBad), false, "C10-01: depth-3000 untokenized color-mix must return false");
+          assert.equal(r9Lib.hasUntokenizedColorFnExpr(mix3kBad), true, "C10-01: depth-3000 untokenized color-mix must flag untokenized");
+          assert.equal(r9Lib.isTokenizedColorFnExpr(mix3kOk), true, "C10-01 control: depth-3000 tokenized color-mix must return true");
+          assert.equal(r9Lib.hasUntokenizedColorFnExpr(mix3kOk), false, "C10-01 control: depth-3000 tokenized color-mix must not flag untokenized");
+          const dt01 = performance.now() - t01;
+          assert.ok(dt01 <= 5000, `C10-01: in-process nested color-mix checks took ${dt01.toFixed(1)}ms (> 5000ms)`);
+
+          const r1001Css65 = runR9File("c1001-css65", "Mix65Bad.css", `.bad { color: ${mix65Bad}; }\n`);
+          assert.equal(r1001Css65.status, 1, "C10-01: depth-65 CSS color-mix with rgb() must flag styleColors=1");
+          assert.match(r1001Css65.stdout, /styleColors=1\b/);
+          assert.ok(r1001Css65.dt <= 15000, `C10-01 css65 took ${r1001Css65.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1001Css3k = runR9File("c1001-css3k", "Mix3kBad.css", `.bad { color: ${mix3kBad}; }\n`);
+          assert.equal(r1001Css3k.status, 1, `C10-01: depth-3000 CSS color-mix with rgb() must flag styleColors=1: ${r1001Css3k.stderr}`);
+          assert.match(r1001Css3k.stdout, /styleColors=1\b/);
+          assert.ok(!/RangeError/i.test(r1001Css3k.stderr || ""), `C10-01 css3k RangeError: ${r1001Css3k.stderr}`);
+          assert.ok(r1001Css3k.dt <= 15000, `C10-01 css3k took ${r1001Css3k.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1001Tw65 = runR9File("c1001-tw65", "TwMix65Bad.tsx", `export const A = () => <div className="bg-[${twMix65Bad}]" />;\n`);
+          assert.equal(r1001Tw65.status, 1, "C10-01: depth-65 Tailwind color-mix with rgb() must flag twArbitrary=1");
+          assert.match(r1001Tw65.stdout, /twArbitrary=1\b/);
+          assert.ok(r1001Tw65.dt <= 15000, `C10-01 tw65 took ${r1001Tw65.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1001Tw3k = runR9File("c1001-tw3k", "TwMix3kBad.tsx", `export const B = () => <div className="bg-[${twMix3kBad}]" />;\n`);
+          assert.equal(r1001Tw3k.status, 1, `C10-01: depth-3000 Tailwind color-mix with rgb() must flag twArbitrary=1: ${r1001Tw3k.stderr}`);
+          assert.match(r1001Tw3k.stdout, /twArbitrary=1\b/);
+          assert.ok(!/RangeError/i.test(r1001Tw3k.stderr || ""), `C10-01 tw3k RangeError: ${r1001Tw3k.stderr}`);
+          assert.ok(r1001Tw3k.dt <= 15000, `C10-01 tw3k took ${r1001Tw3k.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1001CtrlCss = runR9File("c1001-ctrl-css", "Mix3kOk.css", `.ok { color: ${mix3kOk}; }\n`);
+          assert.equal(r1001CtrlCss.status, 0, `C10-01 control: depth-3000 all-tokenized CSS must pass: ${r1001CtrlCss.stdout} ${r1001CtrlCss.stderr}`);
+          assert.ok(r1001CtrlCss.dt <= 15000, `C10-01 ctrl css took ${r1001CtrlCss.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1001CtrlTw = runR9File("c1001-ctrl-tw", "TwMix3kOk.tsx", `export const C = () => <div className="bg-[${twMix3kOk}]" />;\n`);
+          assert.equal(r1001CtrlTw.status, 0, `C10-01 control: depth-3000 all-tokenized Tailwind must pass: ${r1001CtrlTw.stdout} ${r1001CtrlTw.stderr}`);
+          assert.ok(r1001CtrlTw.dt <= 15000, `C10-01 ctrl tw took ${r1001CtrlTw.dt.toFixed(1)}ms (> 15000ms)`);
+        }
+
+        // C10-02: findBalancedDelimEnd cache integrity when JSX { ... } discards unclosed ( / [
+        {
+          const pad = "x".repeat(260);
+          const sParen = pad + "foo(<div>{ (1 }</div>)";
+          const pOpen = sParen.indexOf("(");
+          const sBrack = pad + "foo[<div>{ [1 }</div>]";
+          const bOpen = sBrack.indexOf("[");
+          const sNested = pad + "foo( (<div>{ (1 }</div>) )";
+          const nOpen = sNested.indexOf("(");
+
+          const t02 = performance.now();
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen, pOpen, "(", ")", true), -1, "C10-02: call 1 unclosed JSX '(' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen, pOpen, "(", ")", true), -1, "C10-02: call 2 cached unclosed JSX '(' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen, pOpen, "(", ")", true), -1, "C10-02: call 3 cached unclosed JSX '(' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParen + " ", pOpen, "(", ")", true), -1, "C10-02: uncached unclosed JSX '(' must match cached -1");
+
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bOpen, "[", "]", true), -1, "C10-02: call 1 unclosed JSX '[' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrack, bOpen, "[", "]", true), -1, "C10-02: call 2 cached unclosed JSX '[' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrack + " ", bOpen, "[", "]", true), -1, "C10-02: uncached unclosed JSX '[' must match cached -1");
+
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested, nOpen, "(", ")", true), -1, "C10-02: call 1 nested unclosed JSX '(' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested, nOpen, "(", ")", true), -1, "C10-02: call 2 cached nested unclosed JSX '(' must return -1");
+          assert.equal(r9Lib.findBalancedDelimEnd(sNested + " ", nOpen, "(", ")", true), -1, "C10-02: uncached nested unclosed JSX '(' must return -1");
+
+          const sParenOk = pad + "foo(<div>{ (1) }</div>)";
+          const sBrackOk = pad + "foo[<div>{ [1] }</div>]";
+          assert.equal(r9Lib.findBalancedDelimEnd(sParenOk, sParenOk.indexOf("("), "(", ")", true), sParenOk.length - 1, "C10-02 control: balanced JSX '(' call 1 closes cleanly");
+          assert.equal(r9Lib.findBalancedDelimEnd(sParenOk, sParenOk.indexOf("("), "(", ")", true), sParenOk.length - 1, "C10-02 control: balanced JSX '(' call 2 cached closes cleanly");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrackOk, sBrackOk.indexOf("["), "[", "]", true), sBrackOk.length - 1, "C10-02 control: balanced JSX '[' call 1 closes cleanly");
+          assert.equal(r9Lib.findBalancedDelimEnd(sBrackOk, sBrackOk.indexOf("["), "[", "]", true), sBrackOk.length - 1, "C10-02 control: balanced JSX '[' call 2 cached closes cleanly");
+          const dt02 = performance.now() - t02;
+          assert.ok(dt02 <= 5000, `C10-02: in-process checks took ${dt02.toFixed(1)}ms (> 5000ms)`);
+
+          const r1002CtrlOk = runR9File("c1002-ctrl-ok", "BalJsxOk.tsx", "export const C = () => <div a={fn(<div>{ (1) }</div>)} />;\n");
+          assert.equal(r1002CtrlOk.status, 0, "C10-02 control: clean balanced JSX expr passes");
+          assert.ok(r1002CtrlOk.dt <= 15000, `C10-02 ctrl ok took ${r1002CtrlOk.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1002CtrlBad = runR9File("c1002-ctrl-bad", "BalJsxBad.tsx", 'export const D = () => <div a={fn(<div>{ (1) }</div>)} style={{ color: "#ff00aa" }} />;\n');
+          assert.equal(r1002CtrlBad.status, 1, "C10-02 control: style color alongside balanced JSX expr still flags");
+          assert.match(r1002CtrlBad.stdout, /styleColors=1\b/);
+        }
+
+        // C10-03: iterative extractJsStringChunks / scanTpl preserves depth 129 and depth 6000 nested ${...}
+        {
+          const deep129Bad = `${bt}\${`.repeat(129) + '"bg-[#ff00aa]"' + `}${bt}`.repeat(129);
+          const deep6kBad = `${bt}\${`.repeat(6000) + '"bg-[#ff00aa]"' + `}${bt}`.repeat(6000);
+          const deep6kClean = `${bt}\${`.repeat(6000) + '"p-1"' + `}${bt}`.repeat(6000);
+
+          const t03 = performance.now();
+          const ch129 = r9Lib.extractJsStringChunks(deep129Bad, false, null, false, { allowJsx: true });
+          const ch6k = r9Lib.extractJsStringChunks(deep6kBad, false, null, false, { allowJsx: true });
+          const ch6kOk = r9Lib.extractJsStringChunks(deep6kClean, false, null, false, { allowJsx: true });
+          const dt03 = performance.now() - t03;
+          assert.ok(ch129.some((c) => c.text === "bg-[#ff00aa]"), "C10-03: depth-129 nested template must extract inner class");
+          assert.ok(ch6k.some((c) => c.text === "bg-[#ff00aa]"), "C10-03: depth-6000 nested template must extract inner class");
+          assert.ok(ch6kOk.some((c) => c.text === "p-1") && !ch6kOk.some((c) => c.text.includes("#ff00aa")), "C10-03 control: depth-6000 clean template extracts p-1");
+          assert.ok(dt03 <= 5000, `C10-03: in-process 129+6000 nested templates took ${dt03.toFixed(1)}ms (> 5000ms)`);
+
+          const r1003Bad129 = runR9File("c1003-129", "DeepTpl129Bad.tsx", `export const a = cn(${deep129Bad});\n`);
+          assert.equal(r1003Bad129.status, 1, `C10-03: depth-129 nested template with bg-[#ff00aa] must flag twArbitrary=1: ${r1003Bad129.stderr}`);
+          assert.match(r1003Bad129.stdout, /twArbitrary=1\b/);
+          assert.ok(r1003Bad129.dt <= 15000, `C10-03 129 child took ${r1003Bad129.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1003Bad6k = runR9File("c1003-6k", "DeepTpl6kBad.tsx", `export const b = cn(${deep6kBad});\n`);
+          assert.equal(r1003Bad6k.status, 1, `C10-03: depth-6000 nested template with bg-[#ff00aa] must flag twArbitrary=1: ${r1003Bad6k.stderr}`);
+          assert.match(r1003Bad6k.stdout, /twArbitrary=1\b/);
+          assert.ok(!/RangeError/i.test(r1003Bad6k.stderr || ""), `C10-03 6k RangeError: ${r1003Bad6k.stderr}`);
+          assert.ok(r1003Bad6k.dt <= 15000, `C10-03 6k child took ${r1003Bad6k.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1003Ctrl = runR9File("c1003-ctrl", "DeepTpl6kCtrlClean.tsx", `export const ok = cn(${deep6kClean});\n`);
+          assert.equal(r1003Ctrl.status, 0, `C10-03 control: depth-6000 clean template must pass: ${r1003Ctrl.stdout} ${r1003Ctrl.stderr}`);
+          assert.ok(r1003Ctrl.dt <= 15000, `C10-03 ctrl child took ${r1003Ctrl.dt.toFixed(1)}ms (> 15000ms)`);
+        }
+
+        // C10-04: O(N) unclosed <!-- / .vue {{ inside <svg>, and aborting scanOpenSvgEnd on unquoted <
+        {
+          const svgHtmlCmt16k = "<svg>\n" + "<!-- ".repeat(16000);
+          const svgVueMust16k = "<template><svg>\n" + "{{ ".repeat(16000);
+          const unclosedSvgDiv = '<svg a\n<div style={{ color: "#ff00aa" }} />\n';
+
+          const t04 = performance.now();
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgHtmlCmt16k, false, ".tsx"), [], "C10-04: unclosed <!-- inside <svg> returns []");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(svgVueMust16k, true, ".vue"), [], "C10-04: unclosed {{ inside .vue <svg> returns []");
+          assert.deepEqual(r9Lib.findSvgBlockRanges(unclosedSvgDiv, false, ".tsx"), [], "C10-04: unquoted <div breaks <svg a open tag without range");
+          const dt04 = performance.now() - t04;
+          assert.ok(dt04 <= 5000, `C10-04: in-process 16k <!-- + {{ scans took ${dt04.toFixed(1)}ms (> 5000ms)`);
+
+          const r1004Html = runR9File("c1004-cmt", "SvgHtmlCmt16k.tsx", svgHtmlCmt16k);
+          assert.equal(r1004Html.status, 0, `C10-04 16k <!-- failed: ${r1004Html.stderr}`);
+          assert.ok(r1004Html.dt <= 15000, `C10-04 16k <!-- child took ${r1004Html.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1004VueMust = runR9File("c1004-must", "SvgVueMust16k.vue", svgVueMust16k);
+          assert.equal(r1004VueMust.status, 0, `C10-04 16k .vue {{ failed: ${r1004VueMust.stderr}`);
+          assert.ok(r1004VueMust.dt <= 15000, `C10-04 16k .vue {{ child took ${r1004VueMust.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1004AbortJsx = runR9File("c1004-abort-jsx", "SvgAbortDiv.tsx", 'export const X = () => <div><svg a\n<div style={{ color: "#ff00aa" }} /></div>;\n');
+          assert.equal(r1004AbortJsx.status, 1, `C10-04: <svg a before <div style=...> in TSX must flag styleColors=1: ${r1004AbortJsx.stdout}`);
+          assert.match(r1004AbortJsx.stdout, /styleColors=1\b.*\bsvgColors=0\b/);
+
+          const r1004AbortAttr = runR9File("c1004-abort-attr", "SvgAbortAttrDiv.tsx", 'export const X = () => <svg a={1}\n<div style={{ color: "#ff00aa" }} />;\n');
+          assert.equal(r1004AbortAttr.status, 1, `C10-04: <svg a={1} before <div style=...> must flag styleColors=1: ${r1004AbortAttr.stdout}`);
+          assert.match(r1004AbortAttr.stdout, /styleColors=1\b.*\bsvgColors=0\b/);
+
+          const r1004AbortVue = runR9File("c1004-abort-vue", "SvgAbortDiv.vue", '<template><svg a\n<div style="color: #ff00aa" /></template>\n');
+          assert.equal(r1004AbortVue.status, 1, `C10-04: <svg a before <div style=...> in Vue must flag styleColors=1: ${r1004AbortVue.stdout}`);
+          assert.match(r1004AbortVue.stdout, /styleColors=1\b.*\bsvgColors=0\b/);
+
+          const r1004Ctrl = runR9File("c1004-ctrl", "SvgQuotedLt.tsx", 'export const S = () => <svg data-x="<" a={1 < 2}><path fill="#112233" /></svg>;\n');
+          assert.equal(r1004Ctrl.status, 0, "C10-04 control: quoted '<' and expr '<' inside valid <svg> must stay SVG");
+          assert.match(r1004Ctrl.stdout, /styleColors=0 \(max 0\).*svgColors=1/);
+        }
+
+        // C10-05: stripComments O(N) on 'tis / '90s apostrophes & keyof keyword before quote
+        {
+          const tis16k = "'tis ".repeat(16000) + "\n";
+          const ninetiesLine16k = "<div>{'90s " + "foo ".repeat(16000) + "}</div>\n";
+          const ninetiesMulti = "<div>{'90s bar}</div>\n".repeat(4000);
+
+          const t05 = performance.now();
+          assert.equal(r9Lib.stripComments(tis16k, false, true, true, true), tis16k, "C10-05: 16k 'tis preserved");
+          assert.equal(r9Lib.stripComments(ninetiesLine16k, false, true, true, true), ninetiesLine16k, "C10-05: 16k {'90s ...} preserved");
+          assert.equal(r9Lib.stripComments(ninetiesMulti, false, true, true, true), ninetiesMulti, "C10-05: multi-line {'90s bar} preserved");
+          const dt05 = performance.now() - t05;
+          assert.ok(dt05 <= 5000, `C10-05: in-process 16k apostrophes took ${dt05.toFixed(1)}ms (> 5000ms)`);
+
+          const r1005Tis = runR9File("c1005-tis", "Tis16k.tsx", tis16k);
+          assert.equal(r1005Tis.status, 0);
+          assert.ok(r1005Tis.dt <= 15000, `C10-05 'tis child took ${r1005Tis.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1005Nineties = runR9File("c1005-90s", "Nineties16k.tsx", ninetiesLine16k);
+          assert.equal(r1005Nineties.status, 0);
+          assert.ok(r1005Nineties.dt <= 15000, `C10-05 '90s child took ${r1005Nineties.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1005KeyofBad = runR9File("c1005-keyof-bad", "KeyofBad.tsx", 'type T = keyof\'a\'; const bad = <div style={{ color: "#ff00aa" }} />; const z = \'1\';\n');
+          assert.equal(r1005KeyofBad.status, 1, `C10-05: keyof'a' must close string before JSX div: ${r1005KeyofBad.stdout}`);
+          assert.match(r1005KeyofBad.stdout, /styleColors=1\b/);
+
+          const r1005KeyofCtrl = runR9File("c1005-keyof-ctrl", "KeyofOk.tsx", 'type T = keyof\'a\'; const ok = <div style={{ color: "var(--c)" }} />; const z = \'1\';\n');
+          assert.equal(r1005KeyofCtrl.status, 0, `C10-05 control: keyof'a' with tokenized color must pass: ${r1005KeyofCtrl.stdout}`);
+        }
+
+        // C10-06: O(N) getJsNonCodeSpans on unclosed ` ${ x 16k & skipping JSX prose backticks
+        {
+          const unclosedTpl16k = "interface Fn { <Link>(a): string; }\n" + `${bt} \${ `.repeat(16000);
+          const t06 = performance.now();
+          const spans06 = r9Lib.getJsNonCodeSpans(unclosedTpl16k);
+          const dt06 = performance.now() - t06;
+          assert.ok(spans06 && dt06 <= 5000, `C10-06: in-process 16k unclosed \` \${ took ${dt06.toFixed(1)}ms (> 5000ms)`);
+
+          const r1006Tpl16k = runR9File("c1006-tpl16k", "UnclosedTpl16k.tsx", unclosedTpl16k);
+          assert.equal(r1006Tpl16k.status, 0, `C10-06 16k unclosed template failed: ${r1006Tpl16k.stderr}`);
+          assert.ok(r1006Tpl16k.dt <= 15000, `C10-06 16k child took ${r1006Tpl16k.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const jsxProseClean =
+            "<div>Use " + bt + "code</div>;\n" +
+            "interface Fn { <Link>(a, b): string; }\n" +
+            '/* <div style={{ color: "#ff00aa" }} /> */\n' +
+            "const s = " + bt + "</Link>" + bt + ";\n";
+          const r1006Clean = runR9File("c1006-prose-clean", "JsxProseBtClean.tsx", jsxProseClean);
+          assert.equal(r1006Clean.status, 0, `C10-06: JSX prose backtick must not pair across statements to uncomment violation: ${r1006Clean.stdout}`);
+
+          const jsxProseBadCtrl =
+            "<div>Use " + bt + "code</div>;\n" +
+            "interface Fn { <Link>(a, b): string; }\n" +
+            '<div style={{ color: "#ff00aa" }} />\n' +
+            "const s = " + bt + "</Link>" + bt + ";\n";
+          const r1006Ctrl = runR9File("c1006-prose-ctrl", "JsxProseBtBadCtrl.tsx", jsxProseBadCtrl);
+          assert.equal(r1006Ctrl.status, 1, "C10-06 control: live un-commented JSX violation after JSX prose backtick must flag");
+          assert.match(r1006Ctrl.stdout, /styleColors=1\b/);
+        }
+
+        // C10-09: extractJsValueBranches emits unsplit tail / truncated flag at MAX_BRANCHES on 17k ternaries
+        {
+          const tern17kBad = "a ? 'var(--a)' :\n".repeat(17000) + "'#ff00aa'";
+          const tern17kClean = "a ? 'var(--a)' :\n".repeat(17000) + "'var(--b)'";
+
+          const t09 = performance.now();
+          const brBad = r9Lib.extractJsValueBranches(tern17kBad, true);
+          const brClean = r9Lib.extractJsValueBranches(tern17kClean, true);
+          const dt09 = performance.now() - t09;
+          assert.equal(brBad.truncated, true, "C10-09: 17k ternaries must mark truncated=true");
+          assert.ok(brBad.branches.some((b) => String((b && (b.text || b.rawText)) || b || "").includes("#ff00aa")), "C10-09: 17k ternaries must keep trailing '#ff00aa' branch");
+          assert.equal(brClean.truncated, true, "C10-09 control: 17k clean ternaries marks truncated=true");
+          assert.ok(dt09 <= 5000, `C10-09: in-process 17k ternaries took ${dt09.toFixed(1)}ms (> 5000ms)`);
+
+          const r1009TplBad = runR9File("c1009-tpl-bad", "Tern17kBad.tsx", `export const B = styled.div\`color: \${${tern17kBad}}\`;\n`);
+          assert.equal(r1009TplBad.status, 1, "C10-09: 17001st '#ff00aa' branch in styled.div template must flag styleColors=1");
+          assert.match(r1009TplBad.stdout, /styleColors=1\b/);
+          assert.ok(r1009TplBad.dt <= 15000, `C10-09 tpl bad child took ${r1009TplBad.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1009CatBad = runR9File("c1009-cat-bad", "Tern17kCatBad.tsx", `export const C = styled.div("color: " + (${tern17kBad}));\n`);
+          assert.equal(r1009CatBad.status, 1, "C10-09: 17001st '#ff00aa' branch in concatenated style expr must flag styleColors=1");
+          assert.match(r1009CatBad.stdout, /styleColors=1\b/);
+          assert.ok(r1009CatBad.dt <= 15000, `C10-09 concat bad child took ${r1009CatBad.dt.toFixed(1)}ms (> 15000ms)`);
+
+          const r1009Ctrl = runR9File("c1009-ctrl", "Tern17kClean.tsx", `export const Ok = styled.div\`color: \${${tern17kClean}}\`;\n`);
+          assert.equal(r1009Ctrl.status, 0, `C10-09 control: 17k tokenized ternaries must pass: ${r1009Ctrl.stdout}`);
+          assert.ok(r1009Ctrl.dt <= 15000, `C10-09 ctrl child took ${r1009Ctrl.dt.toFixed(1)}ms (> 15000ms)`);
+        }
+
+        // C10-10: scanCvaClassExpr mapLineDelta maps seg0 on line 2 (0 newlines before multiline JSX) to line 2 (not seg1.baseLine=4)
+        {
+          const cvaLine2ZeroNlWaived =
+            "export const btn = cva(\n" +
+            '  ["bg-[#ff00aa]", /* dsaf-ignore dsaf/tailwind-arbitrary -- waived line 2 */ <div>\n' +
+            "    multiline\n" +
+            '  </div>, "p-1"]\n' +
+            ");\n";
+          const twRes10a = r9Lib.extractTailwindClassAnalysis(cvaLine2ZeroNlWaived, [], false, ".tsx", []);
+          const badChunkA = twRes10a.twChunks.find((c) => c.text.includes("bg-[#ff00aa]"));
+          assert.ok(badChunkA && badChunkA.baseLine === 2, `C10-10: zero-nl seg0 before multiline JSX must map to baseLine=2 (got ${badChunkA && badChunkA.baseLine})`);
+
+          const r1010ZeroNlWaived = runR9File("c1010-zeronl-waived", "CvaZeroNlLine2Waived.tsx", cvaLine2ZeroNlWaived);
+          assert.equal(r1010ZeroNlWaived.status, 0, `C10-10: line-2 dsaf-ignore must waive zero-nl line-2 seg0 before multiline JSX (seg1=4): ${r1010ZeroNlWaived.stdout}`);
+
+          const cvaLine2Waived =
+            "export const btn = cva([\n" +
+            '  "bg-[#ff00aa]", // dsaf-ignore dsaf/tailwind-arbitrary -- waived line 2\n' +
+            "  <div>\n" +
+            "    multiline\n" +
+            "  </div>,\n" +
+            '  "p-1",\n' +
+            "]);\n";
+          const twRes10 = r9Lib.extractTailwindClassAnalysis(cvaLine2Waived, [], false, ".tsx", []);
+          const badChunk = twRes10.twChunks.find((c) => c.text.includes("bg-[#ff00aa]"));
+          assert.ok(badChunk && badChunk.baseLine === 2, `C10-10: seg0 before multiline JSX must map to baseLine=2 (got ${badChunk && badChunk.baseLine})`);
+
+          const r1010Waived = runR9File("c1010-waived", "CvaLine2Waived.tsx", cvaLine2Waived);
+          assert.equal(r1010Waived.status, 0, `C10-10: line-2 dsaf-ignore must waive line-2 seg0: ${r1010Waived.stdout}`);
+
+          const cvaWrongLine4Waiver =
+            "export const btn = cva(\n" +
+            '  ["bg-[#ff00aa]", <div>\n' +
+            "    multiline\n" +
+            '  </div>, "p-1"] // dsaf-ignore dsaf/tailwind-arbitrary -- wrong line 4\n' +
+            ");\n";
+          const r1010CtrlWrong = runR9File("c1010-ctrl-wrong", "CvaWrongLine4Waiver.tsx", cvaWrongLine4Waiver);
+          assert.equal(r1010CtrlWrong.status, 1, "C10-10 control: line-4 dsaf-ignore must NOT waive line-2 bg-[#ff00aa]");
+          assert.match(r1010CtrlWrong.stdout, /twArbitrary=1\b/);
+
+          const cvaSplitLine2And4 =
+            "export const btn = cva({\n" +
+            '  base: ["bg-[#ff00aa]", /* dsaf-ignore dsaf/tailwind-arbitrary -- waived line 2 */ <div>\n' +
+            "    multiline\n" +
+            '  </div>, "text-[#112233]"],\n' +
+            "});\n";
+          const twRes10Split = r9Lib.extractTailwindClassAnalysis(cvaSplitLine2And4, [], false, ".tsx", []);
+          const c2 = twRes10Split.twChunks.find((c) => c.text.includes("bg-[#ff00aa]"));
+          const c4 = twRes10Split.twChunks.find((c) => c.text.includes("text-[#112233]"));
+          assert.ok(c2 && c2.baseLine === 2 && c4 && c4.baseLine === 4, `C10-10 split segments must map to lines 2 and 4 (got ${c2 && c2.baseLine}, ${c4 && c4.baseLine})`);
+          const r1010Split = runR9File("c1010-split", "CvaSplit2And4.tsx", cvaSplitLine2And4);
+          assert.equal(r1010Split.status, 1, "C10-10 control: line-2 waiver waives line 2 only while unwaived line-4 class flags twArbitrary=1");
+          assert.match(r1010Split.stdout, /twArbitrary=1\b/);
+        }
       }
     }
 

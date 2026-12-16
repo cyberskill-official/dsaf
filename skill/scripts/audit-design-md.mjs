@@ -73,11 +73,31 @@ function compositeOver(fgRgba, bgRgba) {
   ];
 }
 
-const isYamlQuoteStart = (str, idx) => idx === 0 || /[\s:,\[{]/.test(str[idx - 1]);
+function isYamlQuoteStart(str, idx, opts = {}) {
+  const allowLineStart = opts.allowLineStart !== false;
+  const inFlow = Boolean(opts.inFlow);
+  const mapColonIdx = typeof opts.mapColonIdx === "number" ? opts.mapColonIdx : -1;
+  let p = idx - 1;
+  while (p >= 0 && (str[p] === " " || str[p] === "\t")) p--;
+  if (p < 0) return allowLineStart;
+  const prev = str[p];
+  if (prev === ":") {
+    if (inFlow) return true;
+    return p === mapColonIdx && (p + 1 < idx || (p > 0 && (str[p - 1] === '"' || str[p - 1] === "'")));
+  }
+  if (prev === "-") {
+    if (inFlow || p + 1 >= idx) return false;
+    return /^(?:[ \t]*-[ \t]+)*[ \t]*$/.test(str.slice(0, p));
+  }
+  if (inFlow && (prev === "," || prev === "[" || prev === "{")) return true;
+  return false;
+}
 
-function stripYamlTrailingComment(raw, initialQuote = null) {
+function stripYamlTrailingComment(raw, initialQuote = null, initialCanStartQuote = true, initialFlowDepth = 0) {
   const s = String(raw || "");
   let quote = initialQuote;
+  let flowDepth = initialFlowDepth;
+  let mapColonIdx = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
@@ -92,8 +112,28 @@ function stripYamlTrailingComment(raw, initialQuote = null) {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && isYamlQuoteStart(s, i)) {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(s, i, { allowLineStart: initialCanStartQuote, inFlow: flowDepth > 0, mapColonIdx })) {
       quote = ch;
+      continue;
+    }
+    if (
+      (ch === "[" || ch === "{") &&
+      (flowDepth > 0 || isYamlQuoteStart(s, i, { allowLineStart: initialCanStartQuote, inFlow: false, mapColonIdx }))
+    ) {
+      flowDepth++;
+      continue;
+    }
+    if ((ch === "]" || ch === "}") && flowDepth > 0) {
+      flowDepth--;
+      continue;
+    }
+    if (
+      ch === ":" &&
+      flowDepth === 0 &&
+      mapColonIdx === -1 &&
+      (i + 1 === s.length || /\s/.test(s[i + 1]) || (i > 0 && (s[i - 1] === '"' || s[i - 1] === "'")))
+    ) {
+      mapColonIdx = i;
       continue;
     }
     if (ch === "#") {
@@ -147,7 +187,7 @@ function splitYamlTopLevel(str, sepChar = ",") {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, i)) {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, i, { allowLineStart: true, inFlow: true })) {
       quote = ch;
       cur += ch;
     } else if (ch === "{" || ch === "[") {
@@ -184,7 +224,7 @@ function findYamlColonIndex(line) {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && isYamlQuoteStart(line, i)) {
+    if ((ch === '"' || ch === "'") && isYamlQuoteStart(line, i, { allowLineStart: true, inFlow: depth > 0 })) {
       quote = ch;
     } else if (ch === "{" || ch === "[") {
       depth++;
@@ -272,14 +312,19 @@ function parseYamlLines(lines, startLineOffset = 2) {
         if (ch === state.q) state.q = null;
         continue;
       }
-      if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, k)) state.q = ch;
+      if ((ch === '"' || ch === "'") && isYamlQuoteStart(str, k, { allowLineStart: state.canStartQuote, inFlow: state.depth > 0 })) state.q = ch;
       else if (ch === "[" || ch === "{") state.depth++;
       else if (ch === "]" || ch === "}") state.depth--;
+    }
+    if (!state.q) {
+      const t = str.trimEnd();
+      const last = t.length > 0 ? t[t.length - 1] : "";
+      state.canStartQuote = last === "," || last === "[" || last === "{" || last === ":";
     }
   }
 
   const entries = [];
-  const flowState = { q: null, depth: 0 };
+  const flowState = { q: null, depth: 0, canStartQuote: true };
   let blockParentIndent = null;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
@@ -294,7 +339,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
       }
       blockParentIndent = null;
     }
-    const clean = stripYamlTrailingComment(raw, flowState.depth > 0 ? flowState.q : null);
+    const clean = stripYamlTrailingComment(raw, flowState.depth > 0 ? flowState.q : null, flowState.depth > 0 ? flowState.canStartQuote : true, flowState.depth);
     const trimmed = clean.trim();
     if (flowState.depth > 0) {
       if (!trimmed) continue;
@@ -303,6 +348,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
       if (flowState.depth <= 0) {
         flowState.q = null;
         flowState.depth = 0;
+        flowState.canStartQuote = true;
       }
       continue;
     }
@@ -323,10 +369,12 @@ function parseYamlLines(lines, startLineOffset = 2) {
     } else if (afterVal.startsWith("[") || afterVal.startsWith("{")) {
       flowState.q = null;
       flowState.depth = 0;
+      flowState.canStartQuote = true;
       advanceFlowState(afterVal, flowState);
       if (flowState.depth <= 0) {
         flowState.q = null;
         flowState.depth = 0;
+        flowState.canStartQuote = true;
       }
     }
   }
@@ -344,7 +392,7 @@ function parseYamlLines(lines, startLineOffset = 2) {
     if (!firstTrimmed.startsWith("[") && !firstTrimmed.startsWith("{")) {
       return { val: valRaw, nextIdx: idx + 1 };
     }
-    const state = { q: null, depth: 0 };
+    const state = { q: null, depth: 0, canStartQuote: true };
     advanceFlowState(firstTrimmed, state);
     if (state.depth <= 0) {
       return { val: valRaw, nextIdx: idx + 1 };
@@ -1462,11 +1510,41 @@ export function isDtcgDimensionObject(val) {
   );
 }
 
+const DTCG_UNPREFIXED_META_KEYS = new Set([
+  "$type",
+  "type",
+  "$description",
+  "description",
+  "desc",
+  "notes",
+  "comment",
+  "usage",
+  "label",
+  "name",
+  "role",
+  "deprecated",
+  "$deprecated",
+  "$extensions",
+  "extensions",
+  "aliases",
+]);
+
+function isUnprefixedDtcgLeafCandidate(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || hasOwn(obj, "$value") || !hasOwn(obj, "value")) {
+    return false;
+  }
+  if (isDtcgDimensionObject(obj)) return true;
+  for (const k of Object.keys(obj)) {
+    if (k !== "value" && !DTCG_UNPREFIXED_META_KEYS.has(k)) return false;
+  }
+  return true;
+}
+
 export function isDtcgLeaf(val) {
   if (!val || typeof val !== "object" || Array.isArray(val)) return false;
   if (isDtcgColorObject(val) || isDtcgDimensionObject(val)) return true;
   if (hasOwn(val, "$value")) return true;
-  if (hasOwn(val, "value")) {
+  if (isUnprefixedDtcgLeafCandidate(val)) {
     const cand = val.value;
     if (
       cand === null ||
@@ -1474,7 +1552,7 @@ export function isDtcgLeaf(val) {
       isDtcgColorObject(cand) ||
       isDtcgDimensionObject(cand) ||
       hasOwn(cand, "$value") ||
-      hasOwn(cand, "value")
+      isUnprefixedDtcgLeafCandidate(cand)
     ) {
       return true;
     }
@@ -1493,7 +1571,7 @@ export function unwrapDtcgLeaf(val) {
       continue;
     }
     if (isDtcgDimensionObject(cur)) break;
-    if (hasOwn(cur, "value")) {
+    if (isUnprefixedDtcgLeafCandidate(cur)) {
       const cand = cur.value;
       if (
         cand === null ||
@@ -1501,7 +1579,7 @@ export function unwrapDtcgLeaf(val) {
         isDtcgColorObject(cand) ||
         isDtcgDimensionObject(cand) ||
         hasOwn(cand, "$value") ||
-        hasOwn(cand, "value")
+        isUnprefixedDtcgLeafCandidate(cand)
       ) {
         suffix += ".value";
         cur = cand;
@@ -1528,12 +1606,13 @@ export function dtcgColorObjectToCssString(val) {
   const comps = Array.isArray(val.components) ? val.components : [];
   if (comps.length !== 3) return null;
   const fmtComp = (c) => (c === "none" ? "none" : String(c));
+  const fmtPct = (c) => (c === "none" ? "none" : `${c}%`);
   const alphaSuffix = alpha < 0.999999 ? ` / ${alpha}` : "";
   if (cs === "oklch" || cs === "oklab" || cs === "lab" || cs === "lch") {
     return `${cs}(${fmtComp(comps[0])} ${fmtComp(comps[1])} ${fmtComp(comps[2])}${alphaSuffix})`;
   }
   if (cs === "hsl" || cs === "hwb") {
-    return `${cs}(${fmtComp(comps[0])} ${fmtComp(comps[1])}% ${fmtComp(comps[2])}%${alphaSuffix})`;
+    return `${cs}(${fmtComp(comps[0])} ${fmtPct(comps[1])} ${fmtPct(comps[2])}${alphaSuffix})`;
   }
   const cssSpace =
     cs === "srgb-linear" ||
@@ -2642,9 +2721,11 @@ export function fixSectionOrder(markdownText) {
     const fm = /^(`{3,}|~{3,})/.exec(tr);
     if (fm) {
       if (!inFence) {
-        inFence = true;
-        fenceCh = fm[1][0];
-        fenceLen = fm[1].length;
+        if (!fm[1].startsWith("`") || !tr.slice(fm[1].length).includes("`")) {
+          inFence = true;
+          fenceCh = fm[1][0];
+          fenceLen = fm[1].length;
+        }
       } else if (fm[1][0] === fenceCh && fm[1].length >= fenceLen && tr.slice(fm[1].length).trim() === "") {
         inFence = false;
         fenceCh = "";
@@ -3570,9 +3651,11 @@ async function runSelfTest() {
     checkSectionOrder,
     DESIGN_MD_VERSION,
     diffDesignMd,
+    dtcgColorObjectToCssString,
     exportDesignMd,
     fixSectionOrder,
     generateContrastVerifiedDesignMd,
+    isDtcgLeaf,
     parseDesignMd,
     readDesignMdBounded,
     renderDesignMdMarkdown,

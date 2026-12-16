@@ -42,6 +42,7 @@ export function runSelfTest({
   resolveColorRgba,
   resolveDtcgExtends,
   scanTarget,
+  splitCssTopLevel,
   splitCssTopLevelSpaces,
   tailwindConfigScales,
   tailwindConfigVarUses,
@@ -8193,6 +8194,152 @@ export function runSelfTest({
         s917Cc.uniqueDurations?.values?.includes("200ms") &&
           s917Cc.uniqueTimingFunctions?.values?.includes("ease"),
         `S9-17: animation shorthand with quoted '(' must still extract duration & timing function: ${JSON.stringify(s917Cc)}`
+      );
+
+      // Round 10 Audit Fixes: S10-08, S10-18, S10-19
+      // S10-08: tokenFixPositionVerdicts stays O(N log N) on 16k single-line & multi-line unique hexes + binary-search ignored spans
+      const s1008Hexes = Array.from({ length: 16000 }, (_, i) => `#${(0x100000 + i).toString(16)}`);
+      const s1008SingleCss = `.a { ${s1008Hexes.map((h) => `color: ${h};`).join(" ")} }\n`;
+      const s1008SingleFindings = s1008Hexes.map((h) => ({ line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
+      const tS1008Single = performance.now();
+      const s1008SingleVerdicts = tokenFixPositionVerdicts(s1008SingleCss, "single.css", s1008SingleFindings);
+      assert.ok(performance.now() - tS1008Single < 5000, "S10-08 perf: 16k single-line unique hexes must finish <= 5000ms");
+      assert.equal(s1008SingleVerdicts.size, 16000);
+      for (let i = 0; i < s1008SingleFindings.length; i += 997) {
+        const f = s1008SingleFindings[i];
+        const v = s1008SingleVerdicts.get(f);
+        assert.equal(v?.safe, true, `S10-08 single-line verdict[${i}] must be safe`);
+        assert.equal(s1008SingleCss.slice(v.start, v.end), f.tokenFix.literal);
+      }
+
+      const s1008MultiCss = `.a {\n${s1008Hexes.map((h) => `  color: ${h};`).join("\n")}\n}\n`;
+      const s1008MultiFindings = s1008Hexes.map((h, i) => ({ line: i + 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: h } }));
+      const tS1008Multi = performance.now();
+      const s1008MultiVerdicts = tokenFixPositionVerdicts(s1008MultiCss, "multi.css", s1008MultiFindings);
+      assert.ok(performance.now() - tS1008Multi < 5000, "S10-08 perf: 16k multi-line unique hexes must finish <= 5000ms");
+      assert.equal(s1008MultiVerdicts.size, 16000);
+      for (let i = 0; i < s1008MultiFindings.length; i += 997) {
+        const f = s1008MultiFindings[i];
+        const v = s1008MultiVerdicts.get(f);
+        assert.equal(v?.safe, true, `S10-08 multi-line verdict[${i}] must be safe`);
+        assert.equal(s1008MultiCss.slice(v.start, v.end), f.tokenFix.literal);
+      }
+
+      const s1008IgnoredCss = [
+        '.a { /* #ff0000 */ content: "#ff0000"; background: url(#ff0000); color: #ff0000; }',
+        '.b { --tok: #00aa00; /* #00aa00 */ }',
+        '.c { color: #112233; border-color: red; outline-color: rgb(1, 2, 3); /* #112233 red rgb(1, 2, 3) */ }',
+      ].join("\n");
+      const s1008IgnF1 = { line: 1, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } };
+      const s1008IgnF2 = { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#00aa00" } };
+      const s1008MixF1 = { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#112233" } };
+      const s1008MixF2 = { line: 3, ruleId: "dsaf/named-color", tokenFix: { literal: "red" } };
+      const s1008MixF3 = { line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "rgb(1, 2, 3)" } };
+      const s1008IgnVerdicts = tokenFixPositionVerdicts(s1008IgnoredCss, "ign.css", [s1008IgnF1, s1008IgnF2, s1008MixF1, s1008MixF2, s1008MixF3]);
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF1)?.safe, true, "S10-08 control: ignored spans skipped via binary search leaving real #ff0000");
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF1)?.start, s1008IgnoredCss.indexOf("color: #ff0000") + 7);
+      assert.equal(s1008IgnVerdicts.get(s1008IgnF2)?.safe, false, "S10-08 control: #00aa00 only in ignored spans must not pinpoint");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF1)?.safe, true, "S10-08 control: pre-indexed hex on multi-literal line");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF2)?.safe, true, "S10-08 control: pre-indexed named color on multi-literal line");
+      assert.equal(s1008IgnVerdicts.get(s1008MixF3)?.safe, true, "S10-08 control: pre-indexed function color on multi-literal line");
+
+      // S10-18: extractStyleOpenTagLang respects markupOpts.braceExprs / mustacheExprs so balanced {...} does not break on >
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={a > b} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions,
+        [],
+        "S10-18: Svelte <style data-x={a > b} lang=\"less\"> must detect lang=less and skip editing"
+      );
+      const s1018ScssSvelte = '<style data-x={a > b} lang="scss">\n.a { // #111111\n  color: #ff0000;\n}\n</style>\n';
+      assert.deepEqual(
+        tokenFixStyleRegions(s1018ScssSvelte, "D.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S10-18: Svelte <style data-x={a > b} lang=\"scss\"> must detect scss dialect"
+      );
+      const s1018ScssV = [...tokenFixPositionVerdicts(s1018ScssSvelte, "D.svelte", [{ line: 3, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#ff0000" } }]).values()][0];
+      assert.equal(s1018ScssV?.safe, true, "S10-18: SCSS line comments skipped in Svelte <style data-x={a > b} lang=\"scss\">");
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={fn("a > b", \'}\')} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions,
+        [],
+        "S10-18: quotes inside brace expr must not prematurely close {...}"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style {...props} lang="scss">\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions.map((r) => r.dialect),
+        ["scss"],
+        "S10-18: spread {...props} before lang=\"scss\" still detects scss"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={{a > b}} lang="less">\n.a { color: #ff0000; }\n</style>\n', "D.vue").regions,
+        [],
+        "S10-18: Vue mustache data-x={{a > b}} before lang=\"less\" detects less"
+      );
+      assert.deepEqual(
+        tokenFixStyleRegions('<style data-x={a > b}>\n.a { color: #ff0000; }\n</style>\n', "D.svelte").regions.map((r) => r.dialect),
+        ["css"],
+        "S10-18 control: Svelte <style data-x={a > b}> without lang defaults to css"
+      );
+
+      // S10-19: splitCssTopLevel & splitCssTopLevelSpaces skip CSS /* ... */ comments while preserving quote/backslash state
+      assert.deepEqual(
+        splitCssTopLevelSpaces("200ms /* ( */ ease"),
+        ["200ms", "ease"],
+        "S10-19: splitCssTopLevelSpaces skips /* ( */ comment outside quotes"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("200ms/* ( */ease"),
+        ["200ms", "ease"],
+        "S10-19: adjacent /* ( */ acts as token delimiter"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces('200ms "/* not ( */" ease'),
+        ["200ms", '"/* not ( */"', "ease"],
+        "S10-19 control: /* inside quotes is preserved"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\\\/* ( */b c"),
+        ["a\\\\", "b", "c"],
+        "S10-19: escaped backslash before real /* comment still skips comment"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\/* b c"),
+        ["a\\/*", "b", "c"],
+        "S10-19 control: escaped slash \\/ before * is not a comment"
+      );
+      assert.deepEqual(
+        splitCssTopLevelSpaces("a\\/* ( ) b"),
+        ["a\\/*", "( )", "b"],
+        "S10-19 control: parens after escaped \\/* still balance normally"
+      );
+      assert.deepEqual(
+        splitCssTopLevel("rgb(255 /* ) */, /* , */ 0), blue /* , */", ","),
+        ["rgb(255 /* ) */, /* , */ 0)", "blue /* , */"],
+        "S10-19: splitCssTopLevel skips , and ) inside CSS comments"
+      );
+      assert.deepEqual(
+        splitCssTopLevel('a "/* , */" , b\\/*,c', ","),
+        ['a "/* , */"', "b\\/*", "c"],
+        "S10-19 control: splitCssTopLevel respects quotes and escaped slashes"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 /* ( */ 0 0)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 1 },
+        "S10-19: parseCssColorToSpaceColor('rgb(255 /* ( */ 0 0)') succeeds"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255/*c*/0 0 / /* ) */ 0.5)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 0.5 },
+        "S10-19: parseCssColorToSpaceColor skips comments across channels and alpha"
+      );
+      const s1019Mix = parseCssColorToSpaceColor("color-mix(in /* ) */ srgb, rgb(255 /* ( */ 0 0) /* , */ 50%, blue)");
+      assert.ok(s1019Mix && s1019Mix.cs === "srgb" && Math.abs(s1019Mix.comps[0] - 0.5) < 1e-6 && Math.abs(s1019Mix.comps[2] - 0.5) < 1e-6, "S10-19: color-mix with comments succeeds");
+      assert.equal(
+        parseCssColorToSpaceColor("rgb(255 /* ( */ 0 0"),
+        null,
+        "S10-19 control: genuinely unclosed rgb() with comment still returns null"
+      );
+      assert.deepEqual(
+        parseCssColorToSpaceColor("rgb(255 0 0)"),
+        { cs: "srgb", comps: [1, 0, 0], alpha: 1 },
+        "S10-19 control: clean rgb(255 0 0) still succeeds"
       );
     }
 

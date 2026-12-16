@@ -298,7 +298,7 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
     for (let k = open; k < end; k++) {
       const ch = c[k];
       if (q) {
-        if (ch === "\\") k++;
+        if (ch === "\\" && k + 1 < end) k += quotedEscLen(c, k, end) - 1;
         else if (ch === q || ch === "\n") q = null;
         continue;
       }
@@ -356,7 +356,7 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
     for (let k = f; k < e; k++) {
       const ch = c[k];
       if (q) {
-        if (ch === "\\") k++;
+        if (ch === "\\" && k + 1 < e) k += quotedEscLen(c, k, e) - 1;
         else if (ch === q) q = null;
         continue;
       }
@@ -388,8 +388,11 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
   for (let i = 0; i < n; i++) {
     const ch = c[i];
     if (q) {
-      if (ch === "\\") i++;
-      else if (ch === q || (ch === "\n" && q !== "`")) q = null;
+      if (ch === "\\") {
+        if (i + 1 < n) i += quotedEscLen(c, i, n) - 1;
+      } else if (ch === q || (ch === "\n" && q !== "`")) {
+        q = null;
+      }
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
@@ -489,7 +492,7 @@ export function projectMdxAsAstro(raw) {
       if (--exprBudget < 0) return -1;
       const ch = s[k];
       if (q) {
-        if (ch === "\\") k++;
+        if (ch === "\\" && k + 1 < n) k += quotedEscLen(s, k, n) - 1;
         else if (q === "`" && ch === "$" && s[k + 1] === "{") {
           stack.push(d);
           d++;
@@ -650,7 +653,7 @@ export function projectMdxAsAstro(raw) {
           const c = s[p];
           if (q) {
             if (c === "\\" && p + 1 < n) {
-              p += 2;
+              p += quotedEscLen(s, p, n);
               continue;
             }
             if (q === "`" && c === "$" && s[p + 1] === "{") {
@@ -1481,9 +1484,11 @@ export function stripQuotedAttrValues(attrs) {
     const ch = s[i];
     if (attrQuote) {
       if (attrQuote === "`" && ch === "\\" && i + 1 < s.length) {
-        if (chars[i + 1] !== "\n") chars[i + 1] = " ";
-        chars[i] = " ";
-        i++;
+        const escLen = quotedEscLen(s, i, s.length);
+        for (let k = i; k < i + escLen; k++) {
+          if (chars[k] !== "\n") chars[k] = " ";
+        }
+        i += escLen - 1;
         continue;
       }
       if (ch === attrQuote) {
@@ -1506,7 +1511,7 @@ export function stripQuotedAttrValues(attrs) {
     }
     if (exprQuote) {
       if (ch === "\\" && i + 1 < s.length) {
-        i++;
+        i += quotedEscLen(s, i, s.length) - 1;
         continue;
       }
       if (exprQuote === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
@@ -9072,7 +9077,7 @@ export function buildTailwindScanSurfaceWithMapPreservingLines(surface, isStyle 
           continue;
         }
         if (bs % 2 === 1 && runEnd < ts.length) {
-          i = runEnd;
+          i = runEnd - 1 + quotedEscLen(ts, runEnd - 1, ts.length) - 1;
           continue;
         }
         i = runEnd - 1;
@@ -14466,29 +14471,58 @@ const DS_OVERRIDE_STYLE_COLOR_KEYS = new Set([
 function maskJsQuotedLiteralsPreservingLines(src) {
   const s = String(src || "");
   const chars = s.split("");
+  const tplStack = [];
   let q = null;
+  let lastSig = "";
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (q) {
       if (ch === "\\" && i + 1 < s.length) {
-        if (chars[i] !== "\n") chars[i] = " ";
-        if (chars[i + 1] !== "\n") chars[i + 1] = " ";
-        i++;
+        const escLen = quotedEscLen(s, i, s.length);
+        for (let k = i; k < i + escLen; k++) {
+          if (chars[k] !== "\n") chars[k] = " ";
+        }
+        i += escLen - 1;
         continue;
       }
       if (q === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
+        tplStack.push(0);
         q = null;
+        lastSig = "{";
         i++;
         continue;
       }
       if (ch === q || (q !== "`" && ch === "\n")) {
         q = null;
+        lastSig = ch;
       } else if (chars[i] !== "\n") {
         chars[i] = " ";
       }
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") q = ch;
+    const reEnd = skipJsRegexInExpr(s, i, lastSig, 0, true, true);
+    if (reEnd !== -1 && reEnd <= s.length) {
+      lastSig = "/";
+      i = reEnd - 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      q = ch;
+    } else if (tplStack.length > 0 && ch === "{") {
+      tplStack[tplStack.length - 1]++;
+      lastSig = "{";
+    } else if (tplStack.length > 0 && ch === "}") {
+      if (tplStack[tplStack.length - 1] === 0) {
+        tplStack.pop();
+        q = "`";
+        lastSig = "`";
+      } else {
+        tplStack[tplStack.length - 1]--;
+        lastSig = "}";
+      }
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && i > 0 && s[i - 1] === "=" ? "=>" : ch;
+    }
   }
   return chars.join("");
 }
@@ -14633,7 +14667,7 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
       while (p < src.length) {
         const tc = src[p];
         if (tq) {
-          if (tc === "\\" && p + 1 < src.length) { p += 2; continue; }
+          if (tc === "\\" && p + 1 < src.length) { p += quotedEscLen(src, p, src.length); continue; }
           if (tc === tq || (tq !== "`" && tc === "\n")) tq = null;
           p++;
           continue;
@@ -14791,7 +14825,7 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
     while (endP < nonStyleClean.length) {
       const c = nonStyleClean[endP];
       if (q) {
-        if (c === "\\" && endP + 1 < nonStyleClean.length) { endP += 2; continue; }
+        if (c === "\\" && endP + 1 < nonStyleClean.length) { endP += quotedEscLen(nonStyleClean, endP, nonStyleClean.length); continue; }
         if (c === q || (q !== "`" && c === "\n")) q = null;
         endP++;
         continue;
@@ -14820,7 +14854,7 @@ function scanImeKeydownFindings(nonStyleClean, cleanComments, markupCtx, allowJs
     while (cur < closeP) {
       const c = nonStyleClean[cur];
       if (q) {
-        if (c === "\\" && cur + 1 < closeP) { cur += 2; continue; }
+        if (c === "\\" && cur + 1 < closeP) { cur += quotedEscLen(nonStyleClean, cur, closeP); continue; }
         if (c === q || (q !== "`" && c === "\n")) q = null;
         cur++;
         continue;
@@ -17335,7 +17369,7 @@ function extractDefaultExportDef(text) {
     const e = endRe.exec(text);
     return text.slice(start, e ? e.index : text.length);
   }
-  const named = /(?:^|\n)export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*(?:\n|$)/.exec(text);
+  const named = /(?:^|\n)export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*(?:\r?\n|$)/.exec(text);
   return named ? extractTopLevelComponentDef(text, named[1]) : null;
 }
 
@@ -18890,7 +18924,7 @@ export function projectLitHtmlTemplates(src) {
       const c = s[i];
       if (top === "tpl") {
         if (c === "\\" && i + 1 < s.length) {
-          i += 2;
+          i += quotedEscLen(s, i, s.length);
           continue;
         }
         if (c === "$" && s[i + 1] === "{") {
@@ -18908,7 +18942,7 @@ export function projectLitHtmlTemplates(src) {
       }
       if (c === '"' || c === "'") {
         let j = i + 1;
-        while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? 2 : 1;
+        while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? quotedEscLen(s, j, s.length) : 1;
         i = j + 1;
         continue;
       }
@@ -18939,7 +18973,7 @@ export function projectLitHtmlTemplates(src) {
       const c = s[i];
       if (c === '"' || c === "'") {
         let j = i + 1;
-        while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? 2 : 1;
+        while (j < s.length && s[j] !== c && s[j] !== "\n") j += s[j] === "\\" ? quotedEscLen(s, j, s.length) : 1;
         text += s.slice(i, j + 1);
         i = j;
       } else if (c === "`") {
@@ -18975,8 +19009,9 @@ export function projectLitHtmlTemplates(src) {
       const c = s[i];
       if (c === "`") break;
       if (c === "\\") {
-        proj += s.slice(i, i + 2);
-        i++;
+        const step = i + 1 < s.length ? quotedEscLen(s, i, s.length) : 1;
+        proj += s.slice(i, i + step);
+        i += step - 1;
         continue;
       }
       if (c === "$" && s[i + 1] === "{") {
@@ -24032,10 +24067,87 @@ function scanStyledCallsFloor(styleScan) {
   // B. Native HTML/Vue/Svelte inline `style="..."` and `css="..."` attributes
 }
 
-function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal) {
+function sanitizeInlineBraceExprPreservingLines(expr) {
+  const noCmt = stripCommentsPreservingLines(String(expr || ""), { allowJsx: false });
+  const chars = noCmt.split("");
+  const tplStack = [];
+  let q = null;
+  let lastSig = "";
+  for (let i = 0; i < noCmt.length; i++) {
+    const ch = noCmt[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < noCmt.length) {
+        const escLen = quotedEscLen(noCmt, i, noCmt.length);
+        for (let k = i; k < i + escLen; k++) {
+          if (chars[k] !== "\n") chars[k] = " ";
+        }
+        i += escLen - 1;
+        continue;
+      }
+      if (q === "`" && ch === "$" && i + 1 < noCmt.length && noCmt[i + 1] === "{") {
+        if (chars[i] !== "\n") chars[i] = " ";
+        if (chars[i + 1] !== "\n") chars[i + 1] = " ";
+        tplStack.push(0);
+        q = null;
+        lastSig = "{";
+        i++;
+        continue;
+      }
+      if (ch === q || (q !== "`" && ch === "\n")) {
+        if (chars[i] !== "\n") chars[i] = " ";
+        q = null;
+        lastSig = ch;
+      } else if (chars[i] !== "\n") {
+        chars[i] = " ";
+      }
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(noCmt, i, lastSig, 0, true, false);
+    if (reEnd !== -1 && reEnd <= noCmt.length) {
+      lastSig = "/";
+      i = reEnd - 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      if (chars[i] !== "\n") chars[i] = " ";
+      q = ch;
+      continue;
+    }
+    if (tplStack.length > 0) {
+      if (ch === "{") {
+        tplStack[tplStack.length - 1]++;
+        lastSig = "{";
+        continue;
+      }
+      if (ch === "}") {
+        if (tplStack[tplStack.length - 1] === 0) {
+          tplStack.pop();
+          if (chars[i] !== "\n") chars[i] = " ";
+          q = "`";
+          lastSig = "`";
+          continue;
+        }
+        tplStack[tplStack.length - 1]--;
+        lastSig = "}";
+        continue;
+      }
+    }
+    if (!/\s/.test(ch)) lastSig = ch === ">" && i > 0 && noCmt[i - 1] === "=" ? "=>" : ch;
+  }
+  return chars.join("");
+}
+
+function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal, sanitizeBraces = false) {
   const sAttr = String(attrVal || "");
   const charsAttr = sAttr.split("");
   let aq = null;
+  const applySanitizedBraceSpan = (openIdx, closeIdx) => {
+    if (!sanitizeBraces) return;
+    const sanitized = sanitizeInlineBraceExprPreservingLines(sAttr.slice(openIdx + 1, closeIdx));
+    for (let k = 0; k < sanitized.length; k++) {
+      charsAttr[openIdx + 1 + k] = sanitized[k];
+    }
+  };
   for (let ai = 0; ai < sAttr.length; ai++) {
     const ac = sAttr[ai];
     if (aq) {
@@ -24046,6 +24158,7 @@ function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal
       if (allowBraces && ac === "{") {
         const eb = findBal(sAttr, ai, "{", "}");
         if (eb !== -1) {
+          applySanitizedBraceSpan(ai, eb);
           ai = eb;
           continue;
         }
@@ -24060,6 +24173,7 @@ function stripInlineAttrCssCommentsPreservingLines(attrVal, allowBraces, findBal
     if (allowBraces && ac === "{") {
       const eb = findBal(sAttr, ai, "{", "}");
       if (eb !== -1) {
+        applySanitizedBraceSpan(ai, eb);
         ai = eb;
         continue;
       }
@@ -24773,7 +24887,7 @@ function scanReflexChecks(ctx) {
         while (j < nvBase.length) {
           const ch = nvBase[j];
           if (q) {
-            if (ch === "\\" && j + 1 < nvBase.length) { j += 2; continue; }
+            if (ch === "\\" && j + 1 < nvBase.length) { j += quotedEscLen(nvBase, j, nvBase.length); continue; }
             if (q === "`" && ch === "$" && j + 1 < nvBase.length && nvBase[j + 1] === "{") {
               const se = findBal(nvBase, j + 1, "{", "}");
               if (se !== -1) { j = se + 1; lastSig = "}"; continue; }
@@ -25296,7 +25410,7 @@ function scanReflexChecks(ctx) {
         const rawVal = am[1] !== undefined ? am[1] : am[2];
         const qChar = am[1] !== undefined ? '"' : "'";
         const valStart = am.index + am[0].indexOf(qChar) + 1;
-        const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs), findBal);
+        const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs), findBal, true);
         scanPhysicalStylePropsForRtl(val, valStart, true, nonStyleClean, filePath, findings, seenPhysOffsets);
       }
       for (const sm of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx)\s*=\s*\{/g)) {
@@ -25803,6 +25917,25 @@ export function collectUiFiles(targetPath, options = {}) {
   if (Array.isArray(options.precollectedFiles)) {
     const symFiles = [];
     const dirRealCache = new Map();
+    const dirSymCache = new Map();
+    const hasSymlinkDirAncestor = (relPath) => {
+      const segs = relPath.split("/");
+      let cur = abs;
+      for (let k = 0; k < segs.length - 1; k++) {
+        cur = join(cur, segs[k]);
+        let symDir = dirSymCache.get(cur);
+        if (symDir === undefined) {
+          try {
+            symDir = lstatSync(cur).isSymbolicLink();
+          } catch {
+            symDir = false;
+          }
+          dirSymCache.set(cur, symDir);
+        }
+        if (symDir) return true;
+      }
+      return false;
+    };
     for (const entry of options.precollectedFiles) {
       const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
       if (!rawPath) continue;
@@ -25829,6 +25962,7 @@ export function collectUiFiles(targetPath, options = {}) {
           continue;
         }
       }
+      const isSymOrAnc = isSym || hasSymlinkDirAncestor(rel);
       let realFile = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : null;
       if (!realFile) {
         if (!isSym) {
@@ -25847,7 +25981,7 @@ export function collectUiFiles(targetPath, options = {}) {
       const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
       if (isExcludedRelPath(realRel, false)) continue;
       const fileKey = normKey(realFile);
-      if (isSym) {
+      if (isSymOrAnc) {
         symFiles.push({ full, rel, fileKey });
       } else if (!visitedFiles.has(fileKey)) {
         visitedFiles.add(fileKey);
@@ -26649,9 +26783,22 @@ const DSAF_HOOK_SCRIPT_WORD_RE = /(?:^|[\\/])dsaf-hook\.mjs$/i;
 const DSAF_SHELL_BIN_RE = /^(?:.*[/\\])?(?:sh|bash|zsh|dash|ksh|ash)$/i;
 const DSAF_SHELL_C_FLAG_RE = /^(?:-[a-zA-Z]*c|--command)$/i;
 
-function splitShellCommandsAndWords(cmd) {
+const DSAF_PKG_PIN_WORD_RE = /^@cyberskill\/dsaf@([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
+const DSAF_HOOK_PKG_RUNNERS = new Set([
+  "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
+  "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
+  "nice", "timeout", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+const DSAF_HOOK_SCRIPT_RUNNERS = new Set([
+  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
+  "pnpx", "bunx", "command", "exec", "nohup", "nice", "timeout", "time",
+  "sudo", "doas", "dotenv", "dotenvx", "direnv",
+]);
+
+export function splitShellCommandsAndWords(cmd, options = {}) {
   const s = String(cmd || "");
   const n = s.length;
+  const withOffsets = Boolean(options?.withOffsets);
   const commands = [];
   let cur = [];
   let i = 0;
@@ -26665,6 +26812,10 @@ function splitShellCommandsAndWords(cmd) {
     }
     if (i >= n) break;
     const ch = s[i];
+    if (ch === "#") {
+      while (i < n && s[i] !== "\n" && s[i] !== "\r") i++;
+      continue;
+    }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
       if (cur.length > 0) {
         commands.push(cur);
@@ -26676,6 +26827,11 @@ function splitShellCommandsAndWords(cmd) {
     }
     const wStart = i;
     let val = "";
+    const charStarts = withOffsets ? [] : null;
+    const pushChar = (c, idx) => {
+      val += c;
+      if (charStarts) charStarts.push(idx);
+    };
     let unquotedBackslash = false;
     while (i < n) {
       const wc = s[i];
@@ -26686,18 +26842,18 @@ function splitShellCommandsAndWords(cmd) {
         if (s[i + 1] === "\n" || (s[i + 1] === "\r" && s[i + 2] === "\n")) break;
         if (i + 1 < n) {
           unquotedBackslash = true;
-          val += s[i + 1];
+          pushChar(s[i + 1], i + 1);
           i += 2;
           continue;
         }
-        val += "\\";
+        pushChar("\\", i);
         i++;
         continue;
       }
       if (wc === "'") {
         i++;
         while (i < n && s[i] !== "'") {
-          val += s[i];
+          pushChar(s[i], i);
           i++;
         }
         if (i < n && s[i] === "'") i++;
@@ -26717,12 +26873,12 @@ function splitShellCommandsAndWords(cmd) {
               continue;
             }
             if (nxt === '"' || nxt === "\\" || nxt === "$" || nxt === "`") {
-              val += nxt;
+              pushChar(nxt, i + 1);
               i += 2;
               continue;
             }
           }
-          val += s[i];
+          pushChar(s[i], i);
           i++;
         }
         if (i < n && s[i] === '"') i++;
@@ -26732,55 +26888,173 @@ function splitShellCommandsAndWords(cmd) {
         i++;
         while (i < n && s[i] !== "`") {
           if (s[i] === "\\" && i + 1 < n && (s[i + 1] === "`" || s[i + 1] === "\\")) {
-            val += s[i + 1];
+            pushChar(s[i + 1], i + 1);
             i += 2;
             continue;
           }
-          val += s[i];
+          pushChar(s[i], i);
           i++;
         }
         if (i < n && s[i] === "`") i++;
         continue;
       }
-      val += wc;
+      pushChar(wc, i);
       i++;
     }
-    cur.push({ val, raw: s.slice(wStart, i), unquotedBackslash });
+    cur.push(withOffsets ? { val, raw: s.slice(wStart, i), unquotedBackslash, charStarts } : { val, raw: s.slice(wStart, i), unquotedBackslash });
   }
   if (cur.length > 0) commands.push(cur);
   return commands;
 }
 
-export function isDsafHookCmd(command, depth = 0) {
-  if (typeof command !== "string" || depth > 4) return false;
-  for (const words of splitShellCommandsAndWords(command)) {
-    for (let wi = 0; wi < words.length; wi++) {
-      const w = words[wi];
-      if (DSAF_HOOK_SCRIPT_WORD_RE.test(w.val) || DSAF_HOOK_SCRIPT_WORD_RE.test(w.raw)) return true;
-      if (!w.unquotedBackslash && DSAF_PKG_WORD_RE.test(w.val)) {
-        const next1 = words[wi + 1];
-        const next2 = words[wi + 2];
-        if (next1 && !next1.unquotedBackslash && next1.val === "hook") return true;
-        if (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook") {
-          return true;
+function skipEnvPrefix(words) {
+  let ci = 0;
+  while (ci < words.length) {
+    const head = words[ci].val;
+    if (/^(?:.*[/\\])?env$/i.test(head)) {
+      ci++;
+      while (ci < words.length) {
+        const opt = words[ci].val;
+        if (opt === "--") {
+          ci++;
+          break;
         }
+        if (
+          opt === "-i" ||
+          opt === "--ignore-environment" ||
+          opt === "-0" ||
+          opt === "--null" ||
+          opt === "-v" ||
+          opt === "--debug"
+        ) {
+          ci++;
+          continue;
+        }
+        if (
+          opt === "-u" ||
+          opt === "--unset" ||
+          opt === "-C" ||
+          opt === "--chdir" ||
+          opt === "-S" ||
+          opt === "--split-string" ||
+          opt === "-P"
+        ) {
+          ci += 2;
+          continue;
+        }
+        if (/^(?:-[uCSP].+|--(?:unset|chdir|split-string)=.*)$/.test(opt)) {
+          ci++;
+          continue;
+        }
+        break;
       }
+      while (ci < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[ci].val)) ci++;
+      continue;
     }
-    let ci = 0;
-    if (words[ci]?.val === "env") ci++;
-    while (ci < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[ci].val)) ci++;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+      ci++;
+      continue;
+    }
+    break;
+  }
+  return ci;
+}
+
+export function walkParsedDsafHookCommands(command, visitor, depth = 0, outerMap = null, withOffsets = false) {
+  if (typeof command !== "string" || depth > 4) return false;
+  for (const words of splitShellCommandsAndWords(command, { withOffsets })) {
+    const ci = skipEnvPrefix(words);
+    if (ci >= words.length) continue;
     if (ci + 2 < words.length) {
       const bin = words[ci].val;
       const flag = words[ci + 1].val;
-      if (
-        (DSAF_SHELL_BIN_RE.test(bin) && DSAF_SHELL_C_FLAG_RE.test(flag)) ||
-        (/^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin) && /^\/c$/i.test(flag))
-      ) {
-        if (isDsafHookCmd(words[ci + 2].val, depth + 1)) return true;
+      const isPosixShellC = DSAF_SHELL_BIN_RE.test(bin) && DSAF_SHELL_C_FLAG_RE.test(flag);
+      const isWinCmdC = /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(bin) && /^\/c$/i.test(flag);
+      if (isPosixShellC || isWinCmdC) {
+        let payloadIdx = ci + 2;
+        if (isPosixShellC && words[payloadIdx]?.val === "--") payloadIdx++;
+        if (payloadIdx < words.length) {
+          const payloadWord = words[payloadIdx];
+          const nextMap =
+            withOffsets && Array.isArray(payloadWord.charStarts)
+              ? outerMap
+                ? payloadWord.charStarts.map((idx) => outerMap[idx])
+                : payloadWord.charStarts
+              : null;
+          if (walkParsedDsafHookCommands(payloadWord.val, visitor, depth + 1, nextMap, withOffsets) === true) {
+            return true;
+          }
+          continue;
+        }
       }
     }
+    if (visitor(words, ci, outerMap) === true) return true;
   }
   return false;
+}
+
+export function findDsafHookPinMatches(command) {
+  const matches = [];
+  walkParsedDsafHookCommands(
+    command,
+    (words, ci, outerMap) => {
+      const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+      for (let wi = ci; wi < words.length; wi++) {
+        const w = words[wi];
+        if (w.unquotedBackslash) continue;
+        if (wi > ci && !DSAF_HOOK_PKG_RUNNERS.has(headBase)) continue;
+        const m = DSAF_PKG_PIN_WORD_RE.exec(w.val);
+        if (!m) continue;
+        const next1 = words[wi + 1];
+        const next2 = words[wi + 2];
+        const hasHook =
+          (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
+          (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
+        if (!hasHook) continue;
+        const verLocalStart = w.val.indexOf("@", 1) + 1;
+        const verLocalEnd = w.val.length;
+        if (!Array.isArray(w.charStarts) || w.charStarts.length !== w.val.length) continue;
+        const rawStart = outerMap ? outerMap[w.charStarts[verLocalStart]] : w.charStarts[verLocalStart];
+        const rawEnd = (outerMap ? outerMap[w.charStarts[verLocalEnd - 1]] : w.charStarts[verLocalEnd - 1]) + 1;
+        if (rawStart >= 0 && rawEnd > rawStart && command.slice(rawStart, rawEnd) === m[1]) {
+          matches.push({ start: rawStart, end: rawEnd, rawVersion: m[1], version: m[1].replace(/^v/i, "") });
+        }
+      }
+    },
+    0,
+    null,
+    true
+  );
+  return matches;
+}
+
+export function isDsafHookCmd(command, depth = 0) {
+  return walkParsedDsafHookCommands(
+    command,
+    (words, ci) => {
+      const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
+      for (let wi = ci; wi < words.length; wi++) {
+        const w = words[wi];
+        if (
+          (DSAF_HOOK_SCRIPT_WORD_RE.test(w.val) || DSAF_HOOK_SCRIPT_WORD_RE.test(w.raw)) &&
+          !/[\s\r\n]/.test(w.val) &&
+          (wi === ci || DSAF_HOOK_SCRIPT_RUNNERS.has(headBase))
+        ) {
+          return true;
+        }
+        if (!w.unquotedBackslash && DSAF_PKG_WORD_RE.test(w.val) && (wi === ci || DSAF_HOOK_PKG_RUNNERS.has(headBase))) {
+          const next1 = words[wi + 1];
+          const next2 = words[wi + 2];
+          if (next1 && !next1.unquotedBackslash && next1.val === "hook") return true;
+          if (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook") {
+            return true;
+          }
+        }
+      }
+      return false;
+    },
+    depth
+  );
 }
 export function agentHookCommand(agent = "claude", { trackLatest = false } = {}) {
   const spec = trackLatest ? "@cyberskill/dsaf" : `@cyberskill/dsaf@${CI_REPORT_VERSION}`;
@@ -26991,6 +27265,7 @@ async function runSelfTest() {
     analyzeTailwindOutline,
     buildFileProjectCompanionIndex,
     buildProjectCompanionIndex,
+    buildTailwindScanSurfaceWithMapPreservingLines,
     checkFile,
     checkTarget,
     collectTwThemeColorNames,
@@ -27007,6 +27282,7 @@ async function runSelfTest() {
     extractAtApplyStatements,
     extractClassAttributes,
     extractCssRuleBlocks,
+    findDsafHookPinMatches,
     findAtApplyOutlineRemovals,
     findTwBalancedEnd,
     formatUnknownValues,
@@ -27030,6 +27306,7 @@ async function runSelfTest() {
     runHookStdin,
     scanTwTokensWithOffsets,
     scanUiContent,
+    splitShellCommandsAndWords,
     splitTailwindVariants,
     splitTwColonSegmentsRaw,
     splitTwTokenParts,

@@ -755,6 +755,95 @@ colors:
         "inter, jetbrains mono",
         `S9-13: expectedFonts must exclude CSS font descriptors and keep only real families: ${JSON.stringify(s913DescriptorDrift.drifts)}`
       );
+
+      // Round 10 Audit Fix: S10-04 (non-family nested typography leaves, CSS math/var functions, CSS font descriptor keywords)
+      const s1004Md = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        "  sans:",
+        '    fontFamily: ["Inter", "sans-serif"]',
+        '    display: "swap"',
+        '    style: "italic"',
+        '    variant: "small-caps"',
+        '    stretch: "condensed"',
+        '    kerning: "normal"',
+        '    optical-sizing: "auto"',
+        '    synthesis: "none"',
+        '    feature-settings: "cv02"',
+        '    variation-settings: "wght 500"',
+        '  display: "clamp(2rem, 4vw, 3.5rem)"',
+        '  font-fluid: "var(--font-sans, 1rem)"',
+        "---",
+        "# S10-04 Nested Typography Descriptors",
+        "",
+      ].join("\n");
+      const s1004Pass = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ['"Inter", sans-serif'] },
+        s1004Md
+      );
+      assert.equal(s1004Pass.passed, true, `S10-04 control: declared Inter must pass: ${JSON.stringify(s1004Pass.drifts)}`);
+
+      for (const badTok of ["swap", "italic", "small-caps", "4vw", "Comic Sans MS"]) {
+        const s1004Fail = evaluateBrandAgainstDesignMd(
+          { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: [badTok] },
+          s1004Md
+        );
+        assert.equal(s1004Fail.passed, false, `S10-04: '${badTok}' must NOT match expectedFonts`);
+        assert.equal(
+          s1004Fail.drifts[0]?.expected,
+          "inter",
+          `S10-04: expectedFonts must exclude nested descriptors & clamp/var (got ${JSON.stringify(s1004Fail.drifts)})`
+        );
+      }
+
+      const s1004DisplayFamilyMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        "  sans:",
+        '    fontFamily: ["Inter", "sans-serif"]',
+        "  display:",
+        '    fontFamily: ["Fraunces", "serif"]',
+        "---",
+        "# S10-04 Display FontFamily Control",
+        "",
+      ].join("\n");
+      const s1004DisplayMatch = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Fraunces, serif"] },
+        s1004DisplayFamilyMd
+      );
+      assert.equal(s1004DisplayMatch.passed, true, `S10-04 control: typography.display.fontFamily must still be extracted: ${JSON.stringify(s1004DisplayMatch.drifts)}`);
+      const s1004DisplayDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["Comic Sans MS"] },
+        s1004DisplayFamilyMd
+      );
+      assert.equal(s1004DisplayDrift.drifts[0]?.expected, "inter, fraunces");
+
+      const s1004KwMd = [
+        "---",
+        "colors:",
+        '  canvas: "#ffffff"',
+        '  ink: "#0f172a"',
+        '  primary: "#1d4ed8"',
+        "typography:",
+        '  font-sans: ["Inter", "block", "fallback", "optional", "auto", "oblique", "normal", "all-small-caps", "petite-caps", "unicase", "titling-caps", "calc(1rem + 1vw)"]',
+        "---",
+        "# S10-04 Keyword Filter",
+        "",
+      ].join("\n");
+      const s1004KwDrift = evaluateBrandAgainstDesignMd(
+        { colors: ["#ffffff", "#0f172a", "#1d4ed8"], fontFamilies: ["oblique"] },
+        s1004KwMd
+      );
+      assert.equal(s1004KwDrift.passed, false);
+      assert.equal(s1004KwDrift.drifts[0]?.expected, "inter");
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

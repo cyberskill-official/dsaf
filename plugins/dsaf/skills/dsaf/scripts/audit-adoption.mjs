@@ -32,6 +32,7 @@ import {
   formatMdCodeSpan,
   formatVendoredSummary,
   hasSortedSpanAt,
+  isCtrlParenAt,
   isDirectCliEntry,
   loadWaivers,
   matchStarWildcard,
@@ -875,11 +876,45 @@ function parseScriptImports(cleanComments, ext, markupCtx) {
   return imports;
 }
 
+const CLASS_COMPONENT_EXTENDS_G_RE =
+  /\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/g;
+
+/** Pre-index `class <Name> ... {` declarations once per file so rendersAsComponent runs in O(1) per symbol. */
+function buildClassComponentIndex(cleanComments, markupCtx = null) {
+  const map = new Map();
+  if (!cleanComments || !cleanComments.includes("class")) return map;
+  const blockedSpans = getBlockedSpans(markupCtx);
+  CLASS_COMPONENT_EXTENDS_G_RE.lastIndex = 0;
+  let extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
+  let lastBraceIdx = -1;
+  for (const m of cleanComments.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) {
+    if (blockedSpans.length && hasSortedSpanAt(blockedSpans, m.index)) continue;
+    const name = m[1];
+    if (name === "extends") continue;
+    const hdrStart = m.index + m[0].length;
+    if (lastBraceIdx < hdrStart) {
+      lastBraceIdx = cleanComments.indexOf("{", hdrStart);
+      if (lastBraceIdx === -1) break;
+    }
+    const braceIdx = lastBraceIdx;
+    while (extMatch && extMatch.index < hdrStart) {
+      extMatch = CLASS_COMPONENT_EXTENDS_G_RE.exec(cleanComments);
+    }
+    const isComp = Boolean(extMatch && extMatch.index < braceIdx);
+    if (!map.has(name)) map.set(name, isComp);
+  }
+  return map;
+}
+
 /** Extract exported component symbols from a component module or SFC. */
 // dsaf/story-coverage-gap counts symbols that render: not a React context, and not a class unless it extends a
 // component class (React.Component, LitElement, HTMLElement).
-function rendersAsComponent(name, cleanComments) {
+function rendersAsComponent(name, cleanComments, classIndex = null) {
   if (/Context$/.test(name)) return false;
+  if (classIndex) {
+    const isCompClass = classIndex.get(name);
+    return isCompClass === undefined ? true : isCompClass;
+  }
   const cls = new RegExp(`\\bclass\\s+${name.replace(/\$/g, "\\$")}\\b([^{]*)\\{`).exec(cleanComments);
   if (cls && !/\bextends\s+(?:React\.)?(?:Pure)?Component\b|\bextends\s+(?:LitElement|HTMLElement|SvelteComponent)\b/.test(cls[1])) return false;
   return true;
@@ -990,69 +1025,87 @@ function extractExportedComponentsFromFile(raw, relPath, cleanComments, markupCt
 function extractStringLiteralsFromExpr(expr) {
   const s = String(expr || "");
   const out = [];
-  let i = 0;
-  let lastSig = "";
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === "/" && s[i + 1] === "/") {
-      const nl = s.indexOf("\n", i + 2);
-      i = nl === -1 ? s.length : nl + 1;
-      continue;
-    }
-    if (ch === "/" && s[i + 1] === "*") {
-      const ce = s.indexOf("*/", i + 2);
-      i = ce === -1 ? s.length : ce + 2;
-      continue;
-    }
-    const reEnd = skipJsRegexInExpr(s, i, lastSig, 0);
-    if (reEnd !== -1 && reEnd <= s.length) {
-      i = reEnd;
-      lastSig = "/";
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      let j = i + 1;
-      let buf = "";
-      while (j < s.length && s[j] !== ch && s[j] !== "\n") {
-        if (s[j] === "\\" && j + 1 < s.length) {
-          buf += s[j + 1];
-          j += quotedEscLen(s, j, s.length);
+  if (!s) return out;
+  // Iterative frame stack over (start, end, mode) indices into `s` avoids call-stack overflow and substring copies.
+  const stack = [{ mode: "expr", start: 0, end: s.length, i: 0, lastSig: "" }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.mode === "expr") {
+      const { start, end } = frame;
+      let pushed = false;
+      while (frame.i < end) {
+        const i = frame.i;
+        const ch = s[i];
+        if (ch === "/" && i + 1 < end && s[i + 1] === "/") {
+          const nl = s.indexOf("\n", i + 2);
+          frame.i = nl === -1 || nl >= end ? end : nl + 1;
           continue;
         }
-        buf += s[j++];
-      }
-      out.push(buf);
-      i = j + 1;
-      lastSig = ch;
-      continue;
-    }
-    if (ch === "`") {
-      let j = i + 1;
-      let buf = "";
-      while (j < s.length && s[j] !== "`") {
-        if (s[j] === "\\" && j + 1 < s.length) {
-          buf += s[j + 1];
-          j += quotedEscLen(s, j, s.length);
+        if (ch === "/" && i + 1 < end && s[i + 1] === "*") {
+          const ce = s.indexOf("*/", i + 2);
+          frame.i = ce === -1 || ce + 2 > end ? end : ce + 2;
           continue;
         }
-        if (s[j] === "$" && s[j + 1] === "{") {
+        const reEnd = skipJsRegexInExpr(s, i, frame.lastSig, start);
+        if (reEnd !== -1 && reEnd <= end) {
+          frame.i = reEnd;
+          frame.lastSig = "/";
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          let j = i + 1;
+          let buf = "";
+          while (j < end && s[j] !== ch && s[j] !== "\n") {
+            if (s[j] === "\\" && j + 1 < end) {
+              buf += s[j + 1];
+              j += quotedEscLen(s, j, end);
+              continue;
+            }
+            buf += s[j++];
+          }
           out.push(buf);
-          buf = "";
-          const endB = findBalancedDelimEndSimple(s, j + 1, "{", "}", true);
-          if (endB === -1) break;
-          out.push(...extractStringLiteralsFromExpr(s.slice(j + 2, endB)));
-          j = endB + 1;
+          frame.i = j + 1;
+          frame.lastSig = ch;
           continue;
         }
-        buf += s[j++];
+        if (ch === "`") {
+          stack.push({ mode: "tpl", start: i + 1, end, i: i + 1, buf: "" });
+          pushed = true;
+          break;
+        }
+        if (!/\s/.test(ch)) frame.lastSig = ch;
+        frame.i++;
       }
-      out.push(buf);
-      i = j + 1;
-      lastSig = "`";
-      continue;
+      if (!pushed) stack.pop();
+    } else {
+      const { end } = frame;
+      let j = frame.i;
+      let paused = false;
+      while (j < end && s[j] !== "`") {
+        if (s[j] === "\\" && j + 1 < end) {
+          frame.buf += s[j + 1];
+          j += quotedEscLen(s, j, end);
+          continue;
+        }
+        if (s[j] === "$" && j + 1 < end && s[j + 1] === "{") {
+          out.push(frame.buf);
+          frame.buf = "";
+          const endB = findBalancedDelimEndSimple(s, j + 1, "{", "}", true);
+          if (endB === -1 || endB >= end) break;
+          frame.i = endB + 1;
+          stack.push({ mode: "expr", start: j + 2, end: endB, i: j + 2, lastSig: "" });
+          paused = true;
+          break;
+        }
+        frame.buf += s[j++];
+      }
+      if (paused) continue;
+      out.push(frame.buf);
+      stack.pop();
+      const parent = stack[stack.length - 1];
+      parent.i = j + 1;
+      parent.lastSig = "`";
     }
-    if (!/\s/.test(ch)) lastSig = ch;
-    i++;
   }
   return out;
 }
@@ -1303,9 +1356,10 @@ function isTransparentWrapperTag(name) {
   return /^(?:Tooltip|TooltipTrigger|Tooltip\.Root|Tooltip\.Trigger)$/.test(name);
 }
 
-/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text. */
+/** Mask of non-code spans: 1 = JS string, 2 = JSX open tag, 3 = JSX text, plus precomputed closing delimiter indices. */
 function buildWrapperScanMask(src, markupCtx) {
-  const mask = new Uint8Array(src.length);
+  const n = src.length;
+  const mask = new Uint8Array(n);
   for (const [a, b] of markupCtx.jsStringSpans) mask.fill(1, a, b);
   for (const [a, b] of markupCtx.proseSpans) mask.fill(3, a, b);
   const tagAt = new Map();
@@ -1313,7 +1367,108 @@ function buildWrapperScanMask(src, markupCtx) {
     if (t.end > t.start) mask.fill(2, t.start, t.end);
     tagAt.set(t.start, t);
   }
-  return { src, mask, tagAt };
+
+  const matchClose = new Int32Array(n).fill(-1);
+  const parenStack = [];
+  const bracketStack = [];
+  const braceStack = [];
+  const tplBraceDepths = [];
+  let inTpl = false;
+  let lastSig = "";
+
+  for (let i = 0; i < n; i++) {
+    const m = mask[i];
+    if (m === 2) {
+      const t = tagAt.get(i);
+      if (t && t.end > i) i = t.end - 1;
+      lastSig = ">";
+      continue;
+    }
+    if (m !== 0) {
+      lastSig = m === 1 ? '"' : ">";
+      continue;
+    }
+    const ch = src[i];
+    if (inTpl) {
+      if (ch === "\\" && i + 1 < n) {
+        i += quotedEscLen(src, i, n) - 1;
+        continue;
+      }
+      if (ch === "$" && i + 1 < n && src[i + 1] === "{") {
+        tplBraceDepths.push(braceStack.length);
+        braceStack.push(i + 1);
+        i++;
+        inTpl = false;
+        lastSig = "{";
+        continue;
+      }
+      if (ch === "`") {
+        inTpl = false;
+        lastSig = "`";
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? n - 1 : nl;
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && src[i + 1] === "*") {
+      const ce = src.indexOf("*/", i + 2);
+      i = ce === -1 ? n - 1 : ce + 1;
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(src, i, lastSig, 0);
+    if (reEnd !== -1 && reEnd <= n) {
+      i = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < n && src[j] !== ch && src[j] !== "\n") {
+        if (src[j] === "\\" && j + 1 < n) j += quotedEscLen(src, j, n);
+        else j++;
+      }
+      i = j < n ? j : n - 1;
+      lastSig = ch;
+      continue;
+    }
+    if (ch === "`") {
+      inTpl = true;
+      lastSig = "`";
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push({ idx: i, isCtrl: isCtrlParenAt(src, i, 0, true) });
+      lastSig = "(";
+    } else if (ch === ")") {
+      const pEntry = parenStack.pop();
+      if (pEntry !== undefined) matchClose[pEntry.idx] = i;
+      lastSig = pEntry?.isCtrl ? "control)" : ")";
+    } else if (ch === "[") {
+      bracketStack.push(i);
+      lastSig = "[";
+    } else if (ch === "]") {
+      const open = bracketStack.pop();
+      if (open !== undefined) matchClose[open] = i;
+      lastSig = "]";
+    } else if (ch === "{") {
+      braceStack.push(i);
+      lastSig = "{";
+    } else if (ch === "}") {
+      const open = braceStack.pop();
+      if (open !== undefined) matchClose[open] = i;
+      if (tplBraceDepths.length > 0 && braceStack.length === tplBraceDepths[tplBraceDepths.length - 1]) {
+        tplBraceDepths.pop();
+        inTpl = true;
+      }
+      lastSig = "}";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && i > 0 && src[i - 1] === "=" ? "=>" : ch;
+    }
+  }
+  return { src, mask, tagAt, matchClose };
 }
 
 function wsSkip(ctx, p) {
@@ -1323,23 +1478,9 @@ function wsSkip(ctx, p) {
 
 /** Index of the delimiter closing the one at openIdx, counting only unmasked code. -1 when unbalanced. */
 function wrapperMatchDelim(ctx, openIdx, open, close) {
-  const { src, mask, tagAt } = ctx;
-  let depth = 0;
-  for (let i = openIdx; i < src.length; i++) {
-    if (mask[i] === 2) {
-      const t = tagAt.get(i);
-      if (t) i = t.end - 1;
-      continue;
-    }
-    if (mask[i]) continue;
-    const ch = src[i];
-    if (ch === open) depth++;
-    else if (ch === close) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
+  if (openIdx < 0 || openIdx >= ctx.src.length || ctx.mask[openIdx] !== 0 || ctx.src[openIdx] !== open) return -1;
+  const closeIdx = ctx.matchClose[openIdx];
+  return closeIdx >= 0 && ctx.src[closeIdx] === close ? closeIdx : -1;
 }
 
 /** Skip a TS generic argument list starting at '<'. Returns the index after '>' or -1. */
@@ -1480,23 +1621,17 @@ function wrapperParseBranches(ctx, p, depth = 0) {
 
 /** Positions of `return` statements that belong to the function body [start, end) itself, not to nested functions. */
 function wrapperTopLevelReturns(ctx, start, end) {
-  const { src, mask, tagAt } = ctx;
+  const { src, mask, tagAt, matchClose } = ctx;
   const out = [];
   const braceStack = [];
-  const parenStack = [];
+  let nonBlockCount = 0;
+  const parenWordStack = [];
   let prevSig = "{";
   let prevWord = "";
-  let lastParenOpen = -1;
-  const wordBefore = (idx) => {
-    let k = idx - 1;
-    while (k >= 0 && /\s/.test(src[k])) k--;
-    let j = k;
-    while (j >= 0 && /[\w$]/.test(src[j])) j--;
-    return src.slice(j + 1, k + 1);
-  };
+  let lastParenWord = "";
   const classifyBrace = () => {
     if (prevSig === "=>") return "fn";
-    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(wordBefore(lastParenOpen)) ? "block" : "fn";
+    if (prevSig === ")") return WRAPPER_CONTROL_WORDS.has(lastParenWord) ? "block" : "fn";
     if (prevSig === "word" && WRAPPER_BLOCK_WORDS.has(prevWord)) return "block";
     if (prevSig === "{" || prevSig === "}" || prevSig === ";") return "block";
     return "obj";
@@ -1520,11 +1655,23 @@ function wrapperTopLevelReturns(ctx, start, end) {
       i++;
       continue;
     }
+    const reLastSig =
+      prevSig === "word"
+        ? prevWord.slice(-1)
+        : prevSig === ")" && WRAPPER_CONTROL_WORDS.has(lastParenWord)
+        ? "control)"
+        : prevSig;
+    const reEnd = ch === "/" ? skipJsRegexInExpr(src, i, reLastSig, start) : -1;
+    if (reEnd !== -1 && reEnd <= end) {
+      prevSig = "/";
+      i = reEnd;
+      continue;
+    }
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1;
       while (j < end && /[\w$]/.test(src[j])) j++;
       const w = src.slice(i, j);
-      if (w === "return" && src[i - 1] !== "." && braceStack.every((k) => k === "block")) out.push(i);
+      if (w === "return" && src[i - 1] !== "." && nonBlockCount === 0) out.push(i);
       prevSig = "word";
       prevWord = w;
       i = j;
@@ -1535,10 +1682,26 @@ function wrapperTopLevelReturns(ctx, start, end) {
       i += 2;
       continue;
     }
-    if (ch === "(") parenStack.push(i);
-    else if (ch === ")") lastParenOpen = parenStack.length ? parenStack.pop() : -1;
-    else if (ch === "{") braceStack.push(classifyBrace());
-    else if (ch === "}") braceStack.pop();
+    if (ch === "(") parenWordStack.push(prevSig === "word" ? prevWord : "");
+    else if (ch === ")") lastParenWord = parenWordStack.length ? parenWordStack.pop() : "";
+    else if (ch === "{") {
+      const kind = classifyBrace();
+      if (kind !== "block") {
+        const closeBrace = matchClose[i];
+        if (closeBrace !== -1 && closeBrace < end) {
+          prevSig = "}";
+          i = closeBrace + 1;
+          continue;
+        }
+      }
+      braceStack.push(kind);
+      if (kind !== "block") nonBlockCount++;
+    } else if (ch === "}") {
+      if (braceStack.length) {
+        const popped = braceStack.pop();
+        if (popped !== "block") nonBlockCount--;
+      }
+    }
     prevSig = ch;
     i++;
   }
@@ -1599,9 +1762,9 @@ function wrapperParseFunctionExpr(ctx, p) {
     if (close === -1) return null;
     afterParams = wsSkip(ctx, close + 1);
     if (src[afterParams] === ":") {
-      const arrow = src.indexOf("=>", afterParams);
-      if (arrow === -1 || arrow > afterParams + 300) return null;
-      afterParams = arrow;
+      const arrowRel = src.slice(afterParams, afterParams + 302).indexOf("=>");
+      if (arrowRel === -1 || arrowRel > 300) return null;
+      afterParams += arrowRel;
     }
   } else {
     const idM = /^[A-Za-z_$][\w$]*\s*/.exec(src.slice(q, q + 80));
@@ -2126,8 +2289,9 @@ export function scanAdoption(targetPath, opts = {}) {
       barrelReExportMap.set(f.rel, expInfo.reExports);
     }
     if (!expInfo.isBarrelOnly && isModeSComponentCandidate(f.rel) && storyCoverageApplicable) {
+      const classIndex = buildClassComponentIndex(cleanComments, markupCtx);
       for (const compName of expInfo.names) {
-        if (!rendersAsComponent(compName, cleanComments)) continue;
+        if (!rendersAsComponent(compName, cleanComments, classIndex)) continue;
         exportedComponentMap.set(`${f.rel}::${compName}`, { name: compName, file: f.rel, storyFiles: new Set() });
       }
     }
@@ -3591,6 +3755,7 @@ async function runSelfTest() {
     ADOPTION_VERSION,
     auditModeSEngineeringDiscipline,
     collectWorkspaceFiles,
+    extractStringLiteralsFromExpr,
     parseScriptImports,
     renderAdoptionMarkdown,
     safeReadText,

@@ -3568,6 +3568,23 @@ function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
   return false;
 }
 
+function canonicalizeSingleFileLeafCase(absPath) {
+  if (!(process.platform === "darwin" || process.platform === "win32")) return absPath;
+  if (!existsSync(absPath)) return absPath;
+  try {
+    if (!statSync(absPath).isFile()) return absPath;
+    const parent = dirname(absPath);
+    const leaf = basename(absPath);
+    const entries = readdirSync(parent);
+    if (entries.includes(leaf)) return absPath;
+    const leafLow = leaf.toLowerCase();
+    const ciMatch = entries.find((n) => n.toLowerCase() === leafLow);
+    return ciMatch ? join(parent, ciMatch) : absPath;
+  } catch {
+    return absPath;
+  }
+}
+
 function resolveFloorMaxFileBytes(options = {}) {
   const rawEnvMax = String(process.env.DSAF_MAX_FILE_BYTES ?? "").trim();
   const envMax = rawEnvMax !== "" && Number.isFinite(Number(rawEnvMax)) && Number(rawEnvMax) >= 0 ? Number(rawEnvMax) : undefined;
@@ -3602,23 +3619,7 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
       dmCandidates = [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")];
     }
   } else if (/(?:^|[\\/])design\.md$/i.test(absTarget)) {
-    let diskTarget = absTarget;
-    if (existsSync(absTarget)) {
-      const dmParent = dirname(absTarget);
-      const dmBase = basename(absTarget);
-      const dmBaseLow = dmBase.toLowerCase();
-      try {
-        const entries = readdirSync(dmParent);
-        const exact = entries.find((n) => n === dmBase);
-        const ciMatch =
-          exact ??
-          (process.platform === "darwin" || process.platform === "win32"
-            ? entries.find((n) => n.toLowerCase() === dmBaseLow)
-            : null);
-        if (ciMatch) diskTarget = join(dmParent, ciMatch);
-      } catch {}
-    }
-    dmCandidates = [diskTarget];
+    dmCandidates = [canonicalizeSingleFileLeafCase(absTarget)];
   }
   const seenDmCanon = new Set();
   const dmCi = process.platform === "darwin" || process.platform === "win32";
@@ -3759,7 +3760,9 @@ function resolveFloorOptions(absTarget, options = {}) {
 }
 
 export function planFloorFixes(target = ".", options = {}) {
-  const absTarget = resolve(target);
+  const rawAbsTarget = resolve(target);
+  const absTarget = canonicalizeSingleFileLeafCase(rawAbsTarget);
+  const effectiveTarget = absTarget !== rawAbsTarget ? absTarget : target;
   const effOptions = resolveFloorOptions(absTarget, options);
   options = effOptions;
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
@@ -3796,7 +3799,7 @@ export function planFloorFixes(target = ".", options = {}) {
 
   const reqMaxFileBytes = resolveFloorMaxFileBytes(options);
   const externalCssBlocks = options.dsCss === false ? [] : discoverExternalDsCss(startDir, options.dsCss ?? []);
-  const baseline = checkTarget(target, {
+  const baseline = checkTarget(effectiveTarget, {
     tier: "all",
     dsCss: options.dsCss,
     config: options.config,
@@ -3809,7 +3812,7 @@ export function planFloorFixes(target = ".", options = {}) {
     ...(reqMaxFileBytes !== undefined && reqMaxFileBytes !== null ? { maxFileBytes: reqMaxFileBytes } : {}),
     ...(options.fileTimeoutMs !== undefined ? { fileTimeoutMs: options.fileTimeoutMs } : {}),
   });
-  const uiFiles = collectUiFiles(target);
+  const uiFiles = collectUiFiles(effectiveTarget);
   const absByRel = new Map(uiFiles.map((f) => [f.rel, f.full]));
 
   const floorFiles = new Set();
@@ -3835,7 +3838,7 @@ export function planFloorFixes(target = ".", options = {}) {
   // or rule-set demotion, a config "off" and waivers do. Also run scanTarget unconditionally for Floor-promoted
   // scanTarget-only findings (e.g. dsaf/named-color at "error") so beforeFloor and filesWithFloor stay accurate.
   const tokenRulesWanted = [...TOKEN_FIX_RULES].filter((r) => !ruleFilter || ruleFilter.has(r));
-  const tokenScan = scanTarget(target, {
+  const tokenScan = scanTarget(effectiveTarget, {
     dsCss: options.dsCss === false ? [] : options.dsCss,
     config: options.config || null,
     profile: options.profile,
@@ -4027,9 +4030,12 @@ export function planFloorFixes(target = ".", options = {}) {
 }
 
 export function applyFloorFixes(target = ".", options = {}) {
-  const effOptions = resolveFloorOptions(resolve(target), options);
+  const rawAbsTarget = resolve(target);
+  const absTarget = canonicalizeSingleFileLeafCase(rawAbsTarget);
+  const effectiveTarget = absTarget !== rawAbsTarget ? absTarget : target;
+  const effOptions = resolveFloorOptions(absTarget, options);
   options = effOptions;
-  const plan = planFloorFixes(target, options);
+  const plan = planFloorFixes(effectiveTarget, options);
   if (options.dryRun) return plan;
 
   const modified = [];
@@ -4100,7 +4106,7 @@ export function applyFloorFixes(target = ".", options = {}) {
         })
       )
     : null;
-  const post = checkTarget(target, {
+  const post = checkTarget(effectiveTarget, {
     tier: postRules ? "all" : "floor",
     dsCss: options.dsCss,
     config: options.config,
@@ -4126,7 +4132,7 @@ export function applyFloorFixes(target = ".", options = {}) {
   const postDmState = evaluateDesignMdOrderState(plan.target, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options);
   const postDmFloor = postDmState ? postDmState.orderFindings.filter((f) => f.tier === "floor").length : 0;
 
-  const postTokScan = scanTarget(target, {
+  const postTokScan = scanTarget(effectiveTarget, {
     dsCss: options.dsCss === false ? [] : options.dsCss,
     config: options.config || null,
     profile: options.profile,
@@ -4277,7 +4283,7 @@ async function runCli() {
     console.error("ERROR: Non-empty <target> file or directory is required unless --self-test is passed.");
     process.exit(2);
   }
-  const absCliTarget = resolve(target);
+  const absCliTarget = canonicalizeSingleFileLeafCase(resolve(target));
   if (!existsSync(absCliTarget)) {
     console.error(`ERROR: Target not found: ${escCtl(absCliTarget)}`);
     process.exit(2);

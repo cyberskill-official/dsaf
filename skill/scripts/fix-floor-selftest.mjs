@@ -4434,6 +4434,41 @@ export function runSelfTest({
           );
         }
       }
+
+      // C10-14: single-file UI target BUTTON.CSS when disk holds button.css on darwin/win32 canonicalizes leaf casing
+      {
+        const c1014CleanDir = join(scratch, "c10-14-clean");
+        mkdirSync(c1014CleanDir, { recursive: true });
+        writeFileSync(join(c1014CleanDir, "button.css"), ".btn:focus { outline: none; }\n", "utf8");
+        const c1014CleanApply = applyFloorFixes(join(c1014CleanDir, "button.css"), { dryRun: false, backup: true, dsCss: false });
+        assert.equal(c1014CleanApply.filesModified, 1);
+        assert.equal(c1014CleanApply.afterFloor, 0);
+        assert.equal(c1014CleanApply.files[0].file, "button.css", "C10-14 clean control: exact casing preserves button.css");
+        assert.equal(c1014CleanApply.backups[0].endsWith("button.css.dsaf.bak"), true);
+        assert.equal(readdirSync(c1014CleanDir).includes("button.css.dsaf.bak"), true);
+
+        if (process.platform === "darwin" || process.platform === "win32") {
+          const c1014Dir = join(scratch, "c10-14-case-css");
+          mkdirSync(c1014Dir, { recursive: true });
+          writeFileSync(join(c1014Dir, "button.css"), ".btn:focus { outline: none; }\n", "utf8");
+          const upperBtnTarget = join(c1014Dir, "BUTTON.CSS");
+          const c1014Plan = planFloorFixes(upperBtnTarget, { dsCss: false });
+          assert.equal(c1014Plan.filesPlanned, 1);
+          assert.equal(c1014Plan.files[0].rel, "button.css", "C10-14: planFloorFixes must report real disk casing 'button.css'");
+          const c1014Apply = applyFloorFixes(upperBtnTarget, { dryRun: false, backup: true, dsCss: false });
+          assert.equal(c1014Apply.filesModified, 1);
+          assert.equal(c1014Apply.afterFloor, 0);
+          assert.equal(c1014Apply.files[0].file, "button.css", "C10-14: applyFloorFixes must report real disk casing 'button.css'");
+          assert.equal(c1014Apply.backups[0].endsWith("button.css.dsaf.bak"), true, `C10-14: backup must end with button.css.dsaf.bak, got ${c1014Apply.backups[0]}`);
+          const c1014Entries = readdirSync(c1014Dir);
+          assert.equal(c1014Entries.includes("button.css.dsaf.bak"), true, `C10-14: disk must contain button.css.dsaf.bak, got ${JSON.stringify(c1014Entries)}`);
+          assert.equal(c1014Entries.includes("BUTTON.CSS.dsaf.bak"), false, "C10-14: disk must not contain BUTTON.CSS.dsaf.bak");
+
+          writeFileSync(join(c1014Dir, "card.css"), ".card { outline: none !important; }\n", "utf8");
+          const c1014SkipPlan = planFloorFixes(join(c1014Dir, "CARD.CSS"), { dsCss: false });
+          assert.equal(c1014SkipPlan.manualSkipped[0]?.file, "card.css", "C10-14: manualSkipped must also preserve real disk casing 'card.css'");
+        }
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

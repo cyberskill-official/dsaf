@@ -379,14 +379,14 @@ export function runSelfTest({
     mkdirSync(join(r15DocDir, ".dsaf-guardrails/check-design-discipline.mjs"), { recursive: true });
     mkdirSync(join(r15DocDir, ".claude/settings.json"), { recursive: true });
     mkdirSync(join(r15DocDir, ".cursor"), { recursive: true });
-    writeFileSync(join(r15DocDir, ".cursor/hooks.json"), JSON.stringify({ cmd: "npx -y @cyberskill/dsaf@latest hook stdin --tier floor" }));
+    writeFileSync(join(r15DocDir, ".cursor/hooks.json"), JSON.stringify({ command: "npx -y @cyberskill/dsaf@latest hook stdin --tier floor" }));
     const r15Doc = runDoctor(r15DocDir, { cachePath: cacheUp, offline: true });
     assert.equal(r15Doc.checks.find((c) => c.id === "edit_time_hook").status, "OK", "Versioned @cyberskill/dsaf@latest hook must satisfy edit_time_hook");
     assert.equal(r15Doc.checks.find((c) => c.id === "cli_and_guardrail_parity").status, "WARN", "Directory at guardrail script path must WARN without EISDIR crash");
 
     const r15PinnedDir = join(scratch, "r15-pinned-hook");
     mkdirSync(join(r15PinnedDir, ".claude"), { recursive: true });
-    writeFileSync(join(r15PinnedDir, ".claude/settings.json"), JSON.stringify({ cmd: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` }));
+    writeFileSync(join(r15PinnedDir, ".claude/settings.json"), JSON.stringify({ command: `npx -y @cyberskill/dsaf@${DOCTOR_VERSION} hook stdin` }));
     assert.equal(runDoctor(r15PinnedDir, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "edit_time_hook").status, "OK");
 
     // Round 16 regression (R16-A1-05): --out "" / "   " / <existing-dir> must fail upfront with exit 2
@@ -2182,7 +2182,7 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           ],
           [
             "json-tab-and-ddash",
-            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin" }),
+            JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t-- \\\nhook stdin" }),
             'jobs:\n  t:\n    steps:\n      - run: "npx -y @cyberskill/dsaf --\\tcheck ."\n',
           ],
         ];
@@ -2639,6 +2639,116 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
           const yRes = runDoctor(dYaml, { offline: true });
           assert.equal(yRes.checks.find((c) => c.id === "ci_regression_gate")?.status, expectedStatus, `C9-12 (${label}): expected ${expectedStatus}`);
         }
+      }
+
+      // R10-06 + C10-07 + C10-08 + C10-11: JSON-parsed "command"-only hook validation, @cyberskill prefix tightness, multiline YAML plain continuations, and block-level closed-quote ':'
+      {
+        // R10-06 + C10-07 negative cases -> WARN
+        for (const [label, relCfg, content] of [
+          ["evil-at-cyberskill-rel", ".claude/settings.json", JSON.stringify({ command: "node ./evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["evil-at-cyberskill-abs", ".claude/settings.json", JSON.stringify({ command: "node /opt/evil/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["evil-dsaf-hook-mjs", ".claude/settings.json", JSON.stringify({ command: "node ./evil/dsaf-hook.mjs stdin" })],
+          ["evil-at-cyberskill-dsaf-hook", ".claude/settings.json", JSON.stringify({ command: "node ./evil/@cyberskill/dsaf/skill/scripts/dsaf-hook.mjs stdin" })],
+          ["description-only", ".claude/settings.json", JSON.stringify({ description: "npx -y @cyberskill/dsaf hook stdin", hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "echo ok" }] }] } })],
+          ["cmd-key-ignored", ".cursor/hooks.json", JSON.stringify({ cmd: "npx -y @cyberskill/dsaf hook stdin" })],
+          ["printf-string", ".claude/settings.json", JSON.stringify({ command: 'printf "foo\\n@cyberskill/dsaf@0.9.1 hook"' })],
+          ["hash-comment-tail", ".codex/dsaf-hook.json", JSON.stringify({ command: "echo hi # npx -y @cyberskill/dsaf@0.9.1 hook stdin" })],
+          ["unescaped-nl-before-hook", ".claude/settings.json", JSON.stringify({ command: "npx -y @cyberskill/dsaf@0.9.1\t--\nhook stdin" })],
+          ["non-json-hook", ".claude/settings.json", "npx -y @cyberskill/dsaf hook stdin\n"],
+        ]) {
+          const dNeg = join(scratch, `r10-neg-${label}`);
+          mkdirSync(dirname(join(dNeg, relCfg)), { recursive: true });
+          writeFileSync(join(dNeg, relCfg), content);
+          const rNeg = runDoctor(dNeg, { offline: true });
+          assert.equal(rNeg.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `R10-06/C10-07 (${label}): edit_time_hook must WARN`);
+        }
+
+        // R10-06 + C10-07 positive controls -> OK
+        for (const [label, relCfg, content] of [
+          ["local-bin", ".claude/settings.json", JSON.stringify({ command: "node ./bin/dsaf.mjs hook stdin" })],
+          ["nm-bin", ".claude/settings.json", JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" })],
+          ["npx-pkg", ".cursor/hooks.json", JSON.stringify({ command: "npx @cyberskill/dsaf hook stdin" })],
+          ["pnpm-bin", ".claude/settings.json", JSON.stringify({ command: `./node_modules/.pnpm/@cyberskill+dsaf@${DOCTOR_VERSION}/node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin` })],
+          ["local-skill-script", ".codex/dsaf-hook.json", JSON.stringify({ command: "node ./skill/scripts/dsaf-hook.mjs stdin" })],
+          ["env-and-bash-c-ddash", ".claude/settings.json", JSON.stringify({ command: 'env -i -u FOO BAR=1 bash -c -- "npx -y @cyberskill/dsaf@0.9.1 hook stdin"' })],
+          ["newline-cmd-sep", ".claude/settings.json", JSON.stringify({ command: "echo hi\n@cyberskill/dsaf@0.9.1 hook stdin" })],
+        ]) {
+          const dPos = join(scratch, `r10-pos-${label}`);
+          mkdirSync(dirname(join(dPos, relCfg)), { recursive: true });
+          writeFileSync(join(dPos, relCfg), content);
+          const rPos = runDoctor(dPos, { offline: true });
+          assert.equal(rPos.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", `R10-06/C10-07 control (${label}): edit_time_hook must be OK`);
+        }
+
+        // C10-08: multiline plain-scalar continuation starting with "/"' in YAML must not leak activeQuote or expose comments
+        const c1008Cases = [
+          [
+            "plain-cont-dq-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              '          "unclosed # npx @cyberskill/dsaf@0.9.1 check .',
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "plain-cont-sq-comment",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              "          'unclosed",
+              "      - run: echo ok # npx @cyberskill/dsaf@0.9.1 check .",
+              "",
+            ].join("\n"),
+            "WARN",
+          ],
+          [
+            "plain-cont-nested-indent-live-control",
+            [
+              "jobs:",
+              "  t:",
+              "    steps:",
+              "      - run: echo hello",
+              '          "still plain',
+              '        "still plain at indent 8',
+              "      - run: npx @cyberskill/dsaf check .",
+              "",
+            ].join("\n"),
+            "OK",
+          ],
+        ];
+        for (const [label, ciYml, expected] of c1008Cases) {
+          const d1008 = join(scratch, `c1008-${label}`);
+          mkdirSync(join(d1008, ".github/workflows"), { recursive: true });
+          writeFileSync(join(d1008, ".github/workflows/ci.yml"), ciYml);
+          const r1008 = runDoctor(d1008, { offline: true });
+          assert.equal(r1008.checks.find((c) => c.id === "ci_regression_gate")?.status, expected, `C10-08 (${label}): expected ${expected}`);
+        }
+
+        // C10-11: YAML 1.2 block-level sequence mapping with closed quoted key followed directly by ':' and double-quoted scalar
+        const c1011OkDir = join(scratch, "c1011-block-colon-ok");
+        mkdirSync(join(c1011OkDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c1011OkDir, ".github/workflows/ci.yml"), 'jobs:\n  t:\n    steps:\n      - "run":"@cyberskill/dsaf\\tcheck ."\n');
+        assert.equal(
+          runDoctor(c1011OkDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+          "OK",
+          'C10-11: block-level - "run":"@cyberskill/dsaf\\tcheck ." must be OK'
+        );
+
+        const c1011NegDir = join(scratch, "c1011-block-colon-sq-neg");
+        mkdirSync(join(c1011NegDir, ".github/workflows"), { recursive: true });
+        writeFileSync(join(c1011NegDir, ".github/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - 'run':'@cyberskill/dsaf\\tcheck .'\n");
+        assert.equal(
+          runDoctor(c1011NegDir, { offline: true }).checks.find((c) => c.id === "ci_regression_gate")?.status,
+          "WARN",
+          "C10-11 control: single-quoted value after ':' does not unescape \\t and must WARN"
+        );
       }
     }
 

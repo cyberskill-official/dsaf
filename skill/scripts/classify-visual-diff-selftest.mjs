@@ -2402,6 +2402,309 @@ export function runSelfTest({
       );
     }
 
+    // R10-01..R10-05, R10-09, R10-10: Round 10 regressions & controls
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R10-01: pushFromStringExpr only pops delimStack on '}' inside ${...} when top.depth > 0
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", '+<div className={clsx({ a: `${x}`, fixed: isOpen })} />')
+        ).bucket,
+        "interaction-affecting",
+        "R10-01: .tsx clsx({ a: `${x}`, fixed: isOpen }) keeps outer object frame and detects fixed"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", '+<div :class="{ a: `${x}`, fixed: isOpen }" />')
+        ).bucket,
+        "interaction-affecting",
+        "R10-01: .vue :class=\"{ a: `${x}`, fixed: isOpen }\" keeps outer object frame and detects fixed"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", '+<div className={clsx({ a: `${x}`, rounded: isOpen })} />')
+        ).bucket,
+        "appearance-only",
+        "R10-01 control: .tsx clsx({ a: `${x}`, rounded: isOpen }) remains appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", '+<div :class="{ a: `${x}`, rounded: isOpen }" />')
+        ).bucket,
+        "appearance-only",
+        "R10-01 control: .vue :class=\"{ a: `${x}`, rounded: isOpen }\" remains appearance-only"
+      );
+
+      // R10-02: Pass astroFrontmatterLex.tplStack into stripLineComments & track multi-line non-styled JS templates
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " ---\n const s = `\n /* not a block comment\n `;\n ---\n+<button disabled>Submit</button>")
+        ).bucket,
+        "interaction-affecting",
+        "R10-02: /* inside .astro frontmatter multi-line template must not trap frontmatter"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " ---\n const s = `\n // `\n const ok = 1;\n ---\n+<button disabled>Submit</button>")
+        ).bucket,
+        "interaction-affecting",
+        "R10-02: // ` inside .astro frontmatter multi-line template must not strip closing backtick"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " const s = `\n /* not a block comment\n `;\n+<button disabled>Submit</button>")
+        ).bucket,
+        "interaction-affecting",
+        "R10-02: /* inside .tsx multi-line template must not hide following <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.ts", " const html = `\n+<button disabled>Submit</button>\n `;")
+        ).bucket,
+        "logic-only",
+        "R10-02: <button disabled> inside .ts multi-line template must stay masked as logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.js", " const html = `\n+<button disabled>Submit</button>\n `;")
+        ).bucket,
+        "logic-only",
+        "R10-02: <button disabled> inside .js multi-line template must stay masked as logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " ---\n /*\n+<button disabled>hidden</button>\n */\n ---\n <div>ok</div>")
+        ).bucket,
+        "logic-only",
+        "R10-02 control: real /* ... */ comment in .astro frontmatter still strips <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " const s = `\n ${/*\n+<button disabled>hidden</button>\n */ 1}\n `;")
+        ).bucket,
+        "logic-only",
+        "R10-02 control: real /* ... */ inside ${...} of .tsx template still strips <button disabled>"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.tsx", " const s = `\n ${<div>\n+<button disabled>Submit</button>\n </div>}\n `;")
+        ).bucket,
+        "interaction-affecting",
+        "R10-02 control: real <button disabled> inside ${...} of .tsx template stays interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.ts", " const html = `\n ok\n `;\n+const btn = <button disabled>Submit</button>;")
+        ).bucket,
+        "interaction-affecting",
+        "R10-02 control: real <button disabled> after .ts multi-line template closes stays interaction-affecting"
+      );
+
+      // R10-03: Quote-aware open tag masking & post-classAttrEndIdx tail masking for non-JS markup files
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <div\n   title=\"hello\n+  class='fixed'\n   \"\n />")
+        ).bucket,
+        "logic-only",
+        "R10-03: .vue multi-line quoted attribute keeps class='fixed' masked as logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <div\n   :class=\"[\n     'px-4'\n+  ]\" title='Invalid class=\"fixed\"' />\n")
+        ).bucket,
+        "appearance-only",
+        "R10-03: .vue trailing title='Invalid class=\"fixed\"' after :class close stays masked"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/a.html", " <div\n   title=\"hello\n+  class='fixed'\n   \"\n />")
+        ).bucket,
+        "logic-only",
+        "R10-03: .html multi-line quoted attribute keeps class='fixed' masked as logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " <div\n   class:list={[\n     \"px-4\",\n+  ]} title='Invalid class=\"fixed\"' />\n")
+        ).bucket,
+        "appearance-only",
+        "R10-03: .astro trailing title='Invalid class=\"fixed\"' after class:list close stays masked"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <div\n   :class=\"[\n     'px-4'\n+  ]\" class=\"fixed\" />\n")
+        ).bucket,
+        "interaction-affecting",
+        "R10-03 control: real class='fixed' after :class close in .vue still triggers interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.vue", " <div\n   title=\"hello\n+  \">5\" <button disabled /></div>")
+        ).bucket,
+        "interaction-affecting",
+        "R10-03 control: quote in HTML text after closing > in .vue does not mask <button disabled />"
+      );
+
+      // R10-04: TS tuple/fn params, export default/declare prefixes, and blank/comment-only stripped lines
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props = [\n   { a: string },\n   {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   }\n ];'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: multi-line tuple type Props = [ { a: string }, { cursor: ... } ] stays excluded"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Fn = (\n   a: { x: number },\n   b: {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   }\n ) => void;'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: multi-line fn params type Fn = ( a: { ... }, b: { cursor: ... } ) => void stays excluded"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' export declare interface Props {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n }'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: export declare interface Props stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' export default interface Props {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n }'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: export default interface Props stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' declare type Props = {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: declare type Props stays excluded from StyleX tracking"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' type Props = { a: string; }\n // comment\n\n & {\n   cursor: {\n-    default: "pointer",\n+    default: "not-allowed",\n   };\n };'
+          )
+        ).bucket,
+        "logic-only",
+        "R10-04: pendingTsType survives blank/comment-only stripped lines before & {"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff(
+            "src/a.stylex.ts",
+            ' export declare interface Props {\n   a: string;\n }\n // comment\n const styles = stylex.create({\n   btn: {\n     cursor: {\n-      default: "pointer",\n+      default: "not-allowed",\n     },\n   },\n });'
+          )
+        ).bucket,
+        "interaction-affecting",
+        "R10-04 control: stylex.create after export declare interface and comment still tracks interaction edit"
+      );
+
+      // R10-05: Tighten closeTagRe lookahead against regex literals x</div/i
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = x</div/i.test(s);")).bucket,
+        "logic-only",
+        "R10-05: x</div/i.test(s) in .tsx stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.ts", "+const ok = x</Foo/i.test(s);")).bucket,
+        "logic-only",
+        "R10-05: x</Foo/i.test(s) in .ts stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+  world</div>")).bucket,
+        "appearance-only",
+        "R10-05 control: real world</div> closing tag remains appearance-only"
+      );
+
+      // R10-09: Strip comments/strings on hunkContext and compare last unclosed <style> vs </style>
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ // <style>\n+<button disabled>Go</button>"
+        ).bucket,
+        "interaction-affecting",
+        "R10-09: .vue hunk header with // <style> must not lock raw CSS mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/a.html b/src/a.html\n+++ b/src/a.html\n@@ -10,3 +10,3 @@ <!-- <style> -->\n+<button disabled>Go</button>"
+        ).bucket,
+        "interaction-affecting",
+        "R10-09: .html hunk header with <!-- <style> --> must not lock raw CSS mode"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ <style jsx>\n+<button disabled>Go</button>"
+        ).bucket,
+        "interaction-affecting",
+        "R10-09: .vue hunk header with <style jsx> must not lock raw CSS mode"
+      );
+      const r1009Scoped = classifyVisualDiff(
+        "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ <style scoped>\n+.btn { color: red; }"
+      );
+      assert.equal(r1009Scoped.bucket, "appearance-only", "R10-09 control: .vue <style scoped> hunk header enters raw CSS mode");
+      assert.ok(r1009Scoped.evidence.appearanceProperties.includes("color"));
+      const r1009Reopen = classifyVisualDiff(
+        "diff --git a/src/A.vue b/src/A.vue\n+++ b/src/A.vue\n@@ -10,3 +10,3 @@ </style><style scoped>\n+.btn { color: red; }"
+      );
+      assert.equal(r1009Reopen.bucket, "appearance-only", "R10-09 control: .vue </style><style scoped> enters raw CSS mode");
+      assert.ok(r1009Reopen.evidence.appearanceProperties.includes("color"));
+
+      // R10-10: Astro class:list={...} support & Svelte class:list exclusion
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", '+<div class:list={["px-4", { fixed: isOpen }]} />')
+        ).bucket,
+        "interaction-affecting",
+        "R10-10: Astro class:list={[\"px-4\", { fixed: isOpen }]} detects fixed"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " <div\n   class:list={[\n     \"px-4\",\n+    { fixed: isOpen },\n   ]}\n />")
+        ).bucket,
+        "interaction-affecting",
+        "R10-10: multi-line Astro class:list={[...]} detects fixed"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", '+<div class:list={["px-4", { rounded: isOpen }]} />')
+        ).bucket,
+        "appearance-only",
+        "R10-10 control: Astro class:list={[\"px-4\", { rounded: isOpen }]} remains appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/Page.astro", " <div\n   class:list={[\n     \"px-4\",\n+    { rounded: isOpen },\n   ]}\n />")
+        ).bucket,
+        "appearance-only",
+        "R10-10 control: multi-line Astro class:list={[...]} with rounded remains appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(
+          mkDiff("src/A.svelte", "+<div class:fixed={isOpen} />")
+        ).bucket,
+        "interaction-affecting",
+        "R10-10 control: Svelte class:fixed={isOpen} still triggers interaction-affecting"
+      );
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

@@ -6304,6 +6304,64 @@ spacing:
         assert.equal(s908Def.__darkCssTokens?.get("s9.tok.ctrl"), "#333333", "S9-08 control: valid dark root :is(:root, html):where(.dark):not(.light) keeps root priority");
         assert.equal(s908Def.get("s9.light.a"), "#222222", "S9-08: :root:where(.card) must not stick as light root over .card");
         assert.equal(s908Def.get("s9.light.ctrl"), "#333333", "S9-08 control: valid light root :root:where(.light, ...) keeps root priority");
+
+        // Round 10 Audit Fixes: S10-16 & S10-17
+        // S10-16: reject trailing :not(:root|html|body|:host) when branch relies on theme class/attr/& without explicit root element
+        const s1016Css = join(r4Dir, "s1016-root-not-root.css");
+        writeFileSync(
+          s1016Css,
+          [
+            ".dark:not(:root) { --s10-dark-a: #111111; }",
+            ".dark:not(html) { --s10-dark-b: #111111; }",
+            '[data-theme="dark"]:not(:root) { --s10-dark-c: #111111; }',
+            ".dark { &:not(:root) { --s10-dark-d: #111111; } }",
+            ":is(:root, .dark):not(:root) { --s10-dark-e: #111111; }",
+            ":root.dark:not(:host) { --s10-dark-ctrl: #333333; }",
+            ".dark .card { --s10-dark-a: #222222; --s10-dark-b: #222222; --s10-dark-c: #222222; --s10-dark-d: #222222; --s10-dark-e: #222222; --s10-dark-ctrl: #444444; }",
+            ".light:not(:root) { --s10-light-a: #111111; }",
+            '[data-theme="light"]:not(body) { --s10-light-b: #111111; }',
+            ".light { &:not(:root) { --s10-light-c: #111111; } }",
+            ":root:not(:host) { --s10-light-ctrl: #333333; }",
+            ".card { --s10-light-a: #222222; --s10-light-b: #222222; --s10-light-c: #222222; --s10-light-ctrl: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s1016Def = loadDefinedTokens(s1016Css);
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.a"), "#222222", "S10-16: .dark:not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.b"), "#222222", "S10-16: .dark:not(html) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.c"), "#222222", "S10-16: [data-theme=\"dark\"]:not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.d"), "#222222", "S10-16: .dark { &:not(:root) } must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.e"), "#222222", "S10-16: :is(:root, .dark):not(:root) must not get root lockedKeys priority over .dark .card");
+        assert.equal(s1016Def.__darkCssTokens?.get("s10.dark.ctrl"), "#333333", "S10-16 control: :root.dark:not(:host) preserves root priority");
+        assert.equal(s1016Def.get("s10.light.a"), "#222222", "S10-16: .light:not(:root) must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.b"), "#222222", "S10-16: [data-theme=\"light\"]:not(body) must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.c"), "#222222", "S10-16: .light { &:not(:root) } must not get root lockedKeys priority over .card");
+        assert.equal(s1016Def.get("s10.light.ctrl"), "#333333", "S10-16 control: :root:not(:host) preserves root priority");
+
+        // S10-17: skip CSS blocks whose selector branches all expand to [] (empty :where()/:is() matches 0 elements)
+        const s1017Css = join(r4Dir, "s1017-empty-where-is.css");
+        writeFileSync(
+          s1017Css,
+          [
+            ".dark:where():where(.a, .b):where(.dark) { --s10-empty-a: #111111; }",
+            ".dark:where() { --s10-empty-b: #111111; }",
+            ":is() { --s10-empty-c: #111111; }",
+            `.dark:where(:is()):where(${Array.from({ length: 1025 }, (_, i) => `.k${i}`).join(", ")}):where(.dark) { --s10-empty-d: #111111; }`,
+            ":where(), :is() { --s10-empty-e: #111111; }",
+            ".dark:where(), .dark .card { --s10-mixed-dark: #222222; }",
+            ".dark:where(.card):where(.dark) { --s10-ctrl-dark: #333333; }",
+            ":root:where(.card) { --s10-ctrl-light: #444444; }",
+          ].join("\n") + "\n"
+        );
+        const s1017Def = loadDefinedTokens(s1017Css);
+        for (const key of ["s10.empty.a", "s10.empty.b", "s10.empty.c", "s10.empty.d", "s10.empty.e"]) {
+          assert.equal(s1017Def.get(key), undefined, `S10-17: empty :where()/:is() block (${key}) must never leak into light def`);
+          assert.equal(s1017Def.__darkCssTokens?.get(key), undefined, `S10-17: empty :where()/:is() block (${key}) must never leak into dark tokens`);
+        }
+        assert.equal(s1017Def.get("s10.mixed.dark"), undefined, "S10-17: .dark:where(), .dark .card must not leak into light def");
+        assert.equal(s1017Def.__darkCssTokens?.get("s10.mixed.dark"), "#222222", "S10-17: .dark:where(), .dark .card routes remaining dark branch to dark tokens");
+        assert.equal(s1017Def.get("s10.ctrl.dark"), undefined, "S10-17 control: non-empty .dark:where(.card):where(.dark) routes to dark only");
+        assert.equal(s1017Def.__darkCssTokens?.get("s10.ctrl.dark"), "#333333");
+        assert.equal(s1017Def.get("s10.ctrl.light"), "#444444", "S10-17 control: non-empty :root:where(.card) stays in light def");
       }
     }
 

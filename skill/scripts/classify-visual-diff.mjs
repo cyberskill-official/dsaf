@@ -2324,7 +2324,7 @@ function isStylexConditionKey(rawKey) {
 }
 
 const TS_TYPE_OR_IFACE_DECL_RE =
-  /^\s*(?:export\s+)?(?:interface\s+[A-Za-z_$]|type\s+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:=|<))/;
+  /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:interface\s+[A-Za-z_$]|type\s+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:=|<))/;
 
 function createStyleObjKeyTracker() {
   return {
@@ -2362,6 +2362,7 @@ function clearPendingTsType(tracker) {
 function isTsTypeContinuingOnLine(tracker, line) {
   if (!tracker.pendingTsType) return false;
   if (tracker.quote || tracker.tplStack.length > 0) return true;
+  if (/^\s*$/.test(line)) return true;
   if (
     tracker.pendingTsCont ||
     tracker.pendingTsAngle > 0 ||
@@ -2395,7 +2396,7 @@ function advanceStyleObjKeyTracker(line, tracker) {
     tracker.tplStack.length === 0 &&
     TS_TYPE_OR_IFACE_DECL_RE.test(line)
   ) {
-    const isAlias = /^\s*(?:export\s+)?type\b/.test(line);
+    const isAlias = /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?type\b/.test(line);
     tracker.pendingTsType = true;
     tracker.pendingTsIsAlias = isAlias;
     tracker.pendingTsNeedEq = isAlias;
@@ -2457,7 +2458,13 @@ function advanceStyleObjKeyTracker(line, tracker) {
       }
     }
     if (ch === "{") {
-      if (tracker.pendingTsType && tracker.pendingTsAngle === 0 && !tracker.pendingTsNeedEq) {
+      if (
+        tracker.pendingTsType &&
+        tracker.pendingTsAngle === 0 &&
+        tracker.pendingTsParen === 0 &&
+        tracker.pendingTsBracket === 0 &&
+        !tracker.pendingTsNeedEq
+      ) {
         tracker.tsTypeDepth = tracker.braceDepth;
         tracker.tsTypeIsAlias = tracker.pendingTsIsAlias;
         clearPendingTsType(tracker);
@@ -2547,13 +2554,15 @@ function advanceStyleObjKeyTracker(line, tracker) {
   }
   if (tracker.pendingTsType) {
     const trimmedEnd = line.trimEnd();
-    tracker.pendingTsCont =
-      tracker.pendingTsAngle > 0 ||
-      tracker.pendingTsParen > 0 ||
-      tracker.pendingTsBracket > 0 ||
-      tracker.pendingTsNeedEq ||
-      /[=|&<(\[,?:]\s*$|\bextends\s*$/.test(trimmedEnd) ||
-      /^\s*(?:export\s+)?interface\s+[A-Za-z0-9_$\s]+$/.test(trimmedEnd);
+    if (trimmedEnd.length > 0) {
+      tracker.pendingTsCont =
+        tracker.pendingTsAngle > 0 ||
+        tracker.pendingTsParen > 0 ||
+        tracker.pendingTsBracket > 0 ||
+        tracker.pendingTsNeedEq ||
+        /(?:[=|&<(\[,?:]|=>)\s*$|\bextends\s*$/.test(trimmedEnd) ||
+        /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?interface\s+[A-Za-z0-9_$\s]+$/.test(trimmedEnd);
+    }
   }
 }
 
@@ -3181,7 +3190,7 @@ function extractTailwindClassTokens(
         }
         if (ch === "}") {
           top.depth--;
-          if (delimStack.length > 0) {
+          if (top.depth > 0 && delimStack.length > 0) {
             const topD = delimStack[delimStack.length - 1];
             if (topD.kind === "obj" || topD.kind === "block") delimStack.pop();
           }
@@ -3251,8 +3260,8 @@ function extractTailwindClassTokens(
     }
   };
 
-  // Match className="..." / class="..." / :class="..." / className={...} (with balanced braces)
-  const attrHeadRe = /(?:^|[\s<])(?:(className|class)|(:class|v-bind:class))\s*=\s*/g;
+  // Match className="..." / class="..." / :class="..." / class:list={...} / className={...} (with balanced braces)
+  const attrHeadRe = /(?:^|[\s<])(?:(?:(className|class)|(:class|v-bind:class))\s*=\s*|class:list\s*=\s*(?=\{))/g;
   const scannedAttrBraceSpans = [];
   const scannedAttrSpans = [];
   let lastAttrEnd = -1;
@@ -3318,7 +3327,7 @@ function extractTailwindClassTokens(
     for (const tok of m[1].split(/\s+/)) if (tok && !tok.startsWith("!")) tokens.push(tok);
   }
   if (!isTsNonJsx) {
-    for (const m of line.matchAll(/\bclass:([^\s=/>]+)/g)) {
+    for (const m of line.matchAll(/\bclass:(?!list\s*=)([^\s=/>]+)/g)) {
       if (nonCodeMask && nonCodeMask[m.index]) continue;
       tokens.push(m[1]);
     }
@@ -3795,7 +3804,7 @@ function hasStructuralMarkupTagDiff(line, scanAngles = null, scanParens = null, 
       if (!nonCodeMask || !nonCodeMask[tagStart]) return true;
     }
   }
-  const closeTagRe = /<\/(?:[a-z][a-z0-9-]*|[A-Z][A-Za-z0-9_.]*)(?=[\s/>]|$)/g;
+  const closeTagRe = /<\/(?:[a-z][a-z0-9-]*|[A-Z][A-Za-z0-9_.]*)(?=[ \t]*(?:>|$))/g;
   for (const m of line.matchAll(closeTagRe)) {
     if (!nonCodeMask || !nonCodeMask[m.index]) return true;
   }
@@ -3836,13 +3845,13 @@ function hasStructuralMarkupTagDiff(line, scanAngles = null, scanParens = null, 
 
 function hasClassEditSignal(line, nonCodeMask = null, isTsNonJsx = false) {
   if (!isTsNonJsx) {
-    const attrHeadRe = /(?:^|[\s<])(?:className|class|:class|v-bind:class)\s*=/g;
+    const attrHeadRe = /(?:^|[\s<])(?:(?:className|class|:class|v-bind:class)\s*=|class:list\s*=\s*\{)/g;
     for (const m of line.matchAll(attrHeadRe)) {
       let attrStart = m.index;
       while (attrStart < m.index + m[0].length && /[\s<]/.test(line[attrStart])) attrStart++;
       if (!nonCodeMask || !nonCodeMask[attrStart]) return true;
     }
-    for (const m of line.matchAll(/\bclass:[^\s=/>]+/g)) {
+    for (const m of line.matchAll(/\bclass:(?!list\s*=)[^\s=/>]+/g)) {
       if (!nonCodeMask || !nonCodeMask[m.index]) return true;
     }
   }
@@ -3855,7 +3864,7 @@ function hasClassEditSignal(line, nonCodeMask = null, isTsNonJsx = false) {
   return false;
 }
 
-function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null) {
+function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null, isJsLike = true) {
   const attrs = collectAttrs ? [] : null;
   const s = String(code || "");
   const getAngles = scanAngles || createAngleScanner(s);
@@ -3899,7 +3908,7 @@ function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null
       const tagToken = m[1];
       const tagName = tagToken.slice(1);
       if (lazyTailMaskFrom !== -1 && curNonCodeMask === null && nonCodeMask) {
-        curNonCodeMask = computeJsNonCodeMask(s, lazyTailMaskFrom);
+        curNonCodeMask = isJsLike ? computeJsNonCodeMask(s, lazyTailMaskFrom) : nonCodeMask;
       }
       if (curNonCodeMask && curNonCodeMask[tagStart]) {
         i = tagStart + tagToken.length;
@@ -4053,7 +4062,7 @@ function scanJsxOpenTagLine(code, state, collectAttrs = false, scanAngles = null
   return attrs || [];
 }
 
-function extractInteractionAttrsOnTag(line, stateSnapshot, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null) {
+function extractInteractionAttrsOnTag(line, stateSnapshot, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null, isJsLike = true) {
   const clone = {
     inOpenTag: Boolean(stateSnapshot?.inOpenTag),
     braceDepth: Number(stateSnapshot?.braceDepth || 0),
@@ -4069,7 +4078,7 @@ function extractInteractionAttrsOnTag(line, stateSnapshot, scanAngles = null, sc
     incEnd: -1,
     exprMinStart: 0,
   };
-  return scanJsxOpenTagLine(line, clone, true, scanAngles, scanParens, nonCodeMask, isTsNonJsx, checkReturnSig);
+  return scanJsxOpenTagLine(line, clone, true, scanAngles, scanParens, nonCodeMask, isTsNonJsx, checkReturnSig, isJsLike);
 }
 
 function countBraceDelta(line) {
@@ -4236,8 +4245,8 @@ function advanceTemplateState(line, tplStack, opts = {}) {
   };
 }
 
-function advanceJsxOpenTagState(code, state, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null) {
-  scanJsxOpenTagLine(code, state, false, scanAngles, scanParens, nonCodeMask, isTsNonJsx, checkReturnSig);
+function advanceJsxOpenTagState(code, state, scanAngles = null, scanParens = null, nonCodeMask = null, isTsNonJsx = false, checkReturnSig = null, isJsLike = true) {
+  scanJsxOpenTagLine(code, state, false, scanAngles, scanParens, nonCodeMask, isTsNonJsx, checkReturnSig, isJsLike);
 }
 
 const STYLE_CALL_HEAD_RE = /\b(?:stylex\.create|css|makeStyles|createStyles|styleVariants|globalStyle|styled(?:\.[A-Za-z0-9_$]+)?)\s*(?=[(<])/g;
@@ -4558,14 +4567,22 @@ function sliceStyledTemplateTextInfo(code, scanAngles = null, knownBtStart = -1,
   return { btStart, text: code.slice(btStart + 1), endIdx: code.length, closed: false };
 }
 
-function scanLineJsMaskAndStyledTemplates(code, startFrom, scanAngles, preResolvedBt = -1) {
+function scanLineJsMaskAndStyledTemplates(code, startFrom, scanAngles, preResolvedBt = -1, initLexState = null) {
   const n = code.length;
   const mask = new Uint8Array(n);
   const templates = [];
-  if (!code || startFrom >= n) return { mask, templates, hasUnclosedQuote: false };
+  if (!code || startFrom >= n) {
+    return {
+      mask,
+      templates,
+      hasUnclosedQuote: false,
+      endState: cloneJsLexState(initLexState) || createJsLexState(),
+    };
+  }
 
   const getParenClose = code.includes("(") ? createDelimScanner(code, "(", ")") : null;
-  const st = createJsLexState();
+  const st = cloneJsLexState(initLexState) || createJsLexState();
+  resetJsLexLineOffsets(st);
   let abortStyledHead = false;
 
   for (let i = startFrom; i < n; i++) {
@@ -4595,7 +4612,11 @@ function scanLineJsMaskAndStyledTemplates(code, startFrom, scanAngles, preResolv
         const info = sliceStyledTemplateTextInfo(code, scanAngles, bt, mask);
         if (info) {
           templates.push(info);
-          if (!info.closed) break;
+          if (!info.closed) {
+            st.lastSig = "`";
+            resetJsLexIdent(st);
+            break;
+          }
           st.lastSig = "`";
           resetJsLexIdent(st);
           i = info.endIdx;
@@ -4614,7 +4635,12 @@ function scanLineJsMaskAndStyledTemplates(code, startFrom, scanAngles, preResolv
       i = consumed;
     }
   }
-  return { mask, templates, hasUnclosedQuote: Boolean(st.quote) && !code.trimEnd().endsWith("\\") };
+  return {
+    mask,
+    templates,
+    hasUnclosedQuote: Boolean(st.quote) && !code.trimEnd().endsWith("\\"),
+    endState: st,
+  };
 }
 
 function sliceStyledTemplateText(code, scanAngles = null, knownBtStart = -1) {
@@ -4749,11 +4775,12 @@ function advancePostStyleGenericOnLine(code, st, startIdx, isVanillaExtract, sca
   return { status: "aborted", idx: pos };
 }
 
-function detectPendingStyleGeneric(code, isVanillaExtract, scanAngles, startFrom = 0) {
+function detectPendingStyleGeneric(code, isVanillaExtract, scanAngles, startFrom = 0, initLexState = null) {
   if (!code || !code.includes("<")) return null;
   const headRe = isVanillaExtract ? GENERIC_STYLE_HEAD_VE_Y : GENERIC_STYLE_HEAD_Y;
   const getAngles = scanAngles || createAngleScanner(code);
-  const scanSt = createJsLexState();
+  const scanSt = cloneJsLexState(initLexState) || createJsLexState();
+  resetJsLexLineOffsets(scanSt);
 
   for (let i = 0; i < code.length; i++) {
     const consumed = stepJsStringOrTpl(code, i, scanSt);
@@ -5622,32 +5649,13 @@ function detectAstroInitialFrontmatter(streamLines) {
   return true;
 }
 
-function computeOpenJsxAttrMask(code, jsxTagState) {
-  if (jsxTagState.quote && !jsxTagState.braceDepth && jsxTagState.tplStack.length === 0) {
-    let qClose = -1;
-    for (let qi = 0; qi < code.length; qi++) {
-      if (code[qi] === "\\" && qi + 1 < code.length) {
-        qi++;
-        continue;
-      }
-      if (code[qi] === jsxTagState.quote) {
-        qClose = qi;
-        break;
-      }
-    }
-    if (qClose === -1) return new Uint8Array(code.length).fill(1);
-    const mask = computeJsNonCodeMask(code, qClose + 1);
-    mask.fill(1, 0, qClose + 1);
-    return mask;
-  }
-  const st = { ...cloneJsLexState(jsxTagState), braceDepth: jsxTagState.braceDepth };
+function scanOpenExprAttrMask(code, startIdx, mask, initLexState, initialBraceDepth) {
+  const st = { ...(cloneJsLexState(initLexState) || createJsLexState()), braceDepth: initialBraceDepth };
   resetJsLexLineOffsets(st);
-  const mask = new Uint8Array(code.length);
-  let exprClosedAt = -1;
-  for (let qi = 0; qi < code.length; qi++) {
+  for (let qi = startIdx; qi < code.length; qi++) {
     const wasInStrOrTpl =
       Boolean(st.quote) || (st.tplStack.length > 0 && st.tplStack[st.tplStack.length - 1].type === "tpl");
-    const consumed = stepJsStringOrTpl(code, qi, st, 0, code.length, true);
+    const consumed = stepJsStringOrTpl(code, qi, st, startIdx, code.length, true);
     if (consumed !== -1) {
       const nowInStrOrTpl =
         Boolean(st.quote) || (st.tplStack.length > 0 && st.tplStack[st.tplStack.length - 1].type === "tpl");
@@ -5663,11 +5671,23 @@ function computeOpenJsxAttrMask(code, jsxTagState) {
     } else if (code[qi] === "}") {
       st.braceDepth--;
       if (st.braceDepth <= 0 && !st.quote && st.tplStack.length === 0) {
-        exprClosedAt = qi;
-        break;
+        return qi;
       }
     }
   }
+  return -1;
+}
+
+function computeOpenJsxAttrMask(code, jsxTagState) {
+  if (jsxTagState.quote && !jsxTagState.braceDepth && jsxTagState.tplStack.length === 0) {
+    const qClose = findClosingAttrQuote(code, 0, jsxTagState.quote);
+    if (qClose === -1) return new Uint8Array(code.length).fill(1);
+    const mask = computeJsNonCodeMask(code, qClose + 1);
+    mask.fill(1, 0, qClose + 1);
+    return mask;
+  }
+  const mask = new Uint8Array(code.length);
+  const exprClosedAt = scanOpenExprAttrMask(code, 0, mask, jsxTagState, jsxTagState.braceDepth);
   if (exprClosedAt !== -1 && exprClosedAt + 1 < code.length) {
     const tailMask = computeJsNonCodeMask(code, exprClosedAt + 1);
     mask.set(tailMask.subarray(exprClosedAt + 1), exprClosedAt + 1);
@@ -5675,18 +5695,108 @@ function computeOpenJsxAttrMask(code, jsxTagState) {
   return mask;
 }
 
+function computeOpenMarkupTagMask(code, jsxTagState, scriptRanges = null) {
+  const n = code.length;
+  const mask = new Uint8Array(n);
+  if (n === 0) return mask;
+  let i = 0;
+  let inTag = false;
+  const scRanges = Array.isArray(scriptRanges) ? scriptRanges : [];
+  let srIdx = 0;
+
+  if (jsxTagState.inOpenTag) {
+    if (jsxTagState.quote && !jsxTagState.braceDepth && jsxTagState.tplStack.length === 0) {
+      const qClose = findClosingAttrQuote(code, 0, jsxTagState.quote);
+      if (qClose === -1) return mask.fill(1);
+      mask.fill(1, 0, qClose + 1);
+      i = qClose + 1;
+      inTag = true;
+    } else if (jsxTagState.braceDepth > 0 || jsxTagState.tplStack.length > 0) {
+      const exprClosedAt = scanOpenExprAttrMask(code, 0, mask, jsxTagState, jsxTagState.braceDepth);
+      if (exprClosedAt === -1) return mask;
+      i = exprClosedAt + 1;
+      inTag = true;
+    } else {
+      inTag = true;
+    }
+  }
+
+  while (i < n) {
+    while (srIdx < scRanges.length && scRanges[srIdx][1] <= i) srIdx++;
+    if (srIdx < scRanges.length && i >= scRanges[srIdx][0] && i < scRanges[srIdx][1]) {
+      i = scRanges[srIdx][1];
+      inTag = false;
+      continue;
+    }
+    const ch = code[i];
+    if (!inTag) {
+      if (ch === "<" && i + 1 < n && /[A-Za-z]/.test(code[i + 1]) && (i === 0 || /[\s(=:?,\[{!>&|]/.test(code[i - 1]))) {
+        inTag = true;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const qClose = findClosingAttrQuote(code, i + 1, ch);
+      const end = qClose !== -1 ? qClose + 1 : n;
+      mask.fill(1, i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "{") {
+      const exprInit = createJsLexState();
+      exprInit.lastSig = "{";
+      const exprClosedAt = scanOpenExprAttrMask(code, i + 1, mask, exprInit, 1);
+      i = exprClosedAt !== -1 ? exprClosedAt + 1 : n;
+      continue;
+    }
+    if (ch === ">") {
+      inTag = false;
+    }
+    i++;
+  }
+  return mask;
+}
+
+function isHunkHeaderInStyleTag(hunkContext) {
+  if (!hunkContext || !/style/i.test(hunkContext)) return false;
+  const stripped = stripLineComments(
+    hunkContext,
+    { inBlockComment: false, inMarkupComment: false, markupCommentKind: null },
+    false,
+    false,
+    null,
+    true,
+    { allowInlineStyleTags: true }
+  );
+  const mask = computeJsNonCodeMask(stripped);
+  const getHtmlOpenTagEnd = createHtmlOpenTagEndScanner(stripped);
+  let lastOpen = -1;
+  for (const m of stripped.matchAll(/<style\b/gi)) {
+    if (mask[m.index]) continue;
+    const tagEnd = getHtmlOpenTagEnd(m.index);
+    const header = stripped.slice(m.index, tagEnd);
+    if (/^<style\s+jsx\b/i.test(header)) continue;
+    lastOpen = m.index;
+  }
+  let lastClose = -1;
+  for (const m of stripped.matchAll(/<\/style\s*>/gi)) {
+    if (mask[m.index]) continue;
+    lastClose = m.index;
+  }
+  return lastOpen !== -1 && lastOpen > lastClose;
+}
+
 function analyzeStream(streamLines, fileMeta, hunkContext) {
   const commentState = { inBlockComment: false, inMarkupComment: false, markupCommentKind: null };
   let inStyleTag =
     fileMeta.isStylesheet ||
-    (fileMeta.isMarkupFile &&
-      !fileMeta.isJsLikeFile &&
-      /<style\b/i.test(hunkContext) &&
-      !/<\/style\s*>/i.test(hunkContext));
+    (fileMeta.isMarkupFile && !fileMeta.isJsLikeFile && isHunkHeaderInStyleTag(hunkContext));
   let inScriptTag = false;
   let inAstroFrontmatter = fileMeta.isAstroFile ? detectAstroInitialFrontmatter(streamLines) : false;
   let astroFrontmatterDone = false;
   let astroFrontmatterLex = createJsLexState();
+  let jsTplLex = createJsLexState();
   let inDesignMdCssFence = false;
   let inInlineStyleObjDepth = 0;
   let inStyleCallObjDepth = 0;
@@ -5777,7 +5887,13 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
     }
 
     const isCssCommentMode = fileMeta.isStylesheet || (!inAstroFrontmatter && inStyleTag) || inStyledTemplate;
-    const initTplFrames = inStyledTemplate ? styledTplStack.slice(1) : null;
+    const initTplFrames = inAstroFrontmatter
+      ? astroFrontmatterLex.tplStack
+      : inStyledTemplate
+      ? styledTplStack.slice(1)
+      : fileMeta.isJsLikeFile && jsTplLex.tplStack.length > 0
+      ? jsTplLex.tplStack
+      : null;
     const initCssQuote = inStyledTemplate && styledTplStack.length === 1 ? (styledTplStack[0].cssQuote ?? null) : null;
     const code = stripLineComments(raw, commentState, isCssCommentMode, inStyledTemplate, initTplFrames, true, {
       initialCssQuote: initCssQuote,
@@ -5876,16 +5992,24 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
     let newTemplates = [];
     let hasUnclosedJsQuote = false;
     let nextAstroFrontmatterLex = astroFrontmatterLex;
+    let nextJsTplLex = jsTplLex;
     if (inAstroFrontmatter) {
       const fmMaskRes = computeJsNonCodeMaskWithState(code, astroFrontmatterLex, 0, false);
       tplSearchMask = fmMaskRes.mask;
       nextAstroFrontmatterLex = fmMaskRes.endState;
     } else if (jsScanStart < code.length) {
       const scanStart = Math.min(jsScanStart, resolvedStyledTplStartIdx !== -1 ? resolvedStyledTplStartIdx : jsScanStart);
-      const scanned = scanLineJsMaskAndStyledTemplates(code, scanStart, scanAngles, resolvedStyledTplStartIdx);
+      const scanned = scanLineJsMaskAndStyledTemplates(
+        code,
+        scanStart,
+        scanAngles,
+        resolvedStyledTplStartIdx,
+        fileMeta.isJsLikeFile && jsTplLex.tplStack.length > 0 ? jsTplLex : null
+      );
       tplSearchMask = scanned.mask;
       newTemplates = scanned.templates;
       hasUnclosedJsQuote = scanned.hasUnclosedQuote;
+      if (fileMeta.isJsLikeFile) nextJsTplLex = scanned.endState;
     }
     for (const [srStart, srEnd] of tagBoundary.styleRanges) {
       tplSearchMask.fill(1, srStart, srEnd);
@@ -5978,15 +6102,24 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       } else {
         markupNonCodeMask = tplSearchMask;
       }
-    } else if (tagBoundary.scriptRanges.length > 0) {
-      markupNonCodeMask = new Uint8Array(code.length);
-      for (const [srStart, srEnd] of tagBoundary.scriptRanges) {
-        if (srStart === 0 && srEnd === code.length) {
-          markupNonCodeMask = tplSearchMask;
-        } else {
-          const subMask = computeJsNonCodeMask(code.slice(srStart, srEnd));
-          markupNonCodeMask.set(subMask, srStart);
-          tplSearchMask.set(subMask, srStart);
+    } else {
+      const hasFullLineScript =
+        tagBoundary.scriptRanges.length === 1 &&
+        tagBoundary.scriptRanges[0][0] === 0 &&
+        tagBoundary.scriptRanges[0][1] === code.length;
+      if (hasFullLineScript) {
+        markupNonCodeMask = tplSearchMask;
+      } else {
+        if (fileMeta.isMarkupFile && !fileMeta.isStylesheet && !inStyleTagForEval) {
+          markupNonCodeMask = computeOpenMarkupTagMask(markupCodeForCheck, jsxTagState, tagBoundary.scriptRanges);
+        }
+        if (tagBoundary.scriptRanges.length > 0) {
+          if (!markupNonCodeMask) markupNonCodeMask = new Uint8Array(code.length);
+          for (const [srStart, srEnd] of tagBoundary.scriptRanges) {
+            const subMask = computeJsNonCodeMask(code.slice(srStart, srEnd));
+            markupNonCodeMask.set(subMask, srStart);
+            tplSearchMask.set(subMask, srStart);
+          }
         }
       }
     }
@@ -6151,7 +6284,16 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       const interactionTw = twTokens.map(classifyTailwindToken).filter(Boolean);
       const interactionAttrs =
         !fileMeta.isStylesheet && !inStyleTagForEval && !inAstroFrontmatter && (jsxTagState.inOpenTag || isLineOpeningTag)
-          ? extractInteractionAttrsOnTag(markupCodeForCheck, jsxTagState, scanAngles, scanParens, markupNonCodeMask, isLineTsNonJsx, checkReturnSig)
+          ? extractInteractionAttrsOnTag(
+              markupCodeForCheck,
+              jsxTagState,
+              scanAngles,
+              scanParens,
+              markupNonCodeMask,
+              isLineTsNonJsx,
+              checkReturnSig,
+              fileMeta.isJsLikeFile
+            )
           : [];
       const hasStructuralOrTw = Boolean(
         (!fileMeta.isStylesheet && !inStyleTagForEval && (isLineOpeningTag || classSignal)) ||
@@ -6398,7 +6540,7 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
         }
       }
       if (classFrom < code.length) {
-        const classAttrRe = /(?:^|[\s<])(?:(?:className|class)\s*=\s*\{|(:class|v-bind:class)\s*=\s*(?:(\{)|(["'])))/g;
+        const classAttrRe = /(?:^|[\s<])(?:(?:className|class|class:list)\s*=\s*\{|(:class|v-bind:class)\s*=\s*(?:(\{)|(["'])))/g;
         classAttrRe.lastIndex = classFrom;
         let cm;
         while ((cm = classAttrRe.exec(code)) !== null) {
@@ -6440,7 +6582,16 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       astroFrontmatterLex = nextAstroFrontmatterLex;
     } else if (fileMeta.isMarkupFile || fileMeta.isJsLikeFile) {
       if (!inStyleTagForEval && !fileMeta.isStylesheet) {
-        advanceJsxOpenTagState(markupCodeForCheck, jsxTagState, scanAngles, scanParens, markupNonCodeMask, isLineTsNonJsx, checkReturnSig);
+        advanceJsxOpenTagState(
+          markupCodeForCheck,
+          jsxTagState,
+          scanAngles,
+          scanParens,
+          markupNonCodeMask,
+          isLineTsNonJsx,
+          checkReturnSig,
+          fileMeta.isJsLikeFile
+        );
       }
     }
 
@@ -6455,7 +6606,22 @@ function analyzeStream(streamLines, fileMeta, hunkContext) {
       inInlineStyleObjDepth === 0 &&
       inStyleCallObjDepth === 0
     ) {
-      pendingStyleGeneric = detectPendingStyleGeneric(code, fileMeta.isVanillaExtractFile, scanAngles, detectGenericFromIdx);
+      pendingStyleGeneric = detectPendingStyleGeneric(
+        code,
+        fileMeta.isVanillaExtractFile,
+        scanAngles,
+        detectGenericFromIdx,
+        fileMeta.isJsLikeFile && jsTplLex.tplStack.length > 0 ? jsTplLex : null
+      );
+    }
+
+    if (fileMeta.isJsLikeFile) {
+      if (nextJsTplLex && nextJsTplLex.tplStack.length > 0) {
+        jsTplLex = nextJsTplLex;
+        jsTplLex.quote = null;
+      } else {
+        jsTplLex = createJsLexState();
+      }
     }
   }
 
