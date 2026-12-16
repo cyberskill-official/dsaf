@@ -23,7 +23,7 @@
 Inspect the resolved policy, source chain, and SHA-256 hash for any directory:
 
 ```bash
-npx -y @cyberskill/dsaf@2026.12.12 config .
+npx -y @cyberskill/dsaf@2026.12.13 config .
 ```
 
 The output reports `path`, `sources` (every configuration in the inheritance chain, parents first), `hash`, and the effective keys, or `null` when no configuration applies. An invalid policy exits with code `2`.
