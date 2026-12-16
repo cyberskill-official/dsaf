@@ -10,6 +10,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { parseDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./audit-design-md.mjs";
 import { parseCssColorToRgba } from "./audit-tokens.mjs";
+import { decodeSourceBytes } from "./dsaf-hook.mjs";
 import {
   assertWritableOutputFile,
   errorExitCode,
@@ -1992,7 +1993,9 @@ function main() {
 
   let snap;
   try {
-    snap = JSON.parse(readFileSync(snapPath, "utf8").replace(/^\uFEFF/, ""));
+    const rawSnap = decodeSourceBytes(readFileSync(snapPath));
+    if (rawSnap === null) throw new Error("Binary or unsupported snapshot encoding");
+    snap = JSON.parse(rawSnap.replace(/^\uFEFF/, ""));
   } catch (err) {
     console.error(`Error: Invalid JSON in ${escCtl(snapPath)}: ${safeErr(err)}`);
     process.exit(2);

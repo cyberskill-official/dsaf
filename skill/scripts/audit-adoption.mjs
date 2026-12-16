@@ -27,6 +27,7 @@ import {
   escMdProseInline,
   exitAfterStdoutFlush,
   findBalancedDelimEndSimple,
+  findGitRoot,
   findScriptCloseRaw,
   formatMdCodeSpan,
   formatVendoredSummary,
@@ -2713,6 +2714,7 @@ export function scanAdoption(targetPath, opts = {}) {
         ruleSet: effRuleSet,
         config: opts.config,
         reportRoot: waiverReportBase,
+        readText: (abs) => readTextWithCache(abs, opts.readText, 10_000_000),
         absPath: (f) => {
           const ff = String(f?.file || "");
           if (!ff) return isSingleFile ? scanRoot : waiverReportBase;
@@ -3631,7 +3633,21 @@ function main() {
     syncCustomRules(cfg);
     const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
     const seenCr = new Set(waiverCustomRules.map((r) => r?.id).filter(Boolean));
+    const seenCfgDirs = new Set();
+    const ciPath = process.platform === "darwin" || process.platform === "win32";
+    const normCfgDir = (d) => (ciPath ? d.toLowerCase() : d);
     const addCustomRulesFrom = (dir) => {
+      const key = normCfgDir(dir);
+      if (seenCfgDirs.has(key)) return;
+      seenCfgDirs.add(key);
+      let hasCfg = false;
+      try {
+        lstatSync(join(dir, "dsaf.config.json"));
+        hasCfg = true;
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") hasCfg = true;
+      }
+      if (!hasCfg) return;
       const extraCfg = loadConfig(dir);
       if (!Array.isArray(extraCfg?.customRules)) return;
       for (const r of extraCfg.customRules) {
@@ -3641,8 +3657,18 @@ function main() {
         }
       }
     };
-    if (values.config !== undefined) addCustomRulesFrom(cfgBaseDir);
-    if (cfgBaseDir !== realRootDir) addCustomRulesFrom(realRootDir);
+    for (const startDir of [cfgBaseDir, realRootDir]) {
+      const gitRoot = findGitRoot(startDir);
+      if (gitRoot) {
+        const rootKey = normCfgDir(gitRoot);
+        for (let cur = resolve(startDir); ; cur = dirname(cur)) {
+          addCustomRulesFrom(cur);
+          if (normCfgDir(cur) === rootKey || dirname(cur) === cur) break;
+        }
+      } else {
+        addCustomRulesFrom(resolve(startDir));
+      }
+    }
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     const waivers = loadWaivers(cfgBaseDir, waiverOpts) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir, waiverOpts) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;

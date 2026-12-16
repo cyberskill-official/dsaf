@@ -48,7 +48,7 @@ function inspectDsafHookState(filePath, agent, trackLatest = false) {
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > 2_000_000) return { configured: false, hasPre: false, hasPost: false };
-    rawCfg = readFileSync(filePath, "utf8").trim();
+    rawCfg = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim();
   } catch {
     return { configured: false, hasPre: false, hasPost: false };
   }
@@ -136,7 +136,7 @@ function validateHookConfigFiles(absTarget, agents = []) {
     if (cfgSt.size > 2_000_000) {
       throw new Error(`Existing hook config '${rel}' exceeds 2 MB safety limit: ${cfgPath}`);
     }
-    const raw = readFileSync(cfgPath, "utf8");
+    const raw = readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "");
     if (!raw.trim()) continue;
     let parsed;
     try {

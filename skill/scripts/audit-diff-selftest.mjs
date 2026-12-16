@@ -1220,6 +1220,53 @@ export function runSelfTest({
         assert.equal(res.stderr.includes("\x1b"), false, `C3-10: audit-diff stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
         assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: audit-diff stderr must escape newlines");
       }
+
+      // C5-01: UTF-8 BOM-prefixed scorecards, findings, and existing finding baselines (ratchet bypass prevention)
+      {
+        const c501Dir = join(d6Tmp, "c501-bom");
+        mkdirSync(c501Dir, { recursive: true });
+        writeFileSync(join(c501Dir, "a.css"), ".a { width: 100vw; }\n");
+        const bomBase = join(c501Dir, "base.json");
+        const bomCur = join(c501Dir, "cur.json");
+        writeFileSync(bomBase, `\uFEFF${JSON.stringify(base)}`);
+        writeFileSync(bomCur, `\uFEFF${JSON.stringify(improved)}`);
+        const bomDiffCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBase, "--current", bomCur, "--json"], { encoding: "utf8" });
+        assert.equal(bomDiffCli.status, 0, `C5-01: BOM --baseline/--current must succeed: ${bomDiffCli.stderr}`);
+
+        const bomRatchetOut = join(c501Dir, "finding-baseline.json");
+        writeFileSync(
+          bomRatchetOut,
+          `\uFEFF${JSON.stringify({
+            schema: BASELINE_SCHEMA_V2,
+            version: 2,
+            engine_version: DIFF_VERSION,
+            totalEntries: 0,
+            entries: [],
+          })}`
+        );
+        const failFinding = { findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "a.css", line: 1 }] };
+        assert.throws(
+          () => writeFindingBaseline(failFinding, bomRatchetOut, { repoRoot: c501Dir }),
+          /Refusing to grow finding baseline/i,
+          "C5-01: UTF-8 BOM baseline must not bypass writeFindingBaseline no-grow ratchet"
+        );
+        const bomWriteCli = spawnSync(
+          process.execPath,
+          [r1DiffSelf, "write", c501Dir, "--out", bomRatchetOut],
+          { encoding: "utf8" }
+        );
+        assert.equal(bomWriteCli.status, 2, "C5-01: CLI write over BOM baseline with new finding must exit 2");
+
+        // Clean controls: empty findings pass against BOM baseline, and --allow-increase succeeds
+        writeFindingBaseline({ findings: [] }, bomRatchetOut, { repoRoot: c501Dir });
+        writeFindingBaseline(failFinding, bomRatchetOut, { repoRoot: c501Dir, allowIncrease: true });
+        assert.equal(existsSync(bomRatchetOut), true);
+
+        const bomBroken = join(c501Dir, "broken-bom.json");
+        writeFileSync(bomBroken, "\uFEFF{broken");
+        const bomBadCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBroken, "--current", bomCur], { encoding: "utf8" });
+        assert.equal(bomBadCli.status, 2, "C5-01 control: malformed BOM JSON must still exit 2");
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

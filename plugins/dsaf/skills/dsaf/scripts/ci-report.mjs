@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
-import { applyConfigRules, ignoreMatcher, lockSourcesOf } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
 import { canonPathSimple as sharedCanonPathSimple, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
@@ -1705,6 +1705,28 @@ export function detectVendoredMarker(text, filePath = "") {
   return null;
 }
 
+function decodeSourceBytes(buf) {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString("utf8");
+  }
+  const decodeUtf16Be = (b) => Buffer.from(b).swap16().toString("utf16le");
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2, buf.length - (buf.length % 2)).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return decodeUtf16Be(buf.subarray(2, buf.length - (buf.length % 2)));
+  }
+  const head = buf.subarray(0, 8192);
+  if (!head.includes(0)) return buf.toString("utf8");
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.subarray(0, buf.length - (buf.length % 2)).toString("utf16le");
+  if (evenNul > half * 0.6 && oddNul < half * 0.1) return decodeUtf16Be(buf.subarray(0, buf.length - (buf.length % 2)));
+  return null;
+}
+
 /** Read the head of `absPath` (VENDORED_HEAD_MAX_BYTES bytes) without reading the whole file; null when unreadable. */
 export function readVendoredHead(absPath) {
   let fd;
@@ -1712,25 +1734,7 @@ export function readVendoredHead(absPath) {
     fd = openSync(absPath, "r");
     const buf = Buffer.alloc(VENDORED_HEAD_MAX_BYTES);
     const len = readSync(fd, buf, 0, buf.length, 0);
-    const raw = buf.subarray(0, len);
-    if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
-      return raw.subarray(3).toString("utf8");
-    }
-    const decodeUtf16Be = (b) => Buffer.from(b).swap16().toString("utf16le");
-    if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
-      return raw.subarray(2, raw.length - (raw.length % 2)).toString("utf16le");
-    }
-    if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
-      return decodeUtf16Be(raw.subarray(2, raw.length - (raw.length % 2)));
-    }
-    if (!raw.includes(0)) return raw.toString("utf8");
-    let evenNul = 0;
-    let oddNul = 0;
-    for (let i = 0; i < raw.length; i++) if (raw[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
-    const half = raw.length / 2;
-    if (oddNul > half * 0.6 && evenNul < half * 0.1) return raw.subarray(0, raw.length - (raw.length % 2)).toString("utf16le");
-    if (evenNul > half * 0.6 && oddNul < half * 0.1) return decodeUtf16Be(raw.subarray(0, raw.length - (raw.length % 2)));
-    return null;
+    return decodeSourceBytes(buf.subarray(0, len));
   } catch {
     return null;
   } finally {
@@ -15610,7 +15614,7 @@ export function loadWaivers(startDir, opts = {}) {
       if (!st.isFile() || st.size > 5_000_000) throw failWaiver(`${file}: must be a regular JSON file <= 5 MB`);
       let json;
       try {
-        json = JSON.parse(readFileSync(real, "utf8"));
+        json = JSON.parse(readFileSync(real, "utf8").replace(/^\uFEFF/, ""));
       } catch (err) {
         throw failWaiver(`${file}: cannot be read as JSON (${escCtl(err.message)})`);
       }
@@ -15645,6 +15649,64 @@ function canonPathLossless(p) {
   } catch {
     return resolve(p);
   }
+}
+
+/**
+ * Collect project `customRules` across the active config and ancestor `dsaf.config.json` files up to git/repo root,
+ * deduped by normalized rule id, so `.dsaf/waivers.json` validates inherited custom rules without broadening `syncCustomRules`.
+ */
+export function collectWaiverCustomRules(startDirs, initialCustomRules = []) {
+  const out = [];
+  const seen = new Set();
+  const addRules = (rules) => {
+    if (!Array.isArray(rules)) return;
+    for (const r of rules) {
+      const norm = typeof r?.id === "string" ? normalizeRuleId(r.id) : "";
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(r);
+      }
+    }
+  };
+  addRules(initialCustomRules);
+  const seenDirs = new Set();
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  for (const rawStart of Array.isArray(startDirs) ? startDirs : [startDirs]) {
+    if (typeof rawStart !== "string" || !rawStart.trim()) continue;
+    let dir = resolve(rawStart);
+    try {
+      if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
+    } catch {
+      continue;
+    }
+    const chain = [];
+    for (let cur = dir; ; cur = dirname(cur)) {
+      chain.push(cur);
+      if (existsSync(join(cur, ".git"))) break;
+      if (dirname(cur) === cur) {
+        chain.length = 1;
+        break;
+      }
+    }
+    for (const cur of chain) {
+      const canonDir = canonPathLossless(cur);
+      const key = ciFs ? canonDir.toLowerCase() : canonDir;
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      const cfgFile = join(cur, "dsaf.config.json");
+      let hasEntry = false;
+      try {
+        lstatSync(cfgFile);
+        hasEntry = true;
+      } catch {}
+      if (!hasEntry) continue;
+      try {
+        const ancCfg = loadConfig(cur);
+        addRules(ancCfg?.customRules);
+      } catch {}
+    }
+  }
+  return out;
 }
 
 export function applyCentralWaivers(findings, waivers, opts = {}) {
@@ -15688,12 +15750,14 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       try {
         const provided = typeof opts.readText === "function" ? opts.readText(abs) : undefined;
         let raw = typeof provided === "string" ? provided : null;
-        if (raw === null) {
+        if (raw === null || raw.includes("\u0000") || raw.charCodeAt(0) === 0xfffd) {
           const st = statSync(abs);
           if (!st.isFile() || st.size > 10_000_000) throw new Error(`Waiver snippet target unreadable or >10MB: ${abs}`);
-          raw = readFileSync(abs, "utf8");
+          const decoded = decodeSourceBytes(readFileSync(abs));
+          if (decoded !== null) raw = decoded;
+          else if (raw !== null) raw = null;
         }
-        lines = raw.split(/\r?\n/);
+        if (raw !== null) lines = raw.replace(/^\uFEFF/, "").split(/\r?\n/);
       } catch {
         // unreadable file: nothing to hash, so the waiver does not match
       }

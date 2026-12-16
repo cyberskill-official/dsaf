@@ -962,6 +962,80 @@ export async function runSelfTest({
       assert.deepEqual(r410Control.workflows[0].refs, [`v${UPDATE_VERSION}`, UPDATE_VERSION]);
     }
 
+    // R5-12 & R5-18: HOOK_PIN_RE with \\\" / '' / \\\n delimiters + UTF-8 BOM JSON/package/hook handling
+    {
+      // R5-12: shell-wrapped JSON hook with \\\"@cyberskill/dsaf@0.9.1\\\" hook stdin
+      const r512Repo = join(scratch, "r512-shell-hooks");
+      mkdirSync(join(r512Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r512Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r512Repo, ".codex"), { recursive: true });
+      const claudeCmdOld = 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"';
+      const cursorCmdOld = "sh -c \"npx -y ''@cyberskill/dsaf@0.9.1'' hook stdin --format cursor\"";
+      const codexCmdOld = 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin --format codex"';
+      writeFileSync(
+        join(r512Repo, ".claude/settings.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: claudeCmdOld }] }] } })
+      );
+      writeFileSync(
+        join(r512Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cursorCmdOld, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(r512Repo, ".codex/hooks.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: codexCmdOld }] }] } })
+      );
+      const r512Check = await inspectProjectUpdates(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Check.hooks.length, 3, "R5-12: shell-wrapped hook pins must be detected in claude/cursor/codex");
+      assert.ok(r512Check.hooks.every((h) => h.status === "outdated"), "R5-12: all three shell-wrapped hook pins must report outdated");
+
+      const r512Up = await runUpdate(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Up.outdatedCount, 0, "R5-12: runUpdate must move all shell-wrapped hook pins to current version");
+      const claudeAfter = JSON.parse(readFileSync(join(r512Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(
+        claudeAfter.hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" hook stdin"`,
+        "R5-12: surrounding escaped quotes in Claude hook command must be preserved"
+      );
+      const cursorAfter = JSON.parse(readFileSync(join(r512Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(
+        cursorAfter.hooks.postToolUse[0].command,
+        `sh -c "npx -y ''@cyberskill/dsaf@${UPDATE_VERSION}'' hook stdin --format cursor"`,
+        "R5-12: surrounding '' quotes in Cursor hook command must be preserved"
+      );
+
+      // R5-12 clean control: current version inside shell-wrapped hook reports up_to_date and non-hook pin stays untouched
+      const r512Clean = await inspectProjectUpdates(r512Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r512Clean.outdatedCount, 0, "R5-12 control: updated shell-wrapped hooks must report up_to_date");
+
+      // R5-18: UTF-8 BOM on .mcp.json, hook JSON, and path-based package.json
+      const r518Repo = join(scratch, "r518-bom");
+      mkdirSync(join(r518Repo, ".claude"), { recursive: true });
+      const bomPkgRoot = join(scratch, "r518-bom-pkg");
+      mkdirSync(join(bomPkgRoot, "bin"), { recursive: true });
+      const bomBin = join(bomPkgRoot, "bin", "dsaf.mjs");
+      writeFileSync(bomBin, "#!/usr/bin/env node\n");
+      writeFileSync(join(bomPkgRoot, "package.json"), `\uFEFF${JSON.stringify({ name: "@cyberskill/dsaf", version: UPDATE_VERSION })}`);
+      const pathEntryRes = classifyPathMcpEntry({ args: [bomBin, "mcp"] });
+      assert.equal(pathEntryRes?.status, "up_to_date", "R5-18: classifyPathMcpEntry must parse UTF-8 BOM package.json");
+
+      writeFileSync(
+        join(r518Repo, ".mcp.json"),
+        `\uFEFF${JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", `@cyberskill/dsaf@${UPDATE_VERSION}`, "mcp"] } } })}`
+      );
+      writeFileSync(
+        join(r518Repo, ".claude/settings.json"),
+        `\uFEFF${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: 'sh -c "npx -y \\"@cyberskill/dsaf@0.9.1\\" hook stdin"' }] }] } })}`
+      );
+      const r518Up = await runUpdate(r518Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r518Up.outdatedCount, 0, "R5-18: BOM .mcp.json and BOM hook JSON must update cleanly");
+      const r518HookRaw = readFileSync(join(r518Repo, ".claude/settings.json"), "utf8");
+      assert.equal(r518HookRaw.startsWith("\uFEFF"), true, "R5-18 control: rewriting BOM hook JSON preserves leading BOM");
+      assert.equal(
+        JSON.parse(r518HookRaw.replace(/^\uFEFF/, "")).hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y \\"@cyberskill/dsaf@${UPDATE_VERSION}\\" hook stdin"`
+      );
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

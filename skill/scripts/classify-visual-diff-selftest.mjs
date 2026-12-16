@@ -1138,6 +1138,283 @@ export function runSelfTest({
       assert.ok(performance.now() - t407 < 5000, "R4-07: repeated < comparisons must stay linear (<5000ms)");
     }
 
+    // R5-01..R5-11, R5-15..R5-17: Round 5 regressions + clean controls
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R5-01: TS return types on arrow style callbacks, single-line block-body return {...}, and Prettier-wrapped multi-line calls
+      for (const [label, line] of [
+        ["TS return type on styled", '+const Box = styled("div")((): CSSObject => ({ pointerEvents: "none" }));'],
+        ["TS return type on makeStyles", '+const useStyles = makeStyles<{ a: number }>((t): CSSObject => ({ root: { pointerEvents: "none" } }));'],
+        ["Single-line block-body arrow", '+const Box2 = styled("div")((t) => { return { pointerEvents: "none" }; });'],
+        ["Multi-line Prettier-wrapped arrow", '+const Box3 = styled("div")(\n+  ({ theme }) => ({\n+    pointerEvents: "none",\n+  })\n+);'],
+        ["Multi-line Prettier globalStyle", '+globalStyle(\n+  "body",\n+  {\n+    pointerEvents: "none",\n+  }\n+);'],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff("src/A.tsx", line)).bucket, "interaction-affecting", `R5-01 (${label}): must classify as interaction-affecting`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const Box = styled("div")((t) => {\n+  const helper = () => ({ position: "top" });\n+  return { color: "red" };\n+});')).bucket,
+        "appearance-only",
+        "R5-01 control: nested helper return with appearance-only return object stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const Box = styled("div")(\n+  helper({ position: "top" })\n+);')).bucket,
+        "logic-only",
+        "R5-01 control: non-style-object helper call inside Prettier-wrapped styled() stays logic-only"
+      );
+
+      // R5-02: Ignore ` and ${ inside CSS /* ... */ comments on opening line and inside styled templates
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled.div`/* ` */ pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-02: backtick inside CSS comment on opening styled.* line must not truncate template"
+      );
+      const r502Leak = classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`/* ${ */ color: red;`;\n+const cfg = { position: "top" };'));
+      assert.equal(r502Leak.bucket, "appearance-only", "R5-02: ${ inside CSS comment must not leak inStyledTemplate onto following JS");
+      assert.deepEqual(r502Leak.evidence.interactionProperties, []);
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`content: "/*"; pointer-events: none;`;')).bucket,
+        "interaction-affecting",
+        "R5-02 control: /* inside CSS double-quoted string must not swallow following declaration"
+      );
+
+      // R5-03: Arrow-callback sx={...} and css={...} props (single-line & multi-line)
+      for (const line of [
+        '+<Box sx={(t) => ({ pointerEvents: "none" })} />',
+        '+<div css={(t) => ({ pointerEvents: "none" })} />',
+        '+<Box sx={(t): SystemStyleObject<Theme> => ({ pointerEvents: "none" })} />',
+        '+<Box sx={(t) => { return { pointerEvents: "none" }; }} />',
+        '+<Box\n+  sx={(t) => ({\n+    pointerEvents: "none",\n+  })}\n+/>',
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff("src/A.tsx", line)).bucket, "interaction-affecting", `R5-03: must classify ${line} as interaction-affecting`);
+      }
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '-<Box sx={(t) => ({ color: "red", pointerEvents: "none" })} />\n+<Box sx={(t) => ({ color: "blue", pointerEvents: "none" })} />')).bucket,
+        "appearance-only",
+        "R5-03 control: unchanged pointerEvents in arrow sx stays appearance-only"
+      );
+
+      // R5-04: Cap opening/closing style object brace depth + stepJsStringOrTpl in countBraceDelta
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div style={{ color: "red" }} onClick={() => {\n+  const cfg = { pointerEvents: "none" };\n+}} />')).bucket,
+        "appearance-only",
+        "R5-04: trailing onClick arrow { after style={{...}} must not leak objStyleModeForLine"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const Box = css({ color: "red" }); function f() {\n+  const cfg = { pointerEvents: "none" };\n+}')).bucket,
+        "appearance-only",
+        "R5-04: trailing function f() { after css({...}) must not leak objStyleModeForLine"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' const A = css({\n+  color: "red" }); function f() {\n+  const cfg = { pointerEvents: "none" };\n+}')).bucket,
+        "appearance-only",
+        "R5-04 control: trailing function f() { on closing line of multi-line css({ must not leak"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const Box = css({\n+  content: `${`}`}`,\n+  pointerEvents: "none",\n+});')).bucket,
+        "interaction-affecting",
+        "R5-04: nested ${`}`} template inside css({ must keep inStyleCallObjDepth > 0"
+      );
+
+      // R5-05: Closing line of open multi-line style object followed by later inline/call span on same line
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' <div style={{\n+  pointerEvents: "none" }} sx={{ color: "blue" }} />')).bucket,
+        "interaction-affecting",
+        "R5-05: continuing style={{ prefix before }} sx={{...}} must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' const A = css({\n+  pointerEvents: "none" }); const B = css({ color: "blue" });')).bucket,
+        "interaction-affecting",
+        "R5-05: continuing css({ prefix before }); css({ must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", ' <div style={{\n-  cursor: "pointer" }} sx={{ color: "red" }} />\n+  cursor: "pointer" }} sx={{ color: "blue" }} />')).bucket,
+        "appearance-only",
+        "R5-05 control: unchanged cursor before }} sx={{ stays appearance-only"
+      );
+
+      // R5-06: styled<T>(Comp)`...`, newline after > before `/(, and leading comparison < before genericHead<
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled<{ theme: any }>(Comp)`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-06: styled<...>(Comp)`...` must skip (Comp) and extract CSS"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled<{ theme: any }>(Comp)({ pointerEvents: "none" });')).bucket,
+        "interaction-affecting",
+        "R5-06: styled<...>(Comp)({...}) must skip (Comp) and extract JS style object"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled.button<{\n+  open: boolean;\n+}>\n+`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-06: newline between }> and ` must preserve styled template detection"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = css < 10 && styled.button<{\n+  a: number;\n+}>\n+`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-06: earlier css < 10 comparison must not pollute angleDepth of styled.button<{"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = css < 10 && styled.button<{\n+  a: number;\n+}>\n+`color: red;`;")).bucket,
+        "appearance-only",
+        "R5-06 control: appearance-only CSS after css < 10 && styled.button<{...}> stays appearance-only"
+      );
+
+      // R5-07: url("...") quotes before urlDepth, outer CSS vs inner JS tplStack, and cssModeForLine gated on !inStyledExpr
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css", '+.a { background: url("a)b /*"); }\n+.b { pointer-events: none; }')).bucket,
+        "interaction-affecting",
+        "R5-07: ) /* inside quoted url() must not trigger block comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css", '+.a { background: url("foo("); /*; pointer-events: none; */ }\n+.b { color: red; }')).bucket,
+        "appearance-only",
+        "R5-07 control: ( inside quoted url() must not keep urlDepth>0 across trailing comment"
+      );
+      const r507Url = classifyVisualDiff(
+        mkDiff("src/A.tsx", '+const B = styled.div`\n+  background: url(${(p) => `prefix\n+  https://example.com`});\n+`;\n+const cfg = { position: "top" };')
+      );
+      assert.equal(r507Url.bucket, "appearance-only", "R5-07: multi-line nested JS template with https:// must not strip closing ` at //");
+      assert.deepEqual(r507Url.evidence.interactionProperties, []);
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`\n+  ${(p) => {\n+    const cfg = { position: "top" };\n+    return p.ok ? "color: red;" : "";\n+  }}\n+`;')).bucket,
+        "logic-only",
+        "R5-07: JS object inside multi-line ${...} expression must not parse as CSS"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled.div`\n+  color: ${(p) =>\n+    p.c}; pointer-events: none;\n+`;")).bucket,
+        "interaction-affecting",
+        "R5-07 control: CSS declaration after closing } of multi-line ${...} still extracts"
+      );
+
+      // R5-08: Multiple single-line styled.* templates on the same line
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const A = styled.div`color: red;`; const B = styled.div`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-08: second single-line styled.* on the same line must be parsed"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const A = styled.div`/* ` */ color: red;`; const B = styled.div`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R5-08: second styled.* after first with CSS comment backtick must be parsed"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const A = styled.div`color: red;`; const B = styled.div`opacity: 0.5;`;")).bucket,
+        "appearance-only",
+        "R5-08 control: multiple appearance-only styled.* on one line stay appearance-only"
+      );
+
+      // R5-09: Strings/templates skipped, no break on unclosed (, and no pairing < across ;/exprs
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const s = "styled("; const B = styled.div`pointer-events: none;`;')).bucket,
+        "interaction-affecting",
+        "R5-09: styled( inside string literal must not abort styled.div on same line"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+const s = "styled("; const b = style({ pointerEvents: "none" });')).bucket,
+        "interaction-affecting",
+        "R5-09: styled( inside string literal must not abort style() on same line"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = css < 10; const B = styled.div`pointer-events: none;`; const z = x > 0;")).bucket,
+        "interaction-affecting",
+        "R5-09: css < 10 ; ... x > 0 must not skip intervening styled.div`"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+const ok = style < 10; const b = style({ pointerEvents: "none" }); const z = x > 0;')).bucket,
+        "interaction-affecting",
+        "R5-09: style < 10 ; ... x > 0 must not skip intervening style()"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = fn(css < 10, styled.div`pointer-events: none;`, x > 0);")).bucket,
+        "interaction-affecting",
+        "R5-09 control: comparison inside call args must not swallow styled.div"
+      );
+
+      // R5-10: Skip JS regex literals in stripLineComments when !isCssMode
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const clean = s.replace(/[/*]/g, "");\n+export const B = () => <button disabled>Go</button>;')).bucket,
+        "interaction-affecting",
+        "R5-10: /* inside JS regex literal /[/*]/g must not enter block comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const x = a / b; /* comment */\n+export const B = () => <button disabled>Go</button>;')).bucket,
+        "interaction-affecting",
+        "R5-10 control: division a / b followed by real /* comment */ keeps comment stripped"
+      );
+      const t510 = performance.now();
+      classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"a = /[; ".repeat(10000)}`));
+      assert.ok(performance.now() - t510 < 5000, "R5-10: repeated unclosed /[ regex candidates must stay linear (<5000ms)");
+
+      // R5-11: Exclude .tsx/.jsx from markup CSS semicolon mode so TS interface fields don't false-positive
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+interface ModalProps {\n+  position: ModalPosition;\n+  cursor: "pointer" | "default";\n+  top: Modal.Top;\n+}')).bucket,
+        "logic-only",
+        "R5-11: TS interface fields in .tsx must stay logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", " <style>\n+  pointer-events: none;\n </style>")).bucket,
+        "interaction-affecting",
+        "R5-11 control: .vue <style> CSS declaration stays interaction-affecting"
+      );
+
+      // R5-15: Svelte style:prop={...} balanced braces & Vue :style="[..., {...}]" array elements
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.svelte", "-<div style:pointer-events={cond ? { a: 1 }.a : 'none'} />\n+<div style:pointer-events={cond ? { a: 1 }.a : 'auto'} />")).bucket,
+        "interaction-affecting",
+        "R5-15: Svelte style:prop={...} with nested {} must extract full expression"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.svelte", '-<div style:pointer-events={cond ? { a: 1 }.a : \'none\'} class="bg-red-500" />\n+<div style:pointer-events={cond ? { a: 1 }.a : \'none\'} class="bg-blue-500" />')).bucket,
+        "appearance-only",
+        "R5-15 control: unchanged Svelte style:pointer-events={...} stays appearance-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<div :style="[baseStyle, { pointerEvents: \'none\' }]" />')).bucket,
+        "interaction-affecting",
+        "R5-15: Vue :style array object element must classify as interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<div\n+  :style="[\n+    baseStyle,\n+    {\n+      pointerEvents: \'none\',\n+    },\n+  ]"\n+/>')).bucket,
+        "interaction-affecting",
+        "R5-15: multi-line Vue :style array object element must classify as interaction-affecting"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<div :style="[getCfg({ position: \'top\' }), { color: \'red\' }]" />')).bucket,
+        "appearance-only",
+        "R5-15 control: helper call arg inside Vue :style array does not false-positive"
+      );
+
+      // R5-16: Skip TS generic arrow declarations (<T = string>(x: T) => x) in hasStructuralMarkupTagDiff
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const fn = <T = string>(x: T) => x;")).bucket,
+        "logic-only",
+        "R5-16: TS generic arrow <T = string>(x: T) => x must stay logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const fn = <T, U>(x: T, y: U) => x;")).bucket,
+        "logic-only",
+        "R5-16: TS generic arrow <T, U>(x: T, y: U) => x must stay logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const el = <Modal>(Hi)</Modal>;")).bucket,
+        "appearance-only",
+        "R5-16 control: JSX component with parenthesized child <Modal>(Hi)</Modal> stays appearance-only"
+      );
+
+      // R5-17: O(N) precomputed quoted ranges in findTokenRefsOnLine & no duplicate helperRe inside attrHeadRe {...}
+      const t517 = performance.now();
+      classifyVisualDiff(mkDiff("src/A.tsx", `+const x = ${"{colors.map} ".repeat(40000)}`));
+      assert.ok(performance.now() - t517 < 5000, "R5-17: 40k unquoted {colors.map} matches must stay linear (<5000ms)");
+      const r517Tw = classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={cn("fixed")} />'));
+      assert.equal(r517Tw.evidence.interactionProperties.length, 1, "R5-17: className={cn('fixed')} must emit exactly 1 interactionProperties entry");
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", '+<div :class="cn(\'fixed\')" />')).evidence.interactionProperties.length,
+        1,
+        "R5-17 control: Vue :class=\"cn('fixed')\" still detects fixed once"
+      );
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

@@ -172,7 +172,7 @@ function validateJsonObjectFile(filePath, label, { rootDirs = null } = {}) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(abs, "utf8"));
+    parsed = JSON.parse(readFileSync(abs, "utf8").replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new Error(`Invalid JSON in ${label} file ${abs}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -817,7 +817,7 @@ async function executeTool(name, args = {}) {
               }
               let parsed = null;
               try {
-                parsed = JSON.parse(readFileSync(entryPath, "utf8"));
+                parsed = JSON.parse(readFileSync(entryPath, "utf8").replace(/^\uFEFF/, ""));
               } catch {}
               if (!parsed || typeof parsed !== "object" || typeof parsed.schema !== "string" || !parsed.schema.startsWith("dsaf-")) {
                 throw new Error(`Refusing to overwrite pre-existing non-DSAF file in outDir: ${entryPath}`);
@@ -2904,7 +2904,7 @@ export function findStaleMcpConfigs({ agent = "all", scope = "project", cwd = pr
       if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue; // a symlinked parent leads outside the scope root
       const lst = lstatSync(path);
       if (!lst.isFile() || lst.size > 2_000_000) continue;
-      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      const parsed = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
       const servers = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.mcpServers : null;
       if (!servers || typeof servers !== "object" || Array.isArray(servers) || !Object.hasOwn(servers, "dsaf")) continue;
     } catch {
@@ -3176,7 +3176,7 @@ export function installMcpConfig(opts = {}) {
       continue;
     }
     if (existingRaw !== null) {
-      const raw = existingRaw.trim();
+      const raw = existingRaw.replace(/^\uFEFF/, "").trim();
       if (raw) {
         let parsed;
         try {

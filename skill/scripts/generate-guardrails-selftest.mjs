@@ -6347,6 +6347,194 @@ export const Logo = () => (
         const c410Clean = runGate(c410Checker, c410CleanDir);
         assert.equal(c410Clean.status, 0, `C4-10 clean control: BOM-prefixed clean MDX/UTF-16 CSS must pass: ${c410Clean.stdout}`);
       }
+
+      // Round 5 regressions (C5-07..C5-12)
+      {
+        const r5Out = join(scratch, "r5-out");
+        mkdirSync(r5Out, { recursive: true });
+        const [r5Checker] = generateGuardrails({ targetDir: appDir, outDir: r5Out, stack: "react" });
+
+        // C5-07: projectMdxAsAstro skips JSX elements in exprEnd & import/export so child // and ' do not swallow } or blank <X
+        const c507FailDir = join(scratch, "r5-c507-fail");
+        mkdirSync(c507FailDir, { recursive: true });
+        writeFileSync(join(c507FailDir, "UrlProp.mdx"), '<X prop={() => <a>https://example.com</a>} style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(c507FailDir, "AposProp.mdx"), '<X prop={() => <a>don\'t</a>} style={{ color: "#ff00aa" }} className="p-[13px]" />\n');
+        writeFileSync(
+          join(c507FailDir, "NestedProp.mdx"),
+          '<X prop={() => <div>{fn("https://a.example", { msg: <span>it\'s</span> })} // note\n</div>} style={{ color: "#ff00aa" }} />\n'
+        );
+        writeFileSync(join(c507FailDir, "ExportApos.mdx"), 'export const fn = () => (<a>don\'t</a>);\n\n<div style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(c507FailDir, "ExportUrl.mdx"), 'export const fn = () => (<a>https://example.com</a>);\n\n<div style={{ color: "#ff00aa" }} />\n');
+        const c507Fail = runGate(r5Checker, c507FailDir);
+        assert.equal(c507Fail.status, 1, `C5-07: MDX JSX children // and ' must not mask trailing drift: ${c507Fail.stdout}`);
+        assert.match(c507Fail.stdout, /styleColors=5 \(max 0\).*twArbitrary=1 \(max 0\)/, `C5-07: expected 5 styleColors & 1 twArbitrary: ${c507Fail.stdout}`);
+
+        const c507CleanDir = join(scratch, "r5-c507-clean");
+        mkdirSync(c507CleanDir, { recursive: true });
+        writeFileSync(
+          join(c507CleanDir, "CleanProp.mdx"),
+          '<X prop={() => <a>https://example.com</a>} y={() => <a>don\'t</a>} className="text-fg" />\n'
+        );
+        writeFileSync(
+          join(c507CleanDir, "CleanExport.mdx"),
+          'export const fn = () => (<a>don\'t https://example.com</a>);\n\n<div className="text-fg" />\n'
+        );
+        const c507Clean = runGate(r5Checker, c507CleanDir);
+        assert.equal(c507Clean.status, 0, `C5-07 clean control: clean MDX JSX child URLs & apostrophes must pass: ${c507Clean.stdout}`);
+
+        // C5-08: chained TS non-null assertions (a!!, (a)!!, (a)!!!) in isTsNonNullBang & evalBangAt
+        const c508FailDir = join(scratch, "r5-c508-fail");
+        mkdirSync(c508FailDir, { recursive: true });
+        writeFileSync(
+          join(c508FailDir, "ChainedIdFail.tsx"),
+          'declare const a: number | null;\nexport const x = a!! / 2 + ` / 1`;\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c508FailDir, "ChainedParenFail.tsx"),
+          'declare const a: number | null;\nexport const x = (a)!! / 2 + ` / 1`;\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c508Fail = runGate(r5Checker, c508FailDir);
+        assert.equal(c508Fail.status, 1, `C5-08: unwaived drift after chained !! must fail: ${c508Fail.stdout}`);
+        assert.match(c508Fail.stdout, /styleColors=2 \(max 0\)/, `C5-08: expected 2 styleColors: ${c508Fail.stdout}`);
+
+        const c508CleanDir = join(scratch, "r5-c508-clean");
+        mkdirSync(c508CleanDir, { recursive: true });
+        writeFileSync(
+          join(c508CleanDir, "ChainedIdWaived.tsx"),
+          'declare const a: number | null;\nexport const x = a!! / 2 + ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c508CleanDir, "ChainedParenWaived.tsx"),
+          'declare const a: number | null;\nexport const x = (a)!! / 2 + ` / 1`;\nexport const y = (a)!!! / 2 + ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c508CleanDir, "ChainedCtrlNegWaived.tsx"),
+          'export function f(cond: boolean, s: string) {\n  if (cond) !!/`/.test(s);\n  return !! /`/.test(s);\n}\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c508Clean = runGate(r5Checker, c508CleanDir);
+        assert.equal(c508Clean.status, 0, `C5-08 clean control: waived chained !! and ctrl-paren !! regex must pass: ${c508Clean.stdout}`);
+
+        // C5-09: runLineCommentScan tracks tsNonNull, postIncDec, sawNewline & canRegex guard on >= 2048B files
+        const pad200 = "// pad line\n".repeat(200);
+        const c509FailDir = join(scratch, "r5-c509-fail");
+        mkdirSync(c509FailDir, { recursive: true });
+        writeFileSync(
+          join(c509FailDir, "LongNonNullFail.tsx"),
+          pad200 + 'declare function h(): number | null;\nexport const x = (h())! // ign\n / 2; const t = ` / 1`;\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c509FailDir, "LongPostIncFail.tsx"),
+          pad200 + 'let n = 1;\nexport const x = n++ // ign\n / 2; const t = ` / 1`;\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c509Fail = runGate(r5Checker, c509FailDir);
+        assert.equal(c509Fail.status, 1, `C5-09: unwaived drift in >=2048B file must fail: ${c509Fail.stdout}`);
+        assert.match(c509Fail.stdout, /styleColors=2 \(max 0\)/, `C5-09: expected 2 styleColors: ${c509Fail.stdout}`);
+
+        const c509CleanDir = join(scratch, "r5-c509-clean");
+        mkdirSync(c509CleanDir, { recursive: true });
+        writeFileSync(
+          join(c509CleanDir, "LongNonNullWaived.tsx"),
+          pad200 + 'declare function h(): number | null;\nexport const x = (h())! // ign\n / 2; const t = ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c509CleanDir, "LongPostIncWaived.tsx"),
+          pad200 + 'let n = 1;\nexport const x = n++ // ign\n / 2; const t = ` / 1`;\nexport const y = n-- // ign\n / 2; const u = ` / 1`;\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c509CleanDir, "LongNewlineAsiWaived.tsx"),
+          pad200 + 'let a = 1, b = 2;\na\n++b;\nconst r = a!\n! /`/.test("x");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c509Clean = runGate(r5Checker, c509CleanDir);
+        assert.equal(c509Clean.status, 0, `C5-09 clean control: >=2048B waived tsNonNull/postIncDec/newline ASI must pass: ${c509Clean.stdout}`);
+
+        // C5-10: createJsxChildrenCursor & computeMarkupRegions skip lowercase GUARDRAIL_VOID_HTML_TAGS
+        const c510FailDir = join(scratch, "r5-c510-fail");
+        mkdirSync(c510FailDir, { recursive: true });
+        writeFileSync(join(c510FailDir, "VoidTw.mdx"), '<Widget prop={cond ? <hr> : cn("bg-[#ff00aa]")} />\n');
+        writeFileSync(join(c510FailDir, "VoidCss.mdx"), '<Widget prop={cond ? <hr> : css`color: #ff00aa;`} />\n');
+        writeFileSync(
+          join(c510FailDir, "VoidAstro.astro"),
+          '---\n---\n<Widget prop={cond ? <hr> : cn("bg-[#ff00aa]")} style={{ color: "#123456" }} />\n'
+        );
+        const c510Fail = runGate(r5Checker, c510FailDir);
+        assert.equal(c510Fail.status, 1, `C5-10: drift after <hr> in JSX/Astro expressions must fail: ${c510Fail.stdout}`);
+        assert.match(c510Fail.stdout, /styleColors=2 \(max 0\).*twArbitrary=2 \(max 0\)/, `C5-10: expected 2 styleColors & 2 twArbitrary: ${c510Fail.stdout}`);
+
+        const c510CleanDir = join(scratch, "r5-c510-clean");
+        mkdirSync(c510CleanDir, { recursive: true });
+        writeFileSync(
+          join(c510CleanDir, "VoidCommentClean.mdx"),
+          '<Widget prop={cond ? <hr> : /* <span style={{ color: "#ff00aa" }} /> */ <span />} class="text-fg" />\n'
+        );
+        writeFileSync(
+          join(c510CleanDir, "VoidCommentAstro.astro"),
+          '---\n---\n<Widget prop={cond ? <br> : /* <div className="bg-[#ff00aa]" /> */ <Link>don\'t</Link>} class="text-fg" />\n'
+        );
+        const c510Clean = runGate(r5Checker, c510CleanDir);
+        assert.equal(c510Clean.status, 0, `C5-10 clean control: comments & <Link> after <hr>/<br> must pass without false positives: ${c510Clean.stdout}`);
+
+        // C5-11: O(N) unclosed-regex EOL cache & tpl_expr memoization in findBalancedDelimEnd
+        const c511Cases = [
+          ["rx-unclosed-clean.tsx", "const x = /[".repeat(7800), 0, null],
+          ["rx-unclosed-bad.tsx", "const x = /[".repeat(7800) + '\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n', 1, /styleColors=1 \(max 0\)/],
+          ["rx-bracket-end-clean.tsx", "const x = /[".repeat(7800) + "]", 0, null],
+          ["tpl-styled-clean.tsx", "styled(`${".repeat(8000) + "<div>", 0, null],
+          ["tpl-styled-bad.tsx", 'export const Bad = () => <div style={{ color: "#ff00aa" }} />;\n' + "styled(`${".repeat(8000) + "<div>", 1, /styleColors=1 \(max 0\)/],
+          ["tpl-nested-clean.tsx", "`" + "${`".repeat(8000) + "<div>", 0, null],
+          ["rx-inclass-control.tsx", 'const a = /[ /"/; /* style={{ color: "#ff00aa" }} */\nexport const Ok = () => <div className="text-fg" />;\n', 0, null],
+        ];
+        for (const [fname, body, expStatus, outRe] of c511Cases) {
+          const pDir = join(scratch, `r5-c511-${fname}`);
+          mkdirSync(pDir, { recursive: true });
+          writeFileSync(join(pDir, fname), body);
+          const t0 = performance.now();
+          const res = runGate(r5Checker, pDir);
+          const dt = performance.now() - t0;
+          assert.equal(res.status, expStatus, `C5-11 (${fname}): expected exit ${expStatus}, got ${res.status}: ${res.stdout}`);
+          if (outRe) assert.match(res.stdout, outRe, `C5-11 (${fname}): unexpected output: ${res.stdout}`);
+          assert.ok(dt < 5000, `C5-11 (${fname}): expected < 5000ms (O(N)), took ${dt.toFixed(1)}ms`);
+        }
+
+        // C5-12: isJsxStartAllowedAt (=> + comment skipping) and lastSig="=>" in findBalancedDelimEnd & computeMarkupRegions
+        const c512FailDir = join(scratch, "r5-c512-fail");
+        mkdirSync(c512FailDir, { recursive: true });
+        writeFileSync(
+          join(c512FailDir, "ArrowComment.astro"),
+          '---\n---\n<Widget render={() => /* c */ <Link>don\'t</Link>} style={{ color: "#ff00aa" }} />\n'
+        );
+        writeFileSync(
+          join(c512FailDir, "ArrowLineComment.astro"),
+          '---\n---\n<Widget render={() => // c\n<Link>don\'t</Link>} class="bg-[#123456]" />\n'
+        );
+        writeFileSync(
+          join(c512FailDir, "ArrowComment.tsx"),
+          'export const X = () => <Widget render={() => /* c */ <Link>don\'t</Link>} style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c512FailDir, "DoubleBangCmp.tsx"),
+          'declare const a: number | null;\ndeclare const div: number;\nexport const x = a!! <div > 0;\nexport const Bad = () => <span style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c512Fail = runGate(r5Checker, c512FailDir);
+        assert.equal(c512Fail.status, 1, `C5-12: arrow+comment JSX and a!! < div comparison must expose trailing drift: ${c512Fail.stdout}`);
+        assert.match(c512Fail.stdout, /styleColors=3 \(max 0\).*twArbitrary=1 \(max 0\)/, `C5-12: expected 3 styleColors & 1 twArbitrary: ${c512Fail.stdout}`);
+
+        const c512CleanDir = join(scratch, "r5-c512-clean");
+        mkdirSync(c512CleanDir, { recursive: true });
+        writeFileSync(
+          join(c512CleanDir, "ArrowCommentClean.astro"),
+          '---\n---\n<Widget render={() => /* c */ <Link>don\'t</Link>} class="text-fg" />\n'
+        );
+        writeFileSync(
+          join(c512CleanDir, "ArrowCommentClean.tsx"),
+          'export const X = () => <Widget render={() => // c\n<Link>don\'t</Link>} className="text-fg" />;\n'
+        );
+        writeFileSync(
+          join(c512CleanDir, "DoubleBangCmpClean.tsx"),
+          'declare const a: number | null;\ndeclare const div: number;\nexport const x = a!! <div > 0;\nexport const Ok = () => <span className="text-fg" />;\n'
+        );
+        const c512Clean = runGate(r5Checker, c512CleanDir);
+        assert.equal(c512Clean.status, 0, `C5-12 clean control: clean arrow+comment JSX and a!! comparison must pass: ${c512Clean.stdout}`);
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

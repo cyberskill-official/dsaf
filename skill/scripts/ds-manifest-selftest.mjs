@@ -682,6 +682,43 @@ export function runSelfTest({
       writeFileSync(join(s419Repo, "DESIGN.md"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
       const manBin = buildDsManifest(s419Repo);
       assert.equal(manBin.designMd.colors.count, 0, "S4-19 control: binary DESIGN.md ignored cleanly");
+
+      // S5-07: UTF-16 LE/BE BOM DESIGN.md works in auditComponentParity even when opts.readText reads UTF-8
+      const utf8CacheRead = (absPath) => readFileSync(absPath, "utf8");
+      const s507Repo = join(scratch, "s507-utf16-parity");
+      mkdirSync(join(s507Repo, "src/components"), { recursive: true });
+      mkdirSync(join(s507Repo, "src/components/__tests__"), { recursive: true });
+      writeFileSync(join(s507Repo, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s507Repo, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s507Repo, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Components\n- Button\n")
+      );
+      const s507LeParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507LeParity.allPassed, true, "S5-07: UTF-16 LE BOM DESIGN.md must pass parity under UTF-8 readText cache");
+      assert.equal(s507LeParity.fullParityCount, 1);
+      assert.equal(s507LeParity.components[0]?.parity?.docs, true);
+      assert.equal(s507LeParity.components[0]?.parity?.aiManifest, true);
+
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16BeBom("# Design System\n\n## Components\n- Button\n")
+      );
+      const s507BeParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507BeParity.allPassed, true, "S5-07: UTF-16 BE BOM DESIGN.md must pass parity under UTF-8 readText cache");
+      assert.equal(s507BeParity.fullParityCount, 1);
+
+      // Clean negative control: UTF-16 LE BOM DESIGN.md missing Button still reports parity gap
+      writeFileSync(
+        join(s507Repo, "DESIGN.md"),
+        toUtf16LeBom("# Design System\n\n## Colors\n- primary: #1d4ed8\n")
+      );
+      const s507CtrlParity = auditComponentParity(s507Repo, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s507CtrlParity.allPassed, false, "S5-07 control: UTF-16 DESIGN.md omitting Button must still fail parity");
+      assert.equal(s507CtrlParity.fullParityCount, 0);
+      assert.equal(s507CtrlParity.components[0]?.parity?.docs, false);
+      assert.equal(s507CtrlParity.components[0]?.parity?.aiManifest, false);
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

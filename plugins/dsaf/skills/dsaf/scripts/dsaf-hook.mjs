@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import vm from "node:vm";
 import { threadId } from "node:worker_threads";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig, withLockSources } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { parseJobs, startWorkers, workerCount } from "./worker-pool.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { declarationVisitor, elementVisitor, fileScanRuleIds } from "./rule-api.mjs";
@@ -518,6 +518,15 @@ export function projectMdxAsAstro(raw) {
         k = reEnd - 1;
         continue;
       }
+      if (ch === "<") {
+        const jsxEnd = skipJsxElementIfAllowed(s, k, n, lastSig, open);
+        if (jsxEnd !== -1 && jsxEnd <= n) {
+          exprBudget -= Math.max(0, jsxEnd - k - 1);
+          lastSig = ">";
+          k = jsxEnd - 1;
+          continue;
+        }
+      }
       if (ch === '"' || ch === "'" || ch === "`") q = ch;
       else if (ch === "{") {
         d++;
@@ -668,6 +677,14 @@ export function projectMdxAsAstro(raw) {
             lastSig = "/";
             p = reEnd;
             continue;
+          }
+          if (c === "<") {
+            const jsxEnd = skipJsxElementIfAllowed(s, p, n, lastSig, i);
+            if (jsxEnd !== -1 && jsxEnd <= n) {
+              lastSig = ">";
+              p = jsxEnd;
+              continue;
+            }
           }
           if (c === '"' || c === "'" || c === "`") {
             q = c;
@@ -1940,7 +1957,7 @@ function stripBalancedCssFns(src, fnNameRe) {
 function hasBaseZeroAlphaColor(raw) {
   const s = stripBalancedCssFns(String(raw || ""), /\b(?:var|env)\s*\(/gi);
   if (/(?<![a-zA-Z0-9_-])#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)(?![0-9a-f_-])/i.test(s)) return true;
-  const zeroTokRe = /^(?:0(?:\.0+)?%?|\.0+%?|none)$/i;
+  const zeroTokRe = /^(?:0+(?:\.0+)?%?|\.0+%?|none)$/i;
   const fnRe = /\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/gi;
   let m;
   while ((m = fnRe.exec(s)) !== null) {
@@ -3492,11 +3509,12 @@ const TW_NESTED_PAREN = "\\((?:[^()\\s`;]|\\([^()\\s`;]*\\))+\\)";
 export const TW_VARIANT_SEG = `(?:(?:\\*{1,2}|@?${TW_NESTED_BRACKET}|@?[a-zA-Z0-9_-]+(?:-(?:${TW_NESTED_BRACKET}|${TW_NESTED_PAREN}))?)(?:/[a-zA-Z0-9_-]+)?):`;
 export const TW_TRANS_ALL_CORE = `(?:transition-all|transition-\\[[^\\]\\s\`;]*?(?<![a-zA-Z0-9-])all(?![a-zA-Z0-9-])[^\\]\\s\`;]*\\]|\\[transition(?:-property)?:[^\\]\\s\`;]*?(?<![a-zA-Z0-9-])all(?![a-zA-Z0-9-])[^\\]\\s\`;]*\\])`;
 export const TW_VW_CORE = `(?:(?:(?:min-|max-)?w|size)-screen(?![a-zA-Z0-9_-])|(?:min-|max-)?(?:w|size)-\\[[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100(?:\\.0+)?vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\]|\\[(?:min-|max-)?(?:width|inline-size):[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100(?:\\.0+)?vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\])`;
-const TW_SHADOW_VIS_BODY = `(?:shadow-${TW_NESTED_BRACKET}|\\[box-shadow:${TW_VAL_BRACKET_INNER}\\])`;
+const TW_SHADOW_ALPHA_MOD = `(?:\\/(?:(?:\\d+(?:\\.\\d+)?|\\.\\d+)%?|${TW_VAL_BRACKET}))?`;
+const TW_SHADOW_VIS_BODY = `(?:shadow-${TW_NESTED_BRACKET}|\\[box-shadow:${TW_VAL_BRACKET_INNER}\\])${TW_SHADOW_ALPHA_MOD}`;
 const TW_ZERO_LEN_OR_NONE = `(?:(?:length|color):)?(?:${ZERO_CSS_LEN_SRC}|none|hidden|transparent)`;
 const TW_INV_BORDER_SIDE_RE = new RegExp(`^border-(?:t|r|b|l|x|y|s|e)-(?:0|none|hidden|transparent|\\[${TW_ZERO_LEN_OR_NONE}\\])$`, "i");
 const TW_INV_ARBITRARY_ZERO_RE = new RegExp(`^(?:(?:inset-)?ring|border|outline)-\\[${TW_ZERO_LEN_OR_NONE}\\]$`, "i");
-const TW_ZERO_ALPHA_MOD = "(?:\\/(?:(?:0(?:\\.0+)?|\\.0+)%?|\\[(?:0(?:\\.0+)?|\\.0+)%?\\]))";
+const TW_ZERO_ALPHA_MOD = "(?:\\/(?:(?:0+(?:\\.0+)?|\\.0+)%?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\]))";
 const TW_OUTLINE_REM_BODY = `(?:outline-(?:none|0|hidden|transparent|opacity-(?:0+(?:\\.0+)?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\])|${TW_NESTED_BRACKET}${TW_ZERO_ALPHA_MOD}?|(?!offset-)[^\\s"'\`;/]+${TW_ZERO_ALPHA_MOD})|\\[outline(?:-(?:style|width|color))?:(?:${TW_ZERO_LEN_OR_NONE}|${TW_VAL_BRACKET_INNER})\\])`;
 const TW_VAL_CHAR = `(?:[a-zA-Z0-9_/.#%-]|${TW_VAL_BRACKET}|\\([^\\s"'\`;)]+\\))+`;
 const TW_ARB_BORDER_SIDE =
@@ -3779,7 +3797,7 @@ const TW_OUTLINE_REM_CORE_RE = new RegExp(`^${TW_OUTLINE_REM_BODY}$`, "i");
 const TW_FOCUS_REP_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_BORDER_VIS_BODY}|${TW_SHADOW_VIS_BODY})$`, "i");
 const TW_OUTLINE_VIS_CORE_RE = new RegExp(`^${TW_OUTLINE_VIS_BODY}$`, "i");
 const TW_RING_BORDER_CORE_RE = new RegExp(
-  `^(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:(?:${TW_VAL_BRACKET_INNER})\\])$`,
+  `^(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:(?:${TW_VAL_BRACKET_INNER})\\]${TW_SHADOW_ALPHA_MOD})$`,
   "i"
 );
 const TW_TRANS_ALL_CORE_RE = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
@@ -4440,7 +4458,7 @@ export function isInvisibleTwFocusUtility(tok) {
     return true;
   }
   if (/^(?:(?:inset-)?ring|border|outline)-opacity-(?:0+(?:\.0+)?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/i.test(util)) return true;
-  if (/\/(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(util)) return true;
+  if (/\/(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(util)) return true;
   const arbPropM =
     util.startsWith("[") && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1
       ? new RegExp(`^(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?:-(style|width|color))?:(.+)$`, "i").exec(util.slice(1, -1))
@@ -4455,8 +4473,8 @@ export function isInvisibleTwFocusUtility(tok) {
   const shadowUtil = !shadowAlpha || /^(?:\d+(?:\.\d+)?|\.\d+)%?$|^(?:\[[^\]]+\])$/.test(shadowAlpha) ? shadowBare : util;
   if (/^shadow-\[/i.test(shadowUtil) && findTwBalancedEnd(shadowUtil, 7, "[", "]") === shadowUtil.length - 1) {
     rawShadowBracket = shadowUtil.slice(8, -1);
-  } else if (/^\[box-shadow:/i.test(util) && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1) {
-    rawShadowBracket = util.slice(12, -1);
+  } else if (/^\[box-shadow:/i.test(shadowUtil) && findTwBalancedEnd(shadowUtil, 0, "[", "]") === shadowUtil.length - 1) {
+    rawShadowBracket = shadowUtil.slice(12, -1);
   }
   if (rawShadowBracket !== null) {
     const rawShadow = rawShadowBracket.replace(/_/g, " ").trim().replace(/^shadow\s*:\s*/i, "");
@@ -4648,13 +4666,13 @@ function classifyTwRingOrBorder(tok) {
       return { family, side, isArbitraryProp, killsWidth, killsStyle, killsColor, setsWidth: false, setsStyle: false, setsColor: false };
     }
     if (/^(?:(?:inset-)?ring|border|outline)-opacity-/i.test(util)) {
-      if (/^(?:(?:inset-)?ring|border|outline)-opacity-(?:0(?:\.0+)?|\.0+|\[(?:0(?:\.0+)?|\.0+)%?\])$/i.test(util)) {
+      if (/^(?:(?:inset-)?ring|border|outline)-opacity-(?:0+(?:\.0+)?|\.0+|\[(?:0+(?:\.0+)?|\.0+)%?\])$/i.test(util)) {
         return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: true, setsWidth: false, setsStyle: false, setsColor: false };
       }
       return null;
     }
     const { bare: noAlphaMod, alphaMod } = stripTrailingTwAlphaModifier(util);
-    const hasZeroMod = Boolean(alphaMod) && /^(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(alphaMod);
+    const hasZeroMod = Boolean(alphaMod) && /^(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(alphaMod);
     const isTransparentKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-transparent$/i.test(noAlphaMod);
     const isNoneStyleKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:none|hidden)$/i.test(noAlphaMod);
     const isZeroWidthKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:0|none|hidden)$/i.test(noAlphaMod);
@@ -4833,7 +4851,7 @@ function isTwAltFocusIndicatorCore(core) {
   // Border colours stay with the ring/border analysis above, which checks that a border width is live.
   const { bare, alphaMod } = stripTrailingTwAlphaModifier(c);
   if (/^bg-(?:transparent|inherit|none|current)$/i.test(bare)) return false;
-  if (alphaMod && /^(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(alphaMod)) return false;
+  if (alphaMod && /^(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(alphaMod)) return false;
   if (bare.startsWith("bg-[")) {
     const br = sharedExtractTwArbitraryBracket(bare);
     if (br) {
@@ -13478,7 +13496,8 @@ function hasExternalSemanticCssFromPaths(startDir, dsCssPaths = [], extraBaseDir
   for (const p of candidates) {
     try {
       if (statSync(p).size > 5_000_000) continue;
-      const txt = readFileSync(p, "utf8");
+      const txt = decodeSourceBytes(readFileSync(p));
+      if (txt === null) continue;
       const clean = stripCommentsPreservingLines(txt, { filePath: p, allowJsx: false });
       if (/@theme\b|--[a-zA-Z0-9_-]+\s*:/i.test(clean)) {
         res = true;
@@ -13539,7 +13558,8 @@ export function discoverRepoHookContext(startDir, options = {}) {
         if (!lstatSync(dsafDir).isSymbolicLink() && !lstatSync(rulesPath).isSymbolicLink() && isWithinReal(realCur, rulesPath)) {
           const rulesSt = statSync(rulesPath);
           if (rulesSt.isFile() && rulesSt.size <= 2_000_000) {
-            const parsed = JSON.parse(readFileSync(rulesPath, "utf8").replace(/^\uFEFF/, ""));
+            const rawRules = decodeSourceBytes(readFileSync(rulesPath));
+            const parsed = rawRules !== null ? JSON.parse(rawRules.replace(/^\uFEFF/, "")) : null;
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
               if (parsed.rtl === true) rtlFromRepo = true;
               if (Array.isArray(parsed.componentSources)) {
@@ -13559,7 +13579,8 @@ export function discoverRepoHookContext(startDir, options = {}) {
       try {
         const twSt = lstatSync(twPath);
         if (!twSt.isSymbolicLink() && twSt.isFile() && twSt.size <= 512 * 1024 && isWithinReal(realCur, twPath)) {
-          collectTwThemeColorNames(readFileSync(twPath, "utf8"), themeColorNames);
+          const twTxt = decodeSourceBytes(readFileSync(twPath));
+          if (twTxt !== null) collectTwThemeColorNames(twTxt, themeColorNames);
         }
       } catch {}
     }
@@ -13574,7 +13595,8 @@ export function discoverRepoHookContext(startDir, options = {}) {
         if (!lstatSync(pkgPath).isSymbolicLink()) {
           const pkgSt = statSync(pkgPath);
           if (pkgSt.isFile() && pkgSt.size <= 2_000_000) {
-            const pkg = JSON.parse(readFileSync(pkgPath, "utf8").replace(/^\uFEFF/, ""));
+            const rawPkg = decodeSourceBytes(readFileSync(pkgPath));
+            const pkg = rawPkg !== null ? JSON.parse(rawPkg.replace(/^\uFEFF/, "")) : null;
             const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
             for (const dep of ["i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "svelte-i18n", "@lingui/core", "@lingui/react", "tailwindcss-rtl"]) {
               if (Object.prototype.hasOwnProperty.call(allDeps, dep)) rtlFromRepo = true;
@@ -13591,14 +13613,16 @@ export function discoverRepoHookContext(startDir, options = {}) {
           try {
             const st = statSync(tp);
             if (st.isFile() && st.size <= 512 * 1024) {
-              const rawTok = readFileSync(tp, "utf8");
-              if (/"\$value"\s*:/.test(rawTok)) {
-                hasSemanticTokensFromRepo = true;
+              const rawTok = decodeSourceBytes(readFileSync(tp));
+              if (rawTok !== null) {
+                if (/"\$value"\s*:/.test(rawTok)) {
+                  hasSemanticTokensFromRepo = true;
+                }
+                if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(rawTok)) {
+                  hasMotionTokensFromRepo = true;
+                }
+                if (hasSemanticTokensFromRepo && hasMotionTokensFromRepo) break;
               }
-              if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(rawTok)) {
-                hasMotionTokensFromRepo = true;
-              }
-              if (hasSemanticTokensFromRepo && hasMotionTokensFromRepo) break;
             }
           } catch {}
         }
@@ -13612,9 +13636,11 @@ export function discoverRepoHookContext(startDir, options = {}) {
               const fp = join(tokDir, f);
               const fst = lstatSync(fp);
               if (!fst.isSymbolicLink() && fst.isFile() && fst.size <= 512 * 1024 && isWithinReal(realCur, fp)) {
-                const fText = readFileSync(fp, "utf8");
-                if (/"\$value"\s*:/.test(fText)) hasSemanticTokensFromRepo = true;
-                if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(fText)) hasMotionTokensFromRepo = true;
+                const fText = decodeSourceBytes(readFileSync(fp));
+                if (fText !== null) {
+                  if (/"\$value"\s*:/.test(fText)) hasSemanticTokensFromRepo = true;
+                  if (/"\$type"\s*:\s*"(?:duration|cubicBezier|transition)"/i.test(fText)) hasMotionTokensFromRepo = true;
+                }
               }
             }
           }
@@ -13641,10 +13667,12 @@ export function discoverRepoHookContext(startDir, options = {}) {
             try {
               const st = statSync(cp);
               if (st.isFile() && st.size <= 512 * 1024) {
-                const cTxt = readFileSync(cp, "utf8");
-                if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
-                if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
-                if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
+                const cTxt = decodeSourceBytes(readFileSync(cp));
+                if (cTxt !== null) {
+                  if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
+                  if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
+                  if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
+                }
               }
             } catch {}
           }
@@ -13679,10 +13707,12 @@ export function discoverRepoHookContext(startDir, options = {}) {
           if (lst.isSymbolicLink() || !isWithinReal(baseReal, cp)) continue;
           const st = statSync(cp);
           if (st.isFile() && st.size <= 512 * 1024) {
-            const cTxt = readFileSync(cp, "utf8");
-            if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
-            if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
-            if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
+            const cTxt = decodeSourceBytes(readFileSync(cp));
+            if (cTxt !== null) {
+              if (cTxt.includes("@theme")) collectTwThemeColorNames(cTxt, themeColorNames);
+              if (hasCssSemanticTokensText(cTxt)) hasSemanticTokensFromRepo = true;
+              if (hasCssMotionTokensText(cTxt)) hasMotionTokensFromRepo = true;
+            }
           }
         } catch {}
       }
@@ -16615,7 +16645,8 @@ function makeStaticRefResolver({ src, tagSpans, fileDir, isMarkupSfc }) {
       if (abs.split(/[\\/]/).includes("node_modules")) return null;
       const st = lstatSync(abs);
       if (!st.isFile() || st.size > 256_000) return null;
-      return stripCommentsPreservingLines(readFileSync(abs, "utf8"), { filePath: abs });
+      const decoded = decodeSourceBytes(readFileSync(abs));
+      return decoded === null ? null : stripCommentsPreservingLines(decoded, { filePath: abs });
     } catch {
       return null;
     }
@@ -16899,7 +16930,10 @@ function makeComponentForwardResolver({ src, mdxRaw = null, filePath, fileDir })
         if (!existsSync(cfgPath)) continue;
         let cfg = null;
         try {
-          if (lstatSync(cfgPath).size < 256_000) cfg = parseJsoncLoose(readFileSync(cfgPath, "utf8"));
+          if (lstatSync(cfgPath).size < 256_000) {
+            const rawCfg = decodeSourceBytes(readFileSync(cfgPath));
+            if (rawCfg !== null) cfg = parseJsoncLoose(rawCfg);
+          }
         } catch {}
         const paths = cfg?.compilerOptions?.paths;
         if (paths && typeof paths === "object") {
@@ -16974,7 +17008,9 @@ function makeComponentForwardResolver({ src, mdxRaw = null, filePath, fileDir })
     let text;
     try {
       if (lstatSync(abs).size > 256_000) return null;
-      text = stripCommentsPreservingLines(readFileSync(abs, "utf8"), { filePath: abs });
+      const decoded = decodeSourceBytes(readFileSync(abs));
+      if (decoded === null) return null;
+      text = stripCommentsPreservingLines(decoded, { filePath: abs });
     } catch {
       return null;
     }
@@ -19407,7 +19443,7 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
           const valRaw = m[1].trim();
           const isImp = /!\s*important\b/i.test(valRaw);
           const coreVal = valRaw.replace(/!\s*important\b/gi, "").trim();
-          const isZero = /^(?:0(?:\.0+)?|\.0+)%?$/i.test(coreVal);
+          const isZero = /^(?:0+(?:\.0+)?|\.0+)%?$/i.test(coreVal);
           if (!winOp || isImp || !winOp.isImp) {
             winOp = { isZero, isImp, index: m.index };
           }
@@ -20908,7 +20944,7 @@ function createStyleValueExtractors(styleScan) {
         return;
       }
       const bare = exprStr.slice(l, r).trim();
-      if (/^(?:0(?:\.0+)?|\.0+)$/.test(bare)) {
+      if (/^(?:0+(?:\.0+)?|\.0+)$/.test(bare)) {
         out.push({ val: bare, offset: exprOffset + l, underCond, focusBranch });
       } else if (rawNumeric && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(bare)) {
         out.push({ val: bare, offset: exprOffset + l, underCond, focusBranch });
@@ -25540,6 +25576,66 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
   return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget), inCwd: false };
 }
 
+/** Merge `cfg.customRules` with ancestor `dsaf.config.json` custom rules up to git/repo root, deduped by `id`. */
+function collectWaiverCustomRules(cfg, dirs = []) {
+  const out = [];
+  const seen = new Set();
+  const addRules = (rules) => {
+    if (!Array.isArray(rules)) return;
+    for (const r of rules) {
+      if (r?.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        out.push(r);
+      }
+    }
+  };
+  addRules(cfg?.customRules);
+  const seenDirs = new Set();
+  const ciFs = process.platform === "darwin" || process.platform === "win32";
+  for (const rawDir of dirs) {
+    if (!rawDir) continue;
+    let dir = resolve(rawDir);
+    try {
+      if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
+    } catch {
+      continue;
+    }
+    const chain = [];
+    for (let cur = dir; ; cur = dirname(cur)) {
+      chain.push(cur);
+      if (existsSync(join(cur, ".git"))) break;
+      const par = dirname(cur);
+      if (par === cur) {
+        chain.length = 1;
+        break;
+      }
+    }
+    for (const cur of chain) {
+      let key;
+      try {
+        key = (realpathSync.native || realpathSync)(cur);
+      } catch {
+        key = cur;
+      }
+      if (ciFs) key = key.toLowerCase();
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      const cfgFile = join(cur, "dsaf.config.json");
+      let hasCfg = false;
+      try {
+        lstatSync(cfgFile);
+        hasCfg = true;
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+      }
+      if (!hasCfg) continue;
+      const ancCfg = loadConfig(cur);
+      addRules(ancCfg?.customRules);
+    }
+  }
+  return out;
+}
+
 export function runHookStdin(rawStdin, options = {}) {
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
@@ -25746,16 +25842,24 @@ export function runHookStdin(rawStdin, options = {}) {
   }
   if (!UI_EXTS.has(extname(filePath).toLowerCase())) return {};
   try {
-    syncCustomRules(cfg);
+    syncCustomRules(cfg ?? null);
   } catch (err) {
     return emitHookAnalysisError(err);
   }
   if (options.waivers === undefined) {
     try {
+      const waiverDirs =
+        payloadCwd && !inWorkspaceCwd
+          ? [payloadCwd]
+          : payloadCwd
+          ? [cfgLookupDir, payloadCwd]
+          : [cfgLookupDir];
+      const waiverCustomRules = collectWaiverCustomRules(cfg, waiverDirs);
+      const waiverOpts = { customRules: waiverCustomRules };
       waivers =
         payloadCwd && !inWorkspaceCwd
-          ? loadWaivers(payloadCwd)
-          : loadWaivers(cfgLookupDir) || (payloadCwd ? loadWaivers(payloadCwd) : null);
+          ? loadWaivers(payloadCwd, waiverOpts)
+          : loadWaivers(cfgLookupDir, waiverOpts) || (payloadCwd ? loadWaivers(payloadCwd, waiverOpts) : null);
     } catch (err) {
       return emitHookAnalysisError(err);
     }
@@ -25915,7 +26019,7 @@ export function runHookStdin(rawStdin, options = {}) {
       });
       // Same custom-rule handling as checkFile on the post-edit branch: the config's rules, scoped by the target's path,
       // plus the stylesheet pass, so pre-edit and post-edit report the same custom findings for the same content.
-      syncCustomRules(cfg);
+      syncCustomRules(cfg ?? null);
       const preOpts = {
         tier: stdinScanTier,
         reportUnusedIgnores: Boolean(options.reportUnusedIgnores),
@@ -27392,8 +27496,9 @@ function main() {
     flags.profile = explicitProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
     flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
-    syncCustomRules(cfg);
-    loadedWaivers = loadWaivers(absTarget);
+    syncCustomRules(cfg ?? null);
+    const waiverCustomRules = collectWaiverCustomRules(cfg, [absTarget]);
+    loadedWaivers = loadWaivers(absTarget, { customRules: waiverCustomRules });
     // --changed-lines: computed before the scan, so a bad ref or a non-git target exits 2 without scanning.
     if (flags.changedLines !== undefined) {
       changedLineMap = changedLinesModule.gitChangedLines(statSync(absTarget).isFile() ? dirname(absTarget) : absTarget, flags.changedLines);

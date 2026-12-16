@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1397,6 +1397,52 @@ export function runSelfTest({
       });
       assert.equal(bomBadRes.recommendedMode, "P", "C4-05 control: malformed BOM JSON falls back safely to Mode P");
       assert.equal(bomBadRes.counts.tokenJsonFiles, 0, "C4-05 control: malformed BOM token JSON is not counted");
+
+      // C5-06: filterPrecollectedFiles handles canonical paths when rootDir is a symlink
+      {
+        const c506Real = join(scratch, "c506-real");
+        const c506Sym = join(scratch, "c506-sym");
+        const c506Out = join(scratch, "c506-outside");
+        mkdirSync(join(c506Real, "tokens"), { recursive: true });
+        mkdirSync(join(c506Real, "src"), { recursive: true });
+        mkdirSync(join(c506Real, "node_modules/pkg"), { recursive: true });
+        mkdirSync(join(c506Real, ".hidden"), { recursive: true });
+        mkdirSync(c506Out, { recursive: true });
+        writeFileSync(join(c506Real, "package.json"), JSON.stringify({ name: "@acme/ui", exports: "./src/index.ts" }));
+        writeFileSync(join(c506Real, "tokens/c.tokens.json"), JSON.stringify({ c: { $type: "color", $value: "#1d4ed8" } }));
+        writeFileSync(join(c506Real, "src/Btn.tsx"), "export const Btn = () => <button />;\n");
+        writeFileSync(join(c506Real, "node_modules/pkg/package.json"), JSON.stringify({ name: "dep" }));
+        writeFileSync(join(c506Real, ".hidden/package.json"), JSON.stringify({ name: "hidden" }));
+        writeFileSync(join(c506Out, "package.json"), JSON.stringify({ name: "outside" }));
+
+        let c506SymOk = true;
+        try {
+          symlinkSync(c506Real, c506Sym, process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+          if (process.platform === "win32" && err?.code === "EPERM") c506SymOk = false;
+          else throw err;
+        }
+        if (c506SymOk) {
+          const c506RealCanon = (realpathSync.native || realpathSync)(c506Real);
+          const pre = [
+            join(c506RealCanon, "package.json"),
+            join(c506RealCanon, "tokens/c.tokens.json"),
+            join(c506RealCanon, "src/Btn.tsx"),
+            join(c506RealCanon, "node_modules/pkg/package.json"),
+            join(c506RealCanon, ".hidden/package.json"),
+            join(c506Out, "package.json"),
+          ];
+          const symRecon = analyzeDirectory(c506Sym, { precollectedFiles: pre });
+          assert.equal(symRecon.filesScanned, 3, "C5-06: canonical precollectedFiles under symlinked rootDir must keep in-root files and drop excluded/outside files");
+          assert.equal(symRecon.counts.packages, 1, "C5-06: canonical package.json must be detected under symlinked rootDir");
+          assert.equal(symRecon.counts.tokenJsonFiles, 1, "C5-06: canonical token JSON must be counted under symlinked rootDir");
+          assert.equal(symRecon.recommendedMode, "S");
+
+          const outOnly = analyzeDirectory(c506Sym, { precollectedFiles: [join(c506Out, "package.json")] });
+          assert.equal(outOnly.filesScanned, 0, "C5-06 control: escaping precollectedFiles path remains rejected");
+          assert.equal(outOnly.counts.packages, 0);
+        }
+      }
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

@@ -2369,6 +2369,125 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         assert.equal(res.stderr.includes("\x1b"), false, `C3-10: stderr must escape ESC for ${JSON.stringify(args)}: ${res.stderr}`);
         assert.equal(res.stderr.includes("\n::error::"), false, "C3-10: stderr must escape newlines");
       }
+
+      // C5-01: UTF-8 BOM-prefixed .dsaf/personas.json, --finding-baseline, --baseline/--current, and --figma parse cleanly
+      {
+        const c501PipeDir = join(scratch, "c501-pipe-bom");
+        mkdirSync(join(c501PipeDir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c501PipeDir, "src"), { recursive: true });
+        writeFileSync(join(c501PipeDir, "src/app.css"), ".a { color: var(--brand); }\n");
+        writeFileSync(
+          join(c501PipeDir, ".dsaf/personas.json"),
+          `\uFEFF${JSON.stringify({ personas: [{ id: "P99", name: "BOM Reviewer", axis: "Focus", viewport: "1280x800" }] })}`
+        );
+        const bomFb = join(scratch, "c501-fb.json");
+        writeFileSync(bomFb, `\uFEFF${JSON.stringify({ schema: "dsaf-finding-baseline/2", version: 2, entries: [] })}`);
+        const mkBomScore = (s) => ({
+          schema: "dsaf-scores/2",
+          type: "visual",
+          criteria: { before: Object.fromEntries(Array.from({ length: 14 }, (_, k) => [`V${String(k + 1).padStart(2, "0")}`, { score: s, findings: s < 2 ? ["F-1"] : [] }])) },
+          phases: { before: { total: s === 2 ? 100 : 0 } },
+        });
+        const bomScA = join(scratch, "c501-sc-a.json");
+        const bomScB = join(scratch, "c501-sc-b.json");
+        writeFileSync(bomScA, `\uFEFF${JSON.stringify(mkBomScore(2))}`);
+        writeFileSync(bomScB, `\uFEFF${JSON.stringify(mkBomScore(2))}`);
+        const bomFigma = join(scratch, "c501-figma.json");
+        writeFileSync(bomFigma, `\uFEFF${JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })}`);
+
+        const c501Res = runAuditPipeline({
+          target: c501PipeDir,
+          findingBaselinePath: bomFb,
+          baselinePath: bomScA,
+          currentPath: bomScB,
+          figmaPath: bomFigma,
+        });
+        assert.equal(c501Res.personas?.source, ".dsaf/personas.json", "C5-01: BOM .dsaf/personas.json must load cleanly");
+        assert.equal(c501Res.personas?.items?.[0]?.id, "P99");
+
+        writeFileSync(bomFigma, "\uFEFF{broken");
+        assert.throws(
+          () => runAuditPipeline({ target: c501PipeDir, figmaPath: bomFigma }),
+          /Invalid Figma variables JSON/i,
+          "C5-01 control: malformed BOM --figma JSON still fails"
+        );
+      }
+
+      // S5-07: UTF-16 LE/BE BOM DESIGN.md under Mode S parity (via pipeline createBoundedReadTextCache)
+      {
+        const s507Dir = join(scratch, "s507-utf16-parity");
+        mkdirSync(join(s507Dir, "src/components"), { recursive: true });
+        mkdirSync(join(s507Dir, "tokens"), { recursive: true });
+        writeFileSync(
+          join(s507Dir, "package.json"),
+          JSON.stringify({ name: "@acme/ds", exports: { ".": "./src/index.ts" }, scripts: { build: "tsc" } })
+        );
+        writeFileSync(join(s507Dir, "src/index.ts"), 'export { Button } from "./components/Button";\n');
+        writeFileSync(join(s507Dir, "src/components/Button.tsx"), "export const Button = () => <button>Go</button>;\n");
+        writeFileSync(join(s507Dir, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+        writeFileSync(join(s507Dir, "src/components/Button.test.tsx"), "export const testButton = () => true;\n");
+        writeFileSync(join(s507Dir, "tokens/colors.tokens.json"), JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } }));
+        writeFileSync(join(s507Dir, "llms.txt"), "# DS\n\n## Components\n- Button (/components/button)\n");
+        const dmDoc = "# Design System\n\n## Colors\n- primary: #1d4ed8\n\n## Components\n- Button: primary action\n";
+        writeFileSync(join(s507Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmDoc, "utf16le")]));
+        const s507Le = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Le.parity?.componentParity?.totalComponents, 1);
+        assert.equal(s507Le.parity?.componentParity?.fullParityCount, 1, "S5-07: UTF-16 LE BOM DESIGN.md must preserve full component parity under pipeline cache");
+        assert.equal(s507Le.parity?.componentParity?.passed, true);
+
+        const dmBeBody = Buffer.from(dmDoc, "utf16le").swap16();
+        writeFileSync(join(s507Dir, "DESIGN.md"), Buffer.concat([Buffer.from([0xfe, 0xff]), dmBeBody]));
+        const s507Be = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Be.parity?.componentParity?.fullParityCount, 1, "S5-07: UTF-16 BE BOM DESIGN.md must preserve full component parity");
+
+        // Control: UTF-16 LE BOM DESIGN.md omitting Button still fails parity
+        writeFileSync(
+          join(s507Dir, "DESIGN.md"),
+          Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("# Design System\n\n## Colors\n- primary: #1d4ed8\n", "utf16le")])
+        );
+        const s507Miss = runAuditPipeline({ target: s507Dir });
+        assert.equal(s507Miss.parity?.componentParity?.fullParityCount, 0, "S5-07 control: missing component in UTF-16 DESIGN.md still fails parity");
+        assert.equal(s507Miss.parity?.componentParity?.passed, false);
+      }
+
+      // C5-02 / S5-03: monorepo sub-target and explicit --config inherit ancestor customRules for central waivers while keeping syncCustomRules scoped
+      {
+        const c502Mono = join(scratch, "c502-mono");
+        const c502Sub = join(c502Mono, "apps/web");
+        mkdirSync(join(c502Mono, ".git"), { recursive: true });
+        mkdirSync(join(c502Mono, ".dsaf"), { recursive: true });
+        mkdirSync(join(c502Sub, "src"), { recursive: true });
+        writeFileSync(
+          join(c502Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Use margin-inline-start.", level: "warn", declaration: { property: "margin-left" } }] })
+        );
+        writeFileSync(join(c502Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(join(c502Mono, "alt.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(c502Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], reason: "Inherited monorepo custom rule waiver migration", owner: "ui" }] })
+        );
+        writeFileSync(join(c502Sub, "src/a.css"), ".a { margin-left: 4px; }\n");
+
+        const c502SubCli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c502Sub, "--json"], { encoding: "utf8" });
+        assert.equal(c502SubCli.status, 0, `C5-02: targeting sub-package directly must inherit root customRules for waivers: ${c502SubCli.stderr}`);
+        const c502SubDoc = JSON.parse(c502SubCli.stdout);
+        assert.equal(c502SubDoc.ciFindings.some((f) => f.ruleId === "custom/no-ml"), false, "C5-02: syncCustomRules stays scoped to sub-package config");
+
+        const c502CfgCli = spawnSync(
+          process.execPath,
+          [fileURLToPath(PIPELINE_MODULE_URL), c502Mono, "--config", join(c502Mono, "alt.config.json"), "--json"],
+          { encoding: "utf8" }
+        );
+        assert.equal(c502CfgCli.status, 0, `C5-02: explicit --config without customRules must still validate root waiver: ${c502CfgCli.stderr}`);
+
+        writeFileSync(
+          join(c502Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c502", files: ["apps/web/**"], reason: "Should reject unknown rule id control", owner: "ui" }] })
+        );
+        const c502BadCli = spawnSync(process.execPath, [fileURLToPath(PIPELINE_MODULE_URL), c502Sub, "--json"], { encoding: "utf8" });
+        assert.equal(c502BadCli.status, 2, "C5-02 control: genuinely unknown rule id still exits 2");
+      }
     }
 
     selfTestChangedLines(scratch, { PIPELINE_MODULE_URL, runAuditPipeline, SCRIPT_DIR });

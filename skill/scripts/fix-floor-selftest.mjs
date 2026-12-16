@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3906,6 +3906,133 @@ export function runSelfTest({
         assert.equal(readFileSync(join(c405Dir, "protected.css"), "utf8"), ".p { width: 100vw; }\n");
         writeFileSync(join(c405Dir, ".dsaf/rules.json"), "\uFEFF{broken");
         assert.throws(() => planFloorFixes(c405Dir, { dsCss: false }), /Invalid JSON/, "C4-05 control: malformed BOM rules.json must still error");
+      }
+
+      // C5-03: fix-floor CLI merges ancestor/local customRules into loadWaivers under sub-package targeting and --config
+      {
+        const fixCli = fileURLToPath(FIX_MODULE_URL);
+        const c503Mono = join(scratch, "c503-mono");
+        const c503Sub = join(c503Mono, "packages/web");
+        mkdirSync(join(c503Mono, ".git"), { recursive: true });
+        mkdirSync(join(c503Mono, ".dsaf"), { recursive: true });
+        mkdirSync(c503Sub, { recursive: true });
+        writeFileSync(
+          join(c503Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c503Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(join(c503Mono, "alt.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(
+          join(c503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["packages/web/**"], owner: "ui", reason: "Legacy margin-left waiver in web package" }] })
+        );
+        writeFileSync(join(c503Sub, "app.css"), ".a { margin-left: 4px; }\n");
+
+        const subCli = spawnSync(process.execPath, [fixCli, c503Sub, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(subCli.status, 0, `C5-03: sub-package target must inherit root customRules for waivers: ${subCli.stderr}`);
+        const cfgCli = spawnSync(process.execPath, [fixCli, c503Mono, "--config", join(c503Mono, "alt.config.json"), "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(cfgCli.status, 0, `C5-03: --config without customRules must inherit local/root customRules for waivers: ${cfgCli.stderr}`);
+
+        const c503NoGit = join(scratch, "c503-nogit");
+        mkdirSync(join(c503NoGit, ".dsaf"), { recursive: true });
+        writeFileSync(
+          join(c503NoGit, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c503NoGit, "alt.config.json"), JSON.stringify({ ignores: ["x.css"] }));
+        writeFileSync(
+          join(c503NoGit, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["app.css"], owner: "ui", reason: "Non-git local config custom rule waiver" }] })
+        );
+        writeFileSync(join(c503NoGit, "app.css"), ".a { margin-left: 4px; }\n");
+        const noGitCfgCli = spawnSync(process.execPath, [fixCli, c503NoGit, "--config", join(c503NoGit, "alt.config.json"), "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(noGitCfgCli.status, 0, `C5-03: non-git --config must merge local dsaf.config.json customRules: ${noGitCfgCli.stderr}`);
+
+        writeFileSync(
+          join(c503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c503", files: ["packages/web/**"], owner: "ui", reason: "Unknown custom rule control" }] })
+        );
+        const badWaiverCli = spawnSync(process.execPath, [fixCli, c503Sub, "--dry-run", "--json"], { encoding: "utf8" });
+        assert.equal(badWaiverCli.status, 2, "C5-03 control: unknown rule id in waivers.json still exits 2");
+      }
+
+      // C5-04: evaluateDesignMdOrderState canonicalizes dmCfgDir and dmAbs before matching config.ignores
+      {
+        const fixCli = fileURLToPath(FIX_MODULE_URL);
+        const c504Real = join(scratch, "c504-real");
+        const c504Sym = join(scratch, "c504-sym");
+        mkdirSync(c504Real, { recursive: true });
+        const outOfOrderDm = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        writeFileSync(join(c504Real, "DESIGN.md"), outOfOrderDm);
+        writeFileSync(join(c504Real, "dsaf.config.json"), JSON.stringify({ ignores: ["DESIGN.md"] }));
+        let c504SymOk = true;
+        try {
+          symlinkSync(c504Real, c504Sym, process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+          if (process.platform === "win32" && err?.code === "EPERM") c504SymOk = false;
+          else throw err;
+        }
+        if (c504SymOk) {
+          const c504RealCanon = realpathSync(c504Real);
+          const ignRun = spawnSync(
+            process.execPath,
+            [fixCli, c504Sym, "--config", join(c504RealCanon, "dsaf.config.json"), "--rule", "design-md-section-order", "--dry-run", "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(ignRun.status, 0, ignRun.stderr);
+          assert.equal(JSON.parse(ignRun.stdout).filesPlanned, 0, "C5-04: ignores:['DESIGN.md'] must apply across symlinked root and canonical config");
+
+          writeFileSync(join(c504Real, "dsaf.config.json"), JSON.stringify({ ignores: ["OTHER.md"] }));
+          const ctlRun = spawnSync(
+            process.execPath,
+            [fixCli, c504Sym, "--config", join(c504RealCanon, "dsaf.config.json"), "--rule", "design-md-section-order", "--dry-run", "--json"],
+            { encoding: "utf8" }
+          );
+          assert.equal(ctlRun.status, 0, ctlRun.stderr);
+          assert.equal(JSON.parse(ctlRun.stdout).filesPlanned, 1, "C5-04 clean control: non-matching ignores still plans DESIGN.md");
+        }
+      }
+
+      // C5-16: applyFloorFixes preserves leading UTF-8 BOM on rewritten DESIGN.md
+      {
+        const c516Dir = join(scratch, "c516-dm-bom");
+        mkdirSync(c516Dir, { recursive: true });
+        const dmContent = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+        const dmPath = join(c516Dir, "DESIGN.md");
+        writeFileSync(dmPath, `\uFEFF${dmContent}`, "utf8");
+        const c516Applied = applyFloorFixes(c516Dir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(c516Applied.filesModified, 1);
+        assert.equal(c516Applied.afterFloor, 0);
+        const afterBom = readFileSync(dmPath, "utf8");
+        assert.equal(afterBom.startsWith("\uFEFF"), true, "C5-16: rewritten BOM DESIGN.md must preserve leading \\uFEFF");
+        assert.ok(afterBom.indexOf("## Colors") < afterBom.indexOf("## Known Gaps"));
+
+        const c516NoBomDir = join(scratch, "c516-dm-nobom");
+        mkdirSync(c516NoBomDir, { recursive: true });
+        const dmNoBomPath = join(c516NoBomDir, "DESIGN.md");
+        writeFileSync(dmNoBomPath, dmContent, "utf8");
+        applyFloorFixes(c516NoBomDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(readFileSync(dmNoBomPath, "utf8").startsWith("\uFEFF"), false, "C5-16 clean control: non-BOM DESIGN.md remains without \\uFEFF");
       }
     }
 

@@ -57,6 +57,7 @@ import { errorExitCode,
   extractRealStyleBlocks,
   extractStyledAttrsStyleValueSpans,
   findBalancedDelimEndSimple,
+  findGitRoot,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
   findSvgBlockRanges,
@@ -4845,7 +4846,143 @@ function getBalIdxBucket(entry, modeKey) {
   return m;
 }
 
-function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, cache = null, braceCache = null, allowJsx = false, haySlice = srcStr) {
+function isLikelyTsGenericNotJsx(src, ltIdx, limit) {
+  if (ltIdx + 1 >= limit || !/[A-Za-z]/.test(src[ltIdx + 1])) return false;
+  let t = ltIdx + 1;
+  while (t < limit && /[A-Za-z0-9_.:-]/.test(src[t])) t++;
+  let angle = 1;
+  let brace = 0;
+  let paren = 0;
+  let brack = 0;
+  let q = null;
+  let hasExtends = false;
+  const scanEnd = Math.min(limit, ltIdx + 1024);
+  while (t < scanEnd && angle > 0) {
+    const ch = src[t];
+    if (q) {
+      if (ch === "\\" && t + 1 < scanEnd) {
+        t += quotedEscLen(src, t, scanEnd);
+        continue;
+      }
+      if (ch === q || (q !== "`" && ch === "\n")) q = null;
+      t++;
+      continue;
+    }
+    if (brace === 0 && ch === "/" && t + 1 < scanEnd) {
+      if (src[t + 1] === "*") {
+        const ce = src.indexOf("*/", t + 2);
+        if (ce === -1 || ce + 2 > scanEnd) return false;
+        t = ce + 2;
+        continue;
+      }
+      if (src[t + 1] === "/") {
+        const nl = src.indexOf("\n", t + 2);
+        if (nl === -1 || nl >= scanEnd) return false;
+        t = nl + 1;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      q = ch;
+    } else if (ch === "{") {
+      brace++;
+    } else if (ch === "}") {
+      if (brace === 0) return false;
+      brace--;
+    } else if (brace === 0) {
+      if (ch === "(") paren++;
+      else if (ch === ")") {
+        if (paren === 0) return false;
+        paren--;
+      } else if (ch === "[") brack++;
+      else if (ch === "]") {
+        if (brack === 0) return false;
+        brack--;
+      } else if (paren === 0 && brack === 0) {
+        if (ch === "<") {
+          angle++;
+        } else if (ch === ">" && (t === 0 || src[t - 1] !== "=")) {
+          angle--;
+          if (angle === 0) {
+            t++;
+            break;
+          }
+        } else if (angle === 1 && (ch === "," || ch === ";")) {
+          return ch === ",";
+        } else if (
+          angle === 1 &&
+          ch === "e" &&
+          src.startsWith("extends", t) &&
+          (t === 0 || !/[A-Za-z0-9_$]/.test(src[t - 1])) &&
+          t + 7 < scanEnd &&
+          /\s/.test(src[t + 7])
+        ) {
+          let afterExt = t + 7;
+          while (afterExt < scanEnd && /\s/.test(src[afterExt])) afterExt++;
+          if (afterExt < scanEnd && !/[=/>]/.test(src[afterExt])) hasExtends = true;
+        }
+      }
+    }
+    t++;
+  }
+  if (angle !== 0) return false;
+  if (hasExtends) return true;
+  let after = t;
+  while (after < limit && /\s/.test(src[after])) after++;
+  if (after >= limit || src[after] !== "(") return false;
+  let pDepth = 1;
+  let pq = null;
+  let pk = after + 1;
+  const pEnd = Math.min(limit, after + 1024);
+  while (pk < pEnd && pDepth > 0) {
+    const pc = src[pk];
+    if (pq) {
+      if (pc === "\\" && pk + 1 < pEnd) {
+        pk += quotedEscLen(src, pk, pEnd);
+        continue;
+      }
+      if (pc === pq || (pq !== "`" && pc === "\n")) pq = null;
+      pk++;
+      continue;
+    }
+    if (pc === '"' || pc === "'" || pc === "`") pq = pc;
+    else if (pc === "(") pDepth++;
+    else if (pc === ")") pDepth--;
+    pk++;
+  }
+  if (pDepth !== 0) return false;
+  while (pk < limit && /\s/.test(src[pk])) pk++;
+  if (src.startsWith("=>", pk)) return true;
+  if (src[pk] === ":") {
+    let rk = pk + 1;
+    let rDepth = 0;
+    let rq = null;
+    const rEnd = Math.min(limit, pk + 512);
+    while (rk < rEnd) {
+      const rc = src[rk];
+      if (rq) {
+        if (rc === "\\" && rk + 1 < rEnd) {
+          rk += quotedEscLen(src, rk, rEnd);
+          continue;
+        }
+        if (rc === rq || (rq !== "`" && rc === "\n")) rq = null;
+        rk++;
+        continue;
+      }
+      if (rc === '"' || rc === "'" || rc === "`") rq = rc;
+      else if (rc === "(" || rc === "{" || rc === "[") rDepth++;
+      else if (rc === ")" || rc === "}" || rc === "]") {
+        if (rDepth === 0) return false;
+        rDepth--;
+      } else if (rDepth === 0 && rc === "=" && src[rk + 1] === ">") return true;
+      else if (rDepth === 0 && rc === ";") return false;
+      rk++;
+    }
+  }
+  return false;
+}
+
+function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, cache = null, braceCache = null, allowJsx = false) {
   const limit = Math.min(maxLimit, srcStr.length);
   if (openIdx < 0 || openIdx >= limit || srcStr[openIdx] !== openCh) return -1;
   if (cache) {
@@ -4935,6 +5072,28 @@ function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.
       continue;
     }
     if (allowJsx && c === "<") {
+      const isJsxPos = (() => {
+        if (lastSig === "" || lastSig === "control)" || lastSig === "=>" || /[=([,:;?&|{}]/.test(lastSig)) return true;
+        if (lastSig === ">") {
+          let p = k - 1;
+          while (p >= exprStart && /\s/.test(srcStr[p])) p--;
+          const pre = p >= exprStart ? srcStr.slice(Math.max(exprStart, p - 47), p + 1) : "";
+          return /(?:=>|(?:^|[^*])\/>|<\/[A-Za-z0-9_.:-]*\s*>)$/.test(pre);
+        }
+        if (lastSig === "!") {
+          let p = k - 1;
+          while (p >= exprStart && (/\s/.test(srcStr[p]) || srcStr[p] === "!")) p--;
+          return !(p >= exprStart && /[A-Za-z0-9_$)\]}'"`]/.test(srcStr[p]));
+        }
+        return /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 24), k));
+      })();
+      if (k + 4 <= limit && srcStr.startsWith("<!--", k) && isJsxPos) {
+        const ce = srcStr.indexOf("-->", k + 4);
+        if (ce !== -1 && ce + 3 <= limit) {
+          k = ce + 2;
+          continue;
+        }
+      }
       const je = skipJsxElementIfAllowed(srcStr, k, limit, lastSig, exprStart);
       if (je !== -1 && je <= limit) {
         k = je - 1;
@@ -4942,16 +5101,11 @@ function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.
         continue;
       }
       if (
-        /^<(?:>|[A-Za-z]|!--)/.test(srcStr.slice(k, Math.min(limit, k + 4))) &&
-        (lastSig === "" ||
-          lastSig === "control)" ||
-          lastSig === "=>" ||
-          /[=([,:;?&|{}>!]/.test(lastSig) ||
-          /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$/.test(srcStr.slice(Math.max(exprStart, k - 24), k)))
+        isJsxPos &&
+        ((k + 2 <= limit && srcStr.startsWith("<>", k)) ||
+          (/^<[A-Za-z]/.test(srcStr.slice(k, Math.min(limit, k + 2))) && !isLikelyTsGenericNotJsx(srcStr, k, limit)))
       ) {
-        const fb = findBalancedDelimEndSimple(haySlice, openIdx, openCh, closeCh, true);
-        if (cache) cache.set(openIdx, fb);
-        return fb;
+        return failAll();
       }
     }
     if (c === '"' || c === "'" || c === "`") {
@@ -5053,14 +5207,14 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
   if (allowJsx) {
     const modeCache = getBalIdxBucket(entry, `${openCh}${closeCh}:1`);
     const braceCache = openCh === "{" && closeCh === "}" ? modeCache : getBalIdxBucket(entry, "{}:1");
-    return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, true, entry.hay);
+    return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, true);
   }
   if (openCh === "{" && closeCh === "}") {
     return findBalBraceCached(srcStr, openIdx, limit, getBalIdxBucket(entry, "{}:0"));
   }
   const modeCache = getBalIdxBucket(entry, `${openCh}${closeCh}:0`);
   const braceCache = getBalIdxBucket(entry, "{}:0");
-  return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, false, srcStr);
+  return findBalDelimCached(srcStr, openIdx, openCh, closeCh, limit, modeCache, braceCache, false);
 }
 
 /**
@@ -5429,36 +5583,27 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
 // `reset:--*` / `reset:--spacing` (value `initial`), `set:--spacing`, and `soft:--x` for `@theme inline|reference`.
 function extractAtThemeVars(cssText, facts) {
   const vars = new Set();
-  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true });
+  const cleaned = maskCssQuotedStringsPreservingLines(
+    stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true })
+  );
   const re = /@theme(?:\s+(?:inline|static|reference|default))*\s*\{/gi;
   let match;
   while ((match = re.exec(cleaned)) !== null) {
     let idx = match.index + match[0].length;
     let depth = 1;
-    let quote = null;
     const start = idx;
     while (idx < cleaned.length && depth > 0) {
       const ch = cleaned[idx];
-      if (quote) {
-        if (ch === "\\" && idx + 1 < cleaned.length) {
-          idx += quotedEscLen(cleaned, idx, cleaned.length);
-          continue;
-        }
-        if (ch === quote || ch === "\n") quote = null;
-        idx++;
-        continue;
-      }
       if (ch === "\\" && idx + 1 < cleaned.length) {
         idx += 2;
         continue;
       }
-      if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === "{") depth++;
+      if (ch === "{") depth++;
       else if (ch === "}") depth--;
       idx++;
     }
     re.lastIndex = idx;
-    const block = maskCssQuotedStringsPreservingLines(cleaned.slice(start, Math.max(start, idx - 1)));
+    const block = cleaned.slice(start, Math.max(start, idx - 1));
     for (const m of block.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
       const name = `--${m[1]}`;
       if (!isFrameworkInternalVar(name)) vars.add(name);
@@ -7651,12 +7796,28 @@ function splitJsObjectEntries(body) {
 }
 
 /**
+ * Mask JS string and template literal contents while preserving line/index offsets and leaving quoted object
+ * property keys (`"colors": { ... }`) intact so `re` / `sectionRe` never match inside string values.
+ */
+function maskTwConfigStringsForSections(src) {
+  const strSpans = computeJsOuterStringSpans(src, { filePath: "tailwind.config.js", allowJsx: false });
+  if (strSpans.length === 0) return { scanSrc: src, strSpans };
+  const chars = src.split("");
+  for (const [a, b] of strSpans) {
+    if (!src.slice(a, b).includes("\n") && /^\s*:\s*\{/.test(src.slice(b, b + 64))) continue;
+    maskRangePreservingLines(chars, a, b);
+  }
+  return { scanSrc: chars.join(""), strSpans };
+}
+
+/**
  * Font-size and border-radius scales of a Tailwind config (`theme.fontSize`, `theme.extend.fontSize`, and the same for
  * `borderRadius`): string values and the `[size, { lineHeight }]` / `[size, lineHeight]` tuple form; px and rem (16px).
  * Values built from functions, variables or spreads are left out.
  */
 export function tailwindConfigScales(text, file = "tailwind.config") {
   const src = stripCommentsPreservingLines(String(text || ""), { allowJsx: false });
+  const { scanSrc, strSpans } = maskTwConfigStringsForSections(src);
   const out = { fontSizes: [], radii: [], spacing: [] };
   for (const [key, bucket] of [
     ["fontSize", out.fontSizes],
@@ -7665,8 +7826,9 @@ export function tailwindConfigScales(text, file = "tailwind.config") {
   ]) {
     const re = new RegExp(String.raw`(?:^|[\s{,])["']?${key}["']?\s*:\s*\{`, "g");
     let m;
-    while ((m = re.exec(src))) {
+    while ((m = re.exec(scanSrc))) {
       const open = m.index + m[0].length - 1;
+      if (hasSortedSpanAt(strSpans, open)) continue;
       const close = matchJsBracket(src, open);
       if (close < 0) break;
       for (const { key: name, value } of splitJsObjectEntries(src.slice(open + 1, close))) {
@@ -7793,6 +7955,7 @@ const TW_CONFIG_ENTRY_KEY_RE = /\s*(?:(["'])((?:(?!\1)[^\n])+)\1|([A-Za-z_$][\w$
  */
 export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
   const src = stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false });
+  const { scanSrc, strSpans } = maskTwConfigStringsForSections(src);
   const used = new Set();
   const spans = [];
   const sectionRe = new RegExp(String.raw`(?:^|[\s{,])["']?(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})["']?\s*:\s*\{`, "g");
@@ -7854,8 +8017,9 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
     }
   };
   let m;
-  while ((m = sectionRe.exec(src))) {
+  while ((m = sectionRe.exec(scanSrc))) {
     const open = m.index + m[0].length - 1;
+    if (hasSortedSpanAt(strSpans, open)) continue;
     const close = matchJsBracket(src, open);
     if (close < 0) break;
     spans.push([open, close]);
@@ -9100,12 +9264,14 @@ export function scanTarget(targetPath, options = {}) {
   const readText = (absPath, maxBytes = 10_000_000) => {
     if (typeof options.readText === "function") {
       let r = options.readText(absPath, maxBytes);
-      if (typeof r === "string" && (r.includes("\u0000") || r.charCodeAt(0) === 0xfffd)) {
-        try {
-          r = decodeSourceBytes(readFileSync(absPath));
-        } catch {}
+      if (r !== undefined) {
+        if (typeof r === "string" && (r.includes("\u0000") || r.charCodeAt(0) === 0xfffd)) {
+          try {
+            r = decodeSourceBytes(readFileSync(absPath));
+          } catch {}
+        }
+        return typeof r === "string" ? r.replace(/^\uFEFF/, "") : r;
       }
-      return typeof r === "string" ? r.replace(/^\uFEFF/, "") : r;
     }
     if (maxBytes > 0) {
       let fst = null;
@@ -12279,6 +12445,7 @@ export function scanTarget(targetPath, options = {}) {
         ruleSet: policyRuleSet,
         config: options.config,
         reportRoot: baseForRel,
+        readText: (abs) => readText(abs, 10_000_000),
         absPath: (f) => resolve(baseForRel, String(f.file || "")),
       });
       finalCiActive = tokCentral.active;
@@ -13612,6 +13779,7 @@ async function runSelfTest() {
     exportDtcgTokens,
     extractAtThemeVars,
     extractSpacingValueBranches,
+    findBalIdx,
     flattenTokens,
     findProjectConfigFiles,
     notAnalysedLine,
@@ -13947,11 +14115,44 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: realTargetRoot,
     });
-    const rootCfg = configTarget !== realTargetRoot ? loadConfig(realTargetRoot) : null;
-    const waiverCustomRules = [
-      ...(Array.isArray(cfg?.customRules) ? cfg.customRules : []),
-      ...(Array.isArray(rootCfg?.customRules) ? rootCfg.customRules : []),
-    ];
+    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
+    const seenCr = new Set(waiverCustomRules.map((r) => r?.id).filter(Boolean));
+    const seenCfgDirs = new Set();
+    const ciPath = process.platform === "darwin" || process.platform === "win32";
+    const normCfgDir = (d) => (ciPath ? d.toLowerCase() : d);
+    const addCustomRulesFrom = (dir) => {
+      const key = normCfgDir(dir);
+      if (seenCfgDirs.has(key)) return;
+      seenCfgDirs.add(key);
+      let hasCfg = false;
+      try {
+        lstatSync(join(dir, "dsaf.config.json"));
+        hasCfg = true;
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") hasCfg = true;
+      }
+      if (!hasCfg) return;
+      const extraCfg = loadConfig(dir);
+      if (!Array.isArray(extraCfg?.customRules)) return;
+      for (const r of extraCfg.customRules) {
+        if (r?.id && !seenCr.has(r.id)) {
+          seenCr.add(r.id);
+          waiverCustomRules.push(r);
+        }
+      }
+    };
+    for (const startDir of [configTarget, realTargetRoot]) {
+      const gitRoot = findGitRoot(startDir);
+      if (gitRoot) {
+        const rootKey = normCfgDir(gitRoot);
+        for (let cur = resolve(startDir); ; cur = dirname(cur)) {
+          addCustomRulesFrom(cur);
+          if (normCfgDir(cur) === rootKey || dirname(cur) === cur) break;
+        }
+      } else {
+        addCustomRulesFrom(resolve(startDir));
+      }
+    }
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     syncCustomRules(cfg);
     const waivers = loadWaivers(configTarget, waiverOpts) || (configTarget !== realTargetRoot ? loadWaivers(realTargetRoot, waiverOpts) : null);

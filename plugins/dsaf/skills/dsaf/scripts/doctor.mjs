@@ -22,8 +22,8 @@ import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
-import { applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
@@ -395,7 +395,23 @@ function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
     const check = isSymlinkContained(rootReal, cur, isWithinRoot);
     if (check.exists) {
       if (!check.valid) return check.reason || "Invalid parent directory.";
-      if (!check.isDir) return `Parent path is not a directory: ${relative(absRoot, cur).replace(/\\/g, "/") || "."}`;
+      if (!check.isDir) {
+        const rawRel = relative(absRoot, cur).replace(/\\/g, "/");
+        let parentDisplay = rawRel;
+        if (rawRel === ".." || rawRel.startsWith("../") || isAbsolute(rawRel)) {
+          const realRel = relative(rootReal, cur).replace(/\\/g, "/");
+          if (realRel === "" || (realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel))) {
+            parentDisplay = realRel;
+          } else if (ciFs) {
+            const ciRel = relative(rootReal.toLowerCase(), cur.toLowerCase()).replace(/\\/g, "/");
+            if (ciRel === "" || (ciRel !== ".." && !ciRel.startsWith("../") && !isAbsolute(ciRel))) {
+              const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+              parentDisplay = cur.length >= rootPref.length ? cur.slice(rootPref.length).replace(/\\/g, "/") : "";
+            }
+          }
+        }
+        return `Parent path is not a directory: ${parentDisplay || "."}`;
+      }
       return null;
     }
     if (samePath(cur, rootReal) || samePath(cur, absRoot)) return null;
@@ -929,7 +945,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       const raw = readBoundedUtf8(abs);
       if (
         raw !== null &&
-        /dsaf-hook|(?:(?<![A-Za-z0-9_.-])(?<!@[^/\s"'`\\]+\/)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b/i.test(raw)
+        /dsaf-hook|(?:(?<![A-Za-z0-9_.-])(?<!@(?!cyberskill\/dsaf\/)[A-Za-z0-9_.-]+\/(?:[^\s"'`\\]*\/)?)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b/i.test(raw)
       ) {
         installedHooks.push(hc);
       }
@@ -1005,7 +1021,7 @@ export function runDoctor(targetDir = ".", options = {}) {
       const raw = readBoundedUtf8(join(root, wf));
       if (raw === null) return false;
       const active = stripYamlComments(raw);
-      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:(?<![A-Za-z0-9_.-])(?<!@[^/\s"'`\\]+\/)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
+      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:(?<![A-Za-z0-9_.-])(?<!@(?!cyberskill\/dsaf\/)[A-Za-z0-9_.-]+\/(?:[^\s"'`\\]*\/)?)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
     } catch {
       return false;
     }
@@ -1067,19 +1083,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   } else {
     let curWaiverDir = scopedRoot;
     try {
-      const waiverCustomRules = cfg?.customRules ? [...cfg.customRules] : [];
-      if (scopedRoot !== root) {
-        const fbCfg = loadConfig(root);
-        if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
-          const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
-          for (const r of fbCfg.customRules) {
-            if (r?.id && !seenCr.has(r.id)) {
-              seenCr.add(r.id);
-              waiverCustomRules.push(r);
-            }
-          }
-        }
-      }
+      const waiverCustomRules = collectWaiverCustomRules([scopedRoot, root], cfg?.customRules);
       const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : undefined;
       waivers = loadWaivers(scopedRoot, waiverOpts);
       if (!waivers && scopedRoot !== root) {
@@ -1116,10 +1120,22 @@ export function runDoctor(targetDir = ".", options = {}) {
     const n = String(f || "").replace(/\\/g, "/");
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
-  const relFromScoped = (f) =>
-    isRootWaiverFile(f)
-      ? (relative(root, resolve(waivers?.dir || root, ".dsaf/waivers.json")).replace(/\\/g, "/") || ".dsaf/waivers.json")
-      : relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+  const rootCanon = canonicalizePathWithAncestor(root);
+  const ciRelFs = process.platform === "darwin" || process.platform === "win32";
+  const relFromScoped = (f) => {
+    if (isRootWaiverFile(f)) {
+      const waiverAbs = canonicalizePathWithAncestor(resolve(waivers?.dir || root, ".dsaf/waivers.json"));
+      const rel = relative(rootCanon, waiverAbs).replace(/\\/g, "/");
+      const relCmp = ciRelFs ? relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase()).replace(/\\/g, "/") : rel;
+      if (!relCmp || relCmp === ".." || relCmp.startsWith("../") || isAbsolute(relCmp)) return ".dsaf/waivers.json";
+      if (ciRelFs && (rel === ".." || rel.startsWith("../") || isAbsolute(rel))) {
+        const rootPref = rootCanon.endsWith(sep) ? rootCanon : rootCanon + sep;
+        return (waiverAbs.length >= rootPref.length ? waiverAbs.slice(rootPref.length).replace(/\\/g, "/") : "") || ".dsaf/waivers.json";
+      }
+      return rel || ".dsaf/waivers.json";
+    }
+    return relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+  };
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
     dsCss: rawDsCss,
@@ -1529,7 +1545,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
     }
     if (Array.isArray(doc?.artifacts)) {
       for (const art of doc.artifacts) {
-        if (art && art.sources && typeof art.sources === "object") {
+        if (art && art.sources && typeof art.sources === "object" && !Array.isArray(art.sources)) {
           const label = String(art.output || provRel);
           for (const [srcRel, exp] of Object.entries(art.sources)) verifySourceHash(label, srcRel, exp);
         }
@@ -1562,12 +1578,27 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
       if (hdrText[scanStart] === "{") {
         let inStr = false;
         let esc = false;
+        let firstStarSlashInStr = -1;
         for (let i = scanStart; i < hdrText.length - 1; i++) {
           const ch = hdrText[i];
           if (inStr) {
-            if (esc) esc = false;
-            else if (ch === "\\") esc = true;
-            else if (ch === '"') inStr = false;
+            if (ch === "\r" || ch === "\n") {
+              if (firstStarSlashInStr !== -1) {
+                closeIdx = firstStarSlashInStr;
+                break;
+              }
+              inStr = false;
+              esc = false;
+            } else if (esc) {
+              esc = false;
+            } else if (ch === "\\") {
+              esc = true;
+            } else if (ch === '"') {
+              inStr = false;
+              firstStarSlashInStr = -1;
+            } else if (firstStarSlashInStr === -1 && ch === "*" && hdrText[i + 1] === "/") {
+              firstStarSlashInStr = i;
+            }
           } else if (ch === '"') {
             inStr = true;
           } else if (ch === "*" && hdrText[i + 1] === "/") {
@@ -1575,6 +1606,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
             break;
           }
         }
+        if (closeIdx === -1) closeIdx = hdrText.indexOf("*/", bodyStart);
       } else {
         closeIdx = hdrText.indexOf("*/", bodyStart);
       }
@@ -1591,7 +1623,18 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
       const bodyStr = hdrText.slice(bodyStart, closeIdx).trim();
       if (!(bodyStr.startsWith("{") && bodyStr.endsWith("}"))) continue;
       const meta = JSON.parse(bodyStr);
-      const srcMap = meta?.sources || meta?.sourceHashes || meta;
+      const srcMap =
+        meta && typeof meta === "object" && !Array.isArray(meta)
+          ? Object.hasOwn(meta, "sources")
+            ? meta.sources !== undefined && meta.sources !== null
+              ? meta.sources
+              : Object.hasOwn(meta, "sourceHashes")
+              ? meta.sourceHashes
+              : null
+            : Object.hasOwn(meta, "sourceHashes")
+            ? meta.sourceHashes
+            : meta
+          : null;
       if (srcMap && typeof srcMap === "object" && !Array.isArray(srcMap)) {
         for (const [srcRel, exp] of Object.entries(srcMap)) verifySourceHash(bundleRel, srcRel, exp);
       }

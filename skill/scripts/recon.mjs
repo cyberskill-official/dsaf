@@ -204,19 +204,33 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     if (files.length >= maxFiles) break;
     const rawPath = typeof entry === "string" ? entry : entry?.abs || entry?.full || entry?.rel || "";
     if (!rawPath) continue;
-    const full = isAbsolute(rawPath) ? rawPath : resolve(rootDir, rawPath);
-    const rel = relative(rootDir, full).replace(/\\/g, "/");
-    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) continue;
-    if (isExcludedReconRelPath(rel, false)) continue;
+    let full = isAbsolute(rawPath) ? rawPath : resolve(rootDir, rawPath);
+    let rel = relative(rootDir, full).replace(/\\/g, "/");
     let real = typeof entry === "object" && entry && typeof entry.real === "string" ? entry.real : null;
-    if (!real) {
+    const ensureReal = () => {
+      if (real) return real;
       try {
         real = safeReal(full);
       } catch {
-        continue;
+        real = null;
       }
+      return real;
+    };
+    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+      if (!ensureReal() || !isWithinRoot(real)) continue;
+      let fbRel = relative(rootReal, real).replace(/\\/g, "/");
+      if (ciFs && (fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel))) {
+        const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+        if (normCmp(real).startsWith(normCmp(rootPref))) {
+          fbRel = real.slice(rootPref.length).replace(/\\/g, "/");
+        }
+      }
+      if (!fbRel || fbRel === ".." || fbRel.startsWith("../") || isAbsolute(fbRel)) continue;
+      rel = fbRel;
+      full = join(rootDir, rel);
     }
-    if (!isWithinRoot(real)) continue;
+    if (isExcludedReconRelPath(rel, false)) continue;
+    if (!ensureReal() || !isWithinRoot(real)) continue;
     const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
     if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) continue;
     const realKey = normCmp(real);

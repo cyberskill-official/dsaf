@@ -984,22 +984,22 @@ function runCli() {
       inLst = lstatSync(inPath);
     } catch (err) {
       if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-        console.error(`Error: Input file not found: ${inPath}`);
+        console.error(`Error: Input file not found: ${escCtl(inPath)}`);
         process.exit(2);
       }
       throw err;
     }
     if (inLst.isSymbolicLink() && !existsSync(inPath)) {
-      console.error(`Error: Input file is a broken symlink: ${inPath}`);
+      console.error(`Error: Input file is a broken symlink: ${escCtl(inPath)}`);
       process.exit(2);
     }
     const inSt = statSync(inPath);
     if (!inSt.isFile()) {
-      console.error(`Error: Input path is not a regular file: ${inPath}`);
+      console.error(`Error: Input path is not a regular file: ${escCtl(inPath)}`);
       process.exit(2);
     }
     if (inSt.size > 50_000_000) {
-      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${inPath}`);
+      console.error(`Error: Input file exceeds 50 MB limit (${inSt.size} bytes): ${escCtl(inPath)}`);
       process.exit(2);
     }
     const outGitRoot = findGitRoot(dirname(resolve(values.out)));
@@ -1011,7 +1011,7 @@ function runCli() {
       console.error(`Error: ${safeErr(err)}`);
       process.exit(2);
     }
-    const summaryData = JSON.parse(readFileSync(inPath, "utf8"));
+    const summaryData = JSON.parse(readFileSync(inPath, "utf8").replace(/^\uFEFF/, ""));
     const writtenHtml = writeValidatedOutputFile(
       values.out,
       renderHtmlReport(summaryData, {

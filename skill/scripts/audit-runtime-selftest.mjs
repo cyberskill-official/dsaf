@@ -1438,6 +1438,43 @@ export async function runSelfTest({
     assert.equal(r42SbFileUrls.length, 1);
     assert.match(r42SbFileUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
 
+    // R5-18: UTF-8 BOM local Storybook index.json & --actions JSON
+    {
+      const r518SbDir = join(scratch, "r518-sb-bom");
+      mkdirSync(r518SbDir, { recursive: true });
+      writeFileSync(
+        join(r518SbDir, "index.json"),
+        `\uFEFF${JSON.stringify({ entries: { "btn--primary": { id: "btn--primary", type: "story" } } })}`
+      );
+      writeFileSync(join(r518SbDir, "iframe.html"), "<html><body></body></html>\n");
+      const sbBomUrls = await resolveStorybookUrls(join(r518SbDir, "index.json"), 4);
+      assert.equal(sbBomUrls.length, 1, "R5-18: local --storybook index.json with UTF-8 BOM must parse");
+      assert.match(sbBomUrls[0], /\/iframe\.html\?id=btn--primary&viewMode=story$/);
+
+      const r518ActValid = join(scratch, "r518-actions-bom.json");
+      writeFileSync(
+        r518ActValid,
+        `\uFEFF${JSON.stringify({ schema: "dsaf-runtime-actions/1", states: [{ name: "s", steps: [{ click: "#go" }] }] })}`
+      );
+      const actBomRes = spawnSync(
+        process.execPath,
+        [r42RtSelfPath, "--actions", r518ActValid, "--cdp", "9222"],
+        { encoding: "utf8" }
+      );
+      assert.equal(actBomRes.status, 2);
+      assert.match(actBomRes.stderr, /Cannot combine '--cdp' with '--actions'/, "R5-18: valid BOM --actions JSON must parse before downstream validation");
+
+      const r518ActBad = join(scratch, "r518-actions-bom-bad.json");
+      writeFileSync(r518ActBad, "\uFEFF{bad");
+      const actBadRes = spawnSync(
+        process.execPath,
+        [r42RtSelfPath, "--actions", r518ActBad, "--cdp", "9222"],
+        { encoding: "utf8" }
+      );
+      assert.equal(actBadRes.status, 2);
+      assert.match(actBadRes.stderr, /could not be loaded as valid JSON/, "R5-18 control: malformed BOM --actions JSON must still fail JSON validation");
+    }
+
     // Issue 6: every runtime output file (--out, --screenshot, --annotate-failures, --inspect) is written by
     // writeValidatedBinaryFile: never through a symlink at the final name, never out of a guard root through a
     // symlinked parent directory, and never into the inode behind a hard link (temp file + rename).

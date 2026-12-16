@@ -31,7 +31,7 @@ function relPath(base, target) {
   return relative(base, target).replace(/\\/g, "/") || ".";
 }
 
-function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000) {
+function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { stripBom = true } = {}) {
   let st;
   try {
     st = statSync(filePath);
@@ -47,7 +47,8 @@ function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000) {
   if (st.size > maxBytes) {
     throw new Error(`Refusing to read oversized file (${st.size} bytes > ${maxBytes} bytes): ${label}`);
   }
-  return readFileSync(filePath, "utf8");
+  const text = readFileSync(filePath, "utf8");
+  return stripBom ? text.replace(/^\uFEFF/, "") : text;
 }
 
 function readJsonObjectStrict(absPath, label = absPath) {
@@ -68,7 +69,7 @@ function readJsonObjectStrict(absPath, label = absPath) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readBoundedUtf8(absPath, label));
+    parsed = JSON.parse(readBoundedUtf8(absPath, label).replace(/^\uFEFF/, ""));
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("Refusing to read oversized file")) throw err;
     throw new Error(`Existing ${label} is invalid JSON: ${err.message}`);
@@ -402,7 +403,7 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:\\?["'`])?\s+hook\b)/g;
+const HOOK_PIN_RE = /(?<![A-Za-z0-9_@./-])(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b)/g;
 function collectHookTargets(absTarget) {
   const items = [];
   for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {
@@ -512,7 +513,7 @@ function classifyPathMcpEntry(dsafCfg) {
     if (statSync(binPath).isFile()) {
       const pLst = lstatSync(pkgPath);
       if (!pLst.isSymbolicLink() && pLst.isFile()) {
-        pkg = JSON.parse(readBoundedUtf8(pkgPath, pkgPath));
+        pkg = JSON.parse(readBoundedUtf8(pkgPath, pkgPath).replace(/^\uFEFF/, ""));
       }
     }
   } catch {}
@@ -1003,7 +1004,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
         preserved.push(`${wf.file} (floating major tag)`);
       }
       if (wf.status !== "outdated") continue;
-      const raw = readBoundedUtf8(wf.fullPath, wf.file);
+      const raw = readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false });
       const nextRaw = rewriteWorkflowPins(raw, UPDATE_VERSION);
       if (nextRaw !== raw) {
         if (!dryRun) {
@@ -1034,7 +1035,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     // 6. Move outdated pinned agent-hook commands to this exact version
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
-      const raw = readBoundedUtf8(hk.fullPath, hk.file);
+      const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
       const nextRaw = raw.replace(HOOK_PIN_RE, (full, pre, ver) => (isOlderSemver(ver.replace(/^v/i, ""), UPDATE_VERSION) ? pre + UPDATE_VERSION : full));
       if (!dryRun) {
         assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);

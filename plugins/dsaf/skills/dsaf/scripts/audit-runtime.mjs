@@ -1431,7 +1431,7 @@ function resolvePeerDir(dir, pkg) {
   try {
     const pkgLst = lstatSync(pkgJsonPath);
     if (pkgLst.isSymbolicLink() || !pkgLst.isFile() || pkgLst.size > 2_000_000) return null;
-    if (JSON.parse(readFileSync(pkgJsonPath, "utf8")).name !== pkg) return null;
+    if (JSON.parse(readFileSync(pkgJsonPath, "utf8").replace(/^\uFEFF/, "")).name !== pkg) return null;
     try {
       const entry = require.resolve(pkgDir);
       if (!isRealSubpath(pkgDir, entry, true)) return null;
@@ -2492,7 +2492,7 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
       }
       if (status < 200 || status >= 300) return null;
       try {
-        return JSON.parse(resp.body.toString("utf8"));
+        return JSON.parse(resp.body.toString("utf8").replace(/^\uFEFF/, ""));
       } catch {
         return null;
       }
@@ -2538,7 +2538,7 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
             chunks.push(value);
           }
         }
-        return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+        return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8").replace(/^\uFEFF/, ""));
       } catch {
         return null;
       }
@@ -2547,7 +2547,7 @@ async function fetchStorybookJson(probeUrl, { blockPrivateHosts = process.env.DS
       const txt = await res.text().catch(() => null);
       if (typeof txt !== "string" || Buffer.byteLength(txt, "utf8") > MAX_BYTES) return null;
       try {
-        return JSON.parse(txt);
+        return JSON.parse(txt.replace(/^\uFEFF/, ""));
       } catch {
         return null;
       }
@@ -2603,7 +2603,7 @@ async function resolveStorybookUrls(storybookArg, maxStories, shard = null) {
     if (jsonSt.size > 20_000_000) {
       throw new Error(`Storybook index JSON exceeds 20 MB limit (${jsonSt.size} bytes): ${absJson}`);
     }
-    const parsedJson = JSON.parse(readFileSync(absJson, "utf8"));
+    const parsedJson = JSON.parse(readFileSync(absJson, "utf8").replace(/^\uFEFF/, ""));
     if (!isPlainObj(parsedJson)) {
       throw new Error(`Invalid Storybook index JSON in ${absJson}: expected a JSON object.`);
     }
@@ -13633,7 +13633,7 @@ async function main() {
         if (actionsFstat.size > 10_000_000) {
           throw new Error(`--actions file exceeds 10 MB limit (${actionsFstat.size} bytes): ${absActions}`);
         }
-        rawActions = JSON.parse(readFileSync(actionsFd, "utf8"));
+        rawActions = JSON.parse(readFileSync(actionsFd, "utf8").replace(/^\uFEFF/, ""));
       } catch (e) {
         if (e?.message?.startsWith("--actions")) throw e;
         throw new Error(`--actions file could not be loaded as valid JSON: ${e?.message || String(e)}`);

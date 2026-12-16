@@ -3139,8 +3139,32 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
   const s = String(str || "");
   let out = "";
   let i = 0;
+  let outerQ = null;
   while (i < s.length) {
-    if (s[i] === ":" && nameRe.test(s.slice(i, i + 12))) {
+    const ch = s[i];
+    if (outerQ) {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += s.slice(i, i + 2);
+        i += 2;
+      } else {
+        out += ch;
+        if (ch === outerQ) outerQ = null;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      out += s.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      outerQ = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ":" && nameRe.test(s.slice(i, i + 12))) {
       const open = s.indexOf("(", i);
       let d = 1;
       let q = null;
@@ -3162,7 +3186,7 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
       out += s.slice(i);
       break;
     }
-    out += s[i];
+    out += ch;
     i++;
   }
   return out;

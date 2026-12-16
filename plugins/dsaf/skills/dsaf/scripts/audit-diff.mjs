@@ -29,7 +29,7 @@ function readDiffJsonBounded(absPath, label) {
   if (st.size > MAX_DIFF_JSON_BYTES) {
     throw new Error(`${label} exceeds ${(MAX_DIFF_JSON_BYTES / 1_000_000).toFixed(0)} MB safety limit (${st.size} bytes): ${absPath}`);
   }
-  return readFileSync(absPath, "utf8");
+  return readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
 }
 
 function isPlainObject(v) {
@@ -808,7 +808,7 @@ export function writeFindingBaseline(findings, outPath, opts = {}) {
     }
     let prev = null;
     try {
-      prev = JSON.parse(readFileSync(absOut, "utf8"));
+      prev = JSON.parse(readFileSync(absOut, "utf8").replace(/^\uFEFF/, ""));
     } catch {
       prev = null;
     }
@@ -1431,7 +1431,7 @@ async function main() {
           });
         }
         try {
-          findingsInput = JSON.parse(pipeRes.stdout || "");
+          findingsInput = JSON.parse((pipeRes.stdout || "").replace(/^\uFEFF/, ""));
         } catch (err) {
           throw Object.assign(new Error(`audit-pipeline returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`), { exitCode: 3 });
         }

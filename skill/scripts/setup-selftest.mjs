@@ -664,6 +664,21 @@ export function runSelfTest({
       assert.equal(existsSync(join(hlRepo, ".cursor/skills/dsaf/SKILL.md")), false, "R-22: skill must not be written when hook pre-flight fails");
     }
 
+    // R5-18: UTF-8 BOM on existing .claude/settings.json must parse cleanly in validateHookConfigFiles & inspectDsafHookState
+    {
+      const bomHookRepo = join(scratch, "r518-bom-hook");
+      mkdirSync(join(bomHookRepo, ".claude"), { recursive: true });
+      writeFileSync(join(bomHookRepo, "package.json"), '{"name":"r518-bom-hook"}\n');
+      writeFileSync(
+        join(bomHookRepo, ".claude/settings.json"),
+        `\uFEFF${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "echo ok" }] }] } })}`
+      );
+      const bomRes = runSetup({ targetDir: bomHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(bomRes.ci.updated, [".claude/settings.json"], "R5-18: runSetup withHook must accept UTF-8 BOM .claude/settings.json");
+      const bomSkip = runSetup({ targetDir: bomHookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true });
+      assert.deepEqual(bomSkip.ci.skipped, [".claude/settings.json"], "R5-18 control: subsequent runSetup reports skipped when hook is already configured");
+    }
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {

@@ -1590,4 +1590,121 @@ function runHardeningR1SelfTest(scratch, {
     assert.equal(s418Unwaived.filesScanned.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
     assert.equal(s418Unwaived.filesScanned.vendored[0].findings, 1);
   }
+
+  // Round 5 Audit Fixes: S5-03, S5-10
+  {
+    const r5Dir = join(scratch, "r5-adp-fixes");
+    const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+    // S5-03: direct sub-package or single-file target with local dsaf.config.json inherits ancestor customRules for root waivers
+    const s503Mono = join(r5Dir, "s503-mono");
+    mkdirSync(join(s503Mono, ".git"), { recursive: true });
+    write(
+      s503Mono,
+      "dsaf.config.json",
+      JSON.stringify({
+        customRules: [
+          {
+            id: "custom/no-ml",
+            message: "Use logical margin-inline-start.",
+            level: "warn",
+            declaration: { property: "margin-left" },
+          },
+        ],
+      })
+    );
+    write(
+      s503Mono,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/no-ml",
+            files: ["apps/web/**"],
+            owner: "ui-team",
+            reason: "Migrating directional margins in Q3",
+          },
+        ],
+      })
+    );
+    write(s503Mono, "package.json", JSON.stringify({ name: "s503-mono", private: true, workspaces: ["apps/*"] }));
+    write(s503Mono, "apps/web/package.json", JSON.stringify({ name: "@acme/web", dependencies: { "@acme/ui": "^1.0.0" } }));
+    write(s503Mono, "apps/web/dsaf.config.json", JSON.stringify({ ignores: ["dist/**"] }));
+    write(s503Mono, "apps/web/src/App.tsx", 'import { Button } from "@acme/ui";\nexport const App = () => <Button>Ok</Button>;\n');
+
+    const s503PkgCli = spawnSync(process.execPath, [selfScript, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+    assert.equal(s503PkgCli.status, 0, `S5-03: direct sub-package target must merge ancestor customRules for waivers: ${s503PkgCli.stderr}`);
+    assert.equal(JSON.parse(s503PkgCli.stdout).passed, true);
+
+    const s503FileCli = spawnSync(process.execPath, [selfScript, join(s503Mono, "apps/web/src/App.tsx"), "--json"], { encoding: "utf8" });
+    assert.equal(s503FileCli.status, 0, `S5-03: direct sub-package file target must merge ancestor customRules for waivers: ${s503FileCli.stderr}`);
+    assert.equal(JSON.parse(s503FileCli.stdout).passed, true);
+
+    // Clean negative control: undeclared custom/* waiver still fails exit 2 when targeting sub-package directly
+    write(
+      s503Mono,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "custom/not-defined-anywhere",
+            files: ["apps/web/**"],
+            owner: "ui-team",
+            reason: "Must fail validation",
+          },
+        ],
+      })
+    );
+    const s503BadCli = spawnSync(process.execPath, [selfScript, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+    assert.equal(s503BadCli.status, 2, "S5-03 control: undeclared custom/* waiver must still exit 2");
+    assert.match(s503BadCli.stderr, /unknown rule id/);
+
+    // S5-10: applyCentralWaivers matches snippetHash on UTF-16 source files
+    const s510Dir = join(r5Dir, "s510-utf16-waiver");
+    write(s510Dir, ".dsaf/rules.json", JSON.stringify({ deprecatedProps: { Button: ["oldProp"] } }));
+    write(s510Dir, "package.json", JSON.stringify({ name: "s510-app", dependencies: { "@acme/ui": "^1.0.0" } }));
+    const propLine = 'export const App = () => <Button oldProp="x" />;';
+    write(s510Dir, "src/App.tsx", toUtf16LeBom(`import { Button } from "@acme/ui";\n${propLine}\n`));
+    write(
+      s510Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "dsaf/deprecated-prop-used",
+            file: "src/App.tsx",
+            snippetHash: waiverSnippetHash(propLine),
+            owner: "ui-team",
+            reason: "Legacy UTF-16 component pending prop migration",
+          },
+        ],
+      })
+    );
+    const s510Waivers = loadWaivers(s510Dir);
+    const s510Direct = scanAdoption(s510Dir, { applyGatePolicy: true, waivers: s510Waivers });
+    assert.equal(s510Direct.findings.length, 0, "S5-10: UTF-16 TSX finding must waive cleanly via snippetHash");
+    assert.equal(s510Direct.waivedFindings.length, 1);
+    const s510Cached = scanAdoption(s510Dir, { applyGatePolicy: true, waivers: s510Waivers, readText: (p) => readFileSync(p, "utf8") });
+    assert.equal(s510Cached.findings.length, 0, "S5-10: UTF-16 TSX must waive even when pipeline readText reads UTF-8");
+    assert.equal(s510Cached.waivedFindings.length, 1);
+
+    write(
+      s510Dir,
+      ".dsaf/waivers.json",
+      JSON.stringify({
+        waivers: [
+          {
+            rule: "dsaf/deprecated-prop-used",
+            file: "src/App.tsx",
+            snippetHash: waiverSnippetHash('export const App = () => <Button oldProp="other" />;'),
+            owner: "ui-team",
+            reason: "Mismatched line hash must not waive UTF-16 finding",
+          },
+        ],
+      })
+    );
+    const s510Bad = scanAdoption(s510Dir, { applyGatePolicy: true, waivers: loadWaivers(s510Dir) });
+    assert.equal(s510Bad.findings.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
+    assert.equal(s510Bad.waivedFindings.length, 0);
+  }
 }

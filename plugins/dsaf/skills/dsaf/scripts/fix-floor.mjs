@@ -15,7 +15,7 @@ import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSyn
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
-import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
@@ -25,6 +25,7 @@ import {
   assertGateProfile,
   cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
+  collectWaiverCustomRules,
   DEFAULT_GATE_PROFILE,
   errorExitCode,
   exitAfterStdoutFlush,
@@ -3581,7 +3582,7 @@ function resolveFloorMaxFileBytes(options = {}) {
 function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckBase, rootContexts, getRulesContextsForDir, reqMaxFileBytes, options) {
   if (options.config?.rules?.["dsaf/design-md-section-order"] === "off") return null;
   const dmIgnorePred = options.config?.ignores?.length ? ignoreMatcher(options.config) : null;
-  const dmCfgDir = options.config?.path ? dirname(options.config.path) : startDir;
+  const dmCfgDir = canonPathSimple(options.config?.path ? dirname(options.config.path) : startDir);
   const dmCandidates = targetIsDir
     ? [join(absTarget, "DESIGN.md"), join(absTarget, "design.md")]
     : /(?:^|[\\/])design\.md$/i.test(absTarget)
@@ -3591,15 +3592,15 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
   const dmCi = process.platform === "darwin" || process.platform === "win32";
   for (const dmAbs of dmCandidates) {
     if (!existsSync(dmAbs) || !statSync(dmAbs).isFile()) continue;
-    const dmKey = dmCi ? canonPathSimple(dmAbs).toLowerCase() : canonPathSimple(dmAbs);
+    const dmReal = canonPathSimple(dmAbs);
+    const dmKey = dmCi ? dmReal.toLowerCase() : dmReal;
     if (seenDmCanon.has(dmKey)) continue;
     seenDmCanon.add(dmKey);
     if (dmIgnorePred) {
-      const relCfg = relative(dmCfgDir, dmAbs).replace(/\\/g, "/");
+      const relCfg = relative(dmCfgDir, dmReal).replace(/\\/g, "/");
       if (relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && dmIgnorePred(relCfg)) continue;
     }
     const dmLst = lstatSync(dmAbs);
-    const dmReal = canonPathSimple(dmAbs);
     const dmRel = targetIsDir ? relative(absTarget, dmAbs).replace(/\\/g, "/") : basename(dmAbs);
     const escapes = targetIsDir && !isWithinRootDir(rootCheckBase, dmReal);
     const sym = dmLst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, dmAbs));
@@ -3884,7 +3885,11 @@ export function planFloorFixes(target = ".", options = {}) {
         reason: `exceeded maxFileBytes=${dmState.dmMaxCap}`,
       });
     } else if (plannableOrder.length > 0) {
-      const fixedDm = fixSectionOrder(dmState.origDm);
+      const reorderedDm = fixSectionOrder(dmState.origDm);
+      const fixedDm =
+        dmState.origDm.startsWith("\uFEFF") && !reorderedDm.startsWith("\uFEFF")
+          ? `\uFEFF${reorderedDm}`
+          : reorderedDm;
       if (fixedDm !== dmState.origDm) {
         if (filePlans.length < maxFiles) {
           filePlans.push({
@@ -4245,7 +4250,8 @@ async function runCli() {
       throw new Error("Options '--apply' and '--dry-run' cannot be used together.");
     }
     syncCustomRules(cfg ?? null);
-    const waivers = loadWaivers(absCliTarget, cfg?.customRules ? { customRules: cfg.customRules } : undefined);
+    const waiverCustomRules = collectWaiverCustomRules([absCliTarget], cfg?.customRules);
+    const waivers = loadWaivers(absCliTarget, waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : undefined);
     const cliRuleSet = values["rule-set"] !== undefined ? values["rule-set"] : cfg?.ruleSet;
     const doApply = Boolean(values.apply);
 

@@ -1332,7 +1332,12 @@ export function auditComponentParity(rootDir, opts = {}) {
     if (!isWithinRootDir(rootReal, designReal)) return "";
     if (typeof opts.readText === "function") {
       const cached = opts.readText(designReal, 2_000_000);
-      if (cached !== undefined) return cached ?? "";
+      if (cached !== undefined) {
+        if (typeof cached === "string" && (cached.includes("\u0000") || cached.charCodeAt(0) === 0xfffd)) {
+          return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
+        }
+        return typeof cached === "string" ? cached.replace(/^\uFEFF/, "") : cached ?? "";
+      }
     }
     return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
   })();

@@ -5984,6 +5984,37 @@ spacing:
         writeFileSync(s419Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1, 2, 3]));
         const s419BadCli = spawnSync(process.execPath, [figCli, "--figma", s419Bin, "--tokens", s419Tok, "--json"], { encoding: "utf8" });
         assert.equal(s419BadCli.status, 2, "S4-19 control: binary file passed as --figma must still exit 2");
+
+        // S5-06: stripBalancedPseudo tracks quoted strings and escapes in its outer loop
+        const s506Css = join(r4Dir, "s506-quoted-pseudo.css");
+        writeFileSync(
+          s506Css,
+          [
+            ':root { --color-surface: #eeeeee; }',
+            '[data-a=":not("]:not(.dark) { --color-light-only: #123456; }',
+            '[data-x=":not("] [data-theme="dark"][data-y=")"] { --color-dark-quoted: #222222; }',
+            '@media (prefers-color-scheme: dark) {',
+            '  :root { --color-surface: #111111; }',
+            '  [data-x=":not("].light[data-y=")"] { --color-surface: #fafafa; }',
+            '}',
+            '[data-q="\\":not(\\""]:not(.dark) { --color-escaped: #654321; }',
+            '[data-s=\'\\\':not(\\\'\']:not(.dark) { --color-single-escaped: #765432; }',
+            '.dark[data-a="ok"] { --color-dark-only: #abcdef; }',
+            '[data-a="ok"]:not(.light) { --color-neg-light: #111111; }',
+            '',
+          ].join("\n")
+        );
+        const s506Def = loadDefinedTokens(s506Css);
+        assert.equal(s506Def.get("color.light.only"), "#123456", "S5-06: :not( inside double quotes must not block stripping :not(.dark)");
+        assert.equal(s506Def.get("color.dark.quoted"), undefined, "S5-06: :not( / ) inside attr values must not strip [data-theme=dark]");
+        assert.equal(s506Def.__darkCssTokens.get("color.dark.quoted"), "#222222", "S5-06: quoted dark selector routed to dark tokens");
+        assert.equal(s506Def.__darkCssTokens.get("color.surface"), "#111111", "S5-06: .light between quoted :not( and ) in dark @media must still be skipped");
+        assert.equal(s506Def.get("color.escaped"), "#654321", "S5-06: backslash-escaped double quotes around :not( must stay in quote mode");
+        assert.equal(s506Def.get("color.single.escaped"), "#765432", "S5-06: backslash-escaped single quotes around :not( must stay in quote mode");
+        assert.equal(s506Def.get("color.dark.only"), undefined, "S5-06 control: dark selector still excluded");
+        assert.equal(s506Def.get("color.neg.light"), undefined, "S5-06 control: :not(.light) dark selector still excluded");
+        const s506Split = extractSplitCssText('@media (prefers-color-scheme: dark) { [data-x=":not("].light[data-y=")"] { --color-surface: #fafafa; } }');
+        assert.equal(s506Split.darkScopedCss.includes("#fafafa"), false, "S5-06: isExplicitLightSelectorHeader recognizes .light outside quoted :not( / )");
       }
     }
 

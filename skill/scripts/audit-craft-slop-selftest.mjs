@@ -568,6 +568,30 @@ colors:
       const s227CleanCli = spawnSync(process.execPath, [selfScript, s227BomCleanSnap, "--json"], { encoding: "utf8" });
       assert.equal(s227CleanCli.status, 0, `S2-27 control: clean BOM snapshot CLI must succeed: ${s227CleanCli.stderr}`);
       assert.equal(JSON.parse(s227CleanCli.stdout).grayOnColor.violations.length, 0);
+
+      // S5-11: CLI decodes UTF-16 LE/BE BOM snapshot JSON via decodeSourceBytes
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const s511FailLe = join(scratch, "s511-utf16le-fail.json");
+      writeFileSync(s511FailLe, toUtf16LeBom(JSON.stringify({ colors: [{ label: "badge", fg: "#6b7280", bg: "#dbeafe" }] })));
+      const s511LeCli = spawnSync(process.execPath, [selfScript, s511FailLe, "--json"], { encoding: "utf8" });
+      assert.equal(s511LeCli.status, 0, `S5-11: UTF-16 LE BOM snapshot must decode cleanly: ${s511LeCli.stderr}`);
+      assert.equal(JSON.parse(s511LeCli.stdout).grayOnColor.violations.length, 1);
+
+      const s511CleanBe = join(scratch, "s511-utf16be-clean.json");
+      writeFileSync(s511CleanBe, toUtf16BeBom(JSON.stringify({ colors: [{ label: "ok", fg: "#ffffff", bg: "#1d4ed8" }] })));
+      const s511BeCli = spawnSync(process.execPath, [selfScript, s511CleanBe, "--json"], { encoding: "utf8" });
+      assert.equal(s511BeCli.status, 0, `S5-11 control: UTF-16 BE BOM clean snapshot must decode cleanly: ${s511BeCli.stderr}`);
+      assert.equal(JSON.parse(s511BeCli.stdout).grayOnColor.violations.length, 0);
+
+      const s511Bin = join(scratch, "s511-bin.json");
+      writeFileSync(s511Bin, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1]));
+      const s511BinCli = spawnSync(process.execPath, [selfScript, s511Bin, "--json"], { encoding: "utf8" });
+      assert.equal(s511BinCli.status, 2, "S5-11 control: binary snapshot must still exit 2");
     }
 
     console.log(`AUDIT_CRAFT_SLOP_SELF_TEST_PASSED (v${CRAFT_SLOP_VERSION} gray-on-color + concentric + rhythm + 13 craft + advisory AI-slop + multipage + DESIGN.md brand)`);

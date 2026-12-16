@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeFileReceipt } from "./audit-diff.mjs";
+import { loadWaivers } from "./ci-report.mjs";
 import { installAgentHook } from "./dsaf-hook.mjs";
 
 export function runSelfTest({
@@ -1737,6 +1738,173 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
         "ACTION",
         "C4-08 control: non-ignored stale receipt still triggers ACTION"
       );
+
+      // C5-02 / S5-03: root/ancestor customRules merged for waivers at scopedRoot === root (--config/options.config) and in monorepo sub-packages
+      {
+        const c502Dir = join(scratch, "c502-doc-custom-waiver");
+        mkdirSync(join(c502Dir, ".git"), { recursive: true });
+        mkdirSync(join(c502Dir, ".dsaf"), { recursive: true });
+        mkdirSync(join(c502Dir, "apps/web/src"), { recursive: true });
+        writeFileSync(
+          join(c502Dir, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(c502Dir, "alt.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(join(c502Dir, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(c502Dir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], reason: "Legacy directional margin waiver across monorepo", owner: "ui" }] })
+        );
+        writeFileSync(join(c502Dir, "apps/web/src/a.css"), ".a { margin-left: 4px; }\n");
+
+        const c502CfgRes = runDoctor(c502Dir, { offline: true, configPath: join(c502Dir, "alt.config.json") });
+        assert.equal(c502CfgRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C5-02: configPath without customRules must inherit root customRules for waivers");
+        assert.equal(c502CfgRes.checks.some((c) => c.id === "custom_rules"), false, "C5-02: syncCustomRules stays scoped to explicit config");
+
+        const c502SubRes = runDoctor(join(c502Dir, "apps/web"), { offline: true });
+        assert.equal(c502SubRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK", "C5-02: direct monorepo sub-package target must inherit ancestor customRules for waivers");
+        assert.equal(c502SubRes.checks.some((c) => c.id === "custom_rules"), false, "C5-02: syncCustomRules stays scoped to sub-package config");
+
+        writeFileSync(
+          join(c502Dir, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/unknown-c502", files: ["apps/web/**"], reason: "Unknown custom rule control test", owner: "ui" }] })
+        );
+        const c502BadRes = runDoctor(join(c502Dir, "apps/web"), { offline: true });
+        assert.equal(c502BadRes.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "ACTION", "C5-02 control: unknown custom rule still fails waiver hygiene");
+      }
+
+      // C5-05 / R5-14: @other/dsaf/... subpath must WARN, while @cyberskill/dsaf/bin/dsaf.mjs stays OK
+      {
+        for (const [label, hookCmd, ciYml] of [
+          [
+            "other-subpath-npx",
+            JSON.stringify({ command: "npx -y @other/dsaf/bin/dsaf hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: npx -y @other/dsaf/bin/dsaf check .\n",
+          ],
+          [
+            "other-subpath-node-modules",
+            JSON.stringify({ command: "node ./node_modules/@other/dsaf/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@other/dsaf/bin/dsaf.mjs check .\n",
+          ],
+          [
+            "cyberskill-fork-subpath",
+            JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf-evil/bin/dsaf.mjs hook stdin" }),
+            "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf-evil/bin/dsaf.mjs check .\n",
+          ],
+        ]) {
+          const dNeg = join(scratch, `c505-neg-${label}`);
+          mkdirSync(join(dNeg, ".claude"), { recursive: true });
+          mkdirSync(join(dNeg, ".github/workflows"), { recursive: true });
+          writeFileSync(join(dNeg, ".claude/settings.json"), hookCmd);
+          writeFileSync(join(dNeg, ".github/workflows/ci.yml"), ciYml);
+          const negRes = runDoctor(dNeg, { offline: true });
+          assert.equal(negRes.checks.find((c) => c.id === "edit_time_hook")?.status, "WARN", `C5-05 (${label}): edit_time_hook must WARN`);
+          assert.equal(negRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "WARN", `C5-05 (${label}): ci_regression_gate must WARN`);
+        }
+        const dPos = join(scratch, "c505-pos-cyberskill");
+        mkdirSync(join(dPos, ".claude"), { recursive: true });
+        mkdirSync(join(dPos, ".github/workflows"), { recursive: true });
+        writeFileSync(join(dPos, ".claude/settings.json"), JSON.stringify({ command: "node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs hook stdin" }));
+        writeFileSync(join(dPos, ".github/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - run: node ./node_modules/@cyberskill/dsaf/bin/dsaf.mjs check .\n");
+        const posRes = runDoctor(dPos, { offline: true });
+        assert.equal(posRes.checks.find((c) => c.id === "edit_time_hook")?.status, "OK", "C5-05 control: @cyberskill/dsaf/bin/dsaf.mjs hook must be OK");
+        assert.equal(posRes.checks.find((c) => c.id === "ci_regression_gate")?.status, "OK", "C5-05 control: @cyberskill/dsaf/bin/dsaf.mjs CI must be OK");
+      }
+
+      // C5-13 & C5-14: checkArtifactProvenance unclosed JSON string reset at newline + art.sources array + explicit null/string meta.sources
+      {
+        const c513Dir = join(scratch, "c513-prov");
+        mkdirSync(join(c513Dir, "tokens"), { recursive: true });
+        mkdirSync(join(c513Dir, "dist"), { recursive: true });
+        writeFileSync(join(c513Dir, "tokens/base.json"), '{"a":1}\n');
+        const c513Hash = computeFileReceipt(c513Dir, "tokens/base.json");
+
+        for (const [label, body] of [
+          ["unclosed-quote-single", '/* @dsaf-provenance: {"note": "unclosed } */\n:root { --a: 1; }\n'],
+          ["unclosed-quote-two-comments", '/* @dsaf-provenance: {"note": "unclosed } */\n/* css */\n:root { --a: 1; }\n'],
+          ["unclosed-quote-multiline", '/* @dsaf-provenance: {"note": "unclosed }\n*/\n:root { --a: 1; }\n'],
+        ]) {
+          writeFileSync(join(c513Dir, "dist/tokens.css"), body);
+          const pRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+          assert.equal(pRes?.status, "WARN", `C5-13 (${label}): unclosed quote in provenance header must WARN`);
+          assert.equal(pRes?.malformed?.length, 1, `C5-13 (${label}): must report 1 malformed provenance entry`);
+        }
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), '/* @dsaf-provenance: {"sources": null, "version": 1} */\n:root {}\n');
+        const nullSrcRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(nullSrcRes?.status, "OK", "C5-14: explicit sources:null must not fall back to meta and trigger false malformed errors");
+        assert.equal(nullSrcRes?.checked, 0);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), '/* @dsaf-provenance: {"sources": "bad", "version": 1} */\n:root {}\n');
+        const strSrcRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(strSrcRes?.status, "OK", "C5-14: string sources must not trigger false malformed errors");
+        assert.equal(strSrcRes?.checked, 0);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), `/* @dsaf-provenance: ${JSON.stringify({ sourceHashes: { "tokens/base.json": c513Hash } })} */\n`);
+        const shRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(shRes?.status, "OK", "C5-14 clean control: sourceHashes map still verifies");
+        assert.equal(shRes?.checked, 1);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), `/* @dsaf-provenance: ${JSON.stringify({ "tokens/base.json": c513Hash })} */\n`);
+        const legacyRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(legacyRes?.status, "OK", "C5-14 clean control: legacy flat source map still verifies");
+        assert.equal(legacyRes?.checked, 1);
+
+        writeFileSync(join(c513Dir, "dist/tokens.css"), "");
+        writeFileSync(
+          join(c513Dir, "tokens/provenance.json"),
+          JSON.stringify({ artifacts: [{ output: "x.css", sources: ["tokens/base.json"] }] })
+        );
+        const arrArtRes = runDoctor(c513Dir, { offline: true }).checks.find((c) => c.id === "artifact_provenance");
+        assert.equal(arrArtRes?.status, "OK", "C5-14: array art.sources must not check index '0' as malformed");
+        assert.equal(arrArtRes?.checked, 0);
+      }
+
+      // C5-15 / R5-19: validateReceiptParent and relFromScoped canonicalize against symlinked root
+      {
+        const c515Real = join(scratch, "c515-real");
+        const c515Sym = join(scratch, "c515-sym");
+        mkdirSync(join(c515Real, ".dsaf"), { recursive: true });
+        mkdirSync(join(c515Real, "sub/.dsaf"), { recursive: true });
+        mkdirSync(join(c515Real, "src"), { recursive: true });
+        writeFileSync(join(c515Real, "not-a-dir"), "plain file");
+        writeFileSync(join(c515Real, "src/a.css"), ".a { transition: all 100ms; }\n");
+        writeFileSync(
+          join(c515Real, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["src/a.css"], owner: "ui", reason: "Rejected floor waiver without approval" }] })
+        );
+        writeFileSync(
+          join(c515Real, "sub/.dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "dsaf/no-transition-all", files: ["a.css"], owner: "ui", reason: "Scoped rejected floor waiver without approval" }] })
+        );
+        writeFileSync(join(c515Real, "sub/a.css"), ".a { transition: all 100ms; }\n");
+        let c515SymOk = true;
+        try {
+          symlinkSync(c515Real, c515Sym, process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+          if (process.platform === "win32" && err?.code === "EPERM") c515SymOk = false;
+          else throw err;
+        }
+        if (c515SymOk) {
+          const c515RealCanon = realpathSync(c515Real);
+          const parentDoc = runDoctor(c515Sym, { offline: true, waiversPath: join(c515RealCanon, "not-a-dir/waivers.json") });
+          const parentMalformed = parentDoc.checks.find((c) => c.id === "receipt_drift")?.malformed?.[0]?.reason || "";
+          assert.equal(parentMalformed, "Parent path is not a directory: not-a-dir", "C5-15: validateReceiptParent must fall back to rootReal without '../'");
+
+          const relDoc = runDoctor(c515Sym, { offline: true, profile: "strict", waivers: loadWaivers(c515RealCanon) });
+          const relSamples = relDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.samples || [];
+          assert.equal(relSamples.some((s) => s.includes("dsaf/floor-waiver-rejected")), true);
+          assert.equal(relSamples.some((s) => s.includes("../")), false, `C5-15: relFromScoped must not emit '../' samples: ${JSON.stringify(relSamples)}`);
+
+          const scopedRelDoc = runDoctor(c515Sym, { offline: true, scope: "sub", profile: "strict", waivers: loadWaivers(join(c515RealCanon, "sub")) });
+          const scopedSamples = scopedRelDoc.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.samples || [];
+          assert.equal(
+            scopedSamples.some((s) => s.startsWith("sub/.dsaf/waivers.json:")),
+            true,
+            `C5-15 clean control: scoped waiver path retains 'sub/.dsaf/waivers.json': ${JSON.stringify(scopedSamples)}`
+          );
+        }
+      }
     }
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + receipt drift + update freshness + DESIGN.md)");

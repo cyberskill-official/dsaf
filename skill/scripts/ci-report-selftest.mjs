@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { AGENT_CONFIG_DIRS, agentConfigDirIn, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -8517,6 +8517,96 @@ export function runSelfTest({
           assert.equal(s306Map2.get("third_party/v.jsx")?.marker, "config", "S3-06: symlinked config.path must match canonical target file");
           assert.equal(s306Map2.has("src/app.jsx"), false, "S3-06 clean control: non-vendored canonical file is not marked vendored");
         }
+      }
+
+      // S5-08 / C5-01: loadWaivers strips UTF-8 BOM before JSON.parse
+      {
+        const s508Dir = join(scratch, "s508-bom-waivers");
+        mkdirSync(join(s508Dir, ".dsaf"), { recursive: true });
+        writeFileSync(join(s508Dir, "a.css"), ".a { color: #ff00aa; }\n");
+        writeFileSync(
+          join(s508Dir, ".dsaf/waivers.json"),
+          `\uFEFF${JSON.stringify({
+            waivers: [
+              {
+                rule: "dsaf/hardcoded-color",
+                files: ["a.css"],
+                owner: "ui",
+                reason: "Legacy gradient canvas color exception pending migration",
+              },
+            ],
+          })}`
+        );
+        const s508Loaded = loadWaivers(s508Dir);
+        assert.equal(s508Loaded?.entries?.length, 1, "S5-08: UTF-8 BOM .dsaf/waivers.json must parse cleanly");
+        const s508Applied = applyCentralWaivers(
+          [{ file: "a.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" }],
+          s508Loaded,
+          { reportRoot: s508Dir }
+        );
+        assert.equal(s508Applied.active.length, 0, "S5-08: BOM waiver must waive matching finding");
+        assert.equal(s508Applied.waived.length, 1);
+
+        writeFileSync(join(s508Dir, ".dsaf/waivers.json"), "\uFEFF{broken");
+        assert.throws(() => loadWaivers(s508Dir), /cannot be read as JSON/, "S5-08 control: malformed BOM waivers.json still throws");
+      }
+
+      // S5-10: applyCentralWaivers decodes UTF-16 LE/BE BOM snippet targets when opts.readText is absent
+      {
+        const s510Dir = join(scratch, "s510-utf16-waivers");
+        mkdirSync(join(s510Dir, ".dsaf"), { recursive: true });
+        const snippetLine = ".a { color: #ff00aa; }";
+        const snippetHash = waiverSnippetHash(snippetLine);
+        const leBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`${snippetLine}\n`, "utf16le")]);
+        const beBody = Buffer.from(`${snippetLine}\n`, "utf16le").swap16();
+        const beBuf = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+        writeFileSync(join(s510Dir, "le.css"), leBuf);
+        writeFileSync(join(s510Dir, "be.css"), beBuf);
+        writeFileSync(join(s510Dir, "miss.css"), leBuf);
+        writeFileSync(
+          join(s510Dir, ".dsaf/waivers.json"),
+          JSON.stringify({
+            waivers: [
+              { rule: "dsaf/hardcoded-color", file: "le.css", snippetHash, owner: "ui", reason: "UTF-16 LE brand color migration exception" },
+              { rule: "dsaf/hardcoded-color", file: "be.css", snippetHash, owner: "ui", reason: "UTF-16 BE brand color migration exception" },
+              { rule: "dsaf/hardcoded-color", file: "miss.css", snippetHash: "0".repeat(64), owner: "ui", reason: "Mismatched hash must stay active control" },
+            ],
+          })
+        );
+        const s510Loaded = loadWaivers(s510Dir);
+        const s510Res = applyCentralWaivers(
+          [
+            { file: "le.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+            { file: "be.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+            { file: "miss.css", line: 1, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning" },
+          ],
+          s510Loaded,
+          { reportRoot: s510Dir }
+        );
+        assert.equal(s510Res.waived.length, 2, "S5-10: UTF-16 LE/BE BOM snippetHash waivers must match without opts.readText");
+        assert.deepEqual(s510Res.active.map((f) => f.file), ["miss.css"], "S5-10 control: mismatched snippetHash stays active");
+      }
+
+      // S5-03 / C5-02 helper: collectWaiverCustomRules walks ancestor configs up to git root
+      {
+        const s503Mono = join(scratch, "s503-mono");
+        const s503Sub = join(s503Mono, "apps/web");
+        mkdirSync(join(s503Mono, ".git"), { recursive: true });
+        mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
+        mkdirSync(s503Sub, { recursive: true });
+        writeFileSync(
+          join(s503Mono, "dsaf.config.json"),
+          JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] })
+        );
+        writeFileSync(join(s503Sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+        writeFileSync(
+          join(s503Mono, ".dsaf/waivers.json"),
+          JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], owner: "ui", reason: "Inherited custom rule waiver in monorepo" }] })
+        );
+        const collected = collectWaiverCustomRules([s503Sub]);
+        assert.equal(collected.some((r) => r.id === "custom/no-ml"), true, "collectWaiverCustomRules must find ancestor customRules up to .git");
+        const wSub = loadWaivers(s503Sub, { customRules: collected });
+        assert.equal(wSub?.entries?.length, 1);
       }
     }
 

@@ -999,7 +999,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const payload = JSON.parse(readFileSync(absInput, "utf8"));
+    const payload = JSON.parse(readFileSync(absInput, "utf8").replace(/^\uFEFF/, ""));
     const result = compute(payload, { strictNa: Boolean(values["strict-na"]) });
     process.stdout.write(cleanFmt === "json" ? JSON.stringify(result, null, 2) + "\n" : renderMarkdown(result));
   } catch (err) {

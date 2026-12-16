@@ -11384,6 +11384,361 @@ export function runSelfTest({
       );
     }
 
+    // Round 5 audit regressions (S5-02, S5-03, S5-09, S5-12, C5-07):
+    {
+      // S5-02: TW_SHADOW_VIS_BODY and isInvisibleTwFocusUtility handle shadow-[...]/<alpha> and [box-shadow:...]/<alpha>
+      for (const visTok of [
+        "focus:shadow-[0_0_0_2px_#000]/50",
+        "focus:shadow-[0_0_0_2px_#000]/[0.5]",
+        "focus:shadow-[0_0_0_2px_#000]/100",
+        "focus:[box-shadow:0_0_0_2px_#000]/50",
+        "focus:[box-shadow:0_0_0_2px_#000]/[0.5]",
+      ]) {
+        assert.equal(isInvisibleTwFocusUtility(visTok), false, `S5-02 clean: ${visTok} is visible`);
+        assert.equal(analyzeTailwindOutline(`focus:outline-none ${visTok}`).naked, false, `S5-02 clean: outline-none + ${visTok} is not naked`);
+        assert.deepEqual(
+          scanUiContent(`<button className="focus:outline-none ${visTok}">Go</button>`, "s502-clean.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+          [],
+          `S5-02 clean JSX: ${visTok}`
+        );
+      }
+      for (const invTok of [
+        "focus:[box-shadow:0_0_0_2px_transparent]/50",
+        "focus:[box-shadow:0_0_0_0_#000]/50",
+        "focus:shadow-[0_0_0_2px_transparent]/50",
+        "focus:[box-shadow:0_0_0_2px_#000]/0",
+        "focus:[box-shadow:0_0_0_2px_#000]/[0]",
+      ]) {
+        assert.equal(isInvisibleTwFocusUtility(invTok), true, `S5-02 failing: ${invTok} is invisible`);
+        assert.equal(analyzeTailwindOutline(`focus:outline-none ${invTok}`).naked, true, `S5-02 failing: outline-none + ${invTok} is naked`);
+        assert.equal(
+          scanUiContent(`<button className="focus:outline-none ${invTok}">Go</button>`, "s502-bad.tsx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+          1,
+          `S5-02 failing JSX: ${invTok}`
+        );
+      }
+      assert.equal(
+        scanUiContent(
+          '<button className="focus:outline-none focus:ring-2 dark:focus:[box-shadow:0_0_0_2px_transparent]/50">Go</button>',
+          "s502-dark-kill.tsx",
+          { tier: "floor" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "S5-02 failing: dark:[box-shadow:0_0_0_2px_transparent]/50 kills focus:ring-2 in dark mode"
+      );
+
+      // S5-03: monorepo sub-package dsaf.config.json merges ancestor customRules up to git root for loadWaivers while keeping syncCustomRules scoped to cfg
+      const s503Mono = realpathSync(mkdtempSync(join(scratch, "r5-s503-")));
+      mkdirSync(join(s503Mono, ".git"), { recursive: true });
+      mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s503Mono, "apps/web/src"), { recursive: true });
+      mkdirSync(join(s503Mono, "apps/web/dist"), { recursive: true });
+      mkdirSync(join(s503Mono, "apps/root-waived/src"), { recursive: true });
+      writeFileSync(
+        join(s503Mono, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            { id: "custom/no-ml", message: "No margin-left", level: "warn", declaration: { property: "margin-left" } },
+          ],
+        })
+      );
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/no-ml",
+              files: ["apps/**"],
+              reason: "Legacy layout module pending token migration",
+              owner: "design-eng",
+              expires: "2099-12-31",
+            },
+          ],
+        })
+      );
+      writeFileSync(join(s503Mono, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+      const s503WebCss = join(s503Mono, "apps/web/src/App.css");
+      writeFileSync(s503WebCss, ".a { margin-left: 8px; }\n");
+      writeFileSync(join(s503Mono, "apps/web/dist/skip.css"), ".b { transition: all 200ms; }\n");
+      writeFileSync(join(s503Mono, "apps/root-waived/src/Legacy.css"), ".a { margin-left: 8px; }\n");
+
+      const s503RootRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", s503Mono, "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s503RootRun.status, 0, `S5-03 clean root check exits 0: ${s503RootRun.stderr}`);
+      const s503RootJson = JSON.parse(s503RootRun.stdout);
+      assert.equal(s503RootJson.waived.some((f) => f.ruleId === "custom/no-ml"), true, "S5-03 root check waives custom/no-ml");
+
+      const s503WebRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", join(s503Mono, "apps/web"), "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s503WebRun.status, 0, `S5-03 sub-package check exits 0 instead of unknown rule id: ${s503WebRun.stderr}`);
+      const s503WebJson = JSON.parse(s503WebRun.stdout);
+      assert.equal(s503WebJson.files.excludedCount, 1, "S5-03 sub-package honors local ignores");
+      assert.deepEqual(s503WebJson.active, [], "S5-03 syncCustomRules remains scoped to sub-package cfg");
+      assert.deepEqual(s503WebJson.waived, [], "S5-03 sub-package without custom/no-ml produces no waived custom/no-ml findings");
+
+      const s503FileRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", s503WebCss, "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s503FileRun.status, 0, `S5-03 single sub-package file check exits 0: ${s503FileRun.stderr}`);
+      assert.deepEqual(JSON.parse(s503FileRun.stdout).active, []);
+
+      assert.deepEqual(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", cwd: s503Mono, tool_input: { file_path: s503WebCss } }),
+          { gate: "post-edit", tier: "all" }
+        ),
+        {},
+        "S5-03 PostToolUse from mono cwd succeeds without unknown rule id"
+      );
+      assert.deepEqual(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", cwd: join(s503Mono, "apps/web"), tool_input: { file_path: s503WebCss } }),
+          { gate: "post-edit", tier: "all" }
+        ),
+        {},
+        "S5-03 PostToolUse from sub-package cwd succeeds without unknown rule id"
+      );
+      assert.equal(
+        runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            cwd: join(s503Mono, "apps/web"),
+            tool_input: { file_path: s503WebCss, content: ".a:focus { outline: none; }\n" },
+          }),
+          { gate: "pre-edit", tier: "all" }
+        )?.hookSpecificOutput?.permissionDecision,
+        "deny",
+        "S5-03 PreToolUse from sub-package cwd still gates Floor violations"
+      );
+
+      // Failing control for S5-03: genuinely undeclared custom rule in root waivers still fails exit 2 / emits hook error
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/undeclared-rule",
+              files: ["apps/**"],
+              reason: "Legacy layout module pending token migration",
+              owner: "design-eng",
+              expires: "2099-12-31",
+            },
+          ],
+        })
+      );
+      const s503BadRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", join(s503Mono, "apps/web"), "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s503BadRun.status, 2, "S5-03 failing control: undeclared custom rule in waiver still exits 2");
+      assert.match(s503BadRun.stderr, /unknown rule id "custom\/undeclared-rule"/);
+      assert.match(
+        runHookStdin(
+          JSON.stringify({ hook_event_name: "PostToolUse", cwd: join(s503Mono, "apps/web"), tool_input: { file_path: s503WebCss } }),
+          { gate: "post-edit", tier: "all" }
+        )?.hookSpecificOutput?.additionalContext || "",
+        /unknown rule id "custom\/undeclared-rule"/,
+        "S5-03 failing control: PostToolUse still reports genuinely unknown custom rule"
+      );
+      syncCustomRules(null);
+
+      // S5-09: decodeSourceBytes on repo helper files (tokens.css, globals.css @theme, package.json, component-forward & static-ref targets)
+      const encodeUtf16LeBom = (text) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
+      const encodeUtf16BeBom = (text) => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(text, "utf16le").swap16()]);
+
+      const s509Repo = realpathSync(mkdtempSync(join(scratch, "r5-s509-repo-")));
+      mkdirSync(join(s509Repo, ".git"), { recursive: true });
+      mkdirSync(join(s509Repo, "src/ui"), { recursive: true });
+      writeFileSync(join(s509Repo, "tokens.css"), encodeUtf16LeBom(":root { --motion-fast: 150ms; --color-fg: #111111; }\n"));
+      writeFileSync(join(s509Repo, "globals.css"), encodeUtf16LeBom("@theme { --color-slate-500: #64748b; }\n"));
+      writeFileSync(join(s509Repo, "package.json"), encodeUtf16LeBom(JSON.stringify({ name: "s509", dependencies: { i18next: "^23.0.0" } })));
+      writeFileSync(
+        join(s509Repo, "src/ui/NoForwardBox.jsx"),
+        encodeUtf16LeBom("export const NoForwardBox = () => <div />;\n")
+      );
+      writeFileSync(
+        join(s509Repo, "src/ui/ForwardBox.jsx"),
+        encodeUtf16LeBom("export const ForwardBox = (props) => <div {...props} />;\n")
+      );
+      writeFileSync(
+        join(s509Repo, "src/refs.js"),
+        encodeUtf16LeBom('export const BAD_ROLE = "super-widget";\n')
+      );
+      writeFileSync(
+        join(s509Repo, "src/App.css"),
+        ".a { transition: transform 150ms ease; margin-left: 8px; }\n"
+      );
+      writeFileSync(
+        join(s509Repo, "src/Page.jsx"),
+        [
+          'import { NoForwardBox } from "./ui/NoForwardBox";',
+          'import { ForwardBox } from "./ui/ForwardBox";',
+          'import { BAD_ROLE } from "./refs";',
+          "export function Page() {",
+          "  return (",
+          "    <>",
+          '      <div className="bg-slate-500" />',
+          '      <NoForwardBox id="nf" />',
+          '      <NoForwardBox id="nf" />',
+          '      <ForwardBox id="fw" />',
+          '      <ForwardBox id="fw" />',
+          "      <div role={BAD_ROLE} />",
+          "    </>",
+          "  );",
+          "}",
+        ].join("\n")
+      );
+      const s509Res = checkTarget(s509Repo, { tier: "all" });
+      const s509CssIds = s509Res.active.filter((f) => f.file === "src/App.css").map((f) => f.ruleId);
+      assert.ok(s509CssIds.includes("dsaf/motion-raw-timing"), "S5-09: UTF-16LE tokens.css enables dsaf/motion-raw-timing");
+      assert.ok(s509CssIds.includes("dsaf/no-physical-properties"), "S5-09: UTF-16LE package.json i18next enables dsaf/no-physical-properties");
+      const s509JsxFindings = s509Res.active.filter((f) => f.file === "src/Page.jsx");
+      assert.equal(
+        s509JsxFindings.filter((f) => f.ruleId === "dsaf/no-spectral-tailwind-color").length,
+        1,
+        "S5-09: UTF-16LE globals.css @theme detects bg-slate-500 spectral Tailwind color"
+      );
+      const s509DupMsgs = s509JsxFindings.filter((f) => f.ruleId === "dsaf/a11y-no-duplicate-id").map((f) => f.message);
+      assert.equal(s509DupMsgs.length, 1, `S5-09: UTF-16LE NoForwardBox suppresses false duplicate id while ForwardBox still flags (${JSON.stringify(s509DupMsgs)})`);
+      assert.ok(!s509DupMsgs.some((m) => m.includes('"nf"')), "S5-09 clean control: UTF-16LE NoForwardBox does not emit duplicate id");
+      assert.ok(s509DupMsgs.some((m) => m.includes('"fw"')), "S5-09 failing control: UTF-16LE ForwardBox still emits duplicate id");
+      assert.equal(
+        s509JsxFindings.filter((f) => f.ruleId === "dsaf/a11y-aria-roles").length,
+        1,
+        "S5-09 failing control: UTF-16LE static ref BAD_ROLE resolves and flags dsaf/a11y-aria-roles"
+      );
+
+      // UTF-16LE globals.css @theme alone (themeColorNames + hasSemanticTokensFromRepo) and UTF-16BE --ds-css
+      const s509ThemeRepo = realpathSync(mkdtempSync(join(scratch, "r5-s509-theme-")));
+      mkdirSync(join(s509ThemeRepo, ".git"), { recursive: true });
+      writeFileSync(
+        join(s509ThemeRepo, "globals.css"),
+        encodeUtf16LeBom("@theme { --color-brand: #1d4ed8; --color-slate-500: #64748b; }\n")
+      );
+      writeFileSync(
+        join(s509ThemeRepo, "ThemePage.jsx"),
+        'export const ThemePage = () => <div className="bg-slate-500 dark:bg-brand dark:bg-red-500" />;\n'
+      );
+      const s509ThemeRules = checkTarget(s509ThemeRepo, { tier: "all" }).active.map((f) => f.ruleId);
+      assert.equal(
+        s509ThemeRules.filter((id) => id === "dsaf/no-spectral-tailwind-color").length,
+        2,
+        "S5-09: UTF-16LE @theme globals.css enables spectral check on bg-slate-500 and dark:bg-red-500"
+      );
+      assert.equal(
+        s509ThemeRules.filter((id) => id === "dsaf/no-dark-variant-override").length,
+        1,
+        "S5-09: UTF-16LE @theme globals.css populates themeColorNames (exempts dark:bg-brand while flagging dark:bg-red-500)"
+      );
+
+      const s509BeDir = realpathSync(mkdtempSync(join(scratch, "r5-s509-be-")));
+      const s509BeDs = join(s509BeDir, "ds.css");
+      writeFileSync(s509BeDs, encodeUtf16BeBom(":root { --color-fg: #111111; }\n"));
+      writeFileSync(join(s509BeDir, "page.jsx"), 'export const P = () => <div className="bg-slate-500" />;\n');
+      assert.deepEqual(
+        checkFile(join(s509BeDir, "page.jsx"), { tier: "all", dsCss: [s509BeDs] }).active.map((f) => f.ruleId),
+        ["dsaf/no-spectral-tailwind-color"],
+        "S5-09: UTF-16BE --ds-css decoded by hasExternalSemanticCssFromPaths enables dsaf/no-spectral-tailwind-color"
+      );
+
+      // S5-12: multi-zero 00 bypasses closed in zero-alpha and opacity checks
+      assert.equal(hasZeroAlphaColor("rgb(0 0 0 / 00)"), true, "S5-12: rgb slash 00");
+      assert.equal(hasZeroAlphaColor("rgba(0, 0, 0, 00)"), true, "S5-12: rgba comma 00");
+      assert.equal(hasZeroAlphaColor("oklch(0.5 0.2 240 / 00.00%)"), true, "S5-12: oklch 00.00%");
+      assert.equal(hasZeroAlphaColor("color-mix(in srgb, rgba(0, 0, 0, 00) 50%, transparent)"), true, "S5-12: color-mix nested 00");
+      assert.equal(hasZeroAlphaColor("rgb(0 0 0 / 0.05)"), false, "S5-12 clean control: rgb 0.05");
+      for (const [label, code, ext, expectedRule] of [
+        ["css rgb / 00", ".a:focus { outline: 2px solid rgb(0 0 0 / 00); }\n", "s512-rgb.css", "dsaf/no-outline-none-naked"],
+        ["css rgba 00", ".a:focus { outline: 2px solid rgba(0, 0, 0, 00); }\n", "s512-rgba.css", "dsaf/no-outline-none-naked"],
+        ["css reveal opacity 00", ".a.reveal { opacity: 00; }\n", "s512-rev1.css", "dsaf/no-hidden-at-rest"],
+        ["css reveal opacity 00.00%", ".a.reveal { opacity: 00.00%; }\n", "s512-rev2.css", "dsaf/no-hidden-at-rest"],
+        ["tw ring/00", '<button className="focus:outline-none focus:ring-2 focus:ring-blue-500/00">x</button>', "s512-tw1.jsx", "dsaf/no-outline-none-naked"],
+        ["tw ring-opacity-00", '<button className="focus:outline-none focus:ring-2 focus:ring-opacity-00">x</button>', "s512-tw2.jsx", "dsaf/no-outline-none-naked"],
+        ["tw shadow rgb/00", '<button className="focus:outline-none focus:shadow-[0_0_0_2px_rgb(0_0_0/00)]">x</button>', "s512-tw3.jsx", "dsaf/no-outline-none-naked"],
+        ["tw bg/00", '<button className="focus:outline-none focus:bg-[#000]/00">x</button>', "s512-tw4.jsx", "dsaf/no-outline-none-naked"],
+      ]) {
+        assert.equal(
+          scanUiContent(code, ext, { tier: "floor" }).active.filter((f) => f.ruleId === expectedRule).length,
+          1,
+          `S5-12 failing (${label}) must report ${expectedRule}`
+        );
+      }
+      for (const [label, code, ext] of [
+        ["css rgb / 0.05", ".a:focus { outline: 2px solid rgb(0 0 0 / 0.05); }\n", "s512-ok1.css"],
+        ["css reveal opacity 0.05", ".a.reveal { opacity: 0.05; }\n", "s512-ok2.css"],
+        ["tw ring/05", '<button className="focus:outline-none focus:ring-2 focus:ring-blue-500/05">x</button>', "s512-ok3.jsx"],
+        ["tw bg/05", '<button className="focus:outline-none focus:bg-[#000]/05">x</button>', "s512-ok4.jsx"],
+      ]) {
+        assert.deepEqual(
+          scanUiContent(code, ext, { tier: "floor" }).active,
+          [],
+          `S5-12 clean control (${label}) stays clean`
+        );
+      }
+
+      // C5-07: projectMdxAsAstro tracks JSX children inside exprEnd and top-level import/export loop
+      for (const [label, mdx] of [
+        ["JSX child URL //", '<X prop={() => <a>https://example.com</a>} style={{ color: "#ff00aa" }} />\n'],
+        ["JSX child apostrophe", '<X prop={() => <a>don\'t</a>} style={{ color: "#ff00aa" }} />\n'],
+        ["JSX child attr + // + '", '<X prop={() => <a className="p-[13px]">don\'t // ok</a>} style={{ color: "#ff00aa" }} />\n'],
+        ["JSX fragment child", '<X prop={() => <>https://example.com don\'t</>} style={{ color: "#ff00aa" }} />\n'],
+      ]) {
+        const proj = projectMdxAsAstro(mdx);
+        assert.equal(proj.length, mdx.length, `C5-07 offset preservation (${label})`);
+        assert.match(proj, /<X\b/, `C5-07 keeps <X (${label})`);
+        assert.deepEqual(
+          scanUiContent(mdx, "c507.mdx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
+          [1],
+          `C5-07 failing (${label}) detects hardcoded-color on line 1`
+        );
+      }
+      const c507ExportMdx = [
+        "export const Demo = () => (",
+        "  <a>don't) // https://example.com)</a>",
+        ");",
+        '<Y style={{ color: "#ff00aa" }} />',
+        "",
+      ].join("\n");
+      const c507ExportProj = projectMdxAsAstro(c507ExportMdx);
+      assert.equal(c507ExportProj.length, c507ExportMdx.length, "C5-07 export JSX preserves offsets");
+      assert.doesNotMatch(c507ExportProj, /<a>/, "C5-07 export JSX is blanked");
+      assert.match(c507ExportProj, /<Y\b/, "C5-07 following <Y> is preserved");
+      assert.deepEqual(
+        scanUiContent(c507ExportMdx, "c507-export.mdx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
+        [4],
+        "C5-07 failing: export with JSX child // and ' does not swallow closing ) or following <Y>"
+      );
+      const c507CleanMdx = [
+        "export const Demo = () => <a>don't // https://example.com</a>;",
+        '<X prop={() => <a href="/docs">https://example.com</a>} className="text-fg" />',
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        scanUiContent(c507CleanMdx, "c507-clean.mdx", { tier: "all" }).active,
+        [],
+        "C5-07 clean control: valid MDX with JSX child URLs and apostrophes stays clean"
+      );
+      const c507CmpMdx = [
+        'export const cmp = (a, b) => (a < b ? "don\'t" : "ok");',
+        '<Y style={{ color: "#ff00aa" }} />',
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        scanUiContent(c507CmpMdx, "c507-cmp.mdx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
+        [2],
+        "C5-07 clean control: comparison < in export still blanks export and scans <Y>"
+      );
+    }
+
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install + dense format)");
     return 0;
   } finally {

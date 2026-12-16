@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadWaivers, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
+import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
 import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts } from "./token-fix.mjs";
 import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { loadConfig } from "./config.mjs";
@@ -31,6 +31,7 @@ export function runSelfTest({
   exportDtcgTokens,
   extractAtThemeVars,
   extractSpacingValueBranches,
+  findBalIdx,
   flattenTokens,
   findProjectConfigFiles,
   notAnalysedLine,
@@ -7497,6 +7498,195 @@ export function runSelfTest({
       const s418NoWaiver = scanTarget(s418Dir, { applyGatePolicy: true });
       assert.equal(s418NoWaiver.files.vendoredFindingsCount, 1, "S4-18 control: unwaived vendored finding still counts in vendoredFindingsCount");
       assert.equal(s418NoWaiver.files.vendored[0].findings, 1);
+    }
+
+    // Round 5 Audit Fixes: S5-01, S5-03, S5-04, S5-05, S5-10
+    {
+      const r5Dir = join(scratch, "r5-audit-fixes");
+      mkdirSync(r5Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S5-01: findBalDelimCached handles <!-- ... --> inline (preserving closed inner frames) & caches -1 on unclosed JSX
+      const s501InnerWrap = "foo((<!-- ) -->), <div>";
+      assert.equal(findBalIdx(s501InnerWrap, 3, "(", ")", undefined, true), -1, "S5-01: outer unclosed frame with <div> must fail");
+      assert.equal(findBalIdx(s501InnerWrap, 4, "(", ")", undefined, true), 15, "S5-01: closed inner frame wrapping <!-- ) --> must cache 15");
+      assert.equal(findBalIdx("foo((<!-- ) -->), unclosed", 4, "(", ")", undefined, true), 15, "S5-01: closed inner frame wrapping <!-- ) --> pops cleanly");
+
+      const s501PerfDir = join(r5Dir, "s501-jsx-perf");
+      mkdirSync(s501PerfDir, { recursive: true });
+      writeFileSync(join(s501PerfDir, "UnclosedDiv.tsx"), `export const A = () => <div />;\n${"styled(".repeat(6000)}<div>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedA.tsx"), `${"styled(".repeat(4000)}<a>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedFrag.tsx"), `${"styled(".repeat(2000)}<>\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedHtmlCmt.tsx"), `${"styled(".repeat(2000)}<!--\n`);
+      writeFileSync(join(s501PerfDir, "UnclosedTpl.tsx"), `export const T = ${"styled(`${".repeat(2000)}<div>\n`);
+      const tS501 = performance.now();
+      const s501PerfScan = scanTarget(s501PerfDir, { color: "off" });
+      assert.ok(performance.now() - tS501 < 5000, "S5-01: scanTarget must stay linear on unclosed JSX tags, fragments, and <!-- comments");
+      assert.equal(s501PerfScan.filesScanned.uiAndStyle, 5);
+
+      const s501CtrlDir = join(r5Dir, "s501-ctrl");
+      mkdirSync(s501CtrlDir, { recursive: true });
+      writeFileSync(
+        join(s501CtrlDir, "Generics.tsx"),
+        [
+          "export const F = (<T>(x: T) => <div style={{ color: '#112233' }} />);",
+          "export const G = (<T,>(x: T) => <span style={{ color: '#445566' }} />);",
+          "export const H = (x: number | null, b: number) => (x! <b ? <i style={{ color: '#778899' }} /> : null);",
+          "",
+        ].join("\n")
+      );
+      const s501CtrlScan = scanTarget(s501CtrlDir);
+      assert.equal(s501CtrlScan.drift.hardcodedColorHits, 3, "S5-01 control: TS generics and non-null assertion must not trigger unclosed JSX failure");
+
+      // S5-03: direct sub-package or single-file target with local dsaf.config.json inherits ancestor customRules for root waivers
+      const s503Mono = join(r5Dir, "s503-mono");
+      mkdirSync(join(s503Mono, ".git"), { recursive: true });
+      mkdirSync(join(s503Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s503Mono, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        join(s503Mono, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            {
+              id: "custom/no-ml",
+              message: "Use margin-inline-start.",
+              level: "warn",
+              declaration: { property: "margin-left" },
+            },
+          ],
+        })
+      );
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/no-ml",
+              files: ["apps/web/**"],
+              owner: "ui-team",
+              reason: "Legacy spacing in web package scheduled for cleanup",
+            },
+          ],
+        })
+      );
+      writeFileSync(join(s503Mono, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+      writeFileSync(join(s503Mono, "apps/web/src/App.tsx"), 'export const App = () => <div style={{ marginLeft: "8px" }} />;\n');
+
+      const s503PkgCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s503PkgCli.status, 0, `S5-03: direct sub-package target must merge ancestor customRules for waivers: ${s503PkgCli.stderr}`);
+      const s503FileCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web/src/App.tsx"), "--json"], { encoding: "utf8" });
+      assert.equal(s503FileCli.status, 0, `S5-03: direct sub-package file target must merge ancestor customRules: ${s503FileCli.stderr}`);
+
+      // Clean negative control: genuinely undeclared custom/* rule in root waivers still exits 2
+      writeFileSync(
+        join(s503Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/undeclared-rule",
+              files: ["apps/web/**"],
+              owner: "ui-team",
+              reason: "Must still fail validation",
+            },
+          ],
+        })
+      );
+      const s503BadCli = spawnSync(process.execPath, [tokCliPath, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s503BadCli.status, 2, "S5-03 control: undeclared custom/* waiver must still exit 2");
+      assert.match(s503BadCli.stderr, /unknown rule id/);
+
+      // S5-04: tailwindConfigScales & tailwindConfigVarUses ignore JS string/template literals while keeping quoted section keys
+      const s504Scales = tailwindConfigScales(
+        'module.exports = { note: "spacing: {", tpl: `fontSize: {`, theme: { spacing: { sm: "4px" }, "borderRadius": { md: "8px" } } };'
+      );
+      assert.equal(s504Scales.spacing.length, 1, "S5-04: quoted spacing: { must not block theme.spacing");
+      assert.equal(s504Scales.spacing[0].px, 4);
+      assert.equal(s504Scales.radii.length, 1, "S5-04: quoted borderRadius key must still parse after masked string");
+      assert.equal(s504Scales.radii[0].px, 8);
+      const s504ScalesCtrl = tailwindConfigScales('module.exports = { note: "spacing: { sm: \'4px\' }" };');
+      assert.equal(s504ScalesCtrl.spacing.length, 0, "S5-04 control: spacing object inside string literal must not emit scales");
+
+      const s504VarUses = tailwindConfigVarUses(
+        'module.exports = { note: "colors: {", tpl: `borderRadius: {`, theme: { colors: { p: "var(--unused)" } } };',
+        () => false,
+        ["bg-"]
+      );
+      assert.deepEqual([...s504VarUses], [], "S5-04: string/template colors: { must not expose --unused as used");
+      const s504VarCtrl = tailwindConfigVarUses(
+        'module.exports = { note: "colors: {", theme: { "colors": { p: "var(--used)", q: "var(--unused)" } }, plugins: [x("var(--pl)")] };',
+        (_p, n) => n === "p",
+        ["bg-"]
+      );
+      assert.deepEqual([...s504VarCtrl].sort(), ["--pl", "--used"], "S5-04 control: real quoted section and plugins var() still tracked");
+
+      // S5-05: extractAtThemeVars masks CSS quoted strings before matching @theme { and counting braces
+      assert.deepEqual(
+        [...extractAtThemeVars('.a { content: "@theme {"; }\n@theme { --color-real: #00ff00; --font-sans: "Inter { }", sans-serif; }')].sort(),
+        ["--color-real", "--font-sans"],
+        "S5-05: quoted @theme { must not swallow following @theme block"
+      );
+      const s505Dir = join(r5Dir, "s505-quoted-theme");
+      mkdirSync(s505Dir, { recursive: true });
+      writeFileSync(
+        join(s505Dir, "styles.css"),
+        ':root { --color-fake: #ff0000; }\n.a { content: "@theme { --color-fake: #ff0000; }"; }\n@theme { --color-real: #00ff00; }\n'
+      );
+      writeFileSync(join(s505Dir, "App.tsx"), 'export const App = () => <div className="bg-fake bg-real" />;\n');
+      const s505Scan = scanTarget(s505Dir);
+      assert.equal(s505Scan.drift.semanticOrphanCount, 1, "S5-05: quoted @theme must not fabricate --color-fake usage");
+      assert.deepEqual(s505Scan.drift.semanticOrphansSample, ["--color-fake"]);
+      const s505CtrlDir = join(r5Dir, "s505-ctrl");
+      mkdirSync(s505CtrlDir, { recursive: true });
+      writeFileSync(join(s505CtrlDir, "styles.css"), '@theme { --color-real: #00ff00; }\n');
+      writeFileSync(join(s505CtrlDir, "App.tsx"), 'export const App = () => <div className="bg-real" />;\n');
+      assert.equal(scanTarget(s505CtrlDir).drift.semanticOrphanCount, 0, "S5-05 control: real @theme variable consumed by utility class");
+
+      // S5-10: applyCentralWaivers matches snippetHash on UTF-16 source files
+      const s510Dir = join(r5Dir, "s510-utf16-waiver");
+      mkdirSync(join(s510Dir, "src"), { recursive: true });
+      mkdirSync(join(s510Dir, ".dsaf"), { recursive: true });
+      const s510CssLine = ".x { color: #ff00aa; }";
+      writeFileSync(join(s510Dir, "src/a.css"), toUtf16LeBom(`${s510CssLine}\n`));
+      writeFileSync(
+        join(s510Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              file: "src/a.css",
+              snippetHash: waiverSnippetHash(s510CssLine),
+              owner: "ui-team",
+              reason: "Legacy brand hex in UTF-16 stylesheet pending migration",
+            },
+          ],
+        })
+      );
+      const s510Waivers = loadWaivers(s510Dir);
+      const s510Direct = scanTarget(s510Dir, { applyGatePolicy: true, waivers: s510Waivers });
+      assert.equal(s510Direct.ciFindings.active.length, 0, "S5-10: UTF-16 stylesheet finding must waive cleanly via snippetHash");
+      assert.equal(s510Direct.ciFindings.waived.length, 1);
+      const s510Cached = scanTarget(s510Dir, { applyGatePolicy: true, waivers: s510Waivers, readText: (p) => readFileSync(p, "utf8") });
+      assert.equal(s510Cached.ciFindings.active.length, 0, "S5-10: UTF-16 stylesheet must waive even when pipeline readText reads UTF-8");
+      assert.equal(s510Cached.ciFindings.waived.length, 1);
+
+      writeFileSync(
+        join(s510Dir, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "dsaf/hardcoded-color",
+              file: "src/a.css",
+              snippetHash: waiverSnippetHash(".x { color: #000000; }"),
+              owner: "ui-team",
+              reason: "Mismatched line hash must not waive UTF-16 finding",
+            },
+          ],
+        })
+      );
+      const s510BadWaiver = scanTarget(s510Dir, { applyGatePolicy: true, waivers: loadWaivers(s510Dir) });
+      assert.equal(s510BadWaiver.ciFindings.active.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
+      assert.equal(s510BadWaiver.ciFindings.waived.length, 0);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

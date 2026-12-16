@@ -173,7 +173,7 @@ export function readCachedUpdate(
         reason: !cacheSt.isFile() ? "cache_invalid" : "cache_too_large",
       };
     }
-    const raw = JSON.parse(readFileSync(cachePath, "utf8"));
+    const raw = JSON.parse(readFileSync(cachePath, "utf8").replace(/^\uFEFF/, ""));
     const rawLatest = typeof raw?.latestVersion === "string" ? raw.latestVersion : null;
     const latestVersion =
       rawLatest && rawLatest === rawLatest.trim() && !/[\r\n\t\u0000-\u001f\u007f-\u009f]/.test(rawLatest) && parseSemver(rawLatest)
@@ -331,13 +331,13 @@ export async function checkLatestVersion(opts = {}) {
           reader.releaseLock();
         } catch {}
       }
-      payload = JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+      payload = JSON.parse(Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, ""));
     } else if (typeof res.text === "function") {
       const rawText = await res.text();
       if (Buffer.byteLength(rawText, "utf8") > MAX_REGISTRY_BYTES) {
         throw new Error(`Registry response exceeded ${MAX_REGISTRY_BYTES} bytes`);
       }
-      payload = JSON.parse(rawText);
+      payload = JSON.parse(rawText.replace(/^\uFEFF/, ""));
     } else {
       payload = await res.json();
     }
@@ -699,6 +699,32 @@ async function runSelfTest() {
     });
     assert.equal(timeoutRes.ok, false);
     assert.equal(timeoutRes.reason, "timeout", "R-39: AbortController timeout must yield reason='timeout'");
+
+    // R5-18: UTF-8 BOM in update-check cache & registry JSON
+    const bomCache = join(scratch, "r518-bom-cache.json");
+    writeFileSync(bomCache, `\uFEFF${JSON.stringify({ latestVersion: "9999.9.9", checkedAt: new Date().toISOString() })}`);
+    const bomCacheRes = readCachedUpdate(UPDATE_CHECK_VERSION, bomCache);
+    assert.equal(bomCacheRes.ok, true, "R5-18: readCachedUpdate must accept UTF-8 BOM cache JSON");
+    assert.equal(bomCacheRes.latestVersion, "9999.9.9");
+    assert.equal(bomCacheRes.outdated, true);
+
+    const bomBadCache = join(scratch, "r518-bom-bad-cache.json");
+    writeFileSync(bomBadCache, "\uFEFF{bad");
+    const bomBadRes = readCachedUpdate(UPDATE_CHECK_VERSION, bomBadCache);
+    assert.equal(bomBadRes.ok, false, "R5-18 control: malformed BOM cache JSON returns ok=false");
+    assert.match(bomBadRes.reason, /JSON/i, "R5-18 control: malformed BOM cache JSON surfaces JSON parse error");
+
+    const bomFetchRes = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '\uFEFF{"version":"9999.9.9"}',
+      }),
+    });
+    assert.equal(bomFetchRes.ok, true, "R5-18 control: registry response with UTF-8 BOM parses cleanly");
+    assert.equal(bomFetchRes.latestVersion, "9999.9.9");
 
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;

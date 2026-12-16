@@ -2055,6 +2055,51 @@ export async function runMcpSelfTest({
       assert.equal(r307TokRes.result.isError, true, "R3-07 control: non-doctor tools must still fail on malformed waivers");
     }
 
+    // R5-18: UTF-8 BOM JSON support in dsaf_figma_diff (figma/runtime) and findStaleMcpConfigs
+    {
+      const r518Dir = join(scratch, "r518-bom-mcp");
+      mkdirSync(join(r518Dir, ".codex"), { recursive: true });
+      writeFileSync(join(r518Dir, "tokens.css"), ":root { --color-brand: #1d4ed8; }\n", "utf8");
+      writeFileSync(
+        join(r518Dir, "figma.json"),
+        `\uFEFF${JSON.stringify({ variables: { "color/brand": { resolvedType: "COLOR", valuesByMode: { light: { r: 0.114, g: 0.306, b: 0.847, a: 1 } } } } })}`,
+        "utf8"
+      );
+      writeFileSync(
+        join(r518Dir, "runtime.json"),
+        `\uFEFF${JSON.stringify({ files: [{ tokens: { "--color-brand": "#1d4ed8" } }] })}`,
+        "utf8"
+      );
+      const figRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8057,
+        method: "tools/call",
+        params: {
+          name: "dsaf_figma_diff",
+          arguments: { tokens: join(r518Dir, "tokens.css"), figma: join(r518Dir, "figma.json"), runtime: join(r518Dir, "runtime.json") },
+        },
+      });
+      assert.equal(figRes.result.isError, false, `R5-18: dsaf_figma_diff must accept BOM figma/runtime JSON: ${figRes.result.content[0].text}`);
+
+      writeFileSync(join(r518Dir, "bad-figma.json"), "\uFEFF{not-json", "utf8");
+      const figBad = await dispatch({
+        jsonrpc: "2.0",
+        id: 8058,
+        method: "tools/call",
+        params: { name: "dsaf_figma_diff", arguments: { tokens: join(r518Dir, "tokens.css"), figma: join(r518Dir, "bad-figma.json") } },
+      });
+      assert.equal(figBad.result.isError, true, "R5-18 control: malformed BOM JSON must still reject");
+
+      const { findStaleMcpConfigs } = await import("./mcp-server.mjs");
+      writeFileSync(
+        join(r518Dir, ".codex/mcp.json"),
+        `\uFEFF${JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@cyberskill/dsaf", "mcp"] } } })}`,
+        "utf8"
+      );
+      const staleBom = findStaleMcpConfigs({ agent: "codex", scope: "project", cwd: r518Dir });
+      assert.equal(staleBom.length, 1, "R5-18: findStaleMcpConfigs must parse UTF-8 BOM .codex/mcp.json");
+    }
+
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
     return 0;
   } finally {

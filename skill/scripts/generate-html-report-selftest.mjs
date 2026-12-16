@@ -397,6 +397,55 @@ export function runSelfTest({
       { encoding: "utf8" }
     );
     assert.equal(hugeJsonCli.status, 2, "R21-SEC-L1: >50 MB --input JSON must exit 2 without reading");
+
+    // C5-01: UTF-8 BOM-prefixed --input JSON parses cleanly
+    const bomSummaryIn = join(w8Scratch, "bom-summary.json");
+    const bomSummaryOut = join(w8Scratch, "bom-report.html");
+    writeFileSync(bomSummaryIn, `\uFEFF${JSON.stringify(baseSummary)}`);
+    const bomCli = spawnSync(
+      process.execPath,
+      [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", bomSummaryIn, "--out", bomSummaryOut],
+      { encoding: "utf8" }
+    );
+    assert.equal(bomCli.status, 0, `C5-01: BOM --input must succeed: ${bomCli.stderr}`);
+    assert.match(readFileSync(bomSummaryOut, "utf8"), /DSAF Audit Report/);
+    const bomBadIn = join(w8Scratch, "bom-bad.json");
+    writeFileSync(bomBadIn, "\uFEFF{broken");
+    assert.equal(
+      spawnSync(
+        process.execPath,
+        [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", bomBadIn, "--out", join(w8Scratch, "bom-bad.html")],
+        { encoding: "utf8" }
+      ).status,
+      2,
+      "C5-01 control: malformed BOM JSON must still exit 2"
+    );
+
+    // C5-17: --input validation stderr errors escape ANSI and control characters
+    const ctlInputs = [join(w8Scratch, "missing\x1b[31m\n::error::inj.json"), w8Scratch];
+    const brokenSym = join(w8Scratch, "broken\x1b[31msym.json");
+    let brokenSymOk = false;
+    try {
+      symlinkSync(join(w8Scratch, "does-not-exist.json"), brokenSym);
+      brokenSymOk = true;
+    } catch {}
+    if (brokenSymOk) ctlInputs.push(brokenSym);
+    for (const badIn of ctlInputs) {
+      const escRes = spawnSync(
+        process.execPath,
+        [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", badIn, "--out", join(w8Scratch, "esc.html")],
+        { encoding: "utf8" }
+      );
+      assert.equal(escRes.status, 2, `C5-17: expected exit 2 for ${JSON.stringify(badIn)}`);
+      assert.equal(escRes.stderr.includes("\x1b"), false, `C5-17: stderr must escape ESC: ${escRes.stderr}`);
+      assert.equal(escRes.stderr.includes("\n::error::"), false, "C5-17: stderr must escape newlines");
+    }
+    const cleanCtlRes = spawnSync(
+      process.execPath,
+      [fileURLToPath(HTML_REPORT_MODULE_URL), "--input", bomSummaryIn, "--out", join(w8Scratch, "clean-ctl.html")],
+      { encoding: "utf8" }
+    );
+    assert.equal(cleanCtlRes.status, 0, "C5-17 clean control: valid --input exits 0");
   } finally {
     rmSync(w8Scratch, { recursive: true, force: true });
   }
