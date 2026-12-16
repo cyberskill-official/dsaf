@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { CI_REPORT_VERSION } from "./ci-report.mjs";
 import { loadConfig, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
-import { scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
+import { extractTwArbitraryBracket, scanTwHashVariantSpans } from "./lib/tailwind-core.mjs";
 import { registeredRules } from "./rule-api.mjs";
 import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
@@ -52,6 +52,7 @@ export function runSelfTest({
   isInvisibleTwFocusUtility,
   isStaticallyFalsySvelteExpr,
   isTw100vwCore,
+  isTwVisibleIndicatorTok,
   maskTailwindQuotedContentPreservingLines,
   parseFlagArgs,
   projectLessAsScss,
@@ -11736,6 +11737,279 @@ export function runSelfTest({
         scanUiContent(c507CmpMdx, "c507-cmp.mdx", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.line),
         [2],
         "C5-07 clean control: comparison < in export still blanks export and scans <Y>"
+      );
+    }
+
+    // Round 6 audit regressions (S6-03, S6-04, S6-05, S6-06, S6-07, S6-08, S6-18, S6-20):
+    {
+      // S6-03: shared collectWaiverCustomRules tolerates malformed ancestor dsaf.config.json and dedupes via normalizeRuleId
+      const s603Mono = realpathSync(mkdtempSync(join(scratch, "r6-s603-")));
+      mkdirSync(join(s603Mono, ".git"), { recursive: true });
+      mkdirSync(join(s603Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s603Mono, "apps/web/src"), { recursive: true });
+      mkdirSync(join(s603Mono, "apps/web2/src"), { recursive: true });
+      writeFileSync(
+        join(s603Mono, "dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            { id: "custom/no-ml", message: "No margin-left", level: "warn", declaration: { property: "margin-left" } },
+          ],
+        })
+      );
+      writeFileSync(
+        join(s603Mono, ".dsaf/waivers.json"),
+        JSON.stringify({
+          waivers: [
+            {
+              rule: "custom/no-ml",
+              files: ["apps/**"],
+              reason: "Legacy layout module pending token migration",
+              owner: "design-eng",
+              expires: "2099-12-31",
+            },
+          ],
+        })
+      );
+      writeFileSync(join(s603Mono, "apps/dsaf.config.json"), "{ invalid json");
+      writeFileSync(join(s603Mono, "apps/web/dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+      const s603Css = join(s603Mono, "apps/web/src/App.css");
+      writeFileSync(s603Css, ".a { outline: 2px solid currentColor; }\n");
+      writeFileSync(
+        join(s603Mono, "apps/web2/dsaf.config.json"),
+        JSON.stringify({
+          customRules: [
+            { id: "custom/no-ml", message: "No margin-left web2", level: "warn", declaration: { property: "margin-left" } },
+          ],
+        })
+      );
+      writeFileSync(join(s603Mono, "apps/web2/src/App.css"), ".a { margin-left: 8px; }\n");
+
+      const s603Check = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", join(s603Mono, "apps/web"), "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s603Check.status, 0, `S6-03 malformed ancestor dsaf.config.json must not exit 2: ${s603Check.stderr}`);
+      assert.deepEqual(
+        runHookStdin(
+          JSON.stringify({
+            hook_event_name: "PreToolUse",
+            cwd: join(s603Mono, "apps/web"),
+            tool_input: { file_path: s603Css, content: ".a { outline: 2px solid currentColor; }\n" },
+          }),
+          { gate: "pre-edit", tier: "all" }
+        ),
+        {},
+        "S6-03 malformed ancestor dsaf.config.json must not trigger pre-edit deny"
+      );
+      const s603Dedupe = spawnSync(
+        process.execPath,
+        [fileURLToPath(HOOK_MODULE_URL), "check", join(s603Mono, "apps/web2"), "--tier", "all", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(s603Dedupe.status, 0, `S6-03 overlapping ancestor/local custom rule exits 0: ${s603Dedupe.stderr}`);
+      const s603DedupeJson = JSON.parse(s603Dedupe.stdout);
+      assert.equal(s603DedupeJson.waived.some((f) => f.ruleId === "custom/no-ml"), true, "S6-03 deduped rule waives custom/no-ml");
+      syncCustomRules(null);
+
+      // S6-04: decodeSourceBytes rejects NUL in UTF-8 BOM / past 8 KiB and trims odd trailing byte on BOM-less UTF-16LE
+      assert.equal(
+        decodeSourceBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("abc\0def", "utf8")])),
+        null,
+        "S6-04: UTF-8 BOM buffer containing 0x00 returns null"
+      );
+      assert.equal(
+        decodeSourceBytes(Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0x00, 0x62])])),
+        null,
+        "S6-04: non-BOM buffer with 0x00 strictly past 8 KiB returns null"
+      );
+      assert.equal(
+        decodeSourceBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hello", "utf8")])),
+        "hello",
+        "S6-04 clean control: UTF-8 BOM without 0x00 decodes"
+      );
+      assert.equal(
+        decodeSourceBytes(Buffer.alloc(9000, 0x61)),
+        "a".repeat(9000),
+        "S6-04 clean control: >8 KiB ASCII without 0x00 decodes"
+      );
+      assert.equal(
+        decodeSourceBytes(Buffer.concat([Buffer.from("a{}", "utf16le"), Buffer.from([0x7a])])),
+        "a{}",
+        "S6-04: BOM-less UTF-16LE trims trailing odd byte"
+      );
+
+      // S6-05: multi-zero & decimal-zero widths (00, 00.00, .00) treated as invisible/zero-width
+      for (const [label, classes] of [
+        ["outline-00", "focus:outline-00"],
+        ["outline-00.00", "focus:outline-00.00"],
+        ["outline-.00", "focus:outline-.00"],
+        ["ring-00 alone", "focus:outline-none focus:ring-00"],
+        ["ring-00 kills ring-2", "focus:outline-none focus:ring-2 focus:ring-00"],
+        ["inset-ring-00 alone", "focus:outline-none focus:inset-ring-00"],
+        ["inset-ring-00 kills inset-ring-2", "focus:outline-none focus:inset-ring-2 focus:inset-ring-00"],
+        ["border-00 alone", "focus:outline-none focus:border-00"],
+        ["border-00 kills border-2", "focus:outline-none focus:border-2 focus:border-blue-500 focus:border-00"],
+        ["border-t-00 alone", "focus:outline-none focus:border-t-00"],
+        ["border-t-00 kills border-t-2", "focus:outline-none focus:border-t-2 focus:border-blue-500 focus:border-t-00"],
+      ]) {
+        assert.equal(analyzeTailwindOutline(classes).naked, true, `S6-05 failing (${label}): ${classes}`);
+        assert.equal(
+          scanUiContent(`<button className="${classes}">Go</button>`, "s605-bad.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ).length,
+          1,
+          `S6-05 failing JSX (${label})`
+        );
+      }
+      for (const zeroTok of ["focus:outline-00", "focus:outline-00.00", "focus:outline-.00", "focus:ring-00", "focus:inset-ring-00", "focus:border-00", "focus:border-t-00"]) {
+        assert.equal(isInvisibleTwFocusUtility(zeroTok), true, `S6-05 isInvisibleTwFocusUtility(${zeroTok})`);
+      }
+      for (const [label, classes] of [
+        ["outline-0.5", "focus:outline-0.5"],
+        ["outline-05", "focus:outline-05"],
+        ["ring-0.5", "focus:outline-none focus:ring-0.5"],
+        ["border-0.5", "focus:outline-none focus:border-0.5 focus:border-blue-500"],
+        ["border-t-0.5", "focus:outline-none focus:border-t-0.5 focus:border-blue-500"],
+      ]) {
+        assert.equal(analyzeTailwindOutline(classes).naked, false, `S6-05 clean (${label}): ${classes}`);
+        assert.deepEqual(
+          scanUiContent(`<button className="${classes}">Go</button>`, "s605-ok.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ),
+          [],
+          `S6-05 clean JSX (${label})`
+        );
+      }
+
+      // S6-06: nested-bracket alpha modifiers (e.g. /[theme(opacity[50])]) and zero-math alpha modifiers (/[calc(0%)])
+      for (const [label, classes] of [
+        ["shadow nested bracket", "focus:outline-none focus:shadow-[0_0_0_2px_#000]/[theme(opacity[50])]"],
+        ["box-shadow nested bracket", "focus:outline-none focus:[box-shadow:0_0_0_2px_#000]/[theme(opacity[50])]"],
+        ["ring nested bracket", "focus:outline-none focus:ring-2 focus:ring-blue-500/[theme(opacity[50])]"],
+        ["outline nested bracket", "focus:outline-2 focus:outline-blue-500/[theme(opacity[50])]"],
+      ]) {
+        assert.equal(analyzeTailwindOutline(classes).naked, false, `S6-06 clean (${label})`);
+        assert.deepEqual(
+          scanUiContent(`<button className="${classes}">Go</button>`, "s606-ok.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ),
+          [],
+          `S6-06 clean JSX (${label})`
+        );
+      }
+      for (const [label, classes] of [
+        ["transparent shadow + nested bracket alpha", "focus:outline-none focus:shadow-[0_0_0_2px_transparent]/[theme(opacity[50])]"],
+        ["shadow/[calc(0%)]", "focus:outline-none focus:shadow-[0_0_0_2px_#000]/[calc(0%)]"],
+        ["[box-shadow]/[calc(0%)]", "focus:outline-none focus:[box-shadow:0_0_0_2px_#000]/[calc(0%)]"],
+        ["ring/[calc(0%)] kills ring-2", "focus:outline-none focus:ring-2 focus:ring-blue-500/[calc(0%)]"],
+        ["outline/[calc(0%)]", "focus:outline-blue-500/[calc(0%)]"],
+        ["bg/[calc(0%)]", "focus:outline-none focus:bg-[#000]/[calc(0%)]"],
+      ]) {
+        assert.equal(analyzeTailwindOutline(classes).naked, true, `S6-06 failing (${label})`);
+        assert.equal(
+          scanUiContent(`<button className="${classes}">Go</button>`, "s606-bad.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ).length,
+          1,
+          `S6-06 failing JSX (${label})`
+        );
+      }
+
+      // S6-07: TW_VISIBLE_INDICATOR_CORE_RE & TW_ALT_FOCUS_SHADOW_CORE_RE support alpha-modified shadow utilities
+      for (const tok of [
+        "focus-within:shadow-[0_0_0_2px_#000]/50",
+        "focus-within:[box-shadow:0_0_0_2px_#000]/50",
+        "focus-within:shadow-md/50",
+      ]) {
+        assert.equal(isTwVisibleIndicatorTok(tok), true, `S6-07 clean isTwVisibleIndicatorTok(${tok})`);
+        assert.deepEqual(
+          scanUiContent(`<div className="${tok}"><input className="outline-none" /></div>`, "s607-ok.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ),
+          [],
+          `S6-07 clean JSX (${tok})`
+        );
+      }
+      assert.deepEqual(
+        scanUiContent('<button className="focus:outline-none focus:shadow-md/50">Go</button>', "s607-self-ok.tsx", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ),
+        [],
+        "S6-07 clean self shadow-md/50"
+      );
+      for (const tok of [
+        "focus-within:shadow-[0_0_0_2px_#000]/0",
+        "focus-within:[box-shadow:0_0_0_2px_transparent]/50",
+        "focus-within:shadow-md/0",
+        "focus-within:shadow-md/[calc(0%)]",
+      ]) {
+        assert.equal(isTwVisibleIndicatorTok(tok), false, `S6-07 failing isTwVisibleIndicatorTok(${tok})`);
+        assert.equal(
+          scanUiContent(`<div className="${tok}"><input className="outline-none" /></div>`, "s607-bad.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ).length,
+          1,
+          `S6-07 failing JSX (${tok})`
+        );
+      }
+      for (const tok of ["focus:shadow-md/0", "focus:shadow-md/[calc(0%)]"]) {
+        assert.equal(
+          scanUiContent(`<button className="focus:outline-none ${tok}">Go</button>`, "s607-self-bad.tsx", { tier: "floor" }).active.filter(
+            (f) => f.ruleId === "dsaf/no-outline-none-naked"
+          ).length,
+          1,
+          `S6-07 failing self (${tok})`
+        );
+      }
+
+      // S6-08: projectMdxAsAstro only treats lowercase HTML tags as MDX_VOID_TAGS / <code> raw text
+      for (const [label, mdx] of [
+        ["<Link> indented child", '<Link href="/docs">\n\n    <img src="/a.png" />\n</Link>\n'],
+        ["<Input> indented child", '<Input name="q">\n\n    <img src="/b.png" />\n</Input>\n'],
+        ["<Code> child", '<Code><img src="/c.png" /></Code>\n'],
+      ]) {
+        const proj = projectMdxAsAstro(mdx);
+        assert.equal(proj.length, mdx.length, `S6-08 offset preservation (${label})`);
+        assert.equal(
+          scanUiContent(mdx, "s608-bad.mdx", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/a11y-image-alt").length,
+          1,
+          `S6-08 failing (${label}): capitalized JSX component keeps children scanned`
+        );
+      }
+      for (const [label, mdx] of [
+        ["lowercase <link> void + indented code", '<link rel="stylesheet" href="/a.css">\n\n    <img src="/a.png" />\n'],
+        ["lowercase <input> void + indented code", '<input type="text" aria-label="q">\n\n    <img src="/b.png" />\n'],
+        ["lowercase <code>", '<code><img src="/c.png" /></code>\n'],
+      ]) {
+        assert.deepEqual(
+          scanUiContent(mdx, "s608-ok.mdx", { tier: "floor" }).active,
+          [],
+          `S6-08 clean control (${label})`
+        );
+      }
+
+      // S6-18: extractTwArbitraryBracket handles backslash escapes outside quotes inside [...]
+      assert.equal(extractTwArbitraryBracket("content-[a\\]b]"), "a\\]b", "S6-18: escaped ] outside quotes");
+      assert.equal(extractTwArbitraryBracket("[&[data-x=a\\]b]]:content-[a\\]b]"), "a\\]b", "S6-18: escaped ] in variant and utility");
+      assert.equal(extractTwArbitraryBracket("content-[a\\'b]"), "a\\'b", "S6-18: escaped quote outside quotes");
+      assert.equal(extractTwArbitraryBracket("bg-[a[b\\]c]d]"), "a[b\\]c]d", "S6-18: nested bracket with escaped ]");
+      assert.equal(extractTwArbitraryBracket("before:content-['a\\'\\]b']"), "'a\\'\\]b'", "S6-18: escaped quote & bracket inside quotes");
+
+      // S6-20: extractAtApplyStatements advances += 3 on \\\r\n inside quoted strings
+      const s620Css = '.a { content: "x\\\r\ny; @apply fake;"; @apply before:content-["p\\\r\nq;"] outline-none; }\n';
+      const s620Stmts = extractAtApplyStatements(s620Css);
+      assert.equal(s620Stmts.length, 1, "S6-20: CRLF escaped continuation keeps quotes intact");
+      assert.equal(s620Stmts[0].body, 'before:content-["p\\\r\nq;"] outline-none', "S6-20: full @apply body preserved across CRLF escape");
+      assert.equal(
+        scanUiContent(s620Css, "s620-bad.css", { tier: "floor" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "S6-20 failing: outline-none after CRLF escaped string detected"
+      );
+      assert.deepEqual(
+        scanUiContent('.a { @apply before:content-["p\\\r\nq;"] focus:ring-2 outline-none; }\n', "s620-ok.css", { tier: "floor" }).active,
+        [],
+        "S6-20 clean control: focus:ring-2 covers outline-none after CRLF escaped string"
       );
     }
 

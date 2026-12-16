@@ -1706,5 +1706,22 @@ function runHardeningR1SelfTest(scratch, {
     const s510Bad = scanAdoption(s510Dir, { applyGatePolicy: true, waivers: loadWaivers(s510Dir) });
     assert.equal(s510Bad.findings.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
     assert.equal(s510Bad.waivedFindings.length, 0);
+
+    // S6-03: audit-adoption.mjs imports collectWaiverCustomRules from ./ci-report.mjs and normalizes rule IDs
+    const adpSrc = readFileSync(selfScript, "utf8");
+    assert.match(adpSrc, /\bcollectWaiverCustomRules\b/, "S6-03: audit-adoption.mjs must use shared collectWaiverCustomRules");
+    assert.equal(/\baddCustomRulesFrom\b/.test(adpSrc), false, "S6-03: duplicate local addCustomRulesFrom removed");
+    write(
+      s503Mono,
+      "dsaf.config.json",
+      JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Logical margin.", level: "warn", declaration: { property: "margin-left" } }] })
+    );
+    write(
+      s503Mono,
+      ".dsaf/waivers.json",
+      JSON.stringify({ waivers: [{ rule: "CUSTOM/NO-ML", files: ["apps/web/**"], owner: "ui-team", reason: "Case-insensitive custom rule id" }] })
+    );
+    const s603Cli = spawnSync(process.execPath, [selfScript, join(s503Mono, "apps/web"), "--json"], { encoding: "utf8" });
+    assert.equal(s603Cli.status, 0, `S6-03: shared collectWaiverCustomRules must allow ancestor customRules waiver: ${s603Cli.stderr}`);
   }
 }

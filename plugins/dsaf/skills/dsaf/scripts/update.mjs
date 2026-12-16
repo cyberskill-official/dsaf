@@ -403,7 +403,7 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION) {
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_PIN_RE = /(?<![A-Za-z0-9_@./-])(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b)/g;
+const HOOK_PIN_RE = /(?<![A-Za-z0-9_@./-])(@cyberskill\/dsaf@)([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\\r?\n|\s)+hook\b)/g;
 function collectHookTargets(absTarget) {
   const items = [];
   for (const rel of [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json"]) {

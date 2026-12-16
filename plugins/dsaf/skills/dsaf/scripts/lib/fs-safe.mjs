@@ -218,3 +218,37 @@ export function writeFileAtomicSafe(absPath, contentOrWriter, opts = {}) {
     throw err;
   }
 }
+
+/**
+ * Decode source bytes. UTF-8 (BOM stripped, rejecting NUL bytes) and UTF-16 LE/BE (by BOM, or by NUL pattern when BOM-less)
+ * are decoded; other content with NUL bytes is binary and returns null.
+ */
+export function decodeSourceBytes(buf) {
+  if (!buf) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
+    return b.indexOf(0, 3) !== -1 ? null : b.subarray(3).toString("utf8");
+  }
+  const decodeUtf16Be = (s) => Buffer.from(s).swap16().toString("utf16le");
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
+    return b.subarray(2, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
+    return decodeUtf16Be(b.subarray(2, b.length - (b.length % 2)));
+  }
+  const head = b.subarray(0, 8192);
+  if (!head.includes(0)) {
+    return b.indexOf(0, head.length) !== -1 ? null : b.toString("utf8");
+  }
+  let evenNul = 0;
+  let oddNul = 0;
+  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
+  const half = head.length / 2;
+  if (oddNul > half * 0.6 && evenNul < half * 0.1) {
+    return b.subarray(0, b.length - (b.length % 2)).toString("utf16le");
+  }
+  if (evenNul > half * 0.6 && oddNul < half * 0.1) {
+    return decodeUtf16Be(b.subarray(0, b.length - (b.length % 2)));
+  }
+  return null;
+}

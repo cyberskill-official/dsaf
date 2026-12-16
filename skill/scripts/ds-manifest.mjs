@@ -1324,22 +1324,34 @@ export function auditComponentParity(rootDir, opts = {}) {
   const hasManifest =
     isSafeRegularFileWithinRoot(absRoot, rootReal, ".dsaf/ds-manifest.json") ||
     isSafeRegularFileWithinRoot(absRoot, rootReal, "_ds_manifest.json");
-  const designMdAbs = join(absRoot, "DESIGN.md");
   const designMdText = (() => {
-    if (!existsSync(designMdAbs)) return "";
     const rootReal = safeReal(absRoot);
-    const designReal = safeReal(designMdAbs);
-    if (!isWithinRootDir(rootReal, designReal)) return "";
-    if (typeof opts.readText === "function") {
-      const cached = opts.readText(designReal, 2_000_000);
-      if (cached !== undefined) {
-        if (typeof cached === "string" && (cached.includes("\u0000") || cached.charCodeAt(0) === 0xfffd)) {
-          return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
-        }
-        return typeof cached === "string" ? cached.replace(/^\uFEFF/, "") : cached ?? "";
+    for (const cand of ["DESIGN.md", "design.md"]) {
+      const designMdAbs = join(absRoot, cand);
+      if (!existsSync(designMdAbs)) continue;
+      let designReal;
+      try {
+        designReal = safeReal(designMdAbs);
+        if (!isWithinRootDir(rootReal, designReal) || !statSync(designReal).isFile()) continue;
+      } catch {
+        continue;
       }
+      if (typeof opts.readText === "function") {
+        const cached = opts.readText(designReal, 2_000_000);
+        if (cached === null) continue;
+        if (cached !== undefined) {
+          if (typeof cached === "string" && (cached.includes("\u0000") || cached.charCodeAt(0) === 0xfffd)) {
+            const raw = safeReadTextWithinRoot(absRoot, rootReal, cand, 2_000_000);
+            if (raw === null) continue;
+            return raw;
+          }
+          return typeof cached === "string" ? cached.replace(/^\uFEFF/, "") : "";
+        }
+      }
+      const raw = safeReadTextWithinRoot(absRoot, rootReal, cand, 2_000_000);
+      if (raw !== null) return raw;
     }
-    return safeReadTextWithinRoot(absRoot, rootReal, "DESIGN.md", 2_000_000) || "";
+    return "";
   })();
 
   const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

@@ -34,6 +34,7 @@ import { errorExitCode,
   assertGateProfile,
   applyCentralWaivers,
   applyGateProfile,
+  collectWaiverCustomRules,
   DEFAULT_GATE_PROFILE,
   detectVendoredFiles,
   EXIT_CODES_HELP,
@@ -57,7 +58,6 @@ import { errorExitCode,
   extractRealStyleBlocks,
   extractStyledAttrsStyleValueSpans,
   findBalancedDelimEndSimple,
-  findGitRoot,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
   findSvgBlockRanges,
@@ -96,7 +96,7 @@ import { errorExitCode,
   hardcodedColorExemption,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { startWorkers, workerCount } from "./worker-pool.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 
@@ -5089,10 +5089,9 @@ function findBalDelimCached(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.
       })();
       if (k + 4 <= limit && srcStr.startsWith("<!--", k) && isJsxPos) {
         const ce = srcStr.indexOf("-->", k + 4);
-        if (ce !== -1 && ce + 3 <= limit) {
-          k = ce + 2;
-          continue;
-        }
+        if (ce === -1 || ce + 3 > limit) return failAll();
+        k = ce + 2;
+        continue;
       }
       const je = skipJsxElementIfAllowed(srcStr, k, limit, lastSig, exprStart);
       if (je !== -1 && je <= limit) {
@@ -5584,7 +5583,9 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
 function extractAtThemeVars(cssText, facts) {
   const vars = new Set();
   const cleaned = maskCssQuotedStringsPreservingLines(
-    stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true })
+    maskCssUrlsPreservingLines(
+      stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true })
+    )
   );
   const re = /@theme(?:\s+(?:inline|static|reference|default))*\s*\{/gi;
   let match;
@@ -7679,7 +7680,7 @@ export function findProjectConfigFiles(startDir) {
   const out = { tailwind: [], postcss: [] };
   const chain = [];
   let gitRootFound = false;
-  for (let dir = startDir, i = 0; dir && i < 32; i++) {
+  for (let dir = resolve(startDir || "."), i = 0; dir && i < 32; i++) {
     chain.push(dir);
     if (existsSync(join(dir, ".git"))) {
       gitRootFound = true;
@@ -7731,15 +7732,152 @@ export function findProjectConfigFiles(startDir) {
   return out;
 }
 
+/** Advance `i` across a JS quote, template literal, or `${...}` brace depth; returns end index consumed or -1. */
+function stepJsStringOrTpl(str, i, st, limit = str.length) {
+  const ch = str[i];
+  const top = st.tplStack.length > 0 ? st.tplStack[st.tplStack.length - 1] : null;
+  if (top && top.type === "tpl") {
+    if (ch === "\\" && i + 1 < limit) return i + quotedEscLen(str, i, limit) - 1;
+    if (ch === "$" && i + 1 < limit && str[i + 1] === "{") {
+      st.tplStack.push({ type: "expr", depth: 1 });
+      return i + 1;
+    }
+    if (ch === "`") st.tplStack.pop();
+    return i;
+  }
+  if (st.quote) {
+    if (ch === "\\" && i + 1 < limit) return i + quotedEscLen(str, i, limit) - 1;
+    if (ch === st.quote || ch === "\n") st.quote = null;
+    return i;
+  }
+  if (ch === '"' || ch === "'") {
+    st.quote = ch;
+    return i;
+  }
+  if (ch === "`") {
+    st.tplStack.push({ type: "tpl" });
+    return i;
+  }
+  if (top && top.type === "expr") {
+    if (ch === "{") {
+      top.depth++;
+      return i;
+    }
+    if (ch === "}") {
+      top.depth--;
+      if (top.depth === 0) st.tplStack.pop();
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Mask JS regex literals (preserving lines/offsets and respecting division vs regex) in comment-stripped JS. */
+function maskJsRegexLiteralsPreservingLines(src) {
+  if (!src.includes("/")) return src;
+  const chars = src.split("");
+  const st = { quote: null, tplStack: [] };
+  let parenStack = [];
+  let lastSig = "";
+  let exprStart = 0;
+  const braceStack = [];
+  for (let i = 0; i < src.length; i++) {
+    const prevTop = st.tplStack.length > 0 ? st.tplStack[st.tplStack.length - 1] : null;
+    const wasInQuoteOrTplText = Boolean(st.quote || (prevTop && prevTop.type === "tpl"));
+    const consumed = stepJsStringOrTpl(src, i, st, src.length);
+    if (consumed !== -1) {
+      const c = src[i];
+      if (wasInQuoteOrTplText) {
+        const curTop = st.tplStack.length > 0 ? st.tplStack[st.tplStack.length - 1] : null;
+        if (!st.quote && (!curTop || curTop.type !== "tpl")) {
+          if (c === "`") lastSig = "`";
+          else if (c === "\n") lastSig = "";
+          else if (c === '"' || c === "'") lastSig = c;
+        }
+        if (prevTop?.type === "tpl" && c === "$" && i + 1 < src.length && src[i + 1] === "{") {
+          const newExpr = st.tplStack[st.tplStack.length - 1];
+          newExpr.restoreParenStack = parenStack;
+          newExpr.restoreExprStart = exprStart;
+          parenStack = [];
+          exprStart = i + 2;
+          lastSig = "{";
+        }
+      } else if (prevTop?.type === "expr") {
+        const curTop = st.tplStack.length > 0 ? st.tplStack[st.tplStack.length - 1] : null;
+        if (c === "{") {
+          braceStack.push({ restoreParenStack: parenStack, restoreExprStart: exprStart });
+          parenStack = [];
+          exprStart = i + 1;
+          lastSig = "{";
+        } else if (c === "}") {
+          if (!curTop || curTop.type === "tpl") {
+            parenStack = prevTop.restoreParenStack || [];
+            exprStart = prevTop.restoreExprStart ?? exprStart;
+          } else if (braceStack.length > 0) {
+            const bFrame = braceStack.pop();
+            parenStack = bFrame.restoreParenStack;
+            exprStart = bFrame.restoreExprStart;
+          }
+          lastSig = "}";
+        }
+      }
+      i = consumed;
+      continue;
+    }
+    const c = src[i];
+    if (c === "/") {
+      const reEnd = skipJsRegexInExpr(src, i, lastSig, exprStart, true, false);
+      if (reEnd !== -1) {
+        maskRangePreservingLines(chars, i, reEnd);
+        i = reEnd - 1;
+        lastSig = "/";
+        continue;
+      }
+      lastSig = "/";
+      continue;
+    }
+    if (c === "(") {
+      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(exprStart, i - 16), i)));
+      lastSig = "(";
+    } else if (c === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (c === "{") {
+      braceStack.push({ restoreParenStack: parenStack, restoreExprStart: exprStart });
+      parenStack = [];
+      exprStart = i + 1;
+      lastSig = "{";
+    } else if (c === "}") {
+      if (braceStack.length > 0) {
+        const bFrame = braceStack.pop();
+        parenStack = bFrame.restoreParenStack;
+        exprStart = bFrame.restoreExprStart;
+      }
+      lastSig = "}";
+    } else if (c === "=" && i + 1 < src.length && src[i + 1] === ">") {
+      lastSig = "=>";
+      i++;
+    } else if (!/\s/.test(c)) {
+      lastSig = c;
+    }
+  }
+  return chars.join("");
+}
+
+function unescapeTwConfigKey(rawKey) {
+  return String(rawKey).replace(/\\(?:\r\n|\n)|\\(.)/g, (_, ch) => ch ?? "");
+}
+
 /** Index of the brace or bracket closing the one at `open`, skipping strings and comments; -1 when unbalanced. */
 function matchJsBracket(src, open) {
   let depth = 0;
+  const st = { quote: null, tplStack: [] };
   for (let i = open; i < src.length; i++) {
-    const c = src[i];
-    if (c === '"' || c === "'" || c === "`") {
-      for (i++; i < src.length && src[i] !== c; i++) if (src[i] === "\\") i++;
+    const consumed = stepJsStringOrTpl(src, i, st, src.length);
+    if (consumed !== -1) {
+      i = consumed;
       continue;
     }
+    const c = src[i];
     if (c === "/" && src[i + 1] === "/") {
       while (i < src.length && src[i] !== "\n") i++;
       continue;
@@ -7752,8 +7890,10 @@ function matchJsBracket(src, open) {
     }
     if (c === "{" || c === "[") depth++;
     else if (c === "}" || c === "]") {
-      depth--;
-      if (depth === 0) return i;
+      if (st.tplStack.length === 0) {
+        depth--;
+        if (depth === 0) return i;
+      }
     }
   }
   return -1;
@@ -7764,12 +7904,14 @@ function splitJsObjectEntries(body) {
   const parts = [];
   let depth = 0;
   let start = 0;
+  const st = { quote: null, tplStack: [] };
   for (let i = 0; i < body.length; i++) {
-    const c = body[i];
-    if (c === '"' || c === "'" || c === "`") {
-      for (i++; i < body.length && body[i] !== c; i++) if (body[i] === "\\") i++;
+    const consumed = stepJsStringOrTpl(body, i, st, body.length);
+    if (consumed !== -1) {
+      i = consumed;
       continue;
     }
+    const c = body[i];
     if (c === "/" && body[i + 1] === "/") {
       while (i < body.length && body[i] !== "\n") i++;
       continue;
@@ -7781,7 +7923,7 @@ function splitJsObjectEntries(body) {
     }
     if (c === "{" || c === "[" || c === "(") depth++;
     else if (c === "}" || c === "]" || c === ")") depth--;
-    else if (c === "," && depth === 0) {
+    else if (c === "," && depth === 0 && st.tplStack.length === 0) {
       parts.push(body.slice(start, i));
       start = i + 1;
     }
@@ -7789,8 +7931,11 @@ function splitJsObjectEntries(body) {
   parts.push(body.slice(start));
   const entries = [];
   for (const part of parts) {
-    const m = /^\s*(?:\/\/[^\n]*\n\s*|\/\*[\s\S]*?\*\/\s*)*(?:(["'])((?:(?!\1).)+)\1|([A-Za-z_$][\w$-]*))\s*:\s*([\s\S]*?)\s*$/.exec(part);
-    if (m) entries.push({ key: m[2] ?? m[3], value: m[4] });
+    const m =
+      /^\s*(?:\/\/[^\n]*\n\s*|\/\*[\s\S]*?\*\/\s*)*(?:(["'])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\n])*)\1|(\d+(?:\.\d+)?|[A-Za-z_$][\w$-]*))\s*:\s*([\s\S]*?)\s*$/.exec(
+        part
+      );
+    if (m) entries.push({ key: m[1] ? unescapeTwConfigKey(m[2]) : m[3], value: m[4] });
   }
   return entries;
 }
@@ -7804,7 +7949,15 @@ function maskTwConfigStringsForSections(src) {
   if (strSpans.length === 0) return { scanSrc: src, strSpans };
   const chars = src.split("");
   for (const [a, b] of strSpans) {
-    if (!src.slice(a, b).includes("\n") && /^\s*:\s*\{/.test(src.slice(b, b + 64))) continue;
+    if (src[a] !== "`" && !src.slice(a, b).includes("\n")) {
+      let p = b;
+      while (p < src.length && /\s/.test(src[p])) p++;
+      if (src[p] === ":") {
+        p++;
+        while (p < src.length && /\s/.test(src[p])) p++;
+        if (src[p] === "{" && isValidJsObjKeyPos(src, a)) continue;
+      }
+    }
     maskRangePreservingLines(chars, a, b);
   }
   return { scanSrc: chars.join(""), strSpans };
@@ -7816,7 +7969,9 @@ function maskTwConfigStringsForSections(src) {
  * Values built from functions, variables or spreads are left out.
  */
 export function tailwindConfigScales(text, file = "tailwind.config") {
-  const src = stripCommentsPreservingLines(String(text || ""), { allowJsx: false });
+  const src = maskJsRegexLiteralsPreservingLines(
+    stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false })
+  );
   const { scanSrc, strSpans } = maskTwConfigStringsForSections(src);
   const out = { fontSizes: [], radii: [], spacing: [] };
   for (const [key, bucket] of [
@@ -7824,11 +7979,12 @@ export function tailwindConfigScales(text, file = "tailwind.config") {
     ["borderRadius", out.radii],
     ["spacing", out.spacing],
   ]) {
-    const re = new RegExp(String.raw`(?:^|[\s{,])["']?${key}["']?\s*:\s*\{`, "g");
+    const re = new RegExp(String.raw`(?:^|(?<=[\s{,]))(["']?)${key}\1\s*:\s*\{`, "g");
     let m;
     while ((m = re.exec(scanSrc))) {
       const open = m.index + m[0].length - 1;
       if (hasSortedSpanAt(strSpans, open)) continue;
+      if (!isValidJsObjKeyPos(src, m.index)) continue;
       const close = matchJsBracket(src, open);
       if (close < 0) break;
       for (const { key: name, value } of splitJsObjectEntries(src.slice(open + 1, close))) {
@@ -7944,7 +8100,8 @@ const TW_CONFIG_SECTION_PREFIXES = {
 // Object levels below a theme section that tailwindConfigVarUses reads entry by entry. A Tailwind theme nests two or
 // three levels (`colors.primary.DEFAULT`); anything deeper is read as one opaque value whose var() calls all count.
 const TW_CONFIG_MAX_NESTING = 8;
-const TW_CONFIG_ENTRY_KEY_RE = /\s*(?:(["'])((?:(?!\1)[^\n])+)\1|([A-Za-z_$][\w$-]*))\s*:\s*/y;
+const TW_CONFIG_ENTRY_KEY_RE =
+  /\s*(?:(["'])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\n])*)\1|(\d+(?:\.\d+)?|[A-Za-z_$][\w$-]*))\s*:\s*/y;
 
 /**
  * Custom properties a Tailwind config consumes (dsaf/semantic-orphan-var). An entry of a known `theme` section that maps a
@@ -7954,26 +8111,35 @@ const TW_CONFIG_ENTRY_KEY_RE = /\s*(?:(["'])((?:(?!\1)[^\n])+)\1|([A-Za-z_$][\w$
  * Each section is read in one pass without recursion; objects nested deeper than TW_CONFIG_MAX_NESTING count every var().
  */
 export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
-  const src = stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false });
+  const src = maskJsRegexLiteralsPreservingLines(
+    stripCommentsPreservingLines(String(text || ""), { filePath: "tailwind.config.js", allowJsx: false })
+  );
   const { scanSrc, strSpans } = maskTwConfigStringsForSections(src);
   const used = new Set();
   const spans = [];
-  const sectionRe = new RegExp(String.raw`(?:^|[\s{,])["']?(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})["']?\s*:\s*\{`, "g");
+  const sectionRe = new RegExp(
+    String.raw`(?:^|(?<=[\s{,]))(["']?)(${Object.keys(TW_CONFIG_SECTION_PREFIXES).join("|")})\1\s*:\s*\{`,
+    "g"
+  );
   const varNames = (s) => [...s.matchAll(VAR_CALL_RE)].map((m) => `--${m[1]}`);
   // Index of the comma or closing bracket that ends the entry starting at `from` (strings and nesting skipped).
   const entryEnd = (from, limit) => {
     let depth = 0;
+    const st = { quote: null, tplStack: [] };
     for (let i = from; i < limit; i++) {
-      const c = src[i];
-      if (c === '"' || c === "'" || c === "`") {
-        for (i++; i < limit && src[i] !== c; i++) if (src[i] === "\\") i++;
+      const consumed = stepJsStringOrTpl(src, i, st, limit);
+      if (consumed !== -1) {
+        i = consumed;
         continue;
       }
+      const c = src[i];
       if (c === "{" || c === "[" || c === "(") depth++;
       else if (c === "}" || c === "]" || c === ")") {
-        if (depth === 0) return i;
-        depth--;
-      } else if (c === "," && depth === 0) return i;
+        if (st.tplStack.length === 0) {
+          if (depth === 0) return i;
+          depth--;
+        }
+      } else if (c === "," && depth === 0 && st.tplStack.length === 0) return i;
     }
     return limit;
   };
@@ -7987,7 +8153,7 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
       const km = TW_CONFIG_ENTRY_KEY_RE.exec(src);
       let name = null;
       if (km && TW_CONFIG_ENTRY_KEY_RE.lastIndex <= close) {
-        const key = km[2] ?? km[3];
+        const key = km[1] ? unescapeTwConfigKey(km[2]) : km[3];
         name = key === "DEFAULT" ? path : path ? `${path}-${key}` : key;
         i = TW_CONFIG_ENTRY_KEY_RE.lastIndex;
       }
@@ -8020,10 +8186,11 @@ export function tailwindConfigVarUses(text, isUtilitySeen, colorPrefixes) {
   while ((m = sectionRe.exec(scanSrc))) {
     const open = m.index + m[0].length - 1;
     if (hasSortedSpanAt(strSpans, open)) continue;
+    if (!isValidJsObjKeyPos(src, m.index)) continue;
     const close = matchJsBracket(src, open);
     if (close < 0) break;
     spans.push([open, close]);
-    scanSection(open, close, TW_CONFIG_SECTION_PREFIXES[m[1]] || colorPrefixes);
+    scanSection(open, close, TW_CONFIG_SECTION_PREFIXES[m[2]] || colorPrefixes);
     sectionRe.lastIndex = close;
   }
   // Spans are disjoint and in order, as are the var() calls: one merged walk.
@@ -9132,7 +9299,20 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
   for (const cf of files) {
     const raw = readText(cf, 5_000_000);
     if (typeof raw !== "string") continue;
-    if (/@(?:plugin|config)\b/.test(raw)) return [];
+    const lower = cf.toLowerCase();
+    let commentStripped = null;
+    const getCommentStripped = () => {
+      if (commentStripped !== null) return commentStripped;
+      const scanSrc = lower.endsWith(".mdx") ? projectMdxAsAstro(raw) : raw;
+      commentStripped = stripCommentsPreservingLines(
+        scanSrc,
+        STYLE_SHEET_FILE_RE.test(lower)
+          ? { filePath: cf, allowJsx: false, isCssOnly: true }
+          : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: /\.(?:astro|mdx)$/.test(lower) }
+      );
+      return commentStripped;
+    };
+    if (/@(?:plugin|config)\b/.test(raw) && /@(?:plugin|config)\b/.test(getCommentStripped())) return [];
     if (raw.includes("@import")) {
       for (const m of raw.matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g)) {
         const spec = m[1];
@@ -9144,14 +9324,7 @@ function findTailwindThemeContractGaps({ themeVars, themeFacts, usedVars, seenUt
       for (const cls of cands.keys()) if (cls === m[1] || (m[2] && cls.startsWith(`${m[1]}-`))) defined.add(cls);
     }
     if (!quickRe.test(raw)) continue;
-    const lower = cf.toLowerCase();
-    const scanSrc = lower.endsWith(".mdx") ? projectMdxAsAstro(raw) : raw;
-    const text = stripCommentsPreservingLines(
-      scanSrc,
-      STYLE_SHEET_FILE_RE.test(lower)
-        ? { filePath: cf, allowJsx: false, isCssOnly: true }
-        : { filePath: cf, isMarkupSfc: /\.(?:html?|vue|svelte|astro|mdx)$/.test(lower), braceExprs: !/\.(?:html?|vue)$/.test(lower), mustacheExprs: lower.endsWith(".vue"), isAstro: /\.(?:astro|mdx)$/.test(lower) }
-    );
+    const text = getCommentStripped();
     for (const m of text.matchAll(defRe)) defined.add(m[1]);
     const fileHasApply = text.includes("@apply");
     let applyScanPos = 0;
@@ -9317,6 +9490,17 @@ export function scanTarget(targetPath, options = {}) {
   const scriptConsumerFiles = [];
   const demoFilesSkipped = [];
   const invalidTokenFiles = [];
+  const describeUnreadableTokenReason = (absPath, maxBytes) => {
+    try {
+      const fst = statSync(absPath);
+      if (!fst.isFile()) return "unreadable (not a regular file)";
+      if (fst.size > maxBytes) return `unreadable (exceeds ${maxBytes} byte limit)`;
+      if (decodeSourceBytes(readFileSync(absPath)) === null) return "binary-content (non-text NUL bytes)";
+      return "unreadable (text decode failed)";
+    } catch (readErr) {
+      return `unreadable (${readErr?.code || String(readErr?.message || readErr).slice(0, 80)})`;
+    }
+  };
   const ciFsGlobal = process.platform === "darwin" || process.platform === "win32";
   const safeReal = (p) => {
     try {
@@ -9425,6 +9609,8 @@ export function scanTarget(targetPath, options = {}) {
                   invalidTokenFiles.push({ path: rel, reason: `invalid-json (${String(parseErr.message).slice(0, 80)})` });
                 }
               }
+            } else {
+              invalidTokenFiles.push({ path: rel, reason: describeUnreadableTokenReason(full, 2_000_000) });
             }
           } catch (readErr) {
             invalidTokenFiles.push({ path: rel, reason: `unreadable (${readErr?.code || String(readErr?.message || readErr).slice(0, 80)})` });
@@ -9658,22 +9844,26 @@ export function scanTarget(targetPath, options = {}) {
   };
   for (const tfEntry of tokenJsonEntries.sort((a, b) => a.path.localeCompare(b.path, "en"))) {
     const tf = tfEntry.path;
+    const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
     try {
       const rawTokText = readText(tf, 5_000_000);
-      if (typeof rawTokText !== "string") continue;
+      if (typeof rawTokText !== "string") {
+        if (!invalidTokenFiles.some((x) => x.path === relTf)) {
+          invalidTokenFiles.push({ path: relTf, reason: describeUnreadableTokenReason(tf, 5_000_000) });
+        }
+        continue;
+      }
       const cleanTokText = rawTokText.replace(/^\uFEFF/, "");
       const json = JSON.parse(cleanTokText);
       if (!json || typeof json !== "object" || Array.isArray(json)) continue;
       const flat = flattenTokensFromExpanded(json, []);
       if (flat.length === 0 && !hasExtendsDirective(json)) {
         if (hasDtcgSyntaxHint(json)) {
-          const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
           dtcgKeyLineByFile.set(relTf, jsonKeyLineIndex(rawTokText));
           for (const iss of dtcgNameIssues(json)) dtcgNameIssueList.push({ ...iss, file: relTf });
         }
         continue;
       }
-      const relTf = (st.isDirectory() ? relative(resolved, tf) : basename(tf)).replace(/\\/g, "/");
       const modeTarget = (tfEntry.relForMode || relTf).replace(/\\/g, "/");
       const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
       const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
@@ -14115,44 +14305,7 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: realTargetRoot,
     });
-    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
-    const seenCr = new Set(waiverCustomRules.map((r) => r?.id).filter(Boolean));
-    const seenCfgDirs = new Set();
-    const ciPath = process.platform === "darwin" || process.platform === "win32";
-    const normCfgDir = (d) => (ciPath ? d.toLowerCase() : d);
-    const addCustomRulesFrom = (dir) => {
-      const key = normCfgDir(dir);
-      if (seenCfgDirs.has(key)) return;
-      seenCfgDirs.add(key);
-      let hasCfg = false;
-      try {
-        lstatSync(join(dir, "dsaf.config.json"));
-        hasCfg = true;
-      } catch (err) {
-        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") hasCfg = true;
-      }
-      if (!hasCfg) return;
-      const extraCfg = loadConfig(dir);
-      if (!Array.isArray(extraCfg?.customRules)) return;
-      for (const r of extraCfg.customRules) {
-        if (r?.id && !seenCr.has(r.id)) {
-          seenCr.add(r.id);
-          waiverCustomRules.push(r);
-        }
-      }
-    };
-    for (const startDir of [configTarget, realTargetRoot]) {
-      const gitRoot = findGitRoot(startDir);
-      if (gitRoot) {
-        const rootKey = normCfgDir(gitRoot);
-        for (let cur = resolve(startDir); ; cur = dirname(cur)) {
-          addCustomRulesFrom(cur);
-          if (normCfgDir(cur) === rootKey || dirname(cur) === cur) break;
-        }
-      } else {
-        addCustomRulesFrom(resolve(startDir));
-      }
-    }
+    const waiverCustomRules = collectWaiverCustomRules([configTarget, realTargetRoot], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     syncCustomRules(cfg);
     const waivers = loadWaivers(configTarget, waiverOpts) || (configTarget !== realTargetRoot ? loadWaivers(realTargetRoot, waiverOpts) : null);

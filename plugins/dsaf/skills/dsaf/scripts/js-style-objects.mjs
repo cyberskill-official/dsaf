@@ -149,7 +149,7 @@ function scanJs(src) {
       (lastSig === "" ||
         lastSig === "=>" ||
         lastSig === "control)" ||
-        /[(,=:[!&|?{};+\-*%~^]/.test(lastSig) ||
+        (lastSig.length === 1 && /[(,=:[!&|?{};+\-*%~^]/.test(lastSig)) ||
         /^(?:return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(lastWord))
     ) {
       const e = regexEnd(i);
@@ -230,6 +230,9 @@ function scanJs(src) {
     if (!/\s/.test(ch)) {
       if (ch === "=" && src[i + 1] === ">") {
         lastSig = "=>";
+        i++;
+      } else if ((ch === "+" || ch === "-") && src[i + 1] === ch) {
+        lastSig = ch + ch;
         i++;
       } else {
         lastSig = ch;
@@ -420,6 +423,22 @@ async function runSelfTest() {
   );
   assert.deepEqual(props('if (c) { color: "#ff0000", margin: 0 }'), [], "control statement block stays rejected");
   assert.deepEqual(props('const s = { background: `${/"/}`, color: "#ff0000", margin: 0 };'), ["color=#ff0000"]);
+  // S6-09: postfix ++ / -- divides instead of starting a regex, while unary + / - still allow regex
+  assert.deepEqual(
+    props('const x = [a++ / 2, { color: "#fff", margin: 0 }, b-- / 2];'),
+    ["color=#fff"],
+    "S6-09: postfix ++ / and -- / divide cleanly without swallowing style object"
+  );
+  assert.deepEqual(
+    props('const r = + /[{]/; const r2 = - /[{]/; const s = { color: "#123456", margin: 0 };'),
+    ["color=#123456"],
+    "S6-09: unary + /re/ and - /re/ still parse as regex"
+  );
+  assert.deepEqual(
+    props('const r = a + + /[{]/; const r2 = a+++/[{]/; const r3 = a---/[{]/; const s = { color: "#abcdef", margin: 0 };'),
+    ["color=#abcdef"],
+    "S6-09: spaced + + and postfix ++ followed by binary + / -- followed by binary - still allow regex"
+  );
   console.log("JS_STYLE_OBJECTS_SELF_TEST_PASSED");
 }
 

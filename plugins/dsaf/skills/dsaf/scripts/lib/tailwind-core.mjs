@@ -13,11 +13,11 @@ export function extractTwArbitraryBracket(tok) {
   let lastColon = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
     if (q) {
-      if (ch === "\\" && i + 1 < s.length) {
-        i++;
-        continue;
-      }
       if (ch === q) q = null;
       continue;
     }
@@ -38,11 +38,11 @@ export function extractTwArbitraryBracket(tok) {
   let bq = null;
   for (let i = openIdx; i < base.length; i++) {
     const ch = base[i];
+    if (ch === "\\" && i + 1 < base.length) {
+      i++;
+      continue;
+    }
     if (bq) {
-      if (ch === "\\" && i + 1 < base.length) {
-        i++;
-        continue;
-      }
       if (ch === bq) bq = null;
       continue;
     }

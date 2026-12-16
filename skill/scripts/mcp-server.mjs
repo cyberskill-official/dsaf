@@ -363,7 +363,7 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
   const reqMaxFileSize = optNonNegInt(args, "maxFileSize");
   const reqFailOnUnanalysed = optBoolOptional(args, "failOnUnanalysed");
   const reqGateVendored = optBoolOptional(args, "gateVendored");
-  const [{ assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
+  const [{ assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet }, { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources }, { syncCustomRules }] = await Promise.all([
     import("./ci-report.mjs"),
     import("./config.mjs"),
     import("./custom-rules.mjs"),
@@ -400,19 +400,7 @@ async function resolveMcpGatePolicy(absTarget, args, { allowNonDir = false, scop
       });
     }
     syncCustomRules(cfg ?? null);
-    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
-    if (lookupDir !== cfgDir) {
-      const fbCfg = loadConfig(cfgDir);
-      if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
-        const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
-        for (const r of fbCfg.customRules) {
-          if (r?.id && !seenCr.has(r.id)) {
-            seenCr.add(r.id);
-            waiverCustomRules.push(r);
-          }
-        }
-      }
-    }
+    const waiverCustomRules = collectWaiverCustomRules([lookupDir, cfgDir], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : cfg ? { config: cfg } : undefined;
     try {
       waivers = loadWaivers(lookupDir, waiverOpts) || (lookupDir !== cfgDir ? loadWaivers(cfgDir, waiverOpts) : null);
@@ -1419,6 +1407,15 @@ export function createFrameReader(onMessage, onError) {
   let discardLineMayBeCoreHeader = false;
 
   const isBoundaryByte = (b) => b === 0x0d || b === 0x0a || b === 0x7d || b === 0x5d;
+  const peekJsonStart = (b) => {
+    let idx = 0;
+    while (idx < b.length && (b[idx] === 0x20 || b[idx] === 0x09)) idx++;
+    if (idx + 2 < b.length && b[idx] === 0xef && b[idx + 1] === 0xbb && b[idx + 2] === 0xbf) {
+      idx += 3;
+      while (idx < b.length && (b[idx] === 0x20 || b[idx] === 0x09)) idx++;
+    }
+    return { idx, byte: idx < b.length ? b[idx] : null };
+  };
   const resetArrayDiscard = () => {
     discardingOversizedArray = false;
     arrayStack = [];
@@ -1679,7 +1676,7 @@ export function createFrameReader(onMessage, onError) {
       const lineEnd = isCompleteLine ? nlIdx : bound;
       const lineSlice = buffer.subarray(pos, lineEnd);
       const lineStr = lineSlice.toString("latin1").replace(/\r$/, "");
-      const trimmedStart = lineStr.replace(/^[ \t]+/, "");
+      const trimmedStart = lineStr.replace(/^(?:[ \t]|\xef\xbb\xbf)+/, "");
       if (pos > 0 && (trimmedStart[0] === "{" || trimmedStart[0] === "[")) {
         return { stopped: true, nextOffset: pos, reason: "json" };
       }
@@ -1860,7 +1857,7 @@ export function createFrameReader(onMessage, onError) {
           const lineSlice = buf.subarray(pos, nlIdx === -1 ? buf.length : nlIdx);
           const rawLineNoNl = lineSlice.toString("latin1");
           const lineStr = rawLineNoNl.replace(/\r$/, "");
-          const trimmedStart = lineStr.trimStart();
+          const trimmedStart = lineStr.replace(/^(?:[ \t]|\xef\xbb\xbf)+/, "");
           if (
             tentativeNdjsonHeaderDiscard &&
             !discardLineHasColon &&
@@ -2038,9 +2035,7 @@ export function createFrameReader(onMessage, onError) {
         }
       }
 
-      let peek = 0;
-      while (peek < buf.length && (buf[peek] === 0x20 || buf[peek] === 0x09)) peek++;
-      const firstByte = peek < buf.length ? buf[peek] : null;
+      const { idx: peek, byte: firstByte } = peekJsonStart(buf);
       if (firstByte === 0x7b || firstByte === 0x5b) {
         const firstNl = buf.indexOf("\n");
         if (firstNl === -1) {
@@ -2083,7 +2078,7 @@ export function createFrameReader(onMessage, onError) {
           else throw err;
           continue;
         }
-        const line = buf.subarray(0, firstNl).toString("utf8").trim();
+        const line = buf.subarray(0, firstNl).toString("utf8").trim().replace(/^\uFEFF/, "");
         buf = buf.subarray(firstNl + 1);
         resyncAtBoundary = true;
         if (awaitingHeaderResync || !line) continue;
@@ -2111,7 +2106,7 @@ export function createFrameReader(onMessage, onError) {
         const headerPreview = buf.subarray(0, MAX_HEADER_BYTES + 1).toString("utf8");
         const blockText = buf.subarray(0, Math.min(hdrEnd, MAX_FRAME_BYTES)).toString("utf8").replace(/\r/g, "");
         const hasCoreHeaderInBlock = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(blockText);
-        const hasJsonLineInBlock = /(?:^|\n)[ \t]*[\[{]/.test(blockText);
+        const hasJsonLineInBlock = /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(blockText);
         const firstNlOversize = buf.indexOf(0x0a);
         const hasOversizedFirstHeaderLine =
           firstNlOversize > MAX_HEADER_BYTES &&
@@ -2152,7 +2147,7 @@ export function createFrameReader(onMessage, onError) {
       if (!hasSep && buf.length > MAX_HEADER_BYTES) {
         const oversizePreview = buf.subarray(0, MAX_HEADER_BYTES + 1).toString("utf8");
         const bufTextForJson = buf.subarray(0, Math.min(buf.length, MAX_FRAME_BYTES)).toString("utf8").replace(/\r/g, "");
-        const hasJsonLine = /(?:^|\n)[ \t]*[\[{]/.test(bufTextForJson);
+        const hasJsonLine = /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(bufTextForJson);
         const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(head);
         const hasCoreHeader = startsWithCoreHeader || /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(bufTextForJson);
         const firstNlPreview = buf.indexOf(0x0a);
@@ -2183,7 +2178,7 @@ export function createFrameReader(onMessage, onError) {
           ? buf.subarray(0, Math.min(buf.length, MAX_HEADER_BYTES)).toString("utf8")
           : "";
       const headerSliceNorm = headerSlice.replace(/\r/g, "");
-      const hasPartialJsonLine = !hasSep && /(?:^|\n)[ \t]*[\[{]/.test(headerSliceNorm);
+      const hasPartialJsonLine = !hasSep && /(?:^|\n)[ \t]*\uFEFF?[ \t]*[\[{]/.test(headerSliceNorm);
       const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(head);
       const hasPartialCoreHeader = !hasSep && /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(headerSliceNorm);
       const hasPartialHeader =
@@ -2198,7 +2193,7 @@ export function createFrameReader(onMessage, onError) {
       let isHeaderBlockWithSep = false;
       if (hasSep && hdrEnd <= MAX_HEADER_BYTES) {
         const hdrLines = headerSlice.split("\n").map((l) => l.replace(/\r$/, ""));
-        const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*[\[{]/.test(l));
+        const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*\uFEFF?[ \t]*[\[{]/.test(l));
         if (!hasJsonBodyLine) {
           if (detectedMode === "content-length") {
             isHeaderBlockWithSep = true;
@@ -2248,7 +2243,7 @@ export function createFrameReader(onMessage, onError) {
           else throw err;
           continue;
         }
-        const badLine = buf.subarray(0, firstNl).toString("utf8").trim();
+        const badLine = buf.subarray(0, firstNl).toString("utf8").trim().replace(/^\uFEFF/, "");
         buf = buf.subarray(firstNl + 1);
         resyncAtBoundary = true;
         if (awaitingHeaderResync || !badLine) continue;
@@ -2313,7 +2308,7 @@ export function createFrameReader(onMessage, onError) {
         pendingBodyNeed = totalNeed;
         break;
       }
-      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8");
+      const bodyStr = buf.subarray(hdrEnd + sepLen, totalNeed).toString("utf8").replace(/^\uFEFF/, "");
       buf = buf.subarray(totalNeed);
       let parsedBody;
       try {
@@ -2342,7 +2337,7 @@ export function createFrameReader(onMessage, onError) {
       buf = Buffer.alloc(0);
       return;
     }
-    const firstByte = buf[0];
+    const { byte: firstByte } = peekJsonStart(buf);
     if (detectedMode !== "content-length" && (firstByte === 0x7b || firstByte === 0x5b) && !buf.includes(0x0a)) {
       if (buf.length > MAX_FRAME_BYTES) {
         buf = Buffer.alloc(0);
@@ -2351,7 +2346,7 @@ export function createFrameReader(onMessage, onError) {
         else throw err;
         return;
       }
-      const line = buf.toString("utf8").trim();
+      const line = buf.toString("utf8").trim().replace(/^\uFEFF/, "");
       buf = Buffer.alloc(0);
       if (!line) return;
       if (!detectedMode) detectedMode = "ndjson";

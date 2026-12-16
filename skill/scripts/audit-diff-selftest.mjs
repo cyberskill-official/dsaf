@@ -1267,6 +1267,40 @@ export function runSelfTest({
         const bomBadCli = spawnSync(process.execPath, [r1DiffSelf, "--baseline", bomBroken, "--current", bomCur], { encoding: "utf8" });
         assert.equal(bomBadCli.status, 2, "C5-01 control: malformed BOM JSON must still exit 2");
       }
+
+      // C6-04: buildV2Records decodes UTF-16LE CRLF sources cleanly and skips binary sources safely
+      {
+        const c604Dir = join(d6Tmp, "c604-utf16");
+        mkdirSync(c604Dir, { recursive: true });
+        const cssBody = ".hero {\n  width: 100vw; color: #ff0000;\n}\n";
+        const u8Css = join(c604Dir, "style.css");
+        const u16Css = join(c604Dir, "style-u16.css");
+        const binCss = join(c604Dir, "bin.css");
+        writeFileSync(u8Css, cssBody, "utf8");
+        writeFileSync(u16Css, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(cssBody.replace(/\n/g, "\r\n"), "utf16le")]));
+        writeFileSync(binCss, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+
+        const u8Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style.css", line: 2, column: 3 }], c604Dir);
+        const u16Rec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }], c604Dir);
+        assert.equal(u16Rec[0].snippetHash, u8Rec[0].snippetHash, "C6-04: UTF-16LE CRLF snippetHash must match UTF-8 LF");
+        assert.equal(u16Rec[0].preciseHash, u8Rec[0].preciseHash, "C6-04: UTF-16LE CRLF preciseHash must match UTF-8 LF");
+
+        const basePath = join(c604Dir, "baseline-u16.json");
+        writeFindingBaseline({ findings: [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 2, column: 3 }] }, basePath, { repoRoot: c604Dir });
+        writeFileSync(u16Css, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`/* shifted */\r\n${cssBody.replace(/\n/g, "\r\n")}`, "utf16le")]));
+        const loadedBase = readJsonFileStrict(basePath);
+        const diffShifted = diffFindingsAgainstBaseline(
+          [{ ruleId: "dsaf/no-100vw", tier: "floor", file: "style-u16.css", line: 3, column: 3 }],
+          loadedBase,
+          { repoRoot: c604Dir }
+        );
+        assert.equal(diffShifted.newCount, 0, "C6-04: line-shifted UTF-16LE CRLF finding must match baseline");
+        assert.equal(diffShifted.baselinedCount, 1);
+
+        const binRec = buildV2Records([{ ruleId: "dsaf/no-100vw", tier: "floor", file: "bin.css", line: 1, value: "100vw" }], c604Dir);
+        assert.equal(binRec.length, 1, "C6-04: binary source must fall back safely without throwing");
+        assert.ok(binRec[0].snippetHash, "C6-04: binary source fallback still produces finding key");
+      }
     }
   } finally {
     rmSync(d6Tmp, { recursive: true, force: true });

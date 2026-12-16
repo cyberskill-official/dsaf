@@ -2100,6 +2100,136 @@ export async function runMcpSelfTest({
       assert.equal(staleBom.length, 1, "R5-18: findStaleMcpConfigs must parse UTF-8 BOM .codex/mcp.json");
     }
 
+    // R6-01: resolveMcpGatePolicy uses collectWaiverCustomRules for monorepo root + scoped subpackage customRules
+    {
+      const r601Repo = join(scratch, "r601-monorepo");
+      mkdirSync(join(r601Repo, ".git"), { recursive: true });
+      mkdirSync(join(r601Repo, ".dsaf"), { recursive: true });
+      mkdirSync(join(r601Repo, "packages/web/src"), { recursive: true });
+      mkdirSync(join(r601Repo, "packages/web/.dsaf"), { recursive: true });
+      writeFileSync(
+        join(r601Repo, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", level: "warn", declaration: { property: "margin-left" }, message: "No ml" }] }),
+        "utf8"
+      );
+      writeFileSync(join(r601Repo, "alt.config.json"), JSON.stringify({ ignores: ["dist/**"] }), "utf8");
+      writeFileSync(
+        join(r601Repo, "packages/web/dsaf.config.json"),
+        JSON.stringify({
+          ignores: ["dist/**"],
+          customRules: [{ id: "custom/sub-rule", level: "warn", declaration: { property: "border-radius" }, message: "No radius" }],
+        }),
+        "utf8"
+      );
+      writeFileSync(join(r601Repo, "packages/web/src/a.css"), ".a { margin-left: 4px; }\n", "utf8");
+      writeFileSync(
+        join(r601Repo, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["packages/web/**"], owner: "eng", reason: "Monorepo root custom rule waiver" }] }),
+        "utf8"
+      );
+      for (const [toolName, extraArgs] of [
+        ["dsaf_tokens", {}],
+        ["dsaf_hook_check", {}],
+        ["dsaf_audit", {}],
+        ["dsaf_fix_preview", {}],
+        ["dsaf_adoption", {}],
+      ]) {
+        const res = await dispatch({
+          jsonrpc: "2.0",
+          id: 8060,
+          method: "tools/call",
+          params: { name: toolName, arguments: { target: join(r601Repo, "packages/web"), ...extraArgs } },
+        });
+        assert.equal(res.result.isError, false, `R6-01: ${toolName} on monorepo subpackage must inherit root customRules: ${res.result.content[0].text}`);
+      }
+
+      // Scoped configPath (alt.config.json without customRules) still validates subpackage waivers using subpackage customRules
+      writeFileSync(
+        join(r601Repo, "packages/web/.dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/sub-rule", files: ["src/**"], owner: "eng", reason: "Subpackage custom rule waiver" }] }),
+        "utf8"
+      );
+      const scopedAltRes = await dispatch({
+        jsonrpc: "2.0",
+        id: 8061,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: r601Repo, scope: "packages/web", configPath: "alt.config.json" } },
+      });
+      assert.equal(
+        scopedAltRes.result.isError,
+        false,
+        `R6-01: dsaf_tokens with scope + explicit configPath must collect subpackage customRules: ${scopedAltRes.result.content[0].text}`
+      );
+
+      // Control: undeclared custom rule in subpackage waiver still fails
+      writeFileSync(
+        join(r601Repo, "packages/web/.dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "custom/unknown-r601", files: ["src/**"], owner: "eng", reason: "Undeclared rule control" }] }),
+        "utf8"
+      );
+      const unknownCtrl = await dispatch({
+        jsonrpc: "2.0",
+        id: 8062,
+        method: "tools/call",
+        params: { name: "dsaf_tokens", arguments: { target: join(r601Repo, "packages/web") } },
+      });
+      assert.equal(unknownCtrl.result.isError, true, "R6-01 control: unknown custom rule must still reject");
+      assert.match(unknownCtrl.result.content[0].text, /unknown rule id "custom\/unknown-r601"/i);
+    }
+
+    // R6-19: createFrameReader strips UTF-8 BOM from Content-Length bodies and handles >16KB chunked BOM-prefixed NDJSON
+    {
+      const bomMsgs = [];
+      const bomErrs = [];
+      const bomReader = createFrameReader(
+        (msg, mode) => bomMsgs.push({ msg, mode }),
+        (err, mode) => bomErrs.push({ err, mode })
+      );
+
+      // 1. Content-Length body with UTF-8 BOM
+      const clPayload = Buffer.from(`\uFEFF${JSON.stringify({ jsonrpc: "2.0", id: 9001, method: "ping" })}`, "utf8");
+      bomReader(Buffer.concat([Buffer.from(`Content-Length: ${clPayload.length}\r\n\r\n`, "utf8"), clPayload]));
+      assert.equal(bomErrs.length, 0, `R6-19 Content-Length BOM unexpected errors: ${bomErrs.map((e) => e.err.message).join("; ")}`);
+      assert.equal(bomMsgs.length, 1);
+      assert.equal(bomMsgs[0].mode, "content-length");
+      assert.equal(bomMsgs[0].msg.id, 9001);
+
+      // 2. Chunked NDJSON > 16 KiB starting with UTF-8 BOM
+      bomMsgs.length = 0;
+      const ndReader = createFrameReader(
+        (msg, mode) => bomMsgs.push({ msg, mode }),
+        (err, mode) => bomErrs.push({ err, mode })
+      );
+      ndReader(Buffer.from(`\uFEFF{"jsonrpc":"2.0","id":9002,"method":"ping","params":{"pad":"${"a".repeat(64)}`, "utf8"));
+      ndReader(Buffer.from("b".repeat(20_000), "utf8"));
+      ndReader(Buffer.from('"}}\n', "utf8"));
+      assert.equal(bomErrs.length, 0, `R6-19 chunked BOM NDJSON unexpected errors: ${bomErrs.map((e) => e.err.message).join("; ")}`);
+      assert.equal(bomMsgs.length, 1);
+      assert.equal(bomMsgs[0].mode, "ndjson");
+      assert.equal(bomMsgs[0].msg.id, 9002);
+      assert.equal(bomMsgs[0].msg.params.pad.length, 20_064);
+
+      // 3. Split BOM across chunks + flush without trailing newline
+      bomMsgs.length = 0;
+      ndReader(Buffer.from([0xef, 0xbb]));
+      ndReader(Buffer.from([0xbf, 0x7b]));
+      ndReader(Buffer.from(`"jsonrpc":"2.0","id":9003,"method":"ping","params":{"pad":"${"c".repeat(18_000)}"}}`, "utf8"));
+      ndReader.flush();
+      assert.equal(bomErrs.length, 0, `R6-19 split-BOM flush unexpected errors: ${bomErrs.map((e) => e.err.message).join("; ")}`);
+      assert.equal(bomMsgs.length, 1);
+      assert.equal(bomMsgs[0].mode, "ndjson");
+      assert.equal(bomMsgs[0].msg.id, 9003);
+
+      // 4. Control: BOM-prefixed non-JSON garbage > 16 KiB without newline still fails MAX_HEADER_BYTES
+      const badReader = createFrameReader(
+        () => {},
+        (err, mode) => bomErrs.push({ err, mode })
+      );
+      badReader(Buffer.from(`\uFEFFnot-json-${"x".repeat(20_000)}`, "utf8"));
+      assert.equal(bomErrs.length, 1, "R6-19 control: oversized BOM non-JSON must still emit error");
+      assert.match(bomErrs[0].err.message, /Oversized malformed frame before delimiter/);
+    }
+
     console.log("DSAF_MCP_SELF_TEST_PASSED (16 tools + lazy-load + dense + queued Content-Length & NDJSON framing + mcp install)");
     return 0;
   } finally {

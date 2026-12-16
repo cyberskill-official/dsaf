@@ -27,6 +27,7 @@ import { replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import {
   applyCentralWaivers,
   applyIgnores,
+  collectWaiverCustomRules,
   errorExitCode,
   loadWaivers,
   matchStarWildcard,
@@ -840,13 +841,15 @@ export function projectMdxAsAstro(raw) {
         i++;
         continue;
       }
-      const name = (tm[2] || "").toLowerCase();
+      const rawName = tm[2] || "";
+      const isLowerTag = /^[a-z]/.test(rawName);
+      const name = rawName.toLowerCase();
       const closing = tm[1] === "/";
-      const selfClosing = /\/\s*>$/.test(s.slice(i, e)) || MDX_VOID_TAGS.has(name);
+      const selfClosing = /\/\s*>$/.test(s.slice(i, e)) || (isLowerTag && MDX_VOID_TAGS.has(name));
       if (closing) depth = Math.max(0, depth - 1);
       else if (!selfClosing) depth++;
       i = e;
-      if (name === "code" && !closing && !selfClosing) {
+      if (isLowerTag && name === "code" && !closing && !selfClosing) {
         const cm = /<\/code\s*>/i.exec(s.slice(i));
         if (cm) {
           fill(i, i + cm.index);
@@ -866,17 +869,19 @@ const cmpPath = (a, b) => (a < b ? -1 : a > b ? 1 : 0); // code-point order: ide
  * other content with NUL bytes is binary and returns null.
  */
 export function decodeSourceBytes(buf) {
-  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.toString("utf8", 3);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.indexOf(0, 3) !== -1 ? null : buf.toString("utf8", 3);
+  }
   const be = (b) => Buffer.from(b).swap16().toString("utf16le");
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.toString("utf16le", 2);
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return be(buf.subarray(2, buf.length - (buf.length % 2)));
   const head = buf.subarray(0, 8192);
-  if (!head.includes(0)) return buf.toString("utf8");
+  if (!head.includes(0)) return buf.indexOf(0, head.length) !== -1 ? null : buf.toString("utf8");
   let evenNul = 0;
   let oddNul = 0;
   for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
   const half = head.length / 2;
-  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.toString("utf16le");
+  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.subarray(0, buf.length - (buf.length % 2)).toString("utf16le");
   if (evenNul > half * 0.6 && oddNul < half * 0.1) return be(buf.subarray(0, buf.length - (buf.length % 2)));
   return null;
 }
@@ -1220,7 +1225,7 @@ export function extractCssRuleBlocks(cleanedCss) {
   while (idx < cleanedCss.length) {
     const ch = cleanedCss[idx];
     if (quote) {
-      if (ch === "\\" && idx + 1 < cleanedCss.length) idx++;
+      if (ch === "\\" && idx + 1 < cleanedCss.length) idx += quotedEscLen(cleanedCss, idx, cleanedCss.length) - 1;
       else if (ch === quote || ch === "\n") quote = null;
       idx++;
       continue;
@@ -2488,7 +2493,7 @@ export function extractAtApplyStatements(cssStr) {
     const ch = s[i];
     if (quote) {
       if (ch === "\\" && i + 1 < s.length) {
-        i += 2;
+        i += quotedEscLen(s, i, s.length);
         continue;
       }
       if (ch === quote || ch === "\n") quote = null;
@@ -2573,7 +2578,7 @@ export function extractAtApplyStatements(cssStr) {
           const kc = s[k];
           if (sq) {
             if (kc === "\\" && k + 1 < s.length) {
-              k += 2;
+              k += quotedEscLen(s, k, s.length);
               continue;
             }
             if (kc === sq || kc === "\n") sq = null;
@@ -3511,11 +3516,12 @@ export const TW_TRANS_ALL_CORE = `(?:transition-all|transition-\\[[^\\]\\s\`;]*?
 export const TW_VW_CORE = `(?:(?:(?:min-|max-)?w|size)-screen(?![a-zA-Z0-9_-])|(?:min-|max-)?(?:w|size)-\\[[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100(?:\\.0+)?vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\]|\\[(?:min-|max-)?(?:width|inline-size):[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100(?:\\.0+)?vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\])`;
 const TW_SHADOW_ALPHA_MOD = `(?:\\/(?:(?:\\d+(?:\\.\\d+)?|\\.\\d+)%?|${TW_VAL_BRACKET}))?`;
 const TW_SHADOW_VIS_BODY = `(?:shadow-${TW_NESTED_BRACKET}|\\[box-shadow:${TW_VAL_BRACKET_INNER}\\])${TW_SHADOW_ALPHA_MOD}`;
+const TW_ZERO_NUM_SRC = "(?:0+(?:\\.0+)?|\\.0+)";
 const TW_ZERO_LEN_OR_NONE = `(?:(?:length|color):)?(?:${ZERO_CSS_LEN_SRC}|none|hidden|transparent)`;
-const TW_INV_BORDER_SIDE_RE = new RegExp(`^border-(?:t|r|b|l|x|y|s|e)-(?:0|none|hidden|transparent|\\[${TW_ZERO_LEN_OR_NONE}\\])$`, "i");
+const TW_INV_BORDER_SIDE_RE = new RegExp(`^border-(?:t|r|b|l|x|y|s|e)-(?:${TW_ZERO_NUM_SRC}|none|hidden|transparent|\\[${TW_ZERO_LEN_OR_NONE}\\])$`, "i");
 const TW_INV_ARBITRARY_ZERO_RE = new RegExp(`^(?:(?:inset-)?ring|border|outline)-\\[${TW_ZERO_LEN_OR_NONE}\\]$`, "i");
-const TW_ZERO_ALPHA_MOD = "(?:\\/(?:(?:0+(?:\\.0+)?|\\.0+)%?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\]))";
-const TW_OUTLINE_REM_BODY = `(?:outline-(?:none|0|hidden|transparent|opacity-(?:0+(?:\\.0+)?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\])|${TW_NESTED_BRACKET}${TW_ZERO_ALPHA_MOD}?|(?!offset-)[^\\s"'\`;/]+${TW_ZERO_ALPHA_MOD})|\\[outline(?:-(?:style|width|color))?:(?:${TW_ZERO_LEN_OR_NONE}|${TW_VAL_BRACKET_INNER})\\])`;
+const TW_ZERO_ALPHA_MOD = `(?:\\/(?:${TW_ZERO_NUM_SRC}%?|${TW_VAL_BRACKET}))`;
+const TW_OUTLINE_REM_BODY = `(?:outline-(?:none|${TW_ZERO_NUM_SRC}|hidden|transparent|opacity-(?:${TW_ZERO_NUM_SRC}|\\[${TW_ZERO_NUM_SRC}%?\\])|${TW_NESTED_BRACKET}${TW_ZERO_ALPHA_MOD}?|(?!offset-)[^\\s"'\`;/]+${TW_ZERO_ALPHA_MOD})|\\[outline(?:-(?:style|width|color))?:(?:${TW_ZERO_LEN_OR_NONE}|${TW_VAL_BRACKET_INNER})\\]${TW_ZERO_ALPHA_MOD}?)`;
 const TW_VAL_CHAR = `(?:[a-zA-Z0-9_/.#%-]|${TW_VAL_BRACKET}|\\([^\\s"'\`;)]+\\))+`;
 const TW_ARB_BORDER_SIDE =
   "(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?";
@@ -3621,11 +3627,11 @@ const BORDER_SIDE_WORD_MAP = {
   e: "e",
 };
 const TW_BORDER_VIS_BODY =
-  `(?:border(?![a-zA-Z0-9_-])|border-(?!none\\b|0\\b|transparent\\b|hidden\\b|collapse\\b|separate\\b|spacing-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[border${TW_ARB_BORDER_SIDE}(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
+  `(?:border(?![a-zA-Z0-9_-])|border-(?!none\\b|${TW_ZERO_NUM_SRC}(?![0-9.])\\b|transparent\\b|hidden\\b|collapse\\b|separate\\b|spacing-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[border${TW_ARB_BORDER_SIDE}(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
 const TW_RING_VIS_BODY =
-  `(?:(?:inset-)?ring(?![a-zA-Z0-9_-])|(?:inset-)?ring-(?!0\\b|none\\b|transparent\\b|offset-|inset\\b|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR})`;
+  `(?:(?:inset-)?ring(?![a-zA-Z0-9_-])|(?:inset-)?ring-(?!${TW_ZERO_NUM_SRC}(?![0-9.])\\b|none\\b|transparent\\b|offset-|inset\\b|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR})`;
 const TW_OUTLINE_VIS_BODY =
-  `(?:outline(?![a-zA-Z0-9_-])|outline-(?!none\\b|0\\b|hidden\\b|transparent\\b|offset-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[outline(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
+  `(?:outline(?![a-zA-Z0-9_-])|outline-(?!none\\b|${TW_ZERO_NUM_SRC}(?![0-9.])\\b|hidden\\b|transparent\\b|offset-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[outline(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
 const TW_ARB_COLOR_PREFIX_RE =
   "(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)";
 
@@ -3671,7 +3677,7 @@ export function scanTwTokensWithOffsets(str) {
       const ch = s[i];
       if (q) {
         if (ch === "\\" && i + 1 < s.length) {
-          i += 2;
+          i += quotedEscLen(s, i, s.length);
           continue;
         }
         if (ch === q || ch === "\n") q = null;
@@ -4446,19 +4452,38 @@ export function getTwUtilityPart(tok) {
   return (lastColon === -1 ? rawTok : rawTok.slice(lastColon + 1)).replace(/^!+|!+$/g, "");
 }
 
+function isValidTwBracketAlphaMod(alphaMod) {
+  return (
+    typeof alphaMod === "string" &&
+    alphaMod.startsWith("[") &&
+    alphaMod.length > 2 &&
+    findTwBalancedEnd(alphaMod, 0, "[", "]") === alphaMod.length - 1
+  );
+}
+
+function isZeroTwAlphaModifier(alphaMod) {
+  if (!alphaMod) return false;
+  if (/^(?:0+(?:\.0+)?|\.0+)%?$/i.test(alphaMod)) return true;
+  if (!isValidTwBracketAlphaMod(alphaMod)) return false;
+  const inner = alphaMod.slice(1, -1).replace(/_/g, " ").trim();
+  if (!inner) return false;
+  return /^(?:0+(?:\.0+)?|\.0+)%?$/i.test(inner) || hasProvablyZeroMathLength(inner);
+}
+
 export function isInvisibleTwFocusUtility(tok) {
   const util = getTwUtilityPart(tok);
-  if (TW_INV_BORDER_SIDE_RE.test(util)) {
+  const { bare: bareUtil, alphaMod: utilAlpha } = stripTrailingTwAlphaModifier(util);
+  if (TW_INV_BORDER_SIDE_RE.test(util) || TW_INV_BORDER_SIDE_RE.test(bareUtil)) {
     return true;
   }
-  if (/^(?:(?:inset-)?ring|border|outline)-(?:0|none|hidden|transparent)$/i.test(util)) {
+  if (/^(?:(?:inset-)?ring|border|outline)-(?:(?:0+(?:\.0+)?|\.0+)|none|hidden|transparent)$/i.test(bareUtil)) {
     return true;
   }
   if (TW_INV_ARBITRARY_ZERO_RE.test(util)) {
     return true;
   }
   if (/^(?:(?:inset-)?ring|border|outline)-opacity-(?:0+(?:\.0+)?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/i.test(util)) return true;
-  if (/\/(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(util)) return true;
+  if (isZeroTwAlphaModifier(utilAlpha)) return true;
   const arbPropM =
     util.startsWith("[") && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1
       ? new RegExp(`^(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?:-(style|width|color))?:(.+)$`, "i").exec(util.slice(1, -1))
@@ -4469,8 +4494,8 @@ export function isInvisibleTwFocusUtility(tok) {
   }
   if (/^shadow-none$/i.test(util)) return true;
   let rawShadowBracket = null;
-  const { bare: shadowBare, alphaMod: shadowAlpha } = stripTrailingTwAlphaModifier(util);
-  const shadowUtil = !shadowAlpha || /^(?:\d+(?:\.\d+)?|\.\d+)%?$|^(?:\[[^\]]+\])$/.test(shadowAlpha) ? shadowBare : util;
+  const shadowUtil =
+    !utilAlpha || /^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(utilAlpha) || isValidTwBracketAlphaMod(utilAlpha) ? bareUtil : util;
   if (/^shadow-\[/i.test(shadowUtil) && findTwBalancedEnd(shadowUtil, 7, "[", "]") === shadowUtil.length - 1) {
     rawShadowBracket = shadowUtil.slice(8, -1);
   } else if (/^\[box-shadow:/i.test(shadowUtil) && findTwBalancedEnd(shadowUtil, 0, "[", "]") === shadowUtil.length - 1) {
@@ -4672,10 +4697,10 @@ function classifyTwRingOrBorder(tok) {
       return null;
     }
     const { bare: noAlphaMod, alphaMod } = stripTrailingTwAlphaModifier(util);
-    const hasZeroMod = Boolean(alphaMod) && /^(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(alphaMod);
+    const hasZeroMod = isZeroTwAlphaModifier(alphaMod);
     const isTransparentKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-transparent$/i.test(noAlphaMod);
     const isNoneStyleKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:none|hidden)$/i.test(noAlphaMod);
-    const isZeroWidthKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:0|none|hidden)$/i.test(noAlphaMod);
+    const isZeroWidthKw = /^(?:(?:inset-)?ring|border|outline)(?:-[trblxyse])?-(?:(?:0+(?:\.0+)?|\.0+)|none|hidden)$/i.test(noAlphaMod);
     let killsWidth = isZeroWidthKw;
     let killsStyle = isNoneStyleKw;
     let killsColor = isTransparentKw || hasZeroMod;
@@ -4725,7 +4750,10 @@ function classifyTwRingOrBorder(tok) {
   let setsColor = false;
   if (family === "ring" || family === "inset-ring") {
     const ringTail = bare.replace(/^(?:inset-)?ring/, "");
-    if (/^(?:-(?:1|2|4|8|\d+))?$/i.test(ringTail) || /^-\(length:--[^)]+\)$/i.test(ringTail)) {
+    if (/^-(?:0+(?:\.0+)?|\.0+)$/i.test(ringTail)) {
+      return { family, side, isArbitraryProp, killsWidth: true, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: false, setsColor: false };
+    }
+    if (/^(?:-(?:1|2|4|8|\d+(?:\.\d+)?|\.\d+))?$/i.test(ringTail) || /^-\(length:--[^)]+\)$/i.test(ringTail)) {
       setsWidth = true;
       setsStyle = true;
     } else if (ringTail.startsWith("-[") && findTwBalancedEnd(ringTail, 1, "[", "]") === ringTail.length - 1) {
@@ -4741,7 +4769,10 @@ function classifyTwRingOrBorder(tok) {
       setsColor = true;
     }
   } else if (family === "outline") {
-    if (/^outline(?:-\d+)?$/i.test(bare) || /^outline-\(length:--[^)]+\)$/i.test(bare)) {
+    if (/^outline-(?:0+(?:\.0+)?|\.0+)$/i.test(bare)) {
+      return { family, side, isArbitraryProp, killsWidth: true, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: false, setsColor: false };
+    }
+    if (/^outline(?:-(?:\d+(?:\.\d+)?|\.\d+))?$/i.test(bare) || /^outline-\(length:--[^)]+\)$/i.test(bare)) {
       setsWidth = true;
       setsStyle = true;
     } else if (/^outline-(?:solid|dashed|dotted|double)$/i.test(bare)) {
@@ -4765,7 +4796,9 @@ function classifyTwRingOrBorder(tok) {
     if (/^border(?:-(?:t|r|b|l|x|y|s|e))?$/i.test(bare) || /^border(?:-(?:t|r|b|l|x|y|s|e))?-\(length:--[^)]+\)$/i.test(bare)) {
       setsWidth = true;
       setsStyle = true;
-    } else if (/^border(?:-(?:t|r|b|l|x|y|s|e))?-\d+$/i.test(bare)) {
+    } else if (/^border(?:-(?:t|r|b|l|x|y|s|e))?-(?:0+(?:\.0+)?|\.0+)$/i.test(bare)) {
+      return { family, side, isArbitraryProp, killsWidth: true, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: false, setsColor: false };
+    } else if (/^border(?:-(?:t|r|b|l|x|y|s|e))?-(?:\d+(?:\.\d+)?|\.\d+)$/i.test(bare)) {
       setsWidth = true;
     } else if (/^border(?:-(?:t|r|b|l|x|y|s|e))?-(?:solid|dashed|dotted|double)$/i.test(bare)) {
       setsStyle = true;
@@ -4843,15 +4876,16 @@ export function findAtApplyOutlineRemovals(body) {
 // element's own background).
 const TW_ALT_FOCUS_STATE_COND_RE =
   /^data-(?:\[\s*(?:highlighted|focus|focused|focus-visible)(?:\s*=\s*["']?true["']?)?\s*\]|highlighted|focus|focused|focus-visible)$/i;
-const TW_ALT_FOCUS_SHADOW_CORE_RE = /^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?$/i;
+const TW_ALT_FOCUS_SHADOW_CORE_RE = new RegExp(`^shadow(?:-(?:2xs|xs|sm|md|lg|xl|2xl|inner))?${TW_SHADOW_ALPHA_MOD}$`, "i");
 
 function isTwAltFocusIndicatorCore(core) {
   const c = String(core || "").replace(/^!+|!+$/g, "");
-  if (/^underline$/i.test(c) || TW_ALT_FOCUS_SHADOW_CORE_RE.test(c)) return true;
+  if (/^underline$/i.test(c)) return true;
   // Border colours stay with the ring/border analysis above, which checks that a border width is live.
   const { bare, alphaMod } = stripTrailingTwAlphaModifier(c);
+  if (isZeroTwAlphaModifier(alphaMod)) return false;
+  if (TW_ALT_FOCUS_SHADOW_CORE_RE.test(c)) return true;
   if (/^bg-(?:transparent|inherit|none|current)$/i.test(bare)) return false;
-  if (alphaMod && /^(?:(?:0+(?:\.0+)?|\.0+)%?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/.test(alphaMod)) return false;
   if (bare.startsWith("bg-[")) {
     const br = sharedExtractTwArbitraryBracket(bare);
     if (br) {
@@ -4869,7 +4903,7 @@ function collectTwAltFocusIndicators(chunks) {
     if (!str || !/(?:focus|data-)/i.test(str)) continue;
     for (const { tok } of scanTwTokensWithOffsets(str)) {
       const parts = splitTwTokenParts(tok);
-      if (!parts.valid || parts.variantCount === 0 || !isTwAltFocusIndicatorCore(parts.core)) continue;
+      if (!parts.valid || parts.variantCount === 0 || isInvisibleTwFocusUtility(tok) || !isTwAltFocusIndicatorCore(parts.core)) continue;
       const info = splitTailwindVariants(tok);
       if (info.relScope !== null || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
       const stateConds = [...info.condPrefixes].filter((c) => TW_ALT_FOCUS_STATE_COND_RE.test(c));
@@ -8505,13 +8539,13 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "j", is
     const ch = dec[di].ch;
     if (cssQ) {
       if (ch === "\\" && di + 1 < dec.length) {
-        di++;
+        di += di + 2 < dec.length && dec[di + 1].ch === "\r" && dec[di + 2].ch === "\n" ? 2 : 1;
         continue;
       }
       if (ch === cssQ) {
         if (preserveBracketQuotes) {
           for (let dk = qStart + 1; dk < di; dk++) {
-            if (dec[dk].ch !== "\n" && /[\s;`]/.test(dec[dk].ch)) {
+            if (dec[dk].ch !== "\n" && !(dec[dk].ch === "\r" && dec[dk + 1]?.ch === "\n") && /[\s;`]/.test(dec[dk].ch)) {
               maskDecSpan(dk, dk + 1, "\u001f");
             }
           }
@@ -8555,7 +8589,7 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "j", is
       const dch = dec[dj].ch;
       if (cq) {
         if (dch === "\\" && dj + 1 < dec.length) {
-          dj += 2;
+          dj += dj + 2 < dec.length && dec[dj + 1].ch === "\r" && dec[dj + 2].ch === "\n" ? 3 : 2;
           continue;
         }
         if (dch === cq || dch === "\n") cq = null;
@@ -8600,14 +8634,14 @@ export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "j", opt
     const ch = s[i];
     if (cssQ) {
       if (ch === "\\" && i + 1 < s.length) {
-        i++;
+        i += quotedEscLen(s, i, s.length) - 1;
         continue;
       }
       if (ch === cssQ) {
         if (preserveBracketQuotes && qInBracket) {
           if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = "\u001f";
           for (let k = qStart + 1; k < i; k++) {
-            if (chars[k] !== "\n" && /[\s;`]/.test(chars[k])) chars[k] = "\u001f";
+            if (chars[k] !== "\n" && !(chars[k] === "\r" && chars[k + 1] === "\n") && /[\s;`]/.test(chars[k])) chars[k] = "\u001f";
           }
         } else {
           if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = qFill;
@@ -11121,7 +11155,7 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
 // draws an indicator. Definitions are counted per class name, so the result does not depend on file order.
 const COMPANION_UTILITY_RE = /^@utility ([A-Za-z_-][A-Za-z0-9_-]*)$/;
 const COMPANION_DEF_RE = /^(?:\.[A-Za-z0-9_-]+ )?\.([A-Za-z_-][A-Za-z0-9_-]*)(:focus(?:-visible)?)?$/;
-const TW_VISIBLE_INDICATOR_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY})$`, "i");
+const TW_VISIBLE_INDICATOR_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_SHADOW_VIS_BODY})$`, "i");
 const COMPANION_STYLESHEET_EXTS = new Set([".css", ".scss", ".less", ".pcss", ".postcss"]);
 // Caps of the project stylesheet pass of checkTarget: files are taken in path order until one of them is reached.
 export const COMPANION_INDEX_MAX_FILES = 2000;
@@ -25576,66 +25610,6 @@ function validatePreEditTargetPath(filePath, payloadCwd) {
   return { error: null, preLst, cfgStartDir: deepestExistingDir || dirname(absTarget), inCwd: false };
 }
 
-/** Merge `cfg.customRules` with ancestor `dsaf.config.json` custom rules up to git/repo root, deduped by `id`. */
-function collectWaiverCustomRules(cfg, dirs = []) {
-  const out = [];
-  const seen = new Set();
-  const addRules = (rules) => {
-    if (!Array.isArray(rules)) return;
-    for (const r of rules) {
-      if (r?.id && !seen.has(r.id)) {
-        seen.add(r.id);
-        out.push(r);
-      }
-    }
-  };
-  addRules(cfg?.customRules);
-  const seenDirs = new Set();
-  const ciFs = process.platform === "darwin" || process.platform === "win32";
-  for (const rawDir of dirs) {
-    if (!rawDir) continue;
-    let dir = resolve(rawDir);
-    try {
-      if (existsSync(dir) && statSync(dir).isFile()) dir = dirname(dir);
-    } catch {
-      continue;
-    }
-    const chain = [];
-    for (let cur = dir; ; cur = dirname(cur)) {
-      chain.push(cur);
-      if (existsSync(join(cur, ".git"))) break;
-      const par = dirname(cur);
-      if (par === cur) {
-        chain.length = 1;
-        break;
-      }
-    }
-    for (const cur of chain) {
-      let key;
-      try {
-        key = (realpathSync.native || realpathSync)(cur);
-      } catch {
-        key = cur;
-      }
-      if (ciFs) key = key.toLowerCase();
-      if (seenDirs.has(key)) continue;
-      seenDirs.add(key);
-      const cfgFile = join(cur, "dsaf.config.json");
-      let hasCfg = false;
-      try {
-        lstatSync(cfgFile);
-        hasCfg = true;
-      } catch (err) {
-        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
-      }
-      if (!hasCfg) continue;
-      const ancCfg = loadConfig(cur);
-      addRules(ancCfg?.customRules);
-    }
-  }
-  return out;
-}
-
 export function runHookStdin(rawStdin, options = {}) {
   const optGate = options.gate ? String(options.gate).trim().toLowerCase() : null;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
@@ -25854,7 +25828,7 @@ export function runHookStdin(rawStdin, options = {}) {
           : payloadCwd
           ? [cfgLookupDir, payloadCwd]
           : [cfgLookupDir];
-      const waiverCustomRules = collectWaiverCustomRules(cfg, waiverDirs);
+      const waiverCustomRules = collectWaiverCustomRules(waiverDirs, cfg?.customRules);
       const waiverOpts = { customRules: waiverCustomRules };
       waivers =
         payloadCwd && !inWorkspaceCwd
@@ -26434,6 +26408,7 @@ async function runSelfTest() {
     isInvisibleTwFocusUtility,
     isStaticallyFalsySvelteExpr,
     isTw100vwCore,
+    isTwVisibleIndicatorTok,
     maskTailwindQuotedContentPreservingLines,
     parseFlagArgs,
     projectLessAsScss,
@@ -27497,7 +27472,7 @@ function main() {
     flags.ruleSet = flags.ruleSet || parseRuleSet(cfg?.ruleSet);
     flags.failOnUnanalysed = flags.failOnUnanalysed || Boolean(cfg?.failOnUnanalysed);
     syncCustomRules(cfg ?? null);
-    const waiverCustomRules = collectWaiverCustomRules(cfg, [absTarget]);
+    const waiverCustomRules = collectWaiverCustomRules([absTarget], cfg?.customRules);
     loadedWaivers = loadWaivers(absTarget, { customRules: waiverCustomRules });
     // --changed-lines: computed before the scan, so a bad ref or a non-git target exits 2 without scanning.
     if (flags.changedLines !== undefined) {

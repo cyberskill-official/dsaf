@@ -16,7 +16,7 @@ import { escCtl, safeErr } from "./term-safe.mjs";
 import { assertGateProfile, assertWritableOutputFile, errorExitCode, escMdProseCell, escMdProseInline, exitAfterStdoutFlush, EXIT_CODES_HELP, findGitRoot, formatMdCodeSpan, hasLegacyLineOneKey, isDirectCliEntry, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, deterministicNowIso } from "./lib/fs-safe.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -667,10 +667,13 @@ function buildV2Records(list, repoRoot) {
     try {
       const absReal = safeResolveReal(abs);
       if (absReal && isWithinDir(rootReal, absReal) && !lstatSync(abs).isSymbolicLink() && statSync(absReal).isFile() && statSync(absReal).size <= 5 * 1024 * 1024) {
-        const text = readFileSync(absReal, "utf8").replace(/\r\n?/g, "\n");
-        const lineStarts = [0];
-        for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-        src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
+        const decoded = decodeSourceBytes(readFileSync(absReal));
+        if (typeof decoded === "string") {
+          const text = decoded.replace(/\r\n?/g, "\n");
+          const lineStarts = [0];
+          for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+          src = { text, lineStarts, units: scanSnippetUnits(text, CSS_LIKE_FILE_RE.test(rel)) };
+        }
       }
     } catch {
       src = null;

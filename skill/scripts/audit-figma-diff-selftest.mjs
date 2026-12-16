@@ -6015,6 +6015,75 @@ spacing:
         assert.equal(s506Def.get("color.neg.light"), undefined, "S5-06 control: :not(.light) dark selector still excluded");
         const s506Split = extractSplitCssText('@media (prefers-color-scheme: dark) { [data-x=":not("].light[data-y=")"] { --color-surface: #fafafa; } }');
         assert.equal(s506Split.darkScopedCss.includes("#fafafa"), false, "S5-06: isExplicitLightSelectorHeader recognizes .light outside quoted :not( / )");
+
+        // Round 6 Audit Fixes: S6-13, S6-14, S6-19
+        // S6-13: CSS backslash escapes (\x and \r\n) in unquoted branches of stripBalancedPseudo and containsNegatedLightPseudo
+        const s613Css = join(r4Dir, "s613-escaped-pseudo.css");
+        writeFileSync(
+          s613Css,
+          [
+            ':root { --color-base: #eeeeee; }',
+            ':not(.foo\\) .light) { --color-escaped-neg-light: #101010; }',
+            '.foo\\"bar:not(.light) { --color-outer-escaped-quote: #202020; }',
+            '.foo\\:not(.light) { --color-escaped-colon: #303030; }',
+            ':not(.foo\\") .light { --color-escaped-quote-in-not: #404040; }',
+            ':not("a\\\r\n)"):not(.dark) { --color-crlf-cont: #505050; }',
+            ':not(.foo\\\r\n) .dark { --color-crlf-unquoted: #606060; }',
+            '',
+          ].join("\n")
+        );
+        const s613Def = loadDefinedTokens(s613Css);
+        assert.equal(s613Def.get("color.escaped.neg.light"), undefined, "S6-13: :not(.foo\\) .light) must keep .light inside :not()");
+        assert.equal(s613Def.get("color.outer.escaped.quote"), undefined, "S6-13: .foo\\\"bar:not(.light) outer \\\" must not swallow :not(.light)");
+        assert.equal(s613Def.get("color.escaped.colon"), "#303030", "S6-13: .foo\\:not(.light) escaped colon is not :not()");
+        assert.equal(s613Def.get("color.escaped.quote.in.not"), "#404040", "S6-13: :not(.foo\\\") .light must not swallow .light into :not()");
+        assert.equal(s613Def.get("color.crlf.cont"), "#505050", "S6-13: CRLF continuation inside quoted :not() must strip :not(.dark)");
+        assert.equal(s613Def.get("color.crlf.unquoted"), undefined, "S6-13: CRLF backslash escape in unquoted :not() preserves .dark");
+        const s613Split = extractSplitCssText('@media (prefers-color-scheme: dark) { :not(.foo\\") .light { --color-x: #fafafa; } }');
+        assert.equal(s613Split.darkScopedCss.includes("#fafafa"), false, "S6-13: .light after :not(.foo\\\") is explicit light");
+
+        // S6-14: mask quoted string contents inside selectors before testing .dark/.light/theme regexes
+        const s614Css = join(r4Dir, "s614-quoted-theme-tokens.css");
+        writeFileSync(
+          s614Css,
+          [
+            '[data-x=" .dark"] { --color-fake-dark: #111111; }',
+            '[data-x=\'[data-theme="dark"]\'] { --color-fake-dark-attr: #222222; }',
+            '[data-x=\'[data-theme="sepia"]\'] { --color-fake-sepia-attr: #333333; }',
+            ':not([data-x=".light"]) { --color-fake-not-light: #444444; }',
+            '[data-x=".light"] { --color-fake-light: #555555; }',
+            '[data-theme="dark"] { --color-real-dark: #010101; }',
+            '[data-theme="sepia"] { --color-real-sepia: #020202; }',
+            ':not([data-theme="light"]) { --color-real-not-light: #030303; }',
+            '',
+          ].join("\n")
+        );
+        const s614Def = loadDefinedTokens(s614Css);
+        assert.equal(s614Def.get("color.fake.dark"), "#111111", "S6-14: [data-x=\" .dark\"] must not classify as dark");
+        assert.equal(s614Def.get("color.fake.dark.attr"), "#222222", "S6-14: quoted [data-theme=\"dark\"] inside data-x must not classify as dark");
+        assert.equal(s614Def.get("color.fake.sepia.attr"), "#333333", "S6-14: quoted [data-theme=\"sepia\"] inside data-x must not classify as alt theme");
+        assert.equal(s614Def.get("color.fake.not.light"), "#444444", "S6-14: :not([data-x=\".light\"]) must not classify as dark");
+        assert.equal(s614Def.get("color.real.dark"), undefined, "S6-14 control: real [data-theme=\"dark\"] still dark");
+        assert.equal(s614Def.get("color.real.sepia"), undefined, "S6-14 control: real [data-theme=\"sepia\"] still alt theme");
+        assert.equal(s614Def.get("color.real.not.light"), undefined, "S6-14 control: real :not([data-theme=\"light\"]) still dark");
+        const s614Split = extractSplitCssText('@media (prefers-color-scheme: dark) { [data-x=".light"] { --color-keep-dark: #fafafa; } [data-theme="light"] { --color-skip-light: #fefefe; } }');
+        assert.equal(s614Split.darkScopedCss.includes("#fafafa"), true, "S6-14: [data-x=\".light\"] in dark @media is not explicit light");
+        assert.equal(s614Split.darkScopedCss.includes("#fefefe"), false, "S6-14 control: real [data-theme=\"light\"] in dark @media is skipped");
+
+        // S6-19: resolveDesignMdVertexPath falls back to lowercase design.md and ignores DESIGN.md directories cleanly
+        const s619Dir = join(r4Dir, "s619-lower-design-md");
+        const s619DirAsDir = join(r4Dir, "s619-dir-design-md");
+        mkdirSync(join(s619Dir, "tokens"), { recursive: true });
+        mkdirSync(join(s619DirAsDir, "DESIGN.md"), { recursive: true });
+        writeFileSync(join(s619Dir, "design.md"), "# Design\n\n## Colors\n- primary: #1d4ed8\n");
+        writeFileSync(join(s619Dir, "tokens/tokens.json"), "{}");
+        writeFileSync(join(s619DirAsDir, "tokens.json"), "{}");
+        const s619CiFs = process.platform === "darwin" || process.platform === "win32";
+        const s619Norm = (p) => (s619CiFs ? String(p).toLowerCase() : String(p));
+        assert.equal(s619Norm(resolveDesignMdVertexPath(null, s619Dir, false)), s619Norm(join(s619Dir, "design.md")), "S6-19: --design-md <dir> falls back to lowercase design.md");
+        assert.equal(s619Norm(resolveDesignMdVertexPath(join(s619Dir, "tokens"), null, true)), s619Norm(join(s619Dir, "design.md")), "S6-19: autoDesignMd falls back to lowercase design.md");
+        assert.throws(() => resolveDesignMdVertexPath(null, s619DirAsDir, false), /No DESIGN\.md found in directory/, "S6-19: DESIGN.md directory throws clean not-found error instead of EISDIR");
+        assert.equal(resolveDesignMdVertexPath(s619DirAsDir, null, true), null, "S6-19: autoDesignMd skips DESIGN.md directory cleanly");
       }
     }
 

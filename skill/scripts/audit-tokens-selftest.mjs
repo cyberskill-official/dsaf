@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadWaivers, waiverSnippetHash, CI_REPORT_VERSION, formatGithubAnnotations, formatSarif } from "./ci-report.mjs";
 import { buildTokenFixEdits, collectColorLiteralSites, tokenFixPositionVerdicts } from "./token-fix.mjs";
@@ -7687,6 +7687,231 @@ export function runSelfTest({
       const s510BadWaiver = scanTarget(s510Dir, { applyGatePolicy: true, waivers: loadWaivers(s510Dir) });
       assert.equal(s510BadWaiver.ciFindings.active.length, 1, "S5-10 control: mismatched snippetHash leaves UTF-16 finding active");
       assert.equal(s510BadWaiver.ciFindings.waived.length, 0);
+    }
+
+    // Round 6 Audit Fixes: S6-02, S6-03, S6-10, S6-11, S6-12, S6-15, S6-16, S6-17
+    {
+      const r6Dir = join(scratch, "r6-audit-fixes");
+      mkdirSync(r6Dir, { recursive: true });
+      const tokCliPath = fileURLToPath(TOKENS_MODULE_URL);
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+
+      // S6-02: unclosed <!-- or ce+3 > limit must failAll() and never let ) / } inside the comment close styled(...) early
+      assert.equal(findBalIdx("foo(<!-- ) )", 3, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must not close outer ( on ) inside comment");
+      assert.equal(findBalIdx("foo((<!-- ) ) )", 3, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must fail outer frame");
+      assert.equal(findBalIdx("foo((<!-- ) ) )", 4, "(", ")", undefined, true), -1, "S6-02: unclosed <!-- must fail inner frame");
+      assert.equal(findBalIdx("foo(<!-- ) -->)", 3, "(", ")", 12, true), -1, "S6-02: truncated <!-- with ce+3 > limit must fail");
+      assert.equal(findBalIdx("foo(<!-- ) -->)", 3, "(", ")", undefined, true), 14, "S6-02 control: closed <!-- ) --> still finds outer )");
+
+      // S6-03: audit-tokens.mjs imports collectWaiverCustomRules from ./ci-report.mjs and normalizes custom rule IDs
+      const tokSrc = readFileSync(tokCliPath, "utf8");
+      assert.match(tokSrc, /\bcollectWaiverCustomRules\b/, "S6-03: audit-tokens.mjs must use shared collectWaiverCustomRules");
+      assert.equal(/\baddCustomRulesFrom\b/.test(tokSrc), false, "S6-03: duplicate local addCustomRulesFrom removed");
+      const s603Mono = join(r6Dir, "s603-mono");
+      mkdirSync(join(s603Mono, ".git"), { recursive: true });
+      mkdirSync(join(s603Mono, ".dsaf"), { recursive: true });
+      mkdirSync(join(s603Mono, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        join(s603Mono, "dsaf.config.json"),
+        JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "Logical margin", level: "warn", declaration: { property: "margin-left" } }] })
+      );
+      writeFileSync(
+        join(s603Mono, "apps/web/dsaf.config.json"),
+        JSON.stringify({ ignores: ["dist/**"] })
+      );
+      writeFileSync(
+        join(s603Mono, ".dsaf/waivers.json"),
+        JSON.stringify({ waivers: [{ rule: "CUSTOM/NO-ML", files: ["apps/web/**"], owner: "ui", reason: "Scheduled cleanup" }] })
+      );
+      writeFileSync(join(s603Mono, "apps/web/src/App.tsx"), 'export const App = () => <div style={{ marginLeft: "8px" }} />;\n');
+      const s603Cli = spawnSync(process.execPath, [tokCliPath, join(s603Mono, "apps/web"), "--json"], { encoding: "utf8" });
+      assert.equal(s603Cli.status, 0, `S6-03: shared collectWaiverCustomRules must allow ancestor customRules waiver: ${s603Cli.stderr}`);
+
+      // S6-10: tailwindConfigScales & tailwindConfigVarUses regex masking, division, nested ${`}`}, numeric & escaped keys, >64 gap, ternary
+      const s610Pad = " ".repeat(80);
+      const s610ScalesSrc = [
+        "const re1 = /spacing: {\\n/;",
+        "const re2 = /'/;",
+        "const ratio = 100 / 2 / 5;",
+        "const ternQ = flag ? \"spacing\" : { sm: \"4px\" };",
+        "const ternU = flag ? spacing : { md: \"8px\" };",
+        "module.exports = {",
+        "  theme: {",
+        `    "spacing"${s610Pad}:${s610Pad}{`,
+        '      4: "16px",',
+        '      0.5: "2px",',
+        '      "a\\"b": "12px",',
+        '      tpl: `${`}`}` ? "99px" : "88px",',
+        '      after: "20px"',
+        "    }",
+        "  }",
+        "};",
+        "",
+      ].join("\n");
+      const s610Scales = tailwindConfigScales(s610ScalesSrc);
+      assert.deepEqual(
+        s610Scales.spacing.map((x) => [x.name, x.px]),
+        [
+          ["spacing.4", 16],
+          ["spacing.0.5", 2],
+          ['spacing.a"b', 12],
+          ["spacing.after", 20],
+        ],
+        "S6-10: tailwindConfigScales must handle regexes, division, >64 gap, numeric/escaped keys, nested ${`}`}, and skip ternary branches"
+      );
+
+      const s610VarSrc = [
+        "const re1 = /colors: {\\n/;",
+        "const re2 = /var(--in-regex)/g;",
+        "const ratio = 100 / 2 / 5;",
+        'const ternQ = flag ? "colors" : { x: "var(--tern-q)" };',
+        'const ternU = flag ? colors : { y: "var(--tern-u)" };',
+        "module.exports = {",
+        "  theme: {",
+        `    "colors"${s610Pad}:${s610Pad}{`,
+        '      4: "var(--c4)",',
+        '      "a\\"b": "var(--cab)",',
+        "      tpl: `var(--tpl-seen)${`}`}`,",
+        '      after: "var(--unseen-after)"',
+        "    }",
+        "  }",
+        "};",
+        "",
+      ].join("\n");
+      const s610Vars = tailwindConfigVarUses(
+        s610VarSrc,
+        (_p, n) => n === "4" || n === 'a"b' || n === "tpl",
+        ["bg-"]
+      );
+      assert.deepEqual(
+        [...s610Vars].sort(),
+        ["--c4", "--cab", "--tern-q", "--tern-u", "--tpl-seen"],
+        "S6-10: tailwindConfigVarUses must mask regexes, respect division, >64 gap, numeric/escaped keys, nested ${`}`}, and treat ternary objects as non-sections"
+      );
+
+      // S6-11: extractAtThemeVars masks url(...) spans before scanning @theme and counting {} depth
+      const s611Css = [
+        ".a {",
+        "  bg: url(https://example.com/a{b);",
+        "  mask: url(https://example.com/@theme{--color-fake:red});",
+        "}",
+        "@theme {",
+        "  --bg: url(https://example.com/c{d);",
+        "  --color-real: #00ff00;",
+        "}",
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        [...extractAtThemeVars(s611Css)].sort(),
+        ["--bg", "--color-real"],
+        "S6-11: url(...) containing { or @theme{ must not corrupt @theme extraction"
+      );
+      const s611Dir = join(r6Dir, "s611-url-theme");
+      mkdirSync(s611Dir, { recursive: true });
+      writeFileSync(
+        join(s611Dir, "styles.css"),
+        `:root { --color-fake: #ff0000; }\n${s611Css}.card { background: var(--bg); }\n`
+      );
+      writeFileSync(join(s611Dir, "App.tsx"), 'export const App = () => <div className="bg-fake bg-real" />;\n');
+      assert.deepEqual(
+        scanTarget(s611Dir).drift.semanticOrphansSample,
+        ["--color-fake"],
+        "S6-11 control: url(@theme{...}) must not suppress semantic orphan on --color-fake"
+      );
+
+      // S6-12: token-fix skipString handles CRLF line continuation \\\r\n
+      const s612Css = '.a { content: "line1\\\r\n #ff0000"; color: #00ff00; }\n';
+      const s612Sites = collectColorLiteralSites(s612Css, 0, s612Css.length, "css");
+      assert.equal(s612Sites.sites.length, 1, "S6-12: #ff0000 after CRLF string continuation must remain inside ignored string");
+      assert.equal(s612Css.slice(s612Sites.sites[0].start, s612Sites.sites[0].end), "#00ff00");
+      const s612Verdicts = tokenFixPositionVerdicts(s612Css, "a.css", [
+        { line: 2, ruleId: "dsaf/hardcoded-color", tokenFix: { literal: "#00ff00", safe: true, replacement: "var(--ok)", match: "exact" } },
+      ]);
+      const s612V = [...s612Verdicts.values()][0];
+      assert.equal(s612V.safe, true);
+      assert.equal(s612Css.slice(s612V.start, s612V.end), "#00ff00");
+
+      const s612CtrlCss = '.a { content: "unclosed\r\n #ff0000; color: #00ff00; }\n';
+      const s612CtrlSites = collectColorLiteralSites(s612CtrlCss, 0, s612CtrlCss.length, "css");
+      assert.ok(
+        s612CtrlSites.sites.some((s) => s612CtrlCss.slice(s.start, s.end) === "#00ff00"),
+        "S6-12 control: unescaped newline still ends string"
+      );
+
+      // S6-15: findTailwindThemeContractGaps tests /@(?:plugin|config)\b/ against comment-stripped text
+      const s615Dir = join(r6Dir, "s615-twc-comment");
+      mkdirSync(s615Dir, { recursive: true });
+      writeFileSync(
+        join(s615Dir, "theme.css"),
+        "// @config note\n/* @plugin */\n@theme {\n  --gap: 8px;\n}\n"
+      );
+      writeFileSync(join(s615Dir, "App.tsx"), 'export const App = () => <div className="gap-gap" />;\n');
+      const s615Hits = scanTarget(s615Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract");
+      assert.equal(s615Hits.length, 1, "S6-15: commented // @config and /* @plugin */ must not suppress tailwind-theme-contract");
+      assert.match(s615Hits[0].message, /--gap/);
+
+      writeFileSync(
+        join(s615Dir, "theme.css"),
+        '@config "./tailwind.config.js";\n@theme {\n  --gap: 8px;\n}\n'
+      );
+      assert.equal(
+        scanTarget(s615Dir).ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-theme-contract").length,
+        0,
+        "S6-15 control: real @config directive still suppresses tailwind-theme-contract"
+      );
+
+      // S6-16: binary .tokens.json (decodeSourceBytes === null) reports invalidTokenFiles & incomplete coverage
+      const s616Dir = join(r6Dir, "s616-binary-tokens");
+      mkdirSync(s616Dir, { recursive: true });
+      const s616BinPath = join(s616Dir, "bad.tokens.json");
+      writeFileSync(s616BinPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x01, 0x02]));
+      const s616DirScan = scanTarget(s616Dir);
+      assert.equal(s616DirScan.coverageStatus, "incomplete", "S6-16: binary .tokens.json in dir must set coverageStatus=incomplete");
+      assert.equal(s616DirScan.invalidTokenFiles.length, 1);
+      assert.equal(s616DirScan.invalidTokenFiles[0].path, "bad.tokens.json");
+      assert.match(s616DirScan.invalidTokenFiles[0].reason, /binary/i);
+
+      const s616FileScan = scanTarget(s616BinPath);
+      assert.equal(s616FileScan.coverageStatus, "incomplete", "S6-16: single binary .tokens.json target must set coverageStatus=incomplete");
+      assert.equal(s616FileScan.invalidTokenFiles.length, 1);
+      assert.match(s616FileScan.invalidTokenFiles[0].reason, /binary/i);
+      const s616Cli = spawnSync(process.execPath, [tokCliPath, s616Dir, "--json"], { encoding: "utf8" });
+      assert.equal(s616Cli.status, 3, "S6-16: CLI must exit 3 on binary .tokens.json");
+
+      const s616CleanDir = join(r6Dir, "s616-utf16-clean");
+      mkdirSync(s616CleanDir, { recursive: true });
+      writeFileSync(join(s616CleanDir, "ok.tokens.json"), toUtf16LeBom(JSON.stringify({ color: { bg: { $type: "color", $value: "#ffffff" } } })));
+      const s616CleanScan = scanTarget(s616CleanDir);
+      assert.equal(s616CleanScan.coverageStatus, "complete", "S6-16 control: valid UTF-16 LE BOM .tokens.json remains complete");
+      assert.equal(s616CleanScan.invalidTokenFiles.length, 0);
+
+      // S6-17: findProjectConfigFiles resolves relative startDir so ancestors up to .git are walked
+      const s617Repo = join(r6Dir, "s617-repo");
+      const s617Sub = join(s617Repo, "apps/web");
+      mkdirSync(join(s617Repo, ".git"), { recursive: true });
+      mkdirSync(s617Sub, { recursive: true });
+      writeFileSync(join(s617Repo, "tailwind.config.js"), "module.exports = {};\n");
+      const s617RelFound = findProjectConfigFiles(relative(process.cwd(), s617Sub));
+      assert.equal(s617RelFound.tailwind.length, 1, "S6-17: relative startDir must walk ancestors to git root");
+      assert.equal(s617RelFound.tailwind[0], resolve(join(s617Repo, "tailwind.config.js")));
+      const prevCwd = process.cwd();
+      try {
+        process.chdir(s617Sub);
+        const s617DotFound = findProjectConfigFiles(".");
+        assert.equal(s617DotFound.tailwind.length, 1, "S6-17: '.' startDir must walk ancestors to git root");
+      } finally {
+        process.chdir(prevCwd);
+      }
+
+      const s617NoGit = join(r6Dir, "s617-no-git");
+      const s617NoGitSub = join(s617NoGit, "sub");
+      mkdirSync(s617NoGitSub, { recursive: true });
+      writeFileSync(join(s617NoGit, "tailwind.config.js"), "module.exports = {};\n");
+      assert.equal(
+        findProjectConfigFiles(relative(process.cwd(), s617NoGitSub)).tailwind.length,
+        0,
+        "S6-17 control: relative startDir outside git repo does not climb above startDir"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers + dense format + CVD/grade + export)");

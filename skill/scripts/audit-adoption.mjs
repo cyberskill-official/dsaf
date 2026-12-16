@@ -20,6 +20,7 @@ import {
   applyVendoredDemotion,
   assertGateProfile,
   assertWritableOutputFile,
+  collectWaiverCustomRules,
   DEFAULT_GATE_PROFILE,
   detectVendoredFiles,
   errorExitCode,
@@ -27,7 +28,6 @@ import {
   escMdProseInline,
   exitAfterStdoutFlush,
   findBalancedDelimEndSimple,
-  findGitRoot,
   findScriptCloseRaw,
   formatMdCodeSpan,
   formatVendoredSummary,
@@ -51,7 +51,7 @@ import {
   splitTwTokenParts,
 } from "./dsaf-hook.mjs";
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
-import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadConfig, loadEffectiveConfig } from "./config.mjs";
+import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -3631,44 +3631,7 @@ function main() {
       throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
     }
     syncCustomRules(cfg);
-    const waiverCustomRules = Array.isArray(cfg?.customRules) ? [...cfg.customRules] : [];
-    const seenCr = new Set(waiverCustomRules.map((r) => r?.id).filter(Boolean));
-    const seenCfgDirs = new Set();
-    const ciPath = process.platform === "darwin" || process.platform === "win32";
-    const normCfgDir = (d) => (ciPath ? d.toLowerCase() : d);
-    const addCustomRulesFrom = (dir) => {
-      const key = normCfgDir(dir);
-      if (seenCfgDirs.has(key)) return;
-      seenCfgDirs.add(key);
-      let hasCfg = false;
-      try {
-        lstatSync(join(dir, "dsaf.config.json"));
-        hasCfg = true;
-      } catch (err) {
-        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") hasCfg = true;
-      }
-      if (!hasCfg) return;
-      const extraCfg = loadConfig(dir);
-      if (!Array.isArray(extraCfg?.customRules)) return;
-      for (const r of extraCfg.customRules) {
-        if (r?.id && !seenCr.has(r.id)) {
-          seenCr.add(r.id);
-          waiverCustomRules.push(r);
-        }
-      }
-    };
-    for (const startDir of [cfgBaseDir, realRootDir]) {
-      const gitRoot = findGitRoot(startDir);
-      if (gitRoot) {
-        const rootKey = normCfgDir(gitRoot);
-        for (let cur = resolve(startDir); ; cur = dirname(cur)) {
-          addCustomRulesFrom(cur);
-          if (normCfgDir(cur) === rootKey || dirname(cur) === cur) break;
-        }
-      } else {
-        addCustomRulesFrom(resolve(startDir));
-      }
-    }
+    const waiverCustomRules = collectWaiverCustomRules([cfgBaseDir, realRootDir], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     const waivers = loadWaivers(cfgBaseDir, waiverOpts) || (cfgBaseDir !== realRootDir ? loadWaivers(realRootDir, waiverOpts) : null);
     const effProfile = values.profile || cfg?.profile || DEFAULT_GATE_PROFILE;

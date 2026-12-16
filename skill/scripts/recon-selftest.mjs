@@ -24,6 +24,17 @@ export function runSelfTest({
   safeReadText,
 }) {
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-recon-test-"));
+  const dirSymType = process.platform === "win32" ? "junction" : "dir";
+  const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
+  const trySym = (target, link, type) => {
+    try {
+      symlinkSync(target, link, type);
+      return true;
+    } catch (err) {
+      if (isWinSymPerm(err)) return false;
+      throw err;
+    }
+  };
   try {
     // 1. Mode S — Design System Core fixture
     const dirS = join(scratch, "ds-core");
@@ -397,13 +408,15 @@ export function runSelfTest({
     writeFileSync(join(r14SymApp, "package.json"), JSON.stringify({ name: "mono-ds", private: true, exports: "./dist/index.js" }));
     writeFileSync(join(r14Shared, "tokens.tokens.json"), JSON.stringify({ color: { primary: { $type: "color", $value: "#1d4ed8" } } }));
     for (const c of ["Button", "Card", "Badge"]) writeFileSync(join(r14Shared, `components/${c}.tsx`), "export const X = () => null;\n");
-    symlinkSync(r14Shared, join(r14SymApp, "packages/design"));
-    symlinkSync(r14SymApp, join(r14Shared, "loop-back"));
-    symlinkSync(join(r14SymApp, "missing.css"), join(r14SymApp, "broken.css"));
-    const r14SymRes = analyzeDirectory(r14SymApp);
-    assert.equal(r14SymRes.counts.tokenJsonFiles, 1, "Symlinked packages/design tokens must be discovered");
-    assert.equal(r14SymRes.counts.components, 3, "Symlinked packages/design components must be discovered");
-    assert.equal(r14SymRes.recommendedMode, "S");
+    let r14SymOk = trySym(r14Shared, join(r14SymApp, "packages/design"), dirSymType);
+    r14SymOk = trySym(r14SymApp, join(r14Shared, "loop-back"), dirSymType) && r14SymOk;
+    trySym(join(r14SymApp, "missing.css"), join(r14SymApp, "broken.css"), "file");
+    if (r14SymOk) {
+      const r14SymRes = analyzeDirectory(r14SymApp);
+      assert.equal(r14SymRes.counts.tokenJsonFiles, 1, "Symlinked packages/design tokens must be discovered");
+      assert.equal(r14SymRes.counts.components, 3, "Symlinked packages/design components must be discovered");
+      assert.equal(r14SymRes.recommendedMode, "S");
+    }
 
     // Round 16 regressions (R16-A2-18): fixtures/components.json and *-components.json must not flip Mode P to Mode C; acronym components must detect operate
     const r16ModeP = join(scratch, "r16-modep");
@@ -499,24 +512,27 @@ export function runSelfTest({
     const reconSymOut = join(scratch, "recon-sym.json");
     const reconSecret = join(scratch, "secret.json");
     writeFileSync(reconSecret, "{}");
-    symlinkSync(reconSecret, reconSymOut);
-    assert.equal(spawnSync(process.execPath, [reconSelfPath, r17TokCfg, "--out", reconSymOut], { encoding: "utf8" }).status, 2);
+    if (trySym(reconSecret, reconSymOut, "file")) {
+      assert.equal(spawnSync(process.execPath, [reconSelfPath, r17TokCfg, "--out", reconSymOut], { encoding: "utf8" }).status, 2);
+    }
     const reconCliSym = join(scratch, "recon-cli-sym.mjs");
-    symlinkSync(reconSelfPath, reconCliSym);
-    assert.equal(spawnSync(process.execPath, [reconCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    if (trySym(reconSelfPath, reconCliSym, "file")) {
+      assert.equal(spawnSync(process.execPath, [reconCliSym, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 28 (A2-M2): --out must reject symlink dir escape out of local target directory
     const r28ReconProj = join(scratch, "r28-recon-proj");
     const r28ReconOut = join(scratch, "r28-recon-outside");
     mkdirSync(join(r28ReconProj, "out"), { recursive: true });
     mkdirSync(r28ReconOut, { recursive: true });
-    symlinkSync(r28ReconOut, join(r28ReconProj, "out/sym"));
-    assert.equal(
-      spawnSync(process.execPath, [reconSelfPath, r28ReconProj, "--out", join(r28ReconProj, "out/sym/evil.json")], { encoding: "utf8" }).status,
-      2,
-      "R28 A2-M2: recon --out must reject symlink escape out of target directory"
-    );
-    assert.equal(existsSync(join(r28ReconOut, "evil.json")), false);
+    if (trySym(r28ReconOut, join(r28ReconProj, "out/sym"), dirSymType)) {
+      assert.equal(
+        spawnSync(process.execPath, [reconSelfPath, r28ReconProj, "--out", join(r28ReconProj, "out/sym/evil.json")], { encoding: "utf8" }).status,
+        2,
+        "R28 A2-M2: recon --out must reject symlink escape out of target directory"
+      );
+      assert.equal(existsSync(join(r28ReconOut, "evil.json")), false);
+    }
 
     // Round 29 (A2-L11): !negated workspace globs must exclude matching packages even under packages/*
     const r29WsProj = join(scratch, "r29-ws-proj");
@@ -562,8 +578,8 @@ export function runSelfTest({
     writeFileSync(join(r43Ext, ".env.local"), "SUPABASE_URL=https://x.supabase.co\n");
     writeFileSync(join(r43Ext, "package.json"), JSON.stringify({ dependencies: { "@mui/material": "^5.0.0" } }));
     writeFileSync(join(r43Repo, "index.html"), "<main><h1>Clean</h1></main>\n");
-    symlinkSync(join(r43Ext, ".env.local"), join(r43Repo, ".env.local"));
-    symlinkSync(r43Ext, join(r43Repo, "ext-dir"));
+    trySym(join(r43Ext, ".env.local"), join(r43Repo, ".env.local"), "file");
+    trySym(r43Ext, join(r43Repo, "ext-dir"), dirSymType);
     const r43Res = analyzeDirectory(r43Repo);
     assert.deepEqual(r43Res.cloudEnvKeysDetected, [], "R43 A1-M1: external symlinked .env.local must not leak keys");
     assert.equal(r43Res.counts.packages, 0, "R43 A1-M1: external symlinked dir must not traverse external package.json");
@@ -830,20 +846,23 @@ export function runSelfTest({
       writeFileSync(join(r96SymDir, ".storybook/main.ts"), "export default {};\n");
       writeFileSync(join(r96SymDir, ".env.local"), "STRIPE_KEY=test\n");
       writeFileSync(join(r96SymDir, "src/App.tsx"), "export function App() { return <main />; }\n");
-      symlinkSync(join(r96SymDir, "node_modules"), join(r96SymDir, "vendor-nm"), "dir");
-      symlinkSync(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), join(r96SymDir, "src/leak.json"), "file");
-      symlinkSync(join(r96SymDir, ".git"), join(r96SymDir, "git-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".secret-dir"), join(r96SymDir, "hidden-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".secret-dir/hidden.css"), join(r96SymDir, "src/hidden-file.css"), "file");
-      symlinkSync(join(r96SymDir, "ios/App/App/public"), join(r96SymDir, "mob-alias"), "dir");
-      symlinkSync(join(r96SymDir, ".storybook"), join(r96SymDir, "sb-alias"), "dir");
+      const r96DirsOk =
+        trySym(join(r96SymDir, "node_modules"), join(r96SymDir, "vendor-nm"), dirSymType) &&
+        trySym(join(r96SymDir, ".git"), join(r96SymDir, "git-alias"), dirSymType) &&
+        trySym(join(r96SymDir, ".secret-dir"), join(r96SymDir, "hidden-alias"), dirSymType) &&
+        trySym(join(r96SymDir, "ios/App/App/public"), join(r96SymDir, "mob-alias"), dirSymType) &&
+        trySym(join(r96SymDir, ".storybook"), join(r96SymDir, "sb-alias"), dirSymType);
+      trySym(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), join(r96SymDir, "src/leak.json"), "file");
+      trySym(join(r96SymDir, ".secret-dir/hidden.css"), join(r96SymDir, "src/hidden-file.css"), "file");
 
-      const r96Res = analyzeDirectory(r96SymDir);
-      assert.equal(r96Res.counts.tokenJsonFiles, 0, `R96 A3-L1: symlinked node_modules/.git tokens must be excluded: ${JSON.stringify(r96Res)}`);
-      assert.equal(r96Res.counts.styleFiles, 0, `R96 A3-L1: symlinked hidden/mobile css must be excluded: ${JSON.stringify(r96Res)}`);
-      assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
-      assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
-      assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
+      if (r96DirsOk) {
+        const r96Res = analyzeDirectory(r96SymDir);
+        assert.equal(r96Res.counts.tokenJsonFiles, 0, `R96 A3-L1: symlinked node_modules/.git tokens must be excluded: ${JSON.stringify(r96Res)}`);
+        assert.equal(r96Res.counts.styleFiles, 0, `R96 A3-L1: symlinked hidden/mobile css must be excluded: ${JSON.stringify(r96Res)}`);
+        assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
+        assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
+        assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
+      }
     }
 
     // R97 A3-M1: canonical directories and files must win over alphabetically earlier symlink aliases
@@ -865,17 +884,20 @@ export function runSelfTest({
         join(r97AliasDir, "packages/ds/tokens.json"),
         JSON.stringify({ color: { primary: { $value: "#112233", $type: "color" } } })
       );
-      symlinkSync(join(r97AliasDir, "packages/ds"), join(r97AliasDir, "a-alias"), "dir");
-      symlinkSync(join(r97AliasDir, "packages/ds/src/components"), join(r97AliasDir, "a-comp-alias"), "dir");
-      symlinkSync(join(r97AliasDir, "packages/ds/tokens.json"), join(r97AliasDir, "a-tokens.json"), "file");
+      const r97DirsOk =
+        trySym(join(r97AliasDir, "packages/ds"), join(r97AliasDir, "a-alias"), dirSymType) &&
+        trySym(join(r97AliasDir, "packages/ds/src/components"), join(r97AliasDir, "a-comp-alias"), dirSymType);
+      trySym(join(r97AliasDir, "packages/ds/tokens.json"), join(r97AliasDir, "a-tokens.json"), "file");
 
-      const r97Res = analyzeDirectory(r97AliasDir);
-      assert.equal(r97Res.counts.packages, 2, `R97 A3-M1 expected 2 packages: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.counts.components, 3, `R97 A3-M1 expected 3 components: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.counts.tokenJsonFiles, 1, `R97 A3-M1 expected 1 canonical token file: ${JSON.stringify(r97Res)}`);
-      assert.equal(r97Res.recommendedMode, "S", `R97 A3-M1 expected Mode S: ${JSON.stringify(r97Res)}`);
-      assert.ok(r97Res.samples.tokenFiles.includes("packages/ds/tokens.json"), `R97 A3-M1 expected canonical token path: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
-      assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+      if (r97DirsOk) {
+        const r97Res = analyzeDirectory(r97AliasDir);
+        assert.equal(r97Res.counts.packages, 2, `R97 A3-M1 expected 2 packages: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.counts.components, 3, `R97 A3-M1 expected 3 components: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.counts.tokenJsonFiles, 1, `R97 A3-M1 expected 1 canonical token file: ${JSON.stringify(r97Res)}`);
+        assert.equal(r97Res.recommendedMode, "S", `R97 A3-M1 expected Mode S: ${JSON.stringify(r97Res)}`);
+        assert.ok(r97Res.samples.tokenFiles.includes("packages/ds/tokens.json"), `R97 A3-M1 expected canonical token path: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+        assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+      }
     }
 
     // R100 A3-M1: malformed URLs with userinfo, ?query, or #hash must be sanitized in error messages
@@ -1415,13 +1437,7 @@ export function runSelfTest({
         writeFileSync(join(c506Real, ".hidden/package.json"), JSON.stringify({ name: "hidden" }));
         writeFileSync(join(c506Out, "package.json"), JSON.stringify({ name: "outside" }));
 
-        let c506SymOk = true;
-        try {
-          symlinkSync(c506Real, c506Sym, process.platform === "win32" ? "junction" : "dir");
-        } catch (err) {
-          if (process.platform === "win32" && err?.code === "EPERM") c506SymOk = false;
-          else throw err;
-        }
+        const c506SymOk = trySym(c506Real, c506Sym, dirSymType);
         if (c506SymOk) {
           const c506RealCanon = (realpathSync.native || realpathSync)(c506Real);
           const pre = [
@@ -1442,6 +1458,47 @@ export function runSelfTest({
           assert.equal(outOnly.filesScanned, 0, "C5-06 control: escaping precollectedFiles path remains rejected");
           assert.equal(outOnly.counts.packages, 0);
         }
+      }
+
+      // C6-16: filterPrecollectedFiles skips DSAF-generated files and non-regular files (directories) matching collectFiles
+      {
+        const c616Dir = join(scratch, "c616-precollect-gen");
+        mkdirSync(join(c616Dir, "src"), { recursive: true });
+        mkdirSync(join(c616Dir, "reports"), { recursive: true });
+        mkdirSync(join(c616Dir, "tokens"), { recursive: true });
+        writeFileSync(join(c616Dir, "src/App.tsx"), "export const App = () => <main />;\n");
+        writeFileSync(join(c616Dir, "tokens/design.tokens.json"), JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }));
+        const baseRecon = analyzeDirectory(c616Dir);
+        writeFileSync(join(c616Dir, "reports/recon.json"), JSON.stringify(baseRecon));
+        writeFileSync(
+          join(c616Dir, "reports/tokens.json"),
+          JSON.stringify({
+            schema: "dsaf-tokens/2",
+            generated: "2026-01-01T00:00:00.000Z",
+            target: ".",
+            filesScanned: 1,
+            invalidTokenFiles: 0,
+            coverageStatus: "full",
+            dtcg: { value: { color: { brand: { $value: "#1d4ed8" } } } },
+            dtcgModes: [],
+            dtcgFiles: 1,
+            drift: {},
+            ciFindings: [],
+          })
+        );
+        const collectedRes = analyzeDirectory(c616Dir);
+        const preRes = analyzeDirectory(c616Dir, {
+          precollectedFiles: [
+            join(c616Dir, "src"),
+            join(c616Dir, "src/App.tsx"),
+            join(c616Dir, "tokens/design.tokens.json"),
+            join(c616Dir, "reports/recon.json"),
+            join(c616Dir, "reports/tokens.json"),
+          ],
+        });
+        assert.equal(collectedRes.filesScanned, 2, "C6-16: collectFiles skips DSAF artifacts and counts only src/App.tsx + tokens/design.tokens.json");
+        assert.equal(preRes.filesScanned, collectedRes.filesScanned, "C6-16: filterPrecollectedFiles must skip DSAF artifacts and directory entries like collectFiles");
+        assert.equal(preRes.counts.tokenJsonFiles, 1, "C6-16 clean control: project tokens/design.tokens.json remains scanned");
       }
     }
 

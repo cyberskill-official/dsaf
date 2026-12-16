@@ -18,6 +18,7 @@ import { auditDesignMd, fixSectionOrder } from "./audit-design-md.mjs";
 import { compileLinearGlob, applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import {
   applyCentralWaivers,
   applyGateProfile,
@@ -51,7 +52,6 @@ import {
   cssBlockIsViewportLayer,
   cssMaxWidth100vwIsGutterCap,
   cssTransitionNarrowedLater,
-  decodeSourceBytes,
   DATA_FOCUS_ATTR_GLOBAL_RE,
   DATA_FOCUS_ATTR_RE,
   analyzeTailwindOutline,
@@ -3616,7 +3616,23 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
     if (dmLst.size > dmMaxCap) {
       return { dmAbs, dmRel, unsafe: false, isProtected, oversized: true, dmMaxCap, orderFindings: [], origDm: null };
     }
-    const origDm = readFileSync(dmAbs, "utf8");
+    const rawDm = readFileSync(dmAbs);
+    const hasUtf16Bom = rawDm.length >= 2 && ((rawDm[0] === 0xff && rawDm[1] === 0xfe) || (rawDm[0] === 0xfe && rawDm[1] === 0xff));
+    const hasNulHead = rawDm.subarray(0, 8192).includes(0);
+    const decodedDm = decodeSourceBytes(rawDm);
+    let origDm = null;
+    let skipReason = null;
+    if (decodedDm === null || hasUtf16Bom || hasNulHead) {
+      skipReason = "binary or UTF-16 encoded file — review manually";
+    } else {
+      const hasUtf8Bom = rawDm.length >= 3 && rawDm[0] === 0xef && rawDm[1] === 0xbb && rawDm[2] === 0xbf;
+      const rawNoBom = hasUtf8Bom ? rawDm.subarray(3) : rawDm;
+      if (Buffer.compare(Buffer.from(decodedDm, "utf8"), rawNoBom) !== 0) {
+        skipReason = "non-UTF-8 byte sequence — review manually";
+      } else {
+        origDm = hasUtf8Bom ? `\uFEFF${decodedDm}` : decodedDm;
+      }
+    }
     let dmReport = null;
     try {
       dmReport = auditDesignMd(dmAbs, { ...(targetIsDir ? { rootDir: absTarget } : {}), skipExternalRefs: true });
@@ -3642,7 +3658,7 @@ function evaluateDesignMdOrderState(absTarget, startDir, targetIsDir, rootCheckB
       }).active;
     }
     orderFindings = orderFindings.filter((f) => f.ruleId === "dsaf/design-md-section-order");
-    return { dmAbs, dmRel, unsafe: false, isProtected, oversized: false, orderFindings, origDm };
+    return { dmAbs, dmRel, unsafe: false, isProtected, oversized: false, orderFindings, origDm, skipReason, unreadable: decodedDm === null };
   }
   return null;
 }
@@ -3874,7 +3890,7 @@ export function planFloorFixes(target = ".", options = {}) {
     if (dmState.unsafe) {
       protectedSkipped.push({ file: dmState.dmRel, findingsCount: 1, reason: "protectedFiles or symlink safety" });
     } else if (dmState.isProtected) {
-      if (plannableOrder.length > 0 || dmState.oversized) {
+      if (plannableOrder.length > 0 || dmState.oversized || dmState.unreadable) {
         protectedSkipped.push({ file: dmState.dmRel, findingsCount: plannableOrder.length || 1, reason: "protectedFiles match in .dsaf/rules.json" });
       }
     } else if (dmState.oversized) {
@@ -3885,30 +3901,48 @@ export function planFloorFixes(target = ".", options = {}) {
         reason: `exceeded maxFileBytes=${dmState.dmMaxCap}`,
       });
     } else if (plannableOrder.length > 0) {
-      const reorderedDm = fixSectionOrder(dmState.origDm);
-      const fixedDm =
-        dmState.origDm.startsWith("\uFEFF") && !reorderedDm.startsWith("\uFEFF")
-          ? `\uFEFF${reorderedDm}`
-          : reorderedDm;
-      if (fixedDm !== dmState.origDm) {
-        if (filePlans.length < maxFiles) {
-          filePlans.push({
-            file: dmState.dmAbs,
-            rel: dmState.dmRel,
-            changed: true,
-            patchCount: plannableOrder.length,
-            patches: plannableOrder.map((of) => ({
-              ruleId: "dsaf/design-md-section-order",
-              line: of.line || 1,
-              summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
-            })),
-            skipped: [],
-            newContent: fixedDm,
+      if (dmState.origDm === null) {
+        for (const of of plannableOrder) {
+          manualSkipped.push({
+            file: dmState.dmRel,
+            ruleId: of.ruleId,
+            line: of.line || 1,
+            reason: dmState.skipReason || "binary or UTF-16 encoded file — review manually",
           });
-        } else {
-          manualSkipped.push({ file: dmState.dmRel, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
+        }
+      } else {
+        const reorderedDm = fixSectionOrder(dmState.origDm);
+        const fixedDm =
+          dmState.origDm.startsWith("\uFEFF") && !reorderedDm.startsWith("\uFEFF")
+            ? `\uFEFF${reorderedDm}`
+            : reorderedDm;
+        if (fixedDm !== dmState.origDm) {
+          if (filePlans.length < maxFiles) {
+            filePlans.push({
+              file: dmState.dmAbs,
+              rel: dmState.dmRel,
+              changed: true,
+              patchCount: plannableOrder.length,
+              patches: plannableOrder.map((of) => ({
+                ruleId: "dsaf/design-md-section-order",
+                line: of.line || 1,
+                summary: `Reordered section '${of.message}' to canonical DESIGN.md order`,
+              })),
+              skipped: [],
+              newContent: fixedDm,
+            });
+          } else {
+            manualSkipped.push({ file: dmState.dmRel, ruleId: "budget", line: 0, reason: `exceeded maxFiles=${maxFiles} cap` });
+          }
         }
       }
+    } else if (dmState.origDm === null && dmState.unreadable) {
+      manualSkipped.push({
+        file: dmState.dmRel,
+        ruleId: "dsaf/design-md-section-order",
+        line: 0,
+        reason: dmState.skipReason || "binary or UTF-16 encoded file — review manually",
+      });
     }
   }
 

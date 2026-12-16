@@ -233,6 +233,14 @@ function filterPrecollectedFiles(rootDir, precollectedFiles, maxFiles = 3500) {
     if (!ensureReal() || !isWithinRoot(real)) continue;
     const realRel = relative(normCmp(rootReal), normCmp(real)).replace(/\\/g, "/");
     if (isExcludedReconRelPath(realRel, false, { isSymlinkTarget: true })) continue;
+    let isFile = false;
+    try {
+      isFile = statSync(full).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) continue;
+    if (isDsafGeneratedFile(full) || (real !== full && isDsafGeneratedFile(real))) continue;
     const realKey = normCmp(real);
     let isSym = typeof entry === "object" && entry && typeof entry.isSym === "boolean" ? entry.isSym : null;
     if (isSym === null) {

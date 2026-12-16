@@ -1415,6 +1415,223 @@ export function runSelfTest({
       );
     }
 
+    // R6-02..R6-10, R6-13..R6-17: Round 6 regressions, controls & linear O(N) perf bounds
+    {
+      const mkDiff = (file, lines) => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${lines}`;
+
+      // R6-02: No .trim() offset shift on indented style calls, generics, sx, Vue :style, and masked prefixes
+      for (const [label, file, diffBody] of [
+        ["indented styled arrow", "src/A.tsx", '+  const Box = styled("div")(\n+    ({ theme }) => ({ pointerEvents: "none" })\n+  );'],
+        ["indented generic call", "src/A.tsx", '+  const Box = styled.button<\n+    { a: number }\n+  >({ pointerEvents: "none" });'],
+        ["indented sx arrow", "src/A.tsx", '+  <Box\n+    sx={\n+      (t) => ({ pointerEvents: "none" })\n+    }\n+  />'],
+        ["indented Vue :style array", "src/A.vue", "+  <div\n+    :style=\"[\n+      baseStyle, { pointerEvents: 'none' }\n+    ]\"\n+  />"],
+        ["indented masked string before styled", "src/A.tsx", '+          const x = "123456789012345";styled("div")({ pointerEvents: "none" });'],
+      ]) {
+        assert.equal(classifyVisualDiff(mkDiff(file, diffBody)).bucket, "interaction-affecting", `R6-02 (${label})`);
+      }
+
+      // R6-03: Linear O(N) guarantees across all 4 single-line DoS vectors
+      for (const [label, file, payload] of [
+        ["5k styled.div`a`", "src/A.tsx", `+const x = ${"styled.div`a`;".repeat(5000)}`],
+        ["5k styled.div`/**/`", "src/A.tsx", `+const x = ${"styled.div`/**/`;".repeat(5000)}`],
+        ["5k styled.div`/* ` */`", "src/A.tsx", `+const x = ${"styled.div`/* ` */`;".repeat(5000)}`],
+        ["5k unclosed styled(", "src/A.tsx", `+const x = ${"styled(a ".repeat(5000)}`],
+        ["5k unclosed sx={t=>", "src/A.tsx", `+const x = ${"sx={t=>".repeat(5000)}`],
+        ["5k unclosed style={a", "src/A.tsx", `+const x = ${"style={a ".repeat(5000)}`],
+        ["5k unclosed Vue :style=\"{", "src/A.vue", `+const x = ${'<div :style="{'.repeat(5000)}`],
+        ["10k className={a} + cn(b)", "src/A.tsx", `+const x = ${"<div className={a} /> cn(b) ".repeat(10000)}`],
+        ["5k unclosed regex in className={", "src/A.tsx", `+const x = ${"<div className={a = /[; } /> ".repeat(5000)}`],
+      ]) {
+        const t0 = performance.now();
+        classifyVisualDiff(mkDiff(file, payload));
+        assert.ok(performance.now() - t0 < 5000, `R6-03 (${label}) must finish in <5000ms`);
+      }
+
+      // R6-04: Exit CSS comment mode at root ` and </style> mid-line
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const A = styled.div`\n+  color: red;\n+`; const clean = s.replace(/[/*]/g, "");\n+export const B = () => <button disabled>Go</button>;')).bucket,
+        "interaction-affecting",
+        "R6-04: regex /[/*]/g after multi-line styled template close must not enter block comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const A = styled.div`\n+  color: red;\n+`; const s = `/*`;\n+const B = styled.div`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R6-04: template `/*` after multi-line styled template close must not enter block comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<style>\n+.a { color: red; }\n+</style><script>const r = /[/*]/;\n+const B = styled.div`pointer-events: none;`;</script>")).bucket,
+        "interaction-affecting",
+        "R6-04: regex /[/*]/ after </style> mid-line close must not enter block comment"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<style>\n+.a { color: red; }\n+</style><div disabled />")).bucket,
+        "interaction-affecting",
+        "R6-04 control: markup attribute after mid-line </style> close still detected"
+      );
+
+      // R6-05: Unify savedCssQuote & carry cssQuote across lines inside styled.* templates
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`\n+  content: "${(p) =>\n+    p.x} /*";\n+  pointer-events: none;\n+`;')).bucket,
+        "interaction-affecting",
+        "R6-05: CSS double quote restored after multi-line ${...} prevents /* comment leak"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled.div`\n+  content: '${(p) =>\n+    p.x} `';\n+  pointer-events: none;\n+`;")).bucket,
+        "interaction-affecting",
+        "R6-05: CSS single quote restored after multi-line ${...} prevents backtick close"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`\n+  content: "line1\n+  ` /*";\n+  pointer-events: none;\n+`;')).bucket,
+        "interaction-affecting",
+        "R6-05: multi-line CSS quote without ${...} carries across lines"
+      );
+
+      // R6-06: Multi-arg & array-first style calls (single-line and multi-line)
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled("div")({ color: "red" }, { pointerEvents: "none" });')).bucket,
+        "interaction-affecting",
+        "R6-06: second object arg in styled('div')({ ... }, { ... }) must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled("div")(\n+  ({ theme }) => ({ color: "red" }),\n+  ({ disabled }) => ({ pointerEvents: "none" })\n+);')).bucket,
+        "interaction-affecting",
+        "R6-06: pendingStyleCallParen stays active for second callback arg"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled("div")([{ pointerEvents: "none" }, base]);')).bucket,
+        "interaction-affecting",
+        "R6-06: array-first styled('div')([{ ... }, base]) must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+export const s = style([{ pointerEvents: "none" }, base]);')).bucket,
+        "interaction-affecting",
+        "R6-06: Vanilla Extract style([{ ... }, base]) must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+export const s = style([\n+  base,\n+  {\n+    pointerEvents: "none",\n+  }\n+]);')).bucket,
+        "interaction-affecting",
+        "R6-06: multi-line Vanilla Extract style([base, { ... }]) must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled("div")(\n+  ({ theme }) => ({ color: "red" }),\n+  helper({ position: "top" })\n+);')).bucket,
+        "appearance-only",
+        "R6-06 control: helper call arg after callback inside multi-arg styled() stays appearance-only"
+      );
+
+      // R6-07: Vue :style multi-line helper call arg must not leak objStyleModeForLine
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<div :style=\"[\n+  getCfg({\n+    position: 'top',\n+  }),\n+  { color: 'red' }\n+]\" />")).bucket,
+        "appearance-only",
+        "R6-07: multi-line getCfg({ position: 'top' }) inside Vue :style array stays appearance-only"
+      );
+
+      // R6-08: Explicit skipSelfAtStart lets column-0 styled.button<{ abort previous comparison <
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const ok = css < 10 + 1\n+styled.button<{\n+  open: boolean;\n+}>`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R6-08: column-0 styled.button<{ after unbalanced comparison < must classify as interaction-affecting"
+      );
+
+      // R6-09: Bound inClassAttrBraceDepth & collect top-level strings outside helper spans on inClassAttr lines
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<button className={cn("bg-blue-500")} onClick={() => {\n+  const status = "hidden";\n+}} />')).bucket,
+        "appearance-only",
+        "R6-09: trailing onClick={() => { after className={...} must not leak inClassAttrBraceDepth"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={cn(\n+  clsx("bg-red-500"), "pointer-events-none",\n+)} />')).bucket,
+        "interaction-affecting",
+        "R6-09: sibling top-level string alongside clsx(...) inside multi-line className={ must be extracted"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={\n+  clsx("bg-red-500")} title="hidden" />')).bucket,
+        "appearance-only",
+        "R6-09 control: trailing attr after closing } of multi-line className={ must not false-positive"
+      );
+
+      // R6-10: Skip JS regex literals across delimiter/mask/template/JSX scanners
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const r = /`/; const B = styled.div`pointer-events: none;`;")).bucket,
+        "interaction-affecting",
+        "R6-10: /`/ regex literal must not mask following styled.div template"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<div className={s.replace(/}/, "") && "fixed"} />')).bucket,
+        "interaction-affecting",
+        "R6-10: /}/ regex literal inside className={...} must not close brace early"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<Box sx={{ content: s.replace(/}/, ""), pointerEvents: "none" }} />')).bucket,
+        "interaction-affecting",
+        "R6-10: /}/ regex literal inside sx={{...}} must not close brace early"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+<button data-x={s.replace(/}/, "")} disabled />')).bucket,
+        "interaction-affecting",
+        "R6-10: /}/ regex literal inside JSX attr {...} must not drop disabled"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", '+const B = styled.div`\n+  content: "${(p) => p.s.replace(/`/, \'\')}";\n+  pointer-events: none;\n+`;')).bucket,
+        "interaction-affecting",
+        "R6-10: /`/ regex literal inside styled.div ${...} must not break template slicing"
+      );
+
+      // R6-13: TS <const T,>, interface call sigs, and multi-line return type arrows stay logic-only
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const fn = <const T,>(x: T) => x;")).bucket,
+        "logic-only",
+        "R6-13: TS <const T,>(x: T) => x stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+interface I { <T>(x: T): void; }")).bucket,
+        "logic-only",
+        "R6-13: TS interface call signature <T>(x: T): void stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const fn = <T = string>(x: T):\n+  Foo => x;")).bucket,
+        "logic-only",
+        "R6-13: TS multi-line return type generic arrow stays logic-only"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const el = <Modal>(Hi): ok</Modal>;")).bucket,
+        "appearance-only",
+        "R6-13 control: JSX element with parenthesized child and colon remains appearance-only"
+      );
+
+      // R6-14: Vue :style array parenthesized ternary style objects
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<div :style=\"[(ok ? { pointerEvents: 'none' } : { color: 'red' })]\" />")).bucket,
+        "interaction-affecting",
+        "R6-14: parenthesized ternary inside Vue :style array must extract { pointerEvents: 'none' }"
+      );
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.vue", "+<div :style=\"[(ok ? getCfg({ position: 'top' }) : { color: 'red' })]\" />")).bucket,
+        "appearance-only",
+        "R6-14 control: helper call inside parenthesized ternary still excluded"
+      );
+
+      // R6-15: Nested template literal in findTopLevelComma
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/a.css.ts", '+globalStyle(`a ${`x, y`}`, { pointerEvents: "none" });')).bucket,
+        "interaction-affecting",
+        "R6-15: nested template comma inside globalStyle first arg must not break arg split"
+      );
+
+      // R6-16: Earliest template start on line (styled.* before <style jsx>)
+      assert.equal(
+        classifyVisualDiff(mkDiff("src/A.tsx", "+const B = styled.div`pointer-events: none;`; const C = () => <style jsx>{`color: red;`}</style>;")).bucket,
+        "interaction-affecting",
+        "R6-16: earlier styled.div template must not be skipped when <style jsx> follows"
+      );
+
+      // R6-17: Strip leading UTF-8 BOM from diff text in parseUnifiedDiff
+      assert.deepEqual(
+        extractChangedFiles("\uFEFFdiff --git a/src/a.css b/src/a.css\nnew file mode 100644"),
+        ["src/a.css"],
+        "R6-17: BOM-prefixed diff --git line-1 header must parse file path"
+      );
+    }
+
     console.log(`CLASSIFY_VISUAL_DIFF_SELF_TEST_PASSED (v${CLASSIFIER_VERSION} logic-only + appearance-only + interaction-affecting)`);
     return 0;
   } finally {

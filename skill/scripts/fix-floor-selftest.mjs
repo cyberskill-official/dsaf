@@ -684,10 +684,20 @@ export function runSelfTest({
       true,
       "R25 A2-H3: bind:muted={false} must be skipped cleanly instead of duplicating muted attr"
     );
+    const dirSymType = process.platform === "win32" ? "junction" : "dir";
+    const isWinSymPerm = (err) => process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
     const r25FixSelfPath = fileURLToPath(FIX_MODULE_URL);
     const fixSymCli = join(scratch, "fix-sym.mjs");
-    symlinkSync(r25FixSelfPath, fixSymCli);
-    assert.equal(spawnSync(process.execPath, [fixSymCli, "--help"], { encoding: "utf8" }).status, 0);
+    let fixCliSymOk = true;
+    try {
+      symlinkSync(r25FixSelfPath, fixSymCli);
+    } catch (err) {
+      if (isWinSymPerm(err)) fixCliSymOk = false;
+      else throw err;
+    }
+    if (fixCliSymOk) {
+      assert.equal(spawnSync(process.execPath, [fixSymCli, "--help"], { encoding: "utf8" }).status, 0);
+    }
 
     // Round 26 regressions (A2-H4 TW v4 functional/uppercase variants, A2-M5 cva/cn outline-none, A2-L16 inline-size: 100vw)
     const r26FixDir = join(scratch, "r26-fix");
@@ -713,9 +723,18 @@ export function runSelfTest({
     writeFileSync(join(r27SymProj, "protected-dir/tokens.css"), ".t { outline: none; }\n");
     writeFileSync(join(r27SymProj, ".dsaf/rules.json"), JSON.stringify({ protectedFiles: ["protected-dir/**"] }));
     writeFileSync(join(r27SymProj, "src/ok.css"), ".ok { transition: all 200ms; }\n");
-    symlinkSync(r27DanglingBakTarget, join(r27SymProj, "src/ok.css.dsaf.bak"));
-    symlinkSync(r27OutVictim, join(r27SymProj, "src/leak.css"));
-    symlinkSync(join(r27SymProj, "protected-dir/tokens.css"), join(r27SymProj, "src/bypass.css"));
+    const trySymFile = (target, link) => {
+      try {
+        symlinkSync(target, link, "file");
+        return true;
+      } catch (err) {
+        if (isWinSymPerm(err)) return false;
+        throw err;
+      }
+    };
+    trySymFile(r27DanglingBakTarget, join(r27SymProj, "src/ok.css.dsaf.bak"));
+    trySymFile(r27OutVictim, join(r27SymProj, "src/leak.css"));
+    trySymFile(join(r27SymProj, "protected-dir/tokens.css"), join(r27SymProj, "src/bypass.css"));
     const r27FixRes = applyFloorFixes(r27SymProj, { dryRun: false, backup: true });
     assert.equal(r27FixRes.filesModified, 1, "Only regular src/ok.css must be modified");
     assert.equal(readFileSync(r27OutVictim, "utf8"), ".v { outline: none; }\n", "External symlink target must not be overwritten");
@@ -1545,33 +1564,50 @@ export function runSelfTest({
       const srcOkCss = join(r68VendorSymDir, "src/ok.css");
       writeFileSync(vendorUiCss, ".a { transition: all 0.2s; }\n");
       writeFileSync(srcOkCss, ".b { transition: all 0.2s; }\n");
-      symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"));
-      const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
-      assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
-      assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+      let r68VendorSymOk = true;
+      try {
+        symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"), dirSymType);
+      } catch (err) {
+        if (isWinSymPerm(err)) r68VendorSymOk = false;
+        else throw err;
+      }
+      if (r68VendorSymOk) {
+        const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
+        assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
+        assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+      }
 
       const r68AliasDir = join(r67Dir, "alias-sym");
       mkdirSync(join(r68AliasDir, "src/real"), { recursive: true });
       const aliasTargetCss = join(r68AliasDir, "src/real/sub.css");
       writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; }\n");
-      symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"));
-      assert.equal(
-        hasSymlinkSegmentWithinRoot(r68AliasDir, join(r68AliasDir, "src/a-alias/sub.css")),
-        true,
-        "R68 #3: ancestor symlink traversal inside target root must be detected"
-      );
+      let r68AliasSymOk = true;
+      try {
+        symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"), dirSymType);
+      } catch (err) {
+        if (isWinSymPerm(err)) r68AliasSymOk = false;
+        else throw err;
+      }
+      if (r68AliasSymOk) {
+        assert.equal(
+          hasSymlinkSegmentWithinRoot(r68AliasDir, join(r68AliasDir, "src/a-alias/sub.css")),
+          true,
+          "R68 #3: ancestor symlink traversal inside target root must be detected"
+        );
+      }
 
       const r68DirectSymDir = join(r67Dir, "direct-sym");
       mkdirSync(join(r68DirectSymDir, "src"), { recursive: true });
       const directSymCss = join(r68DirectSymDir, "src/sym.css");
-      symlinkSync(aliasTargetCss, directSymCss);
-      const r68DirectDirRes = applyFloorFixes(r68DirectSymDir, { dryRun: false });
-      assert.equal(r68DirectDirRes.filesModified, 0, "R68 #3: escaping symlink inside target root must be refused");
-      const r68DirectFileRes = applyFloorFixes(directSymCss, { dryRun: false });
-      assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
-      assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
-      assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
-      assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+      if (trySymFile(aliasTargetCss, directSymCss)) {
+        const r68DirectDirRes = applyFloorFixes(r68DirectSymDir, { dryRun: false });
+        assert.equal(r68DirectDirRes.filesModified, 0, "R68 #3: escaping symlink inside target root must be refused");
+        const r68DirectFileRes = applyFloorFixes(directSymCss, { dryRun: false });
+        assert.equal(r68DirectFileRes.filesModified, 0, "R68 #3: direct file symlink target must be refused");
+        assert.equal(r68DirectFileRes.protectedSkipped.length, 1);
+        assert.match(r68DirectFileRes.protectedSkipped[0].reason, /symlink/i);
+        assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified before canonical pass");
+      }
 
       const r68AliasRes = applyFloorFixes(r68AliasDir, { dryRun: false });
       assert.equal(r68AliasRes.filesModified, 1, "R68 #3: canonical src/real/sub.css must be patched without shadowing by src/a-alias");
@@ -2750,20 +2786,32 @@ export function runSelfTest({
       mkdirSync(join(r145Dir, "dir-alias/src"), { recursive: true });
       const daCss = join(r145Dir, "dir-alias/src/bad.css");
       writeFileSync(daCss, "button:focus { outline: none; }\n");
-      let symOk = true;
+      let fileSymOk = true;
       try {
-        symlinkSync("bad.css", join(r145Dir, "file-alias/src/a-alias.css"));
-        symlinkSync("src", join(r145Dir, "dir-alias/a-link"));
-      } catch {
-        symOk = false;
+        symlinkSync("bad.css", join(r145Dir, "file-alias/src/a-alias.css"), "file");
+      } catch (err) {
+        if (isWinSymPerm(err)) fileSymOk = false;
+        else throw err;
       }
-      if (symOk) {
+      let dirSymOk = true;
+      try {
+        symlinkSync(
+          process.platform === "win32" ? join(r145Dir, "dir-alias/src") : "src",
+          join(r145Dir, "dir-alias/a-link"),
+          dirSymType
+        );
+      } catch (err) {
+        if (isWinSymPerm(err)) dirSymOk = false;
+        else throw err;
+      }
+      if (fileSymOk) {
         const faRes = applyFloorFixes(join(r145Dir, "file-alias"), { dryRun: false, dsCss: false });
         assert.equal(faRes.beforeFloor, 1, `R145 file-alias expected beforeFloor=1: ${JSON.stringify(faRes)}`);
         assert.equal(faRes.afterFloor, 0, `R145 file-alias expected afterFloor=0: ${JSON.stringify(faRes)}`);
         assert.equal(faRes.filesModified, 1);
         assert.equal(faRes.protectedSkipped.length, 0);
-
+      }
+      if (dirSymOk) {
         const daRes = applyFloorFixes(join(r145Dir, "dir-alias"), { dryRun: false, dsCss: false });
         assert.equal(daRes.beforeFloor, 1, `R145 dir-alias expected beforeFloor=1: ${JSON.stringify(daRes)}`);
         assert.equal(daRes.afterFloor, 0, `R145 dir-alias expected afterFloor=0: ${JSON.stringify(daRes)}`);
@@ -3977,9 +4025,9 @@ export function runSelfTest({
         writeFileSync(join(c504Real, "dsaf.config.json"), JSON.stringify({ ignores: ["DESIGN.md"] }));
         let c504SymOk = true;
         try {
-          symlinkSync(c504Real, c504Sym, process.platform === "win32" ? "junction" : "dir");
+          symlinkSync(c504Real, c504Sym, dirSymType);
         } catch (err) {
-          if (process.platform === "win32" && err?.code === "EPERM") c504SymOk = false;
+          if (isWinSymPerm(err)) c504SymOk = false;
           else throw err;
         }
         if (c504SymOk) {
@@ -4033,6 +4081,68 @@ export function runSelfTest({
         writeFileSync(dmNoBomPath, dmContent, "utf8");
         applyFloorFixes(c516NoBomDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
         assert.equal(readFileSync(dmNoBomPath, "utf8").startsWith("\uFEFF"), false, "C5-16 clean control: non-BOM DESIGN.md remains without \\uFEFF");
+      }
+
+      // C6-01: UTF-16LE/BE, non-UTF-8, and binary DESIGN.md must never be overwritten with mojibake
+      {
+        const dmBadOrder = [
+          "# Spec",
+          "",
+          "## Known Gaps",
+          "Pending dark tokens.",
+          "",
+          "## Colors",
+          "- **Canvas**: #ffffff",
+          "- **Ink**: #111827",
+          "",
+        ].join("\n");
+
+        const dmLeDir = join(scratch, "c601-dm-u16le");
+        mkdirSync(dmLeDir, { recursive: true });
+        const dmLePath = join(dmLeDir, "DESIGN.md");
+        const dmLeRaw = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dmBadOrder, "utf16le")]);
+        writeFileSync(dmLePath, dmLeRaw);
+        const dmLeRes = applyFloorFixes(dmLeDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmLeRes.filesModified, 0, "C6-01: UTF-16LE DESIGN.md must not be rewritten");
+        assert.equal(dmLeRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /UTF-16/i.test(m.reason)), true, "C6-01: UTF-16LE DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmLePath), dmLeRaw), 0, "C6-01: UTF-16LE DESIGN.md bytes must stay identical");
+
+        const dmBeDir = join(scratch, "c601-dm-u16be");
+        mkdirSync(dmBeDir, { recursive: true });
+        const dmBePath = join(dmBeDir, "DESIGN.md");
+        const dmBeRaw = Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(dmBadOrder, "utf16le").swap16()]);
+        writeFileSync(dmBePath, dmBeRaw);
+        const dmBeRes = applyFloorFixes(dmBeDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmBeRes.filesModified, 0, "C6-01: UTF-16BE DESIGN.md must not be rewritten");
+        assert.equal(dmBeRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /UTF-16/i.test(m.reason)), true, "C6-01: UTF-16BE DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmBePath), dmBeRaw), 0, "C6-01: UTF-16BE DESIGN.md bytes must stay identical");
+
+        const dmLatDir = join(scratch, "c601-dm-nonutf8");
+        mkdirSync(dmLatDir, { recursive: true });
+        const dmLatPath = join(dmLatDir, "DESIGN.md");
+        const dmLatRaw = Buffer.concat([Buffer.from("# Spec ", "utf8"), Buffer.from([0xe9]), Buffer.from(`\n${dmBadOrder}`, "utf8")]);
+        writeFileSync(dmLatPath, dmLatRaw);
+        const dmLatRes = applyFloorFixes(dmLatDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmLatRes.filesModified, 0, "C6-01: non-UTF-8 DESIGN.md must not be rewritten");
+        assert.equal(dmLatRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /non-UTF-8/i.test(m.reason)), true, "C6-01: non-UTF-8 DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmLatPath), dmLatRaw), 0, "C6-01: non-UTF-8 DESIGN.md bytes must stay identical");
+
+        const dmBinDir = join(scratch, "c601-dm-binary");
+        mkdirSync(dmBinDir, { recursive: true });
+        const dmBinPath = join(dmBinDir, "DESIGN.md");
+        const dmBinRaw = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+        writeFileSync(dmBinPath, dmBinRaw);
+        const dmBinRes = applyFloorFixes(dmBinDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmBinRes.filesModified, 0, "C6-01: binary DESIGN.md must not be rewritten");
+        assert.equal(dmBinRes.manualSkipped.some((m) => m.file === "DESIGN.md" && /binary/i.test(m.reason)), true, "C6-01: binary DESIGN.md must record manualSkipped");
+        assert.equal(Buffer.compare(readFileSync(dmBinPath), dmBinRaw), 0, "C6-01: binary DESIGN.md bytes must stay identical");
+
+        const dmCleanDir = join(scratch, "c601-dm-utf8-control");
+        mkdirSync(dmCleanDir, { recursive: true });
+        writeFileSync(join(dmCleanDir, "DESIGN.md"), dmBadOrder, "utf8");
+        const dmCleanRes = applyFloorFixes(dmCleanDir, { rules: ["design-md-section-order"], dryRun: false, dsCss: false });
+        assert.equal(dmCleanRes.filesModified, 1, "C6-01 clean control: UTF-8 DESIGN.md still fixes");
+        assert.equal(dmCleanRes.afterFloor, 0);
       }
     }
 

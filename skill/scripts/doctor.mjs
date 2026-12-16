@@ -25,7 +25,7 @@ import { auditDesignMd } from "./audit-design-md.mjs";
 import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
+import { checkTarget, decodeSourceBytes, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, stripYamlComments } from "./update.mjs";
@@ -399,14 +399,15 @@ function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
         const rawRel = relative(absRoot, cur).replace(/\\/g, "/");
         let parentDisplay = rawRel;
         if (rawRel === ".." || rawRel.startsWith("../") || isAbsolute(rawRel)) {
-          const realRel = relative(rootReal, cur).replace(/\\/g, "/");
+          const curReal = safeRealpath(cur);
+          const realRel = relative(rootReal, curReal).replace(/\\/g, "/");
           if (realRel === "" || (realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel))) {
             parentDisplay = realRel;
           } else if (ciFs) {
-            const ciRel = relative(rootReal.toLowerCase(), cur.toLowerCase()).replace(/\\/g, "/");
+            const ciRel = relative(rootReal.toLowerCase(), curReal.toLowerCase()).replace(/\\/g, "/");
             if (ciRel === "" || (ciRel !== ".." && !ciRel.startsWith("../") && !isAbsolute(ciRel))) {
               const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
-              parentDisplay = cur.length >= rootPref.length ? cur.slice(rootPref.length).replace(/\\/g, "/") : "";
+              parentDisplay = curReal.length >= rootPref.length ? curReal.slice(rootPref.length).replace(/\\/g, "/") : "";
             }
           }
         }
@@ -760,6 +761,81 @@ export function refreshReceipts(targetDir = ".", options = {}) {
   };
 }
 
+const HOOK_CMD_RE = /(@cyberskill\/dsaf@[^\s"'`\\]+|dsaf(?:\.mjs)?)(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\\r?\n|\s)+hook\b/gi;
+const CI_GATE_CMD_RE = /(@cyberskill\/dsaf@[^\s"'`\\]+|dsaf(?:\.mjs)?)(?:(?:\\*"){1,2}|''|\\*['`]|\\(?=\r?\n))?(?:\\\\(?:\\r)?\\n|\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b/gi;
+
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec) {
+  if (isPkgSpec) {
+    return idx === 0 || !/[A-Za-z0-9_.@\\/-]/.test(text[idx - 1]);
+  }
+  if (idx === 0) return true;
+  const prev = text[idx - 1];
+  if (prev !== "/" && prev !== "\\") {
+    if (/[A-Za-z0-9_.@-]/.test(prev)) {
+      if ((prev === "n" || prev === "r" || prev === "t") && idx >= 2 && text[idx - 2] === "\\") {
+        let bs = 0;
+        for (let k = idx - 2; k >= 0 && text[k] === "\\"; k--) bs++;
+        if (bs % 2 === 1) return true;
+      }
+      return false;
+    }
+    return true;
+  }
+  const segs = [];
+  let pos = idx;
+  while (pos > 0 && segs.length < 4) {
+    let sepCount = 0;
+    while (pos > 0 && (text[pos - 1] === "/" || text[pos - 1] === "\\")) {
+      pos--;
+      sepCount++;
+    }
+    if (sepCount === 0) break;
+    const end = pos;
+    while (pos > 0 && !/[/\\\s"'`;|&()=<>,{}\[\]]/.test(text[pos - 1])) {
+      pos--;
+    }
+    if (pos > 0 && text[pos - 1] === "\\" && end > pos && (text[pos] === "n" || text[pos] === "r" || text[pos] === "t")) {
+      let bs = 0;
+      for (let k = pos - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+      if (bs % 2 === 1 && end - pos > 1 && text[pos + 1] === "@") {
+        pos++;
+      }
+    }
+    const seg = text.slice(pos, end);
+    if (!seg) break;
+    segs.push(seg);
+    if (pos === 0 || (text[pos - 1] !== "/" && text[pos - 1] !== "\\")) break;
+  }
+  if (segs.length === 0) return false;
+  const pkgIdx = segs[0].toLowerCase() === "bin" ? 1 : 0;
+  if (pkgIdx >= segs.length) return true;
+  const pkg = segs[pkgIdx];
+  const scope = segs[pkgIdx + 1];
+  const pkgLow = pkg.toLowerCase();
+  const scopeLow = scope ? scope.toLowerCase() : "";
+  if (pkg.startsWith("@")) {
+    return pkgLow === "@cyberskill" && pkgIdx === 0;
+  }
+  if (pkg.includes("@") && pkgIdx === 0) return false;
+  if (scope && scope.startsWith("@")) {
+    return scopeLow === "@cyberskill" && pkgLow === "dsaf";
+  }
+  if (scopeLow === "node_modules") {
+    return pkgLow === "dsaf";
+  }
+  return true;
+}
+
+function hasMatchingDsafCommand(text, cmdRe) {
+  if (!text) return false;
+  cmdRe.lastIndex = 0;
+  let m;
+  while ((m = cmdRe.exec(text)) !== null) {
+    if (hasValidDsafCommandPrefix(text, m.index, m[1].startsWith("@"))) return true;
+  }
+  return false;
+}
+
 export function runDoctor(targetDir = ".", options = {}) {
   if (typeof targetDir !== "string" || targetDir.trim().length === 0) {
     throw new Error("Target directory must be a non-empty path.");
@@ -943,10 +1019,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     if (!isRegularFile(abs)) continue;
     try {
       const raw = readBoundedUtf8(abs);
-      if (
-        raw !== null &&
-        /dsaf-hook|(?:(?<![A-Za-z0-9_.-])(?<!@(?!cyberskill\/dsaf\/)[A-Za-z0-9_.-]+\/(?:[^\s"'`\\]*\/)?)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+hook\b/i.test(raw)
-      ) {
+      if (raw !== null && (/dsaf-hook/i.test(raw) || hasMatchingDsafCommand(raw, HOOK_CMD_RE))) {
         installedHooks.push(hc);
       }
     } catch {}
@@ -1021,7 +1094,11 @@ export function runDoctor(targetDir = ".", options = {}) {
       const raw = readBoundedUtf8(join(root, wf));
       if (raw === null) return false;
       const active = stripYamlComments(raw);
-      return /(?:(?<![A-Za-z0-9_@./-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs|(?:(?<![A-Za-z0-9_.-])(?<!@(?!cyberskill\/dsaf\/)[A-Za-z0-9_.-]+\/(?:[^\s"'`\\]*\/)?)dsaf(?:\.mjs)?|(?<![A-Za-z0-9_@./-])@cyberskill\/dsaf(?:@[^\s"'`\\]+)?)(?:\\*["'`]|''|\\(?=\r?\n))?(?:\\\r?\n|\s)+(?:audit|check|tokens|hook|doctor|runtime|diff|figma-diff|scorecard)\b)/i.test(active);
+      return (
+        /(?:(?<![A-Za-z0-9_@./\\-])cyberskill-official\/dsaf(?:\/[A-Za-z0-9._/-]+)?@|check-design-discipline|dsaf-regression-gate|audit-(?:pipeline|tokens|runtime|diff|figma-diff)\.mjs|dsaf-hook\.mjs)/i.test(
+          active
+        ) || hasMatchingDsafCommand(active, CI_GATE_CMD_RE)
+      );
     } catch {
       return false;
     }
@@ -1560,14 +1637,17 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
     try {
       const fd = openSync(abs, "r");
       let hdrText = "";
+      let decodedHdr = null;
       let bytesRead = 0;
       const hdrBuf = Buffer.alloc(65_536);
       try {
         bytesRead = readSync(fd, hdrBuf, 0, hdrBuf.length, 0);
-        hdrText = hdrBuf.toString("utf8", 0, bytesRead).replace(/^\uFEFF/, "");
+        decodedHdr = decodeSourceBytes(hdrBuf.subarray(0, bytesRead));
       } finally {
         closeSync(fd);
       }
+      if (decodedHdr === null) continue;
+      hdrText = decodedHdr.replace(/^\uFEFF/, "");
       const firstLine = hdrText.split(/\r?\n/, 1)[0] || "";
       const hmStart = /\/\*\s*@(?:ds-bundle|dsaf-provenance):\s*/.exec(firstLine);
       if (!hmStart) continue;
@@ -1619,22 +1699,30 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         });
         continue;
       }
-      if (closeIdx === -1) continue;
+      if (closeIdx === -1) {
+        if (hdrText[scanStart] === "{") {
+          malformed.push({
+            artifact: withBase(bundleRel),
+            source: withBase(bundleRel),
+            reason: "Invalid provenance comment header: unterminated JSON block comment.",
+          });
+        }
+        continue;
+      }
       const bodyStr = hdrText.slice(bodyStart, closeIdx).trim();
-      if (!(bodyStr.startsWith("{") && bodyStr.endsWith("}"))) continue;
+      if (!bodyStr.startsWith("{")) continue;
       const meta = JSON.parse(bodyStr);
-      const srcMap =
-        meta && typeof meta === "object" && !Array.isArray(meta)
-          ? Object.hasOwn(meta, "sources")
-            ? meta.sources !== undefined && meta.sources !== null
-              ? meta.sources
-              : Object.hasOwn(meta, "sourceHashes")
-              ? meta.sourceHashes
-              : null
-            : Object.hasOwn(meta, "sourceHashes")
-            ? meta.sourceHashes
-            : meta
-          : null;
+      const hasSources = isPlainObj(meta) && Object.hasOwn(meta, "sources");
+      const hasSourceHashes = isPlainObj(meta) && Object.hasOwn(meta, "sourceHashes");
+      const srcMap = isPlainObj(meta)
+        ? isPlainObj(meta.sources)
+          ? meta.sources
+          : isPlainObj(meta.sourceHashes)
+          ? meta.sourceHashes
+          : !hasSources && !hasSourceHashes
+          ? meta
+          : null
+        : null;
       if (srcMap && typeof srcMap === "object" && !Array.isArray(srcMap)) {
         for (const [srcRel, exp] of Object.entries(srcMap)) verifySourceHash(bundleRel, srcRel, exp);
       }

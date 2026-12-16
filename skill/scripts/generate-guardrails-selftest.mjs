@@ -6535,6 +6535,210 @@ export const Logo = () => (
         const c512Clean = runGate(r5Checker, c512CleanDir);
         assert.equal(c512Clean.status, 0, `C5-12 clean control: clean arrow+comment JSX and a!! comparison must pass: ${c512Clean.stdout}`);
       }
+
+      // Round 6 regressions (C6-09..C6-13)
+      {
+        const r6Out = join(scratch, "r6-out");
+        mkdirSync(r6Out, { recursive: true });
+        const [r6Checker] = generateGuardrails({ targetDir: appDir, outDir: r6Out, stack: "react" });
+
+        // C6-09: projectMdxAsAstro keeps JSX children of capitalized <Link>, <Input>, <Code>, <Img> while masking lowercase <code> / void tags
+        const c609FailDir = join(scratch, "r6-c609-fail");
+        mkdirSync(c609FailDir, { recursive: true });
+        writeFileSync(join(c609FailDir, "Link.mdx"), '<Link href="/a">\n\n    <span style={{ color: "#ff00aa" }} />\n</Link>\n');
+        writeFileSync(join(c609FailDir, "Input.mdx"), '<Input>\n\n    <span style={{ color: "#112233" }} />\n</Input>\n');
+        writeFileSync(join(c609FailDir, "Code.mdx"), '<Code><span style={{ color: "#445566" }} /></Code>\n');
+        writeFileSync(join(c609FailDir, "Img.mdx"), '<Img>\n\n    <span style={{ color: "#778899" }} />\n</Img>\n');
+        const c609Fail = runGate(r6Checker, c609FailDir);
+        assert.equal(c609Fail.status, 1, `C6-09: capitalized MDX components must retain JSX children: ${c609Fail.stdout}`);
+        assert.match(c609Fail.stdout, /styleColors=4 \(max 0\)/, `C6-09: expected 4 styleColors: ${c609Fail.stdout}`);
+
+        const c609CleanDir = join(scratch, "r6-c609-clean");
+        mkdirSync(c609CleanDir, { recursive: true });
+        writeFileSync(join(c609CleanDir, "LowerCode.mdx"), '<code><span style={{ color: "#ff00aa" }} /></code>\n');
+        writeFileSync(join(c609CleanDir, "LowerVoid.mdx"), '<input />\n\n    <span style={{ color: "#ff00aa" }} />\n');
+        writeFileSync(join(c609CleanDir, "LinkClean.mdx"), '<Link href="/a">\n\n    <span className="text-fg" />\n</Link>\n');
+        const c609Clean = runGate(r6Checker, c609CleanDir);
+        assert.equal(c609Clean.status, 0, `C6-09 clean control: lowercase <code>, void <input>, and clean <Link> must pass: ${c609Clean.stdout}`);
+
+        // C6-10: O(N) per-line fail cache on early-break regex scans (</tag>, </>, bad flags, HTML attr slash) + positive controls
+        const c610PerfCases = [
+          ["rx-close-div.tsx", "//1\n//2\n//3\n//4\n" + "x = /[".repeat(30000) + "]</div>\n", 0, null],
+          ["rx-close-frag.tsx", "//1\n//2\n//3\n//4\n" + "x = /[".repeat(15000) + "]</>\n", 0, null],
+          ["rx-bad-flag.tsx", "//1\n//2\n//3\n//4\n" + "x = /[".repeat(16000) + "]/z\n", 0, null],
+          ["rx-html-attr.tsx", "//1\n//2\n//3\n//4\n" + "x = /[".repeat(15000) + '<a href="]/">\n', 0, null],
+          [
+            "rx-multi-bad.tsx",
+            "//1\n//2\n//3\n//4\n" +
+              "x = /[".repeat(8000) +
+              "]</div>; " +
+              "x = /[".repeat(8000) +
+              ']/z;\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n',
+            1,
+            /styleColors=1 \(max 0\)/,
+          ],
+          [
+            "rx-positive-controls.tsx",
+            'const r1 = /<a href="[ / ] /g">/; const r2 = /[ ] /gz /; const r3 = /[ ] /z /;\n/* style={{ color: "#ff00aa" }} */\nexport const Ok = () => <div className="text-fg" />;\n',
+            0,
+            null,
+          ],
+        ];
+        for (const [fname, body, expStatus, outRe] of c610PerfCases) {
+          const pDir = join(scratch, `r6-c610-${fname}`);
+          mkdirSync(pDir, { recursive: true });
+          writeFileSync(join(pDir, fname), body);
+          const t0 = performance.now();
+          const res = runGate(r6Checker, pDir);
+          const dt = performance.now() - t0;
+          assert.equal(res.status, expStatus, `C6-10 (${fname}): expected exit ${expStatus}, got ${res.status}: ${res.stdout}`);
+          if (outRe) assert.match(res.stdout, outRe, `C6-10 (${fname}): unexpected output: ${res.stdout}`);
+          assert.ok(dt < 5000, `C6-10 (${fname}): expected < 5000ms (O(N)), took ${dt.toFixed(1)}ms`);
+        }
+
+        // C6-11: findBalancedDelimEnd O(N) memoization across nested JSX {/(/\${ + unclosed <!-- failAll()
+        const c611Cases = [
+          ["deep-jsx.mdx", "{" + "<div>{".repeat(8000) + "\n", 0, null],
+          ["deep-jsx.tsx", "export const X = {" + "<div>{".repeat(8000) + "\n", 0, null],
+          ["styled-tpl-jsx.tsx", "const X = styled.div`${" + "<div>{".repeat(8000) + "}`;\n", 0, null],
+          ["paren-in-jsx.tsx", "foo(" + "<div>{(".repeat(8000) + "\n", 0, null],
+          ["tpl-in-jsx.tsx", "<Widget prop={" + "<div>{`${".repeat(4000) + "\n", 0, null],
+          [
+            "deep-jsx-bad.tsx",
+            'export const Bad = () => <div style={{ color: "#ff00aa" }} />;\nexport const X = {' + "<div>{".repeat(8000) + "\n",
+            1,
+            /styleColors=1 \(max 0\)/,
+          ],
+          [
+            "unclosed-html-cmt.tsx",
+            'styled("div")(<!-- \n;<div style={{ color: "#ff00aa" }} />\nconst y = fn();\n',
+            1,
+            /styleColors=1 \(max 0\)/,
+          ],
+          [
+            "closed-html-cmt-styled.tsx",
+            'styled("div")(<!-- ) -->\n, { padding: "7px", color: "#ff00aa" });\n',
+            1,
+            /styleColors=1 \(max 0\)/,
+          ],
+          [
+            "widget-unclosed-html-cmt.tsx",
+            '<Widget prop={fn(<!-- )\n} />\n;<div style={{ color: "#ff00aa" }} />\n',
+            1,
+            /styleColors=1 \(max 0\)/,
+          ],
+        ];
+        for (const [fname, body, expStatus, outRe] of c611Cases) {
+          const pDir = join(scratch, `r6-c611-${fname}`);
+          mkdirSync(pDir, { recursive: true });
+          writeFileSync(join(pDir, fname), body);
+          const t0 = performance.now();
+          const res = runGate(r6Checker, pDir);
+          const dt = performance.now() - t0;
+          assert.equal(res.status, expStatus, `C6-11 (${fname}): expected exit ${expStatus}, got ${res.status}: ${res.stdout}`);
+          if (outRe) assert.match(res.stdout, outRe, `C6-11 (${fname}): unexpected output: ${res.stdout}`);
+          assert.ok(dt < 5000, `C6-11 (${fname}): expected < 5000ms (O(N)), took ${dt.toFixed(1)}ms`);
+        }
+
+        // C6-12: isTsNonNullBang tracks ctxStackF JSX tags/text so apostrophes & parens inside JSX text never break ! /regex/ or waivers
+        const c612FailDir = join(scratch, "r6-c612-fail");
+        mkdirSync(c612FailDir, { recursive: true });
+        writeFileSync(
+          join(c612FailDir, "UnwaivedJsxApos.tsx"),
+          'export const A = () => <div>it\'s ok</div>; if (true)! /`/.test("x");\nexport const Bad = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c612FailDir, "UnwaivedJsxParen.tsx"),
+          'export const X = (c: boolean) => {\n  if (<div>)</div> && c)! /`/.test("x");\n  return <div style={{ color: "#ff00aa" }} />;\n};\n'
+        );
+        const c612Fail = runGate(r6Checker, c612FailDir);
+        assert.equal(c612Fail.status, 1, `C6-12: unwaived drift after JSX apostrophe/paren must fail: ${c612Fail.stdout}`);
+        assert.match(c612Fail.stdout, /styleColors=2 \(max 0\)/, `C6-12: expected 2 styleColors: ${c612Fail.stdout}`);
+
+        const c612CleanDir = join(scratch, "r6-c612-clean");
+        mkdirSync(c612CleanDir, { recursive: true });
+        writeFileSync(
+          join(c612CleanDir, "ShortJsxApos.tsx"),
+          'export const A = () => <div>it\'s ok</div>; if (true)! /`/.test("x");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c612CleanDir, "CachedJsxApos.tsx"),
+          "// pad\n".repeat(45) +
+            'export const A = () => <div>it\'s ok</div>;\nif (true)! /`/.test("x");\n// next\nif (false)! /`/.test("y");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c612CleanDir, "ParenInJsx.tsx"),
+          'export const X = (c: boolean) => {\n  if (<div>)</div> && c)! /`/.test("x");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\n  return <div style={{ color: "#ff00aa" }} />;\n};\n'
+        );
+        writeFileSync(
+          join(c612CleanDir, "NestedExprApos.tsx"),
+          'export const A = () => <div>it\'s <span>{"don\'t" + (\'a\')}</span> and (more)</div>; if (true)! /`/.test("x");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        writeFileSync(
+          join(c612CleanDir, "TsGenericBeforeBang.tsx"),
+          'const f = <const T,>(x: T) => x;\nif (true)! /`/.test("x");\n// dsaf-ignore dsaf/hardcoded-color -- brand legacy hero exception\nexport const Ok = () => <div style={{ color: "#ff00aa" }} />;\n'
+        );
+        const c612Clean = runGate(r6Checker, c612CleanDir);
+        assert.equal(c612Clean.status, 0, `C6-12 clean control: waived JSX apostrophe/paren/generic cases must pass: ${c612Clean.stdout}`);
+
+        // C6-13: UTF-16LE/BE package.json, DESIGN.md & CSS decoding in compileDsPlugin & compileLlmsFullTxt + embedded decodeSourceBytes S6-04 parity
+        const toU16Le = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+        const toU16Be = (s) => {
+          const b = Buffer.from(s, "utf16le");
+          b.swap16();
+          return Buffer.concat([Buffer.from([0xfe, 0xff]), b]);
+        };
+        const u16Repo = join(scratch, "r6-c613-u16-repo");
+        const u16PlugOut = join(scratch, "r6-c613-u16-plugin");
+        const u16LlmsOut = join(scratch, "r6-c613-llms-full.txt");
+        mkdirSync(join(u16Repo, "src"), { recursive: true });
+        writeFileSync(join(u16Repo, "package.json"), toU16Le(JSON.stringify({ name: "@u16/brand-ui", dependencies: { react: "^19.0.0" } })));
+        writeFileSync(
+          join(u16Repo, "DESIGN.md"),
+          toU16Be('---\nname: "U16 Brand"\ncolors:\n  canvas: "#ffffff"\n  ink: "#0f172a"\n  primary: "#7c2d12"\n---\n# U16 Brand\n')
+        );
+        writeFileSync(join(u16Repo, "src/tokens.css"), toU16Le(":root {\n  --brand-accent: #7c2d12;\n}\n"));
+        const u16Files = generateGuardrails({ targetDir: u16Repo, outDir: u16PlugOut, plugin: true });
+        const u16PluginJson = JSON.parse(readFileSync(u16Files.find((f) => f.endsWith("plugin.json")), "utf8"));
+        assert.equal(u16PluginJson.name, "u16-brand-ds-plugin", "C6-13: UTF-16BE DESIGN.md / UTF-16LE package.json must drive plugin.json name");
+        const u16TokensCss = readFileSync(u16Files.find((f) => f.endsWith("tokens.css")), "utf8");
+        assert.ok(u16TokensCss.includes("--brand-accent: #7c2d12"), "C6-13: UTF-16LE CSS vars must be extracted into tokens.css");
+        const u16DmRes = auditDesignMd(u16Files.find((f) => f.endsWith("DESIGN.md")), { skipExternalRefs: true });
+        assert.equal(u16DmRes.summary.contrastFailures, 0, "C6-13: UTF-16 plugin DESIGN.md must have 0 contrastFailures");
+
+        generateGuardrails({ targetDir: u16Repo, outFile: u16LlmsOut, llmsFull: true });
+        const u16LlmsText = readFileSync(u16LlmsOut, "utf8");
+        assert.ok(u16LlmsText.includes("#7c2d12"), "C6-13: llms-full.txt must decode UTF-16BE DESIGN.md");
+        assert.equal(u16LlmsText.includes("\uFFFD"), false, "C6-13: llms-full.txt must not emit replacement char from UTF-16");
+        assert.equal(u16LlmsText.includes("\u0000"), false, "C6-13: llms-full.txt must not emit NUL bytes from UTF-16");
+        assert.equal(u16LlmsText.includes("\\x00"), false, "C6-13: llms-full.txt must not emit escaped NUL bytes");
+
+        // Binary package.json / DESIGN.md / CSS skipped cleanly without corrupting outputs
+        const binRepo = join(scratch, "r6-c613-bin-repo");
+        const binPlugOut = join(scratch, "r6-c613-bin-plugin");
+        const binLlmsOut = join(scratch, "r6-c613-bin-llms-full.txt");
+        mkdirSync(join(binRepo, "src"), { recursive: true });
+        writeFileSync(join(binRepo, "package.json"), Buffer.from([0x7b, 0x00, 0x00, 0x01, 0x02, 0x7d]));
+        writeFileSync(join(binRepo, "DESIGN.md"), Buffer.from([0x23, 0x20, 0x00, 0x00, 0x01, 0x02, 0x62, 0x69, 0x6e]));
+        writeFileSync(join(binRepo, "src/bad.css"), Buffer.from([0x2e, 0x61, 0x00, 0x00, 0x01, 0x02, 0x7b, 0x7d]));
+        const binFiles = generateGuardrails({ targetDir: binRepo, outDir: binPlugOut, plugin: true });
+        assert.equal(binFiles.length, 5, "C6-13: binary repo files must be skipped cleanly in compileDsPlugin");
+        generateGuardrails({ targetDir: binRepo, outFile: binLlmsOut, llmsFull: true });
+        const binLlmsText = readFileSync(binLlmsOut, "utf8");
+        assert.equal(binLlmsText.includes("\uFFFD"), false);
+        assert.equal(binLlmsText.includes("\u0000"), false);
+
+        // Embedded decodeSourceBytes S6-04 parity: UTF-8 BOM + NUL, NUL > 8 KiB, BOM-less UTF-16LE odd byte, clean > 8 KiB UTF-8
+        const decDir = join(scratch, "r6-c613-decode");
+        mkdirSync(decDir, { recursive: true });
+        writeFileSync(join(decDir, "BomNul.css"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(".a { color: #ff00aa; }\0")]));
+        writeFileSync(join(decDir, "LateNul.css"), Buffer.concat([Buffer.from(".b { color: #ff00aa; }\n" + " ".repeat(9000)), Buffer.from([0x00, 0x01])]));
+        writeFileSync(join(decDir, "OddU16Le.css"), Buffer.concat([Buffer.from(".c { color: #112233; }\n", "utf16le"), Buffer.from([0x21])]));
+        writeFileSync(join(decDir, "LongCleanUtf8.css"), Buffer.from(".d { color: #445566; }\n" + " ".repeat(9000)));
+        const decRun = runGate(r6Checker, decDir);
+        assert.equal(decRun.status, 1, `C6-13 embedded decode: expected exit 1: ${decRun.stdout}`);
+        assert.match(decRun.stdout, /styleColors=2 \(max 0\)/, `C6-13 embedded decode: expected 2 styleColors (OddU16Le + LongCleanUtf8), skipping BomNul & LateNul: ${decRun.stdout}`);
+      }
     }
 
     console.log(`GENERATE_GUARDRAILS_SELF_TEST_PASSED (v${GENERATOR_VERSION} style/SVG/swatch separation + single-file + Tailwind + 3-tier + SARIF + DESIGN.md + plugin)`);

@@ -13,6 +13,7 @@ import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { AGENT_CONFIG_DIRS, agentConfigDirIn, collectWaiverCustomRules, errorExitCode, fileKindHeldByLock, findGitRoot, formatMdCodeSpan, readVendoredHead, ruleIsNewerThan, runSafeGit } from "./ci-report.mjs";
+import { decodeSourceBytes } from "./lib/fs-safe.mjs";
 import { RULE_BASES, RULE_MATURITIES, RULE_METADATA } from "./rule-metadata.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
@@ -8607,6 +8608,42 @@ export function runSelfTest({
         assert.equal(collected.some((r) => r.id === "custom/no-ml"), true, "collectWaiverCustomRules must find ancestor customRules up to .git");
         const wSub = loadWaivers(s503Sub, { customRules: collected });
         assert.equal(wSub?.entries?.length, 1);
+      }
+
+      // C6-04 / S6-04: shared decodeSourceBytes parity (UTF-8 BOM NUL check, >8KB NUL check, UTF-16 odd-byte trimming)
+      {
+        assert.equal(decodeSourceBytes(Buffer.from("\uFEFF.a { color: red; }\n", "utf8")), ".a { color: red; }\n");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("ok\x00bad", "utf8")])), null, "S6-04: UTF-8 BOM with NUL must return null");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00, 0x62])])), null, "S6-04: non-BOM file with NUL after 8192 bytes must return null");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("ab", "utf16le"), Buffer.from([0x99])])), "ab", "S6-04: UTF-16LE BOM trims trailing odd byte");
+        assert.equal(decodeSourceBytes(Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("ab", "utf16le").swap16(), Buffer.from([0x99])])), "ab", "S6-04: UTF-16BE BOM trims trailing odd byte");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le")), "ab", "S6-04: BOM-less UTF-16LE decodes cleanly");
+        assert.equal(decodeSourceBytes(Buffer.from("ab", "utf16le").swap16()), "ab", "S6-04: BOM-less UTF-16BE decodes cleanly");
+      }
+
+      // C6-02 / S6-01 / S6-02: O(N) balanced-delim caching across nested ${} / styled(...) + unclosed <!-- )
+      {
+        const perfHtmlCmtInput = "styled(`${".repeat(4000) + "<!--\n";
+        const t0 = Date.now();
+        const strippedPerf = stripCssCommentsInTemplatePreservingLines(perfHtmlCmtInput);
+        const blankedPerf1 = blankStyledTemplateCustomPropsPreservingLines(perfHtmlCmtInput);
+        const elapsed1 = Date.now() - t0;
+        assert.equal(elapsed1 <= 5000, true, `C6-02/S6-01: nested styled(\`\${ + unclosed <!-- took ${elapsed1}ms (> 5000ms)`);
+        assert.equal(strippedPerf, perfHtmlCmtInput);
+        assert.equal(blankedPerf1, perfHtmlCmtInput);
+
+        const perfDivInput = 'const a = "--";\n' + "styled(`${".repeat(4000) + "<div>\n";
+        const t1 = Date.now();
+        const blankedPerf2 = blankStyledTemplateCustomPropsPreservingLines(perfDivInput);
+        const strippedPerf2 = stripCssCommentsInTemplatePreservingLines(perfDivInput);
+        const elapsed2 = Date.now() - t1;
+        assert.equal(elapsed2 <= 5000, true, `C6-02/S6-02: nested styled(\`\${ + unclosed <div> took ${elapsed2}ms (> 5000ms)`);
+        assert.equal(blankedPerf2, perfDivInput);
+        assert.equal(strippedPerf2, perfDivInput);
+
+        assert.equal(findBalancedDelimEndSimple("styled(<!-- )", 6, "(", ")", true), -1, "C6-02: unclosed <!-- ) cannot close styled(...) early");
+        assert.equal(findBalancedDelimEndSimple("{ <!-- } )", 0, "{", "}", true), -1, "C6-02: unclosed <!-- } cannot close {...} early");
+        assert.equal(findBalancedDelimEndSimple("styled(<!-- ) -->)", 6, "(", ")", true), 17, "C6-02 control: closed <!-- ) --> still balances styled(...)");
       }
     }
 

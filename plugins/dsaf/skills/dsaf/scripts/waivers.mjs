@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { isDirectCliEntry, loadWaivers, waiverToday } from "./ci-report.mjs";
+import { collectWaiverCustomRules, isDirectCliEntry, loadWaivers, waiverToday } from "./ci-report.mjs";
 import { loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
@@ -30,7 +30,8 @@ export function listWaivers(target = ".", { days = 30, today = waiverToday(), ex
   }
   const cfg = config !== undefined ? config : loadEffectiveConfig(target);
   syncCustomRules(cfg ?? null);
-  const loaded = loadWaivers(target, cfg?.customRules ? { customRules: cfg.customRules } : {});
+  const waiverCustomRules = collectWaiverCustomRules([target], cfg?.customRules);
+  const loaded = loadWaivers(target, waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {});
   const baseMs = Date.parse(`${today}T00:00:00Z`);
   if (!Number.isFinite(baseMs)) throw new Error(`Invalid today date '${escCtl(today)}'. Expected YYYY-MM-DD.`);
   const soonDate = new Date(baseMs + days * 86_400_000);
@@ -76,6 +77,30 @@ function runSelfTest() {
     const customList = listWaivers(root, { today: "2026-06-15" });
     assert.equal(customList.counts.total, 1, "C-04: waivers list must support custom/* rules from dsaf.config.json");
     assert.equal(customList.waivers[0].rule, "custom/no-ml");
+
+    // C6-03: inherited customRules in monorepo ancestor config validate subpackage waivers
+    const mono = join(root, "c603-mono");
+    const sub = join(mono, "apps/web");
+    mkdirSync(join(mono, ".git"), { recursive: true });
+    mkdirSync(join(mono, ".dsaf"), { recursive: true });
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(
+      join(mono, "dsaf.config.json"),
+      JSON.stringify({ customRules: [{ id: "custom/no-ml", message: "m", level: "warn", declaration: { property: "margin-left" } }] })
+    );
+    writeFileSync(join(sub, "dsaf.config.json"), JSON.stringify({ ignores: ["dist/**"] }));
+    writeFileSync(
+      join(mono, ".dsaf/waivers.json"),
+      JSON.stringify({ waivers: [{ rule: "custom/no-ml", files: ["apps/web/**"], reason: "migrating spacing utilities across monorepo", owner: "ui-team" }] })
+    );
+    const monoList = listWaivers(sub, { today: "2026-06-15" });
+    assert.equal(monoList.counts.total, 1, "C6-03: waivers list must resolve inherited customRules up to .git");
+    assert.equal(monoList.waivers[0].rule, "custom/no-ml");
+    writeFileSync(
+      join(mono, ".dsaf/waivers.json"),
+      JSON.stringify({ waivers: [{ rule: "custom/unknown-rule", files: ["apps/web/**"], reason: "unknown rule control", owner: "ui-team" }] })
+    );
+    assert.throws(() => listWaivers(sub, { today: "2026-06-15" }), /custom\/unknown-rule/, "C6-03 control: unknown custom rule must still reject");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

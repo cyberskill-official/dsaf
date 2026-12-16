@@ -16,7 +16,7 @@ import { RULE_METADATA, ruleHelpUri } from "./rule-metadata.mjs";
 import { MODULE_RULES, attachCustomCatalog, catalogEntryOf, customCatalogEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
 import { applyConfigRules, ignoreMatcher, loadConfig, lockSourcesOf } from "./config.mjs";
 import { isNestedTokenModifierHeader as sharedIsNestedTokenModifierHeader, isTokenDefinitionHeader as sharedIsTokenDefinitionHeader, splitTopLevelCommas as sharedSplitTopLevelCommas } from "./lib/css-core.mjs";
-import { canonPathSimple as sharedCanonPathSimple, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { canonPathSimple as sharedCanonPathSimple, decodeSourceBytes, deterministicNowDate, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
 import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket } from "./lib/tailwind-core.mjs";
 import { escCtl } from "./term-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
@@ -190,7 +190,8 @@ export function runSafeGit(dir, subArgs = [], opts = {}) {
       base.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`, "-c", `diff.${name}.external=`);
     }
   }
-  return spawnSync("git", [...base, ...args], spawnOpts);
+  const finalSpawnOpts = opts.encoding !== undefined ? { ...spawnOpts, encoding: opts.encoding } : spawnOpts;
+  return spawnSync("git", [...base, ...args], finalSpawnOpts);
 }
 
 export const CI_REPORT_VERSION = DSAF_VERSION;
@@ -1702,28 +1703,6 @@ export function detectVendoredMarker(text, filePath = "") {
       return { marker: id, line };
     }
   }
-  return null;
-}
-
-function decodeSourceBytes(buf) {
-  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return buf.subarray(3).toString("utf8");
-  }
-  const decodeUtf16Be = (b) => Buffer.from(b).swap16().toString("utf16le");
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    return buf.subarray(2, buf.length - (buf.length % 2)).toString("utf16le");
-  }
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    return decodeUtf16Be(buf.subarray(2, buf.length - (buf.length % 2)));
-  }
-  const head = buf.subarray(0, 8192);
-  if (!head.includes(0)) return buf.toString("utf8");
-  let evenNul = 0;
-  let oddNul = 0;
-  for (let i = 0; i < head.length; i++) if (head[i] === 0) i % 2 === 0 ? evenNul++ : oddNul++;
-  const half = head.length / 2;
-  if (oddNul > half * 0.6 && evenNul < half * 0.1) return buf.subarray(0, buf.length - (buf.length % 2)).toString("utf16le");
-  if (evenNul > half * 0.6 && oddNul < half * 0.1) return decodeUtf16Be(buf.subarray(0, buf.length - (buf.length % 2)));
   return null;
 }
 
@@ -8707,9 +8686,10 @@ export const tooDeeplyNestedError = () =>
 // top-level calls, which is every call in ordinary code, skip the cache.
 const BALANCED_DELIM_CACHE = new Map();
 export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = false, stopOnUnmatchedCloseTag = false, isCss = false, nestDepth = 0) {
+  let srcEntry = null;
   let modeMap = null;
   if (typeof s === "string" && s.length >= 256 && openCh !== closeCh && nestDepth <= 32) {
-    let srcEntry = BALANCED_DELIM_CACHE.get(s);
+    srcEntry = BALANCED_DELIM_CACHE.get(s);
     if (!srcEntry) {
       srcEntry = new Map();
       if (BALANCED_DELIM_CACHE.size >= 8) {
@@ -8729,9 +8709,9 @@ export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx
     const hit = modeMap.get(openIdx);
     if (hit !== undefined) return hit;
   }
-  return findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, modeMap);
+  return findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, srcEntry, modeMap);
 }
-function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, modeMap = null) {
+function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss, nestDepth, srcEntry = null, modeMap = null) {
   // Iterative on purpose: `${…}` inside a template literal and `{…}` inside JSX used to be self-calls, and a file with a
   // few thousand nested template literals overflowed the call stack. A nested scan now saves the outer scan's state in
   // `frames` and restarts the loop; when it finds its closer the outer state is restored and the loop goes on after it.
@@ -8742,10 +8722,37 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
   let parenStack = [];
   let jsxStack = [];
   let frames = null;
-  const openStack = modeMap ? [openIdx] : null;
+  const getModeMap = (oCh, cCh, aJsx, sClose, css) => {
+    if (!srcEntry) return null;
+    const k = `${oCh}${cCh}${aJsx ? 1 : 0}${sClose ? 1 : 0}${css ? 1 : 0}`;
+    let m = srcEntry.get(k);
+    if (!m) {
+      m = new Map();
+      srcEntry.set(k, m);
+    }
+    return m;
+  };
+  let frameModeMap = modeMap || getModeMap(openCh, closeCh, allowJsx, stopOnUnmatchedCloseTag, isCss);
+  const openStack = srcEntry ? [[frameModeMap, openIdx]] : null;
   const failAll = () => {
-    if (modeMap && openStack) {
-      for (const o of openStack) modeMap.set(o, -1);
+    if (srcEntry) {
+      if (openStack) {
+        for (const [m, o] of openStack) {
+          if (m) m.set(o, -1);
+        }
+      }
+      const markParens = (pStack, aJsx, css) => {
+        if (!pStack || pStack.length === 0) return;
+        const pm = getModeMap("(", ")", aJsx, stopOnUnmatchedCloseTag, css);
+        if (!pm) return;
+        for (const p of pStack) pm.set(p.idx, -1);
+      };
+      markParens(parenStack, allowJsx, isCss);
+      if (frames) {
+        for (let f = 0; f < frames.length; f += 10) {
+          markParens(frames[f + 7], frames[f + 3], frames[f + 4]);
+        }
+      }
     }
     return -1;
   };
@@ -8753,7 +8760,17 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
     const ch = s[i];
     if (jsxStack.length > 0) {
       if (ch === "{") {
-        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack);
+        const subMap = getModeMap("{", "}", true, stopOnUnmatchedCloseTag, false);
+        const cached = subMap?.get(i);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = "}";
+          continue;
+        }
+        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack, frameModeMap);
+        frameModeMap = subMap;
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
         openIdx = i;
         openCh = "{";
         closeCh = "}";
@@ -8812,8 +8829,18 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
         continue;
       }
       if (quote === "`" && ch === "$" && s[i + 1] === "{") {
-        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack);
+        const subMap = getModeMap("{", "}", allowJsx, stopOnUnmatchedCloseTag, false);
+        const cached = subMap?.get(i + 1);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = "}";
+          continue;
+        }
+        (frames ||= []).push(openIdx, openCh, closeCh, allowJsx, isCss, depth, quote, parenStack, jsxStack, frameModeMap);
         i += 1;
+        frameModeMap = subMap;
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
         openIdx = i;
         openCh = "{";
         closeCh = "}";
@@ -8856,10 +8883,9 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
       isJsxStartAllowedAt(s, i, lastSig, openIdx + 1)
     ) {
       const ce = s.indexOf("-->", i + 4);
-      if (ce !== -1) {
-        i = ce + 2;
-        continue;
-      }
+      if (ce === -1) return failAll();
+      i = ce + 2;
+      continue;
     }
     if (
       stopOnUnmatchedCloseTag &&
@@ -8886,34 +8912,51 @@ function findBalancedDelimEndCore(s, openIdx, openCh, closeCh, allowJsx, stopOnU
     }
     if (ch === '"' || ch === "'" || ch === "`") quote = ch;
     else if (ch === "(") {
-      parenStack.push(isCtrlParenAt(s, i, openIdx + 1, allowJsx));
+      const isCtrl = isCtrlParenAt(s, i, openIdx + 1, allowJsx);
       if (openCh === "(") {
+        const cached = frameModeMap?.get(i);
+        if (cached !== undefined) {
+          if (cached === -1) return failAll();
+          i = cached;
+          lastSig = isCtrl ? "control)" : ")";
+          continue;
+        }
         depth++;
-        if (openStack && (!frames || frames.length === 0)) openStack.push(i);
+        if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
       }
+      parenStack.push({ isCtrl, idx: i });
       lastSig = "(";
     } else if (ch === ")") {
-      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      const pEntry = parenStack.length > 0 ? parenStack.pop() : null;
+      lastSig = pEntry && pEntry.isCtrl ? "control)" : ")";
       if (closeCh === ")") {
         depth--;
-        if (openStack && (!frames || frames.length === 0) && openStack.length > 0) {
-          const o = openStack.pop();
-          if (i - o >= 16) modeMap.set(o, i);
+        if (openStack && openStack.length > 0) {
+          const [m, o] = openStack.pop();
+          if (m && i - o >= 16) m.set(o, i);
         }
         if (depth === 0) return i;
       }
     } else if (ch === openCh) {
+      const cached = frameModeMap?.get(i);
+      if (cached !== undefined) {
+        if (cached === -1) return failAll();
+        i = cached;
+        lastSig = closeCh;
+        continue;
+      }
       depth++;
-      if (openStack && (!frames || frames.length === 0)) openStack.push(i);
+      if (openStack && frameModeMap) openStack.push([frameModeMap, i]);
       lastSig = ch;
     } else if (ch === closeCh) {
       depth--;
-      if (openStack && (!frames || frames.length === 0) && openStack.length > 0) {
-        const o = openStack.pop();
-        if (i - o >= 16) modeMap.set(o, i);
+      if (openStack && openStack.length > 0) {
+        const [m, o] = openStack.pop();
+        if (m && i - o >= 16) m.set(o, i);
       }
       if (depth === 0) {
         if (!frames || frames.length === 0) return i;
+        frameModeMap = frames.pop();
         jsxStack = frames.pop();
         parenStack = frames.pop();
         quote = frames.pop();

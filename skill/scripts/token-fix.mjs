@@ -124,7 +124,9 @@ export function tokenFixStyleRegions(raw, filePath) {
 function skipString(text, i, end) {
   const q = text[i];
   let k = i + 1;
-  while (k < end && text[k] !== q && text[k] !== "\n") k += text[k] === "\\" ? 2 : 1;
+  while (k < end && text[k] !== q && text[k] !== "\n") {
+    k += text[k] === "\\" ? (k + 2 < end && text[k + 1] === "\r" && text[k + 2] === "\n" ? 3 : 2) : 1;
+  }
   return Math.min(end, k + 1);
 }
 

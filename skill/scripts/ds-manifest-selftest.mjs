@@ -719,6 +719,38 @@ export function runSelfTest({
       assert.equal(s507CtrlParity.fullParityCount, 0);
       assert.equal(s507CtrlParity.components[0]?.parity?.docs, false);
       assert.equal(s507CtrlParity.components[0]?.parity?.aiManifest, false);
+
+      // S6-19: auditComponentParity guards DESIGN.md with isFile(), treats readText===null as missing/unreadable, and falls back to design.md
+      const s619DirCase = join(scratch, "s619-dir-design");
+      mkdirSync(join(s619DirCase, "src/components"), { recursive: true });
+      mkdirSync(join(s619DirCase, "DESIGN.md"), { recursive: true });
+      writeFileSync(join(s619DirCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619DirCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619DirCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      const s619DirRes = auditComponentParity(s619DirCase, { mode: "S", readText: utf8CacheRead });
+      assert.equal(s619DirRes.components[0]?.parity?.docs, false, "S6-19: DESIGN.md directory must not throw EISDIR under readText");
+      assert.equal(s619DirRes.components[0]?.parity?.aiManifest, false);
+
+      const s619NullCase = join(scratch, "s619-null-readtext");
+      mkdirSync(join(s619NullCase, "src/components"), { recursive: true });
+      writeFileSync(join(s619NullCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619NullCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619NullCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(join(s619NullCase, "DESIGN.md"), "# Design System\n\n## Components\n- Button\n");
+      const s619NullRes = auditComponentParity(s619NullCase, { mode: "S", readText: () => null });
+      assert.equal(s619NullRes.components[0]?.parity?.docs, false, "S6-19: opts.readText returning null must treat DESIGN.md as unreadable/missing");
+      assert.equal(s619NullRes.components[0]?.parity?.aiManifest, false);
+
+      const s619LowerCase = join(scratch, "s619-lower-design");
+      mkdirSync(join(s619LowerCase, "src/components"), { recursive: true });
+      writeFileSync(join(s619LowerCase, "src/components/Button.tsx"), "export const Button = () => <button />;\n");
+      writeFileSync(join(s619LowerCase, "src/components/Button.stories.tsx"), "export default { title: 'Button' };\n");
+      writeFileSync(join(s619LowerCase, "src/components/Button.test.tsx"), "test('Button', () => {});\n");
+      writeFileSync(join(s619LowerCase, "design.md"), "# Design System\n\n## Components\n- Button\n");
+      const s619LowerRes = auditComponentParity(s619LowerCase, { mode: "S" });
+      assert.equal(s619LowerRes.allPassed, true, "S6-19: lowercase design.md must satisfy parity");
+      assert.equal(s619LowerRes.components[0]?.parity?.docs, true);
+      assert.equal(s619LowerRes.components[0]?.parity?.aiManifest, true);
     }
 
     console.log(`DS_MANIFEST_SELF_TEST_PASSED (v${DS_MANIFEST_VERSION} manifest + concern rules + diff fallback + dense + containment)`);

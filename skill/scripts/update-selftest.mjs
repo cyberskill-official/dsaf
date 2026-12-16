@@ -1036,6 +1036,71 @@ export async function runSelfTest({
       );
     }
 
+    // R6-18: HOOK_PIN_RE handles JSON-escaped line continuations (\\\n, \\\r\n) and doubled quotes (""..."")
+    {
+      const r618Repo = join(scratch, "r618-hook-pins");
+      mkdirSync(join(r618Repo, ".claude"), { recursive: true });
+      mkdirSync(join(r618Repo, ".cursor"), { recursive: true });
+      mkdirSync(join(r618Repo, ".codex"), { recursive: true });
+      const cmdLfCont = "npx -y @cyberskill/dsaf@0.9.1 \\\n  hook stdin";
+      const cmdCrlfCont = "npx -y @cyberskill/dsaf@0.9.1 \\\r\n  hook stdin --format cursor";
+      const cmdDoubled = 'sh -c "npx -y ""@cyberskill/dsaf@0.9.1"" hook stdin --format codex"';
+      const cmdControlCheck = "npx -y @cyberskill/dsaf@0.9.1 \\\n  check .";
+      writeFileSync(
+        join(r618Repo, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PostToolUse: [
+              { matcher: "Edit|Write", hooks: [{ type: "command", command: cmdLfCont }] },
+              { matcher: "ManualCheck", hooks: [{ type: "command", command: cmdControlCheck }] },
+            ],
+          },
+        })
+      );
+      writeFileSync(
+        join(r618Repo, ".cursor/hooks.json"),
+        JSON.stringify({ version: 1, hooks: { postToolUse: [{ type: "command", command: cmdCrlfCont, matcher: "Write" }] } })
+      );
+      writeFileSync(
+        join(r618Repo, ".codex/hooks.json"),
+        JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: cmdDoubled }] }] } })
+      );
+
+      const r618Check = await inspectProjectUpdates(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Check.hooks.length, 3, "R6-18: \\\n, \\\r\n, and \"\"...\"\" hook pins must all be detected");
+      assert.ok(r618Check.hooks.every((h) => h.status === "outdated"), "R6-18: all three hook pins must report outdated");
+
+      const r618Apply = await runUpdate(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Apply.outdatedCount, 0, "R6-18: runUpdate must update all \\\n, \\\r\n, and \"\"...\"\" hook pins");
+
+      const claudeDoc = JSON.parse(readFileSync(join(r618Repo, ".claude/settings.json"), "utf8"));
+      assert.equal(
+        claudeDoc.hooks.PostToolUse[0].hooks[0].command,
+        `npx -y @cyberskill/dsaf@${UPDATE_VERSION} \\\n  hook stdin`,
+        "R6-18: JSON-escaped \\\n line continuation hook pin must be updated"
+      );
+      assert.equal(
+        claudeDoc.hooks.PostToolUse[1].hooks[0].command,
+        cmdControlCheck,
+        "R6-18 control: non-hook \\\n pin must remain untouched"
+      );
+      const cursorDoc = JSON.parse(readFileSync(join(r618Repo, ".cursor/hooks.json"), "utf8"));
+      assert.equal(
+        cursorDoc.hooks.postToolUse[0].command,
+        `npx -y @cyberskill/dsaf@${UPDATE_VERSION} \\\r\n  hook stdin --format cursor`,
+        "R6-18: JSON-escaped \\\r\n line continuation hook pin must be updated"
+      );
+      const codexDoc = JSON.parse(readFileSync(join(r618Repo, ".codex/hooks.json"), "utf8"));
+      assert.equal(
+        codexDoc.hooks.PostToolUse[0].hooks[0].command,
+        `sh -c "npx -y ""@cyberskill/dsaf@${UPDATE_VERSION}"" hook stdin --format codex"`,
+        "R6-18: doubled quotes \"\"...\"\" hook pin must be updated while preserving quotes"
+      );
+
+      const r618Clean = await inspectProjectUpdates(r618Repo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
+      assert.equal(r618Clean.outdatedCount, 0, "R6-18 control: updated hook pins must report up_to_date");
+    }
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {

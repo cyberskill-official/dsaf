@@ -5,7 +5,7 @@
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
-import { assertFailOn, assertGateProfile, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
+import { assertFailOn, assertGateProfile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, loadWaivers, parseRuleSet, parseSarifMaxResults } from "./ci-report.mjs";
 import { assertConfigRespectsLocks, loadConfig, loadEffectiveConfig, withLockSources } from "./config.mjs";
 import { syncCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { resolveJobs } from "./worker-pool.mjs";
@@ -211,19 +211,7 @@ export function audit(target = ".", options = {}) {
   syncCustomRules(config ?? null);
   let waivers;
   if (opts.waivers === undefined) {
-    let waiverCustomRules = config?.customRules ? [...config.customRules] : [];
-    if (cfgLookupDir !== absTarget) {
-      const fbCfg = loadConfig(absTarget);
-      if (Array.isArray(fbCfg?.customRules) && fbCfg.customRules.length > 0) {
-        const seenCr = new Set(waiverCustomRules.map((r) => r?.id));
-        for (const r of fbCfg.customRules) {
-          if (r?.id && !seenCr.has(r.id)) {
-            seenCr.add(r.id);
-            waiverCustomRules.push(r);
-          }
-        }
-      }
-    }
+    const waiverCustomRules = collectWaiverCustomRules([cfgLookupDir, absTarget], config?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     waivers = loadWaivers(cfgLookupDir, waiverOpts) || (cfgLookupDir !== absTarget ? loadWaivers(absTarget, waiverOpts) : null);
   } else {

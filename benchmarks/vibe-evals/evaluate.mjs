@@ -38,7 +38,7 @@ import {
   isDirectCliEntry,
   writeValidatedOutputFile,
 } from "../../skill/scripts/ci-report.mjs";
-import { checkTarget, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
+import { checkTarget, decodeSourceBytes, scanUiContent } from "../../skill/scripts/dsaf-hook.mjs";
 import { escCtl, safeErr } from "../../skill/scripts/term-safe.mjs";
 import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
 
@@ -118,7 +118,11 @@ export function loadVibePrompts(promptsPath = DEFAULT_PROMPTS_PATH) {
   if (!existsSync(abs)) {
     throw new Error(`Prompts file not found: ${abs}`);
   }
-  const parsed = JSON.parse(readFileSync(abs, "utf8"));
+  const rawPrompts = decodeSourceBytes(readFileSync(abs));
+  if (rawPrompts === null) {
+    throw new Error(`Invalid or binary prompts file: ${abs}`);
+  }
+  const parsed = JSON.parse(rawPrompts.replace(/^\uFEFF/, ""));
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.prompts) ? parsed.prompts : null;
   if (!list || list.length === 0) {
     throw new Error(`Invalid prompts format in ${abs}: expected non-empty array or { prompts: [] }.`);
@@ -878,7 +882,9 @@ function deriveStaticCraftSnapshot(evalDir) {
   let combined = "";
   let copyText = "";
   for (const fp of files) {
-    const raw = readFileSync(fp, "utf8");
+    const decoded = decodeSourceBytes(readFileSync(fp));
+    if (typeof decoded !== "string") continue;
+    const raw = decoded.replace(/^\uFEFF/, "");
     combined += `\n${raw}`;
     for (const m of raw.matchAll(/>([^<>]{8,})</g)) {
       copyText += ` ${m[1].trim()}`;
@@ -1728,6 +1734,54 @@ function runSelfTest() {
       assert.equal(cleanRes.status, 0, `S2-22 control: in-suite symlinks must succeed: ${cleanRes.stderr}`);
       const cleanParsed = JSON.parse(cleanRes.stdout);
       assert.equal(cleanParsed.pairs[0].baseline.craft.snapshotSource, "file");
+    }
+
+    // 9. S6-21: loadVibePrompts strips BOM and deriveStaticCraftSnapshot decodes UTF-16 LE/BE while skipping binary files
+    {
+      const toUtf16LeBom = (str) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, "utf16le")]);
+      const toUtf16BeBom = (str) => {
+        const le = Buffer.from(str, "utf16le");
+        le.swap16();
+        return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+      };
+      const s621PromptsDir = join(scratch, "s621-prompts");
+      mkdirSync(s621PromptsDir, { recursive: true });
+      const s621PromptsBom = join(s621PromptsDir, "prompts-bom.json");
+      writeFileSync(
+        s621PromptsBom,
+        `\uFEFF${JSON.stringify([{ id: "p1", surfaceMode: "Operate", prompt: "Build a crisp settings panel." }])}`,
+        "utf8"
+      );
+      const loadedBom = loadVibePrompts(s621PromptsBom);
+      assert.equal(loadedBom.length, 1, "S6-21: loadVibePrompts must strip UTF-8 BOM before JSON.parse");
+      assert.equal(loadedBom[0].id, "p1");
+
+      const s621PromptsUtf16 = join(s621PromptsDir, "prompts-utf16.json");
+      writeFileSync(
+        s621PromptsUtf16,
+        toUtf16LeBom(JSON.stringify([{ id: "p2", surfaceMode: "Read", prompt: "Build a clean article reader." }]))
+      );
+      assert.equal(loadVibePrompts(s621PromptsUtf16)[0].id, "p2", "S6-21: loadVibePrompts must decode UTF-16 LE BOM");
+
+      const s621SnapDir = join(scratch, "s621-snap");
+      mkdirSync(join(s621SnapDir, "src"), { recursive: true });
+      writeFileSync(
+        join(s621SnapDir, "src/Hero.tsx"),
+        toUtf16LeBom('export const Hero = () => <section className="eyebrow">Hello World Copy</section>;\n')
+      );
+      writeFileSync(
+        join(s621SnapDir, "src/styles.css"),
+        toUtf16BeBom(".card { border-left: 4px solid #1d4ed8; border-radius: 8px; }\n")
+      );
+      writeFileSync(
+        join(s621SnapDir, "src/binary.css"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01])
+      );
+      const snap = deriveStaticCraftSnapshot(s621SnapDir);
+      assert.equal(snap.heroEyebrowChip, 1, "S6-21: deriveStaticCraftSnapshot must decode UTF-16 LE TSX");
+      assert.equal(snap.borderAccentOnRounded, 1, "S6-21: deriveStaticCraftSnapshot must decode UTF-16 BE CSS");
+      assert.match(snap.copyText, /Hello World Copy/);
+      assert.equal(snap.copyText.includes("\u0000"), false, "S6-21: binary files must be skipped cleanly");
     }
 
     console.log(

@@ -3135,6 +3135,53 @@ const DARK_SELECTOR_RE =
 const NON_DEFAULT_THEME_ATTR_RE =
   /\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?([a-z0-9_-]+)["']?(?:\s+[is])?\s*\]/gi;
 
+function maskSelectorQuotedStrings(sel) {
+  const s = String(sel || "");
+  if (!s.includes('"') && !s.includes("'")) return s;
+  const out = s.split("");
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      i += quotedEscLen(s, i, s.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      let j = i + 1;
+      while (j < s.length) {
+        const c = s[j];
+        if (c === "\\" && j + 1 < s.length) {
+          j += quotedEscLen(s, j, s.length);
+          continue;
+        }
+        if (c === ch) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      const closed = j > start + 1 && s[j - 1] === ch;
+      const inner = closed ? s.slice(start + 1, j - 1) : s.slice(start + 1, j);
+      const isThemeAttrVal =
+        closed &&
+        /^[a-z0-9_-]+$/i.test(inner) &&
+        /\[\s*data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*$/i.test(s.slice(Math.max(0, start - 64), start)) &&
+        /^\s*(?:[is]\s*)?\]/i.test(s.slice(j, j + 16));
+      if (!isThemeAttrVal) {
+        const endMask = closed ? j - 1 : j;
+        for (let m = start + 1; m < endMask; m++) {
+          if (out[m] !== "\n") out[m] = " ";
+        }
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
 function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
   const s = String(str || "");
   let out = "";
@@ -3144,8 +3191,9 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
     const ch = s[i];
     if (outerQ) {
       if (ch === "\\" && i + 1 < s.length) {
-        out += s.slice(i, i + 2);
-        i += 2;
+        const el = quotedEscLen(s, i, s.length);
+        out += s.slice(i, i + el);
+        i += el;
       } else {
         out += ch;
         if (ch === outerQ) outerQ = null;
@@ -3154,8 +3202,9 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
       continue;
     }
     if (ch === "\\" && i + 1 < s.length) {
-      out += s.slice(i, i + 2);
-      i += 2;
+      const el = quotedEscLen(s, i, s.length);
+      out += s.slice(i, i + el);
+      i += el;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -3172,9 +3221,19 @@ function stripBalancedPseudo(str, nameRe = /^:not\(/i) {
       while (k < s.length && d > 0) {
         const c = s[k];
         if (q) {
-          if (c === "\\" && k + 1 < s.length) k++;
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") q = c;
+          if (c === "\\" && k + 1 < s.length) {
+            k += quotedEscLen(s, k, s.length);
+            continue;
+          }
+          if (c === q) q = null;
+          k++;
+          continue;
+        }
+        if (c === "\\" && k + 1 < s.length) {
+          k += quotedEscLen(s, k, s.length);
+          continue;
+        }
+        if (c === '"' || c === "'") q = c;
         else if (c === "(") d++;
         else if (c === ")") d--;
         k++;
@@ -3199,11 +3258,15 @@ function containsNegatedLightPseudo(selStr) {
   while (j < sInner.length) {
     const ch = sInner[j];
     if (q) {
-      if (ch === "\\" && j + 1 < sInner.length) j += 2;
+      if (ch === "\\" && j + 1 < sInner.length) j += quotedEscLen(sInner, j, sInner.length);
       else {
         if (ch === q) q = null;
         j++;
       }
+      continue;
+    }
+    if (ch === "\\" && j + 1 < sInner.length) {
+      j += quotedEscLen(sInner, j, sInner.length);
       continue;
     }
     if (ch === '"' || ch === "'") { q = ch; j++; continue; }
@@ -3215,14 +3278,24 @@ function containsNegatedLightPseudo(selStr) {
       while (pk < sInner.length && pd > 0) {
         const pc = sInner[pk];
         if (pq) {
-          if (pc === "\\" && pk + 1 < sInner.length) pk++;
-          else if (pc === pq) pq = null;
-        } else if (pc === '"' || pc === "'") pq = pc;
+          if (pc === "\\" && pk + 1 < sInner.length) {
+            pk += quotedEscLen(sInner, pk, sInner.length);
+            continue;
+          }
+          if (pc === pq) pq = null;
+          pk++;
+          continue;
+        }
+        if (pc === "\\" && pk + 1 < sInner.length) {
+          pk += quotedEscLen(sInner, pk, sInner.length);
+          continue;
+        }
+        if (pc === '"' || pc === "'") pq = pc;
         else if (pc === "(") pd++;
         else if (pc === ")") pd--;
         pk++;
       }
-      const argInner = sInner.slice(pOpen + 1, pd === 0 ? pk - 1 : pk);
+      const argInner = maskSelectorQuotedStrings(sInner.slice(pOpen + 1, pd === 0 ? pk - 1 : pk));
       if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(argInner)) {
         return true;
       }
@@ -3241,7 +3314,7 @@ function isDarkSelectorHeader(hdr) {
   if (rawBranches.length === 0) return false;
   return rawBranches.every((rb) => {
     if (containsNegatedLightPseudo(rb)) return true;
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
+    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
     return Boolean(clean && DARK_SELECTOR_RE.test(clean));
   });
 }
@@ -3254,7 +3327,7 @@ function isNonDefaultThemeSelectorHeader(hdr) {
   if (rawBranches.length === 0) return false;
   return rawBranches.every((rb) => {
     if (containsNegatedLightPseudo(rb)) return true;
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
+    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
     if (!clean) return false;
     if (DARK_SELECTOR_RE.test(clean)) return true;
     let hasAltAttr = false;
@@ -3273,7 +3346,7 @@ function isExplicitLightSelectorHeader(hdr) {
   const rawBranches = splitTopLevelCommas(raw).map((b) => b.trim()).filter(Boolean);
   if (rawBranches.length === 0) return false;
   return rawBranches.every((rb) => {
-    const clean = stripBalancedPseudo(rb, /^:not\(/i).trim();
+    const clean = maskSelectorQuotedStrings(stripBalancedPseudo(rb, /^:not\(/i).trim());
     if (!clean) return false;
     return /(?:\.(?:light|uxs-light)(?![a-zA-Z0-9_-])|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?(?:light|default)["']?(?:\s+[is])?\s*\])/i.test(clean);
   });
@@ -3359,7 +3432,7 @@ function isRootTokenSelectorHeader(hdr, parentIsRoot = false) {
         if (d !== 0) return false;
         const inner = t.slice(open + 1, k - 1);
         if (isNotPseudo) {
-          if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(inner)) {
+          if (/(?:\.light|\.uxs-light|\[data-(?:(?:uxs-|bs-)?theme|color-mode|mode)\s*=\s*["']?light["']?(?:\s+[is])?\s*\])(?![a-zA-Z0-9_-])/i.test(maskSelectorQuotedStrings(inner))) {
             return false;
           }
         } else if (containsNegatedLightPseudo(inner)) {
@@ -5350,8 +5423,16 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
       }
     }
     if (st.isDirectory()) {
-      const candidate = join(abs, "DESIGN.md");
-      if (!existsSync(candidate) || !statSync(candidate).isFile()) {
+      const candidate = ["DESIGN.md", "design.md"]
+        .map((name) => join(abs, name))
+        .find((p) => {
+          try {
+            return existsSync(p) && statSync(p).isFile();
+          } catch {
+            return false;
+          }
+        });
+      if (!candidate) {
         throw new Error(`No DESIGN.md found in directory: ${abs}`);
       }
       resolvedFile = candidate;
@@ -5379,16 +5460,18 @@ function resolveDesignMdVertexPath(tokensArg, designMdPath = null, autoDesignMd 
   }
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   for (const dirRoot of rootsToCheck) {
-    const cand = join(dirRoot, "DESIGN.md");
-    if (!existsSync(cand)) continue;
-    try {
-      const rootReal = (realpathSync.native || realpathSync)(dirRoot);
-      const candReal = (realpathSync.native || realpathSync)(cand);
-      const rel = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candReal.toLowerCase() : candReal);
-      if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && statSync(cand).isFile()) {
-        return cand;
-      }
-    } catch {}
+    for (const name of ["DESIGN.md", "design.md"]) {
+      const cand = join(dirRoot, name);
+      if (!existsSync(cand)) continue;
+      try {
+        const rootReal = (realpathSync.native || realpathSync)(dirRoot);
+        const candReal = (realpathSync.native || realpathSync)(cand);
+        const rel = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candReal.toLowerCase() : candReal);
+        if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && statSync(cand).isFile()) {
+          return cand;
+        }
+      } catch {}
+    }
   }
   return null;
 }
